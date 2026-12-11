@@ -1760,7 +1760,34 @@ it("keeps a delivery whose prompt was admitted, and answers its retry as a dupli
   expect(retried).toEqual({ status: 200, sessionId: admitted?.sessionId });
   expect(requests).toHaveLength(1);
 
-  expect(requests).toHaveLength(1);
+  // A delivery whose key is long enough to make the run's request id longer than 200 characters
+  // (`deliveryOf` takes up to 200): `owner` must still find the committed submission, or the repair
+  // releases an id whose prompt it admitted and the retry submits the body a second time.
+  const long = "d".repeat(200);
+  const third = await create({ name: "Long delivery", prompt: "Triage", webhook: true });
+  const thirdSecret = secretOf(third.webhookPath!);
+  const restoreThird = await crashAt("after-begin");
+
+  expect(
+    (await deliverThatMayCrash(third.id, thirdSecret, '{"issue":"long"}', long))?.status ?? 0,
+  ).not.toBe(200);
+
+  await restoreCreator(restoreThird);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [kept] = await runsOf(third.id);
+
+  expect(kept?.sessionId).toHaveLength(16);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
+  expect(await deliver(third.id, thirdSecret, '{"issue":"long"}', long)).toEqual({
+    status: 200,
+    sessionId: kept?.sessionId,
+  });
+  expect(requests).toHaveLength(2);
 }, 90_000);
 
 it("releases nothing when the run's object cannot say whether its prompt was admitted", async () => {

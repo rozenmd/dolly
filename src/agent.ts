@@ -6988,7 +6988,7 @@ export class Agent extends DurableObject<Env> {
    * Whether this session's own record says `owner` committed it (`begun`, written by the publication
    * step): `owner` asks before it settles a creation it could not finish, so a run whose first prompt
    * was admitted is published and kept rather than released and started again. Answers from the
-   * adoption record this object already holds; no write.
+   * committed submission the library keeps for that id; no write.
    */
   async sessionBegun(requestId: string): Promise<boolean> {
     this.sessionOnly();
@@ -6996,7 +6996,11 @@ export class Agent extends DurableObject<Env> {
     const conversation = this.adopted?.conversation;
     const request = canonicalSessionId(requestId.trim());
 
-    if (conversation === undefined || request.length === 0 || request.length > 200) return false;
+    // The bound `startAutomationRun` itself allows: `automation:<automationId>:<runKey>`, with an
+    // automation id up to 64 characters and a run key up to 400 (`webhook:<delivery>`, whose delivery
+    // id may be 200). A shorter bound here would answer "not begun" without reading storage for a
+    // long webhook delivery, and `owner` would release an id whose prompt it had admitted.
+    if (conversation === undefined || request.length === 0 || request.length > 500) return false;
 
     // The committed submission itself: `begin` submits the run's first prompt under
     // `automation:<automationId>:<runKey>`, and the library keeps one record per request id, so this
