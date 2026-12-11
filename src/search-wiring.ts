@@ -181,8 +181,9 @@ export async function searchHomed(
 
   // A hit is served only for a session `owner` itself lists a row for: the objects' pages are
   // ranked lists of parts of sessions, not a directory, and the title and repository a merged hit
-  // carries come from that row, never from the object. A dropped hit changes no total: it is a
-  // floor either way (self-query.ts's FILTERED_TOTAL_NOTE).
+  // carries come from that row, never from the object. A source whose `total` the object counted
+  // and whose hits this module dropped can no longer claim that total, which is why the count is
+  // kept: it is what makes such a source say `partial` below.
   const lists: Candidate[][] = pages.map((page, index) => {
     const shard = names[index]!;
 
@@ -249,10 +250,15 @@ export async function searchHomed(
         filtersApplied({ publicOnly: true }, page) && { publicOnly: true as const }),
     };
 
+    // An echoed filter promises `total` counts exactly what the filter leaves. A hit this module
+    // dropped since the object counted it breaks that promise for that total, so the source says
+    // it is short instead of overstating what a caller can page through.
+    const trimmed = Object.keys(applied).length > 0 && (dropped[index] ?? 0) > 0;
+
     return {
       hits,
       total: page.total,
-      ...(page.partial && { partial: true as const }),
+      ...((page.partial || trimmed) && { partial: true as const }),
       ...(Object.keys(applied).length > 0 && { applied }),
     };
   });

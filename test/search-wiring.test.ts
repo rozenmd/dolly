@@ -741,3 +741,62 @@ it("never calls a batch public when the primary is private, unknown or unreadabl
   expect(await feedMetadata([], {})).toEqual({ repositories: [], public: false });
   expect(await feedMetadata(undefined, {})).toEqual({ repositories: [], public: false });
 });
+
+/**
+ * The dep's own contract with `search_sessions`: what each source says it applied, and a total that
+ * is never overstated. Called directly, because that is the boundary the merge trusts.
+ */
+async function sources(
+  filter: { query: string; repository?: string; publicOnly?: true },
+  caller: ConversationId,
+) {
+  return runInDurableObject(owner(), async (agent) => {
+    const rows = await agent["sessions"]();
+
+    return agent["homedSearch"](
+      { roles: ["user", "assistant", "tool", "compaction"], depth: 10, ...filter },
+      rows,
+    );
+  });
+}
+
+it("echoes a filter only when the object proved it, and says so when it dropped a hit", async () => {
+  const inside = mintObjectSessionId();
+  const outside = mintObjectSessionId();
+
+  await objects(1);
+  await home(inside, factsFor(inside, "Inside", "example-org/wanted"));
+  await home(outside, factsFor(outside, "Outside", "example-org/other"));
+
+  // The object echoes the repository filter, and its page carries a hit whose row is elsewhere.
+  queries.mockResolvedValueOnce({
+    hits: [hit(inside, 1, "inside"), hit(outside, 2, "outside")],
+    total: 2,
+    applied: { repository: "example-org/wanted" },
+  });
+  reads.mockResolvedValue({ parts: [] });
+
+  const [echoed] = await sources(
+    { query: "needle", repository: "example-org/wanted" },
+    1 as ConversationId,
+  );
+
+  // The row that disagreed is gone, the filter is echoed, and the total is a floor, not a claim.
+  expect(echoed?.hits.map((hit) => hit.session)).toEqual([inside]);
+  expect(echoed?.applied).toEqual({ repository: "example-org/wanted" });
+  expect(echoed?.partial).toBe(true);
+
+  // An object that applied nothing is not echoed: its hits are filtered here instead.
+  queries.mockResolvedValueOnce({
+    hits: [hit(inside, 1, "inside"), hit(outside, 2, "outside")],
+    total: 2,
+  });
+
+  const [unproved] = await sources(
+    { query: "needle", repository: "example-org/wanted" },
+    1 as ConversationId,
+  );
+
+  expect(unproved?.hits.map((hit) => hit.session)).toEqual([inside]);
+  expect(unproved?.applied).toBeUndefined();
+});
