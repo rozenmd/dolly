@@ -54,6 +54,8 @@ import {
   buildChildSessionPrompt,
   evidenceFromTranscript,
   formatHandoffEvidence,
+  lastReply,
+  lastReplyTail,
   type ChildCheckout,
   type EvidenceState,
   type HandoffEvidence,
@@ -860,12 +862,18 @@ export type CoordinationDeps = {
     automated?: true;
   }) => Promise<{ ok: true; status?: DeliveryStatus } | { ok: false; error: string }>;
   /**
-   * Whether `id` has the 16-character shape a public id `owner` creates in an object of its own has
-   * (`mintObjectSessionId`), answered from memory in either role. `statusElsewhere` asks it before it
-   * asks `owner` anything, so an id that cannot name such a session costs no RPC and no read —
-   * including inside a session object, where `homedPossible` answers false by design.
+   * Whether `id` could name a session `statusElsewhere` answers for on this deployment, answered
+   * from memory in either role. `statusElsewhere` asks it before it asks `owner` anything, so an id
+   * that cannot name one costs no RPC and no read — including inside a session object, where
+   * `homedPossible` answers false by design.
+   *
+   * In `owner` that is the 16-character shape a public id created in an object of its own has
+   * (`mintObjectSessionId`): a session `owner` hosts is a conversation its own `reach` places. In a
+   * session object it is any public id, because `owner` is the one object that can say whether such
+   * an id names a session it hosts as a conversation (`statusFrom`'s own rung) or one in an object
+   * of its own.
    */
-  homedId?: (id: string) => boolean;
+  elsewhereId?: (id: string) => boolean;
   /**
    * `task_status` for a target that lives in an object of its own, when `reach` did not place it:
    * the "if every session were hosted in `owner`" rule, decided by the object that keeps the
@@ -2441,16 +2449,100 @@ export class Coordination {
   }
 
   /**
+   * A session `owner` hosts as a conversation, in the shape a session in an object of its own
+   * answers its own status with (`RemoteStatus`, session-remote.ts): the state a local `task_status`
+   * reads for it, its title, its evidence block and its transcript tail. A session object cannot
+   * read one — a conversation is this object's storage, not another's — so this is what `owner`
+   * hands a session object's `statusFrom`/`waitFrom` for such a target, and `remoteStatusText`
+   * renders it exactly as it renders a session object's own answer.
+   *
+   * The state is the one a local read uses (`subtreeWorking`: a session whose own turn ended while a
+   * child it spawned still runs is still working on its task), so the two hosts answer the same
+   * thing for the same session. `stateOnly` is the cheap read a registration and a nap make: one
+   * working check and no transcript, workspace, title or secrets read.
+   *
+   * Everything in the answer is redacted with the list `owner` itself redacts titles with
+   * (`titleSecrets`: model credentials, MCP header values and tokens), at the object that holds
+   * them, so this answer can leave for another object with nothing in it that `owner` would keep out
+   * of its own transcript read. The target's own object applies the same redaction before its answer
+   * leaves; this is that rule for a session that has no other object to ask.
+   */
+  hostedStatus = Effect.fn("Coordination.hosted_status")(function* (
+    this: Coordination,
+    id: ConversationId,
+    lines: number,
+    options: { stateOnly?: boolean } = {},
+  ) {
+    const working = yield* attempt("session.hosted_working", () =>
+      this.subtreeWorking(id, BACKGROUND_CONTEXT),
+    );
+
+    if (options.stateOnly === true)
+      return {
+        state: working ? ("running" as const) : ("idle" as const),
+        tail: [],
+      } satisfies RemoteStatus;
+
+    const [entries, workspace, title, secrets] = yield* attempt("session.hosted_read", () =>
+      Promise.all([
+        readTranscript(this.harness, id, EVIDENCE_SCAN_ENTRIES, BACKGROUND_CONTEXT),
+        this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT),
+        this.deps.title?.(id),
+        this.deps.titleSecrets?.() ?? Promise.resolve([]),
+      ]),
+    );
+
+    const facts = evidenceFromTranscript(entries);
+    // The status's own state, and the evidence block's wording for the same thing (`done`, as a
+    // local read renders it, is `idle` to a session that runs in its own object).
+    const failed = !working && facts.lastRunError !== undefined;
+    const state = working ? ("running" as const) : failed ? ("error" as const) : ("idle" as const);
+    const evidenceState: EvidenceState = working ? "running" : failed ? "error" : "done";
+    const config = workspace?.config;
+
+    // The same block a local read renders and a session object computes for itself, so a poll of
+    // either host tells the same story.
+    const evidence = formatHandoffEvidence({
+      sessionId: String(id),
+      state: evidenceState,
+      files: facts.files,
+      failures: facts.failures,
+      commands: facts.commands,
+      git: facts.git,
+      turns: facts.turns,
+      ...(facts.pr !== undefined && { pr: facts.pr }),
+      ...(facts.lastRunError !== undefined && { lastRunError: facts.lastRunError }),
+      ...(config && { branch: config.branch, repository: config.repository }),
+      ...(workspace?.sharedWith !== undefined && { shared: true }),
+    });
+
+    const reply = lastReply(entries);
+    const named = redact(title ?? "", secrets).trim();
+
+    return {
+      state,
+      ...(named.length > 0 && { title: named }),
+      ...(reply.trim() && { lastAssistant: redact(lastReplyTail(reply), secrets) }),
+      tail: transcriptTail(entries, lines)
+        .split("\n")
+        .map((line) => redact(line, secrets)),
+      evidence: redact(evidence, secrets),
+    } satisfies RemoteStatus;
+  });
+
+  /**
    * The target in an object of its own that `reach` did not place, read through the rung that keeps
    * the records (`CoordinationDeps.statusElsewhere`): `owner`'s own in `owner`, and `owner` asked
    * from a session object, where nothing but `owner` has them.
    *
    * The in-memory shape gate comes first: it is the one `homed` asks for a message, so an id that
    * cannot name a session in an object of its own costs no read and no RPC — which is what a
-   * deployment that hosts nothing sees. The caller's read-only workspace travels as a thunk, so it
-   * is read only where the rung that keeps the records would use it: a `reach`-shaped miss asks
-   * nothing of it, and the deployed path is the bytes it always was. A rung that fails is a refusal
-   * in this object's words, never a failed call.
+   * deployment that hosts nothing sees. (In a session object the same gate also admits a public id
+   * `owner` could host as a conversation: the rung behind `statusElsewhere` is the only place that
+   * can place one, and a deployment that hosts nothing answers it in memory.) The caller's read-only
+   * workspace travels as a thunk, so it is read only where the rung that keeps the records would use
+   * it: a `reach`-shaped miss asks nothing of it, and the deployed path is the bytes it always was.
+   * A rung that fails is a refusal in this object's words, never a failed call.
    */
   private async statusElsewhere(
     caller: ConversationId,
@@ -2460,7 +2552,7 @@ export class Coordination {
   ): Promise<RemoteStatus | { error: string } | undefined> {
     const elsewhere = this.deps.statusElsewhere;
 
-    if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
+    if (elsewhere === undefined || this.deps.elsewhereId?.(id) !== true) return undefined;
 
     try {
       return await elsewhere(caller, id, lines, async () =>

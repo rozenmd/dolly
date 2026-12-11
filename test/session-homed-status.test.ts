@@ -6,9 +6,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
-import { mintObjectSessionId } from "../src/session-id";
+import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
+import { sessionMetadataKey } from "../src/model-defaults";
 import { GitHubThreads } from "../src/github-inbox";
 import { Children, SessionIndex } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
@@ -36,6 +37,27 @@ import { Agent } from "../src/agent";
  * | a session in its own object     | a parentless web session in its object  | reads       | refuses     |
  * | a session in its own object     | another session's worker in its object  | reads       | refuses     |
  * | a session in its own object     | its own child in its object             | reads       | stops it    |
+ *
+ * The second pairing this file pins is the one a session in its own object used to be refused
+ * outright: a target `owner` HOSTS as a conversation. Main allowed it all along — both sessions
+ * were conversations there — so the rule is main's `Coordination.reach`, decided from `owner`'s own
+ * records, and the answer is the same one a caller `owner` hosts gets, in the shape a session
+ * object's own status answer carries (`remoteStatusText`):
+ *
+ * | caller in its own object         | target `owner` hosts                    | task_status          |
+ * | -------------------------------- | --------------------------------------- | -------------------- |
+ * | web-rooted, writable             | a web session here (a stranger)         | reads                |
+ * | its own child, web-rooted or not | that child's parent                     | reads (family edge)  |
+ * | web-rooted, read-only            | a stranger                              | refuses              |
+ * | web-rooted, read-only            | its own parent                          | reads (family edge)  |
+ * | not web-rooted                   | a stranger                              | refuses              |
+ * | any                              | itself                                  | refuses, before reads |
+ * | any                              | an id nothing resolves                   | refuses              |
+ * | any                              | a bare conversation id                   | refuses, never resolved |
+ *
+ * Redaction is the target's own rule: everything `owner` puts in that answer is masked with the
+ * list it keeps for its own titles and transcripts before it leaves, as a session object masks its
+ * own answer, so a secret stored in the target's title, transcript tail or evidence stays here.
  *
  * "reads" is what `task_status` shows for a session in its own object: its state, its title, its
  * evidence block when its object sends one, and its transcript tail — the fields the tool shows for
@@ -243,6 +265,41 @@ const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
 
 /** Main's refusal for a session that exists but this caller may not read. */
 const notReachable = (id: string) => `\`${id}\` is not a task this session spawned or its parent.`;
+
+/** A secret `owner` holds: the credential's refresh token, which its redaction list masks. */
+async function seedSecret(secret: string) {
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access: ACCESS,
+      refresh: secret,
+      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+}
+
+/** The title `owner` shows for a session it hosts, written where `sessionTitle` reads it. */
+async function nameSession(conversation: ConversationId, title: string) {
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put(sessionMetadataKey(conversation), { title });
+  });
+}
+
+/** Start a turn in a session `owner` hosts, through the same call the composer's route makes. */
+async function startHostedTurn(publicId: string, content: string) {
+  const started = await owner().prompt(publicId, content, crypto.randomUUID());
+
+  if (!started || "error" in started)
+    throw new Error(`owner refused the prompt: ${JSON.stringify(started)}`);
+}
+
+/** The state `owner` gives a session it hosts, read as a caller there. */
+async function hostedState(caller: ConversationId, id: string) {
+  const read = await statusIn("owner", caller, id);
+
+  return read.ok ? read.state : `refused: ${read.error}`;
+}
 
 /** Main's sentence for a target this session did not spawn. */
 const cannotCancel = (id: string) =>
@@ -487,6 +544,189 @@ it("lets a read-only worker read its own parent, and refuses it every stranger",
     ok: false,
     error: notReachable(stranger),
   });
+}, 180_000);
+
+it("reads a session owner hosts from a session in its own object, as an owner-hosted caller does", async () => {
+  const SECRET = "the-owner-only-refresh-token";
+
+  // A secret only `owner` holds, before anything redacts: the credential's refresh token is in the
+  // list `owner` masks its own titles and transcripts with, and no pattern in `redact` catches it.
+  await seedSecret(SECRET);
+
+  const target = await webSessionInOwner();
+
+  // What the same read answers for a caller `owner` really hosts: the rule is the same, and this is
+  // what "parity" is measured against.
+  const hosted = await webSessionInOwner();
+
+  await startHostedTurn(target.publicId, `Remember ${SECRET}`);
+
+  await expect
+    .poll(() => hostedState(hosted.conversation, target.publicId), { timeout: 60_000 })
+    .toBe("done");
+
+  await nameSession(target.conversation, "The hosted target");
+
+  // A caller in its own object, a web-started stranger to the target: main's widest leg allows it.
+  const caller = await webSessionInObject();
+  const conversation = await adoptedConversation(caller);
+
+  const local = await statusIn("owner", hosted.conversation, target.publicId);
+
+  if (!local.ok) throw new Error(`the local read was refused: ${local.error}`);
+
+  const asked = vi.spyOn(Agent.prototype, "statusFrom");
+
+  const read = await statusIn(sessionObjectNameOf(caller), conversation, target.publicId);
+
+  if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+
+  // The decision is `owner`'s, taken with the caller's own stored identity — never the id it asked
+  // about — and the answer is the state the same read gives a caller hosted here.
+  expect(asked).toHaveBeenCalledWith(caller, target.publicId, 12, false);
+  expect(read.state).toBe(local.state);
+
+  // The fields a session object's own status text renders: state, title, evidence, transcript tail.
+  expect(read.text).toContain(`Task \`${target.publicId}\` — *done* (idle)`);
+  expect(read.text).toContain("*The hosted target*");
+  expect(read.text).toContain("*Recent transcript:*");
+  expect(read.text).toContain("• user: Remember [redacted]");
+  expect(read.text).toContain("evidence for");
+
+  // The secret `owner` stores never leaves this object: title, tail and evidence are masked with the
+  // list it keeps, exactly as the target's own object masks its answer.
+  expect(read.text).not.toContain(SECRET);
+  expect(read.text).toContain("[redacted]");
+
+  // The lines only a caller `owner` hosts or a target's parent gets are absent (see the PR's Limits):
+  // the mode, the model, the branch, the parent's id and the creation instant.
+  expect(read.text).not.toContain(MODEL);
+  expect(read.text).not.toContain("child of");
+  expect(read.text).not.toContain("createdAt=");
+}, 180_000);
+
+it("lets a session in its own object read the session owner hosts that spawned it", async () => {
+  // A parent `owner` hosts whose root is a GitHub thread: NOT web-rooted, so the widest leg is
+  // closed to it and to its child. Only the family edge `owner` recorded can allow this read —
+  // which is main's rule, decided before the read-only veto and instead of it.
+  const parent = await webSessionInOwner({ repository: "octo/app" });
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(GitHubThreads)).threads["octo/app#41"] = {
+        id: parent.conversation,
+        events: {},
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // Its child runs in its own object, and `owner` records the parent's ADDRESS as the child's
+  // `child-parent:` — for a session `owner` hosts, that address is its conversation id.
+  const child = await workerInObject(parent.publicId);
+  const conversation = await adoptedConversation(child);
+
+  expect(await stored("owner", `child-parent:${child}`)).toBe(String(parent.conversation));
+
+  const read = await statusIn(sessionObjectNameOf(child), conversation, parent.publicId);
+
+  if (!read.ok) throw new Error(`the parent's status was refused: ${read.error}`);
+
+  expect(read.text).toContain(`Task \`${parent.publicId}\` — *done* (idle)`);
+
+  // The same caller naming a stranger is refused, in main's words.
+  const stranger = await webSessionInOwner();
+
+  expect(await statusIn(sessionObjectNameOf(child), conversation, stranger.publicId)).toEqual({
+    ok: false,
+    error: notReachable(stranger.publicId),
+  });
+}, 180_000);
+
+it("refuses a session owner hosts exactly where an owner-hosted caller is refused", async () => {
+  const target = await webSessionInOwner();
+
+  // A worker in its own object under a GitHub-rooted session: not web-rooted, so it may only reach
+  // its own family, and this target is outside it.
+  const rooted = await webSessionInOwner({ repository: "octo/app" });
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(GitHubThreads)).threads["octo/app#42"] = {
+        id: rooted.conversation,
+        events: {},
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const stranger = await workerInObject(rooted.publicId);
+  const conversation = await adoptedConversation(stranger);
+
+  // Main's answer for the same pair with the caller hosted here, byte for byte — and the wait's
+  // refusal is this one (`task_status`'s), decided by the same read.
+  expect(await statusIn("owner", rooted.conversation, target.publicId)).toEqual({
+    ok: false,
+    error: notReachable(target.publicId),
+  });
+  expect(await statusIn(sessionObjectNameOf(stranger), conversation, target.publicId)).toEqual({
+    ok: false,
+    error: notReachable(target.publicId),
+  });
+
+  // A read-only worker of a web session: a stranger is refused (main's veto, after the family
+  // edges), and its own parent — hosted in `owner` — is still readable, as main allows it.
+  const writable = await webSessionInOwner({ repository: "octo/app" });
+  const readonly = await workerInObject(writable.publicId, { mode: "ask" });
+  const readonlyConversation = await adoptedConversation(readonly);
+
+  expect(
+    await runInDurableObject(object(readonly), (agent) =>
+      agent["isReadOnly"](readonlyConversation),
+    ),
+  ).toBe(true);
+
+  expect(
+    await statusIn(sessionObjectNameOf(readonly), readonlyConversation, target.publicId),
+  ).toEqual({ ok: false, error: notReachable(target.publicId) });
+
+  const parent = await statusIn(
+    sessionObjectNameOf(readonly),
+    readonlyConversation,
+    writable.publicId,
+  );
+
+  if (!parent.ok) throw new Error(`the parent's status was refused: ${parent.error}`);
+
+  expect(parent.text).toContain(`Task \`${writable.publicId}\` — *done* (idle)`);
+
+  // An id nothing places is main's unknown-session sentence, from either role.
+  const unknown = mintPublicId();
+
+  expect(await statusIn(sessionObjectNameOf(stranger), conversation, unknown)).toEqual({
+    ok: false,
+    error: unknownSession(unknown),
+  });
+
+  // A bare conversation id is a number the CALLER's object minted, so `owner` never resolves it in
+  // its own namespace — even for the number of a session it really hosts. Asked at the boundary, it
+  // costs no read at all: the shape is decided in memory.
+  const bare = String(target.conversation);
+  const spies = await countStorage();
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.statusFrom(stranger, bare, 12, false)),
+  ).toEqual({ error: unknownSession(bare) });
+  expect(counted(spies)).toEqual({ get: 0, put: 0, list: 0, delete: 0 });
+
+  // A caller naming itself is refused before any read, as main's `reach` refuses it: its widest leg
+  // requires the target and the caller to differ.
+  const self = await countStorage();
+
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      agent.statusFrom(target.publicId, target.publicId, 12, false),
+    ),
+  ).toEqual({ error: notReachable(target.publicId) });
+  expect(counted(self)).toEqual({ get: 0, put: 0, list: 0, delete: 0 });
 }, 180_000);
 
 it("refuses a worker whose publication was never confirmed, and reads it once it is", async () => {

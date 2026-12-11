@@ -346,6 +346,14 @@ export function tail(text: string, max: number) {
   return `[… ${text.length - max} earlier characters omitted …]\n${text.slice(-max)}`;
 }
 
+/** How much of a session's last answer a status read carries back, to a parent or another object. */
+export const ASSISTANT_TAIL_CHARS = 600;
+
+/** The end of a session's last answer, clipped, saying how much came before it. */
+export function lastReplyTail(text: string) {
+  return tail(text.trim(), ASSISTANT_TAIL_CHARS);
+}
+
 export type ChildCheckout =
   | { kind: "shared"; repository: string; branch: string }
   | { kind: "isolated"; repository: string; branch: string; ref: string }
