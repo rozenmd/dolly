@@ -5321,8 +5321,13 @@ export class Agent extends DurableObject<Env> {
 
       if ("error" in answer) return answer;
 
-      if (answer.status.state === "running")
-        await this.registerHomedWaiter(target, this.addressOf(caller), deadlineAt);
+      // The target's own bound is the one refusal a registration can produce, and the session is
+      // told it here rather than waiting on a wake that will never come.
+      if (answer.status.state === "running") {
+        const refused = await this.registerHomedWaiter(target, this.addressOf(caller), deadlineAt);
+
+        if (refused !== undefined) return refused;
+      }
 
       return { homed: target, status: answer.status };
     }

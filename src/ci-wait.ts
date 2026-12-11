@@ -424,9 +424,16 @@ const iso = (at: number) => new Date(at).toISOString();
 
 const short = (sha: string) => sha.slice(0, 7);
 
-export function describeTarget(target: CiTarget | SessionTarget) {
+/**
+ * What a wait watches, for the tool's answer. `immediate` names the session an idle registration
+ * woke at once for: it is no longer watched, so the target carries no id for it, and the wait is
+ * still the wait on that session (a remote child or a homed target, as it was registered).
+ */
+export function describeTarget(target: CiTarget | SessionTarget, immediate?: string) {
   if (target.kind === "session_turn") {
     const ids = watchedIds(target);
+
+    if (ids.length === 0 && immediate !== undefined) return `session ${immediate}'s turn`;
 
     return ids.length > 1
       ? `the first turn to end among sessions ${target.children ? sessionList(ids) : ids.join(", ")}`
@@ -2716,9 +2723,17 @@ export class CiWaiter {
     const idleHomed: string[] = [];
 
     for (const watched of homed) {
+      // Registered and running: watched like a remote child, and its stop wakes this wait.
+      if (watched.status.state === "running") {
+        homedBusy.push(watched.id);
+
+        continue;
+      }
+
+      // Already ended: named with the idle ones, or — the one explicit session_id — read once in
+      // full and woken at once, exactly as an idle session here is.
       if (several) {
-        if (watched.status.state === "running") homedBusy.push(watched.id);
-        else idleHomed.push(watched.id);
+        idleHomed.push(watched.id);
 
         continue;
       }
@@ -2869,7 +2884,7 @@ export class CiWaiter {
 
     return {
       id: String(registered.taskId),
-      waiting_on: describeTarget(sessionTarget),
+      waiting_on: describeTarget(sessionTarget, immediate?.child),
       now:
         registered.working && !woken
           ? `when ${count > 1 ? `the first of ${count} sessions` : `session ${named_[0]}`} finishes its turn (timeout ${iso(now + minutes * MINUTE)})`

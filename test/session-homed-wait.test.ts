@@ -1,0 +1,733 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { mockFetch } from "./titles";
+import { sessionObjectNameOf } from "./session-id";
+import { mintObjectSessionId } from "../src/session-id";
+import { GitHubThreads } from "../src/github-inbox";
+import { Agent } from "../src/agent";
+
+/**
+ * `wait_for` kind `session_turn` for a session in an object of its own (`session-<16-char id>`), for
+ * every caller/target pair this step covers.
+ *
+ * Who may wait on whom is exactly who may read the target's status (`task_status`): the wait is
+ * resolved and authorised by `owner`'s own records, through the same decision `statusFrom` and
+ * `statusInHomedObject` make, so there is no second rule. What this file pins, with both sessions
+ * hosted in `owner` where main allowed it:
+ *
+ * | waiter                     | target in its own object            | result                     |
+ * | -------------------------- | ----------------------------------- | -------------------------- |
+ * | a session in `owner`       | a session it may read (web-rooted)  | waits, wakes on its stop   |
+ * | a session in its own object | a session it may read (web-rooted) | waits through `waitFrom`   |
+ * | either                     | its own child (existing path)       | unchanged (`remote`)       |
+ * | either                     | a session it may not read           | `task_status`'s refusal    |
+ * | either                     | itself                              | refused, before any read   |
+ * | a session in `owner`       | a session `owner` hosts             | reads it here (unchanged)  |
+ * | a session in its own object | a session `owner` hosts              | `task_status`'s refusal    |
+ *
+ * The last two rows are `owner`'s own rule, not this step's: a target `owner` hosts is a
+ * conversation there, and a session object cannot read one, so it cannot wait on one either — the
+ * same answer `task_status` gives (`No task/session with id …`). Supporting that pairing needs a
+ * new read direction for a conversation `owner` hosts, which is a change to who may read whom and
+ * therefore a separate decision, not something this file's implementation may assume.
+ *
+ * The registration lives in the WAITED-ON session's own object (`waiters`, one key) and nowhere
+ * else: its stop push carries the waiters to `owner`, which forwards the existing wake to each
+ * waiter's home and stores nothing. A lost wake is therefore only a delay: the waiter's own task
+ * naps and re-reads the target through the same decision (`HOMED_CHECK_FIRST_MS` and after).
+ *
+ * Real Durable Objects, real storage and real RPC throughout; the model is the suite's fake.
+ */
+
+/** What every seeded credential carries: a JWT with an account id and a far-future expiry. */
+const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** An OpenAI catalogue model, so a session started here is one this build knows. */
+const MODEL = "gpt-6-luna";
+
+/** The sentence a finished `session_turn` wait arrives as, as both wait paths write it. */
+const WAKE = "[Session wait ";
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** The object that hosts a session: its home, named by the public id `owner` minted. */
+const home = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+/** One value in one object's key-value storage. */
+function stored<T>(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/** The keys one object's own storage holds. */
+function keys(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
+    ...(await state.storage.list()).keys(),
+  ]);
+}
+
+/** A Codex Responses SSE stream answering `text`, so a held turn ends cleanly. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_homed_wait",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_homed_wait", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_homed_wait",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/** A session the web app starts while the `web` switch is off: `owner` hosts it. */
+async function webSessionInOwner(workspace?: { repository: string }) {
+  await owner().setSessionObjects(false);
+
+  const created = await owner().createSession(workspace === undefined ? {} : { workspace });
+
+  if (!("id" in created)) throw new Error(`owner refused the start: ${JSON.stringify(created)}`);
+
+  const conversation = await stored<ConversationId>("owner", `session:${created.id}`);
+
+  if (conversation === undefined) throw new Error(`owner hosts no session ${created.id}`);
+
+  return { publicId: created.id, conversation };
+}
+
+/** A web session `owner` creates in an object of its own, through the one web creation path. */
+async function webSessionInObject(workspace?: { repository: string }) {
+  await owner().setSessionObjects(false, undefined, { web: true });
+
+  const input = { model: MODEL, requestId: crypto.randomUUID() };
+
+  const created = await owner().createWebSession(
+    workspace === undefined ? input : { ...input, workspace },
+  );
+
+  if ("error" in created) throw new Error(`the web creation was refused: ${created.error}`);
+
+  return created.publicId;
+}
+
+/** A worker `owner` spawned into its own object from `parentPublicId`, behind the setting. */
+async function workerInObject(
+  parentPublicId: string,
+  request: { mode?: "ask" | "code" | "scratch" } = {},
+) {
+  await owner().setSessionObjects(true);
+
+  const spawned = await owner().spawnChild(parentPublicId, {
+    content: "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+    ...(request.mode !== undefined && { mode: request.mode }),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return spawned.id;
+}
+
+/** The conversation a session object adopted: the id its own transcripts are keyed by. */
+function adoptedConversation(publicId: string) {
+  return runInDurableObject(home(publicId), (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error(`${publicId} adopted no conversation`);
+
+    return adopted.conversation;
+  });
+}
+
+/** A session's state from its own object: the cheap read the waits themselves make. */
+const stateOf = (publicId: string) =>
+  home(publicId)
+    .status(1, true)
+    .then((status) => status.state)
+    .catch(() => "unreadable");
+
+/** How many times a session's transcript carries `needle`. */
+async function occurrences(name: string, id: string, needle: string) {
+  const text = JSON.stringify(
+    await runInDurableObject(env.AGENT.getByName(name), (agent) => agent.transcript(id)),
+  );
+
+  return text.split(needle).length - 1;
+}
+
+/** `ciWaiter.waitFor`, the call `wait_for`'s execute makes, in the object hosting the waiter. */
+function waitIn(
+  name: string,
+  caller: ConversationId,
+  input: { session_id?: string; session_ids?: string[]; timeout_minutes?: number },
+) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    agent["ciWaiter"].waitFor(
+      caller,
+      { kind: "session_turn" as const, ...input },
+      BACKGROUND_CONTEXT,
+    ),
+  );
+}
+
+/** Main's refusal for a name neither the caller's records nor `owner`'s place. */
+const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
+
+/** Main's refusal for a session that exists but this caller may not read. */
+const notReachable = (id: string) => `\`${id}\` is not a task this session spawned or its parent.`;
+
+/** The sentence a session waiting on itself is refused with, on every path. */
+const selfWait = "A session can't wait for its own turn to end";
+
+/** `owner`'s key-value calls, from here until the spies are restored. */
+function countStorage(name = "owner") {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+}
+
+/** The keys one `get` call read: the batched array of keys, or the single key. */
+function getKeys(call: readonly unknown[]): string[] {
+  const [first] = call;
+
+  return Array.isArray(first) ? first.map(String) : [String(first)];
+}
+
+/**
+ * A held model call: every request the fake provider answers waits for `release`, so a session's
+ * turn runs (and its object says so) until this test lets it finish.
+ */
+function holdTurns(text: string) {
+  let release!: () => void;
+
+  const holding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  mockFetch(async () => {
+    await holding;
+
+    return answer(text);
+  });
+
+  return release;
+}
+
+/** Start a turn in a session hosted in an object of its own, and wait until its object says so. */
+async function startTurn(publicId: string) {
+  expect(await home(publicId).deliver({ requestId: crypto.randomUUID(), content: "Work" })).toEqual(
+    {
+      ok: true,
+    },
+  );
+
+  await expect.poll(() => stateOf(publicId), { timeout: 30_000 }).toBe("running");
+}
+
+beforeEach(async () => {
+  await reset();
+
+  // The owner is the only object with a credential: a session object reaches it through
+  // OwnerServices, never by keeping a copy.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access: ACCESS,
+      refresh: "test-refresh",
+      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await abortAllDurableObjects();
+});
+
+it("wakes a wait owner holds on a session in its own object, and stores it there", async () => {
+  const release = holdTurns("The target finished its turn");
+
+  const waiter = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  await startTurn(target);
+
+  const waited = await waitIn("owner", waiter.conversation, { session_id: target });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  expect(waited.waiting_on).toContain(target);
+  expect(waited.now).toContain("finishes its turn");
+
+  // The registration is the TARGET's own storage, named by the waiter's address in `owner`, and
+  // `owner` records nothing of it: no such key, no record, exactly one write (the target's).
+  expect(await stored(sessionObjectNameOf(target), "waiters")).toEqual({
+    [String(waiter.conversation)]: expect.any(Number),
+  });
+  expect(await keys("owner")).not.toContain("waiters");
+  expect(await keys(sessionObjectNameOf(target))).toContain("waiters");
+
+  release();
+
+  await expect.poll(() => occurrences("owner", waiter.publicId, WAKE), { timeout: 30_000 }).toBe(1);
+
+  const transcript = JSON.stringify(await owner().transcript(waiter.publicId));
+
+  expect(transcript).toContain(target);
+  expect(transcript).toContain("The target finished its turn");
+
+  // The hand-off confirmed, the target forgets the waiter it woke.
+  await expect
+    .poll(async () => await stored(sessionObjectNameOf(target), "waiters"), { timeout: 10_000 })
+    .toEqual({});
+}, 90_000);
+
+it("wakes a wait a session in its own object holds, through owner's records", async () => {
+  const release = holdTurns("The other object's turn ended");
+
+  const waiter = await webSessionInObject();
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(waiter);
+
+  await startTurn(target);
+
+  const asked = vi.spyOn(Agent.prototype, "waitFrom");
+
+  const waited = await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: target });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  // The decision is `owner`'s, taken with the waiter's own stored identity — never the id the
+  // session asked about — and the registration is written in the target's object, not here.
+  expect(asked).toHaveBeenCalledWith(waiter, target, expect.any(Number), false, true);
+  expect(await stored(sessionObjectNameOf(target), "waiters")).toEqual({
+    [waiter]: expect.any(Number),
+  });
+  expect(await keys(sessionObjectNameOf(waiter))).not.toContain("waiters");
+
+  release();
+
+  await expect
+    .poll(() => occurrences(sessionObjectNameOf(waiter), waiter, WAKE), { timeout: 30_000 })
+    .toBe(1);
+
+  expect(JSON.stringify(await home(waiter).transcript(waiter))).toContain(
+    "The other object's turn ended",
+  );
+}, 90_000);
+
+it("wakes a wait on an already idle target at once, and names idle ones when several are watched", async () => {
+  mockFetch(async () => answer("Nothing left to do"));
+
+  const waiter = await webSessionInOwner();
+  const idle = await webSessionInObject();
+
+  await expect.poll(() => stateOf(idle), { timeout: 30_000 }).toBe("idle");
+
+  const atOnce = await waitIn("owner", waiter.conversation, { session_id: idle });
+
+  if (!("id" in atOnce)) throw new Error(`wait refused: ${JSON.stringify(atOnce)}`);
+
+  expect(atOnce.now).toContain("right away");
+
+  await expect.poll(() => occurrences("owner", waiter.publicId, WAKE), { timeout: 20_000 }).toBe(1);
+
+  // Several named: an idle one is listed and not watched, the running one is waited on.
+  const release = holdTurns("The running one stopped");
+  const running = await webSessionInObject();
+  const second = await webSessionInOwner();
+
+  await startTurn(running);
+
+  const several = await waitIn("owner", second.conversation, {
+    session_ids: [idle, running],
+  });
+
+  if (!("id" in several)) throw new Error(`wait refused: ${JSON.stringify(several)}`);
+
+  expect(several.idle).toEqual([idle]);
+  expect(several.waiting_on).toContain(running);
+
+  release();
+
+  await expect.poll(() => occurrences("owner", second.publicId, WAKE), { timeout: 30_000 }).toBe(1);
+}, 120_000);
+
+it("times a wait on a target in its own object out, in the wake the timeout always writes", async () => {
+  // Never released: the target's turn is still running when the wait runs out of time.
+  holdTurns("Never arrives");
+
+  const waiter = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  await startTurn(target);
+
+  const waited = await waitIn("owner", waiter.conversation, {
+    session_id: target,
+    // A fraction of a minute: the same path the tool's `timeout_minutes` takes.
+    timeout_minutes: 0.02,
+  });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  await expect.poll(() => occurrences("owner", waiter.publicId, WAKE), { timeout: 20_000 }).toBe(1);
+
+  expect(JSON.stringify(await owner().transcript(waiter.publicId))).toContain(
+    "still running when the wait timed out",
+  );
+}, 90_000);
+
+it("completes a wait whose wake never arrived from its own re-check", async () => {
+  const release = holdTurns("Finished while nobody was listening");
+
+  const waiter = await webSessionInObject();
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(waiter);
+
+  await startTurn(target);
+
+  const waited = await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: target });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  // An `owner` one deploy behind relays no wake to this object (it has no such method at all), so
+  // the push is resent until it gives up and the target keeps its registrations: the nap the wait
+  // took is what completes it.
+  vi.spyOn(Agent.prototype, "waitedTurnEnded").mockRejectedValue(
+    new Error('The RPC receiver does not implement the method "waitedTurnEnded".'),
+  );
+
+  release();
+
+  await expect
+    .poll(() => occurrences(sessionObjectNameOf(waiter), waiter, WAKE), { timeout: 60_000 })
+    .toBe(1);
+
+  const transcript = JSON.stringify(await home(waiter).transcript(waiter));
+
+  expect(transcript).toContain("Finished while nobody was listening");
+  expect(transcript).toContain("idle");
+}, 120_000);
+
+it("refuses a self-wait, a stranger and a read-only caller exactly as task_status does", async () => {
+  const target = await webSessionInObject();
+
+  // A worker under a GitHub-rooted session: its root is not the web app, so it may only reach its
+  // own family, and this target is outside it.
+  const rooted = await webSessionInOwner({ repository: "octo/app" });
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(GitHubThreads)).threads["octo/app#9"] = {
+        id: rooted.conversation,
+        events: {},
+      };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const stranger = await workerInObject(rooted.publicId);
+  const conversation = await adoptedConversation(stranger);
+
+  const refused = await waitIn(sessionObjectNameOf(stranger), conversation, { session_id: target });
+
+  expect(refused).toEqual({ error: notReachable(target) });
+
+  // Reading it is refused in the same words, which is the rule this wait rides on.
+  expect(
+    await runInDurableObject(home(stranger), (agent) =>
+      Effect.runPromise(agent["coordination"].status(conversation, target)),
+    ),
+  ).toEqual({ ok: false, error: notReachable(target) });
+
+  // It may wait on its own parent, which is the family edge main allows before any veto.
+  const parent = await webSessionInObject({ repository: "octo/app" });
+
+  const spawned = await runInDurableObject(home(parent), (agent) =>
+    agent["spawnChild"](parent, {
+      content: "Read only, please",
+      requestId: crypto.randomUUID(),
+      mode: "ask",
+    }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  const child = spawned.id;
+  const childConversation = await adoptedConversation(child);
+
+  expect(
+    await runInDurableObject(home(child), (agent) => agent["isReadOnly"](childConversation)),
+  ).toBe(true);
+
+  const allowed = await waitIn(sessionObjectNameOf(child), childConversation, {
+    session_id: parent,
+  });
+
+  if (!("id" in allowed)) throw new Error(`wait refused: ${JSON.stringify(allowed)}`);
+
+  expect(allowed.waiting_on).toContain(parent);
+
+  // ... and every stranger is refused for it, as a read is.
+  expect(
+    await waitIn(sessionObjectNameOf(child), childConversation, { session_id: target }),
+  ).toEqual({ error: notReachable(target) });
+
+  // A session naming itself is refused, in main's sentence, before anything is read.
+  expect(
+    await waitIn(sessionObjectNameOf(stranger), conversation, { session_id: stranger }),
+  ).toEqual({ error: selfWait });
+  // A session `owner` hosts keeps main's wording for its own id: `reach`'s widest leg never
+  // answers a caller itself, so the refusal is the one `task_status` gives, byte for byte.
+  const hosted = await webSessionInOwner();
+
+  expect(await waitIn("owner", hosted.conversation, { session_id: hosted.publicId })).toEqual({
+    error: notReachable(hosted.publicId),
+  });
+
+  // An id nothing places is main's unknown-session sentence.
+  const unknown = mintObjectSessionId();
+
+  expect(
+    await waitIn(sessionObjectNameOf(stranger), conversation, { session_id: unknown }),
+  ).toEqual({ error: unknownSession(unknown) });
+}, 150_000);
+
+it("refuses a wait on a session owner hosts from a session in its own object, as task_status does", async () => {
+  mockFetch(async () => answer("Nothing to do"));
+
+  const hosted = await webSessionInOwner();
+  const waiter = await webSessionInObject();
+  const conversation = await adoptedConversation(waiter);
+
+  // A target `owner` hosts is a conversation there. Reading one on a session object's behalf is a
+  // path this build does not have, so the wait is refused exactly where the read is.
+  expect(
+    await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: hosted.publicId }),
+  ).toEqual({ error: unknownSession(hosted.publicId) });
+
+  expect(
+    await runInDurableObject(home(waiter), (agent) =>
+      Effect.runPromise(agent["coordination"].status(conversation, hosted.publicId)),
+    ),
+  ).toEqual({ ok: false, error: unknownSession(hosted.publicId) });
+}, 90_000);
+
+it("refuses a registration past the target's bound, and prunes expired waiters on the write", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const waiter = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  // A registration is only written while the target runs, so the bound is reached there.
+  const release = holdTurns("Noted");
+
+  await startTurn(target);
+
+  // A target whose list is full of live waiters refuses a new one, in the waiter's own result.
+  const live = Object.fromEntries(
+    Array.from({ length: 32 }, (_, index) => [`waiter-${index}`, Date.now() + 600_000]),
+  );
+
+  await runInDurableObject(home(target), (_, state) => state.storage.put("waiters", live));
+
+  const refused = await waitIn("owner", waiter.conversation, {
+    session_id: target,
+    timeout_minutes: 5,
+  });
+
+  expect(refused).toEqual({
+    error:
+      "Too many sessions are waiting on this one right now (32); try again once some of their turns have ended.",
+  });
+  expect(await stored(sessionObjectNameOf(target), "waiters")).toEqual(live);
+
+  // Expired entries are not waiters: they are dropped by the write that adds one, so the bound
+  // counts the waits that are still running.
+  const expired = Object.fromEntries(
+    Array.from({ length: 32 }, (_, index) => [`finished-${index}`, Date.now() - 1_000]),
+  );
+
+  await runInDurableObject(home(target), (_, state) => state.storage.put("waiters", expired));
+
+  const accepted = await waitIn("owner", waiter.conversation, {
+    session_id: target,
+    timeout_minutes: 5,
+  });
+
+  if (!("id" in accepted)) throw new Error(`wait refused: ${JSON.stringify(accepted)}`);
+
+  expect(await stored(sessionObjectNameOf(target), "waiters")).toEqual({
+    [String(waiter.conversation)]: expect.any(Number),
+  });
+
+  // The wait was installed above its deadline test, so let the target's turn end.
+  release();
+}, 120_000);
+
+it("wakes a wait on a session that is archived while it waits", async () => {
+  const release = holdTurns("Finished, archived or not");
+
+  const waiter = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  await startTurn(target);
+
+  const waited = await waitIn("owner", waiter.conversation, { session_id: target });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  // Archiving the target changes no turn and no registration: it is a sidebar state, and the wait
+  // the target itself holds still wakes.
+  expect(await home(target).archiveSession(target, true)).toEqual({ archived: true });
+
+  release();
+
+  await expect.poll(() => occurrences("owner", waiter.publicId, WAKE), { timeout: 30_000 }).toBe(1);
+
+  expect(JSON.stringify(await owner().transcript(waiter.publicId))).toContain(
+    "Finished, archived or not",
+  );
+}, 90_000);
+
+it("refuses cleanly against an owner and a target one deploy behind", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const waiter = await webSessionInObject();
+  const conversation = await adoptedConversation(waiter);
+  const target = await webSessionInObject();
+
+  // An `owner` one deploy behind has no `waitFrom`: the RPC rejects, and the tool answers
+  // `reach`'s refusal rather than failing.
+  vi.spyOn(Agent.prototype, "waitFrom").mockRejectedValueOnce(
+    new Error('The RPC receiver does not implement the method "waitFrom".'),
+  );
+
+  expect(await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: target })).toEqual({
+    error: unknownSession(target),
+  });
+
+  // An `owner` ahead of this build: an answer shaped in a way this one does not know is a refusal,
+  // never a thrown tool call.
+  // SAFETY: the point of this mock is an answer this build's type does not describe.
+  vi.spyOn(Agent.prototype, "waitFrom").mockResolvedValueOnce({ future: "shape" } as never);
+
+  expect(await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: target })).toEqual({
+    error: unknownSession(target),
+  });
+
+  // A target object one deploy behind has no `registerWaiter`: nothing is registered, and the
+  // wait its own object took is what completes it (the re-check, one nap later).
+  const release = holdTurns("Finished without a registration");
+
+  const held = await webSessionInObject();
+
+  await startTurn(held);
+  vi.spyOn(Agent.prototype, "registerWaiter").mockRejectedValueOnce(
+    new Error('The RPC receiver does not implement the method "registerWaiter".'),
+  );
+
+  const waited = await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: held });
+
+  if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
+
+  expect(await stored(sessionObjectNameOf(held), "waiters")).toBeUndefined();
+
+  release();
+
+  await expect
+    .poll(() => occurrences(sessionObjectNameOf(waiter), waiter, WAKE), { timeout: 60_000 })
+    .toBe(1);
+
+  expect(JSON.stringify(await home(waiter).transcript(waiter))).toContain(
+    "Finished without a registration",
+  );
+}, 150_000);
+
+it("adds no read, no write and no call on any path when nothing is homed", async () => {
+  mockFetch(async () => answer("Noted"));
+
+  const waiter = await webSessionInOwner();
+  const unknown = mintObjectSessionId();
+
+  // The premise: no session object was ever created here, so `homes:any` was never written — the
+  // deployed state, with the setting off.
+  expect(await stored("owner", "homes:any")).toBeUndefined();
+
+  const asked = vi.spyOn(Agent.prototype, "waitFrom");
+  const registered = vi.spyOn(Agent.prototype, "registerWaiter");
+  const spies = await countStorage();
+
+  // The documents the harness reads are watched too: `wait_for` reads the session index, the
+  // children document and the live tasks on its own path, and this step adds none of them.
+  const documents = await runInDurableObject(owner(), (agent) =>
+    vi.spyOn(agent["harness"], "snapshot"),
+  );
+
+  expect(await waitIn("owner", waiter.conversation, { session_id: unknown })).toEqual({
+    error: unknownSession(unknown),
+  });
+
+  expect(asked).not.toHaveBeenCalled();
+  expect(registered).not.toHaveBeenCalled();
+  // No key of the new registration was read or written here, on any path.
+  expect(spies.get.mock.calls.flatMap(getKeys)).not.toContain("waiters");
+  expect(spies.put.mock.calls.flatMap((call) => [String(call[0])])).not.toContain("waiters");
+  expect(spies.delete.mock.calls.flatMap((call) => [String(call[0])])).not.toContain("waiters");
+  expect(spies.put).not.toHaveBeenCalled();
+  expect(documents.mock.calls.map((call) => call[0])).not.toContain(undefined);
+
+  // The same inside a session object, for an id that cannot name one of its own: no RPC to
+  // `owner` either, because the shape gate answers in memory first.
+  const hosted = await webSessionInObject();
+  const conversation = await adoptedConversation(hosted);
+  const localAsked = vi.spyOn(Agent.prototype, "waitFrom");
+
+  expect(
+    await waitIn(sessionObjectNameOf(hosted), conversation, { session_id: "not-a-session" }),
+  ).toEqual({ error: unknownSession("not-a-session") });
+  expect(localAsked).not.toHaveBeenCalled();
+
+  // A stop push from a session in its own object that names no waiters (the shape every build
+  // before this one sent) reads no `waiters` key in `owner` and writes none: `owner` acts on the
+  // field it was handed and nothing else.
+  const pushedFacts = await countStorage();
+  const parent = await webSessionInOwner();
+  const worker = await workerInObject(parent.publicId);
+
+  await expect.poll(() => stateOf(worker), { timeout: 30_000 }).toBe("idle");
+
+  expect(await stored(sessionObjectNameOf(worker), "waiters")).toBeUndefined();
+  expect(pushedFacts.get.mock.calls.flatMap(getKeys)).not.toContain("waiters");
+}, 150_000);
