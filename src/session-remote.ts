@@ -65,8 +65,9 @@ const StoredKindSwitch = Schema.optional(Schema.Unknown);
 const PutKindSwitch = Schema.optional(Schema.Boolean);
 
 /**
- * The value `settings:session-objects` stores. `web`, `orchestrator` and `chief` are the per-kind
- * switches (`SessionObjectSwitchKind`): independent of `enabled`, which stays the worker switch.
+ * The value `settings:session-objects` stores. `web`, `orchestrator`, `chief` and `automation` are
+ * the per-kind switches (`SessionObjectSwitchKind`): independent of `enabled`, which stays the
+ * worker switch.
  */
 const StoredSessionObjectsSetting = Schema.Struct({
   enabled: Schema.Boolean,
@@ -74,6 +75,7 @@ const StoredSessionObjectsSetting = Schema.Struct({
   web: StoredKindSwitch,
   orchestrator: StoredKindSwitch,
   chief: StoredKindSwitch,
+  automation: StoredKindSwitch,
 });
 
 /**
@@ -86,6 +88,7 @@ export const SessionObjectsSettingBody = Schema.Struct({
   web: PutKindSwitch,
   orchestrator: PutKindSwitch,
   chief: PutKindSwitch,
+  automation: PutKindSwitch,
 });
 
 /**
@@ -102,12 +105,13 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 /**
  * A switch on the setting, one per kind of session it can send to its own object besides a spawned
  * worker: `web` is a session the owner starts from the web app that is not an orchestrator,
- * `orchestrator` is a session started as an orchestrator, and `chief` is the chief of staff, whose
- * record then names its session alone (chief.ts). Each is a separate switch, off unless stored as
- * true. Deliberately not `SessionObjectKind`, which `agent.ts` uses for the directory record's
- * object-hosted kind: that is what a session is, this is a switch about what to create.
+ * `orchestrator` is a session started as an orchestrator, `chief` is the chief of staff, whose
+ * record then names its session alone (chief.ts), and `automation` is a run of an automation
+ * (automations.ts). Each is a separate switch, off unless stored as true. Deliberately not
+ * `SessionObjectKind`, which `agent.ts` uses for the directory record's object-hosted kind: that is
+ * what a session is, this is a switch about what to create.
  */
-export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief";
+export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automation";
 
 /**
  * The stored `settings:session-objects` setting.
@@ -116,12 +120,16 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief";
  * the parent sessions it names, and an empty list allows none. A setting stored before the list
  * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
  *
- * `web`, `orchestrator` and `chief` are the per-kind switches and mean exactly what
+ * `web`, `orchestrator`, `chief` and `automation` are the per-kind switches and mean exactly what
  * `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch) and of each
  * other, so a stored `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators
  * start in their own object, workers do not. Absent (or false) is off. A setting stored before they
  * existed has none of them, so each reads as off. A stored switch of any other type is off too, and
  * never affects `enabled` or `parents`.
+ *
+ * `chief` and `automation` are read by nothing yet: this value is the vocabulary a later change
+ * creates a chief in an object of its own and an automation run behind, and until it does, a stored
+ * `chief: true` or `automation: true` moves no start anywhere.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
@@ -130,8 +138,24 @@ export type SessionObjectsSetting = {
   web?: boolean;
   /** A session started as an orchestrator. */
   orchestrator?: boolean;
-  /** The chief of staff. */
+  /**
+   * The chief of staff: read by nothing yet, like `automation` below.
+   *
+   * A write of it can land in the window a deploy overlaps, exactly as `automation`'s note below
+   * says, and nothing reads it yet: the change that does read it must not rely on a write made in
+   * that window.
+   */
   chief?: boolean;
+  /**
+   * A run of an automation: the one switch no start reads yet.
+   *
+   * A write of it can land in the window a deploy overlaps: a PUT handled by this build can reach an
+   * `owner` still on the previous build, whose decode does not know the field — it stores the setting
+   * without `automation` and answers 200 with what it stored, so the switch can be absent although the
+   * PUT asked for it. Nothing reads it yet, so no behaviour differs; the change that does read it must
+   * not rely on a write made in that window.
+   */
+  automation?: boolean;
 };
 
 /**
@@ -179,6 +203,9 @@ export async function storedSessionObjects(
       orchestrator: decoded.value.orchestrator === true,
     }),
     ...(decoded.value.chief !== undefined && { chief: decoded.value.chief === true }),
+    ...(decoded.value.automation !== undefined && {
+      automation: decoded.value.automation === true,
+    }),
   };
 }
 
