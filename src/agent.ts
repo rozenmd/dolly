@@ -6984,6 +6984,18 @@ export class Agent extends DurableObject<Env> {
    * is too. `owner` asks the object that hosts the run, because the answer is what the run started
    * with — never what the automation's definition says now. Undefined when this object hosts no run.
    */
+  /**
+   * Whether this session's own record says `owner` committed it (`begun`, written by the publication
+   * step): `owner` asks before it settles a creation it could not finish, so a run whose first prompt
+   * was admitted is published and kept rather than released and started again. Answers from the
+   * adoption record this object already holds; no write.
+   */
+  async sessionBegun(): Promise<boolean> {
+    this.sessionOnly();
+
+    return this.adopted?.begun === true;
+  }
+
   async automationRunServers(): Promise<readonly string[] | undefined> {
     this.sessionOnly();
 
@@ -10041,10 +10053,9 @@ export class Agent extends DurableObject<Env> {
    * never a descendant's: a worker spawned by a run takes the run's copy, exactly as a worker of a
    * run `owner` hosts is scoped from its parent's `AutomationRunDoc`.
    *
-   * The intersection is the rule that keeps an edit from widening a live run: adding a server to the
-   * automation grants it to the next run, not to one already working through a body (nor to the
-   * children it spawns). Removing one narrows the run at its next borrow, as it does for a run
-   * `owner` hosts. An automation that is gone allows none.
+   * The copy is the whole answer, as it is for a run `owner` hosts: the start writes the list once
+   * and nothing narrows or widens it later, so an edit to the automation neither adds a server to a
+   * live run nor takes one away — it decides the next run. An automation that is gone allows none.
    *
    * A run whose object cannot answer — an object still on a previous build, or an RPC fault — gets
    * **no** borrowed servers for that call rather than the definition: the definition may hold a
@@ -10063,9 +10074,20 @@ export class Agent extends DurableObject<Env> {
 
     if (admitted === undefined) return false;
 
-    const allow = automation.mcpServers.filter((server) => admitted.includes(server));
+    return admitted.length ? { allow: [...admitted] } : false;
+  }
 
-    return allow.length ? { allow } : false;
+  /**
+   * Whether the session behind `publicId` records that `owner` committed it, or undefined when its
+   * object cannot say (a previous build without the answer, an RPC fault). An unknown is never read
+   * as "not begun": nothing is released on it.
+   */
+  private async runSessionBegun(publicId: PublicSessionId): Promise<boolean | undefined> {
+    try {
+      return await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun();
+    } catch {
+      return undefined;
+    }
   }
 
   /** The servers the run's own object recorded at its begin, or undefined when it cannot answer. */
@@ -10181,9 +10203,7 @@ export class Agent extends DurableObject<Env> {
    * Undefined for an id that is not a public id, an object `owner` did not create, or a parent that
    * is gone: every caller refuses on that rather than defaulting to anything.
    */
-  private async hostedFrom(
-    publicId: string,
-  ): Promise<
+  private async hostedFrom(publicId: string): Promise<
     | { parent: ConversationId; origin?: SessionOrigin }
     /** `root` names the session `owner` created itself that the chain ends at, when it has one. */
     | { origin: SessionOrigin; root?: PublicSessionId }
@@ -16459,9 +16479,45 @@ export class Agent extends DurableObject<Env> {
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
       start: (request) => this.startAutomationRun(request),
       marker: (automationId, runKey) => this.runMarker(automationId, runKey),
-      abandon: (automationId, runKey) => this.abandonRunMarker(automationId, runKey),
+      abandon: (automationId, runKey) => this.releaseRun(automationId, runKey),
       live: (publicId) => this.objectRunLive(publicId),
     };
+  }
+
+  /**
+   * What to do with a creation `owner` could not finish, decided from the run's own object: a
+   * creation whose session recorded that `owner` committed it (`begun`) admitted its first prompt, so
+   * it is published and kept — releasing its id would run that prompt a second time. One that never
+   * began is released as before. An object that cannot answer (a previous build, an RPC fault) is
+   * left exactly as it is, marker and all, for the next pass to decide: nothing is ever released on
+   * an unknown.
+   */
+  private async releaseRun(
+    automationId: string,
+    runKey: string,
+  ): Promise<"released" | "kept" | "unknown"> {
+    const publicId = await this.runMarker(automationId, runKey);
+
+    if (publicId === undefined) {
+      await this.abandonRunMarker(automationId, runKey);
+
+      return "released";
+    }
+
+    const begun = await this.runSessionBegun(publicId);
+
+    if (begun === undefined) return "unknown";
+
+    if (begun) {
+      await this.publishRemote(publicId);
+      await this.abandonRunMarker(automationId, runKey);
+
+      return "kept";
+    }
+
+    await this.abandonRunMarker(automationId, runKey);
+
+    return "released";
   }
 
   /** The automation's document, or undefined when it is gone: a read that cannot fail a caller. */
@@ -16850,6 +16906,24 @@ export class Agent extends DurableObject<Env> {
     publicId: string,
     error: string,
   ) {
+    const answered = parsePublicId(publicId);
+
+    if (answered === undefined) return;
+
+    // A creation whose session recorded that `owner` committed it admitted its first prompt: it is
+    // published and kept, and the marker goes, so a sender's retry is a duplicate and submits
+    // nothing. An object that cannot answer leaves the marker for the next pass and releases nothing.
+    const begun = await this.runSessionBegun(answered);
+
+    if (begun === undefined) return;
+
+    if (begun) {
+      await this.publishRemote(answered);
+      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+
+      return;
+    }
+
     const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
 
     if (!published) {

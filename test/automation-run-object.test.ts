@@ -759,7 +759,8 @@ it("borrows exactly its automation's MCP servers, as a run hosted in owner does"
   // The run's worker is scoped from the run, never from the wider definition.
   expect((await owner().ownerMcp(spawned.publicId)).scope).toEqual({ allow: ["linear"] });
 
-  // Removing one narrows the run at its next borrow, exactly as it does for a run `owner` hosts.
+  // Removing one does not take it away either: the copy the run was admitted with decides the run
+  // and its workers, and edits decide the next run — exactly as for a run `owner` hosts.
   expect(
     (
       await api(`/automations/${listed.id}`, "PUT", {
@@ -774,7 +775,7 @@ it("borrows exactly its automation's MCP servers, as a run hosted in owner does"
     ).status,
   ).toBe(200);
 
-  expect((await owner().ownerMcp(body.sessionId!)).scope).toBe(false);
+  expect((await owner().ownerMcp(body.sessionId!)).scope).toEqual({ allow: ["linear"] });
 }, 60_000);
 
 /**
@@ -1821,4 +1822,78 @@ it("leaves a run live when its creation's marker cannot be read", async () => {
 
   expect(busy.body).toEqual({ error: "This automation is already running" });
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+}, 60_000);
+
+it("keeps a delivery whose prompt was admitted, and answers its retry as a duplicate", async () => {
+  const requests = model(() => answer("Admitted once"));
+
+  await switchOn();
+
+  const created = await create({ name: "Begun", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  // The begin admitted the body; the publication did not happen.
+  const restore = await crashAt("after-begin");
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, '{"issue":"once"}', "delivery-begun"))?.status ??
+      0,
+  ).not.toBe(200);
+
+  await restoreCreator(restore);
+
+  const [admitted] = await runsOf(created.id);
+
+  // The turn may already have ended and settled the row from its own facts; what matters is that the
+  // id is the same one and the body was admitted once.
+  expect(admitted?.sessionId).toHaveLength(16);
+
+  // The sender's retry before the repair: a duplicate, and the body is not submitted again.
+  const retried = await deliver(created.id, secret, '{"issue":"once"}', "delivery-begun");
+
+  expect(retried).toEqual({ status: 200, sessionId: admitted?.sessionId });
+  expect(requests).toHaveLength(1);
+
+  expect(requests).toHaveLength(1);
+}, 90_000);
+
+it("releases nothing when the run's object cannot say whether its prompt was admitted", async () => {
+  model(() => answer("Cannot say"));
+
+  await switchOn();
+
+  const created = await create({ name: "Unknown", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const restore = await crashAt("after-begin");
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, '{"issue":"kept"}', "delivery-unknown"))
+      ?.status ?? 0,
+  ).not.toBe(200);
+
+  await restoreCreator(restore);
+
+  const [row] = await runsOf(created.id);
+
+  if (row?.sessionId === undefined) throw new Error("the run recorded no session");
+
+  // An object that cannot say whether the prompt was admitted (a previous build, an RPC fault): the
+  // repair releases nothing, settles nothing, and leaves the marker for the next pass.
+  await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(publicIdOf(row.sessionId))),
+    (agent) => {
+      agent["sessionBegun"] = async () => {
+        throw new Error("this object cannot say");
+      };
+    },
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ sessionId: row.sessionId });
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toHaveLength(1);
 }, 60_000);

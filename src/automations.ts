@@ -904,10 +904,12 @@ export type AutomationObjectRuns = {
   /** The public id the open marker of this run's creation names, or undefined when it has none. */
   marker: (automationId: string, runKey: string) => Promise<string | undefined>;
   /**
-   * Drop the open marker of this run's creation: the run's row was settled failed, so nothing may
-   * finish the session it was making. One delete, and only on that path.
+   * Give up on this run's creation, as far as its own object allows: `released` when the session
+   * never began and its row may be settled (its id released with it), `kept` when the session
+   * admitted its first prompt (it is published, the row and id stay, and the sender's retry is a
+   * duplicate), `unknown` when the object cannot say — and then nothing may be settled or released.
    */
-  abandon: (automationId: string, runKey: string) => Promise<void>;
+  abandon: (automationId: string, runKey: string) => Promise<"released" | "kept" | "unknown">;
   /**
    * Whether the session behind `publicId` is still running, or undefined when its object cannot be
    * asked. One status read, paid only for a run that may have outlived its row.
@@ -1547,8 +1549,11 @@ export class Automations {
    * this (a run created in an object of its own), so a deployment with it off makes no call here.
    */
   private async failed(id: string, key: string, trigger: Trigger, at: number, error: string) {
-    // The marker goes first: nothing may finish a creation whose run is already settled.
-    await this.host.objectRuns.abandon(id, key);
+    // The creation decides first, from the run's own object: one that admitted its first prompt is
+    // published and kept (settling it would run that prompt again), and one whose object cannot
+    // answer is left for the repair's next pass. Only a session that never began is settled, and its
+    // id released with it.
+    if ((await this.host.objectRuns.abandon(id, key)) !== "released") return;
 
     await this.host
       .harness()

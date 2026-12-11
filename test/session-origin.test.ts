@@ -568,6 +568,9 @@ it("walks a worker's ancestry through a parentless parent to the web origin", as
 
   expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](worker))).toEqual({
     origin: { kind: "web" },
+    // The session the walk ended at: a run's workers are scoped from *its* admitted copy, so the
+    // walk names the id it found as well as the origin.
+    root: parentless,
   });
 
   // Which is what the two callers ask for: every server, and other sessions' history readable —
