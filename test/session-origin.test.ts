@@ -531,3 +531,53 @@ it("keeps the directory record out of the creation put: only the first push writ
     createdAt: expect.any(Number),
   });
 });
+
+it("gives a web session owner created in its own object every server, with no record written by hand", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+      posthog: { type: "http", id: "posthog-1", url: "https://mcp.posthog.example/mcp" },
+    }),
+  );
+
+  // The switch the web creation is gated by, written the way the settings route writes it.
+  await owner().setSessionObjects(true, undefined, { web: true });
+
+  // The real creation path — the one `POST /api/sessions` reaches through `startSession` — with
+  // nothing here writing a `home:`, an origin record or a parent edge by hand.
+  const created = await owner().createWebSession({
+    model: MODEL,
+    workspace: { repository: "octo/app" },
+  });
+
+  if ("error" in created) throw new Error(`owner refused the web creation: ${created.error}`);
+
+  const id = created.publicId;
+
+  // What the creation really recorded: a home naming the session's own object, its web origin, no
+  // parent edge, and no conversation of its own here at all.
+  expect(await stored("owner", homeKey(id))).toBe(sessionObjectNameOf(id));
+  expect(await stored("owner", sessionOriginKey(id))).toMatchObject({ kind: "web" });
+  expect(await stored("owner", remoteParentKey(id))).toBeUndefined();
+  expect(await stored("owner", `session:${id}`)).toBeUndefined();
+
+  // The scope `owner` answers for it: every server Settings holds, and the copies themselves rather
+  // than names with nothing behind them. An id `owner` cannot place answers `false` (the tests
+  // above), so this is the unrestricted answer, from records the creation wrote.
+  const borrowed = await owner().ownerMcp(id);
+
+  expect(borrowed.scope).toEqual({});
+  expect(borrowed.servers).toEqual({
+    linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+    posthog: { type: "http", id: "posthog-1", url: "https://mcp.posthog.example/mcp" },
+  });
+
+  // And the origin walk behind it, read as `selfQueryFor` (the `dolly` tool) reads it: a web origin
+  // with no parent conversation, because the session has none here — not a default and not a guess.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toEqual({
+    origin: { kind: "web" },
+  });
+  expect(
+    await owner().selfQueryFor({ caller: id, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+}, 60_000);
