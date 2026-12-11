@@ -15,7 +15,12 @@ import type { TranscriptRole } from "./transcript-index";
  *
  * WHAT IS PUSHED. Every row of the local index becomes exactly one part, in (entry_id, seq) order,
  * so the k-th row after the cursor is the k-th part of the session's stream after the shard's
- * watermark: `seq` is the cursor's `pushed` + 1, + 2, and so on. Nothing is filtered out, which is
+ * watermark: `seq` is the cursor's `pushed` + 1, + 2, and so on. The local index is append-only and
+ * in that same order — the index pass only ever adds entries above its own watermark — so a part's
+ * session-wide number is also its ROW NUMBER in the index, counting from the first row: part 1 is
+ * the first row, part 500 the 500th. That is what lets a caller re-find any position an answer names
+ * with one offset read, and it is why nothing may ever be skipped: a skipped row would shift every
+ * later number. Nothing is filtered out, which is
  * what keeps the stream free of holes — a hole would hold the watermark back or, worse, let a later
  * part be dropped as already stored. The text is the text the local index wrote, which `entryParts`
  * already redacted with `owner`'s secret list as it indexed and then clipped; this module neither
@@ -45,6 +50,13 @@ import type { TranscriptRole } from "./transcript-index";
  * really is. That is why a push's answer settles the cursor ({@link feedSettled}) instead of the
  * count of parts sent: a cursor write lost to an eviction, a replayed push or a shard that was
  * already ahead all leave the object's own count short, and the shard's watermark is the truth.
+ *
+ * A watermark may also sit BEHIND the cursor, and then the cursor has to go back: a shard whose
+ * session row was forgotten (or whose storage was reset) holds nothing while this object's cursor
+ * says everything was sent, and a feed that only ever moved forward would retry the same refused
+ * push for the object's life. Because the numbering is the row numbering, the caller rewinds by
+ * reading the row the watermark names (an OFFSET read, not a scan into memory) and pushing from
+ * there, so the shard is refilled part for part.
  *
  * Nothing here calls anything: `Agent` (agent.ts) is the one caller, and only in a session object
  * whose adoption record names a shard. Nothing assigns a shard yet, so this feed pushes nothing in
@@ -108,6 +120,54 @@ export const FeedCursorSchema = Schema.Struct({
     seq: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   }),
   pushed: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+/**
+ * A push's answer, as this object reads it: the contract's `{watermark, stored}`, plus the optional
+ * refusal code a shard may answer an unacceptable push with instead of throwing (search-shard.ts
+ * allows an answer to gain fields, and the guard change lands this one). A decoded answer is the
+ * ONLY place a watermark is ever taken from: a thrown or rejected push carries no position this
+ * object acts on, whatever its text says, so free-form text can never move the cursor.
+ */
+export const FeedAnswerSchema = Schema.Struct({
+  watermark: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  stored: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  error: Schema.optional(Schema.String),
+});
+
+/** One decoded answer: where the shard says the session's stream is, and why it refused, if it did. */
+export type FeedAnswer = {
+  /** The highest part of this session's stream the shard says it holds. */
+  watermark: number;
+  /** Parts this push wrote; 0 for a repeat, a refusal or a push the shard is already past. */
+  stored: number;
+  /** A refusal code, when the shard answered instead of throwing. */
+  error?: string;
+};
+
+/**
+ * The key in the session object's own storage that records a feed this object gave up on: the
+ * position it stopped before and a reason code, and nothing else. It holds no transcript text and
+ * no secret, so it is safe to keep and to log; the next start of the object deletes it and tries
+ * once more.
+ */
+export const FEED_STUCK_KEY = "search-feed:stuck";
+
+/** What a feed that gave up recorded: where it stopped, why, and when. */
+export type FeedStuck = {
+  /** The session-wide part number the feed stopped in front of; the next push would carry it. */
+  pushed: number;
+  /** A short code for the refusal (`invalid-push`), never any of its text. */
+  reason: string;
+  /** When it gave up, in epoch milliseconds. */
+  at: number;
+};
+
+/** The shape a stored stuck marker is decoded as, at the storage boundary. */
+export const FeedStuckSchema = Schema.Struct({
+  pushed: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  reason: Schema.String.check(Schema.isMinLength(1)),
+  at: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 
 /** One push, the rows it carried, and where they leave the feed. */
