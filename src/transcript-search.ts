@@ -538,6 +538,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     // or one made private, is corrected without rewriting a row — and never when the push is
     // refused below.
     const names = sessionRepositories(push);
+
     const declaresMetadata =
       push.repositories !== undefined || push.repository !== undefined || push.public !== undefined;
 
@@ -848,11 +849,13 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     // Count what each hit costs once, so a full page is one pass, not one serialization per hit.
     let used = JSON.stringify(answer).length + 1;
+
     const kept: SearchHit[] = [];
     const echoed = new Map<string, SearchSessionMeta>();
 
     for (const hit of hits) {
       const repositories = sessions?.get(hit.session);
+
       const entry =
         sessions !== undefined && repositories !== undefined && !echoed.has(hit.session)
           ? { [hit.session]: { repositories } }

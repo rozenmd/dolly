@@ -677,7 +677,12 @@ async function feedMetadata(
   visibility: Readonly<Record<string, string>> | undefined,
 ) {
   return runInDurableObject(owner(), async (agent) => {
+    // SAFETY: this object hosts no session, so nothing else reads the adoption record: the helper
+    // takes the conversation from it and nothing more.
     agent["adopted"] = { conversation: 1 } as never;
+
+    // SAFETY: the document below is the two fields `feedMetadata` reads of a workspace state (its
+    // checkouts' repository names); the rest of the state is what a live checkout would add.
     agent["harness"].snapshot = (async () =>
       repositories === undefined
         ? undefined
@@ -687,6 +692,9 @@ async function feedMetadata(
               .slice(1)
               .map((repository) => ({ repository, ref: "main", networkHosts: [], branch: "b" })),
           }) as never;
+
+    // SAFETY: GitHub's answer for those names is exactly what `repositoryVisibility` returns: a
+    // record of visibilities, empty when it cannot say.
     agent["repositoryVisibility"] = async () => (visibility ?? {}) as never;
 
     return agent["feedMetadata"]();
