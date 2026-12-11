@@ -20,7 +20,7 @@ import { sessionObjectNameOf } from "./session-id";
 import { mintObjectSessionId } from "../src/session-id";
 import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { PullWatches } from "../src/pull-watch";
-import type { Agent } from "../src/agent";
+import { Agent } from "../src/agent";
 
 /**
  * A pull request a session object opened, and everything that acts on it in `owner`.
@@ -1537,4 +1537,138 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
       `[Draft pull request watch] ${repository}#${thirdNumber}`,
     ),
   ).toBe(0);
+}, 120_000);
+
+it("grants draft authority to an opener and its one-hop parent, and to nobody else", async () => {
+  // The tree: a local session P spawns the worker, which spawns the grandchild that opens the pull
+  // request; a sibling and a stranger are the sessions that must not get authority over it.
+  const worker = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);
+
+  const grand = await remoteGrandchild(worker);
+  const number = pull.number + 1;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${number}`), { timeout: 20_000 })
+    .toBe(grand.publicId);
+
+  const sibling = await remoteGrandchild(worker);
+  const siblingNumber = pull.number + 2;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${siblingNumber}`), { timeout: 20_000 })
+    .toBe(sibling.publicId);
+
+  const stranger = await remoteChild();
+  const strangerNumber = pull.number + 3;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${strangerNumber}`), { timeout: 20_000 })
+    .toBe(stranger.publicId);
+
+  const conversationOf = (stub: DurableObjectStub<Agent>) =>
+    runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
+
+  const mark = async (stub: DurableObjectStub<Agent>, target: number) => {
+    const conversation = await conversationOf(stub);
+
+    if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+    return runInDurableObject(stub, (agent) =>
+      agent["githubForSession"](conversation, {
+        operation: { action: "mark_pull_request_ready", repository, number: target },
+      }),
+    );
+  };
+
+  // The spy counts every cross-object authority question: the cost of this path, and the evidence
+  // that the opener's own object and every session `owner` hosts pay nothing for it.
+  // On the class, not the instance: Miniflare's RPC wrapper refuses a method shadowed by an own
+  // property on the receiver, and a spy installed there would break the very call it counts.
+  const authority = vi.spyOn(Agent.prototype, "ownerPullAuthority");
+
+  // Its own object holds the claim: the opener passes locally, no question to `owner`.
+  expect(await mark(grand.stub, number)).toMatchObject({
+    ok: true,
+    result: { number, draft: false },
+  });
+  expect(authority).not.toHaveBeenCalled();
+
+  pull.draft = true;
+
+  // The one-hop parent, in an object of its own: `owner`'s `pr-owner:` and `child-parent:` grant it.
+  expect(await mark(worker.stub, number)).toMatchObject({
+    ok: true,
+    result: { number, draft: false },
+  });
+  expect(authority).toHaveBeenCalledTimes(1);
+
+  pull.draft = true;
+
+  // The local grandparent is not the parent: `owner`'s own gate refuses, and it is never asked
+  // about a session it hosts.
+  const localParent = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<number>(`session:${worker.parent}`),
+  );
+
+  if (localParent === undefined) throw new Error("the local parent has no conversation");
+
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      // SAFETY: the id is read from `owner`'s own `session:` alias, which maps to a conversation.
+      agent["githubForSession"](localParent as ConversationId, {
+        operation: { action: "mark_pull_request_ready", repository, number },
+      }),
+    ),
+  ).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(authority).toHaveBeenCalledTimes(1);
+
+  // A sibling of the opener, and a session with no relation to it at all: refused.
+  expect(await mark(sibling.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(authority).toHaveBeenCalledTimes(2);
+  expect(await mark(stranger.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(authority).toHaveBeenCalledTimes(3);
+
+  // A pull request no session opened, and one whose claim was lost: refused.
+  expect(await mark(worker.stub, 999)).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(authority).toHaveBeenCalledTimes(4);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.delete(`pr-owner:${repository}#${number}`),
+  );
+
+  expect(await mark(worker.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(authority).toHaveBeenCalledTimes(5);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`pr-owner:${repository}#${number}`, grand.publicId),
+  );
+
+  // The caller must be a session of an object of its own that `owner` minted: a rewritten `home:`
+  // grants nothing, even to the real parent.
+  const home = `home:${worker.publicId}`;
+  const recordedHome = await ownerStored(home);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(home, sessionObjectNameOf(sibling.publicId)),
+  );
+
+  expect(await mark(worker.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(authority).toHaveBeenCalledTimes(6);
+
+  await runInDurableObject(owner(), (_, state) => state.storage.put(home, recordedHome));
+
+  // An older `owner` without the method, or any RPC failure: today's refusal, never an error. The
+  // call rejects the way an object that does not implement the method does, and is answered false.
+  const realAuthority = Agent.prototype.ownerPullAuthority;
+
+  Agent.prototype.ownerPullAuthority = async () => {
+    throw new Error("The RPC method does not exist");
+  };
+
+  expect(await mark(worker.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
+  expect(pull.draft).toBe(true);
+
+  Agent.prototype.ownerPullAuthority = realAuthority;
 }, 120_000);

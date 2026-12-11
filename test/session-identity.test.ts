@@ -76,6 +76,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "ownerCoauthor", seam: "coauthor", caller: { at: "none" } },
   { rpc: "ownerRowOrigin", seam: "rowOrigin", caller: { at: "argument", index: 0 } },
   { rpc: "ownerRowPull", seam: "rowPull", caller: { at: "argument", index: 0 } },
+  // The draft-state gate's cross-object half: the caller's public id, checked against `owner`'s
+  // `pr-owner:`, `child-parent:` and `home:` records.
+  { rpc: "ownerPullAuthority", caller: { at: "argument", index: 0 } },
   // The explicit call sites: one per `getByName("owner")` in a session object's own code.
   { rpc: "ownsChild", caller: { at: "argument", index: 0 } },
   // Names the session to publish, never the publisher: `owner` reads that session's own records
@@ -192,6 +195,14 @@ it("names its own id, never another session's, on every call its tools make to o
   await prepare("session-object");
 
   const owner = env.AGENT.getByName("owner");
+
+  // The App the drive's one `github` call reads before it reaches the draft-state gate. The call is
+  // refused on authority, so no token is minted and no GitHub request is made.
+  await runInDurableObject(owner, (_, state) =>
+    state.storage.put("github:connected", {
+      app: { id: 42, slug: "dolly-test", pem: "test-pem", owner: { login: "example" } },
+    }),
+  );
 
   // A session of its own object that A did not spawn and cannot reach: the stranger whose id every
   // tool is handed, so a call site that took a caller from tool input would marshal B.
@@ -416,6 +427,19 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
     () => ({ name: "send_to_session", arguments: { id: bId, message: "Reach the other session" } }),
     () => ({ name: "dolly", arguments: { action: "read_session", session: bId } }),
     () => ({ name: "papercuts", arguments: { action: "log", message: "Identity drive papercut" } }),
+    // The draft-state gate's cross-object authority: this session did not open this pull request,
+    // so its own records refuse and `owner` is asked whether it is the opener's parent. It is not,
+    // so the answer is today's refusal.
+    () => ({
+      name: "github",
+      arguments: {
+        operation: {
+          action: "mark_pull_request_ready",
+          repository: "example/project",
+          number: 1,
+        },
+      },
+    }),
   ];
 
   let next = 0;
@@ -463,6 +487,7 @@ function watch() {
     ownerMcpRefresh: vi.spyOn(Agent.prototype, "ownerMcpRefresh"),
     ownerRowOrigin: vi.spyOn(Agent.prototype, "ownerRowOrigin"),
     ownerRowPull: vi.spyOn(Agent.prototype, "ownerRowPull"),
+    ownerPullAuthority: vi.spyOn(Agent.prototype, "ownerPullAuthority"),
     ownsChild: vi.spyOn(Agent.prototype, "ownsChild"),
     recordsChild: vi.spyOn(Agent.prototype, "recordsChild"),
     remoteChildDeliver: vi.spyOn(Agent.prototype, "remoteChildDeliver"),

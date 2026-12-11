@@ -43,6 +43,7 @@ const CALLER_FIRST_ARGUMENT = {
   ownerMcpRefresh: "the session whose MCP grant is being refreshed",
   ownerRowOrigin: "the session whose sidebar row origin is being read",
   ownerRowPull: "the session whose pull request claim is being checked",
+  ownerPullAuthority: "the session asking whether it may change a child's draft state",
   ownsChild: "the claimed parent of a relayed child call",
   recordsChild: "the session asking whether its parent's registry holds it",
   remoteChildDeliver: "the claimed parent of a relayed delivery",
