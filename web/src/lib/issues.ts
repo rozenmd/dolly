@@ -248,3 +248,104 @@ export async function readNeedsYou(
 
   return needsYouTotal(pages);
 }
+
+/** One comment on an issue, oldest first in the thread's page. */
+const CommentRecord = Schema.Struct({
+  id: Schema.Finite,
+  itemKind: Schema.String,
+  itemNumber: Schema.Finite,
+  body: Schema.String,
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+});
+
+export type IssueComment = typeof CommentRecord.Type;
+
+/** One pull request linked to an issue, as the tracker last read it. */
+const PullRecord = Schema.Struct({
+  repository: Schema.String,
+  number: Schema.Finite,
+  url: Schema.NullOr(Schema.String),
+  state: Schema.NullOr(Schema.String),
+  title: Schema.NullOr(Schema.String),
+  checkedAt: Schema.NullOr(Schema.Finite),
+});
+
+export type IssuePull = typeof PullRecord.Type;
+
+const IssueThreadAnswer = Schema.Struct({
+  code: Schema.String,
+  issue: IssueRecord,
+  comments: Schema.Array(CommentRecord),
+  pulls: Schema.Array(PullRecord),
+  nextCommentId: Schema.NullOr(Schema.Finite),
+});
+
+/** An issue and its thread: the detail panel's whole answer. */
+export type IssueThread = typeof IssueThreadAnswer.Type;
+
+/** One issue and its thread as the API answered it. */
+export function issueThread(text: string): IssueThread {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(IssueThreadAnswer))(text);
+}
+
+/** The project and number an `/issues/CODE-123` address names. */
+export function parseIssueKey(
+  key: string,
+): { readonly code: string; readonly number: number } | null {
+  const match = /^([A-Z]{3,6})-([1-9][0-9]*)$/.exec(key);
+
+  if (!match) return null;
+
+  return { code: match[1], number: Number(match[2]) };
+}
+
+/** `GET /api/projects/:code/issues/:number`, with its comments oldest first. */
+export async function readIssueThread(
+  code: string,
+  number: number,
+  signal?: AbortSignal,
+): Promise<IssueThread> {
+  return issueThread(
+    await request(`/projects/${encodeURIComponent(code)}/issues/${number}`, undefined, signal),
+  );
+}
+
+/**
+ * A status move. Moving to `needs you` must carry the comment that says what the owner has to do;
+ * the server rejects the move without one.
+ */
+export async function changeIssueStatus(
+  code: string,
+  number: number,
+  status: IssueStatus,
+  comment?: string,
+): Promise<IssueThread> {
+  return issueThread(
+    await request(
+      `/projects/${encodeURIComponent(code)}/issues/${number}`,
+      {
+        status,
+        requestId: crypto.randomUUID(),
+        ...(comment ? { comment } : {}),
+      },
+      undefined,
+      "PATCH",
+    ),
+  );
+}
+
+/** `POST /api/projects/:code/issues/:number/comments`, answering the issue and its thread. */
+export async function addIssueComment(
+  code: string,
+  number: number,
+  text: string,
+): Promise<IssueThread> {
+  return issueThread(
+    await request(`/projects/${encodeURIComponent(code)}/issues/${number}/comments`, {
+      text,
+      requestId: crypto.randomUUID(),
+    }),
+  );
+}

@@ -5,8 +5,10 @@ import {
   STATUS_TITLES,
   countsFor,
   issuePage,
+  issueThread,
   mergeIssues,
   needsYouTotal,
+  parseIssueKey,
   projectChoices,
   projectList,
   sectionFromPages,
@@ -202,5 +204,67 @@ describe("issue list sections", () => {
       { value: "ACME", label: "ACME · Acme" },
       { value: "BOLT", label: "BOLT · Bolt" },
     ]);
+  });
+});
+
+describe("issue detail", () => {
+  it("names a project and number from CODE-123, and nothing from a looser spelling", () => {
+    expect(parseIssueKey("ACME-12")).toEqual({ code: "ACME", number: 12 });
+    expect(parseIssueKey("ABC-1")).toEqual({ code: "ABC", number: 1 });
+    expect(parseIssueKey("ABCDEF-999")).toEqual({ code: "ABCDEF", number: 999 });
+    expect(parseIssueKey("acme-12")).toBeNull();
+    expect(parseIssueKey("ACME-0")).toBeNull();
+    expect(parseIssueKey("ACME-012")).toBeNull();
+    expect(parseIssueKey("TOOLONG-1")).toBeNull();
+    expect(parseIssueKey("ACME")).toBeNull();
+    expect(parseIssueKey("ACME-1/comments")).toBeNull();
+  });
+
+  it("reads a thread with its comments and linked pull requests", () => {
+    const thread = issueThread(
+      JSON.stringify({
+        code: "ACME",
+        issue: issue({ code: "ACME", number: 7, title: "Fix the redirect" }),
+        comments: [
+          {
+            id: 1,
+            itemKind: "issue",
+            itemNumber: 7,
+            body: "First look.",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_000_000,
+          },
+          {
+            id: 2,
+            itemKind: "issue",
+            itemNumber: 7,
+            body: "Still failing.",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_100_000,
+          },
+        ],
+        pulls: [
+          {
+            repository: "acme/web",
+            number: 41,
+            url: null,
+            state: null,
+            title: null,
+            checkedAt: null,
+          },
+        ],
+        nextCommentId: null,
+      }),
+    );
+
+    expect(thread.issue.key).toBe("ACME-7");
+    expect(thread.comments.map((comment) => comment.body)).toEqual([
+      "First look.",
+      "Still failing.",
+    ]);
+    expect(thread.pulls[0]).toMatchObject({ repository: "acme/web", number: 41 });
+    expect(thread.nextCommentId).toBeNull();
   });
 });
