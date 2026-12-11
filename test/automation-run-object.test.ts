@@ -9,7 +9,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
+import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
@@ -17,7 +18,7 @@ import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
 import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
-import { recordRunSession } from "../src/automations";
+import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
 import type { AutomationToolInput } from "../src/automation-tool";
 import { READ_ONLY_TOOLS } from "../src/workspace";
 
@@ -202,6 +203,15 @@ function toolsOf(name: string) {
   });
 }
 
+/** A delivery whose creation may crash before it answers: what it answered, or nothing if it threw. */
+async function deliverThatMayCrash(id: string, secret: string, payload: string, delivery: string) {
+  try {
+    return await deliver(id, secret, payload, delivery);
+  } catch {
+    return undefined;
+  }
+}
+
 /** One webhook delivery, exactly as the ingress Worker makes it. */
 async function deliver(id: string, secret: string, payload: string, delivery: string) {
   return await owner().automationWebhook(id, secret, payload, delivery);
@@ -250,6 +260,7 @@ function countStorage() {
       put: vi.spyOn(prototype, "put"),
       delete: vi.spyOn(prototype, "delete"),
       list: vi.spyOn(prototype, "list"),
+      transaction: vi.spyOn(prototype, "transaction"),
       exec: vi.spyOn(sql, "exec"),
     };
   });
@@ -259,7 +270,8 @@ type StorageSpies = Awaited<ReturnType<typeof countStorage>>;
 
 /** Start the spies from zero, so one run's cost is what is measured. */
 function resetCounts(spies: StorageSpies) {
-  for (const spy of [spies.get, spies.put, spies.delete, spies.list, spies.exec]) spy.mockClear();
+  for (const spy of [spies.get, spies.put, spies.delete, spies.list, spies.transaction, spies.exec])
+    spy.mockClear();
 }
 
 /** Sign in and connect ChatGPT, valid for a month from the (possibly simulated) clock. */
@@ -424,18 +436,14 @@ it("creates nothing with the switch off, and one put plus one delete with it on"
     ...spies.list.mock.calls.map((args) => ({ op: "list", args })),
   ].map((call) => ({ op: call.op, keys: keysOfCall(call.args) }));
 
-  // The creation's one put: the four keys every own-object creation writes, in one storage call.
-  const creation = seen.filter(
-    (call) => call.op === "put" && call.keys.includes(homeKey(publicId)),
+  // The four keys every own-object creation writes, and no bare multi-key put among them: the
+  // marker's read and their write happen inside one storage transaction, which is also why no put
+  // here carries a `home:` key.
+  expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
+  expect(await stored("owner", sessionOriginKey(publicId))).toMatchObject({ kind: "automation" });
+  expect(seen.filter((call) => call.op === "put" && call.keys.includes(homeKey(publicId)))).toEqual(
+    [],
   );
-
-  expect(creation).toHaveLength(1);
-  expect(creation[0]?.keys).toEqual([
-    homeKey(publicId),
-    sessionOriginKey(publicId),
-    `create-open:run:${automation.id}:${(creation[0]?.keys[2] ?? "").slice(`create-open:run:${automation.id}:`.length)}`,
-    "homes:any",
-  ]);
 
   // And the marker's one delete, once it is published.
   expect(
@@ -1323,4 +1331,286 @@ it("accepts the shapes a build that predates this one writes and reads", async (
 
   expect(replayed).toMatchObject({ ok: true });
   expect((await toolsOf(name))?.tools).toEqual(before?.tools);
+}, 60_000);
+
+it("finishes a delivery whose run recorded its session but never admitted its body", async () => {
+  const requests = model(() => answer("From the retry"));
+
+  await switchOn();
+
+  const created = await create({ name: "Pending", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  // A creation that died after the row recorded its session, before its begin: the row names a
+  // session, the creator's marker is still open, and the body was never submitted.
+  const restore = await crashAt("after-record");
+
+  const first = await deliverThatMayCrash(
+    created.id,
+    secret,
+    '{"issue":"body one"}',
+    "delivery-pending",
+  );
+
+  expect(first?.status ?? 0).not.toBe(200);
+
+  const [recorded] = await runsOf(created.id);
+
+  expect(recorded).toMatchObject({ status: "running" });
+  expect(recorded?.sessionId).toHaveLength(16);
+
+  await restoreCreator(restore);
+
+  // The retry is not told the delivery ran: it finishes the creation with its own body in hand, and
+  // answers 200 only once that body has been admitted.
+  const retried = await deliver(created.id, secret, '{"issue":"body one"}', "delivery-pending");
+
+  expect(retried.status).toBe(200);
+  expect(retried.sessionId).toBe(recorded?.sessionId);
+
+  await expect.poll(async () => (await runsOf(created.id))[0]?.status).toBe("succeeded");
+
+  expect(requests).toHaveLength(1);
+  expect(await transcript(recorded!.sessionId!)).toContain("body one");
+}, 60_000);
+
+it("releases a failed delivery's recorded session, and runs its body on the retry", async () => {
+  model(() => answer("After the repair"));
+
+  await switchOn();
+
+  const created = await create({ name: "Released", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const restore = await crashAt("after-record");
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, '{"issue":"never ran"}', "delivery-released"))
+      ?.status ?? 0,
+  ).not.toBe(200);
+
+  await restoreCreator(restore);
+
+  // Nothing stores a webhook body, so the repair cannot finish this creation: it settles the row
+  // failed and drops the marker — and the id the row recorded, which names a session nobody began.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [failed] = await runsOf(created.id);
+
+  expect(failed).toMatchObject({ status: "failed" });
+  expect(failed?.sessionId).toBeUndefined();
+
+  const retried = await deliver(created.id, secret, '{"issue":"ran now"}', "delivery-released");
+
+  expect(retried.status).toBe(202);
+  expect(retried.sessionId).toHaveLength(16);
+
+  await expect.poll(async () => (await runsOf(created.id))[0]?.status).toBe("succeeded");
+
+  expect((await runsOf(created.id))[0]?.sessionId).toBe(retried.sessionId);
+  expect(await transcript(retried.sessionId!)).toContain("ran now");
+}, 60_000);
+
+it("does not acknowledge a stop whose settle did not land, and settles it on the resend", async () => {
+  model(() => answer("Settled twice"));
+
+  await switchOn();
+
+  const automation = await create({ name: "Ack", prompt: "Do the thing" });
+  const run = await runByHand(automation.id);
+
+  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+  const publicId = publicIdOf(run.body.sessionId!);
+
+  // Back to a run whose object has not reported its end: the row is running and the session's end is
+  // still to arrive.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, automation.id, null)).state;
+      const row = state?.runs.find((entry) => entry.status === "succeeded");
+
+      if (row === undefined) throw new Error("no run to reopen");
+
+      row.status = "running";
+      delete row.finishedAt;
+      delete row.summary;
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const stopped = {
+    publicId,
+    seq: 10_001,
+    row: {
+      id: publicId,
+      model: MODEL,
+      title: "Ack",
+      repository: "",
+      updatedAt: Date.now(),
+      archived: false,
+    },
+    running: false,
+    at: Date.now(),
+    runEnd: { status: "succeeded" as const, summary: "The last turn's answer" },
+  };
+
+  // The facts store, but the settle's commit fails: the stop is not acknowledged, so the object's own
+  // resend path keeps the push instead of dropping it.
+  const real = await runInDurableObject(owner(), (agent) => {
+    const commit = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) =>
+      String(work).includes("settleRunBySession")
+        ? await Promise.reject(new Error("the settle's commit failed"))
+        : await commit(work, context);
+
+    return commit;
+  });
+
+  expect(await owner().sessionFacts(stopped)).toEqual({ stored: true, woke: false });
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["harness"].commit = real;
+  });
+
+  // The resend: the facts are already stored, and the settle lands.
+  expect(await owner().sessionFacts(stopped)).toEqual({ stored: false, woke: true });
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
+
+  // A second identical push finds the row settled, so its settle's pre-read answers before any commit:
+  // a commit attempted here would fail the push, and the answer below would say the stop was not
+  // acknowledged.
+  await runInDurableObject(owner(), (agent) => {
+    const commit = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) =>
+      String(work).includes("settleRunBySession")
+        ? await Promise.reject(
+            new Error("a settled run's repeated push committed its settle again"),
+          )
+        : await commit(work, context);
+  });
+
+  expect(await owner().sessionFacts(stopped)).toEqual({ stored: false, woke: true });
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
+}, 60_000);
+
+it("never names a session on a row settled in the window between its put and its record", async () => {
+  const requests = model(() => answer("Never begun"));
+
+  await switchOn();
+
+  const automation = await create({ name: "Settled between", prompt: "Do the thing" });
+  const requestId = crypto.randomUUID();
+
+  // The row is settled inside the very commit that would record the session: the creation passed the
+  // "row is running" check, and the row gets its outcome before the id is written.
+  const restore = await runInDurableObject(owner(), (agent) => {
+    const commit = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) =>
+      String(work).includes("recordRunSession")
+        ? await commit(async (tx) => {
+            await failRun(
+              tx,
+              automation.id,
+              `manual:${requestId}`,
+              "manual",
+              "settled in between",
+              Date.now(),
+            );
+
+            return await work(tx);
+          }, context)
+        : await commit(work, context);
+
+    return commit;
+  });
+
+  // The creation is refused, and no session names the run.
+  expect((await api(`/automations/${automation.id}/run`, "POST", { requestId })).ok).toBe(false);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["harness"].commit = restore;
+  });
+
+  // Nothing began and nothing was published: no model turn, no sidebar row, no marker.
+  const [row] = await runsOf(automation.id);
+
+  expect(row).toMatchObject({ status: "failed", error: "settled in between" });
+  expect(row?.sessionId).toBeUndefined();
+  expect(requests).toEqual([]);
+  expect((await owner().sessions()).filter((listed) => listed.title === "Settled between")).toEqual(
+    [],
+  );
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
+
+  // What is left is what never naming a session before it exists costs: the `home:`/`session-origin:`
+  // records of the id the put minted, which nothing lists. No cleanup record is written for them.
+  expect((await keysOf("owner")).filter((key) => key.startsWith("session-origin:"))).toHaveLength(
+    1,
+  );
+}, 60_000);
+
+it("mints one session when two creations of the same run race", async () => {
+  const requests = model(() => answer("One turn"));
+
+  await switchOn();
+
+  const automation = await create({ name: "Race", prompt: "Do the thing" });
+  const requestId = crypto.randomUUID();
+
+  // The claim, and nothing else: the creator is unavailable, so the row is `running` with no id.
+  const restore = await runInDurableObject(owner(), (agent) => {
+    const real = agent["startAutomationRun"];
+
+    agent["startAutomationRun"] = async () => {
+      throw new Error("the claim only");
+    };
+
+    return real;
+  });
+
+  expect((await api(`/automations/${automation.id}/run`, "POST", { requestId })).status).toBe(502);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["startAutomationRun"] = restore;
+  });
+
+  const runKey = `manual:${requestId}`;
+
+  const answers = await runInDurableObject(owner(), (agent) =>
+    Promise.all([
+      agent["startAutomationRun"]({ automationId: automation.id, runKey }),
+      agent["startAutomationRun"]({ automationId: automation.id, runKey }),
+    ]),
+  );
+
+  // One minted id: both creations answered it, and the one session it names has its home and its
+  // origin record — one each, written by the transaction that minted it.
+  expect(answers[0]).toEqual(answers[1]);
+
+  const answered = answers[0];
+
+  if (answered === undefined || !("publicId" in answered)) throw new Error("no creation answered");
+
+  const publicId = publicIdOf(answered.publicId);
+
+  expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
+  expect(await stored("owner", sessionOriginKey(publicId))).toMatchObject({
+    kind: "automation",
+    automationId: automation.id,
+  });
+
+  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+  const [run] = await runsOf(automation.id);
+
+  expect(run?.sessionId).toBe(answered.publicId);
+  expect(requests).toHaveLength(1);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 }, 60_000);

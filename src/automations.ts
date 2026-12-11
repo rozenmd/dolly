@@ -1653,10 +1653,16 @@ export class Automations {
 
           if (open !== undefined) {
             const agent = await this.host.agent(state.automation);
+
             const resumed =
               "error" in agent
                 ? agent
-                : await this.host.objectRuns.start({ automationId: id, runKey: key, agent, payload });
+                : await this.host.objectRuns.start({
+                    automationId: id,
+                    runKey: key,
+                    agent,
+                    payload,
+                  });
 
             if ("error" in resumed) return { status: 503, error: resumed.error };
 

@@ -3997,7 +3997,6 @@ export class Agent extends DurableObject<Env> {
       .filter((entry) => isWaiterId(entry.id))
       .slice(0, WAITERS_MAX);
 
-
     // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
     // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
     // a string here is that boundary's second half — a kind that is not a string is no kind at all —
@@ -4238,7 +4237,8 @@ export class Agent extends DurableObject<Env> {
     // every push after the end carries the same outcome, and only the first may write it.
     const state = await this.automationState(automationId);
 
-    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running")) return true;
+    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running"))
+      return true;
 
     const text = (value: string | undefined) =>
       value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
@@ -10045,6 +10045,7 @@ export class Agent extends DurableObject<Env> {
     if (automation === undefined) return false;
 
     const admitted = await this.admittedServers(publicId);
+
     const allow = automation.mcpServers.filter(
       (server) => admitted === undefined || admitted.includes(server),
     );
@@ -16639,6 +16640,11 @@ export class Agent extends DurableObject<Env> {
       model: agent.model.modelId,
       thinkingLevel: agent.thinkingLevel,
       kind: "automation",
+      // Its search object, exactly as a parentless web session's creation takes one: the name is
+      // kept in the session's own adopted record (nothing new in `owner`, and no `owner` record
+      // precedes the session), and a retry or the repair that finds the adoption already made leaves
+      // it alone.
+      searchShard: await this.currentSearchShard(),
     });
 
     if ("error" in adopted) {

@@ -9,19 +9,20 @@
  * at all, so that key says nothing about it, and this is the record that does: what kind of session
  * it is, whether it was started as an orchestrator, and when `owner` created it.
  *
- * It is written once, by the creation path, in the same put that records the session's home
- * (`home:<public id>`) — the put that brings the session into being. A record never precedes the
- * session it describes, and nothing rewrites it: a creation that dies before that put leaves no
- * session and no record, and a retried create finds its claim and writes nothing twice.
+ * It is written once, by the creation path, in the one write that brings the session into being —
+ * the put that also records the session's home (`home:<public id>`), plus whatever else that kind of
+ * creation keeps there (a web creation's claim and open marker, a run's marker and the routing
+ * flag). A record never precedes the session it describes, and nothing rewrites it: a creation that
+ * dies before that put leaves no session and no record, and a retried create finds its claim and
+ * writes nothing twice.
  *
- * Two creation paths write it, each behind its own switch of `settings:session-objects`, each in the
- * same put as the home and nothing else:
+ * Two creation paths write it, each behind its own switch of `settings:session-objects`:
  *
  * - a session the owner starts: `owner.createWebSession` → `createSessionObjectNow` (agent.ts),
  *   reached by `POST /api/sessions` through `startSession` when that start's kind's switch is on —
  *   `web` for a plain start, `orchestrator` for one started as an orchestrator;
  * - a run of an automation: `Agent.startAutomationRun` → `finishAutomationRun` (agent.ts), when the
- *   `automation` switch is on. The same put also records the run's open marker
+ *   `automation` switch is on. Its put also records the run's open marker
  *   (`create-open:run:<automation id>:<run key>`), which is how a creation that dies before it
  *   publishes is finished later instead of being started again.
  *
