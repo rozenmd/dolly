@@ -538,6 +538,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     // or one made private, is corrected without rewriting a row — and never when the push is
     // refused below.
     const names = sessionRepositories(push);
+
     const declaresMetadata =
       push.repositories !== undefined || push.repository !== undefined || push.public !== undefined;
 
@@ -853,6 +854,7 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     for (const hit of hits) {
       const repositories = sessions?.get(hit.session);
+
       const entry =
         sessions !== undefined && repositories !== undefined && !echoed.has(hit.session)
           ? { [hit.session]: { repositories } }
