@@ -528,9 +528,11 @@ it("releases nothing while the run's object cannot answer, and finishes it on a 
   // An object that cannot say whether the prompt was admitted: an RPC fault, or one still on a build
   // that cannot answer. Nothing may be released on an unknown — and the pass reports the marker as
   // unfinished, so the alarm comes back to ask again.
-  const unreachable = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
-    throw new Error("this object cannot answer");
-  });
+  const unreachable = vi
+    .spyOn(Agent.prototype, "finishStoredBegin")
+    .mockImplementation(async () => {
+      throw new Error("this object cannot answer");
+    });
 
   expect(await repair()).toEqual({ unfinished: 1, more: false });
 
@@ -616,6 +618,7 @@ it("releases nothing when the run's object predates sessionBegun and the call is
   const older = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
     throw new TypeError('The RPC receiver does not implement the method "finishStoredBegin".');
   });
+
   const olderBegun = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
     throw new TypeError('The RPC receiver does not implement the method "sessionBegun".');
   });

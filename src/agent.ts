@@ -1854,6 +1854,7 @@ const ADOPTING_KEY = "session-home:adopting";
  */
 const STORED_BEGIN_PREFIX = "pending-begin:";
 const storedBeginKey = (requestId: string) => `${STORED_BEGIN_PREFIX}${requestId}`;
+
 type StoredBegin = {
   /** The fully rendered first prompt: the automation's own text and the delivery's body. */
   prompt: string;
@@ -8675,6 +8676,7 @@ export class Agent extends DurableObject<Env> {
 
           if ("stored" in input && input.stored === true) {
             const key = storedBeginKey(input.requestId);
+
             const stored = yield* attempt("session.begin.stored", () =>
               this.ctx.storage.get<StoredBegin>(key),
             );
@@ -11338,12 +11340,14 @@ export class Agent extends DurableObject<Env> {
       // build): the current text is `The RPC receiver does not implement "sessionBegun".`, and an
       // older one says `does not implement the method "...".` A TypeError thrown from inside the
       // method is an object that has it but did not answer, exactly like any other fault.
-      return { unknown: this.isMissingRpc(error) ? "unsupported" : "unreachable" };
+      return {
+        unknown: error instanceof Error && this.isMissingRpc(error) ? "unsupported" : "unreachable",
+      };
     }
   }
 
   /** Whether a rejection is the runtime's own "this object does not implement that method". */
-  private isMissingRpc(error: unknown): boolean {
+  private isMissingRpc(error: Error): boolean {
     return (
       error instanceof TypeError &&
       (error.message.includes("does not implement the method") ||
@@ -11361,17 +11365,15 @@ export class Agent extends DurableObject<Env> {
   private async runCreationAnswer(
     publicId: PublicSessionId,
     requestId: string,
-  ): Promise<
-    { begun: true } | { none: true } | { unknown: "unsupported" | "unreachable" }
-  > {
+  ): Promise<{ begun: true } | { none: true } | { unknown: "unsupported" | "unreachable" }> {
     try {
-      const answer = await this.env.AGENT.getByName(
-        sessionObjectName(publicId),
-      ).finishStoredBegin(requestId);
+      const answer = await this.env.AGENT.getByName(sessionObjectName(publicId)).finishStoredBegin(
+        requestId,
+      );
 
       return answer.begun ? { begun: true } : { none: true };
     } catch (error) {
-      if (!this.isMissingRpc(error)) return { unknown: "unreachable" };
+      if (!(error instanceof Error && this.isMissingRpc(error))) return { unknown: "unreachable" };
 
       const old = await this.runSessionBegun(publicId, requestId);
 
@@ -18583,6 +18585,7 @@ export class Agent extends DurableObject<Env> {
     // body) and its setup are handed over with the adoption, so the sender may be answered before
     // the begin happens and the repair can admit the body without the request that carried it.
     const prompt = runPrompt(automation, trigger, at, plan.payload);
+
     const config: RunBeginConfig = {
       ...(automation.workspace !== undefined && {
         workspace: {
@@ -18619,10 +18622,12 @@ export class Agent extends DurableObject<Env> {
         ...(automation.workspace !== undefined && { workspaceId: crypto.randomUUID() }),
       },
     };
+
     // The inline begin's deadline, on `owner`'s clock, measured from the run's origin: a webhook
     // body a retry could run again must not be admitted after the creation window. A stored begin
     // needs none — its body is already durable, and the repair may admit it late.
     const deadlineAt = trigger === "webhook" ? at + RUN_CREATION_WINDOW_MS : undefined;
+
     const pendingBegin =
       trigger === "webhook" && plan.payload !== undefined
         ? { requestId, prompt, at, ...(deadlineAt !== undefined && { deadlineAt }), config }

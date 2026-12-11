@@ -1672,6 +1672,7 @@ it("refuses a webhook begin whose commit lands past the creation deadline, and r
   // An object of the previous build: it ignores the hand-off and answers without `pending`, so this
   // creation keeps the inline begin and the deadline that guards it.
   const realAdopt = Agent.prototype.adopt;
+
   const older = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
     this: Agent,
     input: AdoptInput,
@@ -1773,6 +1774,7 @@ it("keeps a wedged creation's stored body and stops the alarm at the bound, then
   // The first begin fails after the body was stored with the adoption: the delivery is accepted,
   // and the copy stays with its marker for the repair to admit.
   const realBegin = Agent.prototype.begin;
+
   const broken = vi.spyOn(Agent.prototype, "begin").mockImplementation(function (
     this: Agent,
     input: BeginInput,
@@ -2263,9 +2265,11 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
   // An object that has the method but does not answer (an RPC fault): the repair releases nothing,
   // settles nothing, leaves the marker — and counts it as unfinished, so the alarm comes back to ask
   // again until the unanswered bound.
-  const unreachable = vi.spyOn(Agent.prototype, "finishStoredBegin").mockImplementation(async () => {
-    throw new Error("this object cannot say");
-  });
+  const unreachable = vi
+    .spyOn(Agent.prototype, "finishStoredBegin")
+    .mockImplementation(async () => {
+      throw new Error("this object cannot say");
+    });
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 1,
@@ -2605,7 +2609,7 @@ it("settles an answered run whose end was lost to a restart, from the conversati
 
 /** An object's stub and name for a freshly minted public id, without `owner`'s creation path. */
 function objectFor(publicId: string) {
-  const name = sessionObjectNameOf(publicId as Parameters<typeof sessionObjectNameOf>[0]);
+  const name = sessionObjectNameOf(asPublicId(publicId));
 
   return { name, stub: env.AGENT.getByName(name) };
 }
@@ -2636,6 +2640,7 @@ it("an old owner's inline automation begin writes no stored copy, and submits on
 
   const automationId = crypto.randomUUID();
   const requestId = `automation:${automationId}:webhook:delivery-old`;
+
   const begin = {
     kind: "automation" as const,
     spawnKey,
@@ -2708,13 +2713,24 @@ it("a sender that never retries is finished after a crash at any step, with one 
 
     await switchOn();
 
-    const created = await create({ name: `Never ${step}`, prompt: `Triage ${step}`, webhook: true });
+    const created = await create({
+      name: `Never ${step}`,
+      prompt: `Triage ${step}`,
+      webhook: true,
+    });
+
     const secret = secretOf(created.webhookPath!);
     const token = `never-${step}-body`;
     const delivery = `delivery-never-${step}`;
 
     const restore = await crashWebhookAt(step);
-    const delivered = await deliverThatMayCrash(created.id, secret, `{"issue":"${token}"}`, delivery);
+
+    const delivered = await deliverThatMayCrash(
+      created.id,
+      secret,
+      `{"issue":"${token}"}`,
+      delivery,
+    );
 
     await restore();
 
@@ -2771,6 +2787,7 @@ it("keeps a stored body and never begins it when the automation is deleted after
   // The stored begin fails after the adoption and record: the body stays in the object with its
   // marker, and no failed path releases it.
   const realBegin = Agent.prototype.begin;
+
   const broken = vi.spyOn(Agent.prototype, "begin").mockImplementation(function (
     this: Agent,
     input: BeginInput,
@@ -2839,6 +2856,7 @@ it("does not release a stalled creation's id while its begin can still land", as
   });
 
   const realBegin = Agent.prototype.begin;
+
   const parked = vi.spyOn(Agent.prototype, "begin").mockImplementation(async function (
     this: Agent,
     input: BeginInput,
