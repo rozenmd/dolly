@@ -10101,9 +10101,7 @@ export class Agent extends DurableObject<Env> {
     requestId: string,
   ): Promise<boolean | undefined> {
     try {
-      return await this.env.AGENT
-        .getByName(sessionObjectName(publicId))
-        .sessionBegun(requestId);
+      return await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId);
     } catch {
       return undefined;
     }
@@ -16523,10 +16521,7 @@ export class Agent extends DurableObject<Env> {
       return "released";
     }
 
-    const begun = await this.runSessionBegun(
-      publicId,
-      `automation:${automationId}:${runKey}`,
-    );
+    const begun = await this.runSessionBegun(publicId, `automation:${automationId}:${runKey}`);
 
     if (begun === undefined) return "unknown";
 
