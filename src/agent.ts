@@ -158,6 +158,8 @@ import { admitGitHub, githubDelivery, GitHubThreads, type HandoffOwner } from ".
 import {
   admitSlack,
   admitSlackToChief,
+  MAX_SLACK_FILES,
+  MAX_SLACK_TEXT,
   SlackDeliverInput,
   slackChiefReply,
   slackDeliverDecision,
@@ -900,22 +902,57 @@ const RowPullRefInput = Schema.Struct({
   number: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 
+/** A Slack channel or user id, as Slack itself writes them. */
+const SlackChannelId = Schema.String.check(Schema.isPattern(/^[A-Z0-9]{2,32}$/));
+
+/** A Slack message timestamp (`1700000000.123456`), as Slack itself writes them. */
+const SlackMessageTs = Schema.String.check(Schema.isPattern(/^\d{1,12}\.\d{1,9}$/));
+
 /**
  * One Slack reply from a chief in an object of its own (`ownerSlackReply`): the thread, and one
- * already-formatted message. Bounded to a Slack message — every caller chunks its answer before
- * asking — so a call can never carry text no Slack post could take.
+ * already-formatted message. The shapes are Slack's own and the text is at most one Slack message —
+ * every caller chunks its answer before asking — so one call can never post more than main's chief
+ * could post in one message, or address anything that is not a channel and a timestamp.
  */
 const OwnerSlackReplyInput = Schema.Struct({
-  channel: Schema.String.check(Schema.isMinLength(1)),
-  threadTs: Schema.String.check(Schema.isMinLength(1)),
+  channel: SlackChannelId,
+  threadTs: SlackMessageTs,
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(SLACK_CHUNK)),
 });
 
-/** One :eyes: reaction from a chief in an object of its own (`ownerSlackWorking`). */
+/**
+ * One :eyes: reaction from a chief in an object of its own (`ownerSlackWorking`). The reaction is
+ * main's own (`eyes`): the two calls there are, and nothing else is accepted.
+ */
 const OwnerSlackWorkingInput = Schema.Struct({
-  channel: Schema.String.check(Schema.isMinLength(1)),
-  ts: Schema.String.check(Schema.isMinLength(1)),
+  channel: SlackChannelId,
+  ts: SlackMessageTs,
   on: Schema.Boolean,
+});
+
+/**
+ * One Slack event for `ownerSlackPrepare`: main's own event fields, with the file entries bounded
+ * the way a Slack request body is (a name, a mime type and a URL of the sizes a real event carries,
+ * at most `MAX_SLACK_FILES` of them). The URL's host is checked where the token is used
+ * (`downloadSlackFile`), never here.
+ */
+const OwnerSlackPrepareInput = Schema.Struct({
+  kind: Schema.Literals(["direct_message", "mention"]),
+  channel: SlackChannelId,
+  ts: SlackMessageTs,
+  threadTs: SlackMessageTs,
+  user: SlackChannelId,
+  text: Schema.String.check(Schema.isMaxLength(MAX_SLACK_TEXT)),
+  reply: Schema.Boolean,
+  files: Schema.Array(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isMaxLength(64)),
+      name: Schema.String.check(Schema.isMaxLength(256)),
+      mimetype: Schema.String.check(Schema.isMaxLength(128)),
+      size: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),
+      url: Schema.String.check(Schema.isMaxLength(2_048)),
+    }),
+  ).check(Schema.isMaxLength(MAX_SLACK_FILES)),
 });
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
@@ -13617,11 +13654,6 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /** Whether `id` is the chief of staff's conversation. */
-  private async isChief(id: ConversationId) {
-    return isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), id);
-  }
-
   /**
    * Whether THIS object hosts the chief of staff, for the readers that answer from inside it: the
    * briefing, the archive refusal, the rename handling and the automatic title.
@@ -13696,6 +13728,10 @@ export class Agent extends DurableObject<Env> {
    */
   async chiefNameChanged(name: string): Promise<void> {
     this.sessionOnly();
+
+    // The same bound the settings route applies, checked before anything else: this crosses an RPC
+    // from an object that knows this id, and a name this build cannot store is ignored.
+    if (name.length > 40) return;
 
     const stored = chiefName(name);
 
@@ -13815,7 +13851,10 @@ export class Agent extends DurableObject<Env> {
     result: ToolExecutionResult,
     id: ConversationId,
   ) {
-    if (!SLACK_ORIGIN_TOOLS.has(call.name) || result.isError || !(await this.isChief(id))) return;
+    // `hostsChief`, not `isChief`: the chief in an object of its own is the chief there, and its
+    // own object is where the links and the threads are (chief.ts).
+    if (!SLACK_ORIGIN_TOOLS.has(call.name) || result.isError || !(await this.hostsChief(id)))
+      return;
 
     const source = await this.originSource(call, result);
 
@@ -14193,7 +14232,7 @@ export class Agent extends DurableObject<Env> {
     if (!(await this.slackCaller(caller))) return { error: Agent.SLACK_NOT_THE_CHIEF };
 
     // Decoded at the boundary: this crosses an RPC, and everything in it came from a Slack event.
-    const input = Option.getOrUndefined(Schema.decodeUnknownOption(SlackDelivery)(event));
+    const input = Option.getOrUndefined(Schema.decodeUnknownOption(OwnerSlackPrepareInput)(event));
 
     if (input === undefined) return { error: "A Slack message this build cannot read." };
 
@@ -14254,6 +14293,26 @@ export class Agent extends DurableObject<Env> {
         }),
       );
 
+      // The object has not begun yet, or is not the chief: the record exists, so the event is not
+      // Slack's to keep addressless — it is answered the retryable error and Slack retries it once
+      // the creation (and `owner`'s repair) has published the object. Nothing was written.
+      if (answer.status === "unavailable") {
+        yield* Effect.logError({
+          event: "slack_chief_unreachable",
+          reason: answer.reason,
+          session: chief.session,
+          home,
+        });
+
+        return yield* Effect.fail(
+          new OperationError({
+            operation: "slack.intake",
+            message: `The chief of staff's session cannot take a Slack message yet (${answer.reason}): ${chief.session}`,
+            details: { reason: answer.reason },
+          }),
+        );
+      }
+
       return answer;
     });
   }
@@ -14273,11 +14332,18 @@ export class Agent extends DurableObject<Env> {
     const adopted = this.adopted;
     const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(SlackDeliverInput)(input));
 
+    // `unavailable`, not `refused`: a record `owner` made but whose object has not begun yet (the
+    // crash/repair window) must be retried by Slack, not consumed. `owner` answers 503 for it.
     if (adopted === undefined || parsed === undefined)
-      return { status: "refused", reason: "no_session" };
+      return { status: "unavailable", reason: "no_session" };
 
     if (!(await this.hostsChief(adopted.conversation)))
-      return { status: "refused", reason: "not_chief" };
+      return { status: "unavailable", reason: "not_chief" };
+
+    // The rest of the intake's own bounds, at the boundary: text beyond the slice `owner` takes and
+    // an event carrying more files than main's intake names. Nothing is written for either.
+    if (parsed.event.text.length > MAX_SLACK_TEXT || parsed.event.files.length > MAX_SLACK_FILES)
+      return { status: "refused", reason: "too_large" };
 
     const threads = await this.harness.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT);
 
@@ -14438,6 +14504,14 @@ export class Agent extends DurableObject<Env> {
         );
 
         // Who may drive the chief from Slack: one rule, switched by SLACK_SENDER_RULE.
+        //
+        // The threads read here are `owner`'s own, and a chief in an object of its own keeps its
+        // threads in that object, so `knownThread` is false for its messages. That is exact today,
+        // not an approximation: the deployed rule is "listed" (slack-message.ts), which never reads
+        // `knownThread` — and for the chief it does not host, `owner` asks only to answer an
+        // unlisted sender before anything is created, and the object decides again with its own
+        // threads right after (`slackDeliver`). Were the rule ever "workspace", the object's
+        // decision is the one that counts and this read would have to move there with the threads.
         const decision = slackSenderAllowed(SLACK_SENDER_RULE, {
           user: event.user,
           members: slackMembers(profile).map((member) => member.slackId),

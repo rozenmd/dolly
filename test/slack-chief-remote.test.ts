@@ -19,6 +19,8 @@ import { SlackChiefThreads } from "../src/slack-chief";
 import { SlackIngress } from "../src/slack-ingress";
 import { Live, Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
+import { mintObjectSessionId } from "../src/session-id";
+import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { mockFetch } from "./titles";
 
@@ -152,6 +154,55 @@ function claude(text: string) {
 
 type Posted = { method: string; body: Record<string, string> };
 
+/** A Claude Messages stream carrying one tool call. */
+function claudeWith(content: { tool: string; input: object }) {
+  const events = [
+    {
+      type: "message_start",
+      message: {
+        id: `msg_${crypto.randomUUID()}`,
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-5-5",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 0 },
+      },
+    },
+    {
+      type: "content_block_start",
+      index: 0,
+      content_block: {
+        type: "tool_use",
+        id: `toolu_${crypto.randomUUID()}`,
+        name: content.tool,
+        input: {},
+      },
+    },
+    {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "input_json_delta", partial_json: JSON.stringify(content.input) },
+    },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "tool_use", stop_sequence: null },
+      usage: { output_tokens: 1 },
+    },
+    { type: "message_stop" },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/** The chief's id, for the worker's report: set once the chief exists. */
+let parentId = "";
+
 type Reply = () => Response | Promise<Response>;
 
 const text =
@@ -159,11 +210,16 @@ const text =
   () =>
     claude(value);
 
-/** Fake Slack and Claude, and every URL either was asked for. */
-function fake(answers: Reply[] = []) {
+/**
+ * Fake Slack and Claude, and every URL either was asked for. The chief's model requests take
+ * `answers` in order, and a worker's take `worker`; either falls back to a plain answer.
+ */
+function fake(answers: Reply[] = [], worker: Reply[] = []) {
   const posted: Posted[] = [];
   const urls: string[] = [];
   const bodies: string[] = [];
+  const workerBodies: string[] = [];
+  const workerIds = new Set<string>();
 
   mockFetch(async (url, init) => {
     const parsed = new URL(String(url));
@@ -186,11 +242,28 @@ function fake(answers: Reply[] = []) {
     }
 
     if (parsed.hostname === "api.anthropic.com") {
-      bodies.push(String(init?.body));
+      const body = String(init?.body);
+      const previous = /"previous_message_id":"([^"]+)"/.exec(body)?.[1];
 
-      const reply = answers.shift() ?? text("Done");
+      // A continued thread sends only the new messages: whose it is follows from its last id.
+      const isWorker =
+        body.includes("You are a worker session delegated") ||
+        (previous !== undefined && workerIds.has(previous));
 
-      return await reply();
+      (isWorker ? workerBodies : bodies).push(body);
+
+      const reply =
+        (isWorker ? worker.shift() : answers.shift()) ?? text(isWorker ? "Worker done" : "Done");
+
+      const answered = await reply();
+
+      if (isWorker) {
+        const id = /"id":"(msg_[^"]+)"/.exec(await answered.clone().text())?.[1];
+
+        if (id) workerIds.add(id);
+      }
+
+      return answered;
     }
 
     throw new Error(`Unexpected request to ${parsed.hostname}`);
@@ -198,7 +271,7 @@ function fake(answers: Reply[] = []) {
 
   const replies = () => posted.filter((call) => call.method === "chat.postMessage");
 
-  return { posted, replies, urls, bodies };
+  return { posted, replies, urls, bodies, worker, workerBodies };
 }
 
 const open = Harness.open;
@@ -296,6 +369,15 @@ async function chiefAnswered(id: string, home: string, answer: string) {
     .toBe(true);
 }
 
+/** Run `owner`'s repair pass now, as the deadline a create armed would (`chief.test.ts`). */
+async function repairNow() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+}
+
 /** The chief's own thread state, in its own object. */
 function threadState(home: string) {
   return runInDurableObject(env.AGENT.getByName(home), async (agent) =>
@@ -308,6 +390,36 @@ async function storedValues(home: string) {
   return runInDurableObject(env.AGENT.getByName(home), async (_, state) => [
     ...(await state.storage.list()).entries(),
   ]);
+}
+
+/**
+ * Every value the chief's object stores in its SQLite rows — the tasks and the documents — as text,
+ * for the same scan: the key-value list above cannot see them.
+ */
+async function sqliteValues(home: string) {
+  return runInDurableObject(env.AGENT.getByName(home), async (_, state) => {
+    // The runtime's own metadata tables refuse reads (SQLITE_AUTH): this is about what the object's
+    // tasks and documents store, which is every table the runtime did not make.
+    const tables = [
+      ...state.storage.sql.exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'",
+      ),
+    ].map((row) => row.name);
+
+    return tables.flatMap((table) => {
+      const rows = [
+        ...state.storage.sql.exec<{ [column: string]: string | number | null }>(
+          `SELECT * FROM "${table}"`,
+        ),
+      ];
+
+      return rows.map((row) =>
+        Object.values(row)
+          .map((value) => (value === null || value === undefined ? "" : String(value)))
+          .join(" "),
+      );
+    });
+  });
 }
 
 const turnCount = (bodies: readonly string[]) => bodies.length;
@@ -357,11 +469,16 @@ it("delivers a Slack DM to a chief in its own object, and posts its answer there
     ]),
   ).toEqual(["slack:profile"]);
 
-  // No token in the object: not in its storage, not in a stored task, not in a URL it asked for.
+  // No token in the object: not in its key-value records, not in its SQLite rows (the tasks and the
+  // documents — where a stored delivery task would carry it), not in a URL it asked for.
   const stored = JSON.stringify(await storedValues(home));
+  const rows = JSON.stringify(await sqliteValues(home));
 
+  expect(rows.length).toBeGreaterThan(0);
   expect(stored).not.toContain(botToken);
+  expect(rows).not.toContain(botToken);
   expect(stored).not.toContain(signingSecret);
+  expect(rows).not.toContain(signingSecret);
   expect(urls.every((url) => !url.includes(botToken))).toBe(true);
 }, 90_000);
 
@@ -429,6 +546,25 @@ it("refuses a sender the rule refuses, and posts nothing", async () => {
   expect(turnCount(bodies)).toBe(0);
   expect(replies()).toEqual([]);
   expect(await threadState(home)).toBeUndefined();
+
+  // What a refused sender costs `owner`: the profile read (the rule's own facts) and the thread
+  // snapshot it decides with — no record of the chief, no home, no call to its object. MEASURED: the
+  // sender is refused before anything about the chief is read.
+  const ops = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+    vi.spyOn(state.storage, "get"),
+  );
+
+  await slack({
+    type: "message",
+    channel_type: "im",
+    channel: "D0DM",
+    user: "USTRANGER",
+    team: "THOME",
+    text: "hello again",
+    ts: "4.5",
+  });
+
+  expect(ops.mock.calls.map((call) => String(call[0]))).toEqual(["slack:profile"]);
 }, 60_000);
 
 it("refuses every Slack call from a session that is not the chief, without a request", async () => {
@@ -481,6 +617,48 @@ it("refuses every Slack call from a session that is not the chief, without a req
 
   expect(enabled).toEqual({ enabled: true });
   expect(home).toBe(sessionObjectNameOf(id));
+}, 90_000);
+
+it("answers 503 while the chief's object has not begun, and delivers exactly once after the repair", async () => {
+  await switchChiefOn();
+
+  // The state a create leaves when it dies between its claim and its publish: the record, the home
+  // and the open marker, and an object that has never adopted anything.
+  const id = mintObjectSessionId();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put({
+      [CHIEF_KEY]: { session: id } satisfies ChiefRecord,
+      [homeKey(id)]: sessionObjectNameOf(id),
+      // The origin record the creation's one put writes: publication reads it to accept the session.
+      [sessionOriginKey(id)]: sessionOriginRecord({ kind: "web", at: Date.now() }),
+      [`create-open:${id}`]: CHIEF_KEY,
+    });
+  });
+
+  const { bodies } = fake([text("Repaired.")]);
+
+  // Slack is told to retry: the message is not consumed by an object that cannot hold it yet.
+  await dm("13.1", "hello", {}, 503);
+
+  const home = sessionObjectNameOf(id);
+
+  expect(await threadState(home)).toBeUndefined();
+
+  await repairNow();
+  // The same event, retried: now it is delivered, and exactly one turn answers it.
+  await dm("13.1", "hello");
+
+  const { id: repaired, home: repairedHome } = await chief();
+
+  expect(repaired).toBe(id);
+  await chiefAnswered(repaired, repairedHome, "Repaired.");
+  expect(bodies.length).toBe(1);
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      state.storage.get(`create-open:${id}`),
+    ),
+  ).toBeUndefined();
 }, 90_000);
 
 it("never sends the Slack token to a host a message names", async () => {
@@ -625,6 +803,166 @@ it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", 
   // Slack's retry of a stopped message a duplicate rather than a second turn.
 }, 90_000);
 
+it("posts the chief's answer to a spawned task's report in the thread that asked", async () => {
+  await switchChiefOn();
+
+  // A turn that hands work to a worker, then answers; the worker's report is answered later, and
+  // that answer is what must reach the thread (the run-end relay, decided in the object).
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+
+  const { replies, worker } = fake(
+    [
+      () =>
+        claudeWith({
+          tool: "spawn_task",
+          input: { prompt: "Look into the flaky test", mode: "scratch" },
+        }),
+      text("A worker is on it."),
+      text("The worker found the cause."),
+    ],
+    [
+      async () => {
+        await opened;
+
+        return claudeWith({
+          tool: "send_to_session",
+          input: { id: parentId, message: "Cause: a race in setup." },
+        });
+      },
+      text("Reported."),
+    ],
+  );
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const { id } = await chief();
+
+  await dm("12.1", "why is the test flaky?");
+  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+  expect(replies()[0]?.body.text).toBe("A worker is on it.");
+
+  parentId = id;
+  open();
+
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(2);
+
+  expect(replies()[1]?.body).toMatchObject({
+    channel: "D0DM",
+    thread_ts: "12.1",
+    text: "The worker found the cause.",
+  });
+  expect(worker.length).toBe(0);
+}, 90_000);
+
+it("refuses a Slack call whose shapes or bounds are not what main's chief can post", async () => {
+  await switchChiefOn();
+
+  const { urls } = fake();
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const { id } = await chief();
+  const owner = env.AGENT.getByName("owner");
+
+  const message = {
+    kind: "direct_message" as const,
+    channel: "D0DM",
+    ts: "14.1",
+    threadTs: "14.1",
+    user: "UOWNER",
+    text: "hello",
+    reply: false,
+    files: [],
+  };
+
+  const cases: [string, () => Promise<{ error: string } | object>][] = [
+    // A reply must address a channel and a thread as Slack writes them, and carry one message.
+    [
+      "channel",
+      () => owner.ownerSlackReply(id, { channel: "not a channel!", threadTs: "14.1", text: "hi" }),
+    ],
+    ["thread", () => owner.ownerSlackReply(id, { channel: "D0DM", threadTs: "nope", text: "hi" })],
+    [
+      "long text",
+      () =>
+        owner.ownerSlackReply(id, { channel: "D0DM", threadTs: "14.1", text: "x".repeat(3_901) }),
+    ],
+    // A reaction is main's one reaction, on a message that exists.
+    ["reaction", () => owner.ownerSlackWorking(id, { channel: "D0DM", ts: "nope", on: true })],
+    // A message's files are the entries a Slack event carries, at most twenty of them.
+    [
+      "files",
+      () =>
+        owner.ownerSlackPrepare(id, {
+          ...message,
+          files: Array.from({ length: 21 }, (_, index) => ({
+            id: `F${index}`,
+            name: "cat.png",
+            mimetype: "image/png",
+            size: 10,
+            url: "https://files.slack.com/files-pri/T1-F1/cat.png",
+          })),
+        }),
+    ],
+    [
+      "file name",
+      () =>
+        owner.ownerSlackPrepare(id, {
+          ...message,
+          files: [
+            {
+              id: "F1",
+              name: "x".repeat(300),
+              mimetype: "image/png",
+              size: 10,
+              url: "https://files.slack.com/files-pri/T1-F1/cat.png",
+            },
+          ],
+        }),
+    ],
+    ["text", () => owner.ownerSlackPrepare(id, { ...message, text: "x".repeat(16_385) })],
+  ];
+
+  for (const [name, call] of cases)
+    expect(await call(), name).toEqual({ error: expect.any(String) });
+
+  // Not one of them reached Slack, and none of them wrote anything in `owner`.
+  expect(urls).toEqual([]);
+}, 90_000);
+
+it("answers 503 when the object is too old to know slackDeliver", async () => {
+  await switchChiefOn();
+
+  const { bodies } = fake();
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const { id, home } = await chief();
+
+  // An object deployed before this call existed: the method is not there, so the RPC rejects.
+  const older = vi.spyOn(Agent.prototype, "slackDeliver").mockImplementation(async () => {
+    throw new TypeError("slackDeliver is not a function");
+  });
+
+  await dm("15.1", "hello", {}, 503);
+
+  older.mockRestore();
+
+  // Nothing was written for the event, and no turn ran: the retry is the first delivery.
+  expect(await threadState(home)).toBeUndefined();
+  expect(
+    await runInDurableObject(
+      env.AGENT.getByName(home),
+      async (agent) => (await agent["harness"].inspect(BACKGROUND_CONTEXT)).tasks.length,
+    ),
+  ).toBe(0);
+  expect(bodies).toEqual([]);
+
+  // The same event after the deploy is delivered once.
+  await dm("15.1", "hello");
+  await chiefAnswered(id, home, "Done");
+  expect(bodies.length).toBe(1);
+}, 90_000);
+
 it("costs owner a handful of reads per Slack event, and writes nothing for it", async () => {
   await switchChiefOn();
 
@@ -663,11 +1001,31 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
   expect(written.filter((key) => key.startsWith("slack") || key.startsWith("home:"))).toEqual([]);
   expect(ops.delete.mock.calls).toEqual([]);
 
-  // Reads: the profile main's intake already reads, the chief's `home:`, and one batched record read
-  // per Slack call the object makes (the identity check — prepare, :eyes: on, the post, :eyes: off),
-  // plus the object's borrowed settings. A fixed handful, never proportional to the message.
-  expect(ops.get.mock.calls.length).toBeGreaterThanOrEqual(8);
-  expect(ops.get.mock.calls.length).toBeLessThanOrEqual(16);
+  // Reads, pinned: what the event itself needs is fixed, and the only reads that vary are the ones
+  // `owner` caches per instance (the account's credentials and models) or only makes when the chief's
+  // row changed (the object's facts push).
+  const identity = JSON.stringify([homeKey(id), CHIEF_KEY]);
+
+  // SAFETY: a storage `get` spy records either one key or the array of keys it batched.
+  const keys = ops.get.mock.calls.map((call) =>
+    Array.isArray(call[0]) ? JSON.stringify((call[0] as unknown[]).map(String)) : String(call[0]),
+  );
+
+  const count = (key: string) => keys.filter((one) => one === key).length;
+
+  // Five profile reads: main's intake reads it once, and each Slack call the object makes reads it
+  // for the token (`makeSlackHost` reads it per call on main too: prepare, :eyes: on, the post,
+  // :eyes: off).
+  expect(count("slack:profile")).toBe(5);
+  // One home read for the delivery, one chief-record read for `ensureChief`, and one batched
+  // `home:` + `chief:session` read per Slack call (the identity check, four of them).
+  expect(count(homeKey(id))).toBe(1);
+  expect(count(CHIEF_KEY)).toBe(1);
+  expect(count(identity)).toBe(4);
+  // Everything else is the account's credentials and models, cached for the instance, and the
+  // object's own facts push. Nothing about the message's size.
+  expect(keys.length - 11).toBeGreaterThanOrEqual(0);
+  expect(keys.length - 11).toBeLessThanOrEqual(6);
 
   expect(
     await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>

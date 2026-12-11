@@ -807,11 +807,21 @@ export function slackNotice(host: Pick<SlackHost, "reply" | "enabled">) {
 
 export const slackThreadKey = (channel: string, threadTs: string) => `${channel}:${threadTs}`;
 
+/** How many files one event may carry to the chief's object: main's intake names the rest, never attaches them. */
+export const MAX_SLACK_FILES = 20;
+
+/** The longest text one event may carry, the slice `owner`'s own intake takes (`handleSlackEvent`). */
+export const MAX_SLACK_TEXT = 16_384;
+
 /**
  * What `owner` sends a session object to deliver one Slack event: the message, and the facts about
  * its sender that live in `owner` (Slack's settings). The object decides with the same rule
  * `owner` uses for the chief it hosts, from those facts and the threads it holds itself — so no
  * member list, no token and no secret reaches the object, and one event is one call.
+ *
+ * The event is the shape `owner`'s own intake admits, and the object bounds it again at the
+ * boundary (`slackDeliver`): text to `MAX_SLACK_TEXT`, the slice that intake takes, and at most
+ * `MAX_SLACK_FILES` files. Anything beyond is refused before a task exists.
  */
 export const SlackDeliverInput = Schema.Struct({
   event: SlackDelivery,
@@ -828,14 +838,22 @@ export const SlackDeliverInput = Schema.Struct({
 export type SlackDeliverInput = typeof SlackDeliverInput.Type;
 
 /**
- * What a session object answers for one event: accepted (the receipt and the task are committed
- * together), duplicate (the receipt was already there, so this is Slack retrying or a second copy),
- * or refused by the sender rule, which is logged rather than failed.
+ * What a session object answers for one event:
+ *
+ * - `accepted`: the receipt and the task are committed together;
+ * - `duplicate`: the receipt was already there, so this is Slack retrying or a second copy;
+ * - `refused`: the sender rule said no. Logged and answered 200 — the same as an intake that
+ *   decided the sender may not drive the chief;
+ * - `unavailable`: this object cannot take the event yet (it has adopted no session, or it does not
+ *   host the chief). `owner` answers Slack the retryable error for it, so a message that arrives
+ *   while the record exists but the object has not begun — the crash/repair window — is retried
+ *   instead of consumed.
  */
 export type SlackDeliverAnswer =
   | { status: "accepted" }
   | { status: "duplicate" }
-  | { status: "refused"; reason: string };
+  | { status: "refused"; reason: string }
+  | { status: "unavailable"; reason: string };
 
 /**
  * The sender rule, decided where the threads are: `owner` for the chief it hosts, the object that

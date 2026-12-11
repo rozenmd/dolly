@@ -822,15 +822,16 @@ it("treats a chief recorded without a conversation as no conversation's chief", 
   const [chief] = chiefOf(await list());
 
   const isChief = (conversation: ConversationId) =>
-    runInDurableObject(owner(), (agent) => agent["isChief"](conversation));
+    runInDurableObject(owner(), (agent) => agent["hostsChief"](conversation));
 
   const before = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<ChiefRecord>(CHIEF_KEY),
   );
 
-  // The Slack origin and relay checks ask isChief, and a Slack turn can no longer be reached with a
-  // conversation-less record (the intake refuses first, test/slack-chief.test.ts), so the reader
-  // they ask is asked here, before and after the record loses its conversation.
+  // The Slack origin and relay checks ask `hostsChief` (the reader that also answers for a chief in
+  // an object of its own), and a Slack turn can no longer be reached with a conversation-less record
+  // (the intake refuses first, test/slack-chief.test.ts), so the reader they ask is asked here,
+  // before and after the record loses its conversation.
   expect(await isChief(before!.conversation!)).toBe(true);
 
   const record = await forgetChiefConversation();

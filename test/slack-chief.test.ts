@@ -753,6 +753,86 @@ it("leaves a stopped turn as it is: no reply, and :eyes: still on (main's behavi
   ).toEqual(["reactions.add:eyes"]);
 }, 90_000);
 
+it("costs the chief owner hosts exactly what it did: one counted Slack event, no new state", async () => {
+  const { replies, chief } = fake();
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  // A first event, so everything an instance reads once is read before this measurement.
+  await dm("902.1", "warm up");
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(1);
+
+  const owner = env.AGENT.getByName("owner");
+
+  const ops = await runInDurableObject(owner, (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+
+  const harness = harnesses.at(-1)!;
+  const snapshot = vi.spyOn(harness, "snapshot");
+  const commit = vi.spyOn(harness, "commit");
+
+  await dm("903.1", "hello again");
+
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(2);
+
+  // Drain the run-end tasks too (the relay), so the counts cover the whole event.
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(
+          env.AGENT.getByName("owner"),
+          async () => (await harnesses.at(-1)!.inspect(BACKGROUND_CONTEXT)).tasks.length,
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(0);
+
+  // The counts main's chief pays for one delivered message, pinned: the profile (twice: the intake
+  // and the host's own call), the chief record and the sender's thread state on the intake side, the
+  // credential and model reads `ensureChief` makes, and the delivery's own writes. Nothing here is
+  // this PR's to change — a chief in an object of its own pays these in its own object instead — so
+  // any movement here is a regression on the existing chief and fails this test.
+  // MEASURED on this head and pinned: the profile (intake, then each host call), the account's
+  // connections and models, `chief:session`, the chief's name and metadata, the thread snapshots the
+  // intake and the delivery make, and the delivery's own writes. Nothing of this PR moves them — the
+  // chief in an object of its own pays the same work in its own object — so a change here is a
+  // regression on the existing chief and fails this test.
+  expect({
+    get: ops.get.mock.calls.length,
+    put: ops.put.mock.calls.length,
+    list: ops.list.mock.calls.length,
+    delete: ops.delete.mock.calls.length,
+    snapshot: snapshot.mock.calls.length,
+    commit: commit.mock.calls.length,
+  }).toEqual({ get: 22, put: 3, list: 0, delete: 1, snapshot: 19, commit: 1 });
+
+  // Nothing of the session-object path is touched for it: no home, no open marker, no switch write.
+  // SAFETY: a storage `get` spy records either one key or the array of keys it batched.
+  const keys = ops.get.mock.calls.map((call) =>
+    Array.isArray(call[0]) ? (call[0] as unknown[]).map(String) : String(call[0]),
+  );
+
+  expect(
+    keys.flat().filter((key) => key.startsWith("home:") || key.startsWith("create-open:")),
+  ).toEqual([]);
+  // SAFETY: a storage `put` spy records the value object it wrote.
+  expect(ops.put.mock.calls.flatMap((call) => Object.keys(call[0] as object))).not.toContain(
+    "settings:session-objects",
+  );
+
+  expect(chief).toBeDefined();
+}, 90_000);
+
 it("says in the thread when no model is connected", async () => {
   const { replies } = fake();
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
