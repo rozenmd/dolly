@@ -16,8 +16,9 @@ import { ConversationWorkspace } from "../src/workspace";
 
 /**
  * A web-app session `owner` starts itself, in an object of its own, through the one creator the worker
- * path already uses (`Agent.createWebSession` → `createSessionObject`). Nothing calls it yet: `POST
- * /api/sessions` still goes through `startSession`, and these tests are its only callers.
+ * path already uses (`Agent.createWebSession` → `createSessionObject`). `POST /api/sessions` reaches it
+ * through `startSession`, for a start whose own kind's switch is on (test/session-web-start.test.ts
+ * walks that whole path); these tests call it directly, so they own every step of a creation.
  *
  * What they prove, through the production paths and real Durable Objects: a web creation's writes are
  * one claim put (`create:<requestId>`, the home, the `session-origin:` record, the open marker and the
@@ -229,6 +230,7 @@ function createWebSession(input: {
   requestId?: string;
   model?: string;
   workspace?: { repository: string };
+  orchestrator?: boolean;
   startedOn?: {
     from: string;
     to: string;
@@ -477,6 +479,50 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   ).toEqual([[`remote-facts:${publicId}`, sessionDirKey(publicId)]]);
 }, 40_000);
 
+it("claims and begins an orchestrator in one put, with the flag in both records", async () => {
+  // Its own switch, alone: a start asking to be an orchestrator is the only one it moves.
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const requestId = crypto.randomUUID();
+  const puts = await countStorage();
+
+  // The object's first push is held, so everything below is the creation itself.
+  const held = vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+
+  const publicId = created(await createWebSession({ requestId, orchestrator: true }));
+  const home = sessionObjectNameOf(publicId);
+
+  held.mockRestore();
+
+  // One put, and the same reads and the same single put a plain web creation makes: the kind adds
+  // no storage operation to the creation, and nothing is written before the acknowledgement.
+  expect(counted(puts)).toEqual({ get: 9, put: 1, list: 0, delete: 1 });
+
+  // The claim a repeat or a repair rebuilds it from carries the flag, so a retried start is the
+  // same orchestrator — never a plain one, and never a second session.
+  expect(await stored("owner", `create:${requestId}`)).toMatchObject({
+    publicId,
+    orchestrator: true,
+  });
+  expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
+    kind: "web",
+    orchestrator: true,
+    at: expect.any(Number),
+  });
+
+  // Its own object's meta is the other record: what briefs it and what its row carries.
+  expect(
+    await stored<SessionMetadata>(home, sessionMetadataKey(await conversationOf(home))),
+  ).toMatchObject({ orchestrator: true });
+
+  // A repeat of the same request id answers the same orchestrator, and writes nothing.
+  puts.put.mockClear();
+  puts.delete.mockClear();
+
+  expect(created(await createWebSession({ requestId, orchestrator: true }))).toBe(publicId);
+  expect(counted(puts)).toMatchObject({ put: 0, delete: 0, list: 0 });
+}, 60_000);
+
 it("answers a finished repeat with the same session, writes nothing, and republishes nothing", async () => {
   await switchWebOn();
 
@@ -684,20 +730,13 @@ it("refuses what a web start in owner refuses, before anything is claimed", asyn
     error: "A web session cannot be started in its own object: that switch is off.",
   });
 
-  // An orchestrator is chosen by its own switch, and is not built yet: with the web switch on and the
-  // orchestrator's off it is refused by the switch, and with its own switch on it is refused as a change
-  // this one does not make.
+  // An orchestrator is chosen by its own switch: with the web switch on and the orchestrator's off
+  // it is refused by the switch, and the refusal writes nothing — the same two writes' worth of
+  // proof as every refusal below.
   await switchWebOn();
 
   expect(await owner().createWebSession({ model: MODEL, orchestrator: true })).toEqual({
     error: "An orchestrator cannot be started in its own object: that switch is off.",
-  });
-
-  await owner().setSessionObjects(false, undefined, { orchestrator: true });
-
-  expect(await owner().createWebSession({ model: MODEL, orchestrator: true })).toEqual({
-    error:
-      "An orchestrator in its own session object is not built yet, so this start made nothing.",
   });
 
   await switchWebOn();

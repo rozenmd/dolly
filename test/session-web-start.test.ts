@@ -7,12 +7,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { NewSession } from "../src/models";
 import { mockFetch } from "./titles";
+import { scripted } from "./parity";
 import { headers, signIn } from "./session";
-import { sessionObjectNameOf } from "./session-id";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { sessionDirKey, type SessionDirRecord } from "../src/session-directory";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
+import { remoteParentKey } from "../src/session-facts";
 import { SESSION_OBJECTS_KEY } from "../src/session-remote";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { ConversationWorkspace, type WorkspaceState } from "../src/workspace";
@@ -765,25 +767,314 @@ it("a creation finished by owner's own repair leaves a workspace a later session
   });
 }, 90_000);
 
-it("starts an orchestrator in owner whatever the orchestrator switch says", async () => {
-  await owner().setSessionObjects(false, undefined, { web: true, orchestrator: true });
+it("starts an orchestrator in owner when the web switch is on and the orchestrator's is not", async () => {
+  await switchWeb(true);
+
+  // Warm the instance first, so what the spies below record is the start and nothing else.
+  await owner().hasHomes();
+
+  const spies = await countStorage();
 
   const answered = await start({ orchestrator: true });
   const id = started(answered);
+  const conversation = await conversationOf("owner", id);
 
-  // Main's start: a 12-character id, a conversation here, and the orchestrator flag recorded.
+  // Main's start: a 12-character id, a conversation here, and the orchestrator flag recorded. The
+  // `web` switch never moves an orchestrator: its kind's own switch is what would.
   expect(id).toHaveLength(12);
+  expect(writesOf(spies)).toEqual(
+    mainWrites(id, conversation, createdSession(answered).workspaceId),
+  );
   expect(await stored("owner", `session:${id}`)).toBeDefined();
   expect(await stored("owner", homeKey(id))).toBeUndefined();
+  expect(await stored("owner", sessionOriginKey(id))).toBeUndefined();
   expect(await stored<{ orchestrator?: boolean }>("owner", sessionDirKey(id))).toMatchObject({
     home: "owner",
     kind: "web",
     orchestrator: true,
   });
+  expect(await stored<SessionMetadata>("owner", metaKey(conversation))).toMatchObject({
+    orchestrator: true,
+    workspaceId: createdSession(answered).workspaceId,
+  });
+
+  // Nothing of the object home was written: no claim, no marker, no origin record, no home.
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create:"))).toEqual([]);
+
+  // The setting is read at most once per instance — `switchWeb` already wrote it, which is what
+  // this instance's cache holds — and a second orchestrator start reads nothing either.
   expect(
-    await stored<SessionMetadata>("owner", metaKey(await conversationOf("owner", id))),
-  ).toMatchObject({ orchestrator: true, workspaceId: createdSession(answered).workspaceId });
+    spies.get.mock.calls.map(getKeys).filter((read) => read.includes("settings:session-objects")),
+  ).toHaveLength(0);
+
+  spies.get.mockClear();
+
+  const again = started(await start({ orchestrator: true }));
+
+  expect(again).toHaveLength(12);
+  expect(
+    spies.get.mock.calls.map(getKeys).filter((read) => read.includes("settings:session-objects")),
+  ).toEqual([]);
 }, 60_000);
+
+it("reads the session-objects setting once per instance for orchestrators, as for any web start", async () => {
+  // Neither switch is touched, so this instance's cache is cold: the start's one look at the
+  // setting is what makes the switch work at all, and every later start on the same instance
+  // answers from memory. Nothing else about the start changes: the writes are main's.
+  await owner().hasHomes();
+
+  const spies = await countStorage();
+  const answered = await start({ orchestrator: true });
+  const id = started(answered);
+
+  expect(id).toHaveLength(12);
+  expect(
+    spies.get.mock.calls.map(getKeys).filter((read) => read.includes("settings:session-objects")),
+  ).toHaveLength(1);
+  expect(writesOf(spies)).toEqual(
+    mainWrites(id, await conversationOf("owner", id), createdSession(answered).workspaceId),
+  );
+
+  spies.get.mockClear();
+  spies.put.mockClear();
+
+  expect(started(await start({ orchestrator: true }))).toHaveLength(12);
+  expect(
+    spies.get.mock.calls.map(getKeys).filter((read) => read.includes("settings:session-objects")),
+  ).toEqual([]);
+}, 60_000);
+
+it("starts an orchestrator in its own object when the orchestrator switch is on", async () => {
+  // Its own switch alone: the `web` switch stays off, and a plain start below still goes to `owner`.
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const requestId = crypto.randomUUID();
+
+  const answered = await start({
+    requestId,
+    orchestrator: true,
+    workspace: { repository: "octo/app" },
+  });
+
+  const id = started(answered);
+  const home = sessionObjectNameOf(id);
+  const workspaceId = createdSession(answered).workspaceId;
+
+  // The same body main answers, with a 16-character id: its shape alone says where it lives.
+  expect(id).toHaveLength(16);
+  expect(Object.keys(answered.body).sort()).toEqual(START_FIELDS);
+
+  const conversation = await adoptedConversation(home);
+
+  // `owner`'s own record of the creation says it was started as an orchestrator, in the one put that
+  // brings the session into being, and its claim carries the flag a retry resumes from.
+  expect(await stored("owner", sessionOriginKey(id))).toEqual({
+    kind: "web",
+    orchestrator: true,
+    at: expect.any(Number),
+  });
+
+  const claim = await stored<{ publicId: string; workspaceId: string; orchestrator?: boolean }>(
+    "owner",
+    `create:${requestId}`,
+  );
+
+  expect(claim).toMatchObject({ publicId: id, workspaceId, orchestrator: true });
+
+  // Its object writes the flag into its own meta with the rest of the start, which is what briefs it
+  // and what its row carries; `owner` keeps no conversation-keyed record of the session at all.
+  expect(await stored<SessionMetadata>(home, metaKey(conversation))).toEqual({
+    createdAt: expect.any(Number),
+    workspaceId,
+    speed: "standard",
+    autoFallback: true,
+    orchestrator: true,
+  });
+
+  const keys = await keysOf("owner");
+
+  expect(keys).not.toContain(`session:${id}`);
+  expect(keys).not.toContain(`session-meta:${conversation}`);
+  expect(keys).not.toContain(`session-alias:${conversation}`);
+
+  // Its first push is where everything `owner` lists it by comes from: the directory record is built
+  // from the origin record above, never from the push, and the row is listed as an orchestrator.
+  await expect.poll(() => owner().remoteFact(id), { timeout: 20_000, interval: 100 }).toBeDefined();
+
+  expect(await stored("owner", sessionDirKey(id))).toMatchObject({
+    kind: "web",
+    home,
+    orchestrator: true,
+  });
+  expect((await owner().sessions()).find((row) => row.id === id)).toMatchObject({
+    id,
+    orchestrator: true,
+  });
+
+  // A plain start on the same setting stays in `owner`: the orchestrator switch never moves one.
+  expect(started(await start({}))).toHaveLength(12);
+
+  // A repeat of the same request id is the same orchestrator, and writes nothing.
+  const repeated = await start({ requestId, orchestrator: true });
+
+  expect(started(repeated)).toBe(id);
+  expect(repeated.body).toEqual(answered.body);
+}, 90_000);
+
+it("briefs an orchestrator in its own object, and lists it by its area", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  // Every model request body, in order: the orchestrator's own first run is the one under test.
+  const bodies: string[] = [];
+
+  mockFetch(async (input, init) => {
+    bodies.push(new TextDecoder().decode(await new Response(init?.body).arrayBuffer()));
+
+    return scripted([{ say: "Ready" }])(input, init);
+  });
+
+  const id = started(await start({ orchestrator: true }));
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      content: "Own the public API in api/\nand keep it green",
+      requestId: crypto.randomUUID(),
+    }),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect.poll(() => bodies.length, { timeout: 30_000, interval: 100 }).toBeGreaterThan(0);
+
+  // Its prompt carries the orchestrator briefing, from the meta its own begin wrote: the same
+  // section a session `owner` hosts is given, not a worker's.
+  expect(bodies[0]).toContain("You are an orchestrator");
+  expect(bodies[0]).toContain("Coordinate, don't investigate.");
+
+  // Its row carries the flag and its area: the first line of the owner's first message, which is
+  // also the title the transcript gives it.
+  await expect
+    .poll(
+      async () => {
+        const row = (await owner().sessions()).find((candidate) => candidate.id === id);
+
+        return row === undefined ? "no row" : JSON.stringify([row.orchestrator, row.area]);
+      },
+      { timeout: 20_000, interval: 200 },
+    )
+    .toBe(JSON.stringify([true, "Own the public API in api/"]));
+
+  // The chief's way of finding one: `list_sessions orchestrator: true` includes it, by area. The
+  // reader is an ordinary session `owner` hosts, which may read the list as it always could.
+  const reader = started(await start({}));
+  const readerConversation = conversationId(await conversationOf("owner", reader));
+
+  expect(reader).toHaveLength(12);
+
+  const listed = Schema.decodeUnknownSync(
+    Schema.Struct({
+      ok: Schema.Boolean,
+      sessions: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            orchestrator: Schema.optional(Schema.Boolean),
+            area: Schema.optional(Schema.String),
+          }),
+        ),
+      ),
+    }),
+  )(
+    await runInDurableObject(owner(), (agent) =>
+      agent["answerSelfQuery"]({ action: "list_sessions", orchestrator: true }, readerConversation),
+    ),
+  );
+
+  expect(listed.ok).toBe(true);
+  expect(listed.sessions?.find((session) => session.id === id)).toMatchObject({
+    orchestrator: true,
+    area: "Own the public API in api/",
+  });
+  expect(listed.sessions?.some((session) => session.id === reader)).toBe(false);
+}, 90_000);
+
+it("spawns a worker into an object of its own and keeps ask_owner", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  mockFetch(
+    scripted([
+      {
+        call: {
+          name: "spawn_task",
+          arguments: () => ({ prompt: "Read the API's billing module", mode: "ask" }),
+        },
+      },
+      {
+        call: {
+          name: "ask_owner",
+          arguments: () => ({ question: "Should the API stay on one workspace?" }),
+        },
+      },
+      { say: "Spawned, and asked" },
+    ]),
+  );
+
+  const before = new Set(await keysOf("owner"));
+  const id = started(await start({ orchestrator: true }));
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Own the API", requestId: crypto.randomUUID() }),
+  });
+
+  expect(sent.status).toBe(202);
+
+  // The worker it spawned: `owner` minted it a home of its own, and recorded this session as its
+  // parent. Depth 0 is what got it created at all: `createChildForSessionObject` refuses a spawn
+  // from a session that is not at the top of its tree, so a wrong depth is a refused spawn.
+  await expect
+    .poll(
+      async () =>
+        (await keysOf("owner")).filter(
+          (key) => key.startsWith("home:") && !before.has(key) && key !== homeKey(id),
+        ).length,
+      { timeout: 30_000, interval: 200 },
+    )
+    .toBe(1);
+
+  const childKey = (await keysOf("owner")).filter(
+    (key) => key.startsWith("home:") && !before.has(key) && key !== homeKey(id),
+  )[0];
+
+  if (childKey === undefined) throw new Error("the spawn recorded no home for its worker");
+
+  const child = asPublicId(childKey.slice("home:".length));
+
+  expect(await stored("owner", homeKey(child))).toBe(sessionObjectNameOf(child));
+  expect(await stored("owner", remoteParentKey(child))).toBe(id);
+
+  const adopted = await runInDurableObject(objectFor(child), (agent) => agent["adopted"]);
+
+  // The worker lives in an object of its own, as a spawned worker always does, and its adoption
+  // names the orchestrator as its parent: nothing about it is hosted in `owner`.
+  expect(adopted).toMatchObject({ publicId: child, kind: "worker", parentPublicId: id });
+  expect(await stored("owner", `session:${child}`)).toBeUndefined();
+
+  // ask_owner: the orchestrator is a top-level session, so the question is the owner's, and its
+  // own object's row carries it — `owner` stores the row the object pushed.
+  await expect
+    .poll(
+      async () => {
+        const row = (await owner().sessions()).find((candidate) => candidate.id === id);
+
+        return row?.attention?.reason === "question" ? row.attention.detail : "no question";
+      },
+      { timeout: 30_000, interval: 200 },
+    )
+    .toBe("Should the API stay on one workspace?");
+}, 120_000);
 
 it("creates the chief of staff in owner with the web switch on", async () => {
   await switchWeb(true);

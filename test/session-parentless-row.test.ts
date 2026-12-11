@@ -125,6 +125,8 @@ type WebStart = {
   speed?: "standard" | "fast" | "ultrafast";
   autoFallback?: boolean;
   thinkingLevel?: string;
+  /** Started as an orchestrator, which its own switch gates (and which `createWebSession` records). */
+  orchestrator?: boolean;
 };
 
 /** A web session, through the owner-only method the web app's composer will call. */
@@ -716,4 +718,54 @@ it("pins an object-hosted session exactly as owner-hosted one, and stores the pi
   expect(restored.rows.find((row) => row.id === publicId)?.pinnedAt).toBeUndefined();
   expect(restored.counts).toEqual(before);
   expect(restored.pinned).toBe(0);
+}, 60_000);
+
+it("keeps orchestrator and its area only as owner's own record states them", async () => {
+  // A plain web session, hosted in its own object, whose push claims to be an orchestrator: the
+  // claim is dropped, because the origin record `owner` wrote for it says it was not started as one.
+  const plain = await createWebSession();
+  const plainFacts = await pushed(plain);
+
+  if (plainFacts === undefined) throw new Error("the session pushed no facts");
+
+  await owner().sessionFacts({
+    ...plainFacts,
+    seq: plainFacts.seq + 1,
+    running: false,
+    row: { ...plainFacts.row, orchestrator: true, area: "A forged area" },
+  });
+
+  const forged = await stored<SessionFacts>("owner", remoteFactsKey(plain));
+
+  expect(forged?.row.orchestrator).toBeUndefined();
+  expect(forged?.row.area).toBeUndefined();
+  expect((await listed(plain))?.orchestrator).toBeUndefined();
+
+  // The other direction: an orchestrator `owner` recorded as one stays one when a push omits the
+  // flag — the shape an object built before its own meta carried it would send — and keeps no area
+  // it did not state (only the object hosting the session can read the owner's first message).
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const lead = await createWebSession({ orchestrator: true });
+  const leadFacts = await pushed(lead);
+
+  if (leadFacts === undefined) throw new Error("the orchestrator pushed no facts");
+
+  const { orchestrator: _pushed, area: _area, ...older } = leadFacts.row;
+
+  expect(leadFacts.row.orchestrator).toBe(true);
+  expect(await stored("owner", sessionOriginKey(lead))).toMatchObject({ orchestrator: true });
+
+  await owner().sessionFacts({
+    ...leadFacts,
+    seq: leadFacts.seq + 1,
+    running: false,
+    row: { ...older, id: lead },
+  });
+
+  const kept = await stored<SessionFacts>("owner", remoteFactsKey(lead));
+
+  expect(kept?.row.orchestrator).toBe(true);
+  expect(kept?.row.area).toBeUndefined();
+  expect((await listed(lead))?.orchestrator).toBe(true);
 }, 60_000);
