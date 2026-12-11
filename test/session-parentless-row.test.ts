@@ -6,6 +6,7 @@ import { mockFetch } from "./titles";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { sessionOriginKey } from "../src/session-origin";
+import { homeKey } from "../src/session-home";
 import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import type { SessionListCounts } from "../src/session-list";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
@@ -716,4 +717,103 @@ it("pins an object-hosted session exactly as owner-hosted one, and stores the pi
   expect(restored.rows.find((row) => row.id === publicId)?.pinnedAt).toBeUndefined();
   expect(restored.counts).toEqual(before);
   expect(restored.pinned).toBe(0);
+}, 60_000);
+
+it("hands a parentless web root's MCP scope to its grandchild unchanged", async () => {
+  // Two servers, as Settings stores them: the root's answer must be both of them, and the
+  // grandchild's the same, not a narrowed copy and not nothing.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+      posthog: { type: "http", id: "posthog-1", url: "https://mcp.posthog.example/mcp" },
+    }),
+  );
+
+  const root = await createWebSession();
+
+  await pushed(root);
+
+  // Two spawns, each from the object hosting its parent: the root `owner` created itself, then the
+  // worker it spawned, so all three sessions live in objects of their own.
+  const worker = await spawnFrom(env.AGENT.getByName(sessionObjectNameOf(root)), root, "One hop down");
+
+  expect(await stored("owner", homeKey(worker))).toBe(sessionObjectNameOf(worker));
+
+  const grandchild = await spawnFrom(
+    env.AGENT.getByName(sessionObjectNameOf(worker)),
+    worker,
+    "Two hops down",
+  );
+
+  expect(await stored("owner", homeKey(grandchild))).toBe(sessionObjectNameOf(grandchild));
+
+  // The root's scope: a web session with no automation run gets every server (`workerScope` in
+  // agent.ts), and the servers come with it.
+  const fromRoot = await owner().ownerMcp(root);
+
+  expect(fromRoot.scope).toEqual({});
+  expect(Object.keys(fromRoot.servers).sort()).toEqual(["linear", "posthog"]);
+
+  // Two hops away, the walk ends at the same origin record, so the grandchild borrows exactly what
+  // its root may: the same scope, the same servers. A grandchild cannot borrow more than its root,
+  // and here there is nothing to borrow less of.
+  const fromGrandchild = await owner().ownerMcp(grandchild);
+
+  expect(fromGrandchild.scope).toEqual(fromRoot.scope);
+  expect(Object.keys(fromGrandchild.servers).sort()).toEqual(["linear", "posthog"]);
+
+  // Why this tree has no narrowed variant, rather than one this test leaves out: the only narrowing
+  // `workerScope` applies is the automation run of the conversation the walk ends at in `owner`
+  // (`host.parent`, read from `owner`'s own harness), and a session `owner` created in an object of
+  // its own has no conversation here — the walk ends at its origin record with no `parent` at all.
+  // An automation's run is a conversation in `owner` (automations.ts creates it there), so a run's
+  // root is always `owner`-hosted; its workers and grandchildren are the shapes a run narrows, and
+  // `test/session-object.test.ts` pins that they still are.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](root))).toEqual({
+    origin: { kind: "web" },
+  });
+  expect(await stored("owner", `session:${root}`)).toBeUndefined();
+}, 60_000);
+
+it("keeps spawning from a web root once the web switch and then the setting are off", async () => {
+  // A session `owner` created itself, in an object of its own: the switches gate where sessions
+  // that start in `owner` go, never whether a session already in an object of its own may spawn.
+  const root = await createWebSession();
+
+  await pushed(root);
+
+  expect(await stored("owner", homeKey(root))).toBe(sessionObjectNameOf(root));
+
+  const spawning = env.AGENT.getByName(sessionObjectNameOf(root));
+
+  // The web switch off, with the whole setting still on.
+  expect(await owner().setSessionObjects(true, undefined, { web: false })).toMatchObject({
+    enabled: true,
+    web: false,
+  });
+
+  const first = await spawnFrom(spawning, root, "With the web switch off");
+
+  // The child is in an object of its own, recorded where the spawn put it: a new session never
+  // starts in `owner` because a switch turned off, and this one was not started by a switch at all.
+  expect(await stored("owner", homeKey(first))).toBe(sessionObjectNameOf(first));
+  expect(await depthOf(sessionObjectNameOf(first))).toBe(1);
+
+  // And the whole setting off: still a spawn, still an object of its own.
+  expect(await owner().setSessionObjects(false)).toMatchObject({ enabled: false });
+
+  const second = await spawnFrom(spawning, root, "With the setting off");
+
+  expect(await stored("owner", homeKey(second))).toBe(sessionObjectNameOf(second));
+  expect(await depthOf(sessionObjectNameOf(second))).toBe(1);
+
+  // Both are the root's children, one hop out, as a spawn from any top-of-tree session is: the
+  // parent's own registry holds them, and its list serves them.
+  expect(await spawning.children(root)).toMatchObject({
+    total: 2,
+    children: expect.arrayContaining([
+      expect.objectContaining({ id: first, title: "With the web switch off" }),
+      expect.objectContaining({ id: second, title: "With the setting off" }),
+    ]),
+  });
 }, 60_000);

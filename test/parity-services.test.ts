@@ -565,3 +565,78 @@ forEachHome(
     },
   },
 );
+
+forEachHome(
+  "the mcp tool lists and calls a server connected in owner from a web-started session too",
+  async (home) => {
+    // The same server, added through the same Settings route: `owner` is where a connection is
+    // written whichever home runs, and the `mcp` tool is the only thing the session itself calls.
+    const added = await home.route("POST", "/api/connections/mcp", {
+      name: "parity",
+      url: "https://mcp.parity.example/mcp",
+      headers: { Authorization: "Bearer parity-token" },
+    });
+
+    if (added.status !== 200)
+      throw new Error(`could not connect the fake MCP server: ${added.status}`);
+
+    home.script(
+      script(
+        scripted([
+          {
+            call: {
+              name: "mcp",
+              arguments: () => ({
+                code: 'const found = search("create issue"); return found.items.map((item) => item.signature)',
+              }),
+            },
+          },
+          {
+            call: {
+              name: "mcp",
+              arguments: () => ({
+                code: 'return await tools.parity.create_issue({ title: "Parity issue" })',
+              }),
+            },
+          },
+          { say: "Used it" },
+        ]),
+        false,
+        true,
+      ),
+    );
+
+    // Started the way the composer starts one: no parent, no briefing, the owner's own first word.
+    // The object home creates it in an object of its own (`createWebSession`, through
+    // `startSession`); the local home hosts it as main does.
+    await home.startWeb("Use the MCP server", { answer: "Used it" });
+
+    const results = await home.toolResults();
+
+    return {
+      // Whether the run was offered the tool at all: a harness that does not know it refuses a call
+      // with "Tool mcp is not available" before any server is reached. A web-started session has no
+      // parent to inherit from, so this also proves the borrow the scenario below makes from a
+      // spawned worker's parent is not what makes MCP work — the session's own origin is.
+      mcpOffered: !results.some((result) => result.text.includes("Tool mcp is not available")),
+      results,
+    };
+  },
+  {
+    // No gap: a web-started session borrows `owner`'s servers through the same walk a spawned
+    // worker's does (`ownerMcp` → `workerScope` → `hostedFrom`, mcp-borrowed.ts), and the walk ends
+    // at the origin record `createWebSession` writes for it. Both homes must offer the tool and
+    // answer the same catalogue and the same call result.
+    baseline: (observation) => {
+      expect(observation.mcpOffered).toBe(true);
+      expect(observation.results).toEqual([
+        {
+          tool: "mcp",
+          isError: false,
+          text: expect.stringContaining("tools.parity.create_issue"),
+        },
+        { tool: "mcp", isError: false, text: 'Created {"title":"Parity issue"} via create_issue' },
+      ]);
+    },
+  },
+);
