@@ -854,6 +854,9 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
     requestId,
     orchestrator: true,
     workspace: { repository: "octo/app" },
+    // The settings its own children start on, which are the orchestrator's own metadata.
+    workerModel: MODEL,
+    workerThinkingLevel: "high",
   });
 
   const id = started(answered);
@@ -862,7 +865,9 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
 
   // The same body main answers, with a 16-character id: its shape alone says where it lives.
   expect(id).toHaveLength(16);
-  expect(Object.keys(answered.body).sort()).toEqual(START_FIELDS);
+  expect(Object.keys(answered.body).sort()).toEqual(
+    [...START_FIELDS, "workerModel", "workerThinkingLevel"].sort(),
+  );
 
   const conversation = await adoptedConversation(home);
 
@@ -889,6 +894,8 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
     speed: "standard",
     autoFallback: true,
     orchestrator: true,
+    workerModel: MODEL,
+    workerThinkingLevel: "high",
   });
 
   const keys = await keysOf("owner");
@@ -914,8 +921,14 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
   // A plain start on the same setting stays in `owner`: the orchestrator switch never moves one.
   expect(started(await start({}))).toHaveLength(12);
 
-  // A repeat of the same request id is the same orchestrator, and writes nothing.
-  const repeated = await start({ requestId, orchestrator: true });
+  // A repeat of the same request id is the same orchestrator, and writes nothing: the answer is the
+  // first call's, worker settings included, because the caller named the same start again.
+  const repeated = await start({
+    requestId,
+    orchestrator: true,
+    workerModel: MODEL,
+    workerThinkingLevel: "high",
+  });
 
   expect(started(repeated)).toBe(id);
   expect(repeated.body).toEqual(answered.body);
@@ -1074,6 +1087,111 @@ it("spawns a worker into an object of its own and keeps ask_owner", async () => 
       { timeout: 30_000, interval: 200 },
     )
     .toBe("Should the API stay on one workspace?");
+}, 120_000);
+
+it("follows the worker it spawned: a no-id session_turn wait watches it and wakes on its end", async () => {
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  // The model is keyed on which session is asking, never on request order: the orchestrator's prompt
+  // carries the orchestrator section, a worker's does not.
+  const woken: string[] = [];
+
+  mockFetch(async (input, init) => {
+    const body = new TextDecoder().decode(
+      new Uint8Array(await new Response(init?.body).arrayBuffer()),
+    );
+
+    if (!body.includes("You are an orchestrator")) {
+      // The worker's own first run: it answers a few seconds later, so the orchestrator registers its
+      // wait while the worker is still running. A timer, not a promise resolved from the test: a
+      // request that outlives its turn that way crashes the Workers runtime.
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+
+      return scripted([{ say: "Worker done" }])(input, init);
+    }
+
+    // How many tool results the orchestrator already has: none, the spawn's, then the wait's.
+    const rounds = body.split("function_call_output").length - 1;
+
+    if (rounds === 0)
+      return scripted([
+        {
+          call: {
+            name: "spawn_task",
+            arguments: () => ({ prompt: "Do the tiny thing", mode: "ask" }),
+          },
+        },
+      ])(input, init);
+
+    if (rounds === 1)
+      return scripted([
+        { call: { name: "wait_for", arguments: () => ({ kind: "session_turn" }) } },
+      ])(input, init);
+
+    // The wake, and nothing else, carries a watched session's last message.
+    if (body.includes("Last assistant message (tail):")) {
+      woken.push(body.includes("Worker done") ? "woken with the worker's end" : "woken without it");
+
+      return scripted([{ say: "Woken" }])(input, init);
+    }
+
+    // The turn that registered the wait ends with a short status line.
+    return scripted([{ say: "Waiting" }])(input, init);
+  });
+
+  const id = started(await start({ orchestrator: true }));
+
+  const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Own the API", requestId: crypto.randomUUID() }),
+  });
+
+  expect(sent.status).toBe(202);
+
+  /** The tool results the orchestrator's own transcript holds, newest last. */
+  const results = async () => {
+    const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
+
+    if (response.status !== 200) return [];
+
+    const snapshot = Schema.decodeUnknownSync(Snapshot)(await response.json());
+
+    return snapshot.entries
+      .flatMap((entry) => entry.model ?? [])
+      .filter((message) => message.role === "toolResult")
+      .map((message) => ({
+        tool: message.toolName ?? "",
+        text: Schema.is(Schema.String)(message.content)
+          ? message.content
+          : message.content.map((block) => block.text ?? "").join(""),
+      }));
+  };
+
+  // A wait with no session named watches this session's own children — the worker it just spawned,
+  // which lives in an object of its own. It is not the "this session has none" refusal an empty
+  // conversation-keyed registry would give.
+  await expect
+    .poll(
+      async () => {
+        const waited = (await results()).find((result) => result.tool === "wait_for");
+
+        return waited === undefined ? "no wait yet" : waited.text;
+      },
+      { timeout: 30_000, interval: 100 },
+    )
+    .toContain("'s turn");
+
+  const waited = (await results()).find((result) => result.tool === "wait_for");
+
+  expect(waited?.text).not.toContain("this session has none");
+
+  // Its end wakes the orchestrator, in its own object, through `owner`: the wake carries the
+  // worker's last words, and the session carries on.
+  await expect
+    .poll(() => woken, { timeout: 30_000, interval: 100 })
+    .toContain("woken with the worker's end");
+  await expect.poll(async () => (await results()).length, { timeout: 30_000 }).toBe(2);
 }, 120_000);
 
 it("creates the chief of staff in owner with the web switch on", async () => {
