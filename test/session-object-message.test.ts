@@ -423,7 +423,8 @@ it("refuses a sender whose root carries an automation run, as main did", async (
 }, 60_000);
 
 it("refuses a read-only sender outside its own family, before it asks owner", async () => {
-  const parent = await webSessionInOwner();
+  // A checkout of its own, so the worker gets a workspace a read-only spawn can inherit.
+  const parent = await webSessionInOwner({ repository: "octo/app" });
   const worker = await workerInObject(parent.publicId, "ask");
   const target = await webSessionInObject();
   const message = "A read-only worker may not steer another session";
