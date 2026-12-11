@@ -634,6 +634,7 @@ it("applies a rename's sync in revision order, so a delayed one cannot undo a ne
     code: "NOVA",
     objectName: "project-ACME",
     codeRevision: 2,
+    archivedAt: null,
   });
 
   expect((await newIssue("ACME", "After both renames", NOW + 5)).issue.key).toBe("NOVA-1");
@@ -1261,6 +1262,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 0,
+    archivedAt: null,
   });
 
   const requestId = uuid();
@@ -1295,11 +1297,13 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ZENO",
     objectName: "project-ACME",
     codeRevision: 1,
+    archivedAt: null,
   });
   await expect(directory().resolve({ code: "ZENO" })).resolves.toEqual({
     code: "ZENO",
     objectName: "project-ACME",
     codeRevision: 1,
+    archivedAt: null,
   });
   await expect(call("projects", (object) => object.resolve({ code: "NOPE" }))).rejects.toThrow(
     /Project `NOPE` was not found/,
@@ -1379,6 +1383,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 2,
+    archivedAt: null,
   });
   expect(
     await inObject("projects", (sql) =>
@@ -1579,6 +1584,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 0,
+    archivedAt: null,
   });
 
   await expect(

@@ -456,6 +456,11 @@ it("a chief in its own object may name a project, but a stale chief answer is ne
     expect(made.body.project).toBe("ACME");
     expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
 
+    // A chief answer is never cached: the object holds only canRead/id/ancestors for a non-chief.
+    expect(
+      await runInDurableObject(home.stub, (agent) => agent["issuesActorCache"]),
+    ).toBeUndefined();
+
     // A new chief is created: this session is no longer the chief. The next write is scoped again;
     // a cached `chief: true` would still have let it write ACME.
     const successor = mintPublicId();
@@ -528,6 +533,142 @@ it("lets a chief created in its own object write another project", async () => {
     expect((await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title)).toEqual(
       ["From the real chief object"],
     );
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a chief's archived target even when GEN is also archived", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    // Materialise GEN, then archive it directly: the API forbids archiving the tracker's home.
+    await directory().listProjects({ includeArchived: true });
+
+    await runInDurableObject(directory(), (_instance, state) =>
+      state.storage.sql.exec(
+        "UPDATE project SET archived_at = ? WHERE code IN ('GEN', 'ACME')",
+        Date.now(),
+      ),
+    );
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, {
+        session: home.publicId,
+        // SAFETY: `localId` is the chief conversation's canonical id in `owner`.
+        conversation: Number(home.localId) as ConversationId,
+      } satisfies ChiefRecord);
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Archived target", requestId: uuid() },
+        "Refused",
+      ),
+    );
+
+    await home.prompt("Name the archived target", { answer: "Refused" });
+
+    const result = await issueResult(home);
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("is archived");
+    expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+    expect(await members()).toEqual([]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("treats a non-chief's named own project exactly like an unnamed write", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    await directory().archiveProject(Date.now(), { code: "ACME", requestId: uuid() });
+
+    home.script(
+      issueCall({ action: "create", title: "Unnamed ordinary", requestId: uuid() }, "Made unnamed"),
+    );
+    await home.prompt("Write without a code", { answer: "Made unnamed" });
+
+    const unnamed = await issueResult(home);
+
+    expect(unnamed.isError).toBe(false);
+    expect(unnamed.body.project).toBe("ACME");
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Named ordinary", requestId: uuid() },
+        "Made named",
+      ),
+    );
+    await home.prompt("Write with the same code", { answer: "Made named" });
+
+    const named = await issueResult(home);
+
+    expect(named.isError).toBe(false);
+    expect(named.body.project).toBe("ACME");
+    expect((await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+      ["Named ordinary", "Unnamed ordinary"],
+    );
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("masks a new project refusal with the current secrets", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+  const secret = "ABCDEF";
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject(secret, home.publicId);
+    await newProject("OTHER");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+      agent["redaction"]?.invalidate();
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "OTHER", title: "Not mine", requestId: uuid() },
+        "Refused",
+      ),
+    );
+
+    await home.prompt("Name another project", { answer: "Refused" });
+
+    const result = await issueResult(home);
+
+    expect(result.isError).toBe(true);
+    expect(result.text).not.toContain(secret);
+    expect(result.text).toContain("[redacted]");
+    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();

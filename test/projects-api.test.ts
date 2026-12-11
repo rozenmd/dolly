@@ -123,6 +123,20 @@ beforeEach(async () => {
 // installed for the next test.
 afterEach(() => vi.restoreAllMocks());
 
+it("bootstraps GEN when a fresh resolve asks for it while enabled", async () => {
+  await trackerOn();
+
+  expect(await read("/GEN/issues")).toEqual({
+    status: 200,
+    body: {
+      code: "GEN",
+      issues: [],
+      counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
+      nextCursor: null,
+    },
+  });
+});
+
 it("answers exactly what an unmatched path answers, from one directory call, while the switch is off", async () => {
   const listProjects = vi.spyOn(Projects.prototype, "listProjects");
   const settings = vi.spyOn(Projects.prototype, "settings");
