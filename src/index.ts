@@ -351,6 +351,10 @@ app.get("/api/auth/github", async (c) => {
   // record's owner and expiry itself: a token nothing recorded signs this browser out, never in.
   // Safe to delete once no `owner` object can still be a version behind (one deploy, say).
   if (!Number.isSafeInteger(result.ownerId) || result.ownerId <= 0) {
+    // Event name only: a sign-in answer must never carry a token or a login into a log.
+    console.error(
+      JSON.stringify({ event: "auth_sign_in_previous_version", operation: "auth.register" }),
+    );
     c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
 
     return c.json({ state: "signed_in", login: result.login });

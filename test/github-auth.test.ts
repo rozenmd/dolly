@@ -448,6 +448,25 @@ type PreviousPollAnswer = {
 
 type PreviousSessionAnswer = { login: string; ownerId: number; expires: number };
 
+it("names the field a sign-in payload is missing, and no value with it", async () => {
+  const token = `missing-${"a".repeat(35)}`;
+
+  // SAFETY: the owner id this leaves out is exactly the field the message must name.
+  const value = { token, login: "octocat" } as Parameters<Auth["register"]>[1];
+
+  let message = "";
+
+  try {
+    await env.AUTH.getByName("auth").register(Date.now(), value);
+  } catch (cause) {
+    message = cause instanceof Error ? cause.message : String(cause);
+  }
+
+  expect(message).toBe("Invalid sign-in (ownerId)");
+  expect(message).not.toContain(token);
+  expect(message).not.toContain("octocat");
+});
+
 describe("a sign-in across a deploy, while `owner` still runs the previous version", () => {
   // What the previous `poll` answered: the login and the session token, with no owner id. It also
   // stored the token as the legacy record `legacySession` writes.
