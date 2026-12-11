@@ -39,6 +39,10 @@
  * - `kind: "worker"` is a session in its own object that has reported to `owner`. Its `home` is the
  *   object's name, derived from the id in the one place that defines that name (session-id.ts), so
  *   the record and the `home:` key `owner` recorded beside it cannot disagree.
+ * - `kind: "automation"` is a run of an automation in an object of its own. It is vocabulary in this
+ *   change and nothing writes it: an automation run is still a conversation in `owner`, so this
+ *   build only knows the word — a push that states it, or an origin record of that kind, is what a
+ *   later creation path's record will be built from.
  *
  * A new creation path adds a kind; it never changes the meaning of one that exists, so a reader can
  * branch on `kind` without learning about the paths added after it.
@@ -140,6 +144,16 @@ export type SessionDirRecord =
        * not when the spawn was claimed (session-facts.ts writes them together).
        */
       createdAt: number;
+    }
+  | {
+      /**
+       * Its own object, named after the public id it was minted with: a run of an automation, which
+       * has no parent either. Nothing writes this record yet (see the kind's note above).
+       */
+      home: SessionObjectHome;
+      kind: "automation";
+      /** Epoch ms, from `owner`'s origin record, when `owner` created the run's session. */
+      createdAt: number;
     };
 
 /** What a write site knows when it writes a record: the rest is derived here, once. */
@@ -164,6 +178,15 @@ export type SessionDirEntry =
       /** The parent's public id, when `owner` recorded one (see `SessionDirRecord`). */
       parent?: PublicSessionId;
       createdAt: number;
+    }
+  | {
+      /**
+       * A run of an automation, from `owner`'s own `session-origin:` record (session-origin.ts): the
+       * kind of session `owner` creates with no parent, like a web one, and never a spawned child.
+       */
+      kind: "automation";
+      publicId: PublicSessionId;
+      createdAt: number;
     };
 
 /**
@@ -177,7 +200,7 @@ export function sessionDirRecord(entry: SessionDirEntry): SessionDirRecord {
     return {
       home: objectHome(entry.publicId),
       kind: entry.kind,
-      ...(entry.parent !== undefined && { parent: entry.parent }),
+      ...(entry.kind === "worker" && entry.parent !== undefined && { parent: entry.parent }),
       createdAt: entry.createdAt,
     };
   }

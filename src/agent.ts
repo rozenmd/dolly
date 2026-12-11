@@ -591,6 +591,29 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
 }
 
 /**
+ * The origin one of `owner`'s own `session-origin:` records (`session-origin.ts`) names, for the way
+ * `hostedFrom` reports where a parentless session came from: the web origin, and nothing else.
+ *
+ * A record of a kind this build writes no session with yet — `automation`, the vocabulary this
+ * change adds — answers undefined, exactly as a value this build cannot read does, so every caller
+ * that refuses on an unknown origin refuses on it: the MCP scope (not `web`, so none), the `dolly`
+ * tool's session reads (`originMayReadSessions`), the message reach of a web-started session, and
+ * `statusFrom`'s widest leg (`webRooted`, so a caller with such a record reads its own family and
+ * nothing else). The calls that decode the record themselves (`homedTarget`, `deliverFrom`,
+ * `ownerAutomations`) are refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone.
+ * The creation that writes an `automation` record is the change that widens them, one answer at a
+ * time, and none of those moves before then.
+ *
+ * The readers that only test the record for presence — `sessionFacts`, `publishRemote`, `rowOrigin`,
+ * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind today, so an
+ * `automation` one is accepted there as an unknown value is; session-origin.ts lists them and what
+ * the change that writes one has to decide about each.
+ */
+function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
+  return record?.kind === "web" ? { kind: "web" } : undefined;
+}
+
+/**
  * Whether `id` has the shape of a session `owner` creates in an object of its own: the 16-character
  * public id `mintObjectSessionId` is the only mint of (session-id.ts), in its canonical case. Pure
  * and in memory, so `Coordination` can ask it in either role before it spends a read or an RPC on an
@@ -1461,6 +1484,7 @@ type SessionObjectKind = Extract<SessionDirRecord, { home: SessionObjectHome }>[
 const SESSION_OBJECT_KINDS = {
   web: true,
   worker: true,
+  automation: true,
 } as const satisfies Readonly<Record<SessionObjectKind, true>>;
 
 /**
@@ -1495,34 +1519,29 @@ function statedSessionKind(kind: string | undefined): SessionObjectKind | undefi
  * Where the session came from is `owner`'s own record, and it decides what the record says:
  *
  * - a `child-parent:` value means a parent spawned it, so it is a worker whatever its push states
- *   (`web` is not a kind a spawn can be: `owner` only records that for a session it created itself),
- *   and the parent is named when that value is a public id;
+ *   (`web` and `automation` are not kinds a spawn can be: `owner` only records them for a session it
+ *   created itself), and the parent is named when that value is a public id;
  * - no parent, and a `session-origin:` value (session-origin.ts): `owner` created this session
- *   itself, in an object of its own, with no parent. The record is `web`, its `orchestrator` comes
- *   from that value, and it names no parent. The push's own `kind` cannot change it: the push carries
- *   no caller identity, and this record is the one `owner` can prove.
+ *   itself, in an object of its own, with no parent. The record is the kind that value names — `web`,
+ *   with its `orchestrator`, today — and it names no parent. The push's own `kind` cannot change it:
+ *   the push carries no caller identity, and this record is the one `owner` can prove.
  */
 function firstFactsDirectory(
   publicId: PublicSessionId,
   recorded: { parent: string } | { origin: SessionOriginRecord },
-  kind: SessionObjectKind | undefined,
 ) {
-  // The web session `owner` created itself, with no parent: its kind, its flag and its creation
-  // instant are that record's.
+  // The session `owner` created itself, with no parent: its kind, its flag and its creation instant
+  // are that record's.
   const origin = "origin" in recorded ? recorded.origin : undefined;
 
   // The parent a spawn recorded, when it is one `owner` can name outside itself.
   const parentPublicId = "parent" in recorded ? parsePublicId(recorded.parent) : undefined;
 
-  // The kind the push states that `owner` agrees with — for a session with a recorded parent that is
-  // a worker, the only kind a spawn can be (`sessionFacts` keeps no other) — or a worker when it
-  // stated none.
-  const spawned: "worker" = kind === undefined || kind === "web" ? "worker" : kind;
-
   const entry: SessionDirEntry =
     origin === undefined
       ? {
-          kind: spawned,
+          // A session with a recorded parent is a worker, whatever kind its push stated.
+          kind: "worker",
           publicId,
           ...(parentPublicId !== undefined && { parent: parentPublicId }),
           // When the object first reported, not when the spawn was claimed.
@@ -1535,7 +1554,7 @@ function firstFactsDirectory(
           // When `owner` created the session, from its own record: an object reporting later does
           // not move it.
           createdAt: origin.at,
-          ...(origin.orchestrator === true && { orchestrator: true }),
+          ...(origin.kind === "web" && origin.orchestrator === true && { orchestrator: true }),
         };
 
   return { publicId, record: sessionDirRecord(entry) };
@@ -3234,16 +3253,16 @@ export class Agent extends DurableObject<Env> {
   /**
    * Store the session-objects setting. `parents` limits new remote spawns to those parent public
    * ids; omitting it lifts the limit, and an empty list allows none. `kinds` carries the per-kind
-   * switches (`web`, `orchestrator`), each off when omitted: this writes the whole value, so an
-   * omitted optional field clears a stored one, exactly as `parents` already does. Recorded, so it
-   * survives an eviction; no session, home or conversation is written, moved or deleted by
-   * changing it either way, and a value stored before the list existed is only replaced by the
-   * next call.
+   * switches (`web`, `orchestrator`, `automation`), each off when omitted: this writes the whole
+   * value, so an omitted optional field clears a stored one, exactly as `parents` already does.
+   * Recorded, so it survives an eviction; no session, home or conversation is written, moved or
+   * deleted by changing it either way, and a value stored before the list existed is only replaced
+   * by the next call.
    */
   async setSessionObjects(
     enabled: boolean,
     parents?: readonly string[],
-    kinds: Pick<SessionObjectsSetting, "web" | "orchestrator"> = {},
+    kinds: Pick<SessionObjectsSetting, SessionObjectSwitchKind> = {},
   ) {
     this.ownerOnly();
 
@@ -3261,6 +3280,7 @@ export class Agent extends DurableObject<Env> {
       ...(checked !== undefined && { parents: checked }),
       ...(kinds.web !== undefined && { web: kinds.web === true }),
       ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
+      ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
     };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
@@ -3592,7 +3612,7 @@ export class Agent extends DurableObject<Env> {
     const decidedRow = pushedAttention?.reason === "pr_ready" ? rowWithoutBadge : claimedRow;
     const { orchestrator: _pushedOrchestrator, area: pushedArea, ...plainRow } = decidedRow;
     const recordedOrigin = "origin" in provenance ? provenance.origin : undefined;
-    const orchestrated = recordedOrigin?.orchestrator === true;
+    const orchestrated = recordedOrigin?.kind === "web" && recordedOrigin.orchestrator === true;
 
     const ownedRow = orchestrated
       ? {
@@ -3662,8 +3682,7 @@ export class Agent extends DurableObject<Env> {
     // precedes the session it describes, and its `kind` comes from `owner`'s own record of where the
     // session came from — the parent it recorded, or the origin record it wrote when it created the
     // session itself — never from the push (session-directory.ts).
-    const directory =
-      known === undefined ? firstFactsDirectory(publicId, provenance, kind) : undefined;
+    const directory = known === undefined ? firstFactsDirectory(publicId, provenance) : undefined;
 
     const saved = await this.remoteFacts.save(canonical, directory);
 
@@ -8267,9 +8286,9 @@ export class Agent extends DurableObject<Env> {
     if (recorded === undefined) {
       // A session `owner` created itself, with no parent: its origin is the one its own record says,
       // which is the same answer a web-started session in `owner` gets from the walk below.
-      const origin = await this.ownedOrigin(id);
+      const origin = originFromRecord(await this.ownedOrigin(id));
 
-      return origin === undefined ? undefined : { origin: { kind: origin.kind } };
+      return origin === undefined ? undefined : { origin };
     }
 
     let root: string = recorded;
@@ -8301,9 +8320,9 @@ export class Agent extends DurableObject<Env> {
       // at all and the answer is the origin `owner` recorded for it. Otherwise nothing proves an
       // origin, and the caller refuses as it always has.
       if (next === undefined) {
-        const origin = await this.ownedOrigin(root);
+        const origin = originFromRecord(await this.ownedOrigin(root));
 
-        return origin === undefined ? undefined : { origin: { kind: origin.kind } };
+        return origin === undefined ? undefined : { origin };
       }
 
       root = next;
