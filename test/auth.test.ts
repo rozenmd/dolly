@@ -290,8 +290,10 @@ describe("an unreadable key list", () => {
     for (let index = 0; index < 8; index++)
       expect((await request(accessCookie(access))).status).toBe(502);
 
-    // A cold cache and a failing load: one attempt for the window, not one per request.
-    expect(keyList.mock.calls.length).toBeLessThanOrEqual(2);
+    // A cold cache and a failing load: exactly one attempt for the window, not one per request.
+    // Only the first request is outside the floor; the loader throws, so the cache stays empty and
+    // every later request in the window is answered from it without an object call.
+    expect(keyList.mock.calls.length).toBe(1);
 
     // A live renewal still proves who is asking, so an outage does not lock the browser out.
     expect((await request(`${accessCookie(access)}; ${renewalCookie()}`)).status).toBe(404);
@@ -503,24 +505,35 @@ describe("cross-site requests", () => {
 });
 
 describe("sign-out failures", () => {
-  it("clears both cookies and answers the error even when the object cannot record it", async () => {
+  it("keeps the credential when the revocation could not be recorded, so a retry can revoke it", async () => {
     await signIn();
 
-    vi.spyOn(Auth.prototype, "signOut").mockImplementation(async () => {
+    const signOut = vi.spyOn(Auth.prototype, "signOut").mockImplementation(async () => {
       throw new Error("auth object unavailable");
     });
 
-    const signedOut = await SELF.fetch(`${worker}/api/auth/session`, {
-      method: "DELETE",
-      headers: signedIn,
-    });
+    const signOutOnce = () =>
+      SELF.fetch(`${worker}/api/auth/session`, { method: "DELETE", headers: signedIn });
 
-    expect(signedOut.status).toBe(502);
-    expect(await signedOut.json()).toEqual({ error: "Request failed; check Worker logs" });
-    expect(signedOut.headers.getSetCookie()).toEqual([
+    const failed = await signOutOnce();
+
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
+    // Nothing was revoked, so nothing is cleared: the browser is still signed in.
+    expect(failed.headers.getSetCookie()).toEqual([]);
+    expect((await request(renewalCookie())).status).toBe(404);
+
+    // With the object back, the same credential revokes the record, and only then is it cleared.
+    signOut.mockRestore();
+
+    const retried = await signOutOnce();
+
+    expect(retried.status).toBe(200);
+    expect(retried.headers.getSetCookie()).toEqual([
       `${ACCESS_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict`,
       `${RENEWAL_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`,
     ]);
+    expect((await request(renewalCookie())).status).toBe(401);
   });
 });
 
@@ -576,7 +589,30 @@ describe("the owner copy", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(start + 31 * 24 * 60 * 60 * 1000));
 
-    await request(renewalCookie());
+    // The revoked credential stays refused, whether the tombstone went with the rotation or with
+    // its own expiry.
+    expect((await request(renewalCookie())).status).toBe(401);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect(await state.storage.get(`auth:revoked:${hash}`)).toBeUndefined();
+    });
+  });
+
+  it("sweeps a tombstone when the keys rotate, before any renewal touches it", async () => {
+    await signIn();
+
+    const start = Date.now();
+
+    await SELF.fetch(`${worker}/api/auth/session`, { method: "DELETE", headers: signedIn });
+
+    const hash = await sha256(token);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(start + 31 * 24 * 60 * 60 * 1000));
+
+    // Reading the key list rotates the ring, and the tombstone sweep rides that rotation — no
+    // renewal has looked at the tombstone, so only the sweep can remove it.
+    await env.AUTH.getByName("auth").keyList(Date.now());
 
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
       expect(await state.storage.get(`auth:revoked:${hash}`)).toBeUndefined();

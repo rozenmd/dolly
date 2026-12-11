@@ -377,13 +377,12 @@ app.get("/api/auth/github", async (c) => {
 app.delete("/api/auth/session", async (c) => {
   const token = cookieValue(c.req.raw, RENEWAL_COOKIE) ?? "";
 
-  let failure: unknown;
-
   try {
     // One object call: the tombstone, the record and the legacy copy in `owner` all go there.
     await c.env.AUTH.getByName("auth").signOut(Date.now(), token);
   } catch (cause) {
-    failure = cause;
+    // Nothing was revoked, so this browser is not signed out: keep its credential (the only handle
+    // that can revoke the record) and say the sign-out failed, so pressing it again still works.
     console.error(
       JSON.stringify({
         event: "auth_signout_failed",
@@ -391,14 +390,13 @@ app.delete("/api/auth/session", async (c) => {
         error: cause instanceof Error ? cause.message : String(cause),
       }),
     );
+
+    return c.json({ error: "Request failed; check Worker logs" }, 502);
   }
 
-  // Cleared whatever the object did: this browser must not keep a credential it has signed out of.
   for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
 
-  return failure === undefined
-    ? c.json({ signedIn: false })
-    : c.json({ error: "Request failed; check Worker logs" }, 502);
+  return c.json({ signedIn: false });
 });
 
 app.post("/api/auth/chatgpt", (c) =>
