@@ -1958,3 +1958,116 @@ it("settles a run once, and a later push cannot flip the settled row", async () 
   });
   expect(hosted.after).toEqual(hosted.before);
 }, 90_000);
+
+/** A model whose answer the test gives: the turn waits until `release`, so a test can lose its end. */
+function heldModel() {
+  let release: (text: string) => void = () => {};
+
+  const answered = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+
+  const requests = model(async () => answer(await answered));
+
+  return { requests, release: (text: string) => release(text) };
+}
+
+it("settles an answered run whose end was lost to a restart, from the conversation's own answer", async () => {
+  const recovered = async (own: boolean) => {
+    const held = heldModel();
+
+    if (own) await switchOn();
+    else await switchOff();
+
+    const automation = await create({
+      name: own ? "Lost answer own object" : "Lost answer hosted",
+      prompt: "Do the thing",
+    });
+
+    const run = await runByHand(automation.id);
+    const sessionId = run.body.sessionId;
+
+    if (sessionId === undefined) throw new Error("the run answered no session");
+
+    await expect.poll(() => held.requests.length, { timeout: 10_000 }).toBe(1);
+
+    if (own) {
+      // The crash this covers: the answer is committed and the run ends, but the write that tells
+      // `owner` how it ended never lands. Both the hook's write and the task graph's lost-end read
+      // are silenced, as they are in the window between them; the restart brings the real ones back.
+      await runInDurableObject(
+        env.AGENT.getByName(sessionObjectNameOf(publicIdOf(sessionId))),
+        (agent) => {
+          agent["recordRunEnd"] = async () => {};
+
+          agent["recordLostRunEnd"] = async () => false;
+        },
+      );
+    }
+
+    held.release("The summary both sides keep");
+
+    await expect
+      .poll(async () => (await transcript(sessionId)).includes("The summary both sides keep"), {
+        timeout: 15_000,
+      })
+      .toBe(true);
+
+    if (own) {
+      // Nothing has told `owner`: the row is still running on the end that was never written.
+      expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+
+      await abortAllDurableObjects();
+
+      // Any request starts the object; its start reads the end from what the conversation holds.
+      await env.AGENT.getByName(sessionObjectNameOf(publicIdOf(sessionId))).status(1, true);
+    }
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status, { timeout: 20_000 })
+      .toBe("succeeded");
+
+    const [row] = await runsOf(automation.id);
+
+    if (own) {
+      // A settled row is not flipped by a later start or a contradictory push.
+      const publicId = publicIdOf(sessionId);
+
+      await abortAllDurableObjects();
+      await env.AGENT.getByName(sessionObjectNameOf(publicId)).status(1, true);
+      expect(
+        await owner().sessionFacts({
+          publicId,
+          seq: 50_002,
+          row: {
+            id: publicId,
+            model: MODEL,
+            title: "Lost answer own object",
+            repository: "",
+            updatedAt: Date.now(),
+            archived: false,
+          },
+          running: false,
+          at: Date.now(),
+          runEnd: { status: "failed", error: "A lost end, contradicted" },
+        }),
+      ).toMatchObject({ stored: true });
+    }
+
+    const [after] = await runsOf(automation.id);
+
+    return {
+      status: run.status,
+      row: { status: row?.status, summary: row?.summary },
+      after: { status: after?.status, summary: after?.summary },
+    };
+  };
+
+  const own = await recovered(true);
+  const hosted = await recovered(false);
+
+  // The same HTTP answer, status and summary as the run the switch hosts in `owner`.
+  expect(own).toEqual(hosted);
+  expect(own.row).toEqual({ status: "succeeded", summary: "The summary both sides keep" });
+  expect(own.after).toEqual(own.row);
+}, 150_000);

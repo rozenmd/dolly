@@ -1979,6 +1979,13 @@ const runOpenKey = (automationId: string, runKey: string) =>
  */
 const RUN_SUMMARY_CHARS = 1_000;
 
+/**
+ * Newest entries scanned for a run's final answer when its end was never written (a crash between
+ * the answer and the write): the answer is the newest assistant entry, and a boundary can place a
+ * queued input or a bookkeeping entry after it, so a few are looked at rather than only the newest.
+ */
+const RUN_END_SCAN_ENTRIES = 20;
+
 /** The two halves of a run marker's key, or undefined for a marker this build cannot read. */
 function openedRun(marker: string): { automationId: string; runKey: string } | undefined {
   if (!marker.startsWith(RUN_OPEN_PREFIX)) return undefined;
@@ -2677,6 +2684,14 @@ export class Agent extends DurableObject<Env> {
    * (`recordRunEnd`), so a restart between the turn and the push that carries it loses nothing.
    */
   private runEnd: SessionFacts["runEnd"];
+  /**
+   * Whether this instance has recorded the current turn's end: `afterRun` does that for a run that
+   * answered (now inside the generation's durable `finish` phase), the stop paths for one that
+   * stopped, and the lost-end path for one whose write never happened. Cleared when the next turn
+   * starts, so the task graph's end-of-run reading only reads the conversation when an end is
+   * really missing.
+   */
+  private runEndRecorded = false;
   /** Resends of `factsWakePending` so far; bounded so a wake that never lands frees the row. */
   private factsWakeAttempts = 0;
   private factsSeq: number | undefined;
@@ -8513,8 +8528,10 @@ export class Agent extends DurableObject<Env> {
     this.factsRunning = running;
 
     if (running) {
-      // A new run: whatever ended before is no longer "the current interrupt".
+      // A new run: whatever ended before is no longer "the current interrupt", and the previous
+      // turn's end is not this one's.
       this.interruptedRun = undefined;
+      this.runEndRecorded = false;
       this.watchOwnActivity(id);
     } else {
       this.stopOwnActivity();
@@ -8525,10 +8542,12 @@ export class Agent extends DurableObject<Env> {
       if (ended) {
         void this.healPublication();
 
-        // And a run of an automation that ended without an answer never reaches `afterRun`, so its
-        // end is recorded here, from the live document's `runFailure`, exactly as a stop records it.
-        // Guarded by the kind before any call, so every other session pays nothing for this.
-        if (this.adopted?.kind === "automation") this.ctx.waitUntil(this.recordStoppedRunEnd(id));
+        // And a run of an automation that ended must have its end recorded: `afterRun` does it for
+        // an answer (inside the generation's durable finish phase), the stop paths for a stop, so
+        // this reads the conversation only when none of them did — a failed turn, or a write that
+        // never landed. Guarded by the kind before any call, so every other session pays nothing.
+        if (this.adopted?.kind === "automation" && !this.runEndRecorded)
+          this.ctx.waitUntil(this.recordLostRunEnd(id));
       }
     }
 
@@ -9527,9 +9546,23 @@ export class Agent extends DurableObject<Env> {
           }
         : { status: "succeeded", summary: text.slice(0, RUN_SUMMARY_CHARS) };
 
+    await this.writeRunEnd(conversationId, end);
+  }
+
+  /**
+   * Store one turn's end and arm the push that states it (`SessionFacts.runEnd`): the one write
+   * every end path makes, so a start can read it back (`restoreRunEnd`) and `owner` settles the
+   * row once from it. `runEndRecorded` is the instance's answer for the task graph, which must not
+   * read the conversation again for an end that is already here.
+   */
+  private async writeRunEnd(
+    conversationId: ConversationId,
+    end: NonNullable<SessionFacts["runEnd"]>,
+  ) {
     await this.ctx.storage.put(RUN_END_KEY(conversationId), end);
 
     this.runEnd = end;
+    this.runEndRecorded = true;
     this.remoteFactsChanged();
   }
 
@@ -9575,15 +9608,78 @@ export class Agent extends DurableObject<Env> {
 
       const end = this.stoppedRunEnd(live.runFailure.reason, interrupted);
 
-      await this.ctx.storage.put(RUN_END_KEY(conversationId), end);
-
-      this.runEnd = end;
-      this.remoteFactsChanged();
+      await this.writeRunEnd(conversationId, end);
 
       return true;
     } catch (error) {
       // Best effort, like every other end-of-turn record: the next start reads the live document
       // again and the settle it owes `owner` is not lost by a failed write or read here.
+      console.warn("automation_run_end_failed", {
+        event: "automation_run_end_failed",
+        ...exceptionDetails(error),
+      });
+
+      return false;
+    }
+  }
+
+  /**
+   * The newest committed assistant entry of a conversation, when a run's end is missing: the entry
+   * `afterRun` would have been handed as the run's answer, read back from what the conversation
+   * durably holds. Undefined for a run that never answered.
+   */
+  private async lastAnswerEntry(conversationId: ConversationId): Promise<EntryId | undefined> {
+    const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+
+    if (!conversation) return undefined;
+
+    const page = await conversation.entries(
+      { order: "descending" },
+      RUN_END_SCAN_ENTRIES,
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+
+    for (const entry of page.items)
+      if (entry.model?.some((message) => message.role === "assistant")) return entry.id;
+
+    return undefined;
+  }
+
+  /**
+   * Record the end of an automation run whose own object never wrote one, from what the conversation
+   * durably holds: a live turn means its end is still to come; `runFailure` says why one ended
+   * unanswered (the stop and failure paths of `recordStoppedRunEnd`); with neither, the newest
+   * assistant entry is the answer `afterRun` would have read, and `recordRunEnd` builds exactly the
+   * same summary from it. So a crash between an answer and the write `afterRun` makes — or a hook
+   * that failed — cannot leave the row `running`.
+   *
+   * Runs at a start (`restoreRunEnd`) and when the task graph sees the run end; `runEndRecorded`
+   * keeps the normal answer path from reading the conversation again.
+   */
+  private async recordLostRunEnd(conversationId: ConversationId): Promise<boolean> {
+    if (this.adopted?.kind !== "automation") return false;
+
+    try {
+      const live = await this.harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT);
+
+      if (live?.run !== undefined) return false;
+
+      if (live?.runFailure !== undefined)
+        return await this.recordStoppedRunEnd(
+          conversationId,
+          this.interruptedRun === conversationId ||
+            (await this.ctx.storage.get<boolean>(interruptKey(conversationId))) === true,
+        );
+
+      const answer = await this.lastAnswerEntry(conversationId);
+
+      if (answer === undefined) return false;
+
+      await this.recordRunEnd(conversationId, answer);
+
+      return true;
+    } catch (error) {
       console.warn("automation_run_end_failed", {
         event: "automation_run_end_failed",
         ...exceptionDetails(error),
@@ -9608,20 +9704,18 @@ export class Agent extends DurableObject<Env> {
 
     if (stored !== undefined) {
       this.runEnd = stored;
+      this.runEndRecorded = true;
       this.remoteFactsChanged();
 
       return;
     }
 
-    // No end is stored: either the run has not ended, or it ended without an answer and the write
-    // above never happened (a restart between the end and the push). `runFailure` tells the two
-    // apart, so the end a run `owner` hosts would already have settled is recorded here. The
-    // interrupt marker still on disk says which text an aborted run gets: that path stops only the
-    // generation, and a run `owner` hosts is settled by its deliver phase then.
-    const interrupted =
-      (await this.ctx.storage.get<boolean>(interruptKey(adopted.conversation))) === true;
-
-    await this.recordStoppedRunEnd(adopted.conversation, interrupted);
+    // No end is stored: a turn may still be live, or one ended and the write never happened (a
+    // restart between the end and the push). The live document and the conversation's own answer
+    // tell the two apart, so the end a run `owner` hosts would already have settled is recorded
+    // here; a run that answered has its final assistant entry, and a failed or stopped one its
+    // `runFailure`.
+    await this.recordLostRunEnd(adopted.conversation);
   }
 
   private async buildRemoteFacts(
@@ -11455,8 +11549,17 @@ export class Agent extends DurableObject<Env> {
             // Also outside the run: a status line for listings, from state Dolly already keeps.
             this.ctx.waitUntil(this.recordStatus(api.conversationId, run));
             // And, for a run of an automation, how its turn ended: the row `owner` settles from it
-            // (`SessionFacts.runEnd`). Every other session returns before reading anything.
-            this.ctx.waitUntil(this.recordRunEnd(api.conversationId, run.answer));
+            // (`SessionFacts.runEnd`). Every other session returns before reading anything. Awaited,
+            // not a `waitUntil`: this hook runs inside the generation's durable `finish` phase, so a
+            // crash before the write makes Pi ask the hook again — main's durability, where a run
+            // `owner` hosts settles from its durable `AutomationRunTask`. A write that still fails
+            // leaves the end for the task graph's end-of-run reading (`recordLostRunEnd`).
+            await this.recordRunEnd(api.conversationId, run.answer).catch((error) =>
+              console.warn("automation_run_end_failed", {
+                event: "automation_run_end_failed",
+                ...exceptionDetails(error),
+              }),
+            );
             // And the run's new entries into transcript search, from the conversation's watermark.
             // A session object that was given a search shard then feeds those parts to it, in this
             // same chain, once the local pass has written them. Every other object does exactly
