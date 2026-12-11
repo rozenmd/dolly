@@ -1,8 +1,17 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { projectObjectName, Projects } from "../src/projects";
-import { issuePageViews, issueThreadViews, projectViews } from "../src/projects-routes";
+import {
+  IssuePageAnswer,
+  issuePageViews,
+  issueThreadViews,
+  projectViews,
+  ProjectsAnswer,
+  ThreadAnswer,
+} from "../src/projects-routes";
 import { headers, signIn } from "./session";
 
 /**
@@ -70,7 +79,14 @@ type Body = {
   nextCursor?: string | null;
   issue?: { number: number; key: string; epicNumber: number | null; title: string };
   comments?: { id: number; body: string }[];
-  pulls?: { repository: string; number: number; state: string | null }[];
+  pulls?: {
+    repository: string;
+    number: number;
+    url: string | null;
+    state: string | null;
+    title: string | null;
+    checkedAt: number | null;
+  }[];
   nextCommentId?: number | null;
 };
 
@@ -85,9 +101,8 @@ async function newProject(code: string, title = `${code} work`) {
 }
 
 async function newIssue(code: string, title: string, at = NOW) {
-  return (
-    await projectObject(code).createIssue(at, { title, author: "owner", requestId: uuid() })
-  ).issue;
+  return (await projectObject(code).createIssue(at, { title, author: "owner", requestId: uuid() }))
+    .issue;
 }
 
 beforeEach(signIn);
@@ -158,7 +173,10 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
   expect((await read("?archived=0")).body.projects?.map((project) => project.code)).toEqual([
     "ACME",
   ]);
-  expect(await read("?archived=yes")).toEqual({ status: 400, body: { error: "Expected archived=1" } });
+  expect(await read("?archived=yes")).toEqual({
+    status: 400,
+    body: { error: "Expected archived=1" },
+  });
 
   // The project's own page starts empty, and its header counts are the project object's answer.
   expect(await read("/ACME/issues")).toEqual({
@@ -369,8 +387,16 @@ it("answers one issue with its comments, its epic number and its linked pulls", 
     title: "The export drops the last row",
   });
   expect(thread.body.comments?.map((comment) => comment.body)).toEqual(["one", "two"]);
+  // The stored fields come back as they were stored, with no reshaping here.
   expect(thread.body.pulls).toEqual([
-    { repository: "acme/example", number: 12, state: "open" },
+    {
+      repository: "acme/example",
+      number: 12,
+      url: "https://example.test/acme/example/12",
+      state: "open",
+      title: "A pull",
+      checkedAt: NOW,
+    },
   ]);
   expect(thread.body.nextCommentId).toBeNull();
 
@@ -434,7 +460,10 @@ it("refuses bad input with a 400 and a missing project or issue with a 404", asy
   // The number is validated before the project is resolved: a bad number is a 400 even there.
   expect((await read("/GONE/issues/0")).status).toBe(400);
 
-  expect(await read("/ACME/issues/99")).toEqual({ status: 404, body: { error: "Issue not found" } });
+  expect(await read("/ACME/issues/99")).toEqual({
+    status: 404,
+    body: { error: "Issue not found" },
+  });
 });
 
 it("reads without writing: a GET creates no project, issue, comment or request row", async () => {
@@ -463,25 +492,17 @@ it("reads without writing: a GET creates no project, issue, comment or request r
 });
 
 it("reads an older answer as the shape it is, and refuses one it cannot read as a 503", async () => {
-  // A list answer written by step 1: the fields this route reads, without the `objectName` step 2
-  // added, and with an archived row a step-1 directory always listed whatever was asked.
+  // A step-1 directory's list answer: the fields this route reads, without the `objectName` step 2
+  // added, and with an archived row a step-1 directory always listed whatever was asked for.
   const older = {
     projects: [
-      {
-        code: "ACME",
-        title: "Acme work",
-        description: null,
-        ownerSession: "session-1",
-        createdAt: NOW,
-        archivedAt: null,
-      },
+      { code: "ACME", title: "Acme work", description: null, archivedAt: null, createdAt: NOW },
       {
         code: "BETA",
         title: "Beta work",
         description: "The old one",
-        ownerSession: null,
-        createdAt: NOW,
         archivedAt: NOW,
+        createdAt: NOW,
       },
     ],
   };
@@ -489,28 +510,40 @@ it("reads an older answer as the shape it is, and refuses one it cannot read as 
   expect(projectViews(older, false)).toEqual([
     { code: "ACME", title: "Acme work", description: null, archived: false, createdAt: NOW },
   ]);
-  expect(projectViews(older, true)?.map((project) => project.archived)).toEqual([false, true]);
+  expect(projectViews(older, true).map((project) => project.archived)).toEqual([false, true]);
 
-  // A page and a thread without the counts, the pulls or the next position a newer object answers:
-  // a missing field is read as none, not refused.
+  // A page without the counts or the next position, and a thread without the pulls: a field an
+  // answer does not carry is read as none, not refused.
   expect(issuePageViews({ issues: [] })).toEqual({ issues: [], nextCursor: null });
-  expect(issueThreadViews({ issue: { number: 1 }, comments: [] })).toEqual({
-    issue: { number: 1 },
-    comments: [],
+
+  await newProject("ACME");
+
+  const { issue } = await projectObject("ACME").createIssue(NOW, {
+    title: "An issue",
+    author: "owner",
+    requestId: uuid(),
+  });
+  const answered = await projectObject("ACME").getIssue({ number: issue.number });
+
+  expect(issueThreadViews({ issue: answered.issue, comments: answered.comments })).toEqual({
+    issue: answered.issue,
+    comments: answered.comments,
     pulls: [],
     nextCommentId: null,
   });
 
-  // An answer this build cannot read at all is neither a 200 nor a 500.
-  expect(projectViews(null, false)).toBeUndefined();
-  expect(projectViews({ projects: [{ code: 42 }] }, false)).toBeUndefined();
-  expect(issuePageViews({ issues: "none" })).toBeUndefined();
-  expect(issueThreadViews({ comments: [] })).toBeUndefined();
+  // An answer this build cannot read at all is refused before it reaches a client, so the route
+  // answers the app's 503 rather than a 200 full of fields nobody can use.
+  expect(Option.isNone(Schema.decodeUnknownOption(ProjectsAnswer)(null))).toBe(true);
+  expect(
+    Option.isNone(Schema.decodeUnknownOption(ProjectsAnswer)({ projects: [{ code: 42 }] })),
+  ).toBe(true);
+  expect(Option.isNone(Schema.decodeUnknownOption(IssuePageAnswer)({ issues: "none" }))).toBe(true);
+  expect(Option.isNone(Schema.decodeUnknownOption(ThreadAnswer)({ comments: [] }))).toBe(true);
 
-  // End to end: a directory answer whose object this route cannot use (an object that is not one
-  // the tracker answers on) is the app's 503, not a 500 with a stack. A missing method — an object
-  // still running the previous deploy for a few minutes — takes the same path.
-  await newProject("ACME");
+  // End to end: a directory answer whose object this route cannot use (a name the tracker does not
+  // answer as a project object) is the app's 503, not a 500 with a stack. An object still running
+  // the previous deploy — with no `listIssues` or `getIssue` at all — takes the same path.
   await inObject("projects", (sql) =>
     sql.exec("UPDATE project SET object_name = 'nonsense' WHERE code = 'ACME'"),
   );

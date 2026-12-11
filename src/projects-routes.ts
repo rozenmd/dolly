@@ -166,8 +166,8 @@ function decodeCursor(
 /**
  * One project as `GET /api/projects` answers it. `objectName` is not here on purpose: it is where a
  * caller inside the Worker finds a project's issues, not something the web app needs, and not
- * reading it is what lets a directory written by step 1 (which answered no such field) answer this
- * route unchanged.
+ * reading it is what lets a directory written by step 1 (which answered no such field) decode here
+ * unchanged.
  */
 const AnsweredProject = Schema.Struct({
   code: Schema.String,
@@ -177,7 +177,13 @@ const AnsweredProject = Schema.Struct({
   createdAt: Schema.Finite,
 });
 
-const AnsweredProjects = Schema.Struct({ projects: Schema.Array(AnsweredProject) });
+/**
+ * The directory's list answer as this API reads it. Every field here was answered by step 1 as
+ * well, and a field this build has no use for is ignored, so an older directory's answer decodes;
+ * an answer whose fields this build cannot read is refused here, before it reaches a client.
+ * Exported so a test can pin both halves of that.
+ */
+export const ProjectsAnswer = Schema.Struct({ projects: Schema.Array(AnsweredProject) });
 
 export type ProjectView = {
   readonly code: string;
@@ -188,22 +194,18 @@ export type ProjectView = {
 };
 
 /**
- * The projects in a directory's list answer, or undefined when the answer cannot be read at all.
+ * The projects in a decoded list answer, with archived ones filtered out unless they were asked
+ * for.
  *
- * Archived projects are filtered here rather than left to `includeArchived`: step 1's
- * `listProjects` takes no argument and always listed every row, so a directory still on that code
- * answers an archived project the route must not show. Exported so the version-skew test can feed
- * it an answer an older object wrote, which no object running this code would produce.
+ * The filter is here rather than left to `includeArchived`: step 1's `listProjects` takes no
+ * argument and always listed every row, so a directory still on that code answers an archived
+ * project the route must not show.
  */
 export function projectViews(
-  answer: unknown,
+  answer: typeof ProjectsAnswer.Type,
   includeArchived: boolean,
-): ProjectView[] | undefined {
-  const decoded = Schema.decodeUnknownOption(AnsweredProjects)(answer);
-
-  if (Option.isNone(decoded)) return undefined;
-
-  return decoded.value.projects
+): ProjectView[] {
+  return answer.projects
     .filter((project) => includeArchived || project.archivedAt === null)
     .map((project) => ({
       code: project.code,
@@ -224,8 +226,47 @@ const AnsweredCounts = Schema.Struct({
 
 export type CountsView = typeof AnsweredCounts.Type;
 
-/** One issue, a comment or a linked pull: stored fields, forwarded as the object answered them. */
-const AnsweredRecord = Schema.Record(Schema.String, Schema.Unknown);
+/**
+ * One issue as this API answers it: the object's own record, pinned as this API's published shape,
+ * so a later object field arrives only when a step adds it here. Stored text is passed through as
+ * it was stored: no masking, trimming or escaping.
+ */
+const AnsweredIssue = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  epicNumber: Schema.NullOr(Schema.Finite),
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  status: Schema.String,
+  statusBy: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  doneAt: Schema.NullOr(Schema.Finite),
+});
+
+/** One comment as this API answers it. */
+const AnsweredComment = Schema.Struct({
+  id: Schema.Finite,
+  itemKind: Schema.String,
+  itemNumber: Schema.Finite,
+  body: Schema.String,
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+});
+
+/** One pull request linked to an issue, as the last read of it left it. */
+const AnsweredPull = Schema.Struct({
+  repository: Schema.String,
+  number: Schema.Finite,
+  url: Schema.NullOr(Schema.String),
+  state: Schema.NullOr(Schema.String),
+  title: Schema.NullOr(Schema.String),
+  checkedAt: Schema.NullOr(Schema.Finite),
+});
 
 /**
  * A page of issues. `counts` is optional because an object older than the header's field answers
@@ -233,29 +274,25 @@ const AnsweredRecord = Schema.Record(Schema.String, Schema.Unknown);
  * exist in every version that answers `listIssues` at all, so this reads the shape a past-or-future
  * answer may have rather than making a claim about today.
  */
-const AnsweredIssuePage = Schema.Struct({
-  issues: Schema.Array(AnsweredRecord),
+export const IssuePageAnswer = Schema.Struct({
+  issues: Schema.Array(AnsweredIssue),
   counts: Schema.optional(AnsweredCounts),
   nextAfter: Schema.optional(Schema.NullOr(Cursor)),
 });
 
 export type IssuePageView = {
-  readonly issues: readonly Record<string, unknown>[];
+  readonly issues: typeof IssuePageAnswer.Type.issues;
   readonly counts?: CountsView;
   /** The next page's cursor, or null when this page is the last one the answer names. */
   readonly nextCursor: string | null;
 };
 
-/** A page of issues, or undefined when the answer cannot be read at all. */
-export function issuePageViews(answer: unknown): IssuePageView | undefined {
-  const decoded = Schema.decodeUnknownOption(AnsweredIssuePage)(answer);
-
-  if (Option.isNone(decoded)) return undefined;
-
-  const { counts, nextAfter } = decoded.value;
+/** A page of issues as this API answers it: the reader's only decision is the opaque cursor. */
+export function issuePageViews(answer: typeof IssuePageAnswer.Type): IssuePageView {
+  const { counts, nextAfter } = answer;
 
   return {
-    issues: decoded.value.issues,
+    issues: answer.issues,
     ...(counts !== undefined && { counts }),
     nextCursor: nextAfter === undefined || nextAfter === null ? null : encodeCursor(nextAfter),
   };
@@ -266,32 +303,28 @@ export function issuePageViews(answer: unknown): IssuePageView | undefined {
  * an answer from another version may not carry them, and an absent field is read as none rather
  * than invented.
  */
-const AnsweredThread = Schema.Struct({
-  issue: AnsweredRecord,
-  comments: Schema.Array(AnsweredRecord),
-  pulls: Schema.optional(Schema.Array(AnsweredRecord)),
+export const ThreadAnswer = Schema.Struct({
+  issue: AnsweredIssue,
+  comments: Schema.Array(AnsweredComment),
+  pulls: Schema.optional(Schema.Array(AnsweredPull)),
   nextAfter: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
 });
 
 export type IssueThreadView = {
-  readonly issue: Record<string, unknown>;
-  readonly comments: readonly Record<string, unknown>[];
-  readonly pulls: readonly Record<string, unknown>[];
+  readonly issue: typeof ThreadAnswer.Type.issue;
+  readonly comments: typeof ThreadAnswer.Type.comments;
+  readonly pulls: readonly (typeof AnsweredPull.Type)[];
   /** The comment id a later comment page starts after, or null when there is no later page. */
   readonly nextCommentId: number | null;
 };
 
-/** One issue and its thread, or undefined when the answer cannot be read at all. */
-export function issueThreadViews(answer: unknown): IssueThreadView | undefined {
-  const decoded = Schema.decodeUnknownOption(AnsweredThread)(answer);
-
-  if (Option.isNone(decoded)) return undefined;
-
+/** One issue and its thread as this API answers it. */
+export function issueThreadViews(answer: typeof ThreadAnswer.Type): IssueThreadView {
   return {
-    issue: decoded.value.issue,
-    comments: decoded.value.comments,
-    pulls: decoded.value.pulls ?? [],
-    nextCommentId: decoded.value.nextAfter ?? null,
+    issue: answer.issue,
+    comments: answer.comments,
+    pulls: answer.pulls ?? [],
+    nextCommentId: answer.nextAfter ?? null,
   };
 }
 
@@ -401,11 +434,11 @@ projectsRoutes.get("/api/projects", async (c) => {
 
   if (!read.ok) return c.json({ error: read.error }, read.status);
 
-  const projects = projectViews(read.value, archived.includeArchived);
+  const decoded = Schema.decodeUnknownOption(ProjectsAnswer)(read.value);
 
-  if (projects === undefined) return unreadable(c, "projects.list");
+  if (Option.isNone(decoded)) return unreadable(c, "projects.list");
 
-  return c.json({ projects });
+  return c.json({ projects: projectViews(decoded.value, archived.includeArchived) });
 });
 
 /**
@@ -437,9 +470,11 @@ projectsRoutes.get("/api/projects/:code/issues", async (c) => {
 
   if (!read.ok) return c.json({ error: read.error }, read.status);
 
-  const answered = issuePageViews(read.value);
+  const decoded = Schema.decodeUnknownOption(IssuePageAnswer)(read.value);
 
-  if (answered === undefined) return unreadable(c, "issues.list");
+  if (Option.isNone(decoded)) return unreadable(c, "issues.list");
+
+  const answered = issuePageViews(decoded.value);
 
   return c.json({
     code: project.value.code,
@@ -482,9 +517,11 @@ projectsRoutes.get("/api/projects/:code/issues/:number", async (c) => {
 
   if (!read.ok) return c.json({ error: read.error }, read.status);
 
-  const answered = issueThreadViews(read.value);
+  const decoded = Schema.decodeUnknownOption(ThreadAnswer)(read.value);
 
-  if (answered === undefined) return unreadable(c, "issue.read");
+  if (Option.isNone(decoded)) return unreadable(c, "issue.read");
+
+  const answered = issueThreadViews(decoded.value);
 
   return c.json({
     code: project.value.code,
