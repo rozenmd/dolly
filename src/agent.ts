@@ -10037,7 +10037,9 @@ export class Agent extends DurableObject<Env> {
    * The MCP servers an automation's run may use: the servers the run was admitted with, intersected
    * with the automation's definition today. A run `owner` hosts is scoped from the copy the start
    * wrote into its `AutomationRunDoc`; a run in an object of its own is scoped from the same copy,
-   * which its own begin wrote, and which `owner` asks that object for.
+   * which its own begin wrote, and which `owner` asks that object for. `publicId` is the *run's* id,
+   * never a descendant's: a worker spawned by a run takes the run's copy, exactly as a worker of a
+   * run `owner` hosts is scoped from its parent's `AutomationRunDoc`.
    *
    * The intersection is the rule that keeps an edit from widening a live run: adding a server to the
    * automation grants it to the next run, not to one already working through a body (nor to the
@@ -10096,7 +10098,10 @@ export class Agent extends DurableObject<Env> {
     // server at all, and a read-only automation lists none (`validate` refuses that combination), so
     // the read-only leg of the local rule cannot differ here. Widen nothing, narrow nothing.
     if (host !== undefined && host.origin?.kind === "automation")
-      scope = await this.automationRunScope(host.origin.automationId, id);
+      scope = await this.automationRunScope(
+        host.origin.automationId,
+        "root" in host && host.root !== undefined ? host.root : id,
+      );
 
     // Only a session the owner starts from the web app gets MCP: a GitHub- or Slack-started parent
     // can be steered by other people, and a review is read-only. Its automation run, when it has
@@ -10179,7 +10184,10 @@ export class Agent extends DurableObject<Env> {
   private async hostedFrom(
     publicId: string,
   ): Promise<
-    { parent: ConversationId; origin?: SessionOrigin } | { origin: SessionOrigin } | undefined
+    | { parent: ConversationId; origin?: SessionOrigin }
+    /** `root` names the session `owner` created itself that the chain ends at, when it has one. */
+    | { origin: SessionOrigin; root?: PublicSessionId }
+    | undefined
   > {
     const id = parsePublicId(publicId);
 
@@ -10227,8 +10235,13 @@ export class Agent extends DurableObject<Env> {
       // origin, and the caller refuses as it always has.
       if (next === undefined) {
         const origin = originFromRecord(await this.ownedOrigin(root));
+        const rootId = parsePublicId(root);
 
-        return origin === undefined ? undefined : { origin };
+        // The id the chain ends at, for the callers that must read *that* session's own records: a
+        // run's workers take their MCP scope from the run they descend from, not from themselves.
+        return origin === undefined
+          ? undefined
+          : { origin, ...(rootId !== undefined && { root: rootId }) };
       }
 
       root = next;

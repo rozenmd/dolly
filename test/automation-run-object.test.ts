@@ -720,6 +720,22 @@ it("borrows exactly its automation's MCP servers, as a run hosted in owner does"
   // The same answer `mcpScope` gives a run of an automation that lists no server: none at all.
   expect((await owner().ownerMcp(other.body.sessionId!)).scope).toBe(false);
 
+  // A worker the run spawned takes the run's own copy: `hostedFrom` walks to the run, so the scope
+  // is read from the run's id, never from the child's object (which keeps no run document).
+  const spawned = await owner().createChildForSessionObject({
+    spawnKey: crypto.randomUUID(),
+    parentPublicId: body.sessionId!,
+    model: MODEL,
+    thinkingLevel: "medium",
+    prompt: "Do the job",
+    requestId: crypto.randomUUID(),
+    workspace: { checkout: { kind: "none" }, keepsAskOwner: false, start: {}, title: "Worker" },
+    mode: "code",
+    depth: 0,
+  });
+
+  if (!("publicId" in spawned)) throw new Error("the run spawned no worker");
+
   // An edit to the automation while the run is working cannot widen it: `notion` is added to the
   // definition after this run began, and the run keeps the servers it was admitted with.
   expect(await accessOf(listed.id)).toEqual({
@@ -739,6 +755,9 @@ it("borrows exactly its automation's MCP servers, as a run hosted in owner does"
   ).toBe(200);
 
   expect((await owner().ownerMcp(body.sessionId!)).scope).toEqual({ allow: ["linear"] });
+
+  // The run's worker is scoped from the run, never from the wider definition.
+  expect((await owner().ownerMcp(spawned.publicId)).scope).toEqual({ allow: ["linear"] });
 
   // Removing one narrows the run at its next borrow, exactly as it does for a run `owner` hosts.
   expect(
