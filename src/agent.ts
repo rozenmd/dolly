@@ -35,6 +35,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Layer from "effect/Layer";
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
@@ -301,7 +302,7 @@ import {
   IssuesToolDescription,
   IssuesToolInput,
 } from "./issues-tool";
-import { DIRECTORY, type IssuesAccessAnswer } from "./projects";
+import { DIRECTORY, isProjectObjectName, type IssuesAccessAnswer } from "./projects";
 import {
   Papercuts,
   PapercutRequest,
@@ -1293,7 +1294,76 @@ const ISSUES_FAMILY_MAX = 9;
 
 /** What the `issues` tool answers when the session may not use the tracker at all. */
 const ISSUES_READ_REFUSAL =
-  "This session may not use the issue tracker: only sessions started from the web app or an automatic review may.";
+  "This session may not use the issue tracker: only sessions started from the web app may.";
+
+/** The most of a description one tool list row carries; `get` has the full text. */
+const ISSUES_ANSWER_DESCRIPTION_MAX = 200;
+
+/** A JSON object, as every answer the tracker returns is made of. */
+type TrackerJsonObject = { readonly [key: string]: Schema.Json };
+
+const TrackerJsonRecord = Schema.Record(Schema.String, Schema.Json);
+
+function trackerJsonObject(value: Schema.Json): value is TrackerJsonObject {
+  return !Array.isArray(value) && Schema.is(TrackerJsonRecord)(value);
+}
+
+/**
+ * Mask every string in a tracker answer with the session's current secrets. The tool's HTTP twin
+ * stores text as it was written, and a secret may have been added after that write, so reads are
+ * masked too — not just the inputs a write carries. Keys and numbers are untouched, and this runs
+ * before any list description is clipped, so a cut can never split a secret into a visible prefix.
+ */
+function redactAnswer(value: Schema.Json, secrets: readonly string[]): Schema.Json {
+  if (Schema.is(Schema.String)(value)) return redact(value, secrets);
+
+  if (Array.isArray(value)) return value.map((item) => redactAnswer(item, secrets));
+
+  if (trackerJsonObject(value)) {
+    const masked: { [key: string]: Schema.Json } = {};
+
+    for (const [key, item] of Object.entries(value)) masked[key] = redactAnswer(item, secrets);
+
+    return masked;
+  }
+
+  return value;
+}
+
+/** Keep one list row's description short, after it was masked; point the caller at `get`. */
+function clipTrackerRow(value: Schema.Json): Schema.Json {
+  if (!trackerJsonObject(value)) return value;
+
+  const description = value["description"];
+
+  if (!Schema.is(Schema.String)(description) || description.length <= ISSUES_ANSWER_DESCRIPTION_MAX)
+    return value;
+
+  return {
+    ...value,
+    description: `${description.slice(0, ISSUES_ANSWER_DESCRIPTION_MAX - 1)}…`,
+    descriptionClipped: true,
+  };
+}
+
+/** Mask first, then bound what a `list` or `projects` answer returns; `get` is the full text. */
+function clipTrackerAnswer(action: IssuesToolInput["action"], value: Schema.Json): Schema.Json {
+  if (!trackerJsonObject(value)) return value;
+
+  const field = Match.value(action).pipe(
+    Match.when("list", () => "issues" as const),
+    Match.when("projects", () => "projects" as const),
+    Match.orElse(() => undefined),
+  );
+
+  if (field === undefined) return value;
+
+  const rows = value[field];
+
+  if (!Array.isArray(rows)) return value;
+
+  return { ...value, [field]: rows.map(clipTrackerRow) };
+}
 
 /** What it answers when a read-only session asks it to write. */
 const ISSUES_READ_ONLY_REFUSAL =
@@ -18692,9 +18762,9 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * `owner`'s answer about one session in its own object, for the `issues` tool: whether that
-   * session may read other sessions at all (the same `originMayReadSessions` gate the `dolly` tool
-   * uses), and the family chain up from it — its own public id first, then each `child-parent:`
-   * ancestor, bounded.
+   * session may use the tracker at all (only a root started from the web app; automatic reviews are
+   * refused like GitHub- and Slack-started sessions), and the family chain up from it — its own
+   * public id first, then each `child-parent:` ancestor, bounded.
    *
    * The caller is claimed by the session object: Durable Object RPC names no caller, so this trusts
    * the id exactly as it trusts any push, and what it can choose is bounded by the directory's own
@@ -18723,11 +18793,12 @@ export class Agent extends DurableObject<Env> {
       current = parent;
     }
 
-    // The root's origin, from `owner`'s own records: the same walk the `dolly` tool makes. A failed
-    // or unknown walk refuses, never allows.
+    // The root's origin, from `owner`'s own records. Automatic reviews are refused entirely (reads
+    // included), just like GitHub- and Slack-started sessions; a failed or unknown walk refuses,
+    // never allows.
     const origin = (await this.hostedFrom(id).catch(() => undefined))?.origin;
 
-    return { canRead: originMayReadSessions(origin), ancestors };
+    return { canRead: origin?.kind === "web", ancestors };
   }
 
   /**
@@ -18836,7 +18907,7 @@ export class Agent extends DurableObject<Env> {
     return {
       id,
       ancestors: ids.slice(1),
-      canRead: await this.mayReadSessions(conversationId).catch(() => false),
+      canRead: await this.trackerMayRead(conversationId).catch(() => false),
     };
   }
 
@@ -18871,8 +18942,9 @@ export class Agent extends DurableObject<Env> {
    * Link a spawned session to the issue its `spawn_task` named. This is metadata on a task that
    * already exists, so it returns a reason instead of throwing: the same access rule as the issues
    * tool (the session gate, the read-only veto, one `issuesAccess`), and the key must name the
-   * session's own writable project. One `getIssue` proves the number exists, then one `linkSession`
-   * writes it; a replay uses the spawn's task id, so it links once.
+   * session's own writable project. One `getIssue` proves the number exists (a bad number is its
+   * own "no such issue" reason, not "unavailable"), then one `linkSession` writes it; a fresh
+   * request id per spawn, so a restarted spawn's second link is the issue's current answer.
    */
   private async linkSpawnIssue(input: {
     parent: ConversationId;
@@ -18909,7 +18981,22 @@ export class Agent extends DurableObject<Env> {
           reason: `\`${parts.code}\` is not this session's project; writes go to \`${access.code}\``,
         };
 
-      await this.env.PROJECTS.getByName(access.objectName).linkSession(Date.now(), {
+      if (!isProjectObjectName(access.objectName))
+        return { linked: false, reason: ISSUES_UNAVAILABLE };
+
+      const object = this.env.PROJECTS.getByName(access.objectName);
+      const missing = `Issue \`${parts.code}-${parts.number}\` was not found in this project.`;
+
+      try {
+        await object.getIssue({ number: parts.number });
+      } catch (cause) {
+        if (cause instanceof Error && cause.message.endsWith(" was not found"))
+          return { linked: false, reason: missing };
+
+        throw cause;
+      }
+
+      await object.linkSession(Date.now(), {
         number: parts.number,
         session: input.child,
         requestId: input.requestId,
@@ -18919,7 +19006,12 @@ export class Agent extends DurableObject<Env> {
     } catch (cause) {
       console.warn("issues_spawn_link_failed", exceptionDetails(cause).message);
 
-      return { linked: false, reason: ISSUES_UNAVAILABLE };
+      const reason =
+        cause instanceof Error && cause.message.endsWith(" was not found")
+          ? `Issue \`${parts.code}-${parts.number}\` was not found in this project.`
+          : ISSUES_UNAVAILABLE;
+
+      return { linked: false, reason };
     }
   }
 
@@ -18929,9 +19021,11 @@ export class Agent extends DurableObject<Env> {
    * directory call answers the switch and the session's project together. A write announces its
    * project on the directory's live feed, exactly as an HTTP write does.
    *
-   * Every write's `author`/`by` is the actor resolved above, never an input field, and text is
-   * redacted with the secrets configured now before it leaves this object: the tracker stores what
-   * a session wrote, and a credential must not be stored by an issue.
+   * Every write's `author`/`by` is the actor resolved above, never an input field. One fresh
+   * secrets read per call masks the text this call sends and every string in the answer it returns
+   * (the HTTP routes store text as it was written, so a read can otherwise expose a secret saved
+   * after that write); list descriptions are clipped only after masking. A credential never reaches
+   * a project or the model in clear.
    */
   private async runIssuesTool(
     input: IssuesToolInput,
@@ -18947,6 +19041,14 @@ export class Agent extends DurableObject<Env> {
     if (write && input.project !== undefined)
       throw new Error("Writes always go to your own project; `project` is only for reads.");
 
+    // One owner read per tool call, after every refusal that does not need it. The same list masks
+    // the text this call sends and every string in the answer it returns; a per-field read would be
+    // several owner calls for one write.
+    const secrets = await Effect.runPromise(this.secrets());
+
+    const finish = (value: Schema.Json) =>
+      clipTrackerAnswer(input.action, redactAnswer(value, secrets));
+
     const directory = this.env.PROJECTS.getByName(DIRECTORY);
     const now = Date.now();
     let access: IssuesAccessAnswer;
@@ -18959,6 +19061,11 @@ export class Agent extends DurableObject<Env> {
       });
     } catch (cause) {
       console.warn("issues_access_failed", exceptionDetails(cause).message);
+
+      // The one access refusal the model can act on: GEN is archived, so say how to fix it rather
+      // than claiming the tracker is down.
+      if (cause instanceof Error && cause.message.includes("The general project is archived"))
+        throw new Error(cause.message);
 
       throw new Error(ISSUES_UNAVAILABLE);
     }
@@ -18977,8 +19084,10 @@ export class Agent extends DurableObject<Env> {
         ...(project.counts !== undefined && { counts: project.counts }),
       }));
 
-      return { projects, truncated: answer.projects.length > projects.length };
+      return finish({ projects, truncated: answer.projects.length > projects.length });
     }
+
+    if (!isProjectObjectName(access.objectName)) throw new Error(ISSUES_UNAVAILABLE);
 
     const object = this.env.PROJECTS.getByName(access.objectName);
 
@@ -18987,6 +19096,8 @@ export class Agent extends DurableObject<Env> {
       if (input.project === undefined) return { code, objectName: access.objectName };
 
       const resolved = await directory.resolve({ code: input.project });
+
+      if (!isProjectObjectName(resolved.objectName)) throw new Error(ISSUES_UNAVAILABLE);
 
       return { code: resolved.code, objectName: resolved.objectName };
     };
@@ -19005,8 +19116,7 @@ export class Agent extends DurableObject<Env> {
       return decoded.value;
     };
 
-    const redactText = async (text: string) =>
-      redact(text, await Effect.runPromise(this.secrets()));
+    const redactText = (text: string) => redact(text, secrets);
 
     const announce = (changed: string) => {
       const call = directory.announceProjects({ codes: [changed] }).catch((cause) => {
@@ -19028,10 +19138,11 @@ export class Agent extends DurableObject<Env> {
 
         const answer = await this.env.PROJECTS.getByName(target.objectName).listIssues({
           ...(input.status !== undefined && { status: input.status }),
+          ...(input.after !== undefined && { after: input.after }),
           limit: Math.min(required(input.limit ?? 20, "Expected a limit"), 100),
         });
 
-        return { project: target.code, ...answer };
+        return finish({ project: target.code, ...answer });
       }
 
       case "get": {
@@ -19042,7 +19153,7 @@ export class Agent extends DurableObject<Env> {
           limit: Math.min(input.limit ?? 20, 100),
         });
 
-        return { project: target.code, ...answer };
+        return finish({ project: target.code, ...answer });
       }
 
       case "create": {
@@ -19061,7 +19172,7 @@ export class Agent extends DurableObject<Env> {
 
         announce(code);
 
-        return { project: code, ...answer };
+        return finish({ project: code, ...answer });
       }
 
       case "update": {
@@ -19080,7 +19191,7 @@ export class Agent extends DurableObject<Env> {
 
         announce(code);
 
-        return { project: code, ...answer };
+        return finish({ project: code, ...answer });
       }
 
       case "comment": {
@@ -19096,7 +19207,7 @@ export class Agent extends DurableObject<Env> {
 
         announce(code);
 
-        return { project: code, ...answer };
+        return finish({ project: code, ...answer });
       }
 
       case "link_pull":
@@ -19118,7 +19229,7 @@ export class Agent extends DurableObject<Env> {
 
         announce(code);
 
-        return { project: code, ...answer };
+        return finish({ project: code, ...answer });
       }
 
       case "epic_create": {
@@ -19135,7 +19246,7 @@ export class Agent extends DurableObject<Env> {
 
         announce(code);
 
-        return { project: code, ...answer };
+        return finish({ project: code, ...answer });
       }
 
       case "epic_update": {
@@ -19152,7 +19263,7 @@ export class Agent extends DurableObject<Env> {
 
         announce(code);
 
-        return { project: code, ...answer };
+        return finish({ project: code, ...answer });
       }
     }
   }
@@ -19164,6 +19275,11 @@ export class Agent extends DurableObject<Env> {
    */
   private async mayReadSessions(conversationId: ConversationId) {
     return originMayReadSessions(await this.sessionOrigin(conversationId));
+  }
+
+  /** The tracker's narrower gate: only a session whose root started from the web app. */
+  private async trackerMayRead(conversationId: ConversationId) {
+    return (await this.sessionOrigin(conversationId))?.kind === "web";
   }
 
   /** GitHub's visibility of each repository the App can reach; an empty map when GitHub can't say. */

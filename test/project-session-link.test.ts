@@ -190,3 +190,20 @@ it("reads an issue written before session_id, then links it after the upgrade", 
   expect(schema.version).toBe("4");
   expect(schema.columns).toContain("session_id");
 });
+
+it("refuses a session name longer than the 128-character column", async () => {
+  await newProject();
+  await directory().setSettings({ enabled: true });
+
+  const issue = await newIssue();
+
+  await runInDurableObject(projectObject("ACME"), async (instance) => {
+    await expect(
+      instance.linkSession(NOW + 1, {
+        number: issue.number,
+        session: "x".repeat(129),
+        requestId: uuid(),
+      }),
+    ).rejects.toThrow(/session/);
+  });
+});

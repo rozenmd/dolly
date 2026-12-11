@@ -327,6 +327,38 @@ it("announces nothing for a refused write or a failed request", async () => {
   }
 });
 
+it("refuses a cross-origin upgrade before opening a socket", async () => {
+  await trackerOn();
+
+  const response = await request("GET", "/api/projects/events", undefined, {
+    Origin: "https://evil.example",
+    Upgrade: "websocket",
+  });
+
+  expect(response.status).toBe(403);
+  await expect(response.json()).resolves.toEqual({
+    error: "Cross-origin WebSocket connections are forbidden",
+  });
+});
+
+it("keeps at most 64 feeds and refuses the next with 429", async () => {
+  await trackerOn();
+
+  const feeds = [];
+
+  try {
+    for (let index = 0; index < 64; index++) feeds.push(await openFeed());
+
+    const refused = await request("GET", "/api/projects/events", undefined, {
+      Upgrade: "websocket",
+    });
+
+    expect(refused.status).toBe(429);
+  } finally {
+    for (const feed of feeds) feed.close();
+  }
+});
+
 it("falls back to refetch-everything for a change no bounded code list can name", async () => {
   await trackerOn();
 

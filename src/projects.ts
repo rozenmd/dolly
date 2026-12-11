@@ -35,12 +35,14 @@ import type { Env } from "./env";
  * it, and always accepts that name's code too. The directory is the only authority on which code
  * names which object, and the sync call only changes what the object displays.
  *
- * The tracker's read routes (`GET /api/projects…`, src/projects-routes.ts) are its only callers,
- * and they answer only while this directory's own switch says the tracker is on (`settings`, off by
- * default). There is no agent tool and no web view yet, and nothing in `owner` reads or writes the
- * tracker: the switch lives in this object's `meta` table beside the schema version, so a tracker
- * request never costs `owner` a call. The switch needs no table and no schema version of its own,
- * and an object written before it existed answers off.
+ * The tracker's callers are the read/write routes (`GET/POST/PATCH /api/projects…`,
+ * src/projects-routes.ts) and the sessions' `issues` tool (src/agent.ts). They answer only while
+ * this directory's own switch says the tracker is on (`settings`, ON by default, only an explicit
+ * false is off). The switch lives in this object's `meta` table beside the schema version, so an
+ * HTTP tracker request never costs `owner` a call. A session object's `issues` tool does ask
+ * `owner` for its own identity/family once per instance and for redaction secrets once per call;
+ * that is the session's identity, never tracker data. The switch needs no table and no schema
+ * version of its own, and an object written before it existed answers ON.
  *
  * Live updates are this directory's own, too (`fetch` and `announceProjects` below): web clients
  * hold a hibernatable WebSocket to the directory, and every successful tracker write tells it which
@@ -55,12 +57,13 @@ import type { Env } from "./env";
  * ADD tables and columns, never rename or repurpose one. Version 2 added the directory's
  * `project.object_name` and `project.code_revision` columns and its `code_alias` table; version 3
  * adds the directory's four nullable status-count columns (`counts_needs_you`,
- * `counts_in_review`, `counts_done`, `counts_at`). `init` applies them to an object created by an
- * earlier version in the same transaction that creates any missing table, so such an object is
- * upgraded in place the first time this code touches it. Every answer is plain JSON-safe data and
- * later fields are added as optional ones, so objects and Workers running different versions during
- * a deploy still understand each other: an older Worker reading a newer object records the newer
- * version (its `describe` answer says 3) and keeps using the tables and columns it knows.
+ * `counts_in_review`, `counts_done`, `counts_at`); version 4 adds the issue's nullable
+ * `issue.session_id` link. `init` applies them to an object created by an earlier version in the
+ * same transaction that creates any missing table, so such an object is upgraded in place the first
+ * time this code touches it. Every answer is plain JSON-safe data and later fields are added as
+ * optional ones, so objects and Workers running different versions during a deploy still understand
+ * each other: an older Worker reading a newer object records the newer version (its `describe`
+ * answer says 4) and keeps using the tables and columns it knows.
  */
 
 /**
@@ -93,8 +96,9 @@ const GENERAL_TITLE = "General";
 /**
  * The schema this code creates. Version 2 added the directory's `project.object_name` and
  * `project.code_revision` columns and its `code_alias` table; version 3 adds the directory's
- * nullable status counts and the instant they were read. Older objects are upgraded in place (see
- * `init`), and nothing an earlier Worker wrote is renamed, repurposed or dropped.
+ * nullable status counts and the instant they were read; version 4 adds the issue's nullable
+ * `session_id` link. Older objects are upgraded in place (see `init`), and nothing an earlier
+ * Worker wrote is renamed, repurposed or dropped.
  */
 const SCHEMA_VERSION = 4;
 
@@ -108,11 +112,15 @@ const VERSION_KEY = "schema_version";
 const ENABLED_KEY = "enabled";
 
 /**
- * The fixed request id the default-on bootstrap uses to create GEN. A fixed id makes the first
- * request after deploy write one `project` row and one `request` row in this directory, and every
- * later bootstrap a replay that writes nothing; two first requests racing still find one answer.
+ * The fixed request id internal bootstrap calls pass. The id is validated like any other write, but
+ * the bootstrap itself is recorded in `meta` under {@link GENERAL_BOOTSTRAP_KEY}, never in the
+ * clients' request log: a client request can never be mistaken for the bootstrap marker, and the
+ * marker cannot collide with or delete a client's answer.
  */
 export const GENERAL_BOOTSTRAP_REQUEST = "00000000-0000-4000-8000-000000000001";
+
+/** The `meta` key marking that the default-on bootstrap filed GEN. */
+const GENERAL_BOOTSTRAP_KEY = "general_bootstrap";
 
 /** A project object's `meta` key holding the code it currently answers under. */
 const CODE_KEY = "code";
@@ -187,7 +195,11 @@ const CREATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }, with well-formed text";
 
 const ENSURE_GENERAL_RULE =
-  "Expected { ownerSession?: string, requestId: UUID }, with well-formed text";
+  "Expected { ownerSession?: string, requestId: UUID, bootstrap?: boolean }, with well-formed text";
+
+/** An archived GEN is never silently unarchived: the tracker says what to do instead. */
+const GENERAL_ARCHIVED =
+  "The general project is archived; unarchive it in Settings before turning the issue tracker on.";
 
 const UPDATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title?: 1 to 200 characters, description?: string or null (null clears it), requestId: UUID }, with well-formed text";
@@ -229,7 +241,7 @@ const LINK_PULL_RULE =
 const UNLINK_PULL_RULE = LINK_PULL_RULE;
 
 const LINK_SESSION_RULE =
-  "Expected { number: positive integer, session: 1 to 200 characters, requestId: UUID }, with well-formed text";
+  "Expected { number: positive integer, session: 1 to 128 characters, requestId: UUID }, with well-formed text";
 
 const RECORD_COUNTS_RULE =
   "Expected { code: 3 to 6 letters A-Z, counts: { needsYou, inReview, done } non-negative integers, at: positive number }";
@@ -336,6 +348,8 @@ const CreateProject = Schema.Struct({
 const EnsureGeneralProject = Schema.Struct({
   ownerSession: Schema.optional(SessionName),
   requestId: RequestId,
+  /** Internal bootstrap: bypass the switch while it is turned on, and record in `meta`. */
+  bootstrap: Schema.optional(Schema.Boolean),
 });
 
 const UpdateProject = Schema.Struct({
@@ -1584,9 +1598,14 @@ export class Projects extends DurableObject<Env> {
     // On means a readable general project, the socket included: the first event request bootstraps
     // it like the list does, and a failed write is a 503 the client retries rather than a socket
     // opened for a tracker with no home.
-    if (findProject(sql, GENERAL_CODE) === undefined) {
+    const general = findProject(sql, GENERAL_CODE);
+
+    if (general === undefined || general.archived_at !== null) {
       try {
-        await this.ensureGeneralProject(Date.now(), { requestId: GENERAL_BOOTSTRAP_REQUEST });
+        await this.ensureGeneralProject(Date.now(), {
+          requestId: GENERAL_BOOTSTRAP_REQUEST,
+          bootstrap: true,
+        });
       } catch (cause) {
         console.error("projects_events_failed", exceptionDetails(cause).message);
 
@@ -1777,10 +1796,15 @@ export class Projects extends DurableObject<Env> {
     const enabled = enabledSetting(sql);
 
     // The general project is part of "on": a list that says on must be able to show it. A missing
-    // one is created once with the fixed bootstrap id; a failed write throws, and the route answers
-    // 503 instead of claiming the tracker is readable.
-    if (enabled && findProject(sql, GENERAL_CODE) === undefined)
-      await this.ensureGeneralProject(Date.now(), { requestId: GENERAL_BOOTSTRAP_REQUEST });
+    // one is created once by the internal bootstrap; an archived one is not silently unarchived —
+    // the call throws and the route answers 503 instead of claiming the tracker is readable.
+    const general = findProject(sql, GENERAL_CODE);
+
+    if (enabled && (general === undefined || general.archived_at !== null))
+      await this.ensureGeneralProject(Date.now(), {
+        requestId: GENERAL_BOOTSTRAP_REQUEST,
+        bootstrap: true,
+      });
 
     const projects = sql
       .exec<ProjectRow>(
@@ -1887,14 +1911,16 @@ export class Projects extends DurableObject<Env> {
    * choose is bounded: a session can only name a project it owns, a project an ancestor owns or
    * joined, or GEN — never a project another session owns unless it is in that chain.
    *
-   * Resolution, in order: a project the actor owns (`owner_session`), then a project an ancestor
-   * owns, then a member row for the actor, then one for the nearest ancestor, then GEN. A member
-   * row is written at most once per session, and only by a write call; a read never writes one, so
-   * a session that resolves through its parent or to GEN costs no storage.
+   * Resolution is two passes over [actor, ...ancestors]: an OWNED project (`owner_session`) first,
+   * then a MEMBER row, then GEN. The actor's own row cannot beat an ancestor's project, so a worker
+   * whose first write went to GEN follows its orchestrator once the orchestrator owns a project. A
+   * member row is written at most once per session, and only by a write call; a read never writes
+   * one, so a session that resolves through its parent or to GEN costs no storage.
    *
-   * GEN is ensured here if it is somehow missing, so the tool always has a readable home. Off
-   * answers `{ enabled: false }` and touches nothing else; a directory object from the build before
-   * this method has none of it, and the tool refuses as it does for any unreadable answer.
+   * An active GEN is ensured here if it is somehow missing, so the tool always has a readable home;
+   * an archived GEN is not silently unarchived and refuses with a sentence saying so. Off answers
+   * `{ enabled: false }` and touches nothing else; a directory object from the build before this
+   * method has none of it, and the tool refuses as it does for any unreadable answer.
    */
   async issuesAccess(value: typeof IssuesAccess.Type): Promise<IssuesAccessAnswer> {
     const { sql } = this.directory("issuesAccess");
@@ -1916,9 +1942,11 @@ export class Projects extends DurableObject<Env> {
     let objectName: string | undefined;
     let via = "parent";
 
+    // Two passes over the same family list, in the decided order: an OWNED project anywhere in
+    // [actor, ...ancestors] first, then a MEMBER row anywhere in that list, then GEN. An actor's
+    // member row (for example one written by its first write to GEN) must never beat a project its
+    // orchestrator owns now.
     for (const [index, id] of ids.entries()) {
-      // Ownership wins over a member row a session may have written before it owned a project, so
-      // one project per owner (`createProject`) is also the one the tool resolves.
       const owned = sql
         .exec<ProjectRow>(
           `SELECT ${PROJECT_COLUMNS} FROM project WHERE owner_session = ?
@@ -1927,26 +1955,30 @@ export class Projects extends DurableObject<Env> {
         )
         .toArray()[0];
 
-      if (owned !== undefined) {
-        code = owned.code;
-        objectName = objectNameOf(owned.code, owned.object_name);
-        via = index === 0 ? "owner" : "parent";
-        break;
-      }
+      if (owned === undefined) continue;
 
-      const member = sql
-        .exec<{ project: string }>("SELECT project FROM member WHERE public_id = ?", id)
-        .toArray()[0];
+      code = owned.code;
+      objectName = objectNameOf(owned.code, owned.object_name);
+      via = index === 0 ? "owner" : "parent";
+      break;
+    }
 
-      if (member !== undefined) {
+    if (code === undefined) {
+      for (const [index, id] of ids.entries()) {
+        const member = sql
+          .exec<{ project: string }>("SELECT project FROM member WHERE public_id = ?", id)
+          .toArray()[0];
+
+        if (member === undefined) continue;
+
         const joined = findProject(sql, member.project);
 
-        if (joined !== undefined) {
-          code = joined.code;
-          objectName = objectNameOf(joined.code, joined.object_name);
-          via = index === 0 ? "member" : "parent";
-          break;
-        }
+        if (joined === undefined) continue;
+
+        code = joined.code;
+        objectName = objectNameOf(joined.code, joined.object_name);
+        via = index === 0 ? "member" : "parent";
+        break;
       }
     }
 
@@ -1954,11 +1986,14 @@ export class Projects extends DurableObject<Env> {
       const general = findProject(sql, GENERAL_CODE);
 
       if (general !== undefined) {
+        if (general.archived_at !== null) throw new Error(GENERAL_ARCHIVED);
+
         code = general.code;
         objectName = objectNameOf(general.code, general.object_name);
       } else {
         const created = await this.ensureGeneralProject(Date.now(), {
-          requestId: crypto.randomUUID(),
+          requestId: GENERAL_BOOTSTRAP_REQUEST,
+          bootstrap: true,
         });
 
         code = created.project.code;
@@ -2089,17 +2124,28 @@ export class Projects extends DurableObject<Env> {
         `${ENSURE_GENERAL_RULE} (failed: ${failedFields(EnsureGeneralProject.fields, value)})`,
       );
 
-    const { requestId } = decoded.value;
+    const { requestId, bootstrap } = decoded.value;
+
+    // Only the internal bootstrap id may bypass the switch; a caller cannot spell a new one.
+    if (bootstrap === true && requestId !== GENERAL_BOOTSTRAP_REQUEST)
+      throw new Error("The bootstrap request id is reserved.");
+
+    // An ordinary call is a tracker request: off creates nothing. The internal bootstrap is the
+    // one exception, because turning the switch on has to file GEN just before it stores `true`.
+    if (bootstrap !== true && !enabledSetting(sql)) throw new Error("The issue tracker is off.");
 
     return this.ctx.storage.transactionSync(() => {
       // The project is the authority, not the request log: a GEN that is missing is recreated even
       // if a previous answer was recorded for this request id (a rollback or a manual delete must
-      // not leave "on" with no general project). The stale answer is replaced below.
+      // not leave "on" with no general project). An archived GEN is not "on": it is never
+      // unarchived silently, and the request that asked answers what to do.
       const existing = findProject(sql, GENERAL_CODE);
 
-      if (existing !== undefined) return { project: projectRecord(existing) };
+      if (existing !== undefined) {
+        if (existing.archived_at !== null) throw new Error(GENERAL_ARCHIVED);
 
-      sql.exec("DELETE FROM request WHERE request_key = ?", requestId);
+        return { project: projectRecord(existing) };
+      }
 
       const project: ProjectRecord = {
         code: GENERAL_CODE,
@@ -2129,7 +2175,14 @@ export class Projects extends DurableObject<Env> {
 
       const answer = { project };
 
-      this.record(sql, requestId, ENSURE_GENERAL, answer, at);
+      if (bootstrap === true)
+        sql.exec(
+          `INSERT INTO meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          GENERAL_BOOTSTRAP_KEY,
+          String(at),
+        );
+      else this.record(sql, requestId, ENSURE_GENERAL, answer, at);
 
       return answer;
     });

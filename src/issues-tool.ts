@@ -63,6 +63,13 @@ export const IssuesToolInput = Schema.Struct({
   pull_number: Schema.optional(Number),
   /** Required by every write: one id, one write and one answer however often it is sent. */
   requestId: Schema.optional(Schema.String),
+  /** `list`: the previous page's `nextAfter`, unchanged, continues the traversal. */
+  after: Schema.optional(
+    Schema.Struct({
+      updatedAt: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+      number: Number,
+    }),
+  ),
   limit: Schema.optional(Number),
 });
 

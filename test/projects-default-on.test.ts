@@ -10,9 +10,9 @@ import { headers, signIn } from "./session";
 /**
  * The tracker is ON by default: no stored choice is on, only an explicit `false` is off, and an
  * explicit choice survives an upgrade, a restart and every read. The first on request bootstraps
- * the general project in the tracker's own directory (one project row and one request row), never
- * in `owner`; a failed bootstrap is a 503, never an "on" without GEN; two first requests still make
- * one GEN.
+ * the general project in the tracker's own directory (one project row and one `meta` bootstrap
+ * marker, never a clients' request-log row), never in `owner`; a failed bootstrap is a 503, never an
+ * "on" without GEN; two first requests still make one GEN.
  */
 
 const NOW = 1_700_000_000_000;
@@ -25,6 +25,8 @@ function inObject<T>(name: string, run: (sql: SqlStorage) => T) {
 
 const count = (sql: SqlStorage, table: string) =>
   sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).toArray()[0]?.count ?? 0;
+
+const directory = () => env.PROJECTS.getByName("projects");
 
 const setting = (path = "") =>
   SELF.fetch(`https://worker/api/settings/projects${path}`, { headers });
@@ -80,6 +82,9 @@ it("turns a fresh deployment on with its first request and writes GEN in the dir
     requests: sql
       .exec<{ request_key: string; kind: string }>("SELECT request_key, kind FROM request")
       .toArray(),
+    bootstrap: sql
+      .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'general_bootstrap'")
+      .toArray()[0]?.value,
     enabled: sql
       .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'enabled'")
       .toArray()[0]?.value,
@@ -89,9 +94,8 @@ it("turns a fresh deployment on with its first request and writes GEN in the dir
   }));
 
   expect(rows.projects).toEqual([{ code: "GEN", title: "General", owner_session: null }]);
-  expect(rows.requests).toEqual([
-    { request_key: GENERAL_BOOTSTRAP_REQUEST, kind: "ensure-general" },
-  ]);
+  expect(rows.requests).toEqual([]);
+  expect(rows.bootstrap).toMatch(/^\d+$/);
   // On is the absence of a choice: the first request does not write "true" over the default.
   expect(rows.enabled).toBeUndefined();
   expect(rows.version).toBe("4");
@@ -101,11 +105,11 @@ it("turns a fresh deployment on with its first request and writes GEN in the dir
 
   expect(listed.status).toBe(200);
   await expect(listed.json()).resolves.toMatchObject({ projects: [{ code: "GEN" }] });
-  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(0);
 
   await setting();
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
-  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(0);
 });
 
 it("keeps an explicit off through an upgrade, a restart and reads, and never creates GEN", async () => {
@@ -143,7 +147,7 @@ it("reads an older deployment with no stored choice as on, then bootstraps GEN",
 
   await expect(response.json()).resolves.toEqual({ enabled: true });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
-  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(0);
 });
 
 it("keeps an explicit on through the upgrade, and bootstraps GEN once", async () => {
@@ -163,7 +167,7 @@ it("keeps an explicit on through the upgrade, and bootstraps GEN once", async ()
     requests: count(sql, "request"),
   }));
 
-  expect(rows).toEqual({ enabled: "true", projects: 1, requests: 1 });
+  expect(rows).toEqual({ enabled: "true", projects: 1, requests: 0 });
 });
 
 it("stores an explicit true when the switch had no row", async () => {
@@ -228,7 +232,7 @@ it("answers on an older directory that already has GEN, without asking for a boo
   expect(bootstrap).not.toHaveBeenCalled();
 });
 
-it("recreates GEN when the project is missing behind a recorded bootstrap answer", async () => {
+it("recreates GEN without deleting a client request row that used the fixed key", async () => {
   await seedOlder("true");
 
   await inObject("projects", (sql) => {
@@ -252,6 +256,60 @@ it("recreates GEN when the project is missing behind a recorded bootstrap answer
   expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(1);
 });
 
+it("refuses on with an archived GEN and never unarchives it silently", async () => {
+  expect((await setting()).status).toBe(200);
+
+  await directory().archiveProject(NOW + 1, { code: "GEN", requestId: crypto.randomUUID() });
+
+  await runInDurableObject(directory(), async (instance) => {
+    await expect(
+      instance.ensureGeneralProject(NOW + 2, {
+        requestId: GENERAL_BOOTSTRAP_REQUEST,
+        bootstrap: true,
+      }),
+    ).rejects.toThrow("archived");
+  });
+
+  const archived = await setting();
+
+  expect(archived.status).toBe(503);
+  await expect(archived.json()).resolves.toMatchObject({
+    error: expect.stringContaining("archived"),
+  });
+  expect(
+    await inObject(
+      "projects",
+      (sql) =>
+        sql
+          .exec<{ archived_at: number | null }>(
+            "SELECT archived_at FROM project WHERE code = 'GEN'",
+          )
+          .toArray()[0]?.archived_at,
+    ),
+  ).not.toBeNull();
+
+  await directory().unarchiveProject(NOW + 2, { code: "GEN", requestId: crypto.randomUUID() });
+
+  await expect(setting().then((response) => response.json())).resolves.toEqual({ enabled: true });
+});
+
+it("checks the switch itself, while the internal bootstrap may run just before turn-on", async () => {
+  await directory().setSettings({ enabled: false });
+
+  await runInDurableObject(directory(), async (instance) => {
+    await expect(
+      instance.ensureGeneralProject(NOW, { requestId: crypto.randomUUID() }),
+    ).rejects.toThrow("The issue tracker is off.");
+  });
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(0);
+
+  await directory().ensureGeneralProject(NOW, {
+    requestId: GENERAL_BOOTSTRAP_REQUEST,
+    bootstrap: true,
+  });
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+});
+
 it("makes one GEN when two first requests race", async () => {
   const [one, two] = await Promise.all([setting(), projects()]);
 
@@ -266,7 +324,7 @@ it("makes one GEN when two first requests race", async () => {
       .toArray()[0]?.count,
   }));
 
-  expect(rows).toEqual({ projects: 1, requests: 1, general: 1 });
+  expect(rows).toEqual({ projects: 1, requests: 0, general: 1 });
 });
 
 it("answers 503 and retries when the bootstrap write fails", async () => {
@@ -286,6 +344,76 @@ it("answers 503 and retries when the bootstrap write fails", async () => {
   expect(retried.status).toBe(200);
   await expect(retried.json()).resolves.toEqual({ enabled: true });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
+});
+
+it("counts the one-time session migration and the first tracker request", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+
+    const sessionOps = await runInDurableObject(home.stub, async (agent, state) => {
+      await state.storage.delete("migration:session-issues-tool");
+
+      const get = vi.spyOn(state.storage, "get");
+      const put = vi.spyOn(state.storage, "put");
+      const list = vi.spyOn(state.storage, "list");
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      const snapshot = vi.spyOn(agent["harness"], "snapshot");
+      const commit = vi.spyOn(agent["harness"], "commit");
+
+      await agent["upgradeIssuesTool"]();
+
+      return {
+        get: get.mock.calls.length,
+        put: put.mock.calls.length,
+        list: list.mock.calls.length,
+        sql: exec.mock.calls.length,
+        snapshot: snapshot.mock.calls.length,
+        commit: commit.mock.calls.length,
+      };
+    });
+
+    expect(sessionOps).toEqual({ get: 1, put: 1, list: 0, sql: 0, snapshot: 0, commit: 1 });
+
+    const ownerOps = await runInDurableObject(
+      env.AGENT.getByName("owner"),
+      async (agent, state) => {
+        const get = vi.spyOn(state.storage, "get");
+        const put = vi.spyOn(state.storage, "put");
+        const list = vi.spyOn(state.storage, "list");
+        const exec = vi.spyOn(state.storage.sql, "exec");
+        const snapshot = vi.spyOn(agent["harness"], "snapshot");
+        const commit = vi.spyOn(agent["harness"], "commit");
+
+        return {
+          get: () => get.mock.calls.length,
+          put: () => put.mock.calls.length,
+          list: () => list.mock.calls.length,
+          sql: () => exec.mock.calls.length,
+          snapshot: () => snapshot.mock.calls.length,
+          commit: () => commit.mock.calls.length,
+        };
+      },
+    );
+
+    await setting();
+
+    expect({
+      get: ownerOps.get(),
+      put: ownerOps.put(),
+      list: ownerOps.list(),
+      sql: ownerOps.sql(),
+      snapshot: ownerOps.snapshot(),
+      commit: ownerOps.commit(),
+    }).toEqual({ get: 0, put: 0, list: 0, sql: 0, snapshot: 0, commit: 0 });
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
 });
 
 it("does no tracker work on a normal turn without the issues tool", async () => {
@@ -334,6 +462,7 @@ it("keeps the issues tool description short, generic and free of repository name
     "repository",
     "pull_number",
     "requestId",
+    "after",
     "limit",
   ]);
 });
