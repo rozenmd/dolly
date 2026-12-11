@@ -314,6 +314,34 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
   );
 });
 
+it("refuses text storage would change, and keeps well-formed text exactly", async () => {
+  // A lone surrogate cannot survive SQLite's text binding: it is stored as U+FFFD, so the answer a
+  // create returned would disagree with every later read of the same project. It is refused.
+  // SAFETY: what the RPC receives is a JSON body, and an unpaired surrogate is one of the strings a
+  // body can carry even though no caller should send one.
+  const loneSurrogate = {
+    code: "ACME",
+    title: "Follow up \ud83d",
+    requestId: crypto.randomUUID(),
+  } as never;
+
+  await expect(
+    call("projects", (object) => object.createProject(NOW, loneSurrogate)),
+  ).rejects.toThrow(/failed: title/);
+
+  // A well-formed emoji round-trips exactly: the create answer, a replay and the list agree.
+  const requestId = crypto.randomUUID();
+  const title = "Follow up \ud83d\ude80";
+
+  const created = await directory().createProject(NOW, { code: "ACME", title, requestId });
+
+  expect(created.project.title).toBe(title);
+  await expect(
+    directory().createProject(NOW, { code: "ACME", title: "Ignored on replay", requestId }),
+  ).resolves.toEqual(created);
+  await expect(directory().listProjects()).resolves.toMatchObject({ projects: [{ title }] });
+});
+
 it("rejects an issue status the tracker does not have, and counts the three it does", async () => {
   await projectObject("ACME").describe();
 

@@ -57,9 +57,22 @@ const NAME_RULE =
   "Expected the object name `projects` (the directory) or `project-<CODE>` with a code of 3 to 6 letters A-Z";
 
 const CREATE_PROJECT_RULE =
-  "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }";
+  "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }, with well-formed text";
 
 const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
+
+/**
+ * A lone UTF-16 surrogate. JavaScript strings can hold one, but SQLite binds text as UTF-8 and
+ * stores the replacement character instead, so a title holding one would come back changed from
+ * storage: the answer a create returned and every later read of that project would disagree.
+ * Text the tracker stores is therefore well-formed, and refused rather than silently rewritten.
+ */
+const LONE_SURROGATE = /[\uD800-\uDFFF]/u;
+
+/** Text SQLite keeps exactly as it was bound, so an answer equals what a later read returns. */
+const WellFormed = Schema.makeFilter((value: string) => !LONE_SURROGATE.test(value), {
+  message: "Expected well-formed text",
+});
 
 /** Every entry point passes a clock; nothing here trusts an argument that is not a real instant. */
 function instant(now: number) {
@@ -70,11 +83,15 @@ function instant(now: number) {
   return decoded.value;
 }
 
-const Title = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(TITLE_MAX));
+const Title = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(TITLE_MAX), WellFormed);
 
-const Description = Schema.String.check(Schema.isMaxLength(DESCRIPTION_MAX));
+const Description = Schema.String.check(Schema.isMaxLength(DESCRIPTION_MAX), WellFormed);
 
-const SessionName = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(SESSION_MAX));
+const SessionName = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(SESSION_MAX),
+  WellFormed,
+);
 
 const Code = Schema.String.check(Schema.isPattern(CODE_INPUT));
 
