@@ -170,12 +170,24 @@ export type AutomationRun = {
   trigger: Trigger;
   at: number;
   status: RunStatus;
+  /** The run's session, for a run hosted in `owner`: a conversation id there. */
   conversationId?: ConversationId;
   taskId?: TaskId<null>;
   finishedAt?: number;
   /** The start of the run's final answer. */
   summary?: string;
   error?: string;
+  /**
+   * The session this run lives in, when it was created in an object of its own (the `automation`
+   * switch of `settings:session-objects`): the 16-character public id `owner` minted for it
+   * (session-id.ts). Written once, after `owner` has adopted the session and before anything is
+   * begun, so a creation that dies after the session exists is finished from here rather than
+   * started again; a row without it is a run whose session may not exist yet, which its open marker
+   * (`create-open:run:<automation id>:<run key>`) answers.
+   *
+   * A run hosted in `owner` has none: its session is `conversationId`.
+   */
+  publicId?: string;
 };
 
 /** One automation's document: its definition and everything about when and how it ran. */
@@ -195,7 +207,7 @@ type State = {
    * Admitted request keys (`manual:<id>`, `webhook:<delivery>`) and the session each started, kept for a day
    * whatever the run history shows, so a retried request returns its original run.
    */
-  requests: Record<string, { at: number; conversationId?: ConversationId }>;
+  requests: Record<string, { at: number; conversationId?: ConversationId; publicId?: string }>;
 };
 
 /** How long a request key keeps returning the run it started. */
@@ -474,6 +486,66 @@ async function settle(
   if (outcome.error) run.error = outcome.error;
 }
 
+/**
+ * Settle the run whose session is `publicId`, in the automation `owner`'s own
+ * `session-origin:<public id>` record names (session-origin.ts). This is how a run in an object of
+ * its own ends: its object states the end of its turn in the facts push it already sends, and
+ * `owner` finds the row here rather than trusting an automation id or a run key from the caller.
+ *
+ * The row is found by the id `owner` minted and recorded on it (`AutomationRun.publicId`), so a
+ * push can only ever settle its own run. A row that is no longer running — settled already, or
+ * pruned — is left alone, which is what makes every repeat of the push harmless. Nothing is created
+ * for an automation the index no longer lists (a deleted one), and nothing is written for one that
+ * never had this run.
+ */
+export async function settleRunBySession(
+  tx: Tx,
+  automationId: string,
+  publicId: string,
+  outcome: Pick<AutomationRun, "status" | "summary" | "error">,
+  at: number,
+) {
+  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+  const run = state?.runs.find((entry) => entry.publicId === publicId);
+
+  if (!run || run.status !== "running") return;
+  run.status = outcome.status;
+  run.finishedAt = at;
+
+  if (outcome.summary) run.summary = outcome.summary;
+
+  if (outcome.error) run.error = outcome.error;
+}
+
+/**
+ * Record the session a run was created in, in the automation's own document: the creator's second
+ * commit, made once `owner` has adopted the session and before anything is begun, so the creation
+ * can be finished from the row afterwards. Answers false when the automation or the row is gone
+ * (a deletion, or history that moved on), which the creator treats as "nothing will list this run".
+ */
+export async function recordRunSession(
+  tx: Tx,
+  automationId: string,
+  key: string,
+  publicId: string,
+): Promise<boolean> {
+  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return false;
+  const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+  const run = state?.runs.find((entry) => entry.key === key);
+
+  if (!run) return false;
+
+  run.publicId = publicId;
+
+  // The request key's own record, for the day it is kept: a delivery retried after this run leaves
+  // the history answers the session it started, exactly as one retried before it does. Same commit,
+  // no storage operation more.
+  if (Object.hasOwn(state.requests, key)) state.requests[key].publicId = publicId;
+
+  return true;
+}
+
 /** Submits a run's prompt in its own session, then records how the run ended. */
 export const AutomationRunTask = defineTask<RunInput, { phase: "deliver" }, null>({
   name: "app.automation-run",
@@ -560,6 +632,38 @@ function record(state: State, run: AutomationRun) {
 
 type TaskRecord = Awaited<ReturnType<Tx["task"]>>;
 
+/**
+ * Settle a run that could not be created at all: the fire was admitted (its row is `running`) and
+ * the creation then failed, or never happened. A scheduled fire records the failure where today's
+ * `admit` would have, and a retried delivery's own row replaces it (`record`'s prune rule).
+ */
+export async function failRun(
+  tx: Tx,
+  automationId: string,
+  key: string,
+  trigger: Trigger,
+  error: string,
+  at: number,
+) {
+  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+
+  if (!state) return;
+
+  const run = state.runs.find((entry) => entry.key === key);
+
+  if (run !== undefined) {
+    if (run.status !== "running") return;
+    run.status = "failed";
+    run.finishedAt = at;
+    run.error = error;
+
+    return;
+  }
+
+  record(state, { key, trigger, at, status: "failed", finishedAt: at, error });
+}
+
 /** Whether a run came from an event's pipeline rather than AutomationRunTask. */
 const isEventTrigger = (trigger: Trigger): trigger is AutomationEvent =>
   AUTOMATION_EVENTS.some((event) => event === trigger);
@@ -616,24 +720,59 @@ export async function recordEventRun(
 }
 
 /**
+ * The session a run was started in, however it is named: a conversation id for a run hosted in
+ * `owner`, and the public id `owner` minted for one that lives in an object of its own.
+ */
+type RunSession = { conversationId: ConversationId } | { publicId: string };
+
+/** The public id or conversation id a run's session is known by. */
+function sessionNameOf(session: { conversationId?: ConversationId; publicId?: string } | undefined) {
+  if (session === undefined) return undefined;
+
+  return session.publicId ?? (session.conversationId === undefined ? undefined : String(session.conversationId));
+}
+
+/**
  * The run a request key already started, if any. A webhook delivery refused before it started
  * (503, no subscription) left only a failed row: that isn't a run, so the sender's retry must
- * start one, not be told it already did.
+ * start one, not be told it already did. A run in an object of its own counts once `owner` has
+ * recorded its session on the row (`publicId`) or, for a run hosted here, `conversationId`.
  */
 function admitted(state: State, key: string, trigger: Trigger) {
-  return (
-    state.runs.find(
-      (run) => run.key === key && (trigger !== "webhook" || run.conversationId !== undefined),
-    ) ?? (Object.hasOwn(state.requests, key) ? state.requests[key] : undefined)
+  const run = state.runs.find(
+    (entry) =>
+      entry.key === key &&
+      (trigger !== "webhook" ||
+        entry.conversationId !== undefined ||
+        entry.publicId !== undefined),
   );
+
+  const recorded = run ?? (Object.hasOwn(state.requests, key) ? state.requests[key] : undefined);
+
+  if (recorded === undefined) return undefined;
+
+  return {
+    conversationId: recorded.conversationId,
+    publicId: recorded.publicId,
+    sessionId: sessionNameOf(recorded),
+  };
 }
 
 /** Remember a request key and its session; keys older than the retention window are dropped. */
-function remember(state: State, key: string, at: number, conversationId?: ConversationId) {
+function remember(
+  state: State,
+  key: string,
+  at: number,
+  session: { conversationId?: ConversationId; publicId?: string } = {},
+) {
   for (const [old, seen] of Object.entries(state.requests))
     if (seen.at < at - REQUEST_RETENTION_MS) delete state.requests[old];
 
-  state.requests[key] = { at, ...(conversationId !== undefined && { conversationId }) };
+  state.requests[key] = {
+    at,
+    ...(session.conversationId !== undefined && { conversationId: session.conversationId }),
+    ...(session.publicId !== undefined && { publicId: session.publicId }),
+  };
 }
 
 type Index = { automations: Record<string, { nextRunAt?: number }> };
@@ -682,11 +821,75 @@ function pendingAfterSave(next: Automation, previous: Readonly<State> | undefine
   return nextRunAt(next, now, previous?.lastStart);
 }
 
+/** What `admit`'s one commit decided, before anything outside it runs. */
+type Claim =
+  | { status: "duplicate"; sessionId?: string }
+  | { status: "busy"; sessionId?: string }
+  | { status: "stale" }
+  /** The fire is claimed and its session is created after the commit (the `automation` switch). */
+  | { status: "claimed" }
+  | { status: "started"; conversationId: ConversationId };
+
 type Admission =
-  | { status: "started"; conversationId: ConversationId }
-  | { status: "duplicate"; conversationId?: ConversationId }
-  | { status: "busy"; conversationId?: ConversationId }
-  | { status: "stale" };
+  | ({ status: "started" } & RunSession)
+  | { status: "duplicate"; sessionId?: string }
+  | { status: "busy"; sessionId?: string }
+  | { status: "stale" }
+  /** The fire was claimed but no session could be created for it; its row is settled as failed. */
+  | { status: "failed"; error: string };
+
+/**
+ * How long a run in an object of its own is live without asking its object: the window between the
+ * row that claims it and the first prompt its object admits is milliseconds long, and asking in it
+ * would answer "idle" for a run that is starting.
+ */
+export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
+
+/**
+ * `owner`'s half of a run that lives in an object of its own (agent.ts), behind the `automation`
+ * switch of `settings:session-objects`. Every member is an `owner` method: a run's session is a
+ * Durable Object, and only `owner` mints one and records where it lives.
+ *
+ * Nothing here is a new kind of state of its own: `start` writes what every own-object session's
+ * creation writes, and answers the same public id on every retry; `marker` answers the id the
+ * creation's open marker names, which is what lets a delivery retried in the window before the row
+ * records it answer the same session instead of starting a second one.
+ */
+export type AutomationObjectRuns = {
+  /** Whether the `automation` switch is on, from `owner`'s cached setting: no storage read per run. */
+  enabled: () => Promise<boolean>;
+  /**
+   * Create — or finish creating — this run's session in its own object, and answer its id. `trigger`
+   * and `at` are the row's own, never the caller's; `payload` is a webhook body, which only the
+   * request that carries it can supply; `repair` says there is no request in hand.
+   */
+  start: (request: {
+    automationId: string;
+    runKey: string;
+    payload?: string;
+    agent?: IntakeAgent;
+    repair?: true;
+  }) => Promise<{ publicId: string } | { error: string }>;
+  /** The public id the open marker of this run's creation names, or undefined when it has none. */
+  marker: (automationId: string, runKey: string) => Promise<string | undefined>;
+  /**
+   * Whether the session behind `publicId` is still running, or undefined when its object cannot be
+   * asked. One status read, paid only for a run that may have outlived its row.
+   */
+  live: (publicId: string) => Promise<boolean | undefined>;
+};
+
+/** What `admit` is given about the world outside its commit. */
+type AdmissionRuntime = {
+  /** The `automation` switch and the creator, for a run in an object of its own. */
+  objectRuns: AutomationObjectRuns;
+  /**
+   * Liveness of every own-object run whose row says it is running, from `owner`'s own records and
+   * each object's own status: asked before the commit, because an object cannot be asked inside one.
+   * A run that is absent was not asked (too young, or its object refused), and stays live.
+   */
+  objectLive: Map<string, boolean>;
+};
 
 /** Whether the run recorded as running still has a live delivery task. */
 async function stillRunning(tx: Tx, run: AutomationRun) {
@@ -699,11 +902,17 @@ async function stillRunning(tx: Tx, run: AutomationRun) {
 }
 
 /**
- * Start one run in a fresh session, in one commit with the automation's document: a repeated
- * fire (the same `key`, or a scheduled fire whose time has moved on) starts nothing, and nor
- * does one whose definition was saved again since `revision` was read, as its model was picked
- * for the older one (its caller retries). A run never overlaps another of the same automation;
- * a scheduled fire then records a skip.
+ * Start one run in a fresh session: a repeated fire (the same `key`, or a scheduled fire whose time
+ * has moved on) starts nothing, and nor does one whose definition was saved again since `revision`
+ * was read, as its model was picked for the older one (its caller retries). A run never overlaps
+ * another of the same automation; a scheduled fire then records a skip.
+ *
+ * With the `automation` switch off this is one commit that creates the run's conversation, its
+ * workspace, tools and first-prompt task in `owner`, exactly as it always was. With it on, the same
+ * commit claims the run and nothing else — the row is the claim — and `owner` creates the session
+ * after it (`AutomationObjectRuns.start`), recording its id on the row before anything is begun.
+ * Everything the claim decided (the pending fire, a skip, the rows of runs that ended) is committed
+ * before either path answers.
  */
 async function admit(
   harness: Harness,
@@ -721,10 +930,15 @@ async function admit(
     /** A webhook request's body, for the prompt. */
     payload?: string;
   },
+  runtime: AdmissionRuntime,
 ): Promise<Admission> {
   const { id, revision, agent, trigger, key, at, due, concurrency = 1, payload } = input;
 
-  return harness.commit(async (tx) => {
+  // Read before the commit, and only in memory once `owner` has read the setting: with the switch
+  // off this is one cached boolean, not a storage operation per run.
+  const objectRuns = await runtime.objectRuns.enabled();
+
+  const claim: Claim = await harness.commit(async (tx): Promise<Claim> => {
     const index = await tx.doc(AutomationIndex);
 
     if (!Object.hasOwn(index.automations, id)) return { status: "stale" };
@@ -734,7 +948,11 @@ async function admit(
 
     const duplicate = admitted(state, key, trigger);
 
-    if (duplicate) return { status: "duplicate", conversationId: duplicate.conversationId };
+    if (duplicate)
+      return {
+        status: "duplicate",
+        ...(duplicate.sessionId !== undefined && { sessionId: duplicate.sessionId }),
+      };
 
     if (state.revision !== revision) return { status: "stale" };
 
@@ -748,14 +966,14 @@ async function admit(
       state.lastStart = at;
     }
 
-    const live: AutomationRun[] = [];
+    const running: AutomationRun[] = [];
 
     for (const run of state.runs.filter((item) => item.status === "running")) {
       // An event run's row stays running in storage (recordEventRun): its task says how it ended.
       if (isEventTrigger(run.trigger) && run.taskId !== undefined) {
         const outcome = eventRunOutcome(await tx.task(run.taskId));
 
-        if (outcome.status === "running") live.push(run);
+        if (outcome.status === "running") running.push(run);
         else {
           run.status = outcome.status;
           run.finishedAt = at;
@@ -766,7 +984,21 @@ async function admit(
         continue;
       }
 
-      if (await stillRunning(tx, run)) live.push(run);
+      // A run in an object of its own has no task here: its object settles its row when its turn
+      // ends (`settleRunBySession`), and this is the fallback for one that never did — asked before
+      // the commit, from the object that hosts it.
+      if (run.publicId !== undefined && run.taskId === undefined) {
+        if (runtime.objectLive.get(run.publicId) !== false) running.push(run);
+        else {
+          run.status = "failed";
+          run.finishedAt = at;
+          run.error = "The run ended without reporting back";
+        }
+
+        continue;
+      }
+
+      if (await stillRunning(tx, run)) running.push(run);
       else {
         run.status = "failed";
         run.error = "The run ended without reporting back";
@@ -774,13 +1006,30 @@ async function admit(
     }
 
     // Webhook runs may overlap each other, up to `concurrency`; nothing overlaps another trigger.
-    const limit = live.every((run) => run.trigger === trigger) ? concurrency : 1;
+    const limit = running.every((run) => run.trigger === trigger) ? concurrency : 1;
 
-    if (live.length >= limit) {
+    if (running.length >= limit) {
       if (due !== undefined)
         record(state, { key, trigger, at, status: "skipped", error: "Still running" });
 
-      return { status: "busy", conversationId: live[0]?.conversationId };
+      const sessionId = sessionNameOf(running[0]);
+
+      return { status: "busy", ...(sessionId !== undefined && { sessionId }) };
+    }
+
+    // The claim, before any response: with the switch on the row is all this commit writes for the
+    // run, and `owner`'s own creation is what comes after it.
+    if (objectRuns) {
+      // The retried delivery's run replaces the failure its refused attempt recorded.
+      for (let index = state.runs.length - 1; index >= 0; index--)
+        if (state.runs[index]?.key === key) state.runs.splice(index, 1);
+
+      record(state, { key, trigger, at, status: "running" });
+
+      // Scheduled fires are deduplicated by their due time instead.
+      if (due === undefined) remember(state, key, at);
+
+      return { status: "claimed" };
     }
 
     const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -816,10 +1065,29 @@ async function admit(
     record(state, { key, trigger, at, status: "running", conversationId: conversation.id, taskId });
 
     // Scheduled fires are deduplicated by their due time instead.
-    if (due === undefined) remember(state, key, at, conversation.id);
+    if (due === undefined) remember(state, key, at, { conversationId: conversation.id });
 
     return { status: "started", conversationId: conversation.id };
   }, BACKGROUND_CONTEXT);
+
+  if (claim.status === "started") return { status: "started", conversationId: claim.conversationId };
+
+  if (claim.status !== "claimed") return claim;
+
+  // The claim is committed: the row says this fire is running, and the session does not exist yet.
+  // `owner` brings it into being, records its public id on the row, and begins it — or answers why
+  // it could not, in which case the caller settles the row as failed (a retried delivery then
+  // starts its own run, as a refused one does today).
+  const started = await runtime.objectRuns.start({
+    automationId: id,
+    runKey: key,
+    agent,
+    ...(payload !== undefined && { payload }),
+  });
+
+  if ("error" in started) return { status: "failed", error: started.error };
+
+  return { status: "started", publicId: started.publicId };
 }
 
 export type AutomationView = ReturnType<typeof view>;
@@ -838,9 +1106,15 @@ function view({ automation, nextRunAt: next, runs }: Readonly<State>) {
       webhookPath: `/hooks/automations/${automation.id}?secret=${secret}`,
     }),
     ...(next !== undefined && { nextRunAt: next }),
-    runs: runs.map(({ taskId: _task, conversationId, key: _key, ...run }) => ({
+    runs: runs.map(({ taskId: _task, conversationId, key: _key, publicId, ...run }) => ({
       ...run,
-      ...(conversationId !== undefined && { sessionId: String(conversationId) }),
+      // A run hosted here is named by its conversation; one in an object of its own by the public
+      // id `owner` minted for it, which is the id every route and link uses.
+      ...(conversationId !== undefined
+        ? { sessionId: String(conversationId) }
+        : publicId !== undefined
+          ? { sessionId: publicId }
+          : {}),
     })),
   };
 }
@@ -870,6 +1144,14 @@ export type AutomationHost = {
   /** The earliest pending fire changed; re-arm the alarm to it. */
   rearm: () => Promise<void>;
   now: () => number;
+  /**
+   * The `automation` switch of `settings:session-objects` and the creator behind it: a run whose
+   * switch is on is created in an object of its own, and one whose switch is off is a conversation
+   * here, exactly as it always was. Always present, because the switch can be turned on at any
+   * time; `enabled` is `owner`'s cached read of the setting, so a deployment with it off pays no
+   * storage operation per run for asking.
+   */
+  objectRuns: AutomationObjectRuns;
 };
 
 /** Reads that race a concurrent change are retried this many times. */
@@ -1106,6 +1388,64 @@ export class Automations {
     return { deleted: true };
   }
 
+  /**
+   * The session a run of this automation is known by, for a request answered `duplicate`: what its
+   * row or its request key recorded, and — for a run in an object of its own whose id is not
+   * recorded yet — the id the creation's open marker already minted. One read, paid only by a
+   * duplicate that has no id of its own: the window between the claim and the row's own record.
+   */
+  private async duplicateSession(id: string, key: string, sessionId: string | undefined) {
+    if (sessionId !== undefined) return sessionId;
+
+    return await this.host.objectRuns.marker(id, key);
+  }
+
+  /**
+   * Liveness of every run of `state` that lives in an object of its own, asked before an admission
+   * claims a new fire: an object cannot be asked inside the commit, and a row left `running` by a
+   * session that stopped reporting must not block its automation for ever.
+   *
+   * Nothing is asked when the state holds no such row (every state, until the switch is on), and a
+   * row younger than `OBJECT_RUN_LIVENESS_GRACE_MS` is live without asking: its session may still be
+   * starting. An object that cannot answer leaves its run live, which can only postpone the next
+   * run, never start a second one beside it.
+   */
+  private async objectLive(state: Readonly<State>) {
+    const live = new Map<string, boolean>();
+    const now = this.host.now();
+
+    for (const run of state.runs) {
+      const publicId = run.publicId;
+
+      if (run.status !== "running" || publicId === undefined || run.taskId !== undefined) continue;
+
+      if (now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS) {
+        live.set(publicId, true);
+
+        continue;
+      }
+
+      const answer = await this.host.objectRuns.live(publicId).catch(() => undefined);
+
+      if (answer !== undefined) live.set(publicId, answer);
+    }
+
+    return live;
+  }
+
+  /** What one admission is told about the world outside its commit. */
+  private async admissionRuntime(state: Readonly<State>): Promise<AdmissionRuntime> {
+    return { objectRuns: this.host.objectRuns, objectLive: await this.objectLive(state) };
+  }
+
+  /** Settle a run whose session could not be created: one commit, and nothing else written. */
+  private async failed(id: string, key: string, trigger: Trigger, at: number, error: string) {
+    await this.host.harness().commit(
+      (tx) => failRun(tx, id, key, trigger, error, at),
+      BACKGROUND_CONTEXT,
+    );
+  }
+
   /** Run now, by hand. Retrying the same request returns the same run. */
   async run(id: string, requestId: string) {
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
@@ -1123,32 +1463,41 @@ export class Automations {
 
       if ("error" in agent) return agent;
 
-      const admission = await admit(this.host.harness(), {
-        id,
-        revision: state.revision,
-        agent,
-        trigger: "manual",
-        key: `manual:${requestId}`,
-        at: this.host.now(),
-      });
+      const key = `manual:${requestId}`;
+      const at = this.host.now();
+
+      const admission = await admit(
+        this.host.harness(),
+        { id, revision: state.revision, agent, trigger: "manual", key, at },
+        await this.admissionRuntime(state),
+      );
 
       if (admission.status === "stale") continue;
+
+      if (admission.status === "failed") {
+        await this.failed(id, key, "manual", at, admission.error);
+
+        return { error: admission.error };
+      }
 
       if (admission.status === "busy")
         return {
           error: "This automation is already running",
-          ...(admission.conversationId !== undefined && {
-            sessionId: String(admission.conversationId),
-          }),
+          ...(admission.sessionId !== undefined && { sessionId: admission.sessionId }),
         };
 
-      if (admission.status === "started")
+      if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, state.automation, agent);
 
+      const sessionId =
+        admission.status === "started"
+          ? "conversationId" in admission
+            ? String(admission.conversationId)
+            : admission.publicId
+          : await this.duplicateSession(id, key, admission.sessionId);
+
       return {
-        ...(admission.conversationId !== undefined && {
-          sessionId: String(admission.conversationId),
-        }),
+        ...(sessionId !== undefined && { sessionId }),
         duplicate: admission.status === "duplicate",
       };
     }
@@ -1190,11 +1539,11 @@ export class Automations {
       // admit() checks again in its commit, for deliveries racing each other.
       const seen = admitted(state, key, "webhook");
 
-      if (seen)
-        return {
-          status: 200,
-          ...(seen.conversationId !== undefined && { sessionId: String(seen.conversationId) }),
-        };
+      if (seen) {
+        const sessionId = await this.duplicateSession(id, key, seen.sessionId);
+
+        return { status: 200, ...(sessionId !== undefined && { sessionId }) };
+      }
 
       const { automation } = state;
 
@@ -1221,19 +1570,31 @@ export class Automations {
         return { status: 503, error: agent.error };
       }
 
-      const admission = await admit(this.host.harness(), {
-        id,
-        revision: state.revision,
-        agent,
-        trigger: "webhook",
-        key,
-        at,
-        concurrency: WEBHOOK_CONCURRENCY,
-        payload,
-      });
+      const admission = await admit(
+        this.host.harness(),
+        {
+          id,
+          revision: state.revision,
+          agent,
+          trigger: "webhook",
+          key,
+          at,
+          concurrency: WEBHOOK_CONCURRENCY,
+          payload,
+        },
+        await this.admissionRuntime(state),
+      );
 
       // Saved again meanwhile (perhaps paused, or its secret revoked): check from the start.
       if (admission.status === "stale") continue;
+
+      if (admission.status === "failed") {
+        // Nothing was acknowledged, so the sender's retry starts the run its own attempt could not:
+        // the row left here carries no session id, so `admitted` will not hand it back as a run.
+        await this.failed(id, key, "webhook", at, admission.error);
+
+        return { status: 503, error: admission.error };
+      }
 
       if (admission.status === "busy")
         return {
@@ -1241,14 +1602,21 @@ export class Automations {
           error: `This automation already has ${WEBHOOK_CONCURRENCY} runs going; retry later`,
         };
 
-      if (admission.status === "started")
+      if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, automation, agent);
+
+      const sessionId =
+        admission.status === "started"
+          ? "conversationId" in admission
+            ? String(admission.conversationId)
+            : admission.publicId
+          : admission.status === "duplicate"
+            ? await this.duplicateSession(id, key, admission.sessionId)
+            : undefined;
 
       return {
         status: admission.status === "started" ? 202 : 200,
-        ...(admission.conversationId !== undefined && {
-          sessionId: String(admission.conversationId),
-        }),
+        ...(sessionId !== undefined && { sessionId }),
       };
     }
 
@@ -1294,19 +1662,23 @@ export class Automations {
         return;
       }
 
-      const admission = await admit(this.host.harness(), {
-        id,
-        revision: state.revision,
-        agent,
-        trigger: "schedule",
-        key: `schedule:${due}`,
-        at: now,
-        due,
-      });
+      const admission = await admit(
+        this.host.harness(),
+        { id, revision: state.revision, agent, trigger: "schedule", key: `schedule:${due}`, at: now, due },
+        await this.admissionRuntime(state),
+      );
 
       if (admission.status === "stale") continue;
 
-      if (admission.status === "started")
+      // A run whose session could not be created is recorded as failed, exactly as one whose model
+      // could not be chosen is above; nothing answers a fire.
+      if (admission.status === "failed") {
+        await this.failed(id, `schedule:${due}`, "schedule", now, admission.error);
+
+        return;
+      }
+
+      if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, state.automation, agent);
 
       return;

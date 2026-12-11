@@ -91,14 +91,23 @@ import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
+  AutomationDoc,
+  AutomationIndex,
   AutomationPatch,
   AutomationRunDoc,
   AutomationRunTask,
-  Automations,
+  failRun,
   inheritAutomationRun,
   NewAutomation,
   recordEventRun,
+  recordRunSession,
+  runPrompt,
+  settleRunBySession,
+  Automations,
   type Automation,
+  type AutomationObjectRuns,
+  type AutomationProvenance,
+  type Trigger,
 } from "./automations";
 import { REVIEW_INSTRUCTIONS } from "./review-instructions";
 import {
@@ -587,7 +596,16 @@ function placeholderModel(stored: string | null) {
 type SessionOrigin =
   | { kind: "web" }
   | { kind: "github"; review: boolean }
-  | { kind: "slack"; thread: { channel: string; threadTs: string } };
+  | { kind: "slack"; thread: { channel: string; threadTs: string } }
+  /**
+   * A run of an automation in an object of its own, from `owner`'s `session-origin:` record with
+   * `kind: "automation"` (session-origin.ts): the automation whose run this session is, never a
+   * conversation. It is deliberately not `web`: the readers that decide what a web-started session
+   * may reach keep refusing it (`originMayReadSessions`, `webRooted`), and the ones that decide what
+   * a run may use accept it where an `owner`-hosted run's web origin is accepted (`workerScope`
+   * reads the automation's own servers).
+   */
+  | { kind: "automation"; automationId: string };
 
 /**
  * The part of the `session-origin:` value (`session-origin.ts`) this check reads: `owner`'s own web
@@ -615,25 +633,33 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
 
 /**
  * The origin one of `owner`'s own `session-origin:` records (`session-origin.ts`) names, for the way
- * `hostedFrom` reports where a parentless session came from: the web origin, and nothing else.
+ * `hostedFrom` reports where a parentless session came from: the web origin, or a run of an
+ * automation.
  *
- * A record of a kind this build writes no session with yet — `automation`, the vocabulary this
- * change adds — answers undefined, exactly as a value this build cannot read does, so every caller
- * that refuses on an unknown origin refuses on it: the MCP scope (not `web`, so none), the `dolly`
- * tool's session reads (`originMayReadSessions`), the message reach of a web-started session, and
- * `statusFrom`'s widest leg (`webRooted`, so a caller with such a record reads its own family and
- * nothing else). The calls that decode the record themselves (`homedTarget`, `deliverFrom`,
- * `ownerAutomations`) are refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone.
- * The creation that writes an `automation` record is the change that widens them, one answer at a
- * time, and none of those moves before then.
+ * The readers split by what they decide, and each was moved by the change that first writes an
+ * `automation` record:
+ *
+ * - the MCP scope accepts it (`workerScope`, which reads the automation's own `mcpServers` from
+ *   `owner`'s `AutomationDoc`, so a run in an object of its own gets exactly the servers an
+ *   `owner`-hosted run of the same automation gets);
+ * - `originMayReadSessions` (the `dolly` tool's session reads), `webRooted` (`statusFrom`'s widest
+ *   leg), the message reach (`deliverFrom`) and `homedTarget`/`ownerAutomations` (which decode the
+ *   record themselves and still accept `kind: "web"` alone through `StoredSessionOrigin`) keep
+ *   refusing it, exactly as they refuse a value this build cannot read. An `owner`-hosted run is
+ *   allowed some of those because its own conversation reads as web-started; that gap is required
+ *   later work, listed in the change that writes the record.
  *
  * The readers that only test the record for presence — `sessionFacts`, `publishRemote`, `rowOrigin`,
- * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind today, so an
- * `automation` one is accepted there as an unknown value is; session-origin.ts lists them and what
- * the change that writes one has to decide about each.
+ * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind, so an
+ * `automation` one is accepted there as an unknown value is: its row states its own workspace, its
+ * creator publishes it, and it spawns at the top of a tree of its own (depth 0).
  */
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
-  return record?.kind === "web" ? { kind: "web" } : undefined;
+  if (record?.kind === "web") return { kind: "web" };
+
+  return record?.kind === "automation"
+    ? { kind: "automation", automationId: record.automationId }
+    : undefined;
 }
 
 /**
@@ -761,6 +787,22 @@ export type BeginInput =
       /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
       spawnKey: string;
       config: WebBeginConfig;
+    }
+  | {
+      /**
+       * A run of an automation's begin: a web creation's own setup plus the first prompt a worker is
+       * given, because a run is both — `owner` decides when it starts and what it says, and nobody
+       * types in it. An `owner` built before this kind existed reads it as a worker (`kind` is not
+       * `"web"` there) and writes the same workspace, tools, title and first prompt, which is why the
+       * config carries those fields as well as its own meta.
+       */
+      kind: "automation";
+      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+      spawnKey: string;
+      /** The run's first prompt, idempotency key `automation:<automation id>:<run key>`. */
+      requestId: string;
+      prompt: string;
+      config: RunBeginConfig;
     };
 
 /**
@@ -774,6 +816,44 @@ export type WebBeginConfig = {
   startedOn?: WebCreationStart;
   /** The session's own meta, written under `session-meta:<conversation>` in this object, once. */
   meta: WebSessionMeta;
+};
+
+/**
+ * What an automation run's begin writes into its own object: the workspace `owner` built from the
+ * automation's definition, the tools it may use (a read-only automation's allowlist), its title
+ * (the automation's name), the worker settings it starts with, and its own record of what it is a
+ * run of — the local equivalent of `AutomationRunDoc`, written here because `owner` has no
+ * conversation to keep it for.
+ *
+ * The fields a worker's begin takes are the same ones, so an object running a build that does not
+ * know this kind yet treats it as the worker it looks like. No field is a credential: a session
+ * object keeps no secret.
+ */
+export type RunBeginConfig = {
+  /** Its workspace document, its branch already named after the id it was minted. */
+  workspace?: WorkspaceState;
+  /** The tools it may use: a read-only automation's allowlist. Absent keeps every tool. */
+  tools?: readonly string[];
+  /** It keeps ask_owner: a run has no parent to ask, and the owner may answer it. */
+  keepsAskOwner: boolean;
+  /** The worker settings it starts with (speed, auto-fallback, a recorded fallback start). */
+  start: ChildStart;
+  /** Its title: the automation's name, so a sidebar row names what started it. */
+  title: string;
+  /** What it is a run of, written into its own `AutomationRunDoc` for its own row and title. */
+  run: AutomationProvenance;
+  /** The run's own meta, written under `session-meta:<conversation>` in this object, once. */
+  meta: RunSessionMeta;
+};
+
+/**
+ * The meta a run writes into its own object: the fields a sidebar row is built from that `owner`
+ * decides for it. `workspaceId` is absent for an automation with no checkout — a run reads a
+ * repository because the automation says so, and one that says nothing has no workspace of its own.
+ */
+export type RunSessionMeta = {
+  createdAt: number;
+  workspaceId?: string;
 };
 
 /**
@@ -1721,6 +1801,38 @@ const webClaimKey = (requestId?: string) =>
 const WEB_OPEN_PREFIX = "create-open:";
 
 const webOpenKey = (publicId: string) => `${WEB_OPEN_PREFIX}${publicId}`;
+
+/**
+ * `create-open:run:<automation id>:<run key>` → the public id `owner` minted for a run of an
+ * automation that lives in an object of its own: a run exists and is not published yet. Written in
+ * the same put as its home and its `session-origin:` record, and deleted once the run is published —
+ * the same shape of marker a web creation keeps, and the one piece of state a run's creation has
+ * beside its own row (`AutomationRun.publicId`).
+ *
+ * It sits under `create-open:` on purpose: `owner`'s existing repair probe (`list({prefix:
+ * "create-open:", limit: 1})`) finds it, so a run's creation arms the alarm it already runs. Its
+ * value is a public id, not a claim key, so a build that predates it reads the marker, finds no
+ * claim under that value, and skips it without touching it — which is exactly what its own repair
+ * does with a marker it cannot read.
+ */
+const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
+
+const runOpenKey = (automationId: string, runKey: string) =>
+  `${RUN_OPEN_PREFIX}${automationId}:${runKey}`;
+
+/** The two halves of a run marker's key, or undefined for a marker this build cannot read. */
+function openedRun(marker: string): { automationId: string; runKey: string } | undefined {
+  if (!marker.startsWith(RUN_OPEN_PREFIX)) return undefined;
+
+  const rest = marker.slice(RUN_OPEN_PREFIX.length);
+  const split = rest.indexOf(":");
+
+  // An automation's id is a UUID, which carries no colon: the first one ends it, and the run key is
+  // everything after it (`schedule:<due>`, `manual:<request>`, `webhook:<delivery>`).
+  if (split <= 0 || split === rest.length - 1) return undefined;
+
+  return { automationId: rest.slice(0, split), runKey: rest.slice(split + 1) };
+}
 
 /**
  * `workspace-source:<workspace id>` → the checkout a workspace was created on, written by the web
@@ -14975,6 +15087,372 @@ export class Agent extends DurableObject<Env> {
       await Effect.runPromise(
         this.startOnFallback(conversationId, agent.startedOn, agent.thinkingLevel),
       );
+  }
+
+  // ── An automation run in an object of its own (the `automation` switch) ──
+
+  /**
+   * `owner`'s half of `settings:session-objects`'s `automation` switch (automations.ts's
+   * `AutomationObjectRuns`): a run whose switch is on is a session in an object of its own, created
+   * here from `owner`'s own records; a run whose switch is off is a conversation here, exactly as it
+   * always was, and nothing in this region runs for it.
+   */
+  private automationObjectRuns(): AutomationObjectRuns {
+    return {
+      // One cached answer per instance (`sessionObjectsSetting`), never a storage read per run.
+      enabled: async () =>
+        sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
+      start: (request) => this.startAutomationRun(request),
+      marker: (automationId, runKey) => this.runMarker(automationId, runKey),
+      live: (publicId) => this.objectRunLive(publicId),
+    };
+  }
+
+  /** The automation's document, or undefined when it is gone: a read that cannot fail a caller. */
+  private async automationState(id: string) {
+    try {
+      return (await this.harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state ?? undefined;
+    } catch {
+      // A retired document (`Automations.remove`) is not readable any more, which is exactly "gone".
+      return undefined;
+    }
+  }
+
+  /** The public id a run's open marker names, or undefined when its creation minted none yet. */
+  private async runMarker(automationId: string, runKey: string) {
+    const marker = await this.ctx.storage.get<string>(runOpenKey(automationId, runKey));
+
+    return marker === undefined ? undefined : parsePublicId(marker);
+  }
+
+  /**
+   * Whether the session behind a run's public id is still running, or undefined when its object
+   * cannot be asked: the existing remote status path (`status` with `stateOnly`), which is the same
+   * liveness a child's `task_status` reads. Nothing is stored for the answer.
+   */
+  private async objectRunLive(publicId: string) {
+    try {
+      const status = await this.remoteStatus(publicId, 1, { stateOnly: true });
+
+      return status.state === "running";
+    } catch {
+      // An unreachable object leaves its run live: a second run beside it is worse than a wait.
+      return undefined;
+    }
+  }
+
+  /**
+   * Create — or finish creating — the session a claimed run lives in, and answer its public id: the
+   * steps after `Automations`'s claim (the run's row, written before anything else), for the
+   * `automation` switch.
+   *
+   * Everything is rebuilt from `owner`'s own records, so a repeat of the same run and a repair of one
+   * that died converge on the one session:
+   *
+   * 1. the run's row (`AutomationRun`) in the automation's document says what it is: its trigger and
+   *    when it was admitted. A row that is gone, an automation that is gone, and — for the repair
+   *    only — a webhook run, whose body nothing stores, are refusals;
+   * 2. the public id: the row's own `publicId` (recorded below, step 4) or the open marker's value
+   *    (step 3), and a freshly minted 16-character id when neither exists. Two creates for one run
+   *    therefore mint one session, whatever they interleave on;
+   * 3. one storage put — the session exists after it: `home:<public id>` naming its object,
+   *    `session-origin:<public id>` (`{kind: "automation", automationId, at}`, the record its push,
+   *    its publication and its row origin are checked on), the open marker
+   *    `create-open:run:<automationId>:<runKey>` → the id, and `homes:any`;
+   * 4. `adopt` in `session-<public id>`, which creates the one conversation there;
+   * 5. the row gains `publicId`: the session is recorded before anything about it is visible;
+   * 6. `begin`: its workspace, its tools, its title, its own record of what it is a run of, its start
+   *    record and its first prompt, under the request id `automation:<automation id>:<run key>`;
+   * 7. `publishRemote` and then the marker's removal. Nothing lists the session before this, and a
+   *    creation that dies at any step is finished by `owner`'s own alarm (`repairAutomationRuns`).
+   *
+   * No failure here deletes the session or its records: a run that could not be finished is settled
+   * by its caller or the repair, and the keys `home:`/`session-origin:` stay as long as the session
+   * can be opened.
+   */
+  private async startAutomationRun(request: {
+    automationId: string;
+    runKey: string;
+    /** A webhook request's body, when this request is the one that has it. */
+    payload?: string;
+    /** The model this run starts on, when the caller already chose it. */
+    agent?: IntakeAgent;
+    /** Set by the repair, which has no request in hand: a webhook run's body cannot be rebuilt. */
+    repair?: true;
+  }): Promise<{ publicId: string } | { error: string }> {
+    this.ownerOnly();
+
+    const { automationId, runKey } = request;
+    const markerKey = runOpenKey(automationId, runKey);
+
+    // `owner` wrote both halves of this key; the bound is only so a caller cannot name an unbounded
+    // one. An automation id is a UUID, and a run key is one of the three forms `Automations` makes.
+    if (automationId.length === 0 || automationId.length > 64 || runKey.length > 400)
+      return { error: "This is not a run an automation makes" };
+
+    const state = await this.automationState(automationId);
+
+    if (state === undefined) return { error: "Automation not found" };
+
+    const run = state.runs.find((entry) => entry.key === runKey);
+
+    if (run === undefined) return { error: "This run is no longer recorded" };
+
+    // Nothing stores a webhook body, so a run of one whose begin never happened cannot be finished:
+    // its sender was never acknowledged, and its own retry starts the run it asked for.
+    if (request.repair === true && run.trigger === "webhook")
+      return { error: "A webhook run's creation cannot be finished without its body" };
+
+    const open = run.publicId ?? (await this.ctx.storage.get<string>(markerKey));
+    const publicId = open === undefined ? mintObjectSessionId() : parsePublicId(open);
+
+    if (publicId === undefined) return { error: "The run's recorded session id is not a public id" };
+
+    if (open === undefined) {
+      // Armed before the put: after it the session exists, and a crash before anything else runs no
+      // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
+      // is the one that finishes it (they share the `create-open:` prefix on purpose).
+      await this.armWebCreationRepair();
+
+      await this.ctx.storage.put({
+        [homeKey(publicId)]: sessionObjectName(publicId),
+        [sessionOriginKey(publicId)]: sessionOriginRecord({
+          kind: "automation",
+          automationId,
+          at: run.at,
+        }),
+        [markerKey]: publicId,
+        [HOMES_KEY]: true,
+      });
+
+      this.homesRecorded = true;
+
+      // Again once the marker is on disk: the arm above happened before the put, so a pass that
+      // listed the prefix in between would miss it.
+      await this.armWebCreationRepair();
+    }
+
+    return this.finishAutomationRun({
+      ...request,
+      publicId,
+      automation: state.automation,
+      trigger: run.trigger,
+      at: run.at,
+    });
+  }
+
+  /** Steps 4–7 of `startAutomationRun`: adopt, record, begin, publish, and remove the marker. */
+  private async finishAutomationRun(plan: {
+    publicId: PublicSessionId;
+    automationId: string;
+    runKey: string;
+    trigger: Trigger;
+    at: number;
+    automation: Automation;
+    payload?: string;
+    agent?: IntakeAgent;
+  }): Promise<{ publicId: string } | { error: string }> {
+    const { publicId, automationId, runKey, trigger, at, automation } = plan;
+
+    // A repair has no caller: the model is the one this automation would start on now, chosen by the
+    // same code a fire goes through.
+    const agent = plan.agent ?? (await this.automationAgent(automation));
+
+    if ("error" in agent) return { error: agent.error };
+
+    // One adoption per run, whatever created it and however often: the object hosts one session, and
+    // a repeat of this key answers the conversation it already made.
+    const spawnKey = `automation-run:${automationId}:${runKey}`;
+    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+
+    const adopted = await stub.adopt({
+      publicId,
+      spawnKey,
+      model: agent.model.modelId,
+      thinkingLevel: agent.thinkingLevel,
+      kind: "automation",
+    });
+
+    if ("error" in adopted) {
+      await this.armWebCreationRepair();
+
+      return { error: adopted.error ?? "The session object refused the adoption" };
+    }
+
+    // The row records the session before anything is visible: every later step reads the id from
+    // here, so a crash after this point is finished rather than started again. A row that went away
+    // (a deletion, history that moved on) means nothing will ever list this session: it is never
+    // begun or published, and its marker goes.
+    const recorded = await this.harness.commit(
+      (tx) => recordRunSession(tx, automationId, runKey, publicId),
+      BACKGROUND_CONTEXT,
+    );
+
+    if (!recorded) {
+      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+      return { error: "The automation no longer records this run" };
+    }
+
+    const begun = await stub.begin({
+      kind: "automation",
+      spawnKey,
+      requestId: `automation:${automationId}:${runKey}`,
+      prompt: runPrompt(automation, trigger, at, plan.payload),
+      config: {
+        ...(automation.workspace !== undefined && {
+          workspace: workspaceConfig(automation.workspace, publicId, {
+            readOnly: automation.readOnly,
+          }),
+        }),
+        ...(automation.readOnly && { tools: [...READ_ONLY_TOOLS] }),
+        // A run has no parent to report to: it keeps ask_owner, which is what a session `owner`
+        // starts has, and the owner may answer it.
+        keepsAskOwner: true,
+        start: {
+          spawned: false,
+          ...(agent.startedOn !== undefined && {
+            startedOn: agent.startedOn,
+            fallbackTarget: {
+              model: agent.startedOn.to,
+              speed: agent.startedOn.speed,
+            },
+          }),
+        },
+        title: automation.name,
+        run: {
+          automationId,
+          name: automation.name,
+          trigger,
+          mcpServers: [...automation.mcpServers],
+        },
+        // The run's own instant, from the row the claim wrote: a repair writes the same one, so a
+        // third repeat of `begin` finds every field present and the sidebar's row cannot move.
+        meta: {
+          createdAt: at,
+          ...(automation.workspace !== undefined && { workspaceId: crypto.randomUUID() }),
+        },
+      },
+    });
+
+    if ("error" in begun) {
+      await this.armWebCreationRepair();
+
+      return { error: begun.error ?? "The session object refused its first prompt" };
+    }
+
+    // Published: the creator is the evidence (`publishRemote` accepts it on its origin record), and
+    // the marker goes once the publication has landed. A crash between the two costs one idempotent
+    // repair pass, which publishes again rather than starting a second session.
+    await this.publishRemote(publicId);
+
+    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+    return { publicId };
+  }
+
+  /**
+   * Finish the runs `owner`'s alarm finds open, beside `repairWebCreations` and sharing its deadline:
+   * `create-open:run:<automation id>:<run key>` markers are creations that died between the put that
+   * made the session exist and the publication that lists it. Each is finished from `owner`'s own
+   * records (the automation's document and its run row), which is why a repair needs nothing from the
+   * request that died.
+   *
+   * A creation that cannot be finished at all is settled and its marker removed, never left to keep
+   * the alarm armed: the automation is gone, the run has left the history, or — for a webhook run, the
+   * only trigger whose prompt is not rebuildable — its begin never happened because nothing stores
+   * the body. The sender was never acknowledged, so its retry starts the run it asked for.
+   *
+   * One bounded list per pass, in cycles like the web repair's: a page that never drains cannot starve
+   * a marker past it, and a pass that ends its cycle clean leaves the deadline to whoever armed it.
+   */
+  private async repairAutomationRuns(): Promise<WebRepairPass> {
+    try {
+      return await this.repairAutomationRunPage();
+    } catch (error) {
+      console.warn("automation_run_repair_failed", {
+        event: "automation_run_repair_failed",
+        ...exceptionDetails(error),
+      });
+
+      this.runRepairAfter = undefined;
+      this.runCycleOpen = 0;
+      this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
+
+      return { unfinished: 1, more: true };
+    }
+  }
+
+  private async repairAutomationRunPage(): Promise<WebRepairPass> {
+    const open = await this.ctx.storage.list<string>({
+      prefix: RUN_OPEN_PREFIX,
+      limit: WEB_CREATION_REPAIR_CLAIMS,
+      ...(this.runRepairAfter !== undefined && { startAfter: this.runRepairAfter }),
+    });
+
+    const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
+
+    for (const [marker, publicId] of open) {
+      const run = openedRun(marker);
+
+      // Not a key this build writes: left exactly as it is, and counted for nobody.
+      if (run === undefined) continue;
+
+      try {
+        const answered = await this.startAutomationRun({ automationId: run.automationId, runKey: run.runKey, repair: true });
+
+        if ("error" in answered) await this.abandonAutomationRun(run, publicId, answered.error);
+      } catch (error) {
+        // An object that cannot answer stays open for the next window: nothing here can make a
+        // session visible wrongly, and a wedged object is retried rather than lost.
+        this.runCycleOpen += 1;
+
+        console.warn("automation_run_repair_failed", {
+          event: "automation_run_repair_failed",
+          ...exceptionDetails(error),
+        });
+      }
+    }
+
+    if (more) {
+      this.runRepairAfter = [...open.keys()].at(-1);
+
+      return { unfinished: this.runCycleOpen, more: true };
+    }
+
+    this.runRepairAfter = undefined;
+
+    const unfinished = this.runCycleOpen;
+
+    this.runCycleOpen = 0;
+
+    return { unfinished, more: false };
+  }
+
+  /**
+   * Give up on one run's creation: settle its row as failed (the sender was never acknowledged) and
+   * remove the marker. A session that has already pushed facts published itself, so only the marker
+   * goes — the row is its own object's to settle.
+   */
+  private async abandonAutomationRun(
+    run: { automationId: string; runKey: string },
+    publicId: string,
+    error: string,
+  ) {
+    const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
+
+    if (!published) {
+      const state = await this.automationState(run.automationId);
+      const row = state?.runs.find((entry) => entry.key === run.runKey);
+
+      if (row?.status === "running")
+        await this.harness.commit(
+          (tx) => failRun(tx, run.automationId, run.runKey, row.trigger, error, Date.now()),
+          BACKGROUND_CONTEXT,
+        );
+    }
+
+    await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
