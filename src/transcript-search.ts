@@ -770,8 +770,10 @@ export class TranscriptSearch extends DurableObject<Env> {
    * Bounds: at most MAX_PARTS_LOOKUPS sequences, and at most MAX_QUERY_ANSWER_CHARS of JSON in the
    * answer. A read that would pass the size bound keeps the parts that fit — whole parts only, in
    * ascending `seq` order; a text is never clipped, because a clipped part cannot be checked for a
-   * secret — and sets `partial`, so a caller asks for the rest in a smaller batch. A part that does
-   * not exist is simply absent, and is not `partial`: it would never fit either.
+   * secret — and sets `partial`, so a caller asks for the rest in a smaller batch. Each part is
+   * judged against the answer it would really make, so one that fits a complete answer comes back
+   * whole with no `partial`. A part that does not exist is simply absent, and is not `partial`: it
+   * would never fit either.
    *
    * An invalid input is answered, not thrown (`parts` is how a caller learns to withhold a snippet,
    * so a malformed read must itself come back as a value it can act on). A misnamed object still
@@ -801,11 +803,9 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     const session = parsePublicId(input.session);
 
-    if (session === undefined)
-      return {
-        parts: [],
-        error: `session is not a public session id: ${JSON.stringify(input.session)}`,
-      };
+    // The rejected value is not echoed: an answer is bounded, and the input's length is not, so a
+    // long string in `session` would otherwise make the error answer larger than any read may be.
+    if (session === undefined) return { parts: [], error: "session is not a public session id." };
 
     // One entry per distinct sequence, in ascending order: a repeat would only spend the answer's
     // budget on the same text twice, and the order makes what did not come back easy to diff.
@@ -843,8 +843,12 @@ export class TranscriptSearch extends DurableObject<Env> {
 
   /**
    * What a read answers: at most MAX_QUERY_ANSWER_CHARS of JSON, keeping whole parts from the front
-   * of the ascending list and setting `partial` when one did not fit. The flag's own cost is
-   * reserved up front, so setting it can never take the answer past the bound. No part is ever
+   * of the ascending list and setting `partial` when one did not fit.
+   *
+   * Each part is judged against the answer it would actually make: the last row leaves nothing
+   * behind, so it is judged against a COMPLETE answer and never charged for a `partial` it would not
+   * carry — otherwise a part that fits whole would be refused, and since asking for that sequence
+   * alone would be refused the same way, its snippet would be withheld for good. No part is ever
    * clipped to fit: a caller checks the text for secrets, and half a secret does not match, so a
    * part that does not fit is left out entirely and its snippet is withheld by the caller.
    */
@@ -852,22 +856,31 @@ export class TranscriptSearch extends DurableObject<Env> {
     const answer: SearchPartsAnswer = { parts: [] };
     const kept: SearchPartText[] = [];
 
-    // The budget starts from the serialization the answer would have if it were cut, `partial` and
-    // all, so a cut answer is bounded exactly rather than bounded by luck.
-    let used = JSON.stringify({ parts: [], partial: true }).length;
+    // What the JSON around the list costs: `{"parts":[…]}`, and that answer when it has to say it
+    // was cut. Both include the list's brackets, so n parts cost this plus their serializations and
+    // the n - 1 commas between them.
+    const complete = JSON.stringify({ parts: [] }).length;
+    const cut = JSON.stringify({ parts: [], partial: true }).length;
 
-    for (const row of rows) {
+    // The parts' serializations and the commas between them, grown one part at a time.
+    let inner = 0;
+
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index]!;
       const part: SearchPartText = { seq: row.seq, text: row.text };
-      // One hit's cost, counted once: the +1 is the comma before it.
-      const cost = JSON.stringify(part).length + 1;
+      const next = inner + (kept.length === 0 ? 0 : 1) + JSON.stringify(part).length;
 
-      if (used + cost > MAX_QUERY_ANSWER_CHARS) {
+      // A part with rows after it is judged against a cut answer, which is what it makes if the
+      // next one does not fit; the last row is judged against a complete one.
+      const budget = index === rows.length - 1 ? complete : cut;
+
+      if (budget + next > MAX_QUERY_ANSWER_CHARS) {
         answer.partial = true;
         break;
       }
 
       kept.push(part);
-      used += cost;
+      inner = next;
     }
 
     answer.parts = kept;

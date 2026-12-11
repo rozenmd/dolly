@@ -425,8 +425,15 @@ export type SearchPartsAnswer = {
    *
    * Absent when every requested part that exists came back. A sequence the shard does not hold is
    * NOT a reason to set this — it would never fit either — so a caller can tell "not stored" from
-   * "not in this answer". A part larger than the whole budget cannot be read back at all: the
-   * answer is `partial` with no parts, and that hit's snippet is withheld, which is safe.
+   * "not in this answer".
+   *
+   * The bound is measured on the answer a part would really make, so a part that fits a COMPLETE
+   * answer is returned whole and this stays absent; nothing is charged for a `partial` the answer
+   * would not carry. A part whose own complete answer passes the bound cannot be read back at all:
+   * the answer is `partial` with no parts, and that hit's snippet is withheld, which is safe. That
+   * takes a part pushed straight at MAX_PUSH_UNITS (65,536 code units, whose JSON alone is already
+   * over MAX_QUERY_ANSWER_CHARS), or one as the sender clips it (TEXT_CHARS, 32,000 code units) that
+   * is mostly characters JSON escapes; ordinary clipped text fits with room to spare.
    */
   partial?: true;
   /**

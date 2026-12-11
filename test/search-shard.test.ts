@@ -957,6 +957,22 @@ it("bounds a read by its answer size, keeping whole parts and saying it was cut"
       parts: [{ seq, text: texts[seq - 1] }],
     });
 
+  // A part is judged against the answer it would really make, not a cut one: this 32,000-character
+  // part — 7,960 of them newlines, so its JSON is 39,979 characters — fits a COMPLETE answer of
+  // 39,991, with 9 characters to spare. Charging it for a `partial` it would not carry would refuse
+  // it, and asking for that sequence alone would refuse it identically, so its snippet would be
+  // withheld for good.
+  const escaped = "a".repeat(32_000 - 7_960) + "\n".repeat(7_960);
+
+  await store(gamma, [part(1, escaped)]);
+
+  const fits = await readParts({ session: gamma, seqs: [1] });
+
+  expect(fits).toEqual({ parts: [{ seq: 1, text: escaped }] });
+  expect(fits).not.toHaveProperty("partial");
+  expect(JSON.stringify(fits).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+  expect(JSON.stringify(fits).length).toBeGreaterThan(MAX_QUERY_ANSWER_CHARS - 100);
+
   // A part larger than the whole budget cannot be read back at all: the answer says it was cut and
   // carries nothing, rather than throwing or returning a piece — so a caller withholds that hit's
   // snippet, which is safe.
@@ -983,6 +999,16 @@ it("answers an invalid read as an error value rather than failing the call", asy
     parts: [],
     error: expect.stringContaining("public session id"),
   });
+
+  // The rejected value is not echoed back, so an answer stays inside its own bound whatever the
+  // caller sent: a 40,000-character session id cannot grow it.
+  const longSession = await readParts({ session: "x".repeat(40_000), seqs: [1] });
+
+  expect(longSession).toEqual({
+    parts: [],
+    error: expect.stringContaining("public session id"),
+  });
+  expect(JSON.stringify(longSession).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
 
   // Sequences are integers, never a pattern or a range: a string that would mean "1-3" is refused,
   // not interpreted, and so is anything below zero, not whole, or not a number at all.
