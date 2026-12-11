@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
-import type { Projects } from "../src/projects";
+import { projectObjectName, type Projects } from "../src/projects";
 
 /**
  * The projects objects (src/projects.ts), against real Durable Objects and real SQLite storage: a
@@ -19,7 +19,7 @@ const NOW = 1_700_000_000_000;
 
 const directory = () => env.PROJECTS.getByName("projects");
 
-const projectObject = (code: string) => env.PROJECTS.getByName(`project-${code}`);
+const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
 /** One call on the object itself: a refusal is an ordinary exception, not a transport error. */
 function call<T>(name: string, run: (instance: Projects) => T) {
@@ -96,11 +96,11 @@ it("decides each object's role from its name, and refuses a name it does not use
   await expect(call("projects", (object) => object.describe())).rejects.toThrow(
     /is a project method/,
   );
-  await expect(call("project-ACME", (object) => object.listProjects())).rejects.toThrow(
+  await expect(call(projectObjectName("ACME"), (object) => object.listProjects())).rejects.toThrow(
     /is a directory method/,
   );
   await expect(
-    call("project-ACME", (object) =>
+    call(projectObjectName("ACME"), (object) =>
       object.createProject(NOW, {
         code: "ACME",
         title: "Acme work",
@@ -108,6 +108,27 @@ it("decides each object's role from its name, and refuses a name it does not use
       }),
     ),
   ).rejects.toThrow(/is a directory method/);
+
+  // The role and the name are settled before any input, the clock included: a wrong-role object
+  // refuses as that, never as a bad time, while a valid role still validates its clock.
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.createProject(0, {
+        code: "ACME",
+        title: "Acme work",
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/is a directory method/);
+  await expect(
+    call("projects", (object) =>
+      object.createProject(0, {
+        code: "ACME",
+        title: "Acme work",
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Expected the current time/);
 
   // Any other name is refused by every method, before storage is touched.
   for (const name of [
@@ -135,6 +156,28 @@ it("decides each object's role from its name, and refuses a name it does not use
       ),
     ).rejects.toThrow(/Expected the object name/);
   }
+});
+
+it("refuses every method on an object with no name", async () => {
+  // `newUniqueId()` names nothing: an object reached that way has no role, so every method refuses
+  // before it reads a body or a clock.
+  const object = env.PROJECTS.get(env.PROJECTS.newUniqueId());
+
+  await expect(runInDurableObject(object, (instance) => instance.listProjects())).rejects.toThrow(
+    /Expected the object name/,
+  );
+  await expect(runInDurableObject(object, (instance) => instance.describe())).rejects.toThrow(
+    /Expected the object name/,
+  );
+  await expect(
+    runInDurableObject(object, (instance) =>
+      instance.createProject(0, {
+        code: "ACME",
+        title: "Acme work",
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Expected the object name/);
 });
 
 it("describes a fresh project object with zero counts", async () => {
@@ -185,6 +228,70 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
       requests: count(sql, "request"),
     })),
   ).toEqual({ projects: 1, requests: 1 });
+});
+
+it("keeps today's caps on the write path and reads a stored answer without them", async () => {
+  // Today's caps are the write path's: past them is refused by field name.
+  await expect(
+    call("projects", (object) =>
+      object.createProject(NOW, {
+        code: "ACME",
+        title: "x".repeat(201),
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/failed: title/);
+
+  await expect(
+    call("projects", (object) =>
+      object.createProject(NOW, {
+        code: "ACME",
+        title: "Acme work",
+        description: "x".repeat(4_001),
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/failed: description/);
+
+  // A stored answer is read back permissively: a later version that widens a cap writes an answer
+  // this code must still replay, not refuse as invalid.
+  const requestId = crypto.randomUUID();
+  const title = "x".repeat(500);
+  const description = "d".repeat(5_000);
+  const ownerSession = "s".repeat(300);
+
+  await inObject("projects", (sql) => {
+    sql.exec(
+      `INSERT INTO project (code, title, description, owner_session, created_at)
+       VALUES ('ACME', ?, ?, ?, ?)`,
+      title,
+      description,
+      ownerSession,
+      NOW,
+    );
+
+    sql.exec(
+      "INSERT INTO request (request_key, kind, result, at) VALUES (?, 'create-project', ?, ?)",
+      requestId,
+      JSON.stringify({
+        project: {
+          code: "ACME",
+          title,
+          description,
+          ownerSession,
+          createdAt: NOW,
+          archivedAt: null,
+        },
+      }),
+      NOW,
+    );
+  });
+
+  await expect(
+    directory().createProject(NOW, { code: "OTHER", title: "Ignored", requestId }),
+  ).resolves.toEqual({
+    project: { code: "ACME", title, description, ownerSession, createdAt: NOW, archivedAt: null },
+  });
 });
 
 it("upper-cases a code and refuses one another project already holds", async () => {
@@ -253,7 +360,7 @@ it("refuses a project call that names another code", async () => {
   // The object's name is its identity: a code passed to the call never decides which project
   // answers, so a caller that names another project is talking to the wrong object.
   await expect(
-    call("project-ACME", (object) => object.describe({ code: "OTHER" })),
+    call(projectObjectName("ACME"), (object) => object.describe({ code: "OTHER" })),
   ).rejects.toThrow(/answers only for its own code/);
 
   // The same code in another case is the same project.
@@ -309,9 +416,9 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
   ).rejects.toThrow(/failed: code, title, requestId/);
 
   // SAFETY: as above — describe's optional input, sent as no object at all.
-  await expect(call("project-ACME", (object) => object.describe(null as never))).rejects.toThrow(
-    /Expected \{ code\?: 3 to 6 letters A-Z \}/,
-  );
+  await expect(
+    call(projectObjectName("ACME"), (object) => object.describe(null as never)),
+  ).rejects.toThrow(/Expected \{ code\?: 3 to 6 letters A-Z \}/);
 });
 
 it("refuses text storage would change, and keeps well-formed text exactly", async () => {
@@ -346,7 +453,7 @@ it("rejects an issue status the tracker does not have, and counts the three it d
   await projectObject("ACME").describe();
 
   const issue = (number: number, status: string) =>
-    inObject("project-ACME", (sql) =>
+    inObject(projectObjectName("ACME"), (sql) =>
       sql.exec(
         `INSERT INTO issue (number, title, status, author, created_at, updated_at)
          VALUES (?, 'An issue', ?, 'someone', ?, ?)`,
@@ -358,7 +465,7 @@ it("rejects an issue status the tracker does not have, and counts the three it d
     );
 
   const epic = (number: number) =>
-    inObject("project-ACME", (sql) =>
+    inObject(projectObjectName("ACME"), (sql) =>
       sql.exec(
         `INSERT INTO epic (number, title, author, created_at, updated_at)
          VALUES (?, 'An epic', 'someone', ?, ?)`,

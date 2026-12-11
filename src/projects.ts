@@ -32,11 +32,17 @@ import type { Env } from "./env";
 
 const DIRECTORY = "projects";
 
+/** A project object's name is this prefix and its uppercase code. */
+const PROJECT_PREFIX = "project-";
+
 /** A project object's name: its uppercase code is the object's identity. */
 const PROJECT_NAME = /^project-([A-Z]{3,6})$/;
 
 /** A code as a caller may spell it; it is upper-cased before it is stored or compared. */
 const CODE_INPUT = /^[A-Za-z]{3,6}$/;
+
+/** A code as it is stored and as it names an object. */
+const CODE = /^[A-Z]{3,6}$/;
 
 /** Codes the tracker will not hand out: they read as commands, not as names. */
 const RESERVED: ReadonlySet<string> = new Set(["ALL", "NEW", "API"]);
@@ -105,19 +111,24 @@ const CreateProject = Schema.Struct({
 
 const Describe = Schema.Struct({ code: Schema.optional(Code) });
 
-/** One project as the directory answers it. Later fields are optional additions. */
-const ProjectAnswer = Schema.Struct({
-  code: Schema.String.check(Schema.isPattern(/^[A-Z]{3,6}$/)),
-  title: Title,
-  description: Schema.NullOr(Description),
-  ownerSession: Schema.NullOr(SessionName),
-  createdAt: Instant,
-  archivedAt: Schema.NullOr(Instant),
+/**
+ * One project as it is answered and stored. A stored answer is read back permissively — plain text
+ * and numbers, with none of the write path's caps or patterns — because a later version may widen a
+ * bound this code has today, and a legitimate retry must replay rather than fail as "an invalid
+ * answer" against a rule the writer was allowed to break.
+ */
+const StoredProject = Schema.Struct({
+  code: Schema.String,
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  ownerSession: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  archivedAt: Schema.NullOr(Schema.Finite),
 });
 
-const CreateProjectAnswer = Schema.Struct({ project: ProjectAnswer });
+const StoredAnswer = Schema.Struct({ project: StoredProject });
 
-export type ProjectRecord = typeof ProjectAnswer.Type;
+export type ProjectRecord = typeof StoredProject.Type;
 
 export type ProjectCounts = {
   needsYou: number;
@@ -141,6 +152,21 @@ function roleOf(name: string | undefined): Role | undefined {
   const match = name === undefined ? null : PROJECT_NAME.exec(name);
 
   return match ? { kind: "project", code: match[1] } : undefined;
+}
+
+/**
+ * The object name a project code names — the only spelling a caller should use. The code is
+ * upper-cased and checked here, so a caller cannot mint `project-acme` (which no object answers)
+ * or `project-<something else>` by accident. A reserved code is still a valid name: the directory,
+ * not the name, decides which codes may be handed out.
+ */
+export function projectObjectName(code: string): string {
+  const upper = code.toUpperCase();
+
+  if (!CODE.test(upper))
+    throw new Error(`Expected a project code of 3 to 6 letters A-Z, not \`${code}\``);
+
+  return `${PROJECT_PREFIX}${upper}`;
 }
 
 /** Which fields of a create call fail their own schema: names only, never a value. */
@@ -396,9 +422,11 @@ export class Projects extends DurableObject<Env> {
   async createProject(
     now: number,
     value: typeof CreateProject.Type,
-  ): Promise<typeof CreateProjectAnswer.Type> {
-    const at = instant(now);
+  ): Promise<typeof StoredAnswer.Type> {
+    // The role, and so the object's name, is settled before any input is read: a wrong-role or
+    // unnamed object refuses as that, never as a bad clock or a bad body.
     const { sql } = this.directory("createProject");
+    const at = instant(now);
     const decoded = Schema.decodeUnknownOption(CreateProject)(value);
 
     if (Option.isNone(decoded))
@@ -433,7 +461,7 @@ export class Projects extends DurableObject<Env> {
             `The request \`${decoded.value.requestId}\` already answered a \`${prior.kind}\``,
           );
 
-        const stored = Schema.decodeUnknownOption(CreateProjectAnswer)(JSON.parse(prior.result));
+        const stored = Schema.decodeUnknownOption(StoredAnswer)(JSON.parse(prior.result));
 
         if (Option.isNone(stored))
           throw new Error(`The request \`${decoded.value.requestId}\` holds an invalid answer`);
