@@ -101,6 +101,13 @@ const SEAM_CALLS = OWNER_CALLS.filter((call) => call.seam !== undefined);
 /** The seam's methods, sorted: what `OwnerServices` must offer in either role. */
 const SEAM_METHODS = SEAM_CALLS.map((call) => call.seam).sort();
 
+/**
+ * The RPCs the child A spawned calls for itself, so its own id is a legitimate caller there: its
+ * facts push, the MCP scope it reads, and `owner`'s own publication reads of it. Every other
+ * watched RPC must name A on every call.
+ */
+const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
+
 /** The inventory's RPCs that carry a caller identity, sorted: one watcher per entry. */
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
   call.caller.at === "none" ? [] : [call.rpc],
@@ -212,21 +219,37 @@ it("names its own id, never another session's, on every call its tools make to o
 
   if (childId === undefined) throw new Error("A spawned no child, so its spawn path did not run");
 
-  const local = await runInDurableObject(home(aId), async (agent: Agent) => {
+  // `wait_for`: driven at the entry point its tool calls, with the child's id, as
+  // session-parent.test.ts drives it — the tool itself ends the turn, which would cut this run's
+  // scripted steps short. Its status read is attributed on its own below: it is a second read of
+  // the RPC `task_status` uses, so one satisfying the rule must not answer for the other.
+  const beforeWait = observed.remoteChildStatus().length;
+
+  await runInDurableObject(home(aId), async (agent: Agent) => {
     const adopted = agent["adopted"];
 
     if (adopted === undefined) throw new Error("A adopted no session");
 
-    const conversation = adopted.conversation;
-
-    // `wait_for`: the tool's own entry point, with the child's id, exactly as
-    // session-parent.test.ts drives it. The tool itself ends the turn, which would cut this run's
-    // scripted steps short.
     await agent["ciWaiter"].waitFor(
-      conversation,
+      adopted.conversation,
       { kind: "session_turn", session_id: childId, timeout_minutes: 5 },
       BACKGROUND_CONTEXT,
     );
+  });
+
+  const waited = observed.remoteChildStatus().slice(beforeWait);
+
+  // The wait really read the child through `owner`, and that read named A. Had the wait path sent
+  // its own `session_id` as the caller, this is the assertion that fails — `task_status`'s earlier
+  // call cannot stand in for it, and the child's id is otherwise a legitimate caller of its own
+  // facts push.
+  expect(waited.some((call) => call.target === childId)).toBe(true);
+  expect(waited.filter((call) => call.caller !== aId)).toEqual([]);
+
+  const local = await runInDurableObject(home(aId), async (agent: Agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("A adopted no session");
 
     // `ownsChild`: A did not spawn B, so this asks `owner` about its own edge and answers false.
     const ownsB = await agent["spawnedByThis"](bId);
@@ -284,6 +307,14 @@ it("names its own id, never another session's, on every call its tools make to o
   // And it is not merely absent: every explicit site and the four former-id seam methods really ran
   // with A's id, so the assertion above has something to be about.
   expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
+
+  // Every call of every watched RPC names A, except the three the child legitimately makes for
+  // itself (its facts push, its own MCP scope, and `owner`'s own publication reads). This is the
+  // stronger half: a method driven twice — `task_status` and `wait_for` both read
+  // `remoteChildStatus` — cannot have one call answer for the other.
+  for (const [rpc, seen] of Object.entries(observed.byRpc()))
+    if (!CHILD_CALLS.has(rpc))
+      expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
 
   // A third party is impossible too: the only sessions named as callers are A and the child A
   // spawned, whose own calls name itself as any session does.
@@ -434,23 +465,26 @@ function watch() {
 
   expect([...Object.keys(first), ...Object.keys(field)].sort()).toEqual(CALLER_RPCS);
 
-  const callers = () => [
-    ...Object.values(positional()).flat(),
-    ...Object.values(field).flatMap((read) => read()),
-  ];
+  /** Every caller value each watched RPC was given, by RPC name. */
+  const byRpc = () => ({
+    ...positional(),
+    ...Object.fromEntries(Object.entries(field).map(([rpc, read]) => [rpc, read()])),
+  });
 
   return {
+    /** Every caller value each watched RPC was given, by RPC name. */
+    byRpc,
+    /**
+     * Every `remoteChildStatus` call seen so far, as the caller and the child it named: the one RPC
+     * several tools share, so its calls are attributed one by one.
+     */
+    remoteChildStatus: () =>
+      first.remoteChildStatus.mock.calls.map(([caller, target]) => ({ caller, target })),
     /** The RPCs of the inventory that carried `id` where the caller identity goes. */
-    with: (id: string) => [
-      ...Object.entries(positional())
-        .filter(([, values]) => values.includes(id))
-        .map(([rpc]) => rpc),
-      ...Object.entries(field)
-        .filter(([, read]) => read().includes(id))
-        .map(([rpc]) => rpc),
-    ],
+    with: (id: string) =>
+      Object.entries(byRpc()).flatMap(([rpc, seen]) => (seen.includes(id) ? [rpc] : [])),
     /** Every caller value a watched call carried, in no particular order. */
-    callers,
+    callers: () => Object.values(byRpc()).flat(),
   };
 }
 
