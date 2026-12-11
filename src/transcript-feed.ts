@@ -123,29 +123,6 @@ export const FeedCursorSchema = Schema.Struct({
 });
 
 /**
- * A push's answer, as this object reads it: the contract's `{watermark, stored}`, plus the optional
- * refusal code a shard may answer an unacceptable push with instead of throwing (search-shard.ts
- * allows an answer to gain fields, and the guard change lands this one). A decoded answer is the
- * ONLY place a watermark is ever taken from: a thrown or rejected push carries no position this
- * object acts on, whatever its text says, so free-form text can never move the cursor.
- */
-export const FeedAnswerSchema = Schema.Struct({
-  watermark: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  stored: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  error: Schema.optional(Schema.String),
-});
-
-/** One decoded answer: where the shard says the session's stream is, and why it refused, if it did. */
-export type FeedAnswer = {
-  /** The highest part of this session's stream the shard says it holds. */
-  watermark: number;
-  /** Parts this push wrote; 0 for a repeat, a refusal or a push the shard is already past. */
-  stored: number;
-  /** A refusal code, when the shard answered instead of throwing. */
-  error?: string;
-};
-
-/**
  * The key in the session object's own storage that records a feed this object gave up on: the
  * position it stopped before and a reason code, and nothing else. It holds no transcript text and
  * no secret, so it is safe to keep and to log; the next start of the object deletes it and tries

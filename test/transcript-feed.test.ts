@@ -736,6 +736,49 @@ it("rewinds to a refusal's watermark when it sits below the cursor, and refills 
   expect((await search("heliotrope")).total).toBe(2);
 }, 60_000);
 
+it("rewinds from the real guard's refusal of an out-of-order push and recovers", async () => {
+  mockFetch(async () => answer("Recorded"));
+
+  const { publicId, name, stub } = spawned();
+  await adopt(stub, publicId, SHARD);
+  await stub.prompt(publicId, "The first heliotrope line", crypto.randomUUID());
+  await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 20_000 }).toBe(2);
+
+  // The real object, with no fake in the way: a push that skips a part (4 and 5 while it holds 1
+  // and 2) is refused as an answer naming the watermark to replay from.
+  const refused = await shard().push({
+    session: publicId,
+    after: 2,
+    parts: [
+      { seq: 4, entry: 1, role: "user", kind: "text", text: "out of order fourth" },
+      { seq: 5, entry: 1, role: "user", kind: "text", text: "out of order fifth" },
+    ],
+  });
+
+  expect(refused).toMatchObject({
+    watermark: 2,
+    stored: 0,
+    error: expect.stringContaining("continue the stored watermark"),
+  });
+  expect((await stats()).rows).toBe(2);
+
+  // The state a shard rolled back to an older copy leaves behind: the cursor says four parts are
+  // stored, the shard holds two. Written by hand, because the feed never creates this itself.
+  await runInDurableObject(home(name), (_, state) =>
+    state.storage.put(FEED_CURSOR_KEY, { local: { entryId: 9, seq: 1 }, pushed: 4 }),
+  );
+  await abortAllDurableObjects();
+
+  // The feed pushes parts 5 and up at the real object, earns the same refusal, takes the watermark
+  // that answer carries (2), finds that position in its own index and pushes parts 3 and up.
+  await home(name).prompt(publicId, "The second heliotrope line", crypto.randomUUID());
+
+  await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 30_000 }).toBe(4);
+  expect(await stored<FeedCursor>(name, FEED_CURSOR_KEY)).toMatchObject({ pushed: 4 });
+  expect((await shardRows()).map((row) => row.seq)).toEqual([1, 2, 3, 4]);
+  expect((await search("heliotrope")).total).toBe(2);
+}, 60_000);
+
 it("does not move the cursor when a refusal names the position it already holds", async () => {
   mockFetch(async () => answer("Recorded"));
 

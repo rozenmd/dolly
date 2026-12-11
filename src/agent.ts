@@ -414,19 +414,23 @@ import {
   FEED_CURSOR_KEY,
   FEED_START,
   FEED_STUCK_KEY,
-  FeedAnswerSchema,
   FeedCursorSchema,
   FeedStuckSchema,
   feedBatch,
   feedSettled,
-  type FeedAnswer,
   type FeedBatch,
   type FeedCursor,
   type FeedPosition,
   type FeedRow,
   type FeedStuck,
 } from "./transcript-feed";
-import { MAX_PUSH_PARTS, isSearchObjectName, type SearchPush } from "./search-shard";
+import {
+  MAX_PUSH_PARTS,
+  SearchPushAnswerSchema,
+  isSearchObjectName,
+  type SearchPush,
+  type SearchPushAnswer,
+} from "./search-shard";
 import type { TranscriptSearch } from "./transcript-search";
 import {
   advanceScopes,
@@ -7486,7 +7490,7 @@ export class Agent extends DurableObject<Env> {
 
       if (batch === undefined) return;
 
-      let answer: FeedAnswer;
+      let answer: SearchPushAnswer;
 
       try {
         answer = await this.pushToSearch(shard, batch.push);
@@ -7656,7 +7660,7 @@ export class Agent extends DurableObject<Env> {
    * the feed's own schema, which reads the contract's fields plus a refusal code and ignores
    * anything else; a watermark is taken from a decoded answer and from nowhere else.
    */
-  private async pushToSearch(shard: string, push: SearchPush): Promise<FeedAnswer> {
+  private async pushToSearch(shard: string, push: SearchPush): Promise<SearchPushAnswer> {
     // SAFETY: the binding is typed on Env, but a deploy older than the search object does not define
     // it at all; reading it as optional is how this object finds that out instead of throwing.
     const search = (this.env as { SEARCH?: DurableObjectNamespace<TranscriptSearch> }).SEARCH;
@@ -7664,7 +7668,10 @@ export class Agent extends DurableObject<Env> {
     if (search === undefined) throw new Error("the SEARCH binding is missing");
 
     const answer = await search.getByName(shard).push(push);
-    const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(FeedAnswerSchema)(answer));
+
+    const decoded = Option.getOrUndefined(
+      Schema.decodeUnknownOption(SearchPushAnswerSchema)(answer),
+    );
 
     if (decoded === undefined) throw new Error("the search object answered no usable watermark");
 
