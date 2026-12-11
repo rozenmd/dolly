@@ -1307,6 +1307,16 @@ it("finishes a chief creation that died after its claim, from its alarm", async 
   expect(await stored("owner", CHIEF_KEY)).toEqual(claimed);
   expect(await stored("owner", `create-open:${id}`)).toBeUndefined();
   expect((await list()).filter((row) => row.chief === true)).toHaveLength(1);
+
+  // The repair adopted with a search object: the chief's claim is `{session}` and can never carry
+  // one, so an open claim that resumes picks the current object — otherwise the session is adopted
+  // without a shard and its transcript feed stays off for good (search-assignment.ts).
+  const adopted = await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(id)),
+    (agent) => agent["adopted"],
+  );
+
+  expect(adopted?.shard).toMatch(/^search-\d+$/);
 }, 60_000);
 
 it("finishes a chief creation that died before `begin`, from its alarm", async () => {

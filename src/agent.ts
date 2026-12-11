@@ -5450,6 +5450,13 @@ export class Agent extends DurableObject<Env> {
         // (search-assignment.ts): a session with no parent takes the current one, and this is the only
         // place in `owner` that reads the number — a first create that is about to claim.
         searchShard = await this.currentSearchShard();
+      } else if (plan.chief === true && searchShard === undefined) {
+        // A chief's claim is its record alone and can never carry a shard, so an open claim being
+        // resumed — `owner`'s repair, after the claim's put and before the adoption — takes the
+        // current object here. An adoption that already happened keeps the shard it recorded (`adopt`
+        // never rewrites one), so this only fills the gap the claim cannot, and a finished chief is
+        // answered before this branch runs.
+        searchShard = await this.currentSearchShard();
       }
 
       // The wake that finishes a web creation this one does not is scheduled **before** its claim is
@@ -13729,10 +13736,9 @@ export class Agent extends DurableObject<Env> {
   async chiefNameChanged(name: string): Promise<void> {
     this.sessionOnly();
 
-    // The same bound the settings route applies, checked before anything else: this crosses an RPC
-    // from an object that knows this id, and a name this build cannot store is ignored.
-    if (name.length > 40) return;
-
+    // The settings route's own validator, and its own limit: `chiefName` counts code points (a run of
+    // 40 emoji is a valid name), so a second, narrower check here would silently drop a rename the
+    // sidebar shows. A name this build cannot store is ignored, and the next start asks again.
     const stored = chiefName(name);
 
     if (stored !== undefined) this.chiefNameCopy = Promise.resolve(stored);
@@ -14342,8 +14348,9 @@ export class Agent extends DurableObject<Env> {
 
     // The intake's own bounds, at the boundary: the text is cut to the slice `owner`'s intake takes
     // (a caller that skipped that cut cannot make this object hold more), and a message is delivered
-    // with the first `MAX_SLACK_FILES` of its files rather than dropped for naming too many — main's
-    // intake names every file an event carries, and a message is never lost over its attachments.
+    // with the first `MAX_SLACK_FILES` of its files rather than dropped for naming too many. Slack
+    // documents no per-message file cap, so a message carrying more than that is possible — this cuts
+    // it to 20 names, where main's intake names every file (stated as the one difference on the PR).
     const delivery: SlackDelivery = {
       ...parsed.event,
       text: parsed.event.text.slice(0, MAX_SLACK_TEXT),

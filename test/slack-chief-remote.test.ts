@@ -761,6 +761,8 @@ it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", 
   // MEASURED on the chief `owner` hosts (test/slack-chief.test.ts pins the same two things there):
   // stopping a Slack-started turn from the web posts nothing and leaves the :eyes: on. This asserts
   // the object does exactly that — no reply the other home does not send, and none missed either.
+  await switchChiefOn();
+
   let open = () => {};
   const opened = new Promise<void>((resolve) => (open = resolve));
 
@@ -774,7 +776,10 @@ it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", 
 
   await SELF.fetch("https://worker/api/sessions", { headers });
 
-  const { id } = await chief();
+  const { record, id } = await chief();
+
+  // The chief this test stops is the one in its own object, never the one `owner` hosts.
+  expect(record.conversation).toBeUndefined();
 
   await dm("11.1", "hello");
   await expect.poll(() => bodies.length, { timeout: 20_000 }).toBe(1);
@@ -961,6 +966,55 @@ it("answers 503 when the object is too old to know slackDeliver", async () => {
   await dm("15.1", "hello");
   await chiefAnswered(id, home, "Done");
   expect(bodies.length).toBe(1);
+}, 90_000);
+
+it("delivers an event past the intake's bounds once, cut to the text slice and the first files", async () => {
+  await switchChiefOn();
+
+  const { bodies } = fake([text("Cut.")]);
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const { id, home } = await chief();
+
+  // More than `owner`'s own slice and more files than the boundary keeps: a caller that skipped the
+  // intake's cut still cannot make the object hold more.
+  const answer = await env.AGENT.getByName(home).slackDeliver({
+    event: {
+      kind: "direct_message",
+      channel: "D0DM",
+      ts: "16.1",
+      threadTs: "16.1",
+      user: "UOWNER",
+      text: "a".repeat(17_000),
+      reply: false,
+      files: Array.from({ length: 21 }, (_, index) => ({
+        id: `F${index}`,
+        name: `file-${String(index).padStart(2, "0")}.txt`,
+        mimetype: "text/plain",
+        size: 10,
+        url: `https://files.slack.com/files-pri/T1-F1/file-${index}.txt`,
+      })),
+    },
+    sender: { listed: true, noMembers: false, sharedChannel: false },
+  });
+
+  expect(answer).toEqual({ status: "accepted" });
+
+  await chiefAnswered(id, home, "Cut.");
+
+  // One turn, and the text it read is exactly the slice `owner` takes: 16,384 characters, never one
+  // more.
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toContain("a".repeat(16_384));
+  expect(bodies[0]).not.toContain("a".repeat(16_385));
+
+  // The first 20 files are named for the chief; the 21st is not. Slack documents no per-message
+  // file cap, so a message with this many is possible and is cut here rather than dropped.
+  expect(bodies[0]).toContain("file-19.txt");
+  expect(bodies[0]).not.toContain("file-20.txt");
+
+  // The receipt is the one the event made, so Slack's retry of the same message is the duplicate.
+  expect(Object.keys((await threadState(home))?.events ?? {})).toEqual(["D0DM:16.1"]);
 }, 90_000);
 
 it("costs owner a handful of reads per Slack event, and writes nothing for it", async () => {
