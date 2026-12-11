@@ -3,16 +3,23 @@ import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 import {
+  MAX_PARTS_LOOKUPS,
   MAX_PUSH_PARTS,
   MAX_PUSH_UNITS,
   MAX_QUERY_ANSWER_CHARS,
   MAX_QUERY_HITS,
+  MAX_SESSION_REPOSITORIES,
   SEARCH_SCHEMA_VERSION,
   SearchForgetAnswerSchema,
+  SearchPartsAnswerSchema,
   SearchPushAnswerSchema,
+  SearchPushInput,
   SearchQueryAnswerSchema,
   SearchStatsAnswerSchema,
+  filtersApplied,
   type SearchPart,
+  type SearchParts,
+  type SearchQueryAnswer,
   type SearchPush,
   type SearchQuery,
 } from "../src/search-shard";
@@ -31,6 +38,7 @@ const shard = (name = "search-0") => env.SEARCH.getByName(name);
 
 const decodePush = Schema.decodeUnknownSync(SearchPushAnswerSchema);
 const decodeQuery = Schema.decodeUnknownSync(SearchQueryAnswerSchema);
+const decodeParts = Schema.decodeUnknownSync(SearchPartsAnswerSchema);
 const decodeForget = Schema.decodeUnknownSync(SearchForgetAnswerSchema);
 const decodeStats = Schema.decodeUnknownSync(SearchStatsAnswerSchema);
 
@@ -65,6 +73,15 @@ async function push(value: SearchPush, name = "search-0") {
 
 async function search(match: string, extra: Partial<SearchQuery> = {}, name = "search-0") {
   return decodeQuery(await shard(name).query({ match, limit: 10, offset: 0, ...extra }));
+}
+
+/**
+ * One read of whole parts by key, through the same RPC surface and storage: the lookup a caller of
+ * `query` makes before it shows a hit's snippet, decoded with the contract so a drifting field fails
+ * here.
+ */
+async function readParts(value: SearchParts, name = "search-0") {
+  return decodeParts(await shard(name).parts(value));
 }
 
 async function forget(session: string, name = "search-0") {
@@ -140,6 +157,26 @@ async function sessionRows(name = "search-0") {
       .exec<SessionRow>(
         `SELECT session, watermark, row_count, byte_count, updated_at
          FROM app_search_session ORDER BY session`,
+      )
+      .toArray(),
+  );
+}
+
+type SessionMetaRow = {
+  session: string;
+  primary_repository: string | null;
+  repositories: string;
+  public: number;
+  updated_at: number;
+};
+
+/** The shard's per-session metadata: the rows `repository` and `publicOnly` are filtered on. */
+async function sessionMeta(name = "search-0") {
+  return runInDurableObject(shard(name), (_, state) =>
+    state.storage.sql
+      .exec<SessionMetaRow>(
+        `SELECT session, primary_repository, repositories, public, updated_at
+         FROM app_search_session_meta ORDER BY session`,
       )
       .toArray(),
   );
@@ -771,6 +808,46 @@ it("filters by session, repository, role, time range and public", async () => {
   expect((await search("albatross", { publicOnly: true })).total).toBe(2);
 });
 
+it("answers a public-only page naming more sessions than one statement may bind", async () => {
+  // A Durable Object's SQLite refuses a statement that binds more than 100 values, so a page whose
+  // hits cover many sessions must not put them all in one `IN (...)`. 101 is the first count that
+  // would have passed the limit; 200 and 250 are the rest of the window MAX_QUERY_HITS allows.
+  const many = (index: number) => `k3n8m2v7q5${index.toString(36).padStart(2, "0")}`;
+  const at = (index: number) => [`example-org/repo-${index}`, `example-org/attached-${index}`];
+
+  for (const count of [101, 200, MAX_QUERY_HITS]) {
+    const name = `search-${count}`;
+
+    for (let index = 0; index < count; index += 1)
+      await store(
+        many(index),
+        [part(1, `albatross note ${index}`)],
+        { repositories: at(index), public: true },
+        name,
+      );
+
+    // The call answers — never a failed RPC — with the whole window counted and a page of hits.
+    const answer = await search("albatross", { publicOnly: true, limit: MAX_QUERY_HITS }, name);
+    const echoed = answer.sessions ?? {};
+
+    expect(answer.error).toBeUndefined();
+    expect(answer.total).toBe(count);
+    expect(answer.hits.length).toBeGreaterThan(50);
+
+    // Every hit served carries its own session's names, correctly, and no entry is for a cut hit.
+    expect(Object.keys(echoed).sort()).toEqual(answer.hits.map((hit) => hit.session).sort());
+
+    for (const hit of answer.hits)
+      expect(echoed[hit.session]).toEqual({
+        repositories: at(Number.parseInt(hit.session.slice(10), 36)),
+      });
+
+    // The page is short only when the 40,000-character answer bound cut it, and it says so.
+    expect(answer.partial === true).toBe(answer.hits.length < count);
+    expect(JSON.stringify(answer).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+  }
+});
+
 it("names each hit's part exactly, so a caller can read the text it must mask", async () => {
   // Two tool calls in ONE assistant entry: same session, entry, role, tool and time, and even the
   // same clipped snippet, so none of those names the part whose text has to be checked for secrets.
@@ -811,6 +888,226 @@ it("names each hit's part exactly, so a caller can read the text it must mask", 
     expect(same[0]).toMatchObject({ entry: hit.entry, role: "assistant", tool: "schedule_prompt" });
     expect(same[0]!.text).toContain("albatross");
   }
+});
+
+it("reads back whole parts by key, one session only, and writes nothing", async () => {
+  await store(alpha, [
+    part(1, "The albatross colony census began", { entry: 1, at: AT }),
+    part(2, "albatross albatross nests counted", { entry: 2, role: "assistant", at: AT + 60_000 }),
+    part(3, 'schedule_prompt {"prompt":"count the nests"}', {
+      entry: 2,
+      role: "assistant",
+      kind: "toolCall",
+      tool: "schedule_prompt",
+      at: AT + 60_000,
+    }),
+  ]);
+  // The same first sequence under another session: a read must never cross the two.
+  await store(beta, [part(1, "The pangolin rollout is staged", { entry: 1, at: AT })]);
+
+  const before = { stats: await stats(), sessions: await sessionRows(), rows: await storedRows() };
+
+  // The purpose of the read: a hit names its part by (session, seq), and that key resolves to the
+  // whole stored text the snippet only showed a window of — checked here exactly as a caller that
+  // masks a snippet would check it.
+  const [hit] = (await search("census", { session: alpha })).hits;
+
+  expect(hit).toMatchObject({ session: alpha, seq: 1 });
+  expect((await readParts({ session: hit!.session, seqs: [hit!.seq] })).parts).toEqual([
+    { seq: 1, text: "The albatross colony census began" },
+  ]);
+
+  // A round trip in the other request order: parts come back ascending by seq, whole and exact.
+  expect(await readParts({ session: alpha, seqs: [3, 1] })).toEqual({
+    parts: [
+      { seq: 1, text: "The albatross colony census began" },
+      { seq: 3, text: 'schedule_prompt {"prompt":"count the nests"}' },
+    ],
+  });
+
+  // A repeated sequence comes back once, not twice: the answer's budget is spent once per part.
+  expect(await readParts({ session: alpha, seqs: [2, 2, 1] })).toEqual({
+    parts: [
+      { seq: 1, text: "The albatross colony census began" },
+      { seq: 2, text: "albatross albatross nests counted" },
+    ],
+  });
+
+  // A sequence that is not stored is absent: not an error, not a failed call, not `partial`.
+  expect(await readParts({ session: alpha, seqs: [1, 99] })).toEqual({
+    parts: [{ seq: 1, text: "The albatross colony census began" }],
+  });
+  expect(await readParts({ session: alpha, seqs: [99] })).toEqual({ parts: [] });
+
+  // A session with nothing stored, and a request with no sequences, are empty answers.
+  expect(await readParts({ session: gamma, seqs: [1, 2] })).toEqual({ parts: [] });
+  expect(await readParts({ session: alpha, seqs: [] })).toEqual({ parts: [] });
+
+  // Another session's parts are never returned: sequence 1 exists under both ids with different
+  // text, and each read answers only the session it names — canonicalised, as a push stores it.
+  expect(await readParts({ session: alpha.toUpperCase(), seqs: [1] })).toEqual({
+    parts: [{ seq: 1, text: "The albatross colony census began" }],
+  });
+  expect(await readParts({ session: beta, seqs: [1, 2] })).toEqual({
+    parts: [{ seq: 1, text: "The pangolin rollout is staged" }],
+  });
+
+  // Read-only: no row, counter, watermark or `updated_at` moved, so none of the answers above wrote
+  // anything, and the index still agrees with the table it indexes.
+  expect(await stats()).toEqual(before.stats);
+  expect(await sessionRows()).toEqual(before.sessions);
+  expect(await storedRows()).toEqual(before.rows);
+  await integrityCheck();
+});
+
+it("caps one read at its sequence count, naming the limit instead of failing", async () => {
+  const wave = Array.from({ length: MAX_PARTS_LOOKUPS }, (_, index) =>
+    part(index + 1, `albatross note ${index + 1}`, { entry: index + 1 }),
+  );
+
+  await store(alpha, wave);
+
+  // Exactly the cap, with short texts so the size bound has room for all of them: every one comes
+  // back whole, in order, with no `partial`.
+  const all = await readParts({ session: alpha, seqs: wave.map((one) => one.seq) });
+
+  expect(all).toEqual({ parts: wave.map((one) => ({ seq: one.seq, text: one.text })) });
+
+  // One more is refused as an error value naming the limit: the call still succeeds, so a caller
+  // learns it must ask in two batches rather than seeing a failed RPC.
+  const tooMany = await readParts({
+    session: alpha,
+    seqs: Array.from({ length: MAX_PARTS_LOOKUPS + 1 }, (_, index) => index + 1),
+  });
+
+  expect(tooMany).toEqual({
+    parts: [],
+    error: expect.stringContaining(`at most ${MAX_PARTS_LOOKUPS} seqs`),
+  });
+  expect(tooMany).not.toHaveProperty("partial");
+
+  // The refusal read nothing and wrote nothing.
+  expect(await stats()).toMatchObject({ sessions: 1, rows: MAX_PARTS_LOOKUPS });
+});
+
+it("bounds a read by its answer size, keeping whole parts and saying it was cut", async () => {
+  // Three long parts in one push (within the push's unit budget), each far too big to sit beside
+  // another in a 40,000-character answer.
+  const texts = ["first", "second", "third"].map((word) => `${word} ${"note ".repeat(4_000)}`);
+
+  await store(
+    alpha,
+    texts.map((text, index) => part(index + 1, text, { entry: index + 1 })),
+  );
+
+  const answer = await readParts({ session: alpha, seqs: [1, 2, 3] });
+
+  expect(answer.partial).toBe(true);
+  expect(answer.parts.length).toBeGreaterThan(0);
+  expect(answer.parts.length).toBeLessThan(3);
+  expect(JSON.stringify(answer).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+
+  // What did come back is the whole stored text, never a clipped one: a caller checks it for a
+  // secret configured since it was pushed, and half a secret does not match.
+  for (const one of answer.parts) expect(one.text).toBe(texts[one.seq - 1]);
+
+  // The rest is one read away, one at a time: what an answer is missing is what to ask again for.
+  const missing = [1, 2, 3].filter((seq) => !answer.parts.some((one) => one.seq === seq));
+
+  expect(missing.length).toBeGreaterThan(0);
+
+  for (const seq of missing)
+    expect(await readParts({ session: alpha, seqs: [seq] })).toEqual({
+      parts: [{ seq, text: texts[seq - 1] }],
+    });
+
+  // A part is judged against the answer it would really make, not a cut one: this 32,000-character
+  // part — 7,960 of them newlines, so its JSON is 39,979 characters — fits a COMPLETE answer of
+  // 39,991, with 9 characters to spare. Charging it for a `partial` it would not carry would refuse
+  // it, and asking for that sequence alone would refuse it identically, so its snippet would be
+  // withheld for good.
+  const escaped = "a".repeat(32_000 - 7_960) + "\n".repeat(7_960);
+
+  await store(gamma, [part(1, escaped)]);
+
+  const fits = await readParts({ session: gamma, seqs: [1] });
+
+  expect(fits).toEqual({ parts: [{ seq: 1, text: escaped }] });
+  expect(fits).not.toHaveProperty("partial");
+  expect(JSON.stringify(fits).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+  expect(JSON.stringify(fits).length).toBeGreaterThan(MAX_QUERY_ANSWER_CHARS - 100);
+
+  // A part larger than the whole budget cannot be read back at all: the answer says it was cut and
+  // carries nothing, rather than throwing or returning a piece — so a caller withholds that hit's
+  // snippet, which is safe.
+  const huge = "a".repeat(MAX_QUERY_ANSWER_CHARS + 1);
+
+  await store(beta, [part(1, huge)]);
+
+  expect(await readParts({ session: beta, seqs: [1] })).toEqual({ parts: [], partial: true });
+});
+
+it("answers an invalid read as an error value rather than failing the call", async () => {
+  await store(alpha, [part(1, "albatross census")]);
+
+  // SAFETY: the call carries no argument at all; the boundary must answer, not throw.
+  const nothing = undefined as never;
+
+  expect(await readParts(nothing)).toEqual({
+    parts: [],
+    error: expect.stringContaining("Invalid parts (session, seqs)"),
+  });
+
+  // A session that could not name a session is answered the way a query answers one.
+  expect(await readParts({ session: "owner", seqs: [1] })).toEqual({
+    parts: [],
+    error: expect.stringContaining("public session id"),
+  });
+
+  // The rejected value is not echoed back, so an answer stays inside its own bound whatever the
+  // caller sent: a 40,000-character session id cannot grow it.
+  const longSession = await readParts({ session: "x".repeat(40_000), seqs: [1] });
+
+  expect(longSession).toEqual({
+    parts: [],
+    error: expect.stringContaining("public session id"),
+  });
+  expect(JSON.stringify(longSession).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+
+  // Sequences are integers, never a pattern or a range: a string that would mean "1-3" is refused,
+  // not interpreted, and so is anything below zero, not whole, or not a number at all.
+  // SAFETY: seqs is a list of non-negative integers in the contract; these stand in to prove the
+  // boundary refuses a pattern, a fractional number, a negative one and a non-number.
+  for (const seqs of ["1-3", "1,2", ["1", "2"], [1, 2.5], [-1], [Number.NaN], [{}]] as never[]) {
+    expect(await readParts({ session: alpha, seqs })).toEqual({
+      parts: [],
+      error: expect.stringContaining("seqs"),
+    });
+  }
+
+  // A session of the wrong type is refused by the same boundary, not read as a number.
+  // SAFETY: a session is a string; a number stands in to prove the boundary refuses it.
+  expect(await readParts({ session: 7, seqs: [1] } as never)).toEqual({
+    parts: [],
+    error: expect.stringContaining("session"),
+  });
+
+  // Every refusal was an answer, not a failure: the part is still there for the valid read.
+  expect(await readParts({ session: alpha, seqs: [1] })).toEqual({
+    parts: [{ seq: 1, text: "albatross census" }],
+  });
+});
+
+it("refuses a parts read on an object that is not a shard", async () => {
+  expect(await refusal(shard("owner").parts({ session: alpha, seqs: [1] }))).toMatch(
+    /Not a search object/,
+  );
+
+  const nameless = env.SEARCH.get(env.SEARCH.newUniqueId());
+
+  expect(await refusal(nameless.parts({ session: alpha, seqs: [1] }))).toMatch(
+    /Not a search object/,
+  );
 });
 
 it("reports the same total at every paging boundary", async () => {
@@ -1231,4 +1528,486 @@ it("ignores an unknown field and refuses a wrong type", async () => {
     rows: 1,
     textBytes: bytes("albatross census"),
   });
+});
+
+it("stores a session's repositories once, and filters by its primary one", async () => {
+  await store(
+    alpha,
+    [
+      part(1, "albatross census", { entry: 1, at: AT }),
+      part(2, "albatross nests", { entry: 2, at: AT + 1_000 }),
+    ],
+    {
+      repository: "example-org/bird-survey",
+      repositories: ["example-org/bird-survey", "example-org/notes"],
+      public: true,
+    },
+  );
+
+  // beta's primary is secret-app; bird-survey is one it ATTACHED, and an attached repository does
+  // not match the filter (search_sessions filters on the session's row, its primary).
+  await store(beta, [part(1, "albatross policy", { at: AT })], {
+    repositories: ["example-org/secret-app", "example-org/bird-survey"],
+  });
+
+  // One row per session, not per part: alpha pushed two parts and has one metadata row.
+  const meta = await sessionMeta();
+  const row = (session: string) => meta.find((item) => item.session === session);
+
+  expect(meta).toHaveLength(2);
+  expect(row(alpha)).toMatchObject({
+    session: alpha,
+    primary_repository: "example-org/bird-survey",
+    public: 1,
+  });
+  expect(JSON.parse(row(alpha)!.repositories)).toEqual([
+    "example-org/bird-survey",
+    "example-org/notes",
+  ]);
+  expect(row(beta)).toMatchObject({
+    session: beta,
+    primary_repository: "example-org/secret-app",
+    public: 0,
+  });
+
+  // The primary repository, compared case-insensitively, as search_sessions compares one.
+  expect((await search("albatross", { repository: "example-org/bird-survey" })).total).toBe(2);
+  expect((await search("albatross", { repository: "EXAMPLE-ORG/Bird-Survey" })).total).toBe(2);
+  expect((await search("albatross", { repository: "example-org/secret-app" })).total).toBe(1);
+
+  // An attached repository matches nothing, and a session that declared no public flag does not.
+  expect((await search("albatross", { repository: "example-org/notes" })).total).toBe(0);
+  expect(
+    (await search("albatross", { repository: "example-org/bird-survey", publicOnly: true })).total,
+  ).toBe(2);
+
+  // The per-part columns are still written from the older singular field: no stored row changed.
+  expect(
+    (await storedRows())
+      .filter((row) => row.session === alpha)
+      .every((row) => row.repository === "example-org/bird-survey"),
+  ).toBe(true);
+});
+
+it("takes the newest push's metadata, so a stale repository or public flag is corrected", async () => {
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app"],
+    public: true,
+  });
+
+  expect((await search("albatross", { publicOnly: true })).total).toBe(1);
+
+  // A later push — new parts, same session — replaces the metadata for the WHOLE session, including
+  // the parts pushed before it.
+  await store(alpha, [part(2, "albatross two")], {
+    repositories: ["example-org/app", "example-org/secret"],
+    public: false,
+  });
+
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(2);
+
+  // A push that carries no fresh part can still correct it: metadata is about the session, so it
+  // lands, answers the watermark, and stores nothing to count.
+  expect(
+    await push({
+      session: alpha,
+      after: 2,
+      repositories: ["example-org/other"],
+      public: true,
+      parts: [],
+    }),
+  ).toEqual({ watermark: 2, stored: 0 });
+
+  const corrected = await search("albatross", { publicOnly: true });
+
+  expect(corrected.total).toBe(2);
+  expect(corrected.sessions).toEqual({ [alpha]: { repositories: ["example-org/other"] } });
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await search("albatross", { repository: "example-org/other" })).total).toBe(2);
+
+  // A push that names no repository replaces the list with unknown; it does not keep the old one.
+  await store(alpha, [part(3, "albatross three")], { public: false });
+
+  expect(await sessionMeta()).toEqual([
+    {
+      session: alpha,
+      primary_repository: null,
+      repositories: "[]",
+      public: 0,
+      updated_at: expect.any(Number),
+    },
+  ]);
+  expect((await search("albatross", { repository: "example-org/other" })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross")).total).toBe(3);
+});
+
+it("never matches a filter for a session whose metadata was never pushed or is unknown", async () => {
+  // gamma: an older sender's push, with none of the metadata fields.
+  await store(gamma, [part(1, "albatross gamma")]);
+  // delta: an explicit empty list with public true — a flag with nothing to be about.
+  await store(delta, [part(1, "albatross delta")], { repositories: [], public: true });
+  // alpha: names that trim to nothing.
+  await store(alpha, [part(1, "albatross alpha")], { repositories: ["   "], public: true });
+
+  expect((await search("albatross")).total).toBe(3);
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+
+  for (const session of [gamma, delta, alpha]) {
+    expect((await search("albatross", { session, repository: "example-org/app" })).total).toBe(0);
+    expect((await search("albatross", { session, publicOnly: true })).total).toBe(0);
+    expect((await search("albatross", { session })).total).toBe(1);
+  }
+
+  // An unknown session has no metadata row at all; the two that declared one stored it as unknown.
+  const meta = await sessionMeta();
+
+  expect(meta.map((row) => row.session).sort()).toEqual([alpha, delta].sort());
+  expect(meta.every((row) => row.primary_repository === null && row.public === 0)).toBe(true);
+});
+
+it("carries metadata on a push with no parts, and forgets it with the session", async () => {
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app"],
+    public: true,
+  });
+
+  // Metadata for a session that holds no part at all: the row is written, the watermark is the
+  // answer, and neither the session nor the row counters move.
+  expect(
+    await push({
+      session: beta,
+      after: 0,
+      repositories: ["example-org/secret-app"],
+      public: false,
+      parts: [],
+    }),
+  ).toEqual({ watermark: 0, stored: 0 });
+
+  expect(await stats()).toMatchObject({ sessions: 1, rows: 1 });
+  expect((await sessionMeta()).map((row) => row.session).sort()).toEqual([alpha, beta].sort());
+
+  // A forget removes the metadata with the text it described.
+  expect(await forget(alpha)).toEqual({ removed: 1 });
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await sessionMeta()).map((row) => row.session)).toEqual([beta]);
+
+  // A session that holds metadata and no part still has that metadata removed.
+  expect(await forget(beta)).toEqual({ removed: 0 });
+  expect(await sessionMeta()).toEqual([]);
+
+  // A later push without metadata does not revive a forgotten session's filters.
+  await store(alpha, [part(1, "albatross again")]);
+
+  expect((await search("albatross", { repository: "example-org/app" })).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true })).total).toBe(0);
+  expect((await search("albatross")).total).toBe(1);
+});
+
+it("echoes the filters it applied, so a caller can tell a narrowed page from an old shard's", async () => {
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+  });
+  await store(beta, [part(1, "albatross two")], {
+    repositories: ["example-org/secret-app"],
+    public: false,
+  });
+
+  const plain = await search("albatross");
+
+  expect(plain).not.toHaveProperty("applied");
+  expect(plain).not.toHaveProperty("sessions");
+
+  const byRepository = await search("albatross", { repository: "EXAMPLE-ORG/App" });
+
+  expect(byRepository.applied).toEqual({ repository: "example-org/app" });
+  expect(byRepository.hits.map((hit) => hit.session)).toEqual([alpha]);
+  // Only a public-only page echoes names: nothing else needs re-checking.
+  expect(byRepository).not.toHaveProperty("sessions");
+
+  const publicOnly = await search("albatross", { publicOnly: true, repository: "example-org/app" });
+
+  expect(publicOnly.applied).toEqual({ repository: "example-org/app", publicOnly: true });
+  expect(publicOnly.sessions).toEqual({
+    [alpha]: { repositories: ["example-org/app", "example-org/notes"] },
+  });
+
+  // A page with no hit still echoes the filter it applied, with nothing to re-check.
+  expect(await search("nothingmatches", { publicOnly: true })).toMatchObject({
+    hits: [],
+    total: 0,
+    applied: { publicOnly: true },
+    sessions: {},
+  });
+
+  // publicOnly: false asks for nothing, so nothing is narrowed and nothing is echoed.
+  const notFiltered = await search("albatross", { publicOnly: false });
+
+  expect(notFiltered).not.toHaveProperty("applied");
+  expect(notFiltered.total).toBe(2);
+
+  // A blank repository is no filter at all, exactly as search_sessions reads one.
+  expect(await search("albatross", { repository: "   " })).not.toHaveProperty("applied");
+
+  // The helper a caller checks: asked and echoed is narrowed; a page without the echo is not.
+  expect(filtersApplied({}, plain)).toBe(true);
+  expect(filtersApplied({ repository: "EXAMPLE-ORG/App" }, byRepository)).toBe(true);
+  expect(filtersApplied({ repository: "example-org/app", publicOnly: true }, publicOnly)).toBe(
+    true,
+  );
+  expect(filtersApplied({ publicOnly: false }, plain)).toBe(true);
+  expect(filtersApplied({ repository: "example-org/app" }, plain)).toBe(false);
+  expect(filtersApplied({ publicOnly: true }, byRepository)).toBe(false);
+  expect(
+    filtersApplied({ repository: "example-org/app" }, { applied: { repository: "example-org/x" } }),
+  ).toBe(false);
+  const empty: SearchQueryAnswer = { hits: [], total: 0 };
+
+  expect(filtersApplied({ publicOnly: true }, empty)).toBe(false);
+});
+
+it("bounds the public-only echo by the answer size, cutting hits and saying it was cut", async () => {
+  // A maximum-length list of repository names, for several sessions: the echo alone would pass the
+  // answer's character cap, so hits have to give way.
+  const name = (session: number, index: number) =>
+    `example-org/${session}${String(index).padStart(2, "0")}-${"x".repeat(178)}`;
+
+  const sessions = [
+    alpha,
+    beta,
+    gamma,
+    delta,
+    "k3n8m2v7q5x2",
+    "k3n8m2v7q5x3",
+    "k3n8m2v7q5x4",
+    "k3n8m2v7q5x5",
+  ];
+
+  for (const [index, session] of sessions.entries())
+    await store(session, [part(1, `albatross ${index}`)], {
+      repositories: Array.from({ length: MAX_SESSION_REPOSITORIES }, (_, at) => name(index, at)),
+      public: true,
+    });
+
+  const answer = await search("albatross", { publicOnly: true });
+  const echoed = answer.sessions ?? {};
+
+  expect(JSON.stringify(answer).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+  expect(answer.partial).toBe(true);
+  expect(answer.hits.length).toBeGreaterThan(0);
+  expect(answer.hits.length).toBeLessThan(sessions.length);
+  expect(answer.total).toBe(sessions.length);
+
+  // Every hit served carries the names its caller has to re-check, and no entry is for a cut hit.
+  expect(Object.keys(echoed).sort()).toEqual(answer.hits.map((hit) => hit.session).sort());
+
+  for (const hit of answer.hits)
+    expect(echoed[hit.session]?.repositories).toHaveLength(MAX_SESSION_REPOSITORIES);
+});
+
+it("upgrades a version-1 store in place: adds the metadata table, keeps every row, filters nothing it was not told", async () => {
+  const name = "search-v1";
+  const text = "albatross before the metadata";
+  const byteCount = bytes(text);
+
+  // The shape a version-1 build left: the three tables, its recorded version, one part with the
+  // per-part repository and public columns, and its counters. No metadata table exists.
+  await runInDurableObject(shard(name), (_, state) => {
+    const sql = state.storage.sql;
+
+    sql.exec(`CREATE TABLE app_search_meta (key TEXT PRIMARY KEY, value TEXT)`);
+    sql.exec(`INSERT INTO app_search_meta (key, value) VALUES ('schema-version', '1')`);
+    sql.exec(
+      `INSERT INTO app_search_meta (key, value) VALUES ('rows', '1'), ('text-bytes', '${byteCount}'), ('sessions', '1')`,
+    );
+    sql.exec(`CREATE TABLE app_search_text (
+      id INTEGER PRIMARY KEY, session TEXT NOT NULL, entry INTEGER NOT NULL, seq INTEGER NOT NULL,
+      role TEXT NOT NULL, kind TEXT NOT NULL, tool TEXT, at INTEGER, repository TEXT,
+      public INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE (session, seq))`);
+    sql.exec(`CREATE VIRTUAL TABLE app_search_fts USING fts5(
+      text, content = 'app_search_text', content_rowid = 'id', tokenize = 'porter unicode61')`);
+    sql.exec(`CREATE TABLE app_search_session (
+      session TEXT PRIMARY KEY, watermark INTEGER NOT NULL, row_count INTEGER NOT NULL,
+      byte_count INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    sql.exec(
+      `INSERT INTO app_search_text (id, session, entry, seq, role, kind, tool, at, repository, public, text)
+       VALUES (1, ?, 1, 1, 'user', 'text', NULL, NULL, 'example-org/app', 1, ?)`,
+      alpha,
+      text,
+    );
+    sql.exec(`INSERT INTO app_search_fts (rowid, text) VALUES (1, ?)`, text);
+    sql.exec(
+      `INSERT INTO app_search_session (session, watermark, row_count, byte_count, updated_at)
+       VALUES (?, 1, 1, ?, 1)`,
+      alpha,
+      byteCount,
+    );
+  });
+
+  // The build that opens it moves the recorded version up, creates the metadata table, and leaves
+  // every stored row exactly as it was.
+  expect(await stats(name)).toMatchObject({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 1,
+    textBytes: byteCount,
+  });
+  expect((await storedRows(name))[0]).toMatchObject({
+    text,
+    repository: "example-org/app",
+    public: 1,
+  });
+
+  // The per-part columns a version-1 build wrote are not a metadata row: the shard was never told
+  // about the session as a whole, so neither filter claims anything about it.
+  expect((await search("albatross", {}, name)).total).toBe(1);
+  expect((await search("albatross", { repository: "example-org/app" }, name)).total).toBe(0);
+  expect((await search("albatross", { publicOnly: true }, name)).total).toBe(0);
+
+  // The next push that carries metadata covers the whole session, the part pushed before it too.
+  await push(
+    {
+      session: alpha,
+      after: 1,
+      repositories: ["example-org/app"],
+      public: true,
+      parts: [part(2, "albatross after the metadata", { entry: 2 })],
+    },
+    name,
+  );
+
+  expect((await search("albatross", { repository: "example-org/app" }, name)).total).toBe(2);
+  expect((await search("albatross", { publicOnly: true }, name)).total).toBe(2);
+  expect(await sessionMeta(name)).toHaveLength(1);
+});
+
+it("accepts a newer sender's metadata on a build that predates it, and reads an older shard's answer as unfiltered", async () => {
+  // The boundary a build before the metadata knew: decoding it drops the fields it does not know,
+  // so a newer sender's push is accepted — never refused — and stored as that build stores any push.
+  const OlderPush = Schema.Struct({
+    session: Schema.String,
+    after: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    repository: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+    public: Schema.optional(Schema.Boolean),
+    parts: Schema.Array(
+      Schema.Struct({
+        seq: Schema.Int,
+        entry: Schema.Int,
+        role: Schema.String,
+        kind: Schema.String,
+        text: Schema.String,
+      }),
+    ),
+  });
+
+  const newer = {
+    session: alpha,
+    after: 0,
+    repository: "example-org/app",
+    repositories: ["example-org/app", "example-org/notes"],
+    public: true,
+    parts: [part(1, "albatross")],
+  };
+
+  expect(Schema.decodeUnknownSync(OlderPush)(newer)).not.toHaveProperty("repositories");
+  expect(Schema.decodeUnknownSync(SearchPushInput)(newer).repositories).toEqual([
+    "example-org/app",
+    "example-org/notes",
+  ]);
+
+  // The same for a query: an older shard ignores the filters and answers every match, so its page
+  // carries no echo. filtersApplied — not the answer's shape — is what tells the caller.
+  const OlderQuery = Schema.Struct({
+    match: Schema.String,
+    limit: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+    offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  });
+
+  const filtered = {
+    match: "albatross",
+    repository: "example-org/app",
+    publicOnly: true,
+    limit: 10,
+    offset: 0,
+  };
+
+  expect(Schema.decodeUnknownSync(OlderQuery)(filtered)).toEqual({
+    match: "albatross",
+    limit: 10,
+    offset: 0,
+  });
+
+  // Its answer is the version-1 shape, which this build still decodes — and the helper says it is
+  // not narrowed, so the caller applies the filters itself and keeps the total a floor.
+  const older: SearchQueryAnswer = { hits: [], total: 3 };
+
+  expect(decodeQuery(older)).toEqual({ hits: [], total: 3 });
+  expect(filtersApplied(filtered, older)).toBe(false);
+
+  await store(alpha, [part(1, "albatross one")], {
+    repositories: ["example-org/app"],
+    public: true,
+  });
+  await store(beta, [part(1, "albatross two")], { repositories: ["example-org/secret-app"] });
+
+  const narrowed = await search("albatross", { repository: "example-org/app" });
+
+  expect(filtersApplied(filtered, narrowed)).toBe(false);
+  expect(filtersApplied({ repository: "example-org/app" }, narrowed)).toBe(true);
+});
+
+it("refuses metadata it could not store whole, and stores an accepted list once", async () => {
+  const full = Array.from(
+    { length: MAX_SESSION_REPOSITORIES },
+    (_, index) => `example-org/repo-${index}`,
+  );
+
+  await expect(
+    push({
+      session: alpha,
+      after: 0,
+      repositories: [...full, "example-org/one-too-many"],
+      parts: [part(1, "albatross")],
+    }),
+  ).rejects.toThrow(/Invalid push \(repositories\)/);
+
+  await expect(
+    push({ session: alpha, after: 0, repositories: [""], parts: [part(1, "albatross")] }),
+  ).rejects.toThrow(/Invalid push \(repositories\)/);
+
+  await expect(
+    push({
+      session: alpha,
+      after: 0,
+      repositories: [`example-org/${"x".repeat(200)}`],
+      parts: [part(1, "albatross")],
+    }),
+  ).rejects.toThrow(/Invalid push \(repositories\)/);
+
+  // A refused push stores nothing at all: no part, no metadata row, no counter. (The tables are
+  // created by the first call that reaches storage, so read them through one.)
+  expect(await stats()).toMatchObject({ sessions: 0, rows: 0, textBytes: 0 });
+  expect(await storedRows()).toEqual([]);
+  expect(await sessionMeta()).toEqual([]);
+
+  // A list at the bound is accepted, and a repeat — in any case — is stored once.
+  expect(
+    await push({
+      session: alpha,
+      after: 0,
+      repositories: [...full.slice(0, MAX_SESSION_REPOSITORIES - 1), full[0]!.toUpperCase()],
+      public: true,
+      parts: [part(1, "albatross")],
+    }),
+  ).toEqual({ watermark: 1, stored: 1 });
+
+  // SAFETY: the push above stored this shard's names as a JSON array of strings; anything else
+  // would have failed the push's own schema.
+  const stored = JSON.parse((await sessionMeta())[0]!.repositories) as string[];
+
+  expect(stored).toHaveLength(MAX_SESSION_REPOSITORIES - 1);
+  expect(stored[0]).toBe("example-org/repo-0");
 });
