@@ -5,11 +5,14 @@ import {
   configure,
   defineDoc,
   defineTask,
+  type ConversationHandle,
   type ConversationId,
   type Harness,
+  type NextTaskState,
   type TaskId,
   type Tx,
 } from "@earendil-works/pi-durable";
+import { type Context } from "@earendil-works/chord/context";
 import * as Result from "effect/Result";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -86,6 +89,94 @@ type Review = typeof GitHubReview.Type;
 /** Each reviewed head gets a session of its own. */
 const reviewThreadKey = (review: Pick<Review, "repository" | "number" | "sha">) =>
   `review:${review.repository}#${review.number}@${review.sha}`;
+
+/**
+ * A delivery as an RPC receives it: the two shapes a webhook admission makes. Decoded at every
+ * boundary that takes one, so a call carrying something else is refused before anything is read.
+ */
+export const GitHubDeliverySchema = Schema.Union([GitHubEvent, GitHubReview]);
+
+/** The idempotency key a review's first prompt is submitted under: one per reviewed head. */
+export const reviewRequestId = (review: Review) =>
+  `github:review:${review.repository}#${review.number}:${review.sha}`;
+
+/** The same for a comment's prompt: one per /dolly comment. */
+export const commentRequestId = (event: Exclude<GitHubDelivery, { kind: "review" }>) =>
+  `github:comment:${event.commentId}`;
+
+/**
+ * One delivery's prompt, or why it is skipped. Built in the object that hosts the session today
+ * (`githubDelivery`'s deliver phase) and in `owner` for a session in an object of its own
+ * (`Agent.githubPrompt`), from the same function so the two cannot drift.
+ */
+export type GitHubDeliveryDecision =
+  | { skip: "disabled" | "stale" }
+  | { content: string; requestId: string };
+
+/** What a review's prompt is built from: the reads and the pin main's deliver phase already makes. */
+export type ReviewDeliveryDeps = {
+  reviewer: HandoffDeps["reviewer"];
+  head: HandoffDeps["head"];
+  pull: HandoffDeps["pull"];
+  /**
+   * Runs exactly where main's pin commit runs — after the reviewer and head checks, before the
+   * prompt is built — and answers the pull request's last review. A session `owner` hosts pins its
+   * own checkout here; a session in an object pins its own, so `owner` only reads the record.
+   */
+  pin: () => Effect.Effect<LastReview | undefined, OperationError>;
+};
+
+/**
+ * One review's prompt decision: the review automation's state, the head it is for and the pull
+ * request's context, exactly as main's deliver phase reads them, in the same order. A review that
+ * was turned off meanwhile, or whose head moved on, is skipped (the newest head's own review covers
+ * it); otherwise the prompt carries the pull request's context, the last review and the automation's
+ * instructions.
+ */
+export function reviewDelivery(
+  deps: ReviewDeliveryDeps,
+  review: Review,
+): Effect.Effect<GitHubDeliveryDecision, OperationError> {
+  return Effect.gen(function* () {
+    const reviewer = yield* deps.reviewer(review);
+    const enabled = reviewer !== undefined;
+
+    const current =
+      enabled &&
+      (yield* deps.head(review).pipe(
+        Effect.map((head) => isCurrent(review, head)),
+        Effect.catchTag("OperationError", () => Effect.succeed(true)),
+      ));
+
+    if (!reviewer || !current) {
+      yield* Effect.logInfo({
+        event: enabled ? "github_review_skipped_stale" : "github_review_skipped_disabled",
+        pull: `${review.repository}#${review.number}`,
+        sha: review.sha,
+      });
+
+      return { skip: enabled ? ("stale" as const) : ("disabled" as const) };
+    }
+
+    // Without the PR's context the review still runs, as a first look at the diff.
+    const pull = yield* deps.pull(review).pipe(
+      Effect.catchTag("OperationError", (error) =>
+        Effect.logWarning({
+          event: "github_review_context_failed",
+          error: exceptionDetails(error),
+          details: error.details,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+
+    const lastReview = yield* deps.pin();
+
+    return {
+      content: reviewPrompt(review, pull, lastReview, reviewer.prompt),
+      requestId: reviewRequestId(review),
+    };
+  });
+}
 
 /**
  * The thread a delivery belongs to, in the vocabulary `GitHubThreads.threads` is keyed by: one per
@@ -178,7 +269,8 @@ export function claimedGitHubSession(
   return publicId === undefined ? undefined : { ...decoded, publicId };
 }
 
-const commentPrompt = (event: Exclude<GitHubDelivery, { kind: "review" }>) =>
+/** One /dolly comment's prompt: the same words main gives it, and the PR-note it carries. */
+export const commentPrompt = (event: Exclude<GitHubDelivery, { kind: "review" }>) =>
   `GitHub PR ${event.repository}#${event.number}, comment by @${event.sender}:\n\n${event.content}\n\n${GITHUB_PR_NOTE}`;
 
 type PullHead = { open: boolean; sha: string; ref: string; repository: string | null };
@@ -191,11 +283,32 @@ type PullHead = { open: boolean; sha: string; ref: string; repository: string | 
  */
 const REMOTE_HANDOFF_ATTEMPTS = 4;
 
+/**
+ * How long a delivery waits before asking `owner` again whether its review's turn has come: 5 s
+ * doubling, capped here. With the cap, a waiting review costs at most one `owner` call a minute, and
+ * only while another review of the same pull request is still live.
+ */
+const JOIN_BACKOFF_MAX_MS = 60_000;
+
+/**
+ * The one stop on that wait, and the only difference from main's unbounded join (which waits on the
+ * previous review's task for as long as it lives): after a day, the review is abandoned as superseded
+ * and logged, so a task that never ends cannot hold a head for ever.
+ */
+const JOIN_ATTEMPTS_MAX = 24 * 60;
+
 const isCurrent = (review: Review, head: PullHead) =>
   head.open && head.sha === review.sha && head.repository === review.repository;
 
 type Checkpoint =
-  | { phase: "deliver" }
+  | {
+      phase: "deliver";
+      /**
+       * How many times this delivery has waited for `owner` to say its review's turn has come (a
+       * session in an object: the join within a pull request is `owner`'s record, see `remote`).
+       */
+      attempts?: number;
+    }
   | { phase: "reply"; text: string; attempts: number; verdict?: ReviewVerdict }
   | { phase: "handoff"; text: string; verdict: ReviewVerdict; attempts?: number };
 
@@ -274,6 +387,8 @@ export function githubDelivery({
   reply,
   finished,
   handoff,
+  name = "app.github-delivery",
+  remote,
 }: {
   /** Posts the answer; "superseded" when a review's head moved on, so nothing was posted. */
   reply: (
@@ -283,9 +398,30 @@ export function githubDelivery({
   /** Marks the command's comment (or a review's PR) as done. Best effort: the answer is already posted. */
   finished: (event: GitHubDelivery) => Effect.Effect<void, OperationError>;
   handoff: HandoffDeps;
+  /**
+   * The task's registered name. One per kind of host: a session in an object of its own runs the
+   * same task under its own name, so the two never share a record.
+   */
+  name?: string;
+  /**
+   * A delivery whose session lives in an object of its own: the prompt and the hand-off are `owner`'s
+   * answers (`githubPrompt`, `githubHandoff`), and this task runs the half that must live with the
+   * conversation — the checkout's pin, the submit, the wait, the reply and the reaction. Absent for a
+   * thread `owner` hosts, whose path is main's, unchanged.
+   */
+  remote?: {
+    /** The review's prompt, the reason it is skipped, or "not yet": `owner`'s own records decide. */
+    review: (
+      review: Review,
+    ) => Effect.Effect<GitHubDeliveryDecision | { notYet: true }, OperationError>;
+    /** Pin this session's own checkout to the review's head, before its first submit. */
+    pin: (review: Review) => Effect.Effect<void, OperationError>;
+    /** The hand-off, run in `owner` (`githubHandoff`): main's own code, there. */
+    handoff: (review: Review, verdict: ReviewVerdict) => Effect.Effect<void, OperationError>;
+  };
 }) {
   return defineTask<GitHubDelivery, Checkpoint, null>({
-    name: "app.github-delivery",
+    name,
     version: 1,
     initial: () => ({ phase: "deliver" }),
     phases: {
@@ -298,15 +434,82 @@ export function githubDelivery({
 
             if (!conversation) return yield* Effect.die("GitHub conversation missing");
 
-            let content = "kind" in task.input ? "" : commentPrompt(task.input);
+            const event = task.input;
 
-            // Each head is reviewed in a fresh session of its own, after OpenSession: the review
-            // reads the full diff at that commit, with a digest of earlier reviews for continuity.
-            // Pushes still queue reviews behind each other. Once it is this review's turn, skip it
-            // if reviews were turned off meanwhile, or if the head has moved on (the newest head's
-            // own review covers it); otherwise pin the session's checkout to exactly this head.
-            if ("kind" in task.input) {
-              const review = task.input;
+            let content: string;
+            let requestId: string;
+
+            if (remote) {
+              // A session in an object of its own: `owner` decides the prompt, this object pins its
+              // own checkout, and the hand-off is `owner`'s call later. The join within a pull
+              // request is `owner`'s too: it answers "not yet" while the previous review of the pull
+              // request is still live, and this task waits with its own backoff — 5 s doubling to a
+              // 60 s ceiling, so one `owner` call a minute per waiting review, and only while two
+              // reviews of one pull request overlap. Main waits on the previous review's task with
+              // no bound; the only stop here is a day, logged, so a lost review cannot wait for ever.
+              if ("kind" in event) {
+                const review = event;
+
+                const decision = yield* remote.review(review).pipe(
+                  // An `owner` that cannot answer (a restart, an older build without the method) is
+                  // "not yet": the review has not run, and the next attempt asks again.
+                  Effect.catchTag("OperationError", () =>
+                    Effect.succeed({ notYet: true as const }),
+                  ),
+                );
+
+                if ("notYet" in decision) {
+                  const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+
+                  if (attempts > JOIN_ATTEMPTS_MAX) {
+                    yield* Effect.logError({
+                      event: "github_review_join_abandoned",
+                      pull: `${review.repository}#${review.number}`,
+                      sha: review.sha,
+                      attempts,
+                    });
+
+                    return yield* attempt("github.join.abandoned", () =>
+                      runtime.commit(
+                        () => ({
+                          status: "terminal",
+                          outcome: { status: "completed", result: null },
+                        }),
+                        context,
+                      ),
+                    );
+                  }
+
+                  return yield* attempt("github.join", () =>
+                    runtime.sleepUntil(
+                      Date.now() + Math.min(2 ** (attempts - 1) * 5_000, JOIN_BACKOFF_MAX_MS),
+                      { phase: "deliver", attempts },
+                      context,
+                    ),
+                  );
+                }
+
+                if ("skip" in decision)
+                  return yield* attempt("github.skipped", () =>
+                    runtime.commit(
+                      () => ({
+                        status: "terminal",
+                        outcome: { status: "completed", result: null },
+                      }),
+                      context,
+                    ),
+                  );
+
+                yield* remote.pin(review);
+
+                content = decision.content;
+                requestId = decision.requestId;
+              } else {
+                content = commentPrompt(event);
+                requestId = commentRequestId(event);
+              }
+            } else if ("kind" in event) {
+              const review = event;
 
               let after: TaskId<null> | undefined;
 
@@ -323,66 +526,54 @@ export function githubDelivery({
                 yield* attempt("github.after.wait", () => runtime.waitForTask(previous, context));
               }
 
-              const reviewer = yield* handoff.reviewer(review);
-              const enabled = reviewer !== undefined;
+              const decision = yield* reviewDelivery(
+                {
+                  reviewer: handoff.reviewer,
+                  head: handoff.head,
+                  pull: handoff.pull,
+                  // Main's pin commit, unchanged: this session's own checkout, and the PR's last
+                  // review for the prompt.
+                  pin: () => {
+                    let lastReview: LastReview | undefined;
 
-              const current =
-                enabled &&
-                (yield* handoff.head(review).pipe(
-                  Effect.map((head) => isCurrent(review, head)),
-                  Effect.catchTag("OperationError", () => Effect.succeed(true)),
-                ));
+                    return attempt("github.pin", () =>
+                      runtime.commit(async (tx) => {
+                        pinReviewWorkspace(
+                          await tx.doc(ConversationWorkspace, task.conversationId),
+                          review.repository,
+                          review.number,
+                          review.sha,
+                          String(task.conversationId),
+                        );
 
-              if (!reviewer || !current) {
-                yield* Effect.logInfo({
-                  event: enabled ? "github_review_skipped_stale" : "github_review_skipped_disabled",
-                  pull: `${review.repository}#${review.number}`,
-                  sha: review.sha,
-                });
+                        const found = (await tx.doc(ReviewHandoffs)).pulls[
+                          handoffKey(review.repository, review.number)
+                        ]?.lastReview;
 
+                        // A copy: the document is only readable inside this transaction.
+                        if (found) lastReview = { ...found };
+
+                        return undefined;
+                      }, context),
+                    ).pipe(Effect.map(() => lastReview));
+                  },
+                },
+                review,
+              );
+
+              if ("skip" in decision)
                 return yield* attempt("github.skipped", () =>
                   runtime.commit(
                     () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
                     context,
                   ),
                 );
-              }
 
-              // Without the PR's context the review still runs, as a first look at the diff.
-              const pull = yield* handoff.pull(review).pipe(
-                Effect.catchTag("OperationError", (error) =>
-                  Effect.logWarning({
-                    event: "github_review_context_failed",
-                    error: exceptionDetails(error),
-                    details: error.details,
-                  }).pipe(Effect.as(undefined)),
-                ),
-              );
-
-              let lastReview: LastReview | undefined;
-
-              yield* attempt("github.pin", () =>
-                runtime.commit(async (tx) => {
-                  pinReviewWorkspace(
-                    await tx.doc(ConversationWorkspace, task.conversationId),
-                    review.repository,
-                    review.number,
-                    review.sha,
-                    String(task.conversationId),
-                  );
-
-                  const found = (await tx.doc(ReviewHandoffs)).pulls[
-                    handoffKey(review.repository, review.number)
-                  ]?.lastReview;
-
-                  // A copy: the document is only readable inside this transaction.
-                  if (found) lastReview = { ...found };
-
-                  return undefined;
-                }, context),
-              );
-
-              content = reviewPrompt(review, pull, lastReview, reviewer.prompt);
+              content = decision.content;
+              requestId = decision.requestId;
+            } else {
+              content = commentPrompt(event);
+              requestId = commentRequestId(event);
             }
 
             const submission = yield* attempt("github.submit", () =>
@@ -390,10 +581,7 @@ export function githubDelivery({
                 {
                   type: "input",
                   content,
-                  requestId:
-                    "kind" in task.input
-                      ? `github:review:${task.input.repository}#${task.input.number}:${task.input.sha}`
-                      : `github:comment:${task.input.commentId}`,
+                  requestId,
                   whenBusy: "followUp",
                 },
                 context,
@@ -521,305 +709,10 @@ export function githubDelivery({
         ),
       handoff: (task, runtime, context) =>
         Effect.runPromise(
-          Effect.gen(function* () {
-            const { verdict } = task.state.checkpoint;
-
-            const done = {
-              status: "terminal",
-              outcome: { status: "completed", result: null },
-            } as const;
-
-            if (!("kind" in task.input))
-              return yield* attempt("github.handoff.done", () =>
-                runtime.commit(() => done, context),
-              );
-            const review = task.input;
-            const key = handoffKey(review.repository, review.number);
-
-            let recorded: HandoffState | undefined;
-
-            // What this review concluded is the next review's starting point, whatever the loop
-            // does with it.
-            yield* attempt("github.handoff.record", () =>
-              runtime.commit(async (tx) => {
-                const state = await tx.doc(ReviewHandoffs);
-                const current = state.pulls[key];
-
-                // A copy: the document is only readable inside this transaction.
-                if (current) recorded = { ...current };
-
-                state.pulls[key] = {
-                  ...state.pulls[key],
-                  rounds: state.pulls[key]?.rounds ?? 0,
-                  lastReview: { ...verdict, sha: review.sha, at: runtime.now() },
-                };
-
-                return undefined;
-              }, context),
-            );
-
-            // Pausing the review automation stops the loop, also for reviews admitted before that.
-            const enabled = (yield* handoff.reviewer(review)) !== undefined;
-
-            // Findings about a head that has moved on would only confuse the session.
-            const head = enabled ? yield* handoff.head(review) : undefined;
-            const current = head !== undefined && isCurrent(review, head);
-
-            // Only the session that opened the PR gets the findings, whichever branch its checkout
-            // is on now (the head is this repository's, never a fork's: isCurrent), and only open
-            // feedback from trusted authors: never anything an untrusted account wrote.
-            const found =
-              head && current
-                ? yield* attempt("github.handoff.owner", () => handoff.owner(review))
-                : undefined;
-
-            const owner = found === "unavailable" ? undefined : found;
-            const pull = owner ? yield* handoff.pull(review) : undefined;
-            const findings = pull ? openFeedback(pull, review.sha) : undefined;
-
-            // A session here is delivered to in this object's transaction below; one in its own
-            // object has no conversation here, and is reached after the commit.
-            const target =
-              owner?.kind === "conversation" && findings
-                ? yield* attempt("github.handoff.target", () =>
-                    runtime.conversation(owner.id, context),
-                  )
-                : undefined;
-
-            // A session opened this PR but can't take its findings: say so on the PR once, so a
-            // stopped loop isn't silent. Recorded only once GitHub has the comment, so a failed
-            // post is retried by the next review; the marker catches one whose response was lost.
-            if (
-              found === "unavailable" &&
-              !recorded?.unavailableAnnounced &&
-              planHandoff(recorded, review.sha, verdict).kind === "fix"
-            ) {
-              const posted = yield* unavailablePosted(handoff, review);
-
-              if (posted)
-                yield* attempt("github.handoff.unavailable", () =>
-                  runtime.commit(async (tx) => {
-                    const state = await tx.doc(ReviewHandoffs);
-
-                    state.pulls[key] = {
-                      ...state.pulls[key],
-                      rounds: state.pulls[key]?.rounds ?? 0,
-                      unavailableAnnounced: true,
-                    };
-
-                    return undefined;
-                  }, context),
-                );
-            }
-
-            let announce = false;
-
-            /**
-             * A remote owner's message, sent after the commit and recorded by a second one: a
-             * crash between the two resends the same request id, which its object admits once.
-             */
-            let remote:
-              | { publicId: string; requestId: string; content: string; plan: HandoffPlan }
-              | undefined;
-
-            yield* attempt("github.handoff.commit", () =>
-              runtime.commit(async (tx) => {
-                const state = await tx.doc(ReviewHandoffs);
-                const prior = state.pulls[key];
-
-                if (!owner || !findings || !head || !pull) return done;
-
-                const plan = planHandoff(prior, review.sha, verdict);
-
-                const content = handoffMessage(
-                  review,
-                  verdict,
-                  findings,
-                  { title: pull.title, ref: head.ref },
-                  plan,
-                );
-
-                const requestId = `review-handoff:${key}:${review.sha}`;
-
-                if (owner.kind === "remote") {
-                  if (!content) return done;
-
-                  remote = { publicId: owner.publicId, requestId, content, plan };
-
-                  // Not `done`: the task stays open until the message is sent and recorded, in the
-                  // second commit below (a terminal commit here would refuse the next one).
-                  return undefined;
-                }
-
-                if (!target) return done;
-
-                // Queued behind whatever the person is doing in that session, never steering it. A
-                // Slack thread's session answers in the thread, where the person will see it.
-                if (content && owner.slack)
-                  await tx.createTask(
-                    handoff.slackNotice,
-                    { ...owner.slack, content, requestId },
-                    {
-                      conversationId: target.id,
-                      ownership: { kind: "conversation" },
-                      background: true,
-                    },
-                  );
-                else if (content)
-                  await target.submit(tx, {
-                    type: "input",
-                    content,
-                    requestId,
-                    whenBusy: "followUp",
-                  });
-
-                announce = plan.kind === "capped" && plan.announce;
-                state.pulls[key] = nextHandoffState(
-                  prior,
-                  plan,
-                  review.sha,
-                  String(target.id),
-                  runtime.now(),
-                );
-
-                return done;
-              }, context),
-            );
-
-            const message = remote;
-
-            if (message) {
-              // A rejection (the object reset before it admitted the message) is retried like a
-              // refusal: `deliver` dedupes on the request id, so a reply lost after admission
-              // starts no second turn, and a worker whose object bounced still gets its findings.
-              const sent = yield* attempt("github.handoff.remote", () =>
-                handoff.remote(message.publicId, {
-                  requestId: message.requestId,
-                  content: message.content,
-                }),
-              ).pipe(
-                Effect.catchTag("OperationError", (error) =>
-                  Effect.succeed({
-                    ok: false as const,
-                    error: error.message,
-                    permanent: undefined,
-                  }),
-                ),
-              );
-
-              if (!sent.ok) {
-                const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
-
-                // A refusal no retry can change (a read-only or archived session and automation):
-                // give the task up now rather than five times, and without recording a round for it.
-                //
-                // It is also the one thing `owner`'s own records cannot say about a session in its
-                // own object, and the same state for which a session hosted here is `unavailable`
-                // before any delivery. Tell the PR once, in the same words the local case uses and
-                // on the same record, then stop: the loop is over for a reason a human should see.
-                if (sent.permanent === true) {
-                  // `pull` is the read the hand-off already made before it sent the message. A
-                  // pull request's hand-offs run one after another (each review task waits for
-                  // the previous one), so no other review could have changed the discussion
-                  // between that read and this comment.
-                  if (
-                    !recorded?.unavailableAnnounced &&
-                    message.plan.kind === "fix" &&
-                    (yield* unavailablePosted(handoff, review, pull))
-                  )
-                    yield* attempt("github.handoff.remote.unavailable.record", () =>
-                      runtime.commit(async (tx) => {
-                        const state = await tx.doc(ReviewHandoffs);
-
-                        state.pulls[key] = {
-                          ...state.pulls[key],
-                          rounds: state.pulls[key]?.rounds ?? 0,
-                          unavailableAnnounced: true,
-                        };
-
-                        return undefined;
-                      }, context),
-                    );
-
-                  return yield* attempt("github.handoff.remote.unavailable", () =>
-                    runtime.commit(() => done, context),
-                  );
-                }
-
-                yield* Effect.logWarning({
-                  event: "github_review_handoff_remote_failed",
-                  pull: key,
-                  sha: review.sha,
-                  owner: message.publicId,
-                  attempts,
-                  error: sent.error,
-                });
-
-                // The review is already posted and nothing else delivers this head's findings, so
-                // a transient failure is retried here on the same request id: a reply lost after
-                // admission starts no second turn, and a worker whose object was reset still gets
-                // them. Past the bound it costs a fix round.
-                if (attempts < REMOTE_HANDOFF_ATTEMPTS)
-                  yield* attempt("github.handoff.remote.retry", () =>
-                    runtime.sleepUntil(
-                      Date.now() + 2 ** attempts * 5_000,
-                      { ...task.state.checkpoint, attempts },
-                      context,
-                    ),
-                  );
-                else
-                  yield* attempt("github.handoff.remote.failed", () =>
-                    runtime.commit(() => done, context),
-                  );
-              } else
-                yield* attempt("github.handoff.remote.record", () =>
-                  runtime.commit(async (tx) => {
-                    const state = await tx.doc(ReviewHandoffs);
-                    const plan = message.plan;
-
-                    announce = plan.kind === "capped" && plan.announce;
-                    state.pulls[key] = nextHandoffState(
-                      state.pulls[key],
-                      plan,
-                      review.sha,
-                      message.publicId,
-                      runtime.now(),
-                    );
-
-                    return done;
-                  }, context),
-                );
-            }
-
-            yield* Effect.logInfo({
-              event: "github_review_handoff",
-              pull: key,
-              sha: review.sha,
-              owner:
-                owner === undefined
-                  ? (found ?? null)
-                  : owner.kind === "remote"
-                    ? owner.publicId
-                    : String(owner.id),
-              slack: owner?.kind === "conversation" && owner.slack !== undefined,
-              enabled,
-              current,
-              findings: findings?.items.length ?? null,
-              verdict,
-            });
-
-            // Best effort, once: the cap is already recorded and the task already finished.
-            if (announce)
-              yield* handoff.comment(review, cappedComment(review.number)).pipe(
-                Effect.catchTag("OperationError", (error) =>
-                  Effect.logError({
-                    event: "github_review_handoff_cap_comment_failed",
-                    error: exceptionDetails(error),
-                    details: error.details,
-                  }),
-                ),
-              );
-          }).pipe(
+          (remote === undefined
+            ? reviewHandoff(task, runtime, context, handoff)
+            : remoteHandoff(task, runtime, context, remote.handoff)
+          ).pipe(
             // A missed handoff costs a fix round, never the review, which is already posted.
             Effect.catchTag("OperationError", (error) =>
               Effect.logError({
@@ -846,6 +739,411 @@ export function githubDelivery({
     },
     abort: (_, runtime, context) =>
       runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+  });
+}
+
+/**
+ * What `Agent.githubPrompt` answers the session object that asked: the prompt to submit, the reason
+ * its review is skipped (reviews turned off, or the head moved on), "not yet" while the previous
+ * review of the pull request is still live, or a refusal (the caller is not this thread's session, or
+ * `owner` could not decide).
+ */
+export const GitHubPromptAnswerSchema = Schema.Union([
+  Schema.Struct({ notYet: Schema.Literal(true) }),
+  Schema.Struct({ skip: Schema.Literals(["disabled", "stale"]) }),
+  Schema.Struct({ content: Schema.String, requestId: Schema.String }),
+  Schema.Struct({ error: Schema.String }),
+]);
+
+export type GitHubPromptAnswer = typeof GitHubPromptAnswerSchema.Type;
+
+/** `answer` read as a prompt answer this build knows, or undefined: it crosses an object boundary. */
+export function readGitHubPromptAnswer(answer: GitHubPromptAnswer): GitHubPromptAnswer | undefined {
+  // SAFETY: the answer crossed an object boundary, so another build's shape is read as unknown input
+  // and decoded here, before any of it is trusted.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(GitHubPromptAnswerSchema)(wire));
+}
+
+/** What `Agent.githubHandoff` answers: `owner` ran the hand-off, or it could not be reached. */
+export const GitHubHandoffAnswerSchema = Schema.Union([
+  Schema.Struct({ ok: Schema.Literal(true) }),
+  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+]);
+
+export type GitHubHandoffAnswer = typeof GitHubHandoffAnswerSchema.Type;
+
+/** `answer` read as a hand-off answer this build knows, or undefined. */
+export function readGitHubHandoffAnswer(
+  answer: GitHubHandoffAnswer,
+): GitHubHandoffAnswer | undefined {
+  // SAFETY: as above: an answer that crossed an object boundary.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(GitHubHandoffAnswerSchema)(wire));
+}
+
+/** The slice of a delivery task the hand-off reads: its input and what the review concluded. */
+export type HandoffTask = {
+  input: GitHubDelivery;
+  state: { checkpoint: Extract<Checkpoint, { phase: "handoff" }> };
+};
+
+/**
+ * What one hand-off run may do, wherever it runs: the task in the object that hosts the session, or
+ * an `owner` RPC behind it (`Agent.githubHandoff`). Both satisfy it with the same calls, which is what
+ * lets one function be the only hand-off code there is.
+ */
+export type HandoffRuntime = {
+  /** One transaction, with the same state shape a task's own commits use. */
+  commit: (
+    work: (
+      tx: Tx,
+    ) =>
+      | NextTaskState<Checkpoint, null>
+      | undefined
+      | Promise<NextTaskState<Checkpoint, null> | undefined>,
+    context: Context,
+  ) => Promise<void>;
+  conversation: (id: ConversationId, context: Context) => Promise<ConversationHandle | undefined>;
+  sleepUntil: (until: number, checkpoint: Checkpoint, context: Context) => Promise<void>;
+  now: () => number;
+};
+
+/**
+ * The hand-off phase's body: what a posted review does with the session that opened the pull request
+ * — record what it concluded, decide a fix round, deliver the findings (to a conversation here, or
+ * over `deliver` to one in its own object), announce a capped loop or an unavailable session, and
+ * comment on the PR. Shared by the task that runs in the object hosting the session and by
+ * `owner`'s `githubHandoff` RPC, unchanged from the version that lived in this phase.
+ */
+export function reviewHandoff(
+  task: HandoffTask,
+  runtime: HandoffRuntime,
+  context: Context,
+  handoff: HandoffDeps,
+) {
+  return Effect.gen(function* () {
+    const { verdict } = task.state.checkpoint;
+
+    const done = {
+      status: "terminal",
+      outcome: { status: "completed", result: null },
+    } as const;
+
+    if (!("kind" in task.input))
+      return yield* attempt("github.handoff.done", () => runtime.commit(() => done, context));
+    const review = task.input;
+    const key = handoffKey(review.repository, review.number);
+
+    let recorded: HandoffState | undefined;
+
+    // What this review concluded is the next review's starting point, whatever the loop
+    // does with it.
+    yield* attempt("github.handoff.record", () =>
+      runtime.commit(async (tx) => {
+        const state = await tx.doc(ReviewHandoffs);
+        const current = state.pulls[key];
+
+        // A copy: the document is only readable inside this transaction.
+        if (current) recorded = { ...current };
+
+        state.pulls[key] = {
+          ...state.pulls[key],
+          rounds: state.pulls[key]?.rounds ?? 0,
+          lastReview: { ...verdict, sha: review.sha, at: runtime.now() },
+        };
+
+        return undefined;
+      }, context),
+    );
+
+    // Pausing the review automation stops the loop, also for reviews admitted before that.
+    const enabled = (yield* handoff.reviewer(review)) !== undefined;
+
+    // Findings about a head that has moved on would only confuse the session.
+    const head = enabled ? yield* handoff.head(review) : undefined;
+    const current = head !== undefined && isCurrent(review, head);
+
+    // Only the session that opened the PR gets the findings, whichever branch its checkout
+    // is on now (the head is this repository's, never a fork's: isCurrent), and only open
+    // feedback from trusted authors: never anything an untrusted account wrote.
+    const found =
+      head && current
+        ? yield* attempt("github.handoff.owner", () => handoff.owner(review))
+        : undefined;
+
+    const owner = found === "unavailable" ? undefined : found;
+    const pull = owner ? yield* handoff.pull(review) : undefined;
+    const findings = pull ? openFeedback(pull, review.sha) : undefined;
+
+    // A session here is delivered to in this object's transaction below; one in its own
+    // object has no conversation here, and is reached after the commit.
+    const target =
+      owner?.kind === "conversation" && findings
+        ? yield* attempt("github.handoff.target", () => runtime.conversation(owner.id, context))
+        : undefined;
+
+    // A session opened this PR but can't take its findings: say so on the PR once, so a
+    // stopped loop isn't silent. Recorded only once GitHub has the comment, so a failed
+    // post is retried by the next review; the marker catches one whose response was lost.
+    if (
+      found === "unavailable" &&
+      !recorded?.unavailableAnnounced &&
+      planHandoff(recorded, review.sha, verdict).kind === "fix"
+    ) {
+      const posted = yield* unavailablePosted(handoff, review);
+
+      if (posted)
+        yield* attempt("github.handoff.unavailable", () =>
+          runtime.commit(async (tx) => {
+            const state = await tx.doc(ReviewHandoffs);
+
+            state.pulls[key] = {
+              ...state.pulls[key],
+              rounds: state.pulls[key]?.rounds ?? 0,
+              unavailableAnnounced: true,
+            };
+
+            return undefined;
+          }, context),
+        );
+    }
+
+    let announce = false;
+
+    /**
+     * A remote owner's message, sent after the commit and recorded by a second one: a
+     * crash between the two resends the same request id, which its object admits once.
+     */
+    let remote:
+      | { publicId: string; requestId: string; content: string; plan: HandoffPlan }
+      | undefined;
+
+    yield* attempt("github.handoff.commit", () =>
+      runtime.commit(async (tx) => {
+        const state = await tx.doc(ReviewHandoffs);
+        const prior = state.pulls[key];
+
+        if (!owner || !findings || !head || !pull) return done;
+
+        const plan = planHandoff(prior, review.sha, verdict);
+
+        const content = handoffMessage(
+          review,
+          verdict,
+          findings,
+          { title: pull.title, ref: head.ref },
+          plan,
+        );
+
+        const requestId = `review-handoff:${key}:${review.sha}`;
+
+        if (owner.kind === "remote") {
+          if (!content) return done;
+
+          remote = { publicId: owner.publicId, requestId, content, plan };
+
+          // Not `done`: the task stays open until the message is sent and recorded, in the
+          // second commit below (a terminal commit here would refuse the next one).
+          return undefined;
+        }
+
+        if (!target) return done;
+
+        // Queued behind whatever the person is doing in that session, never steering it. A
+        // Slack thread's session answers in the thread, where the person will see it.
+        if (content && owner.slack)
+          await tx.createTask(
+            handoff.slackNotice,
+            { ...owner.slack, content, requestId },
+            {
+              conversationId: target.id,
+              ownership: { kind: "conversation" },
+              background: true,
+            },
+          );
+        else if (content)
+          await target.submit(tx, {
+            type: "input",
+            content,
+            requestId,
+            whenBusy: "followUp",
+          });
+
+        announce = plan.kind === "capped" && plan.announce;
+        state.pulls[key] = nextHandoffState(
+          prior,
+          plan,
+          review.sha,
+          String(target.id),
+          runtime.now(),
+        );
+
+        return done;
+      }, context),
+    );
+
+    const message = remote;
+
+    if (message) {
+      // A rejection (the object reset before it admitted the message) is retried like a
+      // refusal: `deliver` dedupes on the request id, so a reply lost after admission
+      // starts no second turn, and a worker whose object bounced still gets its findings.
+      const sent = yield* attempt("github.handoff.remote", () =>
+        handoff.remote(message.publicId, {
+          requestId: message.requestId,
+          content: message.content,
+        }),
+      ).pipe(
+        Effect.catchTag("OperationError", (error) =>
+          Effect.succeed({
+            ok: false as const,
+            error: error.message,
+            permanent: undefined,
+          }),
+        ),
+      );
+
+      if (!sent.ok) {
+        const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+
+        // A refusal no retry can change (a read-only or archived session and automation):
+        // give the task up now rather than five times, and without recording a round for it.
+        //
+        // It is also the one thing `owner`'s own records cannot say about a session in its
+        // own object, and the same state for which a session hosted here is `unavailable`
+        // before any delivery. Tell the PR once, in the same words the local case uses and
+        // on the same record, then stop: the loop is over for a reason a human should see.
+        if (sent.permanent === true) {
+          // `pull` is the read the hand-off already made before it sent the message. A
+          // pull request's hand-offs run one after another (each review task waits for
+          // the previous one), so no other review could have changed the discussion
+          // between that read and this comment.
+          if (
+            !recorded?.unavailableAnnounced &&
+            message.plan.kind === "fix" &&
+            (yield* unavailablePosted(handoff, review, pull))
+          )
+            yield* attempt("github.handoff.remote.unavailable.record", () =>
+              runtime.commit(async (tx) => {
+                const state = await tx.doc(ReviewHandoffs);
+
+                state.pulls[key] = {
+                  ...state.pulls[key],
+                  rounds: state.pulls[key]?.rounds ?? 0,
+                  unavailableAnnounced: true,
+                };
+
+                return undefined;
+              }, context),
+            );
+
+          return yield* attempt("github.handoff.remote.unavailable", () =>
+            runtime.commit(() => done, context),
+          );
+        }
+
+        yield* Effect.logWarning({
+          event: "github_review_handoff_remote_failed",
+          pull: key,
+          sha: review.sha,
+          owner: message.publicId,
+          attempts,
+          error: sent.error,
+        });
+
+        // The review is already posted and nothing else delivers this head's findings, so
+        // a transient failure is retried here on the same request id: a reply lost after
+        // admission starts no second turn, and a worker whose object was reset still gets
+        // them. Past the bound it costs a fix round.
+        if (attempts < REMOTE_HANDOFF_ATTEMPTS)
+          yield* attempt("github.handoff.remote.retry", () =>
+            runtime.sleepUntil(
+              Date.now() + 2 ** attempts * 5_000,
+              { ...task.state.checkpoint, attempts },
+              context,
+            ),
+          );
+        else
+          yield* attempt("github.handoff.remote.failed", () => runtime.commit(() => done, context));
+      } else
+        yield* attempt("github.handoff.remote.record", () =>
+          runtime.commit(async (tx) => {
+            const state = await tx.doc(ReviewHandoffs);
+            const plan = message.plan;
+
+            announce = plan.kind === "capped" && plan.announce;
+            state.pulls[key] = nextHandoffState(
+              state.pulls[key],
+              plan,
+              review.sha,
+              message.publicId,
+              runtime.now(),
+            );
+
+            return done;
+          }, context),
+        );
+    }
+
+    yield* Effect.logInfo({
+      event: "github_review_handoff",
+      pull: key,
+      sha: review.sha,
+      owner:
+        owner === undefined
+          ? (found ?? null)
+          : owner.kind === "remote"
+            ? owner.publicId
+            : String(owner.id),
+      slack: owner?.kind === "conversation" && owner.slack !== undefined,
+      enabled,
+      current,
+      findings: findings?.items.length ?? null,
+      verdict,
+    });
+
+    // Best effort, once: the cap is already recorded and the task already finished.
+    if (announce)
+      yield* handoff.comment(review, cappedComment(review.number)).pipe(
+        Effect.catchTag("OperationError", (error) =>
+          Effect.logError({
+            event: "github_review_handoff_cap_comment_failed",
+            error: exceptionDetails(error),
+            details: error.details,
+          }),
+        ),
+      );
+  });
+}
+
+/**
+ * The hand-off of a review whose session lives in an object of its own: one `owner` call runs main's
+ * own hand-off code there (`githubHandoff`), and this task records the outcome. A failure is logged
+ * and finishes the task, exactly as the local path gives a missed hand-off up: the review itself is
+ * already posted, so it costs a fix round, never the review.
+ */
+function remoteHandoff(
+  task: HandoffTask,
+  runtime: HandoffRuntime,
+  context: Context,
+  handoff: (review: Review, verdict: ReviewVerdict) => Effect.Effect<void, OperationError>,
+): Effect.Effect<void, OperationError> {
+  const done = { status: "terminal", outcome: { status: "completed", result: null } } as const;
+
+  const event = task.input;
+
+  if (!("kind" in event))
+    return Effect.gen(function* () {
+      yield* attempt("github.handoff.done", () => runtime.commit(() => done, context));
+    });
+
+  return Effect.gen(function* () {
+    yield* handoff(event, task.state.checkpoint.verdict);
+
+    yield* attempt("github.handoff.remote.done", () => runtime.commit(() => done, context));
   });
 }
 

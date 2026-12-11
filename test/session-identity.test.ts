@@ -98,6 +98,11 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "waitFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
+  // A GitHub delivery's session asking `owner` for its prompt, and handing a posted review back
+  // (githubPrompt / githubHandoff in agent.ts): the caller is the session `owner`'s thread record
+  // names, and nothing else in the call says who it is.
+  { rpc: "githubPrompt", caller: { at: "argument", index: 0 } },
+  { rpc: "githubHandoff", caller: { at: "argument", index: 0 } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
   { rpc: "pullOwned", caller: { at: "field", field: "sessionPublicId" } },
   // A write is attributed to the caller's session; a read carries no id at all.
@@ -117,6 +122,14 @@ const SEAM_METHODS = SEAM_CALLS.map((call) => call.seam).sort();
  * so an A-side call made with the child's id still fails.
  */
 const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
+
+/**
+ * The inventory's RPCs no run of this test can reach: a GitHub delivery's session is the only caller
+ * of these two, and it needs a webhook admission and a session in an object of its own. They are
+ * watched like the rest (a call naming another session would be seen here), and
+ * test/session-github-rpc.test.ts calls both with the thread's own session and with a stranger.
+ */
+const GITHUB_ONLY = new Set(["githubPrompt", "githubHandoff"]);
 
 /** The inventory's RPCs that carry a caller identity, sorted: one watcher per entry. */
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
@@ -357,8 +370,9 @@ it("names its own id, never another session's, on every call its tools make to o
   expect(observed.with(bId)).toEqual([]);
 
   // And it is not merely absent: every explicit site and the four former-id seam methods really ran
-  // with A's id, so the assertion above has something to be about.
-  expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
+  // with A's id, so the assertion above has something to be about — except the GitHub-only calls,
+  // which need a delivery session (their own test makes both).
+  expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
 
   // The rule over the whole run: every call of every watched RPC names A, except the three the
   // child makes for itself — its facts push, the MCP scope it reads, and `owner`'s own publication
@@ -523,6 +537,8 @@ function watch() {
     remoteChildStop: vi.spyOn(Agent.prototype, "remoteChildStop"),
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
     waitFrom: vi.spyOn(Agent.prototype, "waitFrom"),
+    githubPrompt: vi.spyOn(Agent.prototype, "githubPrompt"),
+    githubHandoff: vi.spyOn(Agent.prototype, "githubHandoff"),
   };
 
   const childReport = vi.spyOn(Agent.prototype, "childReport");

@@ -4,6 +4,7 @@
 // https://github.com/tellahq/opensession/blob/main/packages/core/opensession-server/src/agents/github/prompts.ts
 // MIT license: third_party/opensession/LICENSE.
 import { defineDoc } from "@earendil-works/pi-durable";
+import * as Schema from "effect/Schema";
 import { AUTOMATIC_REVIEW_MARKER, isAutomaticReview } from "./github-review";
 import type { PullReviewContext } from "./review-prompt";
 
@@ -33,6 +34,18 @@ export type ReviewVerdict = {
   /** 1-5 quality of the change as written, not certainty and not merge risk. */
   confidence: number;
 };
+
+/**
+ * The same value at an RPC boundary: a verdict a session object sends `owner` with its review's
+ * hand-off (`Agent.githubHandoff`). Decoded there, so a call carrying something else is refused
+ * rather than half-read.
+ */
+export const ReviewVerdictSchema = Schema.Struct({
+  verdict: Schema.optional(Schema.Literals(VERDICT_WORDS)),
+  blocking: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  findings: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  confidence: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
+});
 
 const VERDICT_LINE =
   /^[ \t]*`?VERDICT:(?:\s*verdict=(approve|comment|request_changes))?\s*blocking=(\d+)\s+findings=(\d+)\s+confidence=([1-5])`?[ \t]*$/gim;

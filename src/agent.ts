@@ -28,6 +28,7 @@ import {
   type ToolHookCall,
   type ToolRegistration,
   type Wake,
+  type TaskId,
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -135,6 +136,7 @@ import type { GitFactsResult, GitGrantResult, GitPolicyResult, GitRefusal } from
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
 import {
   deliveryKey,
+  GitHubReview,
   pullRequestChanges,
   WebhookProfile,
   WebhookSetup,
@@ -167,8 +169,16 @@ import {
   githubClaimKey,
   githubDelivery,
   githubThreadKey,
+  commentPrompt,
+  commentRequestId,
+  GitHubDeliverySchema,
   GitHubThreads,
+  reviewDelivery,
+  reviewHandoff,
+  type GitHubHandoffAnswer,
+  type GitHubPromptAnswer,
   type GitHubSessionClaim,
+  type HandoffDeps,
   type HandoffOwner,
 } from "./github-inbox";
 import {
@@ -224,6 +234,12 @@ import {
   MAX_REVIEW_BODY,
 } from "./github-contracts";
 import { reviewBody, stampAutomaticReview } from "./github-review";
+import {
+  handoffKey,
+  ReviewHandoffs,
+  ReviewVerdictSchema,
+  type ReviewVerdict,
+} from "./review-handoff";
 import {
   ChildRequest,
   ChildMessage,
@@ -2550,6 +2566,41 @@ export class Agent extends DurableObject<Env> {
         Effect.provide(this.slackServices),
       ),
   });
+  /**
+   * The hand-off deps of a GitHub review, in `owner`: every read and write the hand-off makes. Shared
+   * by the delivery task that runs in the object hosting the session and by `githubHandoff`, the RPC
+   * a session in its own object calls, so the two run the same code with the same records.
+   */
+  private readonly githubHandoffDeps: HandoffDeps = {
+    // Only the automation the review was admitted for, while it is enabled: a replacement
+    // made meanwhile ran none of the admission (model, run history), so it doesn't take over.
+    reviewer: (review) =>
+      attempt("github.reviewer", () => this.reviewAutomation()).pipe(
+        Effect.map((automation) =>
+          automation && (review.automation === undefined || review.automation === automation.id)
+            ? { prompt: automation.prompt }
+            : undefined,
+        ),
+      ),
+    head: (review) =>
+      Effect.flatMap(GitHub, (github) => github.pullHead(review.repository, review.number)).pipe(
+        Effect.provide(this.services),
+      ),
+    pull: (review) =>
+      Effect.flatMap(GitHub, (github) => github.pullReview(review.repository, review.number)).pipe(
+        Effect.provide(this.services),
+      ),
+    owner: (review) => this.pullOwner(review.repository, review.number),
+    // A session in its own object has no conversation here: its findings go over
+    // `RemoteSessions.deliver`, which admits one input per request id.
+    remote: (publicId, message) =>
+      this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
+    slackNotice: this.slackNoticeTask,
+    comment: (review, body) =>
+      Effect.flatMap(GitHub, (github) =>
+        github.comment(review.repository, review.number, body),
+      ).pipe(Effect.provide(this.services)),
+  };
   private readonly githubTask = githubDelivery({
     // A review the agent didn't publish is posted from its answer, so it goes through the same
     // claim-stripping: an answer that opens with "Safe to merge" is still never posted as one.
@@ -2565,36 +2616,7 @@ export class Agent extends DurableObject<Env> {
       Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
         Effect.provide(this.services),
       ),
-    handoff: {
-      // Only the automation the review was admitted for, while it is enabled: a replacement
-      // made meanwhile ran none of the admission (model, run history), so it doesn't take over.
-      reviewer: (review) =>
-        attempt("github.reviewer", () => this.reviewAutomation()).pipe(
-          Effect.map((automation) =>
-            automation && (review.automation === undefined || review.automation === automation.id)
-              ? { prompt: automation.prompt }
-              : undefined,
-          ),
-        ),
-      head: (review) =>
-        Effect.flatMap(GitHub, (github) => github.pullHead(review.repository, review.number)).pipe(
-          Effect.provide(this.services),
-        ),
-      pull: (review) =>
-        Effect.flatMap(GitHub, (github) =>
-          github.pullReview(review.repository, review.number),
-        ).pipe(Effect.provide(this.services)),
-      owner: (review) => this.pullOwner(review.repository, review.number),
-      // A session in its own object has no conversation here: its findings go over
-      // `RemoteSessions.deliver`, which admits one input per request id.
-      remote: (publicId, message) =>
-        this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
-      slackNotice: this.slackNoticeTask,
-      comment: (review, body) =>
-        Effect.flatMap(GitHub, (github) =>
-          github.comment(review.repository, review.number, body),
-        ).pipe(Effect.provide(this.services)),
-    },
+    handoff: this.githubHandoffDeps,
   });
   /** One Slack mention or DM, delivered to the chief and answered in its thread (slack-chief.ts). */
   private readonly slackTask = slackDelivery({
@@ -13608,6 +13630,194 @@ export class Agent extends DurableObject<Env> {
         if (stub) await stub.nudgeCi(event).catch(() => undefined);
       }),
     );
+  }
+
+  /**
+   * The prompt a delivery's session submits (`githubPrompt`, in the object hosting the session):
+   * `owner`'s own answer, from `owner`'s own records and nothing the caller says about itself.
+   *
+   * `fromPublicId` is the calling object's own stored identity (`this.callerName()` at the call
+   * site), never tool input. Durable Object RPC names no caller, so the authorization is `owner`'s
+   * record of the thread: `threads[githubThreadKey(event)].publicId` must be exactly that id, and a
+   * call naming any other session is refused before a read of the review automation or GitHub.
+   *
+   * What it answers, in the shapes the object decodes (`readGitHubPromptAnswer`):
+   *
+   * - a comment's prompt (pure, from the delivery), or a review's, built by the same
+   *   `reviewDelivery` the delivery task runs in `owner` today: the review automation's prompt and
+   *   state, the head, the pull request's context and the PR's last review;
+   * - `skip` when reviews were turned off meanwhile or the head moved on (main's own decision);
+   * - `notYet` while the previous review of the pull request is still live. That is the join main
+   *   makes by waiting on the previous review's task; here `owner` reads its own record of that task
+   *   (`threads[key].after`, written for a review whose predecessor runs here) and answers "not yet"
+   *   until it ends, fails or is cancelled. The object retries with its own backoff;
+   * - `error` for a caller that is not this thread's session, or an `owner` that cannot decide now
+   *   (the object treats that as "not yet" and asks again).
+   */
+  async githubPrompt(fromPublicId: string, event: GitHubDelivery): Promise<GitHubPromptAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (from === undefined || !(await this.ownsGitHubThread(from, delivery)))
+      return { error: `${fromPublicId} is not the session of this GitHub thread.` };
+
+    if (!("kind" in delivery))
+      return { content: commentPrompt(delivery), requestId: commentRequestId(delivery) };
+
+    const review = delivery;
+
+    // The join: "not yet" while the previous review of this pull request is live in `owner`.
+    const previous = await this.previousReviewTask(review);
+
+    if (previous !== undefined && (await this.taskLive(previous))) return { notYet: true };
+
+    return await Effect.runPromise(
+      reviewDelivery(
+        {
+          reviewer: this.githubHandoffDeps.reviewer,
+          head: this.githubHandoffDeps.head,
+          pull: this.githubHandoffDeps.pull,
+          // The session pins its own checkout, so this only reads the PR's last review here.
+          pin: () =>
+            Effect.promise(async () => {
+              const state = await this.harness.snapshot(ReviewHandoffs, BACKGROUND_CONTEXT);
+
+              return state?.pulls[handoffKey(review.repository, review.number)]?.lastReview;
+            }),
+        },
+        review,
+      ).pipe(
+        // A GitHub read that failed is not a decision: the object asks again rather than skipping.
+        Effect.catchTag("OperationError", (error) =>
+          Effect.logWarning({
+            event: "github_prompt_unavailable",
+            pull: `${review.repository}#${review.number}`,
+            error: exceptionDetails(error),
+          }).pipe(Effect.as({ notYet: true as const })),
+        ),
+      ),
+    );
+  }
+
+  /**
+   * Run one posted review's hand-off, for a session in an object of its own (`githubHandoff`): the
+   * body the delivery task runs in the object hosting the session, unchanged, in `owner`.
+   *
+   * The caller's identity is checked exactly as `githubPrompt`'s: `threads[key].publicId` must name
+   * the calling object, so a review's findings can only ever be handed to the session that owns its
+   * thread. The hand-off's own retries of a failed remote delivery run here, as they do in the task
+   * (a few seconds at most across four attempts); everything it writes is `owner`'s — the
+   * `ReviewHandoffs` record, the message to the session, the PR comments — and no token or secret
+   * leaves `owner` for the object.
+   *
+   * It answers `{ ok: false, error }` when the call could not run at all — an unauthorised caller, a
+   * review this build cannot read, a thrown read — and the object's task then retries the whole call,
+   * keyed on the same review and verdict: `ReviewHandoffs` records the round it reached, so a repeated
+   * call converges instead of posting twice.
+   */
+  async githubHandoff(
+    fromPublicId: string,
+    event: GitHubDelivery,
+    verdict: ReviewVerdict,
+  ): Promise<GitHubHandoffAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+    const decided = Option.getOrUndefined(Schema.decodeUnknownOption(ReviewVerdictSchema)(verdict));
+
+    if (delivery === undefined || !("kind" in delivery) || decided === undefined)
+      return { ok: false, error: "A GitHub review and its verdict are needed for a hand-off." };
+
+    if (from === undefined || !(await this.ownsGitHubThread(from, delivery)))
+      return { ok: false, error: `${fromPublicId} is not the session of this GitHub thread.` };
+
+    try {
+      await Effect.runPromise(
+        reviewHandoff(
+          {
+            input: delivery,
+            state: { checkpoint: { phase: "handoff", text: "", verdict: decided } },
+          },
+          {
+            commit: (work) => this.harness.commit(work, BACKGROUND_CONTEXT).then(() => undefined),
+            conversation: async (id) =>
+              Option.getOrUndefined(await Effect.runPromise(this.conversation(String(id)))),
+            // Main's own retry of a failed remote delivery, as the task makes it.
+            sleepUntil: (until) =>
+              until <= Date.now()
+                ? Promise.resolve()
+                : new Promise<void>((resolve) => setTimeout(resolve, until - Date.now())),
+            now: () => Date.now(),
+          },
+          BACKGROUND_CONTEXT,
+          this.githubHandoffDeps,
+        ),
+      );
+
+      return { ok: true };
+    } catch (error) {
+      console.warn("github_handoff_failed", {
+        event: "github_handoff_failed",
+        ...exceptionDetails(error),
+      });
+
+      return { ok: false, error: "The hand-off could not run in owner." };
+    }
+  }
+
+  /**
+   * Whether `owner`'s own thread record names `publicId` as the session of `event`'s thread: the one
+   * authorization both `githubPrompt` and `githubHandoff` make, and the reason neither takes the
+   * caller's word for who it is.
+   */
+  private async ownsGitHubThread(publicId: PublicSessionId, event: GitHubDelivery) {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    return threads?.threads[githubThreadKey(event)]?.publicId === publicId;
+  }
+
+  /**
+   * The task `owner` recorded for the previous review of this pull request, which this review waits
+   * for: the thread's `after`, written when the previous head's review was admitted. Absent for a
+   * pull request's first review, and for a predecessor whose session lives in an object (its task is
+   * that object's, and this record names none: the two reviews of one pull request that overlap are
+   * ordered by the same record only while a predecessor runs here).
+   */
+  private async previousReviewTask(review: typeof GitHubReview.Type) {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    return threads?.threads[githubThreadKey(review)]?.after;
+  }
+
+  /**
+   * Whether one of `owner`'s own tasks is still live: pending, running, waiting, sleeping or
+   * completing. A task this build never wrote (an id from another object, or a record pruned long
+   * after it finished) reads as finished, so a review never waits on a task that cannot end.
+   */
+  private async taskLive(taskId: TaskId) {
+    try {
+      const record = await this.harness.commit(
+        async (tx) => (await tx.task(taskId)) ?? undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      const status = record?.state.status;
+
+      return (
+        status === "pending" ||
+        status === "running" ||
+        status === "waiting" ||
+        status === "sleeping" ||
+        status === "completing"
+      );
+    } catch {
+      return false;
+    }
   }
 
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
