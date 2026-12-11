@@ -828,15 +828,17 @@ export type CoordinationDeps = {
    * permission ever rests on a session object's own `reachesAll` — which reads every adopted
    * conversation as web-started. Undefined leaves `reach`'s refusal, and so does an `{ error }`.
    *
-   * `readOnly` is the caller's own workspace, read where it lives: it can only narrow, and `owner`
-   * applies it as the veto `reach` has after the two family edges, never before them (`statusInHomedObject`) — a
-   * read-only worker still reads its own parent, as main lets it.
+   * `readOnly` is the caller's own workspace, as a thunk: it lives in this object, so only this
+   * object can read it, and it is asked only where main's veto would be — after the two family
+   * edges, never before them. `owner` reads no workspace of its own: its widest leg
+   * (`reachesEverySession`) already answers the same question from the same document, so it asks
+   * the thunk not at all and a miss under a deployment that hosts nothing costs the reads it did.
    */
   statusElsewhere?: (
     caller: ConversationId,
     id: string,
     lines: number,
-    readOnly: boolean,
+    readOnly: () => Promise<boolean>,
   ) => Promise<RemoteStatus | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
@@ -2351,10 +2353,10 @@ export class Coordination {
    *
    * The in-memory shape gate comes first: it is the one `homed` asks for a message, so an id that
    * cannot name a session in an object of its own costs no read and no RPC — which is what a
-   * deployment that hosts nothing sees. The caller's own read-only workspace goes with the question
-   * (it lives in this object, whichever role it is) so the rung that keeps the records can apply
-   * main's veto after the family edges. A rung that fails is a refusal in this object's words, never
-   * a failed call.
+   * deployment that hosts nothing sees. The caller's read-only workspace travels as a thunk, so it
+   * is read only where the rung that keeps the records would use it: a `reach`-shaped miss asks
+   * nothing of it, and the deployed path is the bytes it always was. A rung that fails is a refusal
+   * in this object's words, never a failed call.
    */
   private async statusElsewhere(
     caller: ConversationId,
@@ -2367,11 +2369,9 @@ export class Coordination {
     if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
 
     try {
-      const readOnly = isReadOnly(
-        await this.harness.snapshot(ConversationWorkspace, caller, context),
+      return await elsewhere(caller, id, lines, async () =>
+        isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)),
       );
-
-      return await elsewhere(caller, id, lines, readOnly);
     } catch {
       return undefined;
     }

@@ -10,7 +10,7 @@ import { mintObjectSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { GitHubThreads } from "../src/github-inbox";
-import { Children } from "../src/coordination";
+import { Children, SessionIndex } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
 import { Agent } from "../src/agent";
 
@@ -596,6 +596,47 @@ it("stops its own child in its own object idempotently, and nothing it did not s
   );
 }, 180_000);
 
+it("refuses a session in its own object its own id, whatever started it", async () => {
+  // Main's `reach` never answers a caller its own id: the widest leg requires the target and the
+  // caller to differ, so itself falls through to the refusal — for a web-started session, for one
+  // whose root is a GitHub thread, and for a read-only worker alike.
+  const web = await webSessionInObject();
+
+  expect(await statusIn(sessionObjectNameOf(web), await adoptedConversation(web), web)).toEqual({
+    ok: false,
+    error: notReachable(web),
+  });
+
+  const rooted = await webSessionInOwner({ repository: "octo/app" });
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const threads = await tx.doc(GitHubThreads);
+
+      threads.threads["octo/app#3"] = { id: rooted.conversation, events: {} };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const github = await workerInObject(rooted.publicId);
+
+  expect(
+    await statusIn(sessionObjectNameOf(github), await adoptedConversation(github), github),
+  ).toEqual({ ok: false, error: notReachable(github) });
+
+  const writable = await webSessionInOwner({ repository: "octo/app" });
+  const readonly = await workerInObject(writable.publicId, { mode: "ask" });
+  const conversation = await adoptedConversation(readonly);
+
+  expect(
+    await runInDurableObject(object(readonly), (agent) => agent["isReadOnly"](conversation)),
+  ).toBe(true);
+
+  expect(await statusIn(sessionObjectNameOf(readonly), conversation, readonly)).toEqual({
+    ok: false,
+    error: notReachable(readonly),
+  });
+}, 180_000);
+
 it("fails closed on an unknown id, a mismatched record and a create that never finished", async () => {
   const sender = await webSessionInOwner();
   const unknownId = mintObjectSessionId();
@@ -687,6 +728,13 @@ it("adds no read and no call on any path when nothing is homed", async () => {
   const asked = vi.spyOn(Agent.prototype, "statusFrom");
   const spies = await countStorage();
 
+  // The documents the harness reads are watched too: the read-only veto is a workspace document
+  // read, which the key-value spies above cannot see, so this is what fails if it comes back on
+  // this path.
+  const documents = await runInDurableObject(owner(), (agent) =>
+    vi.spyOn(agent["harness"], "snapshot"),
+  );
+
   expect(await statusIn("owner", sender.conversation, target)).toEqual({
     ok: false,
     error: unknownSession(target),
@@ -694,7 +742,8 @@ it("adds no read and no call on any path when nothing is homed", async () => {
   expect(await cancelIn("owner", sender.conversation, target)).toBe(cannotCancel(target));
 
   // A miss cost the alias and the recorded parent before this change, and costs the same now: the
-  // in-memory gate answers before the home is ever read, and no RPC is made either.
+  // in-memory gate answers before the home is ever read, no workspace document is read for the
+  // read-only veto, and no RPC is made either.
   expect(spies.get.mock.calls.map(getKeys)).toEqual([
     [`session:${target}`],
     [`child-parent:${target}`],
@@ -702,6 +751,10 @@ it("adds no read and no call on any path when nothing is homed", async () => {
     [`child-parent:${target}`],
   ]);
   expect(counted(spies)).toEqual({ get: 4, put: 0, list: 0, delete: 0 });
+  // The spy really saw these calls' documents (`reach` reads the session index), so the assertion
+  // below is about the veto and not about a spy that recorded nothing.
+  expect(documents.mock.calls.map((call) => call[0])).toContain(SessionIndex);
+  expect(documents.mock.calls.map((call) => call[0])).not.toContain(ConversationWorkspace);
   expect(asked).not.toHaveBeenCalled();
 
   // The same inside a session object, for an id that cannot name one of its own: no RPC to `owner`

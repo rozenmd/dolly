@@ -5001,9 +5001,12 @@ export class Agent extends DurableObject<Env> {
     caller: ConversationId,
     id: string,
     lines: number,
-    readOnly: boolean,
+    readOnly: () => Promise<boolean>,
   ): Promise<RemoteStatus | { error: string } | undefined> {
     if (this.role === "owner") {
+      // No flag is passed: the caller is a conversation here, and the widest leg
+      // (`reachesEverySession`) already reads that very workspace, so asking the thunk would be a
+      // second document read for an answer this object can produce itself. A miss costs none of it.
       const answer = await this.statusInHomedObject(
         id,
         {
@@ -5013,7 +5016,7 @@ export class Agent extends DurableObject<Env> {
           mayReachAll: () => this.reachesEverySession(caller),
         },
         lines,
-        { readOnly },
+        {},
       );
 
       return "error" in answer ? answer : answer.status;
@@ -5022,9 +5025,15 @@ export class Agent extends DurableObject<Env> {
     try {
       // The caller's own read-only flag travels with the question, never in place of `owner`'s
       // authorisation: `owner` applies it as main's veto — after the two family edges, before the
-      // widest one — so a read-only worker still reads its own parent, as main lets it.
+      // widest one — so a read-only worker still reads its own parent, as main lets it. It is read
+      // here, once, and only for an id that could name a session in an object of its own.
       const answer = readStatusFromAnswer(
-        await this.env.AGENT.getByName("owner").statusFrom(this.callerName(), id, lines, readOnly),
+        await this.env.AGENT.getByName("owner").statusFrom(
+          this.callerName(),
+          id,
+          lines,
+          await readOnly(),
+        ),
       );
 
       if (answer === undefined) return undefined;
@@ -5235,6 +5244,11 @@ export class Agent extends DurableObject<Env> {
     if (to === undefined || !this.homedRecorded() || !isHomedId(toId))
       return { error: unknownSession(toId) };
 
+    // A session naming itself is not a reach main allows: `reach`'s widest leg requires the target
+    // and the caller to differ, so itself fell through to its refusal — whatever started it and
+    // whatever its workspace is. Decided here, before the target is read at all.
+    if (to === actor.id) return { error: unreachableSession(toId) };
+
     const records = await this.ctx.storage.get<string>([
       homeKey(to),
       remoteParentKey(to),
@@ -5253,7 +5267,7 @@ export class Agent extends DurableObject<Env> {
       records.get(remoteParentKey(to)) === actor.id ||
       records.get(remoteParentKey(actor.id)) === to;
 
-    if (actor.id !== to && !family && (options.readOnly === true || !(await actor.mayReachAll())))
+    if (!family && (options.readOnly === true || !(await actor.mayReachAll())))
       return { error: unreachableSession(toId) };
 
     try {
