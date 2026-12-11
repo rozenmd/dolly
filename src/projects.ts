@@ -14,10 +14,20 @@ import type { Env } from "./env";
  *   already have an answer.
  * - `project-<CODE>` holds that project's issues, epics, comments, linked pull requests, its
  *   number sequence and its own request log. A code is 3 to 6 letters A-Z and is also the object's
- *   name, so the name is the identity: a code passed to a call never decides which project answers.
+ *   name when the project is created, so the name is the identity: a code passed to a call never
+ *   decides which project answers.
  *
  * Each object's name decides its role once, in the constructor. Any other name, and any method the
  * object's role does not serve, is refused before storage is touched.
+ *
+ * A project's CODE can be renamed, but its object's name never moves: the directory keeps the
+ * current code on its `project` row and every retired code in `code_alias`, both pointing at the
+ * object that holds the data (`object_name`, null meaning `project-<code>`). Numbers, comments and
+ * linked pull requests hang off the object, so a rename changes the visible id (`ACME-12` becomes
+ * `ZENO-12`) and nothing else; the old id resolves through the alias. A project object answers
+ * under the current code its own `meta` records (`setCode`), falling back to the code its name gave
+ * it, and always accepts that name's code too. The directory is the only authority on which code
+ * names which object, and the sync call only changes what the object displays.
  *
  * This class is INERT in this deploy: no HTTP route, agent tool or web view calls it, and nothing
  * in `owner` reads or writes it. The first caller arrives in a later change, behind a setting.
@@ -25,9 +35,14 @@ import type { Env } from "./env";
  * Adding a Durable Object class cannot be rolled back on Cloudflare: an object's storage outlives
  * the Worker version that created it. So the class name (`Projects`), the binding (`PROJECTS`) and
  * the meaning of every table and column below are fixed for good; a later `schema_version` may only
- * ADD tables and columns, never rename or repurpose one. Every answer is plain JSON-safe data and
- * later fields are added as optional ones, so objects and Workers running different versions during
- * a deploy still understand each other.
+ * ADD tables and columns, never rename or repurpose one. Version 2 adds the directory's
+ * `project.object_name` column and its `code_alias` table and nothing else: `init` applies both to
+ * an object created at version 1 in the same transaction that creates any missing table, so an
+ * object written by the Worker version before this one is upgraded in place the first time this
+ * code touches it. Every answer is plain JSON-safe data and later fields are added as optional
+ * ones, so objects and Workers running different versions during a deploy still understand each
+ * other: a version 1 Worker reading a version 2 object records that version (its `describe` answer
+ * says 2) and keeps using the tables and columns it knows.
  */
 
 const DIRECTORY = "projects";
@@ -45,25 +60,89 @@ const CODE_INPUT = /^[A-Za-z]{3,6}$/;
 const CODE = /^[A-Z]{3,6}$/;
 
 /** Codes the tracker will not hand out: they read as commands, not as names. */
-const RESERVED: ReadonlySet<string> = new Set(["ALL", "NEW", "API"]);
+const RESERVED: ReadonlySet<string> = new Set(["ALL", "NEW", "API", "GEN"]);
 
-/** The schema this code creates. Later versions may only add tables and columns. */
-const SCHEMA_VERSION = 1;
+/** The general project's code: for sessions outside any orchestrator and the chief's own items. */
+const GENERAL_CODE = "GEN";
+
+const GENERAL_TITLE = "General";
+
+/**
+ * The schema this code creates. Version 2 added the directory's `project.object_name` column and
+ * its `code_alias` table; version 1 objects are upgraded in place (see `init`), and nothing a
+ * version 1 Worker wrote is renamed, repurposed or dropped.
+ */
+const SCHEMA_VERSION = 2;
 
 const VERSION_KEY = "schema_version";
 
-/** The `request.kind` a directory request row was written for (idempotency; see createProject). */
+/** A project object's `meta` key holding the code it currently answers under. */
+const CODE_KEY = "code";
+
+/** The `seq` row issues and epics share, so one number names exactly one of them. */
+const ITEM_SEQUENCE = "item";
+
+/** The `request.kind` a request row was written for (idempotency; see createProject). */
 const CREATE_PROJECT = "create-project";
+const ENSURE_GENERAL = "ensure-general";
+const UPDATE_PROJECT = "update-project";
+const ARCHIVE_PROJECT = "archive-project";
+const UNARCHIVE_PROJECT = "unarchive-project";
+const RENAME_PROJECT = "rename-project";
+const CREATE_ISSUE = "create-issue";
+const UPDATE_ISSUE = "update-issue";
+const ADD_COMMENT = "add-comment";
+const SET_CODE = "set-code";
 
 const TITLE_MAX = 200;
-const DESCRIPTION_MAX = 4_000;
+const PROJECT_DESCRIPTION_MAX = 4_000;
+
+/** An issue's description and a comment's body: long enough for a report, short enough to read. */
+const BODY_MAX = 20_000;
+
 const SESSION_MAX = 128;
+
+/** A page of issues or of a thread's comments: this many unless the caller asks for fewer. */
+const DEFAULT_LIMIT = 20;
+
+/** The largest page a caller can get: a bigger `limit` is clamped, never refused. */
+const LIMIT_MAX = 100;
 
 const NAME_RULE =
   "Expected the object name `projects` (the directory) or `project-<CODE>` with a code of 3 to 6 letters A-Z";
 
 const CREATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }, with well-formed text";
+
+const ENSURE_GENERAL_RULE =
+  "Expected { ownerSession?: string, requestId: UUID }, with well-formed text";
+
+const UPDATE_PROJECT_RULE =
+  "Expected { code: 3 to 6 letters A-Z, title?: 1 to 200 characters, description?: string or null (null clears it), requestId: UUID }, with well-formed text";
+
+const ARCHIVE_PROJECT_RULE = "Expected { code: 3 to 6 letters A-Z, requestId: UUID }";
+
+const RENAME_PROJECT_RULE =
+  "Expected { code: 3 to 6 letters A-Z, newCode: 3 to 6 letters A-Z, requestId: UUID }";
+
+const RESOLVE_RULE = "Expected { code: 3 to 6 letters A-Z }";
+
+const CREATE_ISSUE_RULE =
+  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, epicNumber?: positive integer, requestId: UUID }, with well-formed text";
+
+const GET_ISSUE_RULE =
+  "Expected { number: positive integer, after?: positive integer (a comment id), limit?: positive integer (capped at 100) }";
+
+const LIST_ISSUES_RULE =
+  "Expected { status?: `needs you` | `in review` | `done`, after?: { updatedAt, number } (the previous page's nextAfter), limit?: positive integer (capped at 100) }";
+
+const UPDATE_ISSUE_RULE =
+  "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
+
+const ADD_COMMENT_RULE =
+  "Expected { itemKind: `issue`, itemNumber: positive integer, body: 1 to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
+
+const SET_CODE_RULE = "Expected { code: 3 to 6 letters A-Z, requestId: UUID }";
 
 const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
 
@@ -91,8 +170,24 @@ function instant(now: number) {
 
 const Title = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(TITLE_MAX), WellFormed);
 
-const Description = Schema.String.check(Schema.isMaxLength(DESCRIPTION_MAX), WellFormed);
+/** A project's description, as step 1 capped it. */
+const Description = Schema.String.check(Schema.isMaxLength(PROJECT_DESCRIPTION_MAX), WellFormed);
 
+/** An issue's description: may be empty, and is not trimmed. */
+const Body = Schema.String.check(Schema.isMaxLength(BODY_MAX), WellFormed);
+
+/** A comment's body: the same bound, and it must say something. */
+const CommentBody = Schema.Trim.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(BODY_MAX),
+  WellFormed,
+);
+
+/**
+ * The opaque id a write is attributed to: a session's public id, or `owner` for the person using
+ * the web app. This class never authenticates it; the caller's layer does, and the tracker only
+ * records what it was told.
+ */
 const SessionName = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(SESSION_MAX),
@@ -101,15 +196,129 @@ const SessionName = Schema.String.check(
 
 const Code = Schema.String.check(Schema.isPattern(CODE_INPUT));
 
+const RequestId = Schema.String.check(Schema.isUUID());
+
+const IssueNumber = Schema.Int.check(Schema.isGreaterThan(0));
+
+/** A page size: one or more; a value past the maximum is clamped when it is used. */
+const PageLimit = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+
+const CommentId = Schema.Int.check(Schema.isGreaterThan(0));
+
+const IssueStatus = Schema.Literals(["needs you", "in review", "done"]);
+
+export type IssueStatus = typeof IssueStatus.Type;
+
+const IssueCursor = Schema.Struct({
+  updatedAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  number: IssueNumber,
+});
+
+export type IssueCursor = typeof IssueCursor.Type;
+
 const CreateProject = Schema.Struct({
   code: Code,
   title: Title,
   description: Schema.optional(Description),
   ownerSession: Schema.optional(SessionName),
-  requestId: Schema.String.check(Schema.isUUID()),
+  requestId: RequestId,
 });
 
+const EnsureGeneralProject = Schema.Struct({
+  ownerSession: Schema.optional(SessionName),
+  requestId: RequestId,
+});
+
+const UpdateProject = Schema.Struct({
+  code: Code,
+  title: Schema.optional(Title),
+  description: Schema.optional(Schema.NullOr(Description)),
+  requestId: RequestId,
+});
+
+const ArchiveProject = Schema.Struct({ code: Code, requestId: RequestId });
+
+const RenameProjectCode = Schema.Struct({
+  code: Code,
+  newCode: Code,
+  requestId: RequestId,
+});
+
+const Resolve = Schema.Struct({ code: Code });
+
+const ListProjects = Schema.Struct({ includeArchived: Schema.optional(Schema.Boolean) });
+
 const Describe = Schema.Struct({ code: Schema.optional(Code) });
+
+const SetCode = Schema.Struct({ code: Code, requestId: RequestId });
+
+const CreateIssue = Schema.Struct({
+  title: Title,
+  description: Schema.optional(Schema.NullOr(Body)),
+  status: Schema.optional(IssueStatus),
+  author: SessionName,
+  authorTitle: Schema.optional(Title),
+  epicNumber: Schema.optional(IssueNumber),
+  requestId: RequestId,
+});
+
+const GetIssue = Schema.Struct({
+  number: IssueNumber,
+  after: Schema.optional(CommentId),
+  limit: Schema.optional(PageLimit),
+});
+
+const ListIssues = Schema.Struct({
+  status: Schema.optional(IssueStatus),
+  after: Schema.optional(IssueCursor),
+  limit: Schema.optional(PageLimit),
+});
+
+const UpdateIssue = Schema.Struct({
+  number: IssueNumber,
+  title: Schema.optional(Title),
+  description: Schema.optional(Schema.NullOr(Body)),
+  status: Schema.optional(IssueStatus),
+  by: SessionName,
+  byTitle: Schema.optional(Title),
+  comment: Schema.optional(CommentBody),
+  requestId: RequestId,
+});
+
+const AddComment = Schema.Struct({
+  itemKind: Schema.Literals(["issue", "epic"]),
+  itemNumber: IssueNumber,
+  body: CommentBody,
+  author: SessionName,
+  authorTitle: Schema.optional(Title),
+  requestId: RequestId,
+});
+
+/** A body as it arrived, before any schema has had a say in it: fields a caller may omit. */
+interface SentBody {
+  readonly [field: string]: FieldValue;
+}
+
+/** A value an RPC body can carry for one field: what a caller can send whatever the schema says. */
+type FieldValue = string | number | boolean | null | undefined | SentBody;
+
+/**
+ * Which of a call's fields fail their own schema: names only, never a value. A caller can send
+ * anything over RPC, including nothing at all (`null`), so a missing body names every required
+ * field instead of failing on the body itself.
+ */
+function failedFields(
+  fields: Record<string, Schema.ConstraintDecoder<unknown>>,
+  sent: SentBody | null | undefined,
+): string {
+  const body: SentBody = sent ?? {};
+
+  const failed = Object.entries(fields)
+    .filter(([name, field]) => Option.isNone(Schema.decodeUnknownOption(field)(body[name])))
+    .map(([name]) => name);
+
+  return failed.length > 0 ? failed.join(", ") : "unknown";
+}
 
 /**
  * One project as it is answered and stored. A stored answer is read back permissively — plain text
@@ -124,11 +333,66 @@ const StoredProject = Schema.Struct({
   ownerSession: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
   archivedAt: Schema.NullOr(Schema.Finite),
+  /** Absent from an answer recorded by version 1, which had no renames: it then meant `project-<code>`. */
+  objectName: Schema.optional(Schema.String),
 });
 
-const StoredAnswer = Schema.Struct({ project: StoredProject });
+const StoredProjectAnswer = Schema.Struct({ project: StoredProject });
 
-export type ProjectRecord = typeof StoredProject.Type;
+/**
+ * An issue as it is answered and stored. The status is the one union the table's CHECK enforces,
+ * so a stored answer cannot hold a fourth value; everything else is as permissive as a project.
+ */
+const StoredIssue = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  epicNumber: Schema.NullOr(Schema.Finite),
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  status: IssueStatus,
+  statusBy: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  doneAt: Schema.NullOr(Schema.Finite),
+});
+
+const StoredIssueAnswer = Schema.Struct({ issue: StoredIssue });
+
+const StoredComment = Schema.Struct({
+  id: Schema.Finite,
+  itemKind: Schema.Literals(["issue", "epic"]),
+  itemNumber: Schema.Finite,
+  body: Schema.String,
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+});
+
+const StoredUpdateAnswer = Schema.Struct({
+  issue: StoredIssue,
+  comment: Schema.NullOr(StoredComment),
+});
+
+const StoredCommentAnswer = Schema.Struct({ comment: StoredComment });
+
+const StoredCodeAnswer = Schema.Struct({ code: Schema.String });
+
+export type ProjectRecord = {
+  readonly code: string;
+  readonly title: string;
+  readonly description: string | null;
+  readonly ownerSession: string | null;
+  readonly createdAt: number;
+  readonly archivedAt: number | null;
+  /**
+   * The object that holds this project's data: `project-<code>` until a code rename fixes it, and
+   * the original code's object after that. A caller resolves a code here rather than deriving it.
+   */
+  readonly objectName: string;
+};
 
 export type ProjectCounts = {
   needsYou: number;
@@ -142,6 +406,53 @@ export type DescribeAnswer = {
   readonly schemaVersion: number;
   readonly counts: ProjectCounts;
 };
+
+export type ProjectAnswer = { readonly project: ProjectRecord };
+
+export type ResolveAnswer = { readonly code: string; readonly objectName: string };
+
+export type CodeAnswer = { readonly code: string };
+
+export type IssueRecord = typeof StoredIssue.Type;
+
+export type CommentRecord = typeof StoredComment.Type;
+
+/** A pull request linked to an issue, as the last read of it left it. Linking is a later step. */
+export type LinkedPullRecord = {
+  readonly repository: string;
+  readonly number: number;
+  readonly url: string | null;
+  readonly state: string | null;
+  readonly title: string | null;
+  readonly checkedAt: number | null;
+};
+
+export type IssueAnswer = { readonly issue: IssueRecord };
+
+export type IssueThreadAnswer = {
+  readonly issue: IssueRecord;
+  readonly comments: CommentRecord[];
+  readonly pulls: LinkedPullRecord[];
+  /** The comment id to pass as `after` for the next page, or null when this is the last one. */
+  readonly nextAfter: number | null;
+};
+
+export type IssueListAnswer = {
+  readonly issues: IssueRecord[];
+  readonly counts: ProjectCounts;
+  /** The cursor to pass as `after` for the next page, or null when this is the last one. */
+  readonly nextAfter: IssueCursor | null;
+};
+
+export type IssueUpdateAnswer = {
+  readonly issue: IssueRecord;
+  readonly comment: CommentRecord | null;
+};
+
+export type CommentAnswer = { readonly comment: CommentRecord };
+
+/** Every shape a write records as the answer its request id got. */
+type StoredResponse = ProjectAnswer | IssueAnswer | IssueUpdateAnswer | CommentAnswer | CodeAnswer;
 
 type Role = { readonly kind: "directory" } | { readonly kind: "project"; readonly code: string };
 
@@ -169,24 +480,9 @@ export function projectObjectName(code: string): string {
   return `${PROJECT_PREFIX}${upper}`;
 }
 
-/** Which fields of a create call fail their own schema: names only, never a value. */
-function failedFields(value: Partial<typeof CreateProject.Encoded>) {
-  // A caller can send anything over RPC, including nothing at all: the fields are then all that is
-  // left to name, and reading them off a non-object must not be the error the caller sees.
-  const { code, title, description, ownerSession, requestId } = CreateProject.fields;
-  const sent = value ?? {};
-
-  const failed = [
-    Option.isNone(Schema.decodeUnknownOption(code)(sent.code)) ? "code" : "",
-    Option.isNone(Schema.decodeUnknownOption(title)(sent.title)) ? "title" : "",
-    Option.isNone(Schema.decodeUnknownOption(description)(sent.description)) ? "description" : "",
-    Option.isNone(Schema.decodeUnknownOption(ownerSession)(sent.ownerSession))
-      ? "ownerSession"
-      : "",
-    Option.isNone(Schema.decodeUnknownOption(requestId)(sent.requestId)) ? "requestId" : "",
-  ].filter((name) => name !== "");
-
-  return failed.length > 0 ? failed.join(", ") : "unknown";
+/** The object name a stored (or absent) `object_name` means: a rename records it for good. */
+function objectNameOf(code: string, recorded: string | null): string {
+  return recorded ?? `${PROJECT_PREFIX}${code}`;
 }
 
 /** A row of the directory's `project` table, as SQLite returns it. */
@@ -197,7 +493,11 @@ type ProjectRow = {
   owner_session: string | null;
   created_at: number;
   archived_at: number | null;
+  object_name: string | null;
 };
+
+const PROJECT_COLUMNS =
+  "code, title, description, owner_session, created_at, archived_at, object_name";
 
 function projectRecord(row: ProjectRow): ProjectRecord {
   return {
@@ -207,7 +507,247 @@ function projectRecord(row: ProjectRow): ProjectRecord {
     ownerSession: row.owner_session,
     createdAt: row.created_at,
     archivedAt: row.archived_at,
+    objectName: objectNameOf(row.code, row.object_name),
   };
+}
+
+/** A stored answer from version 1 has no `objectName`; it meant the object its code names. */
+function storedProjectAnswer(stored: typeof StoredProjectAnswer.Type): ProjectAnswer {
+  const { project } = stored;
+
+  return {
+    project: {
+      code: project.code,
+      title: project.title,
+      description: project.description,
+      ownerSession: project.ownerSession,
+      createdAt: project.createdAt,
+      archivedAt: project.archivedAt,
+      objectName: objectNameOf(project.code, project.objectName ?? null),
+    },
+  };
+}
+
+/**
+ * The project a current code names, or the one a retired code still resolves to. The directory is
+ * the only place a code becomes an object: an alias row names the object that held the data.
+ */
+function findProject(sql: SqlStorage, code: string): ProjectRow | undefined {
+  const current = sql
+    .exec<ProjectRow>(`SELECT ${PROJECT_COLUMNS} FROM project WHERE code = ?`, code)
+    .toArray()[0];
+
+  if (current !== undefined) return current;
+
+  return sql
+    .exec<ProjectRow>(
+      `SELECT p.code, p.title, p.description, p.owner_session, p.created_at, p.archived_at,
+              p.object_name
+       FROM code_alias a
+       JOIN project p ON COALESCE(p.object_name, ? || p.code) = a.project_object
+       WHERE a.code = ?`,
+      PROJECT_PREFIX,
+      code,
+    )
+    .toArray()[0];
+}
+
+/** The value a partial update keeps when it names none; `null` is a value, and clears it. */
+function kept<T>(next: T | undefined, current: T): T {
+  return next === undefined ? current : next;
+}
+
+function projectNotFound(code: string) {
+  return new Error(`Project \`${code}\` was not found`);
+}
+
+/**
+ * The one "not found" every issue method answers with. A caller that reaches a project object
+ * directly gets the same refusal as one that resolved a code first, so "does this issue exist" has
+ * one answer whichever call asks it.
+ */
+function issueNotFound(code: string, number: number) {
+  return new Error(`Issue \`${code}-${number}\` was not found`);
+}
+
+function epicNotFound(code: string, number: number) {
+  return new Error(`Epic \`${code}-${number}\` was not found`);
+}
+
+/** One issue row as SQLite returns it; `status` is the table's CHECK union. */
+type IssueRow = {
+  number: number;
+  epic_number: number | null;
+  title: string;
+  description: string | null;
+  status: IssueStatus;
+  status_by: string | null;
+  author: string;
+  author_title: string | null;
+  created_at: number;
+  updated_at: number;
+  done_at: number | null;
+};
+
+type CommentRow = {
+  id: number;
+  item_kind: "issue" | "epic";
+  item_number: number;
+  body: string;
+  author: string;
+  author_title: string | null;
+  created_at: number;
+};
+
+type PullRow = {
+  repository: string;
+  number: number;
+  url: string | null;
+  state: string | null;
+  title: string | null;
+  checked_at: number | null;
+};
+
+const ISSUE_COLUMNS =
+  "number, epic_number, title, description, status, status_by, author, author_title, created_at, updated_at, done_at";
+
+const COMMENT_COLUMNS = "id, item_kind, item_number, body, author, author_title, created_at";
+
+function issueRecord(row: IssueRow, code: string): IssueRecord {
+  return {
+    number: row.number,
+    code,
+    key: `${code}-${row.number}`,
+    epicNumber: row.epic_number,
+    title: row.title,
+    description: row.description,
+    status: row.status,
+    statusBy: row.status_by,
+    author: row.author,
+    authorTitle: row.author_title,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    doneAt: row.done_at,
+  };
+}
+
+function commentRecord(row: CommentRow): CommentRecord {
+  return {
+    id: row.id,
+    itemKind: row.item_kind,
+    itemNumber: row.item_number,
+    body: row.body,
+    author: row.author,
+    authorTitle: row.author_title,
+    createdAt: row.created_at,
+  };
+}
+
+function pullRecord(row: PullRow): LinkedPullRecord {
+  return {
+    repository: row.repository,
+    number: row.number,
+    url: row.url,
+    state: row.state,
+    title: row.title,
+    checkedAt: row.checked_at,
+  };
+}
+
+/** The counts a project's header shows: one per status, plus how many epics it has. */
+function statusCounts(sql: SqlStorage): ProjectCounts {
+  const counts: ProjectCounts = { needsYou: 0, inReview: 0, done: 0, epics: 0 };
+
+  for (const row of sql
+    .exec<{ status: string; count: number }>(
+      "SELECT status, COUNT(*) AS count FROM issue GROUP BY status",
+    )
+    .toArray()) {
+    if (row.status === "needs you") counts.needsYou = row.count;
+    else if (row.status === "in review") counts.inReview = row.count;
+    else if (row.status === "done") counts.done = row.count;
+  }
+
+  counts.epics =
+    sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM epic").toArray()[0]?.count ?? 0;
+
+  return counts;
+}
+
+/** The code a project object answers under: the one the directory last set, else its name's. */
+function currentCode(sql: SqlStorage, nameCode: string): string {
+  const stored = sql
+    .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", CODE_KEY)
+    .toArray()[0]?.value;
+
+  const upper = stored?.toUpperCase();
+
+  return upper !== undefined && CODE.test(upper) ? upper : nameCode;
+}
+
+/** The next number in the sequence issues and epics share, claimed inside the caller's transaction. */
+function nextNumber(sql: SqlStorage): number {
+  const row = sql
+    .exec<{ value: number }>(
+      `INSERT INTO seq (name, value) VALUES (?, 1)
+       ON CONFLICT(name) DO UPDATE SET value = value + 1
+       RETURNING value`,
+      ITEM_SEQUENCE,
+    )
+    .toArray()[0];
+
+  if (row === undefined) throw new Error("The item sequence did not answer a number");
+
+  return row.value;
+}
+
+function issueRow(sql: SqlStorage, number: number): IssueRow | undefined {
+  return sql
+    .exec<IssueRow>(`SELECT ${ISSUE_COLUMNS} FROM issue WHERE number = ?`, number)
+    .toArray()[0];
+}
+
+function insertComment(
+  sql: SqlStorage,
+  itemKind: "issue" | "epic",
+  itemNumber: number,
+  body: string,
+  author: string,
+  authorTitle: string | null,
+  at: number,
+): CommentRecord {
+  const row = sql
+    .exec<{ id: number }>(
+      `INSERT INTO comment (item_kind, item_number, body, author, author_title, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       RETURNING id`,
+      itemKind,
+      itemNumber,
+      body,
+      author,
+      authorTitle,
+      at,
+    )
+    .toArray()[0];
+
+  if (row === undefined) throw new Error("The comment did not answer an id");
+
+  return { id: row.id, itemKind, itemNumber, body, author, authorTitle, createdAt: at };
+}
+
+/** A page size a caller asked for, clamped to what one page may hold. */
+function pageLimit(limit: number | undefined): number {
+  return Math.min(limit ?? DEFAULT_LIMIT, LIMIT_MAX);
+}
+
+/** A stored answer, read back through the schema this version understands. */
+function replay<A>(schema: Schema.ConstraintDecoder<A>, result: string, requestId: string): A {
+  const stored = Schema.decodeUnknownOption(schema)(JSON.parse(result));
+
+  if (Option.isNone(stored))
+    throw new Error(`The request \`${requestId}\` holds an invalid answer`);
+
+  return stored.value;
 }
 
 export class Projects extends DurableObject<Env> {
@@ -217,7 +757,7 @@ export class Projects extends DurableObject<Env> {
   /** Whether this object's tables exist in this instance already. */
   private initialized = false;
 
-  /** The schema version the database holds; 1 until a later version adds to it. */
+  /** The schema version the database holds; version 1 objects are upgraded on first use. */
   private version = SCHEMA_VERSION;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -227,7 +767,11 @@ export class Projects extends DurableObject<Env> {
 
   /**
    * The directory's tables. `project` holds one row per project, `member` who joined one through
-   * what, and `request` the answer each request id already got (see createProject).
+   * what, `code_alias` the codes a renamed project left behind, and `request` the answer each
+   * request id already got (see createProject).
+   *
+   * `project.object_name` is the object holding a project's data and is null until the first code
+   * rename records it: null means `project-<code>`, which is how every project is born.
    */
   private createDirectoryTables(sql: SqlStorage) {
     sql.exec(`CREATE TABLE IF NOT EXISTS project (
@@ -236,7 +780,8 @@ export class Projects extends DurableObject<Env> {
       description TEXT,
       owner_session TEXT,
       created_at INTEGER NOT NULL,
-      archived_at INTEGER
+      archived_at INTEGER,
+      object_name TEXT
     )`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS member (
@@ -244,6 +789,12 @@ export class Projects extends DurableObject<Env> {
       project TEXT NOT NULL,
       via TEXT,
       at INTEGER NOT NULL
+    )`);
+
+    sql.exec(`CREATE TABLE IF NOT EXISTS code_alias (
+      code TEXT PRIMARY KEY COLLATE NOCASE,
+      project_object TEXT NOT NULL,
+      retired_at INTEGER NOT NULL
     )`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS request (
@@ -256,8 +807,8 @@ export class Projects extends DurableObject<Env> {
 
   /**
    * One project's tables. Issues and epics share ONE number sequence per project (the `item` row of
-   * `seq`; the next change allocates from it), so `ACME-12` names exactly one of them and a comment
-   * or a linked pull request is never ambiguous about which kind it belongs to.
+   * `seq`), so `ACME-12` names exactly one of them and a comment or a linked pull request is never
+   * ambiguous about which kind it belongs to.
    *
    * `issue.status` is exactly one of the three states the tracker has, enforced by the table: a
    * fourth value is a schema change, not a value. `issue_pull` is a list of links with the last
@@ -321,10 +872,53 @@ export class Projects extends DurableObject<Env> {
     )`);
   }
 
+  /** The column names a table has, for the additive upgrade below. */
+  private columnsOf(sql: SqlStorage, table: string): ReadonlySet<string> {
+    return new Set(
+      sql
+        .exec<{ name: string }>(`PRAGMA table_info(${table})`)
+        .toArray()
+        .map((row) => row.name),
+    );
+  }
+
+  /**
+   * Bring an object created by an earlier version up to this one: additive only, in the same
+   * transaction that creates any table it is missing, so a database is never left half-upgraded.
+   *
+   * An object created by a LATER version is left exactly as it is (this code reads only the tables
+   * and columns it knows), and a second run finds everything already in place.
+   */
+  private upgrade(sql: SqlStorage, role: Role) {
+    const stored = sql
+      .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", VERSION_KEY)
+      .toArray()[0]?.value;
+
+    if (stored !== undefined && !/^[1-9][0-9]*$/.test(stored))
+      throw new Error(`Invalid ${VERSION_KEY} in \`${this.ctx.id.name}\``);
+
+    const version = stored === undefined ? SCHEMA_VERSION : Number(stored);
+
+    if (version >= SCHEMA_VERSION) return;
+
+    // Version 2: the directory records where a renamed project's data lives, and which codes it
+    // used to answer to. Nothing version 1 wrote changes meaning.
+    if (role.kind === "directory" && !this.columnsOf(sql, "project").has("object_name"))
+      sql.exec("ALTER TABLE project ADD COLUMN object_name TEXT");
+
+    sql.exec(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      VERSION_KEY,
+      String(SCHEMA_VERSION),
+    );
+  }
+
   /**
    * Create this object's tables and record the schema version, once. It is lazy (the first call
-   * does it), idempotent (every statement is `IF NOT EXISTS`, the version row is `INSERT OR
-   * IGNORE`) and one transaction, so a database is never left half-created.
+   * does it), idempotent (every statement is `IF NOT EXISTS`, the version row is written once) and
+   * one transaction, so a database is never left half-created — and an object created at an older
+   * version is upgraded here, on first use, before any caller reads it.
    */
   private init(role: Role) {
     if (this.initialized) return;
@@ -336,6 +930,8 @@ export class Projects extends DurableObject<Env> {
 
       if (role.kind === "directory") this.createDirectoryTables(sql);
       else this.createProjectTables(sql);
+
+      this.upgrade(sql, role);
 
       sql.exec(
         `INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)`,
@@ -367,6 +963,42 @@ export class Projects extends DurableObject<Env> {
     return this.role;
   }
 
+  /** The answer an earlier request with this id recorded, or a refusal that it answered another kind. */
+  private priorAnswer(sql: SqlStorage, requestId: string, kind: string): string | undefined {
+    const prior = sql
+      .exec<{ kind: string; result: string }>(
+        "SELECT kind, result FROM request WHERE request_key = ?",
+        requestId,
+      )
+      .toArray()[0];
+
+    // A request id answers once: the same request returns the answer the first call wrote, even
+    // if the caller now spells the input differently, and a different kind of call is refused.
+    if (prior === undefined) return undefined;
+
+    if (prior.kind !== kind)
+      throw new Error(`The request \`${requestId}\` already answered a \`${prior.kind}\``);
+
+    return prior.result;
+  }
+
+  /** Record the answer this request id got, in the same transaction as the write it answered. */
+  private record(
+    sql: SqlStorage,
+    requestId: string,
+    kind: string,
+    answer: StoredResponse,
+    at: number,
+  ): void {
+    sql.exec(
+      "INSERT INTO request (request_key, kind, result, at) VALUES (?, ?, ?, ?)",
+      requestId,
+      kind,
+      JSON.stringify(answer),
+      at,
+    );
+  }
+
   /** This object as the directory, its tables in place, or the refusal that it is not one. */
   private directory(method: string) {
     const role = this.roleFor(method);
@@ -381,7 +1013,11 @@ export class Projects extends DurableObject<Env> {
     return { sql: this.ctx.storage.sql };
   }
 
-  /** This object as one project, its tables in place, or the refusal that it is not one. */
+  /**
+   * This object as one project, its tables in place, or the refusal that it is not one. `name` is
+   * the code its name gave it (its identity); `code` is the code it answers under right now, which
+   * a rename moves and `setCode` records.
+   */
   private project(method: string) {
     const role = this.roleFor(method);
 
@@ -392,20 +1028,30 @@ export class Projects extends DurableObject<Env> {
 
     this.init(role);
 
-    return { code: role.code, sql: this.ctx.storage.sql, version: this.version };
+    const sql = this.ctx.storage.sql;
+
+    return { name: role.code, code: currentCode(sql, role.code), sql, version: this.version };
   }
 
   /**
-   * Every project, by code. The directory's only read: it returns what a list shows and nothing
-   * that lives in a project's object.
+   * The projects the directory knows, by code. Archived projects are hidden by default — the same
+   * answer version 1 gave for every project it could create, since nothing then could archive one —
+   * and `includeArchived: true` lists them too.
+   *
+   * The directory's only list: it returns what a list shows and nothing that lives in a project's
+   * object, plus `objectName`, which is where a caller finds that project's issues.
    */
-  async listProjects(): Promise<{ projects: ProjectRecord[] }> {
+  async listProjects(value: typeof ListProjects.Type = {}): Promise<{ projects: ProjectRecord[] }> {
     const { sql } = this.directory("listProjects");
+    const decoded = Schema.decodeUnknownOption(ListProjects)(value);
+
+    if (Option.isNone(decoded)) throw new Error("Expected { includeArchived?: boolean }");
 
     const projects = sql
       .exec<ProjectRow>(
-        `SELECT code, title, description, owner_session, created_at, archived_at
-         FROM project ORDER BY code`,
+        `SELECT ${PROJECT_COLUMNS} FROM project
+         ${decoded.value.includeArchived === true ? "" : "WHERE archived_at IS NULL"}
+         ORDER BY code`,
       )
       .toArray()
       .map(projectRecord);
@@ -417,12 +1063,10 @@ export class Projects extends DurableObject<Env> {
    * Claim a code for a new project. The claim and the answer's record are one transaction: the row
    * exists in `project` and the answer exists in `request` before this returns, so a retried call
    * with the same `requestId` gets that exact answer back, and a call whose code is taken leaves
-   * neither. Codes are stored upper-case and unique case-insensitively.
+   * neither. Codes are stored upper-case and unique case-insensitively — and a code a rename
+   * retired stays taken, so an old id never starts naming a different project.
    */
-  async createProject(
-    now: number,
-    value: typeof CreateProject.Type,
-  ): Promise<typeof StoredAnswer.Type> {
+  async createProject(now: number, value: typeof CreateProject.Type): Promise<ProjectAnswer> {
     // The role, and so the object's name, is settled before any input is read: a wrong-role or
     // unnamed object refuses as that, never as a bad clock or a bad body.
     const { sql } = this.directory("createProject");
@@ -430,7 +1074,9 @@ export class Projects extends DurableObject<Env> {
     const decoded = Schema.decodeUnknownOption(CreateProject)(value);
 
     if (Option.isNone(decoded))
-      throw new Error(`${CREATE_PROJECT_RULE} (failed: ${failedFields(value)})`);
+      throw new Error(
+        `${CREATE_PROJECT_RULE} (failed: ${failedFields(CreateProject.fields, value)})`,
+      );
 
     const code = decoded.value.code.toUpperCase();
 
@@ -443,66 +1089,346 @@ export class Projects extends DurableObject<Env> {
       ownerSession: decoded.value.ownerSession ?? null,
       createdAt: at,
       archivedAt: null,
+      objectName: objectNameOf(code, null),
     };
 
     return this.ctx.storage.transactionSync(() => {
-      const prior = sql
-        .exec<{ kind: string; result: string }>(
-          "SELECT kind, result FROM request WHERE request_key = ?",
-          decoded.value.requestId,
-        )
-        .toArray()[0];
+      const prior = this.priorAnswer(sql, decoded.value.requestId, CREATE_PROJECT);
 
-      // A request id answers once: the same request returns the answer the first call wrote, even
-      // if the caller now spells the input differently.
-      if (prior !== undefined) {
-        if (prior.kind !== CREATE_PROJECT)
-          throw new Error(
-            `The request \`${decoded.value.requestId}\` already answered a \`${prior.kind}\``,
-          );
-
-        const stored = Schema.decodeUnknownOption(StoredAnswer)(JSON.parse(prior.result));
-
-        if (Option.isNone(stored))
-          throw new Error(`The request \`${decoded.value.requestId}\` holds an invalid answer`);
-
-        return stored.value;
-      }
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, decoded.value.requestId));
 
       const taken =
         sql.exec("SELECT 1 FROM project WHERE code = ?", code).toArray()[0] !== undefined;
 
       if (taken) throw new Error(`Project \`${code}\` already exists`);
 
+      // A retired code still names the project it belonged to, so it is never handed out again.
+      if (sql.exec("SELECT 1 FROM code_alias WHERE code = ?", code).toArray()[0] !== undefined)
+        throw new Error(`Project code \`${code}\` was retired and cannot be reused`);
+
       const answer = { project };
 
       sql.exec(
-        `INSERT INTO project (code, title, description, owner_session, created_at, archived_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO project (code, title, description, owner_session, created_at, archived_at,
+                             object_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
         project.code,
         project.title,
         project.description,
         project.ownerSession,
         project.createdAt,
         project.archivedAt,
+        null,
       );
 
-      sql.exec(
-        `INSERT INTO request (request_key, kind, result, at) VALUES (?, ?, ?, ?)`,
-        decoded.value.requestId,
-        CREATE_PROJECT,
-        JSON.stringify(answer),
-        at,
-      );
+      this.record(sql, decoded.value.requestId, CREATE_PROJECT, answer, at);
 
       return answer;
     });
   }
 
   /**
+   * The general project, created once: the home for items from sessions outside any orchestrator
+   * and for the chief's own. `GEN` is reserved, so only this call mints it; a second call — from
+   * anywhere, with any request id — answers the project that already exists, and a general project
+   * whose code was later renamed is still found through the alias.
+   */
+  async ensureGeneralProject(
+    now: number,
+    value: typeof EnsureGeneralProject.Type,
+  ): Promise<ProjectAnswer> {
+    const { sql } = this.directory("ensureGeneralProject");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(EnsureGeneralProject)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${ENSURE_GENERAL_RULE} (failed: ${failedFields(EnsureGeneralProject.fields, value)})`,
+      );
+
+    const { requestId } = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(sql, requestId, ENSURE_GENERAL);
+
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+
+      const existing = findProject(sql, GENERAL_CODE);
+
+      if (existing !== undefined) {
+        const answer = { project: projectRecord(existing) };
+
+        this.record(sql, requestId, ENSURE_GENERAL, answer, at);
+
+        return answer;
+      }
+
+      const project: ProjectRecord = {
+        code: GENERAL_CODE,
+        title: GENERAL_TITLE,
+        description: null,
+        ownerSession: decoded.value.ownerSession ?? null,
+        createdAt: at,
+        archivedAt: null,
+        objectName: objectNameOf(GENERAL_CODE, null),
+      };
+
+      sql.exec(
+        `INSERT INTO project (code, title, description, owner_session, created_at, archived_at,
+                             object_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        project.code,
+        project.title,
+        project.description,
+        project.ownerSession,
+        project.createdAt,
+        project.archivedAt,
+        null,
+      );
+
+      const answer = { project };
+
+      this.record(sql, requestId, ENSURE_GENERAL, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Change a project's title (its display name) or description; its code is what `renameProjectCode`
+   * changes and the two are deliberately separate calls. A call that changes nothing is a no-op
+   * answer, not an error, and still claims its request id.
+   */
+  async updateProject(now: number, value: typeof UpdateProject.Type): Promise<ProjectAnswer> {
+    const { sql } = this.directory("updateProject");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(UpdateProject)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${UPDATE_PROJECT_RULE} (failed: ${failedFields(UpdateProject.fields, value)})`,
+      );
+
+    const { requestId } = decoded.value;
+    const code = decoded.value.code.toUpperCase();
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(sql, requestId, UPDATE_PROJECT);
+
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+
+      const row = findProject(sql, code);
+
+      if (row === undefined) throw projectNotFound(code);
+
+      const current = projectRecord(row);
+      const title = decoded.value.title ?? current.title;
+      const description = kept(decoded.value.description, current.description);
+
+      const changed = title !== current.title || description !== current.description;
+
+      if (changed)
+        sql.exec(
+          "UPDATE project SET title = ?, description = ? WHERE code = ?",
+          title,
+          description,
+          current.code,
+        );
+
+      const answer = { project: changed ? { ...current, title, description } : current };
+
+      this.record(sql, requestId, UPDATE_PROJECT, answer, at);
+
+      return answer;
+    });
+  }
+
+  /** Hide a project from the list until it is unarchived; archiving twice answers the same row. */
+  async archiveProject(now: number, value: typeof ArchiveProject.Type): Promise<ProjectAnswer> {
+    return this.setArchived("archiveProject", (at) => at, now, value, ARCHIVE_PROJECT);
+  }
+
+  /** Put an archived project back in the list; unarchiving one that is not archived is a no-op. */
+  async unarchiveProject(now: number, value: typeof ArchiveProject.Type): Promise<ProjectAnswer> {
+    return this.setArchived("unarchiveProject", () => null, now, value, UNARCHIVE_PROJECT);
+  }
+
+  /** Archive and unarchive differ only in the column's new value. */
+  private setArchived(
+    method: string,
+    archivedAt: (at: number) => number | null,
+    now: number,
+    value: typeof ArchiveProject.Type,
+    kind: string,
+  ): ProjectAnswer {
+    const { sql } = this.directory(method);
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(ArchiveProject)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${ARCHIVE_PROJECT_RULE} (failed: ${failedFields(ArchiveProject.fields, value)})`,
+      );
+
+    const { requestId } = decoded.value;
+    const code = decoded.value.code.toUpperCase();
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(sql, requestId, kind);
+
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+
+      const row = findProject(sql, code);
+
+      if (row === undefined) throw projectNotFound(code);
+
+      const wanted = archivedAt(at);
+
+      // Archiving an archived project keeps the moment it happened; unarchiving a live one keeps
+      // it live. Either way the answer is the row as it stands.
+      const project =
+        (row.archived_at === null) === (wanted === null)
+          ? projectRecord(row)
+          : projectRecord({ ...row, archived_at: wanted });
+
+      if (project.archivedAt !== row.archived_at)
+        sql.exec("UPDATE project SET archived_at = ? WHERE code = ?", wanted, row.code);
+
+      const answer = { project };
+
+      this.record(sql, requestId, kind, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Rename a project's code without moving a byte of its data. One directory transaction: the
+   * `project` row takes the new code, keeps (or may keep) the object that holds its data, and the
+   * old code becomes an alias of that object, so `ACME-12` still resolves to the issue now called
+   * `ZENO-12`.
+   *
+   * The new code must be free: not reserved, not another project's current code, and not a retired
+   * code of another project. A project may take back one of its own retired codes. Renaming to the
+   * code the project already has changes nothing and answers the row.
+   *
+   * The project object learns its new code in a second, idempotent call (`setCode`); see the class
+   * comment for what happens when that call is lost.
+   */
+  async renameProjectCode(
+    now: number,
+    value: typeof RenameProjectCode.Type,
+  ): Promise<ProjectAnswer> {
+    const { sql } = this.directory("renameProjectCode");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(RenameProjectCode)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${RENAME_PROJECT_RULE} (failed: ${failedFields(RenameProjectCode.fields, value)})`,
+      );
+
+    const { requestId } = decoded.value;
+    const code = decoded.value.code.toUpperCase();
+    const newCode = decoded.value.newCode.toUpperCase();
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(sql, requestId, RENAME_PROJECT);
+
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+
+      const row = findProject(sql, code);
+
+      if (row === undefined) throw projectNotFound(code);
+
+      const objectName = objectNameOf(row.code, row.object_name);
+
+      if (newCode === row.code) {
+        const answer = { project: projectRecord(row) };
+
+        this.record(sql, requestId, RENAME_PROJECT, answer, at);
+
+        return answer;
+      }
+
+      if (RESERVED.has(newCode)) throw new Error(`\`${newCode}\` is a reserved project code`);
+
+      if (sql.exec("SELECT 1 FROM project WHERE code = ?", newCode).toArray()[0] !== undefined)
+        throw new Error(`Project \`${newCode}\` already exists`);
+
+      const alias = sql
+        .exec<{ project_object: string }>(
+          "SELECT project_object FROM code_alias WHERE code = ?",
+          newCode,
+        )
+        .toArray()[0];
+
+      if (alias !== undefined) {
+        if (alias.project_object !== objectName)
+          throw new Error(`Project code \`${newCode}\` was retired by another project`);
+
+        // Taking back one of its own retired codes: the code becomes current again, so its alias
+        // row goes and the row written below replaces it with the code being retired now.
+        sql.exec("DELETE FROM code_alias WHERE code = ?", newCode);
+      }
+
+      sql.exec(
+        "UPDATE project SET code = ?, object_name = ? WHERE code = ?",
+        newCode,
+        objectName,
+        row.code,
+      );
+
+      sql.exec(
+        `INSERT INTO code_alias (code, project_object, retired_at) VALUES (?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET
+           project_object = excluded.project_object,
+           retired_at = excluded.retired_at`,
+        row.code,
+        objectName,
+        at,
+      );
+
+      const answer = {
+        project: projectRecord({ ...row, code: newCode, object_name: objectName }),
+      };
+
+      this.record(sql, requestId, RENAME_PROJECT, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * The code a caller should use and the object holding that project's data: the one call that
+   * answers a current code and a retired one alike. A code nothing ever had is refused like any
+   * other missing project.
+   */
+  async resolve(value: typeof Resolve.Type): Promise<ResolveAnswer> {
+    const { sql } = this.directory("resolve");
+    const decoded = Schema.decodeUnknownOption(Resolve)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${RESOLVE_RULE} (failed: ${failedFields(Resolve.fields, value)})`);
+
+    const code = decoded.value.code.toUpperCase();
+    const row = findProject(sql, code);
+
+    if (row === undefined) throw projectNotFound(code);
+
+    return { code: row.code, objectName: objectNameOf(row.code, row.object_name) };
+  }
+
+  /**
    * This project's identity, schema version and the counts a header shows. A caller may name the
-   * code it means to talk to; a project object answers only for its own name, because the name is
-   * its identity and a code passed over RPC never decides which project answers.
+   * code it means to talk to; a project object accepts the code it answers under and the code its
+   * name gave it, because the name is its identity and a code passed over RPC never decides which
+   * project answers.
    */
   async describe(value: typeof Describe.Type = {}): Promise<DescribeAnswer> {
     const project = this.project("describe");
@@ -512,27 +1438,384 @@ export class Projects extends DurableObject<Env> {
 
     const named = decoded.value.code?.toUpperCase();
 
-    if (named !== undefined && named !== project.code)
+    if (named !== undefined && named !== project.code && named !== project.name)
       throw new Error(
         `This object is \`${this.ctx.id.name}\`, not \`project-${named}\`: a project answers only for its own code`,
       );
 
-    const counts: ProjectCounts = { needsYou: 0, inReview: 0, done: 0, epics: 0 };
+    return {
+      code: project.code,
+      schemaVersion: project.version,
+      counts: statusCounts(project.sql),
+    };
+  }
 
-    for (const row of project.sql
-      .exec<{ status: string; count: number }>(
-        "SELECT status, COUNT(*) AS count FROM issue GROUP BY status",
+  /**
+   * Record the code the directory now names this project by, so its answers show the new visible
+   * ids. The directory is the authority and this object cannot read it: a caller that resolved a
+   * rename makes this second call, idempotently, and a lost second call costs only the display —
+   * the old code still resolves through the directory's alias, this object still answers under the
+   * code its name gave it, and repeating the call fixes the rest.
+   */
+  async setCode(now: number, value: typeof SetCode.Type): Promise<CodeAnswer> {
+    const project = this.project("setCode");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(SetCode)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${SET_CODE_RULE} (failed: ${failedFields(SetCode.fields, value)})`);
+
+    const { requestId } = decoded.value;
+    const code = decoded.value.code.toUpperCase();
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, requestId, SET_CODE);
+
+      if (prior !== undefined) return replay(StoredCodeAnswer, prior, requestId);
+
+      project.sql.exec(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        CODE_KEY,
+        code,
+      );
+
+      const answer = { code };
+
+      this.record(project.sql, requestId, SET_CODE, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Open an issue. Its number comes from the sequence issues and epics share, so `ACME-12` is one
+   * item and a rename changes the code in that visible id, never the number.
+   *
+   * `author` is an opaque string the caller supplies (a session's public id, or `owner`); this
+   * class does not authenticate it. An issue opens `in review` unless the caller says otherwise; a
+   * create is not a status change, so it records no `status_by`, and `done_at` is set only when it
+   * opens already done.
+   */
+  async createIssue(now: number, value: typeof CreateIssue.Type): Promise<IssueAnswer> {
+    const project = this.project("createIssue");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(CreateIssue)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${CREATE_ISSUE_RULE} (failed: ${failedFields(CreateIssue.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, CREATE_ISSUE);
+
+      if (prior !== undefined) return replay(StoredIssueAnswer, prior, input.requestId);
+
+      // An epic this call names must exist before a number is spent on the issue.
+      if (
+        input.epicNumber !== undefined &&
+        project.sql.exec("SELECT 1 FROM epic WHERE number = ?", input.epicNumber).toArray()[0] ===
+          undefined
       )
-      .toArray()) {
-      if (row.status === "needs you") counts.needsYou = row.count;
-      else if (row.status === "in review") counts.inReview = row.count;
-      else if (row.status === "done") counts.done = row.count;
+        throw epicNotFound(project.code, input.epicNumber);
+
+      const number = nextNumber(project.sql);
+      const status = input.status ?? "in review";
+
+      const issue: IssueRecord = {
+        number,
+        code: project.code,
+        key: `${project.code}-${number}`,
+        epicNumber: input.epicNumber ?? null,
+        title: input.title,
+        description: input.description ?? null,
+        status,
+        statusBy: null,
+        author: input.author,
+        authorTitle: input.authorTitle ?? null,
+        createdAt: at,
+        updatedAt: at,
+        doneAt: status === "done" ? at : null,
+      };
+
+      project.sql.exec(
+        `INSERT INTO issue (number, epic_number, title, description, status, status_by, author,
+                            author_title, created_at, updated_at, done_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        issue.number,
+        issue.epicNumber,
+        issue.title,
+        issue.description,
+        issue.status,
+        issue.statusBy,
+        issue.author,
+        issue.authorTitle,
+        issue.createdAt,
+        issue.updatedAt,
+        issue.doneAt,
+      );
+
+      const answer = { issue };
+
+      this.record(project.sql, input.requestId, CREATE_ISSUE, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * One issue, its thread and the pull requests linked to it. The thread is paged by comment id,
+   * oldest first, `limit` comments a page (20 unless the caller asks for fewer, never more than
+   * 100): the answer's `nextAfter` is the id to pass back, or null for the last page. Linked pulls
+   * are read only here; linking them arrives in a later step.
+   */
+  async getIssue(value: typeof GetIssue.Type): Promise<IssueThreadAnswer> {
+    const project = this.project("getIssue");
+    const decoded = Schema.decodeUnknownOption(GetIssue)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${GET_ISSUE_RULE} (failed: ${failedFields(GetIssue.fields, value)})`);
+
+    const row = issueRow(project.sql, decoded.value.number);
+
+    if (row === undefined) throw issueNotFound(project.code, decoded.value.number);
+
+    const limit = pageLimit(decoded.value.limit);
+
+    const rows = project.sql
+      .exec<CommentRow>(
+        `SELECT ${COMMENT_COLUMNS} FROM comment
+         WHERE item_kind = 'issue' AND item_number = ? AND id > ?
+         ORDER BY id
+         LIMIT ?`,
+        decoded.value.number,
+        decoded.value.after ?? 0,
+        limit + 1,
+      )
+      .toArray();
+
+    const comments = rows.slice(0, limit).map(commentRecord);
+
+    const pulls = project.sql
+      .exec<PullRow>(
+        `SELECT repository, number, url, state, title, checked_at FROM issue_pull
+         WHERE issue_number = ? ORDER BY repository, number`,
+        decoded.value.number,
+      )
+      .toArray()
+      .map(pullRecord);
+
+    return {
+      issue: issueRecord(row, project.code),
+      comments,
+      pulls,
+      nextAfter: rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
+    };
+  }
+
+  /**
+   * A page of issues, newest update first within the status a caller names (and across all of them
+   * when it names none), with the counts the whole project shows.
+   *
+   * The order is `updated_at DESC, number DESC`, so it is total and stable: two issues written in
+   * the same millisecond keep a fixed relative order, and an issue inserted between two pages can
+   * only land above the cursor (it is newer than anything paged already) — a page never repeats or
+   * skips an issue that existed when the previous page was read. `nextAfter` carries the cursor;
+   * a page asks for 20 by default and never gets more than 100.
+   */
+  async listIssues(value: typeof ListIssues.Type = {}): Promise<IssueListAnswer> {
+    const project = this.project("listIssues");
+    const decoded = Schema.decodeUnknownOption(ListIssues)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${LIST_ISSUES_RULE} (failed: ${failedFields(ListIssues.fields, value)})`);
+
+    const { status, after } = decoded.value;
+    const limit = pageLimit(decoded.value.limit);
+
+    const clauses: string[] = [];
+    const bindings: (string | number)[] = [];
+
+    if (status !== undefined) {
+      clauses.push("status = ?");
+      bindings.push(status);
     }
 
-    counts.epics =
-      project.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM epic").toArray()[0]
-        ?.count ?? 0;
+    if (after !== undefined) {
+      clauses.push("(updated_at < ? OR (updated_at = ? AND number < ?))");
+      bindings.push(after.updatedAt, after.updatedAt, after.number);
+    }
 
-    return { code: project.code, schemaVersion: project.version, counts };
+    const rows = project.sql
+      .exec<IssueRow>(
+        `SELECT ${ISSUE_COLUMNS} FROM issue
+         ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
+         ORDER BY updated_at DESC, number DESC
+         LIMIT ?`,
+        ...bindings,
+        limit + 1,
+      )
+      .toArray();
+
+    const issues = rows.slice(0, limit).map((row) => issueRecord(row, project.code));
+    const last = issues.at(-1);
+
+    return {
+      issues,
+      counts: statusCounts(project.sql),
+      nextAfter:
+        rows.length > limit && last !== undefined
+          ? { updatedAt: last.updatedAt, number: last.number }
+          : null,
+    };
+  }
+
+  /**
+   * Change an issue and, optionally, say why in the same call.
+   *
+   * A status change records who set it (`status_by`) and sets `done_at` when the issue arrives at
+   * `done` and clears it when it leaves; moving an issue TO `needs you` needs a non-empty `comment`
+   * in the same call, which is stored as a comment in the same transaction (that is the one state
+   * where the person is being asked for something, so it always says what). A comment on any other
+   * update is stored too. An update that changes nothing is a no-op answer, not an error, and still
+   * claims its request id.
+   *
+   * A comment is activity on the issue, so it moves `updated_at` — the list is ordered by it — even
+   * when no field changed.
+   */
+  async updateIssue(now: number, value: typeof UpdateIssue.Type): Promise<IssueUpdateAnswer> {
+    const project = this.project("updateIssue");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(UpdateIssue)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${UPDATE_ISSUE_RULE} (failed: ${failedFields(UpdateIssue.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, UPDATE_ISSUE);
+
+      if (prior !== undefined) return replay(StoredUpdateAnswer, prior, input.requestId);
+
+      const row = issueRow(project.sql, input.number);
+
+      if (row === undefined) throw issueNotFound(project.code, input.number);
+
+      const current = issueRecord(row, project.code);
+      const title = input.title ?? current.title;
+      const description = input.description === undefined ? current.description : input.description;
+      const status = input.status ?? current.status;
+      const statusChanged = status !== current.status;
+
+      // The one transition that has to explain itself: a person is being asked for something.
+      if (statusChanged && status === "needs you" && input.comment === undefined)
+        throw new Error(
+          `${UPDATE_ISSUE_RULE} (failed: comment): moving an issue to \`needs you\` needs a comment in the same call`,
+        );
+
+      const comment =
+        input.comment === undefined
+          ? null
+          : insertComment(
+              project.sql,
+              "issue",
+              input.number,
+              input.comment,
+              input.by,
+              input.byTitle ?? null,
+              at,
+            );
+
+      const changed =
+        title !== current.title || description !== current.description || statusChanged;
+
+      if (!changed && comment === null) {
+        const answer = { issue: current, comment: null };
+
+        this.record(project.sql, input.requestId, UPDATE_ISSUE, answer, at);
+
+        return answer;
+      }
+
+      const issue: IssueRecord = {
+        ...current,
+        title,
+        description,
+        status,
+        statusBy: statusChanged ? input.by : current.statusBy,
+        doneAt: status === "done" ? (current.doneAt ?? at) : null,
+        updatedAt: at,
+      };
+
+      project.sql.exec(
+        `UPDATE issue SET title = ?, description = ?, status = ?, status_by = ?, done_at = ?,
+                          updated_at = ?
+         WHERE number = ?`,
+        issue.title,
+        issue.description,
+        issue.status,
+        issue.statusBy,
+        issue.doneAt,
+        issue.updatedAt,
+        input.number,
+      );
+
+      const answer = { issue, comment };
+
+      this.record(project.sql, input.requestId, UPDATE_ISSUE, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Say something on an issue, in a transaction that also moves the issue's `updated_at` (a comment
+   * is activity, and the list is ordered by it). Comments on epics arrive in a later step, with the
+   * epic calls they belong to; the table already accepts them.
+   */
+  async addComment(now: number, value: typeof AddComment.Type): Promise<CommentAnswer> {
+    const project = this.project("addComment");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(AddComment)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${ADD_COMMENT_RULE} (failed: ${failedFields(AddComment.fields, value)})`);
+
+    const input = decoded.value;
+
+    if (input.itemKind === "epic")
+      throw new Error(
+        'Comments on epics arrive in a later step: pass `itemKind: "issue"`, which this call supports today',
+      );
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, ADD_COMMENT);
+
+      if (prior !== undefined) return replay(StoredCommentAnswer, prior, input.requestId);
+
+      const row = issueRow(project.sql, input.itemNumber);
+
+      if (row === undefined) throw issueNotFound(project.code, input.itemNumber);
+
+      const comment = insertComment(
+        project.sql,
+        "issue",
+        input.itemNumber,
+        input.body,
+        input.author,
+        input.authorTitle ?? null,
+        at,
+      );
+
+      project.sql.exec("UPDATE issue SET updated_at = ? WHERE number = ?", at, input.itemNumber);
+
+      const answer = { comment };
+
+      this.record(project.sql, input.requestId, ADD_COMMENT, answer, at);
+
+      return answer;
+    });
   }
 }
