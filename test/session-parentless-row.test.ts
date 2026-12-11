@@ -10,6 +10,7 @@ import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import type { SessionListCounts } from "../src/session-list";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { Agent } from "../src/agent";
+import { normalizeEffort } from "../src/model-capabilities";
 import { Children } from "../src/coordination";
 import { headers, signIn } from "./session";
 
@@ -371,15 +372,15 @@ it("spawns a worker from a parentless session, lets it spawn one, and refuses th
 }, 60_000);
 
 it("keeps a parentless session out of the worker inheritance its own workers get", async () => {
-  // A web root running Fast, with auto-fallback off and its own effort: a top-level session `owner`
-  // hosts in the same shape starts its children on the owner's worker settings (none here), so its
-  // child gets the owner's default effort, standard speed and the default auto-fallback —
+  // A web root running Fast, at the lowest effort, with auto-fallback off: a top-level session
+  // `owner` hosts in the same shape starts its children on the owner's worker settings (none here),
+  // so its child gets the owner's default effort, standard speed and the default auto-fallback —
   // `test/worker-settings.test.ts` pins that. This session is at the top of its own tree, so it must
-  // not hand its own speed and fallback down as a spawned worker does.
+  // not hand its own effort, speed and fallback down as a spawned worker does.
   const parent = await createWebSession({
     speed: "fast",
     autoFallback: false,
-    thinkingLevel: "high",
+    thinkingLevel: "off",
   });
 
   await pushed(parent);
@@ -391,8 +392,9 @@ it("keeps a parentless session out of the worker inheritance its own workers get
     sessionMetadataKey(conversation!),
   );
 
-  // The session really is running Fast with fallback off: the record the creation wrote.
+  // The session really is running Fast, at "off", with fallback off: the record the creation wrote.
   expect(parentMeta).toMatchObject({ speed: "fast", autoFallback: false });
+  expect(await effortOf(sessionObjectNameOf(parent))).toBe("off");
 
   const worker = await spawnFrom(
     env.AGENT.getByName(sessionObjectNameOf(parent)),
@@ -413,6 +415,11 @@ it("keeps a parentless session out of the worker inheritance its own workers get
   expect(workerMeta?.spawned).toBe(true);
   expect(workerMeta?.speed).toBeUndefined();
   expect(workerMeta?.autoFallback).toBeUndefined();
+
+  // Its effort is the one a child of a top-level session starts on — the model's own default, which
+  // is what a conversation is configured with when the spawn names no effort — never the "off" its
+  // parent runs at.
+  expect(await effortOf(sessionObjectNameOf(worker))).toBe(normalizeEffort(MODEL, undefined));
 }, 60_000);
 
 it("refuses a root that claims one hop out, and only accepts the depth its records settle", async () => {
@@ -491,6 +498,24 @@ it("stops answering a parent's id once that parent's own push lands, even if a r
   expect((await routeRow(worker)).workspaceId).toBe(workspace);
   expect((await listed(worker))?.workspaceId).toBe(workspace);
 }, 60_000);
+
+/** The effort one session object's own conversation is configured with, as its agent reports it. */
+function effortOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error(`${name} hosts no session`);
+
+    const conversation = await agent["harness"].conversation(
+      adopted.conversation,
+      BACKGROUND_CONTEXT,
+    );
+
+    if (!conversation) throw new Error("the adopted conversation is gone");
+
+    return (await conversation.agent(BACKGROUND_CONTEXT)).thinkingLevel;
+  });
+}
 
 /** `owner`'s own count of one RPC, by the name its meter keeps (rows-meter.ts). */
 async function ownerCalls(name: string) {
