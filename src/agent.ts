@@ -3987,14 +3987,20 @@ export class Agent extends DurableObject<Env> {
     // the automation its `session-origin:` record names (read above, in the same batched get) and the
     // row that recorded this session's id — never from anything the push says about which run it is.
     // A stopped push, and a resend of one, so a settle that was cut off is repeated rather than lost;
-    // the settle itself is idempotent and a settled row is left alone.
-    if (recordedOrigin?.kind === "automation" && facts.running !== true)
-      await this.settleRunFromPush(
+    // the settle itself is idempotent and a settled row is left alone. A settle that did not land is
+    // not acknowledged: the object resends this push until `owner` has stored the run's outcome, so a
+    // run that ended cannot stay `running` just because its one push was dropped.
+    if (
+      recordedOrigin?.kind === "automation" &&
+      facts.running !== true &&
+      !(await this.settleRunFromPush(
         recordedOrigin.automationId,
         publicId,
         Option.getOrUndefined(Schema.decodeUnknownOption(AutomationRunEndSchema)(pushed.runEnd)),
         secrets,
-      );
+      ))
+    )
+      return { stored: saved.stored, woke: false };
 
     // A push that says the child stopped running is the one signal a parent gets that a remote
     // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
@@ -4051,22 +4057,27 @@ export class Agent extends DurableObject<Env> {
    * which is still `running` can be settled, and it is settled once. A push for any other session, or
    * for a row already settled, writes nothing.
    *
-   * A failure is logged and never fails the push: the facts are already stored, and the object
-   * resends a stopped push until `owner` confirms it, so the settle is retried then.
+   * A failure is logged and never throws: the facts are already stored, and the answer says the
+   * settle did not land, so the object's own resend path retries the push (and this commit) instead
+   * of treating the stop as acknowledged.
+   *
+   * Answers whether nothing is left unsettled: `true` when there is no run end to store, the row is
+   * already settled, or this commit landed; `false` only when the commit that stores the outcome
+   * failed.
    */
   private async settleRunFromPush(
     automationId: string,
     publicId: string,
     parsed: typeof AutomationRunEndSchema.Type | undefined,
     secrets: readonly string[],
-  ) {
-    if (parsed === undefined) return;
+  ): Promise<boolean> {
+    if (parsed === undefined) return true;
 
     // One read first, so a repeated stopped push for a run that is already settled commits nothing:
     // every push after the end carries the same outcome, and only the first may write it.
     const state = await this.automationState(automationId);
 
-    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running")) return;
+    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running")) return true;
 
     const text = (value: string | undefined) =>
       value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
@@ -4087,11 +4098,15 @@ export class Agent extends DurableObject<Env> {
           ),
         BACKGROUND_CONTEXT,
       );
+
+      return true;
     } catch (error) {
       console.warn("automation_run_settle_failed", {
         event: "automation_run_settle_failed",
         ...exceptionDetails(error),
       });
+
+      return false;
     }
   }
 
@@ -6233,6 +6248,23 @@ export class Agent extends DurableObject<Env> {
    * belongs to a later turn and a resend of this stop must not complete it. Absent on a stop stored
    * before `owner` recorded one, which wakes whoever waits now.
    */
+  /**
+   * The MCP servers this run was admitted with, from the `AutomationRunDoc` its own begin wrote: a
+   * run `owner` hosts is scoped from exactly that copy (`mcpScope`), so a run in an object of its own
+   * is too. `owner` asks the object that hosts the run, because the answer is what the run started
+   * with — never what the automation's definition says now. Undefined when this object hosts no run.
+   */
+  async automationRunServers(): Promise<readonly string[] | undefined> {
+    this.sessionOnly();
+
+    const conversation = this.adopted?.conversation;
+
+    if (conversation === undefined) return undefined;
+
+    return (await this.harness.snapshot(AutomationRunDoc, conversation, BACKGROUND_CONTEXT))?.run
+      ?.mcpServers;
+  }
+
   async childTurnEnded(childPublicId: string, cutoff?: number) {
     this.sessionOnly();
 
@@ -9072,16 +9104,41 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The MCP servers an automation's runs may use, from `owner`'s own `AutomationDoc`: the same answer
-   * `mcpScope` gives a run `owner` hosts of that automation — its own allowlist when it lists
-   * servers, and none at all when it lists none. An automation that is gone allows none.
+   * The MCP servers an automation's run may use: the servers the run was admitted with, intersected
+   * with the automation's definition today. A run `owner` hosts is scoped from the copy the start
+   * wrote into its `AutomationRunDoc`; a run in an object of its own is scoped from the same copy,
+   * which its own begin wrote, and which `owner` asks that object for.
+   *
+   * The intersection is the rule that keeps an edit from widening a live run: adding a server to the
+   * automation grants it to the next run, not to one already working through a body (nor to the
+   * children it spawns). Removing one narrows the run at its next borrow, as it does for a run
+   * `owner` hosts. An automation that is gone allows none, and a run whose object cannot answer keeps
+   * the old rule — the definition — because the only edit that could widen it is one made while the
+   * deploy overlaps, and failing closed there would take MCP away from every live run.
    */
-  private async automationRunScope(automationId: string): Promise<InheritedMcpScope> {
+  private async automationRunScope(
+    automationId: string,
+    publicId: PublicSessionId,
+  ): Promise<InheritedMcpScope> {
     const automation = (await this.automationState(automationId))?.automation;
 
     if (automation === undefined) return false;
 
-    return automation.mcpServers.length ? { allow: [...automation.mcpServers] } : false;
+    const admitted = await this.admittedServers(publicId);
+    const allow = automation.mcpServers.filter(
+      (server) => admitted === undefined || admitted.includes(server),
+    );
+
+    return allow.length ? { allow } : false;
+  }
+
+  /** The servers the run's own object recorded at its begin, or undefined when it cannot answer. */
+  private async admittedServers(publicId: PublicSessionId) {
+    try {
+      return await this.env.AGENT.getByName(sessionObjectName(publicId)).automationRunServers();
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -9105,7 +9162,7 @@ export class Agent extends DurableObject<Env> {
     // server at all, and a read-only automation lists none (`validate` refuses that combination), so
     // the read-only leg of the local rule cannot differ here. Widen nothing, narrow nothing.
     if (host !== undefined && host.origin?.kind === "automation")
-      scope = await this.automationRunScope(host.origin.automationId);
+      scope = await this.automationRunScope(host.origin.automationId, id);
 
     // Only a session the owner starts from the web app gets MCP: a GitHub- or Slack-started parent
     // can be steered by other people, and a review is read-only. Its automation run, when it has
@@ -15551,29 +15608,52 @@ export class Agent extends DurableObject<Env> {
     if (request.repair === true && run.trigger === "webhook")
       return { error: "A webhook run's creation cannot be finished without its body" };
 
-    const open = run.publicId ?? (await this.ctx.storage.get<string>(markerKey));
-    const publicId = open === undefined ? mintObjectSessionId() : parsePublicId(open);
+    // Armed before the put: after it the session exists, and a crash before anything else runs no
+    // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
+    // is the one that finishes it (they share the `create-open:` prefix on purpose).
+    if (run.publicId === undefined) await this.armWebCreationRepair();
+
+    /** Whether this call is the one that minted the id and wrote the four keys. */
+    let minted = false;
+
+    // The id this run already has — from its row, or from the creation that got there first — and,
+    // when it has none, the mint and the put that brings the session into being. Both happen inside
+    // one storage transaction, with nothing between the marker's read and the four keys' write but
+    // storage operations: two creations of the same run key cannot both mint, because the second
+    // reads the first one's marker and adopts its id. `owner` decides this atomically; no id is
+    // minted in the claim's commit, so a record never precedes the session it describes.
+    const publicId =
+      run.publicId !== undefined
+        ? parsePublicId(run.publicId)
+        : await this.ctx.storage.transaction(async (tx) => {
+            const seen = await tx.get<string>(markerKey);
+
+            // A marker this build did not write is answered, not replaced: the id it names is the
+            // run's, whatever shape check it fails.
+            if (seen !== undefined) return parsePublicId(seen);
+
+            const id = mintObjectSessionId();
+
+            await tx.put({
+              [homeKey(id)]: sessionObjectName(id),
+              [sessionOriginKey(id)]: sessionOriginRecord({
+                kind: "automation",
+                automationId,
+                at: run.at,
+              }),
+              [markerKey]: id,
+              [HOMES_KEY]: true,
+            });
+
+            minted = true;
+
+            return id;
+          });
 
     if (publicId === undefined)
       return { error: "The run's recorded session id is not a public id" };
 
-    if (open === undefined) {
-      // Armed before the put: after it the session exists, and a crash before anything else runs no
-      // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
-      // is the one that finishes it (they share the `create-open:` prefix on purpose).
-      await this.armWebCreationRepair();
-
-      await this.ctx.storage.put({
-        [homeKey(publicId)]: sessionObjectName(publicId),
-        [sessionOriginKey(publicId)]: sessionOriginRecord({
-          kind: "automation",
-          automationId,
-          at: run.at,
-        }),
-        [markerKey]: publicId,
-        [HOMES_KEY]: true,
-      });
-
+    if (minted) {
       this.homesRecorded = true;
 
       // Again once the marker is on disk: the arm above happened before the put, so a pass that
@@ -15638,6 +15718,8 @@ export class Agent extends DurableObject<Env> {
     );
 
     if (!recorded) {
+      // The row is gone or already settled: nothing will list this session, so nothing may begin or
+      // publish it — the marker goes, and the session the put made stays unreferenced.
       await this.ctx.storage.delete(runOpenKey(automationId, runKey));
 
       return { error: "The automation no longer records this run" };

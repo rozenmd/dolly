@@ -135,6 +135,24 @@ async function runsOf(id: string) {
   return view.runs;
 }
 
+/** The access an edit is guarded by, as the API reports it (`sameAccess`). */
+async function accessOf(id: string) {
+  const view = await (
+    await api(`/automations/${id}`)
+  ).json<{
+    readOnly: boolean;
+    mcpServers: string[];
+    workspace?: { repository: string; ref?: string };
+  }>();
+
+  return {
+    readOnly: view.readOnly,
+    mcpServers: view.mcpServers,
+    repository: view.workspace?.repository ?? null,
+    ref: view.workspace?.ref ?? null,
+  };
+}
+
 async function create(body: { [key: string]: Json }) {
   const response = await api("/automations", "POST", body);
 
@@ -693,6 +711,43 @@ it("borrows exactly its automation's MCP servers, as a run hosted in owner does"
 
   // The same answer `mcpScope` gives a run of an automation that lists no server: none at all.
   expect((await owner().ownerMcp(other.body.sessionId!)).scope).toBe(false);
+
+  // An edit to the automation while the run is working cannot widen it: `notion` is added to the
+  // definition after this run began, and the run keeps the servers it was admitted with.
+  expect(await accessOf(listed.id)).toEqual({
+    readOnly: false,
+    mcpServers: ["linear"],
+    repository: null,
+    ref: null,
+  });
+
+  expect(
+    (
+      await api(`/automations/${listed.id}`, "PUT", {
+        mcpServers: ["linear", "notion"],
+        accessWas: { readOnly: false, mcpServers: ["linear"], repository: null, ref: null },
+      })
+    ).status,
+  ).toBe(200);
+
+  expect((await owner().ownerMcp(body.sessionId!)).scope).toEqual({ allow: ["linear"] });
+
+  // Removing one narrows the run at its next borrow, exactly as it does for a run `owner` hosts.
+  expect(
+    (
+      await api(`/automations/${listed.id}`, "PUT", {
+        mcpServers: [],
+        accessWas: {
+          readOnly: false,
+          mcpServers: ["linear", "notion"],
+          repository: null,
+          ref: null,
+        },
+      })
+    ).status,
+  ).toBe(200);
+
+  expect((await owner().ownerMcp(body.sessionId!)).scope).toBe(false);
 }, 60_000);
 
 /**

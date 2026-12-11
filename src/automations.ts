@@ -521,8 +521,13 @@ export async function settleRunBySession(
 /**
  * Record the session a run was created in, in the automation's own document: the creator's second
  * commit, made once `owner` has adopted the session and before anything is begun, so the creation
- * can be finished from the row afterwards. Answers false when the automation or the row is gone
- * (a deletion, or history that moved on), which the creator treats as "nothing will list this run".
+ * can be finished from the row afterwards.
+ *
+ * Answers false when the automation is gone, the row is gone (a deletion, or history that moved on),
+ * or the row is no longer `running`: a creation can take longer than the grace an admission gives a
+ * claim, and a run settled in that window has an outcome. Naming a session on such a row would leave
+ * a listed session beside a failed run and free another run to start, so the creator stops there —
+ * it deletes the marker and neither begins nor publishes — and the row keeps its outcome.
  */
 export async function recordRunSession(
   tx: Tx,
@@ -534,7 +539,7 @@ export async function recordRunSession(
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
   const run = state?.runs.find((entry) => entry.key === key);
 
-  if (!state || !run) return false;
+  if (!state || !run || run.status !== "running") return false;
 
   run.publicId = publicId;
 
@@ -657,6 +662,16 @@ export async function failRun(
     run.status = "failed";
     run.finishedAt = at;
     run.error = error;
+
+    // A run settled here never admitted its first prompt: a session that had would have settled its
+    // own row from its facts (`settleRunBySession`). The id its creation recorded names a session
+    // nobody can open, so it goes, and with it the request key's copy — a retried delivery must be
+    // able to start the run its last attempt never ran, not be answered with that id.
+    delete run.publicId;
+
+    const request = Object.hasOwn(state.requests, key) ? state.requests[key] : undefined;
+
+    if (request !== undefined) delete request.publicId;
 
     return;
   }
@@ -844,6 +859,11 @@ type Admission =
   | ({ status: "started" } & RunSession)
   | { status: "duplicate"; sessionId?: string }
   | { status: "busy"; sessionId?: string }
+  /**
+   * A delivery the claim holds but whose body has not been admitted: its creation is still open and
+   * could not be finished now, so the sender must retry rather than be told it ran.
+   */
+  | { status: "pending" }
   | { status: "stale" }
   /** The fire was claimed but no session could be created for it; its row is settled as failed. */
   | { status: "failed"; error: string };
@@ -1110,6 +1130,10 @@ async function admit(
         });
 
         if (!("error" in resumed)) return { status: "duplicate", sessionId: resumed.publicId };
+
+        // A webhook delivery that could not be admitted yet is not an answer: nothing has run its
+        // body, and its sender's retry is what finishes the creation.
+        if (payload !== undefined) return { status: "pending" };
       }
     }
 
@@ -1495,10 +1519,17 @@ export class Automations {
 
       // No id yet, and past the grace: only the creation's own marker can still finish it, so a
       // marker means the repair owns this run. Without one nothing was ever written — the claim
-      // died before the put — so it is dead, and the admission settles it.
-      const marker = await this.host.objectRuns.marker(id, run.key).catch(() => undefined);
+      // died before the put — so it is dead, and the admission settles it. A read that failed is not
+      // "no marker": a storage fault leaves the run live, so it can only postpone the next run.
+      let dead = false;
 
-      live.set(run.key, marker !== undefined);
+      try {
+        dead = (await this.host.objectRuns.marker(id, run.key)) === undefined;
+      } catch {
+        dead = false;
+      }
+
+      live.set(run.key, !dead);
     }
 
     return live;
@@ -1563,6 +1594,8 @@ export class Automations {
           ...(admission.sessionId !== undefined && { sessionId: admission.sessionId }),
         };
 
+      if (admission.status === "pending") return { error: "Run not started; try again" };
+
       if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, state.automation, agent);
 
@@ -1612,6 +1645,25 @@ export class Automations {
       const seen = admitted(state, key);
 
       if (seen) {
+        // A run whose creation is still open has not admitted this delivery's body yet, whatever its
+        // row records: finish it with the body in hand and acknowledge only once it is admitted.
+        // Nothing else answers 200, because the sender must keep the delivery until it has run.
+        if (await this.host.objectRuns.enabled()) {
+          const open = await this.host.objectRuns.marker(id, key);
+
+          if (open !== undefined) {
+            const agent = await this.host.agent(state.automation);
+            const resumed =
+              "error" in agent
+                ? agent
+                : await this.host.objectRuns.start({ automationId: id, runKey: key, agent, payload });
+
+            if ("error" in resumed) return { status: 503, error: resumed.error };
+
+            return { status: 200, sessionId: resumed.publicId };
+          }
+        }
+
         const sessionId = await this.duplicateSession(id, key, seen.sessionId);
 
         return { status: 200, ...(sessionId !== undefined && { sessionId }) };
@@ -1673,6 +1725,10 @@ export class Automations {
           status: 429,
           error: `This automation already has ${WEBHOOK_CONCURRENCY} runs going; retry later`,
         };
+
+      // The claim holds this delivery but nothing has admitted its body: the sender retries.
+      if (admission.status === "pending")
+        return { status: 503, error: "This delivery has not run yet; retry it" };
 
       if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, automation, agent);
@@ -1750,6 +1806,9 @@ export class Automations {
 
         return;
       }
+
+      // A scheduled fire has no sender waiting, so a creation still open is left to its repair.
+      if (admission.status === "pending") return;
 
       if (admission.status === "started" && "conversationId" in admission)
         await this.host.started(admission.conversationId, state.automation, agent);
