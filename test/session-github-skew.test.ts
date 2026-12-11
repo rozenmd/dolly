@@ -758,7 +758,7 @@ it("a wait marker of an unknown shape is kept, and the ones after it are deliver
   expect(logged).toHaveLength(1);
 }, 60_000);
 
-it("the review join stops after a day, logs once, and the next head is still reviewed", async () => {
+it("the review join slows after 1,440 asks, logs once, and never ends itself", async () => {
   const delivery = review("1".repeat(40));
   const publicId = await created(delivery);
   const stub = session(publicId);
@@ -768,10 +768,10 @@ it("the review join stops after a day, logs once, and the next head is still rev
 
   expect(await stub.githubDeliver(delivery)).toEqual({ task: expect.any(String) });
 
-  // A simulated clock drives the join's own sleeps, hundreds of them, without waiting a day.
+  // A simulated clock drives the join's own sleeps, hundreds of them, without waiting days.
   vi.useFakeTimers({ now: 1_000_000, toFake: ["Date"] });
 
-  const sleeps: { until: number; attempts: number }[] = [];
+  const sleeps: { until: number; attempts: number; slow: boolean }[] = [];
   const commits: unknown[] = [];
 
   const task = {
@@ -801,8 +801,8 @@ it("the review join stops after a day, logs once, and the next head is still rev
       conversation: async () => ({
         submit: async () => ({ wait: async () => ({ status: "unanswered" }) }),
       }),
-      sleepUntil: async (until: number, next: { attempts?: number }) => {
-        sleeps.push({ until, attempts: next.attempts ?? 0 });
+      sleepUntil: async (until: number, next: { attempts?: number; slow?: boolean }) => {
+        sleeps.push({ until, attempts: next.attempts ?? 0, slow: next.slow === true });
         // SAFETY: `next` is the checkpoint the phase just built from this one, in the same shape.
         task.state.checkpoint = next as typeof task.state.checkpoint;
         vi.setSystemTime(until);
@@ -810,21 +810,24 @@ it("the review join stops after a day, logs once, and the next head is still rev
       now: () => Date.now(),
     };
 
-    for (let attempt = 0; ; attempt += 1) {
+    // Bounded on purpose: the join never ends itself, so the loop ends where the assertions begin.
+    for (let attempt = 0; attempt < 1_442; attempt += 1)
       await run(task, runtime, BACKGROUND_CONTEXT);
-
-      if (commits.length > 0) return;
-
-      if (attempt > 2_000) throw new Error("the join never stopped");
-    }
   });
 
-  // One day of one-minute polls: the cap holds, the last sleep is at the ceiling, and the stop is a
-  // terminal, completed task — the review is superseded, never run against a head it cannot order.
-  expect(sleeps).toHaveLength(1_440);
-  expect(sleeps.at(-1)?.attempts).toBe(1_440);
-  expect(sleeps.at(-1)!.until - sleeps.at(-2)!.until).toBe(60_000);
-  expect(commits).toEqual([{ status: "terminal", outcome: { status: "completed", result: null } }]);
+  // 1,440 fast asks (5 s doubling to a 60 s ceiling), then the 5-minute ceiling, and no terminal
+  // commit at all: the delivery ends when the previous review ends, the automation is off, or the
+  // head moved on - never because the join ran out of patience.
+  expect(commits).toEqual([]);
+  expect(sleeps).toHaveLength(1_442);
+  expect(sleeps.at(-4)!.attempts).toBe(1_439);
+  expect(sleeps.at(-4)!.slow).toBe(false);
+  expect(sleeps.at(-3)!.attempts).toBe(1_440);
+  expect(sleeps.at(-3)!.until - sleeps.at(-4)!.until).toBe(60_000);
+  expect(sleeps.at(-2)).toMatchObject({ attempts: 1_441, slow: true });
+  expect(sleeps.at(-2)!.until - sleeps.at(-3)!.until).toBe(300_000);
+  expect(sleeps.at(-1)).toMatchObject({ attempts: 1_442, slow: true });
+  expect(sleeps.at(-1)!.until - sleeps.at(-2)!.until).toBe(300_000);
 
   vi.useRealTimers();
 
@@ -832,7 +835,7 @@ it("the review join stops after a day, logs once, and the next head is still rev
     spy.mock.calls.flatMap((call) => {
       const text = JSON.stringify(call);
 
-      if (!text.includes("github_review_join_abandoned")) return [];
+      if (!text.includes("github_review_join_slow")) return [];
 
       // Effect's logger prints one event through two fibers; the event is what is counted, so the
       // fiber id is normalised away.
@@ -841,6 +844,7 @@ it("the review join stops after a day, logs once, and the next head is still rev
   );
 
   expect(new Set(logged).size).toBe(1);
+  expect(logged[0]).toContain("300000");
 
   // The next head is still reviewed: a new review of the same pull request is admitted and gets its
   // own thread and delivery.
