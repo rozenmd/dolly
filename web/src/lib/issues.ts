@@ -285,6 +285,20 @@ const IssueThreadAnswer = Schema.Struct({
 /** An issue and its thread: the detail panel's whole answer. */
 export type IssueThread = typeof IssueThreadAnswer.Type;
 
+/** A status move's answer: the issue as it now reads, and the comment the move may have written. */
+const IssueUpdateAnswer = Schema.Struct({
+  code: Schema.String,
+  issue: IssueRecord,
+  comment: Schema.NullOr(CommentRecord),
+});
+
+export type IssueUpdate = typeof IssueUpdateAnswer.Type;
+
+/** A new comment's answer: the comment as the project stored it. */
+const CommentAnswer = Schema.Struct({ code: Schema.String, comment: CommentRecord });
+
+export type AddedIssueComment = typeof CommentAnswer.Type;
+
 /** One issue and its thread as the API answered it. */
 export function issueThread(text: string): IssueThread {
   return Schema.decodeUnknownSync(Schema.fromJsonString(IssueThreadAnswer))(text);
@@ -321,12 +335,12 @@ export async function changeIssueStatus(
   number: number,
   status: IssueStatus,
   comment?: string,
-): Promise<IssueThread> {
+): Promise<IssueUpdate> {
   const body: ApiBody = { status, requestId: crypto.randomUUID() };
 
   if (comment) body.comment = comment;
 
-  return issueThread(
+  return Schema.decodeUnknownSync(Schema.fromJsonString(IssueUpdateAnswer))(
     await request(
       `/projects/${encodeURIComponent(code)}/issues/${number}`,
       body,
@@ -341,8 +355,8 @@ export async function addIssueComment(
   code: string,
   number: number,
   text: string,
-): Promise<IssueThread> {
-  return issueThread(
+): Promise<AddedIssueComment> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(CommentAnswer))(
     await request(`/projects/${encodeURIComponent(code)}/issues/${number}/comments`, {
       text,
       requestId: crypto.randomUUID(),

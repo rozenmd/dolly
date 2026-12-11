@@ -138,14 +138,17 @@ test(
     const archive = (code: string) =>
       write("POST", `/projects/${code}/archive`, { requestId: uuid() });
 
-    const createIssue = async (code: string, title: string, status: string) =>
-      decodeIssue(
-        await write("POST", `/projects/${code}/issues`, {
-          title,
-          status,
-          requestId: uuid(),
-        }),
-      );
+    const createIssue = async (
+      code: string,
+      title: string,
+      status: string,
+      description?: string,
+    ) => {
+      const base = { title, status, requestId: uuid() } satisfies WriteBody;
+      const body = description ? { ...base, description } : base;
+
+      return decodeIssue(await write("POST", `/projects/${code}/issues`, body));
+    };
 
     try {
       // Start from a known switch and no live project: earlier runs (or the local preview's
@@ -166,7 +169,12 @@ test(
       await createProject(bolt, "Bolt");
 
       const acmeNeeds = [
-        await createIssue(acme, "Fix the login redirect", "needs you"),
+        await createIssue(
+          acme,
+          "Fix the login redirect",
+          "needs you",
+          "The callback drops the state parameter.",
+        ),
         await createIssue(acme, "Show the export button on phones", "needs you"),
       ];
 
@@ -348,6 +356,108 @@ test(
       expect(Math.abs(layout.keyTop - layout.timeTop)).toBeLessThan(4);
       expect(layout.titleTop).toBeGreaterThan(layout.keyTop + 8);
       expect(layout.width).toBeGreaterThanOrEqual(layout.listWidth - 1);
+
+      // A row opens the detail beside the list. Comments, status moves and the comment a move
+      // back to Needs you needs are all against the real Worker.
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await open(page, `/issues?project=${acme}`, "#issues-project");
+
+      const needsHeading = page.locator(
+        'section[aria-labelledby="issues-needs-you"] .issues-heading',
+      );
+
+      const badge = page.locator('a[href="/issues"] .workspace-worker-count');
+
+      await expect(needsHeading).toHaveText("Needs you 2");
+      await page.getByText(acmeNeeds[0]!.title, { exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`/issues/${acmeNeeds[0]!.key}\\?project=${acme}$`));
+      await expect(page.locator(".issue-detail")).toBeVisible();
+      await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
+      await expect(
+        page.getByText("The callback drops the state parameter.", { exact: true }),
+      ).toBeVisible();
+
+      const commentBox = page.locator("#issue-comment");
+
+      await commentBox.fill("Checked the callback order.");
+      await page.getByRole("button", { name: "Add comment", exact: true }).click();
+      await expect(page.getByText("Checked the callback order.", { exact: true })).toBeVisible();
+
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByText("Checked the callback order.", { exact: true })).toBeVisible();
+
+      const statusButtons = page.locator(".issue-status-button");
+      const needsYou = statusButtons.nth(0);
+      const inReview = statusButtons.nth(1);
+
+      await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
+
+      // A status move is optimistic and the list and badge refresh without a skeleton.
+      await inReview.click();
+      await expect(inReview).toHaveAttribute("aria-pressed", "true");
+      await expect(badge).toHaveText("2 need you", { timeout: 15_000 });
+      await expect(needsHeading).toHaveText("Needs you 1", { timeout: 15_000 });
+
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true");
+
+      // Moving back to Needs you without a comment is refused before any request; the status
+      // stays where it was. With a comment, the move lands and the comment joins the thread.
+      await needsYou.click();
+      await expect(
+        page.getByText("Add a comment to move this issue to Needs you.", { exact: true }),
+      ).toBeVisible();
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true");
+
+      await commentBox.fill("Back to the owner: the redirect still fails.");
+      await needsYou.click();
+      await expect(needsYou).toHaveAttribute("aria-pressed", "true");
+      await expect(badge).toHaveText("3 need you", { timeout: 15_000 });
+      await expect(needsHeading).toHaveText("Needs you 2", { timeout: 15_000 });
+      await expect(
+        page.getByText("Back to the owner: the redirect still fails.", { exact: true }),
+      ).toBeVisible();
+
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".issue-comment")).toHaveCount(2);
+      await expect(page.locator(".issue-comment p").first()).toHaveText(
+        "Checked the callback order.",
+      );
+      await expect(page.locator(".issue-comment p").last()).toHaveText(
+        "Back to the owner: the redirect still fails.",
+      );
+
+      // On a phone the panel is the page: no list beside it, 44px controls, and Close returns to
+      // the list with the project still selected.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.reload();
+      await dismissDialog(page);
+      await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".issues-list-pane")).not.toBeVisible();
+      await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
+
+      const statusHeight = await needsYou.evaluate(
+        (button) => button.getBoundingClientRect().height,
+      );
+
+      const sendHeight = await page
+        .locator(".issue-comment-box .primary-button")
+        .evaluate((button) => button.getBoundingClientRect().height);
+
+      expect(statusHeight).toBeGreaterThanOrEqual(44);
+      expect(sendHeight).toBeGreaterThanOrEqual(44);
+
+      await page.locator('button[aria-label="Close issue"]').click();
+      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${acme}$`));
+      await expect(page.locator(".issues-section").first()).toBeVisible();
+      await expect(page.locator(".issue-detail")).toHaveCount(0);
 
       // Off means the link is gone and the page says how to turn it back on.
       await page.setViewportSize({ width: 1280, height: 900 });

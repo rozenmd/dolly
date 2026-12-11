@@ -95,9 +95,13 @@ export function IssueDetail({
     setThread({ ...thread, issue: { ...thread.issue, status } });
 
     try {
-      const next = await changeIssueStatus(parsed.code, parsed.number, status, text || undefined);
+      const update = await changeIssueStatus(parsed.code, parsed.number, status, text || undefined);
 
-      setThread(next);
+      setThread({
+        ...before,
+        issue: update.issue,
+        comments: update.comment ? [...before.comments, update.comment] : before.comments,
+      });
       setComment("");
       onChanged();
     } catch (cause) {
@@ -119,9 +123,9 @@ export function IssueDetail({
     setCommentError("");
 
     try {
-      const next = await addIssueComment(parsed.code, parsed.number, text);
+      const added = await addIssueComment(parsed.code, parsed.number, text);
 
-      setThread(next);
+      setThread({ ...thread, comments: [...thread.comments, added.comment] });
       setComment("");
       onChanged();
     } catch (cause) {
