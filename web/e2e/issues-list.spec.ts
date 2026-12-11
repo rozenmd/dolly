@@ -30,8 +30,12 @@ const CreatedIssue = Schema.Struct({
   issue: Schema.Struct({ number: Schema.Finite, key: Schema.String, title: Schema.String }),
 });
 
+const CreatedEpic = Schema.Struct({
+  epic: Schema.Struct({ number: Schema.Finite, key: Schema.String }),
+});
+
 /** A body the tracker's write routes accept: every field is a string or a boolean. */
-type WriteBody = Readonly<Record<string, string | boolean>>;
+type WriteBody = Readonly<Record<string, string | number | boolean>>;
 
 const decodeProjects = (text: string) =>
   Schema.decodeUnknownSync(Schema.fromJsonString(ProjectsAnswer))(text).projects;
@@ -44,6 +48,9 @@ const decodeProject = (text: string) =>
 
 const decodeIssue = (text: string) =>
   Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssue))(text).issue;
+
+const decodeEpic = (text: string) =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(CreatedEpic))(text).epic;
 
 const uuid = () => crypto.randomUUID();
 
@@ -60,15 +67,23 @@ function newCode(prefix: string, taken: ReadonlySet<string>) {
   }
 }
 
-/** Close the first-run model dialog, when the seeded owner has no model connected. */
+/**
+ * Close the first-run model dialog, when the seeded owner has no model connected. It can open a
+ * beat after the page's ready selector, so this waits for it to be gone rather than clicking once:
+ * a late dialog would otherwise cover the next click.
+ */
 async function dismissDialog(page: Page) {
   const close = page.locator('button[aria-label="Close dialog"]');
+  let gone = 0;
 
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
     if ((await close.count()) > 0) {
-      await close.click();
+      gone = 0;
+      await close.click().catch(() => {});
+    } else {
+      gone += 1;
 
-      return;
+      if (gone >= 5 && attempt >= 12) return;
     }
 
     await sleep(100);
@@ -138,6 +153,9 @@ test(
     const archive = (code: string) =>
       write("POST", `/projects/${code}/archive`, { requestId: uuid() });
 
+    const createEpic = async (code: string, title: string) =>
+      decodeEpic(await write("POST", `/projects/${code}/epics`, { title, requestId: uuid() }));
+
     const createIssue = async (
       code: string,
       title: string,
@@ -188,6 +206,13 @@ test(
       const boltNeeds = await createIssue(bolt, "Retry a failed webhook", "needs you");
       const boltDone = await createIssue(bolt, "Drop the legacy route", "done");
 
+      const acmeEpic = await createEpic(acme, "Login hardening");
+
+      await write("PATCH", `/projects/${acme}/issues/${acmeNeeds[0]!.number}`, {
+        epic: acmeEpic.number,
+        requestId: uuid(),
+      });
+
       await setTracker(false);
 
       const endpoint = process.env.BROWSER_WS_ENDPOINT;
@@ -198,6 +223,15 @@ test(
       page = await Page.create(connection, process.env.E2E_PAGE_URL ?? worker.url, worker.url);
 
       await page.setViewportSize({ width: 1280, height: 900 });
+
+      // Record the switch's own event; the hook's reaction is exercised below.
+      await page.addInitScript(() => {
+        window.addEventListener("dolly:issue-tracker-changed", () => {
+          const root = document.documentElement;
+
+          root.dataset.trackerChanged = String(Number(root.dataset.trackerChanged ?? "0") + 1);
+        });
+      });
 
       // A projects read that started before the switch write must not overwrite the newer answer.
       // Hold the first read, turn the tracker on, announce the switch, release the newer answer,
@@ -263,6 +297,9 @@ test(
       await setTracker(false);
 
       // The switch starts off, turns on through Settings, and the route answers from then on.
+      await page.evaluate(() => {
+        delete document.documentElement.dataset.trackerChanged;
+      });
       await open(page, "/settings/account", "#issue-tracker");
 
       const toggle = page.locator("#issue-tracker");
@@ -278,6 +315,7 @@ test(
       await toggle.click();
       await expect.poll(async () => (await setting()).enabled).toBe(true);
       await expect.poll(async () => await toggle.evaluate(toggleChecked)).toBe(true);
+      await expect(page.locator("html")).toHaveAttribute("data-tracker-changed", "1");
 
       // The link and its count appear only while the tracker is on.
       await open(page, "/", "#workspace-navigation");
@@ -328,6 +366,7 @@ test(
       await expect(page.getByText(boltNeeds.title, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeNeeds[0]!.key, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeReview.title, { exact: true })).toBeVisible();
+      await expect(page.locator(".issue-project-pill").first()).toBeVisible();
 
       for (let index = 0; index < 3; index += 1) {
         const row = await needsRows.nth(index).textContent();
@@ -361,6 +400,31 @@ test(
       ).toHaveText("Needs you 2");
       await expect(page.locator(".issues-project")).toHaveCount(0);
       await expect(page.getByText(boltNeeds.title, { exact: true })).toHaveCount(0);
+
+      const needsHeading = page.locator(
+        'section[aria-labelledby="issues-needs-you"] .issues-heading',
+      );
+
+      // A title search filters the loaded rows and the section counts.
+      const search = page.locator('input[aria-label="Search issues by title"]');
+
+      await search.fill("redirect");
+      await expect(needsHeading).toHaveText("Needs you 1");
+      await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
+      await search.fill("");
+      await expect(needsHeading).toHaveText("Needs you 2");
+
+      // The epic pill filters to the issue assigned to it; All epics clears it.
+      const epicPill = page.locator(".issue-epic").nth(1);
+
+      await expect(epicPill).toContainText(acmeEpic.key);
+      await epicPill.click();
+      await expect(needsHeading).toHaveText("Needs you 1");
+      await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
+      await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
+      await page.locator(".issue-epic").nth(0).click();
+      await expect(needsHeading).toHaveText("Needs you 2");
 
       await page.reload();
       await expect(page.locator("#issues-project")).toHaveAttribute("data-value", acme, {
@@ -439,10 +503,6 @@ test(
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, `/issues?project=${acme}`, "#issues-project");
 
-      const needsHeading = page.locator(
-        'section[aria-labelledby="issues-needs-you"] .issues-heading',
-      );
-
       const badge = page.locator('a[href="/issues"] .workspace-worker-count');
 
       await expect(needsHeading).toHaveText("Needs you 2");
@@ -454,6 +514,19 @@ test(
       await expect(
         page.getByText("The callback drops the state parameter.", { exact: true }),
       ).toBeVisible();
+      await expect(page.locator(".issue-epic-line")).toContainText(acmeEpic.key);
+
+      // Link a pull request through the panel, then unlink it.
+      await page.locator('input[aria-label="Pull request repository"]').fill("acme/web");
+      await page.locator('input[aria-label="Pull request number"]').fill("77");
+      await page.locator(".issue-pull-form .secondary-button").click();
+      await expect(page.getByText("acme/web#77", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await page.locator('button[aria-label="Unlink acme/web#77"]').click();
+      await expect(page.getByText("No pull requests linked.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
 
       const commentBox = page.locator("#issue-comment");
 

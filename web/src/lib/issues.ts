@@ -404,19 +404,109 @@ export function stableRequest(
   return held?.key === key ? held : { key, id: mint() };
 }
 
+/** Comments oldest first by their own id, with a duplicate ignored. */
+function insertComment(
+  comments: readonly IssueComment[],
+  comment: IssueComment,
+): readonly IssueComment[] {
+  if (comments.some((entry) => entry.id === comment.id)) return comments;
+
+  return [...comments, comment].sort((left, right) => left.id - right.id);
+}
+
 /** Apply a status answer without dropping comments that arrived while the move was in flight. */
 export function applyStatus(thread: IssueThread, update: IssueUpdate): IssueThread {
-  const comments =
-    update.comment && !thread.comments.some((entry) => entry.id === update.comment?.id)
-      ? [...thread.comments, update.comment]
-      : thread.comments;
-
-  return { ...thread, issue: update.issue, comments };
+  return {
+    ...thread,
+    issue: update.issue,
+    comments: update.comment ? insertComment(thread.comments, update.comment) : thread.comments,
+  };
 }
 
 /** Append a comment to the thread as it is now, after any status answer that landed first. */
 export function applyComment(thread: IssueThread, comment: IssueComment): IssueThread {
-  if (thread.comments.some((entry) => entry.id === comment.id)) return thread;
+  return { ...thread, comments: insertComment(thread.comments, comment) };
+}
 
-  return { ...thread, comments: [...thread.comments, comment] };
+/** Keep a move's optimistic status over a live reread until its write answers. */
+export function withPendingStatus(
+  thread: IssueThread,
+  status: IssueStatus | undefined,
+): IssueThread {
+  return status ? { ...thread, issue: { ...thread.issue, status } } : thread;
+}
+
+/** One epic as the tracker answers it; its status is derived from its issues. */
+const EpicRecord = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  status: Schema.String,
+  counts: Schema.Struct({ issues: Schema.Finite, done: Schema.Finite }),
+});
+
+export type Epic = typeof EpicRecord.Type;
+
+const EpicPageAnswer = Schema.Struct({
+  code: Schema.String,
+  epics: Schema.Array(EpicRecord),
+  nextCursor: Schema.NullOr(Schema.String),
+});
+
+/** One page of epics as the API answered it. */
+export function epicPage(text: string): readonly Epic[] {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(EpicPageAnswer))(text).epics;
+}
+
+/** `GET /api/projects/:code/epics`: the project's newest epics first. */
+export async function readEpics(code: string, signal?: AbortSignal): Promise<readonly Epic[]> {
+  return epicPage(
+    await request(`/projects/${encodeURIComponent(code)}/epics?limit=100`, undefined, signal),
+  );
+}
+
+const PullsAnswer = Schema.Struct({
+  code: Schema.String,
+  pulls: Schema.Array(PullRecord),
+  removed: Schema.optional(Schema.Boolean),
+});
+
+/** `POST …/issues/:number/pulls`: link an `owner/repo` and number; the answer is the new list. */
+export async function linkIssuePull(
+  code: string,
+  number: number,
+  repository: string,
+  pullNumber: number,
+  requestId: string = crypto.randomUUID(),
+): Promise<readonly IssuePull[]> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(PullsAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/issues/${number}/pulls`, {
+      repository,
+      number: pullNumber,
+      requestId,
+    }),
+  ).pulls;
+}
+
+/** `POST …/pulls/unlink`: remove one link; unlinking a missing link is a no-op, not an error. */
+export async function unlinkIssuePull(
+  code: string,
+  number: number,
+  repository: string,
+  pullNumber: number,
+  requestId: string = crypto.randomUUID(),
+): Promise<readonly IssuePull[]> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(PullsAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/issues/${number}/pulls/unlink`, {
+      repository,
+      number: pullNumber,
+      requestId,
+    }),
+  ).pulls;
 }

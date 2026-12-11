@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { projectEvent, watchProjects } from "./project-events";
+import { coalesceProjectEvents, projectEvent, watchProjects } from "./project-events";
 
 class Socket {
   static instances: Socket[] = [];
@@ -106,4 +106,40 @@ it("backs off dropped sockets and stops retrying on cleanup", () => {
   Socket.instances[2].onclose!();
   vi.advanceTimersByTime(60_000);
   expect(Socket.instances).toHaveLength(3);
+});
+
+it("coalesces a burst into one refresh without losing a code", () => {
+  vi.useFakeTimers();
+  const flushed: (readonly string[] | undefined)[] = [];
+  const burst = coalesceProjectEvents((codes) => flushed.push(codes));
+
+  burst.add(["ACME"]);
+  burst.add(["BOLT"]);
+  burst.add(["ACME"]);
+  vi.advanceTimersByTime(249);
+  expect(flushed).toEqual([]);
+  vi.advanceTimersByTime(1);
+  expect(flushed).toEqual([["ACME", "BOLT"]]);
+
+  for (let index = 0; index < 10; index += 1) burst.add([`P${index}`]);
+  vi.advanceTimersByTime(250);
+  expect(flushed).toHaveLength(2);
+  expect(flushed[1]).toHaveLength(10);
+});
+
+it("lets an everything frame cover named codes in the same burst and clears on reconnect", () => {
+  vi.useFakeTimers();
+  const flushed: (readonly string[] | undefined)[] = [];
+  const burst = coalesceProjectEvents((codes) => flushed.push(codes));
+
+  burst.add(["ACME"]);
+  burst.add();
+  burst.add(["BOLT"]);
+  vi.advanceTimersByTime(250);
+  expect(flushed).toEqual([undefined]);
+
+  burst.add(["ACME"]);
+  burst.clear();
+  vi.advanceTimersByTime(250);
+  expect(flushed).toEqual([undefined]);
 });

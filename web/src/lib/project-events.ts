@@ -73,3 +73,46 @@ export function watchProjects(onOpen: () => void, onEvent: (event: ProjectsEvent
     socket.close();
   };
 }
+
+/**
+ * Collect a burst of tracker events into one trailing refresh.
+ *
+ * `add` takes a frame's codes (undefined means "everything"); `onFlush` runs once, 250 ms after the
+ * first code that has no later flush, with the union. An "everything" in the burst wins over named
+ * codes. `clear` drops a pending burst, for a reconnect whose open reread covers it.
+ */
+export function coalesceProjectEvents(onFlush: (codes?: readonly string[]) => void, delay = 250) {
+  let pending: Set<string> | "all" | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const flush = () => {
+    timer = undefined;
+
+    const codes = pending;
+
+    pending = null;
+
+    if (codes === "all") onFlush();
+    else if (codes) onFlush([...codes]);
+  };
+
+  return {
+    add(codes?: readonly string[]) {
+      if (codes === undefined) pending = "all";
+      else if (pending !== "all") {
+        const held = pending ?? new Set<string>();
+
+        for (const code of codes) held.add(code);
+        pending = held;
+      }
+
+      clearTimeout(timer);
+      timer = setTimeout(flush, delay);
+    },
+    clear() {
+      clearTimeout(timer);
+      timer = undefined;
+      pending = null;
+    },
+  };
+}

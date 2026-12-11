@@ -722,6 +722,8 @@ export type ApiBody = {
   comment?: string;
   /** A tracker comment's body; the API calls it `text`. */
   text?: string;
+  /** A linked pull request's number. */
+  number?: number;
   /**
    * A message's own idempotency key, and on `POST /sessions` the start's: a retried request that
    * carries the same one is the same turn, or the same session, never a second one.

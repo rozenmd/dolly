@@ -6,6 +6,7 @@ import {
   countsFor,
   applyComment,
   applyStatus,
+  epicPage,
   issuePage,
   issueThread,
   mergeIssues,
@@ -18,6 +19,7 @@ import {
   stableRequest,
   type Issue,
   type IssueComment,
+  withPendingStatus,
   type IssuePage,
   type Project,
 } from "./issues";
@@ -368,7 +370,7 @@ describe("detail writes", () => {
     const moveAfterComment = applyStatus(commentThenMove, moved);
 
     expect(moveAfterComment.issue.status).toBe("in review");
-    expect(moveAfterComment.comments.map((entry) => entry.id)).toEqual([1, 2, 4, 3]);
+    expect(moveAfterComment.comments.map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
 
     const moveThenComment = applyComment(applyStatus(base, moved), later);
 
@@ -381,4 +383,54 @@ describe("detail writes", () => {
 
     expect(applyComment(base, comment(1, "First.")).comments).toHaveLength(1);
   });
+});
+
+describe("epics", () => {
+  it("reads an epic page with its derived status and done count", () => {
+    const epics = epicPage(
+      JSON.stringify({
+        code: "ACME",
+        epics: [
+          {
+            number: 4,
+            code: "ACME",
+            key: "ACME-4",
+            title: "Ship the export",
+            description: "One export a week.",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_100_000,
+            status: "needs you",
+            counts: { issues: 5, done: 2 },
+          },
+        ],
+        nextCursor: null,
+      }),
+    );
+
+    expect(epics).toHaveLength(1);
+    expect(epics[0]).toMatchObject({ key: "ACME-4", status: "needs you" });
+    expect(epics[0]?.counts).toEqual({ issues: 5, done: 2 });
+  });
+
+  it("rejects a page without the counts an epic needs", () => {
+    expect(() =>
+      epicPage(
+        JSON.stringify({
+          code: "ACME",
+          epics: [{ number: 4, code: "ACME", key: "ACME-4", title: "No counts" }],
+          nextCursor: null,
+        }),
+      ),
+    ).toThrow();
+  });
+});
+
+it("keeps a move's optimistic status over a live reread", () => {
+  const base = threadWith([comment(1, "First.")]);
+  const reread = { ...base, issue: { ...base.issue, status: "needs you" as const } };
+
+  expect(withPendingStatus(reread, "done").issue.status).toBe("done");
+  expect(withPendingStatus(reread, undefined).issue.status).toBe("needs you");
 });

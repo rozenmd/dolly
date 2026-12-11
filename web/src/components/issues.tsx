@@ -9,17 +9,19 @@ import {
   projectChoices,
   projectName,
   projectNeedsYou,
+  readEpics,
   readIssuePage,
   readNeedsYou,
   readProjects,
   sectionFromPages,
+  type Epic,
   type Issue,
   type IssueStatus,
   type Project,
   type Section,
 } from "../lib/issues";
 import { ago } from "../lib/time";
-import { watchProjects } from "../lib/project-events";
+import { coalesceProjectEvents, watchProjects } from "../lib/project-events";
 import { Picker } from "./picker";
 
 /** One page of issues per section, and per project when "All projects" is selected. */
@@ -161,20 +163,39 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   useEffect(() => {
     if (!connected || state.enabled !== true) return;
 
-    const announce = (kind: "open" | "event", codes?: readonly string[]) => {
+    let opened = false;
+
+    const burst = coalesceProjectEvents((codes) => {
       liveSequence.current += 1;
       setLive({
         sequence: liveSequence.current,
-        kind,
+        kind: "event",
         ...(codes !== undefined && { codes }),
       });
       reloadRef.current();
-    };
+    });
 
-    return watchProjects(
-      () => announce("open"),
-      (event) => announce("event", event.codes),
+    const stop = watchProjects(
+      () => {
+        // The initial page load covers the first open; a reconnect has a gap to close.
+        if (!opened) {
+          opened = true;
+
+          return;
+        }
+
+        burst.clear();
+        liveSequence.current += 1;
+        setLive({ sequence: liveSequence.current, kind: "open" });
+        reloadRef.current();
+      },
+      (event) => burst.add(event.codes),
     );
+
+    return () => {
+      burst.clear();
+      stop();
+    };
   }, [connected, state.enabled]);
 
   return { ...state, live, reload };
@@ -270,6 +291,9 @@ export function IssuesView({
 }) {
   const [view, setView] = useState<View>({ phase: "loading" });
   const [doneOpen, setDoneOpen] = useState(readDoneOpen);
+  const [epics, setEpics] = useState<readonly Epic[]>([]);
+  const [epicKey, setEpicKey] = useState("");
+  const [search, setSearch] = useState("");
   const [reloadVersion, setReloadVersion] = useState(0);
   const loads = useRef(0);
   const live = useRef(true);
@@ -285,6 +309,15 @@ export function IssuesView({
 
   const effective =
     selected && projects.some((project) => project.code === selected) ? selected : "";
+
+  useEffect(() => {
+    setEpicKey("");
+    setSearch("");
+  }, [effective]);
+
+  useEffect(() => {
+    if (epicKey && !epics.some((epic) => epic.key === epicKey)) setEpicKey("");
+  }, [epicKey, epics]);
 
   useEffect(
     () => () => {
@@ -321,6 +354,16 @@ export function IssuesView({
         );
 
         if (seq !== loads.current || signal.aborted || !live.current) return;
+
+        // Epics are a toolbar, not the list's data: a project that cannot answer them still shows
+        // its issues.
+        const epicLists = await Promise.all(
+          chosen.map((project) => readEpics(project.code, signal).catch(() => [])),
+        );
+
+        if (seq !== loads.current || signal.aborted || !live.current) return;
+
+        setEpics(epicLists.flat());
 
         const sections = emptySections();
 
@@ -489,13 +532,31 @@ export function IssuesView({
 
   const now = Date.now();
 
+  const query = search.trim().toLowerCase();
+  const activeEpic = epics.find((epic) => epic.key === epicKey);
+  const filtering = Boolean(activeEpic) || query.length > 0;
+
+  const matches = (issue: Issue) => {
+    const inEpic =
+      !activeEpic || (issue.code === activeEpic.code && issue.epicNumber === activeEpic.number);
+
+    const inSearch = query.length === 0 || issue.title.toLowerCase().includes(query);
+
+    return inEpic && inSearch;
+  };
+
+  const filtered = (status: IssueStatus) => view.sections[status].issues.filter(matches);
+
+  const countFor = (status: IssueStatus) =>
+    filtering ? filtered(status).length : view.sections[status].count;
+
   const rows = (status: IssueStatus) => (
     <ul
       className="issues-list"
       id={status === "done" ? "issues-done-list" : undefined}
       hidden={status === "done" && !doneOpen}
     >
-      {view.sections[status].issues.map((issue) => (
+      {filtered(status).map((issue) => (
         <IssueRow
           key={issue.key}
           issue={issue}
@@ -534,14 +595,11 @@ export function IssuesView({
   };
 
   const section = (status: IssueStatus) => {
+    const count = countFor(status);
+
     const counted = (
-      <span
-        className="thread-count"
-        aria-label={`${view.sections[status].count} ${
-          view.sections[status].count === 1 ? "issue" : "issues"
-        }`}
-      >
-        {view.sections[status].count}
+      <span className="thread-count" aria-label={`${count} ${count === 1 ? "issue" : "issues"}`}>
+        {count}
       </span>
     );
 
@@ -578,7 +636,54 @@ export function IssuesView({
     );
   };
 
-  return layout(<div className="issues-inner">{ISSUE_STATUSES.map(section)}</div>);
+  const toolbar = (
+    <div className="issues-toolbar">
+      <input
+        className="input issues-search"
+        type="search"
+        aria-label="Search issues by title"
+        placeholder="Search issues"
+        value={search}
+        onChange={(event) => setSearch(event.target.value)}
+      />
+      {epics.length > 0 && (
+        <div className="issues-epics" role="group" aria-label="Filter by epic">
+          <button
+            type="button"
+            className={`issue-epic ${activeEpic ? "" : "active"}`}
+            aria-pressed={!activeEpic}
+            onClick={() => setEpicKey("")}
+          >
+            All epics
+          </button>
+          {epics.map((epic) => (
+            <button
+              key={epic.key}
+              type="button"
+              className={`issue-epic ${epicKey === epic.key ? "active" : ""}`}
+              aria-pressed={epicKey === epic.key}
+              title={`${epic.title} · ${epic.status}`}
+              onClick={() => setEpicKey(epicKey === epic.key ? "" : epic.key)}
+            >
+              <span className="issue-epic-key">{epic.key}</span>
+              <span className="issue-epic-title">{epic.title}</span>
+              <span className="issue-epic-count">
+                {epic.counts.done}/{epic.counts.issues}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {filtering && <p className="issues-filter-note">Showing loaded matches.</p>}
+    </div>
+  );
+
+  return layout(
+    <div className="issues-inner">
+      {toolbar}
+      {ISSUE_STATUSES.map(section)}
+    </div>,
+  );
 }
 
 function IssueRow({
@@ -608,7 +713,11 @@ function IssueRow({
       >
         <span className="issues-key">{issue.key}</span>
         <span className="issues-title">{issue.title}</span>
-        {showProject && <span className="issues-project">{projectName(projects, issue.code)}</span>}
+        {showProject && (
+          <span className="issues-project">
+            <span className="issue-project-pill">{projectName(projects, issue.code)}</span>
+          </span>
+        )}
         <span className="issues-time">{ago(issue.updatedAt, now)}</span>
       </Link>
     </li>
