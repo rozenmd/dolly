@@ -907,7 +907,7 @@ it("delivers a waiting marker written after the thread's last drain, from the re
   expect(warned).not.toContain("web_creation_unreadable");
 }, 60_000);
 
-it("drops a waiting marker it cannot read, and still delivers the ones after it", async () => {
+it("keeps a waiting marker it cannot read, and still delivers the ones after it", async () => {
   await switchGitHubOn();
 
   const first = comment(11);
@@ -951,10 +951,11 @@ it("drops a waiting marker it cannot read, and still delivers the ones after it"
         .then((state) => state?.deliveries),
   );
 
-  // The two deliveries were taken, in arrival order; the marker nothing can deliver is gone, logged
-  // once, and did not block them.
+  // The two deliveries were taken, in arrival order; the marker this build cannot read is KEPT
+  // exactly as it was (a newer build may hold a delivery GitHub was told is accepted), logged once,
+  // and did not block them.
   expect(Object.keys(record ?? {})).toEqual([deliveryKey(second), deliveryKey(third)]);
-  expect(await stored("owner", unreadable)).toBeUndefined();
+  expect(await stored("owner", unreadable)).toBe("not a waiting delivery");
   expect(warned.filter((event) => event === "github_waiting_unreadable")).toHaveLength(1);
 }, 60_000);
 
@@ -986,6 +987,104 @@ it("orders a review when its record is written, so two overlapping reviews canno
   expect(after?.previous).toBeUndefined();
   expect(Object.keys(after?.events ?? {})).toEqual([deliveryKey(first)]);
   expect(secondId).not.toBe(firstId);
+}, 60_000);
+
+it("keeps a wait marker a newer build wrote, and delivers the ones that follow it", async () => {
+  await switchGitHubOn();
+
+  const first = comment(11);
+  const second = comment(12);
+  const publicId = created(await create(first));
+
+  const future = githubWaitingKey(githubThreadKey(first), `review:${"f".repeat(40)}`);
+
+  const futureRecord = {
+    thread: githubThreadKey(first),
+    publicId,
+    // A delivery shape this build does not know: a newer build's marker, in a deploy's first
+    // minutes or after a rollback.
+    delivery: { kind: "future", payload: 1 },
+    at: Date.now() - 5,
+    retry: 2,
+  };
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put(future, futureRecord);
+    await state.storage.put(githubWaitingKey(githubThreadKey(first), deliveryKey(second)), {
+      thread: githubThreadKey(first),
+      publicId,
+      delivery: second,
+      at: Date.now(),
+    });
+  });
+
+  const warned: string[] = [];
+
+  const spy = vi.spyOn(console, "warn").mockImplementation((event: string) => {
+    warned.push(event);
+  });
+
+  await repair();
+
+  spy.mockRestore();
+
+  const record = await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(publicId)),
+    (agent) =>
+      agent["harness"]
+        .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+        .then((state) => state?.deliveries),
+  );
+
+  // The readable delivery went; the newer build's marker is still there, exactly as it was, for the
+  // build that can read it.
+  expect(Object.keys(record ?? {})).toEqual([deliveryKey(second)]);
+  expect(await stored("owner", future)).toEqual(futureRecord);
+  expect(warned.filter((event) => event === "github_waiting_unreadable")).toHaveLength(1);
+}, 60_000);
+
+it("starts on the owner's fallback in its own object, and records it like a session owner hosts", async () => {
+  await switchGitHubOn();
+
+  const delivery = comment(11);
+
+  const startedOn = {
+    from: "gpt-6-sol",
+    to: "claude-opus-5-5",
+    reason: "unavailable" as const,
+    at: Date.now(),
+    returnAt: Date.now() + 900_000,
+    returnThinkingLevel: "low" as const,
+    speed: "standard" as const,
+  };
+
+  const answered = await runInDurableObject(owner(), (agent) =>
+    agent["createGitHubSession"](delivery, {
+      model: { provider: "anthropic" as const, modelId: "claude-opus-5-5" },
+      thinkingLevel: "low" as const,
+      startedOn,
+    }),
+  );
+
+  if ("error" in answered) throw new Error(answered.error);
+
+  const object = env.AGENT.getByName(sessionObjectNameOf(answered.publicId));
+  const conversation = await conversationOf(sessionObjectNameOf(answered.publicId));
+
+  // The creation's marker carried the fallback into the object's begin, which recorded the same
+  // start an `owner`-hosted session records: the state it returns from, and the effort it returns
+  // to.
+  const metadata = await runInDurableObject(object, async (_, state) =>
+    state.storage.get<{ fallback?: { from?: string; to?: string; returnThinkingLevel?: string } }>(
+      sessionMetadataKey(conversation),
+    ),
+  );
+
+  expect(metadata?.fallback).toMatchObject({
+    from: "gpt-6-sol",
+    to: "claude-opus-5-5",
+    returnThinkingLevel: "low",
+  });
 }, 60_000);
 
 it("reads a marker a build cannot decode as a creation it does not run", async () => {

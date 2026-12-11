@@ -16,6 +16,7 @@ import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 import type { SavedSession } from "../src/session-contracts";
 import { headers, signIn } from "./session";
+import { sessionObjectNameOf } from "./session-id";
 import { mockFetch } from "./titles";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
@@ -718,6 +719,134 @@ it("records a command's session starting on the owner's fallback, and returns it
   const now = vi.spyOn(Date, "now").mockImplementation(() => later);
 
   await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  now.mockRestore();
+
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+  expect(await text()).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+}, 25_000);
+
+it("records and returns a fallback for a session in its own object, as for one owner hosts", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    await state.storage.put("credential:anthropic", {
+      type: "api_key",
+      key: `sk-ant-oat01-${"a".repeat(64)}`,
+    });
+
+    await agent.setSessionObjects(false, undefined, { github: true });
+  });
+
+  const hosts: string[] = [];
+  const github = vi.mocked(globalThis.fetch).getMockImplementation();
+
+  if (!github) throw new Error("The fetch fake is not installed");
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.github.com") return github(url, init);
+
+    hosts.push(parsed.hostname);
+
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_claude",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Answered by Opus" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+      { type: "message_stop" },
+    ];
+
+    return new Response(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          model: "gpt-6-sol",
+          fallbackModel: "claude-opus-5-5",
+          fallbackThinkingLevel: "low",
+        }),
+      })
+    ).status,
+  ).toBe(200);
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        issue: { ...payload.issue, number: 11 },
+        comment: { ...payload.comment, id: 1100 },
+      })
+    ).status,
+  ).toBe(202);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+
+  const row = async () =>
+    (
+      await (
+        await SELF.fetch("https://worker/api/sessions", { headers })
+      ).json<{ id: string; model: string; thinkingLevel?: string; chief?: boolean }[]>()
+    ).find((session) => !session.chief);
+
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-5");
+
+  const session = (await row())!;
+
+  expect(session).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(hosts.every((host) => host === "api.anthropic.com")).toBe(true);
+
+  const text = async () =>
+    (await SELF.fetch(`https://worker/api/sessions/${session.id}`, { headers })).text();
+
+  // The object recorded the same start an owner-hosted session records.
+  await expect
+    .poll(text, { timeout: 15_000 })
+    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await text()).toContain("at low effort");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  // The return is the object's own alarm, exactly as it is for a session `owner` hosts.
+  await runDurableObjectAlarm(env.AGENT.getByName(sessionObjectNameOf(session.id)));
   now.mockRestore();
 
   await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("gpt-6-sol");

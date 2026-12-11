@@ -195,6 +195,7 @@ import {
   type GitHubDeliveryLiveAnswer,
   type GitHubHandoffAnswer,
   type GitHubPromptAnswer,
+  type GitHubFallbackStart,
   type GitHubSessionClaim,
   type HandoffDeps,
   type HandoffOwner,
@@ -554,6 +555,7 @@ import {
   fallbackEffort,
   modelError,
   normalizeEffort,
+  SPEEDS,
   ultrafastPlan,
   type Effort,
 } from "./model-capabilities";
@@ -897,6 +899,10 @@ export type GitHubBeginConfig = {
   workspace?: WorkspaceState;
   /** `READ_ONLY_TOOLS` for a review: an allowlist, so a tool added later is not offered to it. */
   tools?: readonly string[];
+  /** The owner fallback it starts on, when its own model could not run. */
+  startedOn?: GitHubFallbackStart;
+  /** The effort it runs at there: the admission's own (`IntakeAgent.thinkingLevel`). */
+  thinkingLevel?: Effort;
 };
 
 /**
@@ -1206,6 +1212,8 @@ export type SessionCreation = SessionCreationJob &
         delivery: GitHubDelivery;
         /** Whether it is a review's session: read-only, with `READ_ONLY_TOOLS`, pinned to the head. */
         review: boolean;
+        /** The fallback it starts on, when its own model could not run (see `WebCreationStart`). */
+        startedOn?: GitHubFallbackStart;
         /**
          * Its own checkout, still naming its branch by REMOTE_CHILD_TOKEN: the creator resolves it
          * with the id it minted (session-remote.ts's `resolveWorkspaceIds`). The ref is the pull
@@ -2331,6 +2339,14 @@ function githubSessionCreation(
     thinkingLevel: agent.thinkingLevel,
     delivery,
     review,
+    ...(agent.startedOn !== undefined && {
+      startedOn: {
+        from: agent.startedOn.from,
+        to: agent.startedOn.to,
+        returnThinkingLevel: agent.startedOn.returnThinkingLevel,
+        ...(agent.startedOn.speed !== undefined && { speed: agent.startedOn.speed }),
+      },
+    }),
     workspace: githubWorkspace(delivery, review),
   };
 }
@@ -2342,6 +2358,14 @@ function githubCreationParts(delivery: GitHubDelivery, agent: IntakeAgent) {
     model: agent.model.modelId,
     thinkingLevel: agent.thinkingLevel,
     review: "kind" in delivery,
+    ...(agent.startedOn !== undefined && {
+      startedOn: {
+        from: agent.startedOn.from,
+        to: agent.startedOn.to,
+        returnThinkingLevel: agent.startedOn.returnThinkingLevel,
+        ...(agent.startedOn.speed !== undefined && { speed: agent.startedOn.speed }),
+      },
+    }),
   };
 }
 
@@ -2356,6 +2380,7 @@ function githubClaim(
     model: string;
     thinkingLevel?: string;
     review: boolean;
+    startedOn?: GitHubFallbackStart;
   },
   publicId: PublicSessionId,
   at = Date.now(),
@@ -2367,6 +2392,7 @@ function githubClaim(
     model: parts.model,
     ...(parts.thinkingLevel !== undefined && { thinkingLevel: parts.thinkingLevel }),
     review: parts.review === true,
+    ...(parts.startedOn !== undefined && { startedOn: parts.startedOn }),
     ...(searchShard !== undefined && { searchShard }),
     at,
   };
@@ -2387,6 +2413,7 @@ function claimedGitHubCreation(claimKey: string, claim: GitHubSessionClaim): Git
     ...(claim.thinkingLevel !== undefined && { thinkingLevel: claim.thinkingLevel }),
     delivery: claim.delivery,
     review: claim.review === true,
+    ...(claim.startedOn !== undefined && { startedOn: claim.startedOn }),
     workspace: githubWorkspace(claim.delivery, claim.review === true),
   };
 }
@@ -2401,6 +2428,10 @@ function githubBeginConfig(
     // An allowlist, so tools added later are not offered to a read-only session — main's answer for
     // a review's session. A comment thread keeps every tool, as it does today.
     ...(plan.review && { tools: [...READ_ONLY_TOOLS] }),
+    ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
+    ...(plan.thinkingLevel !== undefined && {
+      thinkingLevel: normalizeEffort(plan.model, plan.thinkingLevel),
+    }),
   };
 }
 
@@ -8306,7 +8337,7 @@ export class Agent extends DurableObject<Env> {
         // gives such a session none until its first answer titles it) and no prompt: the delivery
         // task carries that. Every write is a no-op on a repeat.
         if (input.kind === "github") {
-          const { workspace, tools } = input.config;
+          const { workspace, tools, startedOn } = input.config;
 
           yield* attempt("session.begin.github", () =>
             this.harness.commit(async (tx) => {
@@ -8323,6 +8354,43 @@ export class Agent extends DurableObject<Env> {
               if (tools) (await tx.doc(AgentDoc, id)).tools = [...tools];
             }, BACKGROUND_CONTEXT),
           );
+
+          // It started on the owner's fallback because its own model could not run: the same record a
+          // session `owner` hosts keeps (state, return time, one line in the transcript, the wake that
+          // returns it) is written through the same code a web creation's start goes through.
+          if (startedOn)
+            yield* attempt("session.begin.github.start", () =>
+              this.recordChildStart(
+                adopted.conversation,
+                {
+                  spawned: false,
+                  startedOn: {
+                    from: startedOn.from,
+                    to: startedOn.to,
+                    returnThinkingLevel: normalizeEffort(
+                      startedOn.from,
+                      startedOn.returnThinkingLevel,
+                    ),
+                  },
+                  fallbackTarget: {
+                    model: startedOn.to,
+                    // The effort it runs at on the fallback: the admission's own, as `owner`'s
+                    // `startOnFallback` records it for a session it hosts.
+                    ...(input.config.thinkingLevel !== undefined && {
+                      thinkingLevel: input.config.thinkingLevel,
+                    }),
+                    ...(startedOn.speed !== undefined && {
+                      // SAFETY: the claim's `speed` is `FallbackState.speed`, written by the admission
+                      // as one of `SPEEDS`; a value outside them is dropped rather than asserted.
+                      speed: (SPEEDS as readonly string[]).includes(startedOn.speed)
+                        ? (startedOn.speed as Speed)
+                        : undefined,
+                    }),
+                  },
+                },
+                Date.now(),
+              ),
+            );
 
           // Watch its runs from here, before `owner` publishes it: the running dot on its row is
           // this object's answer, and its first run is the delivery's first prompt.
@@ -14143,9 +14211,13 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Finish one waiting marker (`create-open-github-wait:…`): drain the thread it names, so the
-   * delivery it holds is taken by its session. A marker this build cannot read cannot be delivered
-   * by any build — it holds no delivery — so it is logged once and removed: left in place it would
-   * be listed by every repair pass and answered for nobody.
+   * delivery it holds is taken by its session.
+   *
+   * A marker this build cannot read is left EXACTLY as it is, logged once, and counted for nobody.
+   * It may be a record a newer build wrote (a deploy's first minutes, or a rollback) holding a
+   * delivery GitHub was already told is accepted: deleting it would drop that delivery for good,
+   * while keeping it costs one entry in a page the repair already lists and lets the build that can
+   * read it finish it. Same answer as a creation marker this build cannot decode.
    */
   private async repairGitHubWaiting(
     marker: string,
@@ -14154,13 +14226,11 @@ export class Agent extends DurableObject<Env> {
     const waiting = claimedGitHubWaiting(value);
 
     if (waiting === undefined) {
-      if (this.unreadableGitHubWaiting.has(marker)) return;
+      if (!this.unreadableGitHubWaiting.has(marker)) {
+        this.unreadableGitHubWaiting.add(marker);
 
-      this.unreadableGitHubWaiting.add(marker);
-
-      console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
-
-      await this.ctx.storage.delete(marker);
+        console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
+      }
 
       return;
     }
@@ -14201,16 +14271,15 @@ export class Agent extends DurableObject<Env> {
     for (const [marker, value] of read) {
       const record = claimedGitHubWaiting(value);
 
-      // A marker this build cannot read holds no delivery: it cannot be drained by anyone, so it is
-      // logged once and removed, and the deliveries after it still go (never blocking the rest).
+      // A marker this build cannot read is skipped, not deleted: it may be a newer build's record
+      // (a deploy or a rollback), and the delivery it holds was acknowledged. The ones after it
+      // still go, so an unreadable marker never blocks the rest.
       if (record === undefined) {
         if (!this.unreadableGitHubWaiting.has(marker)) {
           this.unreadableGitHubWaiting.add(marker);
 
           console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
         }
-
-        await this.ctx.storage.delete(marker);
 
         continue;
       }

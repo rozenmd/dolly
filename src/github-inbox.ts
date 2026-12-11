@@ -409,8 +409,22 @@ export type GitHubSessionClaim = {
   review: boolean;
   /** The search object the session was assigned at creation (search-assignment.ts). */
   searchShard?: string;
+  /**
+   * The owner fallback it starts on, when its own model could not run (`IntakeAgent.startedOn`):
+   * carried through the creation so the object's `begin` records the same start a session `owner`
+   * hosts records, and returns to the saved default on the same alarm.
+   */
+  startedOn?: GitHubFallbackStart;
   /** Epoch ms, from `owner`'s clock, when the session was created (its origin record's `at`). */
   at: number;
+};
+
+/** The fallback a GitHub session starts on, as the admission resolved it (see `IntakeAgent`). */
+export type GitHubFallbackStart = {
+  from: string;
+  to: string;
+  returnThinkingLevel: string;
+  speed?: string;
 };
 
 /**
@@ -426,6 +440,15 @@ const StoredGitHubClaim = Schema.Struct({
   thinkingLevel: Schema.optional(Schema.String),
   review: Schema.Boolean,
   searchShard: Schema.optional(Schema.String),
+  // Optional, so a marker this build wrote before the field existed still decodes.
+  startedOn: Schema.optional(
+    Schema.Struct({
+      from: Schema.String,
+      to: Schema.String,
+      returnThinkingLevel: Schema.String,
+      speed: Schema.optional(Schema.String),
+    }),
+  ),
   at: Schema.Number,
 });
 
