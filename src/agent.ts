@@ -7149,6 +7149,11 @@ export class Agent extends DurableObject<Env> {
 
     if (this.role !== "session" || adopted === undefined || shard === undefined) return;
 
+    // A push that failed waits out its deadline however many turns finish in between: its rows are
+    // durable in the index, and the alarm is what retries them. A continuation's deadline is due
+    // when it is set, so this never holds back work that is ready.
+    if (this.feedRetryAt !== undefined && this.feedRetryAt > Date.now()) return;
+
     if (this.feedSending) {
       this.feedPending = true;
 
@@ -7213,6 +7218,17 @@ export class Agent extends DurableObject<Env> {
     }
 
     await this.continueFeed();
+  }
+
+  /**
+   * Whether this object's index holds a row the shard has not been sent: one bounded read from the
+   * durable cursor. A cold start cannot know what a stopped instance was about to push, so this is
+   * how the alarm finds the work whose in-memory deadline died with that instance.
+   */
+  private async feedBacklog() {
+    const cursor = await this.feedFrom();
+
+    return this.feedRows(cursor.local, 1).length > 0;
   }
 
   /**
@@ -8409,6 +8425,18 @@ export class Agent extends DurableObject<Env> {
 
       if (open.size > 0) this.webRepairAt = Date.now();
     }
+
+    // A session object with a search shard can be stopped with feed work outstanding: the deadline
+    // that continues the feed lives in memory, so a cold start asks the durable cursor whether the
+    // index holds rows it has not pushed, and lets the alarm take them. Without this a backlog — or
+    // a push rejected just before the object stopped — waits for a turn that may never come. Gated
+    // on the shard, so an object with no feed (every object today) reads nothing here.
+    if (
+      this.role === "session" &&
+      this.adopted?.shard !== undefined &&
+      (yield* Effect.promise(() => this.feedBacklog()))
+    )
+      this.feedRetryAt = Date.now();
 
     yield* this.arm({ active: true });
 

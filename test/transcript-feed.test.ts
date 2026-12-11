@@ -515,6 +515,71 @@ it("resumes after a restart between the push and the cursor write, with no dupli
   expect((await shardRows()).map((stored) => stored.seq)).toEqual([1, 2, 3, 4]);
 }, 40_000);
 
+it("recovers a backlog a stopped instance left, with no turn to trigger it", async () => {
+  const { publicId, name, stub } = spawned();
+  const adopted = await adopt(stub, publicId, SHARD);
+
+  // The whole backlog is indexed and nothing has been pushed: the instance stops before any of it
+  // goes out, and no turn will ever run again to notice.
+  await appendRows(
+    name,
+    Number(adopted.conversationId),
+    Array.from({ length: 300 }, (_, index) => ({
+      entryId: 1000 + index,
+      text: `line ${index} of a backlog nobody pushed`,
+    })),
+  );
+  await abortAllDurableObjects();
+
+  // Any request starts the object again, and its start is where the recovery runs: it finds the
+  // backlog from the durable cursor and hands it to the alarm, which catches up on its own.
+  await runInDurableObject(home(name), (agent) => agent["feedFailures"]);
+  await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 30_000 }).toBe(300);
+
+  expect(await stored<FeedCursor>(name, FEED_CURSOR_KEY)).toMatchObject({ pushed: 300 });
+  expect((await search("backlog")).total).toBe(300);
+}, 60_000);
+
+it("waits out a failed push's back-off instead of pushing again on the next turn", async () => {
+  mockFetch(async () => answer("Recorded"));
+
+  const { publicId, name, stub } = spawned();
+  await adopt(stub, publicId, SHARD);
+
+  const rejected = vi.spyOn(TranscriptSearch.prototype, "push").mockImplementation(async () => {
+    throw new Error("push is not implemented by this object");
+  });
+
+  await stub.prompt(publicId, "The first message", crypto.randomUUID());
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["feedFailures"]), { timeout: 20_000 })
+    .toBe(1);
+
+  // The shard answers again, and the failed push's deadline is still in the future: the next turn
+  // leaves its rows to that deadline rather than spending an RPC the back-off forbids. (The
+  // deadline is pushed out so a slow machine cannot let it come due mid-test.)
+  rejected.mockRestore();
+
+  const pushes = vi.spyOn(TranscriptSearch.prototype, "push");
+
+  await runInDurableObject(stub, (agent) => {
+    agent["feedRetryAt"] = Date.now() + 60_000;
+  });
+  await stub.prompt(publicId, "The second message", crypto.randomUUID());
+  await expect.poll(() => localRows(name), { timeout: 20_000 }).toBe(4);
+
+  expect(pushes).not.toHaveBeenCalled();
+  expect((await stats()).rows).toBe(0);
+
+  // The deadline passes, and the alarm sends every row the index holds — both turns' worth.
+  await runInDurableObject(stub, (agent) => {
+    agent["feedRetryAt"] = Date.now() - 1;
+  });
+  await runDurableObjectAlarm(stub);
+  await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 20_000 }).toBe(4);
+  expect(await stored<FeedCursor>(name, FEED_CURSOR_KEY)).toMatchObject({ pushed: 4 });
+}, 40_000);
+
 it("does no feed work at all in owner", async () => {
   mockFetch(async () => answer("Noted"));
 
