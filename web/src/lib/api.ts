@@ -17,7 +17,7 @@ import { parseCiWaitMessage, type CiWaitOutcome } from "../../../src/ci-wait-mes
 import { parseSessionMessage, type SessionMessage } from "../../../src/child-report-message";
 import { slackMessageBody } from "../../../src/slack-message";
 import { stepDetail } from "../../../src/tool-activity";
-import { COMPACTION_ENTRY_KIND, summaryText } from "../../../src/compaction-summary";
+import { compactionSummary } from "../../../src/compaction-summary";
 import { ASK_OWNER_TOOL_NAME } from "../../../src/attention";
 import { interrupts, stripInterruptNote } from "../../../src/interrupt-message";
 
@@ -339,31 +339,6 @@ function lastQuestion(turn: Turn, asked: Map<string, string>) {
   return undefined;
 }
 
-/**
- * The summary a compaction entry holds, when it has Pi's shape: one user message carrying it.
- * Anything else (no message, or a message of another role) is left to the ordinary mapping, so an
- * odd entry still shows rather than vanishing.
- */
-function compactionSummary(
-  entry: (typeof Snapshot.Type)["entries"][number],
-): Turn["compaction"] | undefined {
-  if (entry.kind !== COMPACTION_ENTRY_KIND) return undefined;
-
-  const [message, ...rest] = entry.model ?? [];
-
-  if (rest.length > 0 || message?.role !== "user") return undefined;
-
-  const text = summaryText(messageText(message));
-
-  if (!text.trim()) return undefined;
-
-  const summary: NonNullable<Turn["compaction"]> = { id: String(entry.id), text };
-
-  if (message.timestamp !== undefined) summary.at = message.timestamp;
-
-  return summary;
-}
-
 /** Groups a flat Pi transcript into prompt/response turns, folding tool calls into steps. */
 export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
   const turns: Turn[] = [];
@@ -612,11 +587,19 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         text: notice.text,
       });
 
-    const compaction = compactionSummary(entry);
+    // The same predicate the turn index uses: an odd entry stays the owner's message in both.
+    const summary = compactionSummary(entry);
 
-    if (compaction)
+    if (summary) {
+      const compaction: NonNullable<Turn["compaction"]> = {
+        id: String(entry.id),
+        text: summary.text,
+      };
+
+      if (summary.at !== undefined) compaction.at = summary.at;
+
       turns.push({ id: `${entry.id}-0`, compaction, items: [], steps: 0, running: false });
-    else
+    } else
       for (const [index, message] of (entry.model ?? []).entries())
         add(message, `${entry.id}-${index}`);
     const turn = turns.at(-1);

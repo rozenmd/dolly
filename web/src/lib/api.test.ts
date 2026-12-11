@@ -6,6 +6,11 @@ import { sessionWaitMessage } from "../../../src/ci-wait-message";
 import { INTERRUPT_NOTE_BLOCK } from "../../../src/interrupt-message";
 import { readSessions, Snapshot, turnsFromSnapshot, sessionBody, queueFromSnapshot } from "./api";
 import { spawnedThreadId } from "./session-threads";
+import {
+  COMPACTION_ENTRY_KIND,
+  SUMMARY_LEAD_IN,
+  summaryText,
+} from "../../../src/compaction-summary";
 import { pendingSends } from "./pending-sends";
 import { railMarks } from "./turn-rail";
 
@@ -911,12 +916,11 @@ describe("session transcript", () => {
 describe("compaction summaries", () => {
   const summary = (id: number, text: string, timestamp = id) => ({
     id,
-    kind: "pi.compaction",
+    kind: COMPACTION_ENTRY_KIND,
     model: [{ role: "user", content: [{ type: "text", text }], timestamp }],
   });
 
-  const wrapped = (body: string) =>
-    `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${body}\n</summary>`;
+  const wrapped = (body: string) => `${SUMMARY_LEAD_IN}\n\n<summary>\n${body}\n</summary>`;
 
   const transcript = (entries: unknown[]) =>
     Schema.decodeUnknownSync(Snapshot)({ entries, docs: {} });
@@ -1048,17 +1052,29 @@ describe("compaction summaries", () => {
   });
 
   it("falls back to today's rendering for a compaction entry it cannot read", () => {
-    const [assistantEntry, emptyEntry] = turnsFromSnapshot(
+    const [assistantEntry, emptyEntry, twoMessages] = turnsFromSnapshot(
       transcript([
         {
           id: 1,
-          kind: "pi.compaction",
+          kind: COMPACTION_ENTRY_KIND,
           model: [{ role: "assistant", content: [{ type: "text", text: "Not a summary" }] }],
         },
         {
           id: 2,
-          kind: "pi.compaction",
+          kind: COMPACTION_ENTRY_KIND,
           model: [{ role: "user", content: [{ type: "text", text: "" }], timestamp: 2 }],
+        },
+        {
+          id: 3,
+          kind: COMPACTION_ENTRY_KIND,
+          model: [
+            {
+              role: "user",
+              content: "Not the shape: one message, or it is the owner's",
+              timestamp: 3,
+            },
+            { role: "user", content: "Both of them", timestamp: 4 },
+          ],
         },
       ]),
     );
@@ -1070,6 +1086,59 @@ describe("compaction summaries", () => {
     // An empty summary is still a user-role message, so it keeps today's (empty) prompt.
     expect(emptyEntry?.compaction).toBeUndefined();
     expect(emptyEntry?.prompt).toEqual({ text: "", at: 2 });
+
+    // More than one message is no notice either: both stay the owner's prompts, and the turn index
+    // treats the entry the same way (test/conversation.test.ts asks its route the same question).
+    expect(twoMessages?.compaction).toBeUndefined();
+    expect(twoMessages?.prompt).toEqual({
+      text: "Not the shape: one message, or it is the owner's",
+      at: 3,
+    });
+  });
+
+  it("strips only Pi's wrapper, whatever shape the stored summary has", () => {
+    const plain = "Ship the sample dashboard.";
+
+    const markdown = [
+      "## Goal",
+      "Use <b>bold</b> and `code`, with <not-a-tag> and 5 < 6 in the text.",
+      "A wrapper mentioned in prose, <summary>, stays.",
+    ].join("\n");
+
+    const long = Array.from({ length: 400 }, (_, line) => `Line ${line} of a long summary.`).join(
+      "\n",
+    );
+
+    const stored: { name: string; text: string; expected: string }[] = [
+      {
+        name: "the full wrapper",
+        text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${plain}\n</summary>`,
+        expected: plain,
+      },
+      {
+        name: "only an opening tag",
+        text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${plain}`,
+        expected: plain,
+      },
+      {
+        name: "text after the closing tag",
+        text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${plain}\n</summary>\nAnd a note after it.`,
+        // Every word is kept; the stray tag an odd shape left is not guessed about.
+        expected: `${plain}\n</summary>\nAnd a note after it.`,
+      },
+      {
+        name: "a very long summary",
+        text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${long}\n</summary>`,
+        expected: long,
+      },
+      {
+        name: "markdown and HTML-looking text",
+        text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${markdown}\n</summary>`,
+        expected: markdown,
+      },
+    ];
+
+    for (const { name, text, expected } of stored) expect(summaryText(text), name).toBe(expected);
   });
 });
 

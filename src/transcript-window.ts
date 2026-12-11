@@ -8,7 +8,7 @@ import type {
   EntryRecord,
 } from "@earendil-works/pi-durable";
 import { parseFilesNote } from "./attachment-files";
-import { COMPACTION_ENTRY_KIND } from "./compaction-summary";
+import { compactionSummary } from "./compaction-summary";
 import { parseDocumentBlock } from "./document-block";
 
 /** Pi's default window size: a fresh view holds the newest 50 entries. */
@@ -155,9 +155,11 @@ export async function promptIndex(
     );
 
     for (const entry of page.items) {
-      // A compaction summary is a user-role message nobody typed: it ends the turn before it and
-      // starts one of its own, as it does in the browser, but the rail has no prompt to mark.
-      const compaction = entry.kind === COMPACTION_ENTRY_KIND;
+      // A compaction summary the transcript shows as a notice is a user-role message nobody typed:
+      // it ends the turn before it and starts one of its own, as it does in the browser, but the
+      // rail has no prompt to mark. An odd shape stays an ordinary prompt, as it stays an ordinary
+      // message in the transcript, so the two never disagree about it.
+      const compaction = compactionSummary(entry) !== undefined;
 
       for (const [index, message] of (entry.model ?? []).entries()) {
         if (message.role === "user") {

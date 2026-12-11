@@ -191,7 +191,10 @@ test("keeps a compaction summary behind a notice, out of the turn navigation", a
   const style = await noticeStyle(page);
   expect(style.compaction).toEqual(style.session);
 
-  // Not the owner's turn: no jump target, and no rail mark of its own.
+  // Not the owner's message: the "You" label goes with the fixture's three prompts, not the summary.
+  await expect(page.getByText("You", { exact: true })).toHaveCount(3);
+
+  // Not the owner's turn either: no jump target, and no rail mark of its own.
   await expect(page.locator('[data-turn="1-0"]')).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Jump to a message" })).toBeVisible();
   // The session's message and the three prompts, not the summary.

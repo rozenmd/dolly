@@ -1228,3 +1228,38 @@ it("ends a prompt's turn at a compaction summary, as the transcript does", async
   ).toEqual([{ text: "Continue the work", reply: undefined }]);
   expect(body).not.toContain("compacted into the following summary");
 });
+
+it("keeps an odd-shaped compaction entry as ordinary prompts, as the transcript does", async () => {
+  mockFetch(async () =>
+    Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
+  );
+
+  const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
+  const { id } = await created.json<{ id: string }>();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
+    const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
+
+    // Not the shape the transcript shows as a notice (exactly one user message carrying a summary),
+    // so both sides keep it as the owner's messages rather than a notice here and a prompt there.
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversationId, {
+        kind: CompactionEntry.kind,
+        model: [
+          { role: "user", content: "First odd message", timestamp: 1 },
+          { role: "user", content: "Second odd message", timestamp: 2 },
+        ],
+        data: { reason: "threshold" },
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const prompts = await (
+    await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
+  ).json<{ prompts: { text: string }[] }>();
+
+  expect(prompts.prompts.map(({ text }) => text)).toEqual([
+    "First odd message",
+    "Second odd message",
+  ]);
+});
