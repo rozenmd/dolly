@@ -167,6 +167,8 @@ for (const version of ["2", "1", "none"] as const)
 
     expect(listed.status).toBe(200);
 
+    // SAFETY: the route answers the projects its own `ProjectsAnswer` schema decodes, and an old
+    // row's counts field is absent when unknown.
     const body = (await listed.json()) as {
       projects: { code: string; archived: boolean; counts?: unknown }[];
     };
@@ -201,6 +203,7 @@ for (const version of ["2", "1", "none"] as const)
 
     expect(repaired.status).toBe(200);
 
+    // SAFETY: the same route after repair, whose projects carry the counts it just recorded.
     const counts = (await repaired.json()) as {
       projects: { code: string; counts?: { needsYou: number } }[];
     };
