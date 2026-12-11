@@ -1,5 +1,11 @@
 import * as Schema from "effect/Schema";
-import { MAX_PUSH_PARTS, MAX_PUSH_UNITS, type SearchPart, type SearchPush } from "./search-shard";
+import {
+  MAX_PUSH_PARTS,
+  MAX_PUSH_UNITS,
+  MAX_SESSION_REPOSITORIES,
+  type SearchPart,
+  type SearchPush,
+} from "./search-shard";
 import type { TranscriptRole } from "./transcript-index";
 
 /**
@@ -34,6 +40,13 @@ import type { TranscriptRole } from "./transcript-index";
  * 11-code-unit clip marker `entryParts` appends: 32,011 at the very most, under half the budget. One
  * maximum part therefore always fits, and the first row of a push is taken whole however large it is
  * — a push never fails for being unable to carry even one row.
+ *
+ * METADATA. Every push that carries parts also carries what the search object needs to narrow a
+ * query by session: the repositories the session's text can come from (its primary first, then those
+ * it attached) and whether every one of them is public. It is a snapshot, taken as the batch is
+ * built and refreshed with each later batch, never a live claim — the caller re-checks a hit against
+ * the visibility it sees now before showing it, and the shard treats an unknown value as not public.
+ * A batch built without it (an older caller) sends none, and its session matches no metadata filter.
  *
  * THE CURSOR. A feed's position has two halves and they are stored together (`FEED_CURSOR_KEY`), in
  * the session object's own storage, written only after the shard has answered:
@@ -184,6 +197,52 @@ export type FeedBatch = {
 };
 
 /**
+ * What a batch says about the session as a whole, in the push's own fields: its repositories (the
+ * primary first, then those it attached) and whether every one of them is public.
+ *
+ * This is what a search object's `repository` and `publicOnly` filters read, and it is a SNAPSHOT
+ * the caller takes as it builds the batch, not a live fact: a repository attached later reaches the
+ * shard with the next batch that carries parts, and the caller's own re-check of a hit covers the
+ * gap. `public` is sent whenever the caller knows it — including `false`, which is the value that
+ * corrects a stale `true` — and omitted when the caller does not, which leaves the shard's stored
+ * value alone. Unknown is never public, so the caller should send `false` rather than guess.
+ *
+ * The list is shaped to what a push can carry: trimmed, empty names and repeats dropped
+ * case-insensitively, and cut at MAX_SESSION_REPOSITORIES. A list that had to be cut sends
+ * `public: false` whatever the caller said: the flag was computed over names the shard will not
+ * hold, and a name it cannot see must never be assumed public. The older singular `repository` rides
+ * along with the primary name, so a shard built before `repositories` still filters by it per part.
+ */
+function sessionMetadata(input: {
+  repositories?: readonly string[] | undefined;
+  public?: boolean | undefined;
+}): Pick<SearchPush, "repository" | "repositories" | "public"> {
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const name of input.repositories ?? []) {
+    const trimmed = name.trim();
+    const key = trimmed.toLowerCase();
+
+    if (!trimmed || seen.has(key)) continue;
+
+    seen.add(key);
+    names.push(trimmed);
+  }
+
+  const repositories = names.slice(0, MAX_SESSION_REPOSITORIES);
+  const cut = repositories.length < names.length;
+
+  return {
+    ...(repositories[0] !== undefined && { repository: repositories[0] }),
+    ...(repositories.length > 0 && { repositories }),
+    ...(input.public !== undefined && {
+      public: input.public && repositories.length > 0 && !cut,
+    }),
+  };
+}
+
+/**
  * One push from the rows after `cursor`, or undefined when there is nothing to send.
  *
  * The parts count from `cursor.pushed` + 1 and are contiguous, which is what the shard requires of
@@ -191,6 +250,11 @@ export type FeedBatch = {
  * most MAX_PUSH_PARTS parts and MAX_PUSH_UNITS code units of text: the first row is always taken,
  * because one maximum part is far inside the budget (32,011 against 65,536) and a push that could
  * carry nothing would stall the feed for ever.
+ *
+ * `repositories` and `public` are the session's metadata ({@link sessionMetadata}), taken as this
+ * batch is built: every push that carries parts signs them, so a metadata change is corrected no
+ * later than the next text the session indexes, and none is ever a part-less push. A caller that
+ * passes neither sends the shape an older object sent, and its session matches no metadata filter.
  *
  * `next` assumes the shard stores every part. It is a caller's optimistic position only: a push
  * that is answered with a watermark settles the cursor with {@link feedSettled}, which is the one
@@ -201,6 +265,10 @@ export function feedBatch(input: {
   session: string;
   cursor: FeedCursor;
   rows: readonly FeedRow[];
+  /** Every repository the session's text can come from: its primary first, then those it attached. */
+  repositories?: readonly string[];
+  /** Whether every one of those repositories is public now; omit when the caller does not know. */
+  public?: boolean;
 }): FeedBatch | undefined {
   const parts: SearchPart[] = [];
   const sent: FeedRow[] = [];
@@ -239,7 +307,12 @@ export function feedBatch(input: {
   if (last === undefined) return undefined;
 
   return {
-    push: { session: input.session, after: input.cursor.pushed, parts },
+    push: {
+      session: input.session,
+      after: input.cursor.pushed,
+      parts,
+      ...sessionMetadata(input),
+    },
     sent,
     next: {
       local: { entryId: last.entryId, seq: last.seq },
