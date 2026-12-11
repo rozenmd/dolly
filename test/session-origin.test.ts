@@ -883,6 +883,31 @@ it("refuses an automation origin record where the record is decoded on its own (
   });
 });
 
+it("does not let an automation origin record read a status outside its own family (statusFrom)", async () => {
+  // The read a session object relays for `task_status` (`OwnerServices.statusFrom`, main's new leg):
+  // `owner` places the target by its `home:` and the two family edges, and decides the widest leg
+  // from what started the caller — `webRooted`, which reads the caller's own record through
+  // `hostedFrom`. So the record of an `automation` kind is not web-rooted, exactly as no record is,
+  // and the caller keeps its own family only.
+  const target = await webSessionInObject();
+  const automation = mintObjectSessionId();
+
+  await recordAutomationOrigin(automation);
+
+  // Refused the widest leg, in main's words for a session outside the caller's family.
+  expect(await owner().statusFrom(automation, target, 5)).toEqual({
+    error: `\`${target}\` is not a task this session spawned or its parent.`,
+  });
+
+  // The contrast the refusal is measured against: a web record is web-rooted, so the same read of
+  // the same target answers its status.
+  const web = mintObjectSessionId();
+
+  await recordOrigin(web);
+
+  expect(await owner().statusFrom(web, target, 5)).toMatchObject({ status: { state: "idle" } });
+});
+
 it("knows the automation kind a later creation will write, and still creates nothing with it", async () => {
   const id = mintObjectSessionId();
   const automationId = crypto.randomUUID();

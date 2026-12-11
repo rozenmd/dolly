@@ -27,10 +27,14 @@
  * - **Permission readers**, which decide what a session may do or reach with another, accept the
  *   `web` shape alone (`StoredSessionOrigin` in agent.ts decodes it, or `originFromRecord` narrows
  *   to it) and so refuse an `automation` record exactly as they refuse a value this build cannot
- *   read: `hostedFrom` (and, through the origin it reports, `workerScope`, `originMayReadSessions`
- *   and the local `sessionOrigin`/`mayReadSessions` rule they mirror), `homedTarget`, `deliverFrom`
- *   and `ownerAutomations`. `sessionOrigin` itself never reads this record: it answers for a
- *   conversation in `owner`, and a session in an object of its own has none there.
+ *   read: `hostedFrom` (and, through the origin it reports, `workerScope`, `originMayReadSessions`,
+ *   `statusFrom`'s widest leg — `webRooted`, asked before a target outside the caller's own family is
+ *   read — and the local `sessionOrigin`/`mayReadSessions` rule they mirror), `homedTarget`,
+ *   `deliverFrom` and `ownerAutomations`. `sessionOrigin` itself never reads this record: it answers
+ *   for a conversation in `owner`, and a session in an object of its own has none there.
+ *   `statusInHomedObject` — the read `statusFrom` and `task_status` share — never reads it either: a
+ *   target is placed by its `home:` and the two family edges, so the target's own kind decides
+ *   nothing there.
  * - **Presence readers**, which only need to know that `owner` created this session itself, take any
  *   record it finds, whatever the kind: `sessionFacts` (the push is accepted, and its row is marked
  *   as its own workspace), `publishRemote` (the creator's evidence for publishing it), `rowOrigin`

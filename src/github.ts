@@ -1262,9 +1262,26 @@ export type ExecuteOptions = {
   caller?: number;
   /** A session's parent session, or undefined for a top-level one. */
   parentOf?: ParentOf;
+  /**
+   * Cross-object draft authority, asked only when this object's own records would refuse: a
+   * session object holds no `pr-owner:` record for a pull request its child opened, so it asks
+   * `owner`, which holds every claim and every `child-parent:` edge. Absent in `owner` itself.
+   */
+  authority?: DraftAuthority;
   canViewImages?: boolean;
   secrets?: readonly string[];
 };
+
+/**
+ * Whether a session may change the draft state of a pull request this object's own records cannot
+ * vouch for. The caller is that object's adopted public id, never tool input, and the answer comes
+ * from `owner`'s own `pr-owner:`, `child-parent:` and `home:` records.
+ */
+export type DraftAuthority = (
+  repository: string,
+  number: number,
+  caller: number,
+) => Promise<boolean>;
 
 type GitHubBody =
   | {
@@ -3000,6 +3017,7 @@ function makeGitHub(
     number: number,
     caller: number | undefined,
     parentOf: ParentOf | undefined,
+    authority: DraftAuthority | undefined,
   ) {
     const stored = yield* attempt("github.pull_owner.read", () =>
       storage.get<unknown>(pullOwnerKey(repository, number)),
@@ -3007,8 +3025,18 @@ function makeGitHub(
 
     const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(stored));
 
+    // The one decision this object's records cannot make: a pull request a child opened lives
+    // under a claim only `owner` holds. Asked only after the local checks below would refuse, so
+    // an opener, and every session `owner` hosts, pays nothing for it.
+    const elsewhere = () =>
+      authority === undefined || caller === undefined
+        ? Effect.succeed(false)
+        : attempt("github.draft_authority", () => authority(repository, number, caller));
+
     if (opener === undefined)
-      return `No Dolly session opened ${repository}#${number}, so no session may change whether it is a draft: it was opened on GitHub itself. Change it there.`;
+      return (yield* elsewhere())
+        ? undefined
+        : `No Dolly session opened ${repository}#${number}, so no session may change whether it is a draft: it was opened on GitHub itself. Change it there.`;
 
     if (caller === undefined)
       return `${repository}#${number} was opened by a Dolly session, and only that session, its parent session or the chief of staff may change whether it is a draft. This request didn't come from a session.`;
@@ -3026,6 +3054,8 @@ function makeGitHub(
     // A conversation ID and a session object's public ID never name the same session, and the
     // caller is always a conversation ID, so the two are compared as text.
     if (parent !== undefined && String(parent) === String(caller)) return undefined;
+
+    if (yield* elsewhere()) return undefined;
 
     return `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
   });
@@ -3800,6 +3830,7 @@ function makeGitHub(
         op.number,
         options.caller,
         options.parentOf,
+        options.authority,
       );
 
       if (refusal) return { ok: false, code: "not_pull_owner", message: refusal };

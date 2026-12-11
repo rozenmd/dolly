@@ -797,6 +797,41 @@ async function opener(branch?: string) {
   return id;
 }
 
+/**
+ * A worker in its own object, as the setting makes it, that opened PR `number` from its own
+ * branch: the object hosts the session, and `owner` keeps the `pr-owner:` claim by public id.
+ */
+async function remoteOpener(number = 8) {
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) => agent.setSessionObjects(true));
+
+  const { id: parent } = await root();
+
+  roots.push(parent);
+
+  const spawned = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.spawnChild(parent, {
+      content: "Open a PR",
+      requestId: crypto.randomUUID(),
+      isolatedWorktree: true,
+      repo: repository,
+    }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+          state.storage.get(`pr-owner:${repository}#${number}`),
+        ),
+      { timeout: 20_000 },
+    )
+    .toBe(spawned.id);
+
+  return { publicId: spawned.id, child: env.AGENT.getByName(sessionObjectNameOf(spawned.id)) };
+}
+
 /** Each reviewed head's session of PR `number`: its pinned checkout and its sandbox's checkout. */
 async function reviewSandboxes(number: number, shas: string[]) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -2310,6 +2345,9 @@ it("hands an automatic review's findings to a session in its own object, exactly
     lastSha: first,
   });
 
+  // An owner that can take its findings hears nothing on the PR itself.
+  expect(github.comments).toEqual([]);
+
   // A retried delivery of the same round is admitted once: the session's own object dedupes it by
   // the request id `owner` sends, so a crash between the delivery and its record changes nothing.
   expect(
@@ -2319,4 +2357,234 @@ it("hands an automatic review's findings to a session in its own object, exactly
     }),
   ).toEqual({ ok: true });
   expect(await occurrences(child, spawned.id, "[Review handoff] delivered twice")).toBe(0);
+}, 60_000);
+
+it("tells the PR once when a session in its own object was archived, and sends it nothing", async () => {
+  const { publicId } = await remoteOpener();
+
+  expect(
+    (
+      await SELF.fetch(`https://worker/api/sessions/${publicId}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ archived: true }),
+      })
+    ).status,
+  ).toBe(200);
+
+  const fix = "Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1";
+
+  // GitHub is down when the PR should hear that nobody takes its findings: nothing is recorded, and
+  // the next review says it once.
+  failCommentPosts = 1;
+  verdicts.push(fix);
+  expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
+  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(1);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+  expect(github.comments).toEqual([]);
+  expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBeUndefined();
+
+  // The next head says it, once, in the same line a session this object hosts gets for the same
+  // state: archived, made read-only or deleted.
+  github.heads["8"] = "b".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "b".repeat(40))).toBe(202);
+  await expect
+    .poll(() => github.comments, { timeout: 20_000 })
+    .toEqual([{ number: 8, body: expect.stringContaining("can no longer take review findings") }]);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+  expect(handoffs).toEqual([]);
+  expect((await handoffState())?.pulls[`${repository}#8`]).toMatchObject({
+    unavailableAnnounced: true,
+  });
+
+  // A later head is refused the same way: the PR is not told twice, and no round is recorded.
+  github.heads["8"] = "c".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "c".repeat(40))).toBe(202);
+  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(3);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+  expect(github.comments).toHaveLength(1);
+
+  // Even when the record of it was lost (GitHub took the post but its answer never came back), the
+  // comment on the PR is enough: it is not posted again.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      delete (await tx.doc(ReviewHandoffs)).pulls[`${repository}#8`]?.unavailableAnnounced;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  github.heads["8"] = "d".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "d".repeat(40))).toBe(202);
+  await expect.poll(() => github.reviews, { timeout: 20_000 }).toHaveLength(4);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+  await expect
+    .poll(async () => (await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced, {
+      timeout: 20_000,
+    })
+    .toBe(true);
+  expect(github.comments).toHaveLength(1);
+  expect(handoffs).toEqual([]);
+
+  // The session can take findings again: the next head is handed to it, not just announced, and
+  // the PR is not told anything new.
+  expect(
+    (
+      await SELF.fetch(`https://worker/api/sessions/${publicId}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ archived: false }),
+      })
+    ).status,
+  ).toBe(200);
+
+  github.heads["8"] = "e".repeat(40);
+  verdicts.push(fix);
+  expect(await pullRequestHook("synchronize", 8, "e".repeat(40))).toBe(202);
+  await expect.poll(() => handoffs, { timeout: 20_000 }).toHaveLength(1);
+  expect(handoffs[0]).toContain(`[Review handoff] This session's PR ${repository}#8`);
+  expect(github.comments).toHaveLength(1);
+  expect((await handoffState())?.pulls[`${repository}#8`]).toMatchObject({ rounds: 1 });
+}, 90_000);
+
+it("tells the PR once when a session in its own object is read-only, and sends it nothing", async () => {
+  const { child } = await remoteOpener();
+  const conversation = await runInDurableObject(child, (agent) => agent["adopted"]?.conversation);
+
+  if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+  // What a read-only (`ask`) worker's workspace document holds: the state its `deliver` reads
+  // before it refuses automation.
+  await runInDurableObject(child, async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, conversation);
+      const current = workspace.config;
+
+      if (!current) throw new Error("the session has no workspace");
+
+      workspace.config = { ...current, readOnly: true };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  verdicts.push("Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1");
+  expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
+
+  await expect
+    .poll(() => github.comments, { timeout: 20_000 })
+    .toEqual([{ number: 8, body: expect.stringContaining("archived, made read-only or deleted") }]);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+  expect(handoffs).toEqual([]);
+  expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBe(true);
+}, 60_000);
+
+it("adds no storage operation or object RPC to a hand-off for a session owner hosts", async () => {
+  // The deployed state: no session has a home, so the setting is off and every session is here.
+  const id = await opener();
+
+  const conversation = String(
+    await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+      state.storage.get<number>(`session:${id}`),
+    ),
+  );
+
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), (agent) => agent.sessionObjects()),
+  ).toEqual({ enabled: false });
+  expect(
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => [
+      ...(await state.storage.list({ prefix: "home:" })).keys(),
+    ]),
+  ).toEqual([]);
+
+  const probes = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    // SAFETY: the runtime storage object's prototype is where Miniflare's get lives.
+    const prototype = Object.getPrototypeOf(state.storage);
+    const get = vi.spyOn(prototype, "get");
+    const put = vi.spyOn(prototype, "put");
+    const list = vi.spyOn(prototype, "list");
+    const remove = vi.spyOn(prototype, "delete");
+    const original = agent["deliverToRemote"].bind(agent);
+    const remote: string[] = [];
+
+    agent["deliverToRemote"] = async (publicId, message) => {
+      remote.push(publicId);
+
+      return original(publicId, message);
+    };
+
+    const owner = await agent["pullOwner"](repository, 8);
+
+    const decision = {
+      reads: get.mock.calls.map((call) => call[0]),
+      put: put.mock.calls.length,
+      list: list.mock.calls.length,
+      delete: remove.mock.calls.length,
+    };
+
+    get.mockClear();
+    put.mockClear();
+    list.mockClear();
+    remove.mockClear();
+
+    return { owner, decision, get, remote };
+  });
+
+  // Measured on main (651b2b4): a PR owner `owner` hosts is decided from exactly two keys — its
+  // `pr-owner:` claim and the session's metadata — with no write, no list, no delete, no `home:`
+  // read and no call to any session object. The remote owner (the case this PR changes) is the
+  // only one that reads `home:` or sends that RPC.
+  expect(probes.owner).toEqual({ kind: "conversation", id: Number(conversation) });
+  expect(probes.decision).toEqual({
+    reads: [`pr-owner:${repository}#8`, `session-meta:${conversation}`],
+    put: 0,
+    list: 0,
+    delete: 0,
+  });
+
+  // The whole local hand-off — the review's findings delivered to the conversation here — pays no
+  // `home:` read and no session-object RPC either.
+  verdicts.push("Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1");
+  expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
+  await expect.poll(() => handoffs, { timeout: 20_000 }).toHaveLength(1);
+  await expect.poll(() => reviewsSettled(8), { timeout: 20_000 }).toBe(true);
+
+  const homeReads = probes.get.mock.calls.filter((call) =>
+    (Array.isArray(call[0]) ? call[0] : [call[0]]).some((key) => String(key).startsWith("home:")),
+  );
+
+  expect(homeReads).toEqual([]);
+  expect(probes.remote).toEqual([]);
+  expect(github.comments).toEqual([]);
+  expect((await handoffState())?.pulls[`${repository}#8`]).toMatchObject({
+    rounds: 1,
+    sessionId: conversation,
+  });
+}, 60_000);
+
+it("keeps today's retry when a session object's refusal has no permanent flag", async () => {
+  await remoteOpener();
+
+  const attempts: string[] = [];
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
+    agent["deliverToRemote"] = async (_, message) => {
+      attempts.push(message.requestId);
+
+      // What an object that cannot say whether a retry can change its refusal answers: no
+      // `permanent` field, so the hand-off treats it the way it always has.
+      return { ok: false, error: "automation is not accepted" };
+    };
+  });
+
+  verdicts.push("Broken.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=1");
+  expect(await pullRequestHook("opened", 8, "a".repeat(40))).toBe(202);
+
+  // The first attempt is refused, and the same request id is retried on the existing backoff. The
+  // PR is told nothing and no announcement is recorded: the old answer changes no behaviour.
+  await expect.poll(() => attempts, { timeout: 15_000 }).toHaveLength(1);
+  await expect.poll(() => attempts, { timeout: 20_000 }).toHaveLength(2);
+  expect(new Set(attempts).size).toBe(1);
+  expect(github.comments).toEqual([]);
+  expect((await handoffState())?.pulls[`${repository}#8`]?.unavailableAnnounced).toBeUndefined();
 }, 60_000);
