@@ -152,8 +152,15 @@ function claude(text: string) {
 
 type Posted = { method: string; body: Record<string, string> };
 
+type Reply = () => Response | Promise<Response>;
+
+const text =
+  (value: string): Reply =>
+  () =>
+    claude(value);
+
 /** Fake Slack and Claude, and every URL either was asked for. */
-function fake(answers: string[] = []) {
+function fake(answers: Reply[] = []) {
   const posted: Posted[] = [];
   const urls: string[] = [];
   const bodies: string[] = [];
@@ -181,7 +188,9 @@ function fake(answers: string[] = []) {
     if (parsed.hostname === "api.anthropic.com") {
       bodies.push(String(init?.body));
 
-      return claude(answers.shift() ?? "Done");
+      const reply = answers.shift() ?? text("Done");
+
+      return await reply();
     }
 
     throw new Error(`Unexpected request to ${parsed.hostname}`);
@@ -306,7 +315,7 @@ const turnCount = (bodies: readonly string[]) => bodies.length;
 it("delivers a Slack DM to a chief in its own object, and posts its answer there", async () => {
   await switchChiefOn();
 
-  const { urls, posted, replies, bodies } = fake(["On it."]);
+  const { urls, posted, replies, bodies } = fake([text("On it.")]);
 
   // The list creates the chief, as it does for the sidebar.
   const listed = await SELF.fetch("https://worker/api/sessions", { headers });
@@ -359,7 +368,7 @@ it("delivers a Slack DM to a chief in its own object, and posts its answer there
 it("answers a Slack retry, and a second identical delivery, with one turn", async () => {
   await switchChiefOn();
 
-  const { bodies } = fake(["Once."]);
+  const { bodies } = fake([text("Once.")]);
   await env.AGENT.getByName("owner").sessions();
   const { id, home } = await chief();
 
@@ -505,7 +514,7 @@ it("never sends the Slack token to a host a message names", async () => {
 it("answers Slack 503 when the object cannot be reached, and the retry is a duplicate", async () => {
   await switchChiefOn();
 
-  const { replies, bodies } = fake(["Late."]);
+  const { replies, bodies } = fake([text("Late.")]);
   await env.AGENT.getByName("owner").sessions();
   const { id, home } = await chief();
 
@@ -533,10 +542,93 @@ it("answers Slack 503 when the object cannot be reached, and the retry is a dupl
   expect(replies().filter((call) => call.method === "chat.postMessage")).toHaveLength(1);
 }, 90_000);
 
+it("posts a failed model request in the thread, and clears :eyes:, as the chief owner hosts does", async () => {
+  await switchChiefOn();
+
+  const { posted, bodies } = fake([
+    () => Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
+  ]);
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const { home } = await chief();
+
+  await dm("10.1", "hello");
+
+  // The one line a thread gets when the turn failed to answer: the same words main's chief posts
+  // (test/slack-chief.test.ts asserts them for the chief in `owner`).
+  await expect
+    .poll(() => posted.filter((call) => call.method === "chat.postMessage"), { timeout: 20_000 })
+    .toHaveLength(1);
+
+  const [post] = posted.filter((call) => call.method === "chat.postMessage");
+
+  expect(post?.body).toMatchObject({ channel: "D0DM", thread_ts: "10.1" });
+  expect(String(post?.body.text)).toContain("Run failed");
+
+  // :eyes: came off, exactly as after an answer.
+  expect(
+    posted
+      .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+      .map((call) => `${call.method}:${call.body.name}`),
+  ).toEqual(["reactions.add:eyes", "reactions.remove:eyes"]);
+
+  // The receipt stays: a Slack retry of the same message is the duplicate, not a second turn.
+  expect(await threadState(home)).toMatchObject({ events: { "D0DM:10.1": expect.any(Number) } });
+
+  expect(bodies.length).toBe(1);
+}, 90_000);
+
+it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", async () => {
+  // MEASURED on the chief `owner` hosts (test/slack-chief.test.ts pins the same two things there):
+  // stopping a Slack-started turn from the web posts nothing and leaves the :eyes: on. This asserts
+  // the object does exactly that — no reply the other home does not send, and none missed either.
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+
+  const { posted, bodies } = fake([
+    async () => {
+      await opened;
+
+      return claude("Late answer");
+    },
+  ]);
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const { id } = await chief();
+
+  await dm("11.1", "hello");
+  await expect.poll(() => bodies.length, { timeout: 20_000 }).toBe(1);
+
+  // The stop request goes out while the model's answer is still held (a stop waits for the turn it
+  // stops), and the answer is released as it goes.
+  const stopping = SELF.fetch(`https://worker/api/sessions/${id}/abort`, {
+    method: "POST",
+    headers,
+  });
+
+  open();
+
+  expect((await stopping).status).toBeLessThan(300);
+
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+
+  expect(posted.filter((call) => call.method === "chat.postMessage")).toEqual([]);
+  expect(
+    posted
+      .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+      .map((call) => `${call.method}:${call.body.name}`),
+  ).toEqual(["reactions.add:eyes"]);
+
+  // The receipt (admission's own, asserted by the round-trip and duplicate tests) is what makes
+  // Slack's retry of a stopped message a duplicate rather than a second turn.
+}, 90_000);
+
 it("costs owner a handful of reads per Slack event, and writes nothing for it", async () => {
   await switchChiefOn();
 
-  fake(["Costed."]);
+  fake([text("Costed.")]);
   await env.AGENT.getByName("owner").sessions();
 
   const { id, home } = await chief();

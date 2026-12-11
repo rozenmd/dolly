@@ -236,7 +236,13 @@ function fake() {
         ? (worker.shift() ?? text("Worker done"))
         : (chief.shift() ?? text("Done"));
 
-      const stream = await (await reply(body)).text();
+      const answered = await reply(body);
+
+      // A provider refusal is the model client's to read: pass it through as the answer it is, so a
+      // failed request is a failed turn here exactly as on the wire.
+      if (!answered.ok) return answered;
+
+      const stream = await answered.text();
       const id = /"id":"(msg_[^"]+)"/.exec(stream)?.[1];
 
       if (isWorker && id) workerIds.add(id);
@@ -673,6 +679,79 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
   expect(logged.join("\n")).toContain("chief-record-without-home");
   expect(logged.join("\n")).not.toContain("requires options.conversationId");
 });
+
+it("posts a failed model request in the thread, and clears :eyes:", async () => {
+  const { posted, replies, chief } = fake();
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+  await chiefRecord();
+
+  // A model request the provider refuses: the turn ends failed, as a provider outage makes it.
+  chief.push(() => Response.json({ error: { message: "Model unavailable" } }, { status: 400 }));
+
+  await dm("900.1", "hello");
+
+  await expect.poll(() => replies(), { timeout: 30_000 }).toHaveLength(1);
+
+  const [post] = replies();
+
+  expect(post?.body).toMatchObject({ channel: "D0DM", thread_ts: "900.1" });
+  expect(String(post?.body.text)).toContain("Run failed");
+
+  // :eyes: came off, exactly as after an answer.
+  expect(
+    posted
+      .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+      .map((call) => `${call.method}:${call.body.name}`),
+  ).toEqual(["reactions.add:eyes", "reactions.remove:eyes"]);
+}, 90_000);
+
+it("leaves a stopped turn as it is: no reply, and :eyes: still on (main's behaviour)", async () => {
+  // MEASURED, and pinned so the two homes cannot drift: when a Slack-started turn is stopped from
+  // the web app, today's chief posts nothing in the thread and leaves the :eyes: reaction on — the
+  // delivery task is gone, and the run-end relay only runs for a turn that answered. A chief in its
+  // own object does the same (test/slack-chief-remote.test.ts asserts the same two things). Fixing
+  // it here would change the chief `owner` hosts, so it is not this PR's to change.
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+
+  const { posted, replies, chief, chiefBodies } = fake();
+
+  chief.push(async () => {
+    await opened;
+
+    return claude({ text: "Late answer" });
+  });
+
+  await SELF.fetch("https://worker/api/sessions", { headers });
+
+  const record = await chiefRecord();
+  const id = String(record?.session);
+
+  await dm("901.1", "hello");
+  await expect.poll(() => chiefBodies.length, { timeout: 20_000 }).toBe(1);
+
+  // Stopped from the web app, as the stop button does: the stop waits for the turn it stops, so it
+  // is sent while the answer is still held and the answer is released as it goes.
+  const stopping = SELF.fetch(`https://worker/api/sessions/${id}/abort`, {
+    method: "POST",
+    headers,
+  });
+
+  open();
+
+  expect((await stopping).status).toBeLessThan(300);
+
+  // Give the delivery everything it could do after the stop, then look.
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+
+  expect(replies()).toEqual([]);
+  expect(
+    posted
+      .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
+      .map((call) => `${call.method}:${call.body.name}`),
+  ).toEqual(["reactions.add:eyes"]);
+}, 90_000);
 
 it("says in the thread when no model is connected", async () => {
   const { replies } = fake();
