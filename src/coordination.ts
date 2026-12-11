@@ -37,7 +37,7 @@ import {
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt } from "./operations";
-import { redact } from "./diagnostics";
+import { exceptionDetails, redact } from "./diagnostics";
 import {
   REMOTE_CHILD_PLACEHOLDER,
   type RemoteChildConfig,
@@ -248,6 +248,13 @@ const REMOTE_STATES: Record<RemoteStatus["state"], "running" | "done" | "error">
   error: "error",
   idle: "done",
 };
+
+/**
+ * What a sender is told when its message went to the object hosting the target: that object owns the
+ * target's turn, so whether the message joined one already in progress is nothing this object sees.
+ */
+const REMOTE_DELIVERY_RECEIPT =
+  "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.";
 
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
@@ -774,6 +781,20 @@ export type CoordinationDeps = {
   repository?: (name: string, context: Context) => Promise<string>;
   /** Whether a session may reach sessions outside its own family: those started from the web app. */
   reachesAll?: (id: ConversationId) => Promise<boolean>;
+  /**
+   * The session `id` names, when it is one `owner` created itself in an object of its own — a web
+   * start, recorded by `home:` and `session-origin:` and no `child-parent:` — as the canonical
+   * public id, or undefined. `send` asks it on a miss, so a sender that may reach every session can
+   * message one of them; nothing else asks it, and it is a reach for a message only (task_status,
+   * wait_for and cancel_task keep `reach`'s answer for such a session).
+   *
+   * `owner` answers from its own records alone, in one batched read, and without reading anything
+   * when this deployment has recorded no home at all. It is the one object that keeps those
+   * records: a session object answers nothing and touches no storage, because there `reachesAll`
+   * reads any adopted conversation as web-started (its conversation is `ownerless`), so an answer
+   * there would widen a spawned worker's reach to every session.
+   */
+  homedTarget?: (id: string) => Promise<string | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -1157,6 +1178,104 @@ export class Coordination {
       ok: false as const,
       error: `\`${id}\` is not a task this session spawned or its parent.`,
     };
+  }
+
+  /**
+   * `send`'s last rung, after `reach` found nothing here: the session `id` names in an object of
+   * its own, when `caller` may reach every session. `owner` created such a session itself, so it
+   * has a home and an origin record and no parent, and it is no conversation here for `reach` to
+   * name; `owner` is asked for it (`homedTarget`), in one batched read of those three records.
+   *
+   * The permission is the one the local rule gives — a session started from the web app, never a
+   * read-only one — and it is asked before the read, so a sender that may not reach every session
+   * costs nothing here. A session object's `reachesAll` reads its adopted conversation as
+   * web-started, which is why the answer has to come from `owner` and why its own `homedTarget`
+   * answers nothing: nothing inside a session object may widen a worker's reach.
+   */
+  private async homed(
+    caller: ConversationId,
+    id: string,
+    context: Context,
+  ): Promise<string | undefined> {
+    const homedTarget = this.deps.homedTarget;
+
+    if (homedTarget === undefined) return undefined;
+
+    if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)))
+      return undefined;
+
+    if (!(await this.deps.reachesAll?.(caller))) return undefined;
+
+    return await homedTarget(id);
+  }
+
+  /**
+   * Hand `input.message` to the object hosting the session `target` names, and answer the sender
+   * with the receipt. The one path to a session that lives in an object of its own: a remote child
+   * of `caller` (`relation` says so), or a session `owner` created itself that `caller` may reach.
+   *
+   * The message's request id is what the target dedupes one submission in its object by. A remote
+   * child's parent is the only session that message can come from, so the id is the delivery's own;
+   * any other sender is named in it, because a delivery id is the caller's and two sessions' tool
+   * task ids can be the same one. The `session-message:` prefix stays either way, so a chief's Slack
+   * thread still attributes the delivery to the session its header names.
+   *
+   * The answer crosses an object boundary, so a call that fails — an object one deploy behind that
+   * has no such path, a restart mid-call — is a refusal the sender is told, never a thrown tool call
+   * and never a receipt for a message nobody took.
+   */
+  private async deliverToObject(
+    caller: ConversationId,
+    input: { id: string; message: string; deliveryId: string },
+    target: string,
+    relation: "Your parent session" | "Session",
+  ): Promise<
+    { ok: true; deliveryId: string; status: "sent"; message: string } | { ok: false; error: string }
+  > {
+    const remote = this.deps.remote;
+
+    if (!remote)
+      return {
+        ok: false,
+        error: `\`${input.id}\` runs in its own session object, which this object cannot deliver to.`,
+      };
+
+    // The target sees who sent it by the address it can reply to: its parent's address, or that of
+    // a session allowed to address it.
+    const from = this.deps.address ? await this.deps.address(caller) : String(caller);
+
+    try {
+      const delivered = await remote.deliver(target, {
+        requestId:
+          relation === "Your parent session"
+            ? `session-message:${input.deliveryId}`
+            : `session-message:from:${from}:${input.deliveryId}`,
+        content: sessionNoticeMessage({ from, relation, message: input.message }),
+      });
+
+      if (delivered.ok)
+        return {
+          ok: true,
+          deliveryId: input.deliveryId,
+          status: "sent",
+          message: REMOTE_DELIVERY_RECEIPT,
+        };
+
+      // SAFETY: a refusal is typed with `error`, but this answer crossed an object boundary: a build
+      // that answers a shape this one does not know is refused in this object's own words, rather
+      // than handed to the tool as an empty error beside a delivery that never happened.
+      const answered = delivered as { error?: unknown };
+
+      return {
+        ok: false,
+        error:
+          Schema.is(Schema.String)(answered.error) && answered.error.length > 0
+            ? answered.error
+            : `\`${input.id}\` did not take the message.`,
+      };
+    } catch (error) {
+      return { ok: false, error: exceptionDetails(error).message };
+    }
   }
 
   /**
@@ -1809,47 +1928,27 @@ export class Coordination {
 
     const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
 
-    if (!reached.ok) return { ok: false as const, error: reached.error };
+    // A session `owner` created itself in an object of its own (a web start) is no conversation
+    // here, so `reach` cannot name it; `owner`'s own records do, and a sender that may reach every
+    // session may message it as it would a session here. Asked only after `reach` found nothing, so
+    // a session here costs nothing more, and only for a message (`homed`).
+    if (!reached.ok) {
+      const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
 
-    // A child in its own session object: nothing of its transcript is visible here, so the message
-    // is handed to the object that hosts it. Only the parent's own documents are ever written from
-    // this side, and a delivery to a child writes none of them.
-    if (reached.remote !== undefined) {
-      const remote = this.deps.remote;
-      const target = reached.remote;
+      if (homed === undefined) return { ok: false as const, error: reached.error };
 
-      if (!remote)
-        return {
-          ok: false as const,
-          error: `\`${input.id}\` runs in its own session object, which this object cannot deliver to.`,
-        };
-
-      // The child sees who sent it by the address it can reply to: its parent's address.
-      const from = yield* attempt("parent.address", () =>
-        this.deps.address ? this.deps.address(caller) : Promise.resolve(String(caller)),
-      );
-
-      const delivered = yield* attempt("target.remote_deliver", () =>
-        remote.deliver(target, {
-          requestId: `session-message:${input.deliveryId}`,
-          content: sessionNoticeMessage({
-            from,
-            relation: "Your parent session",
-            message: input.message,
-          }),
-        }),
-      );
-
-      if (!delivered.ok) return { ok: false as const, error: delivered.error };
-
-      return {
-        ok: true as const,
-        deliveryId: input.deliveryId,
-        status: "sent" as const,
-        message:
-          "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.",
-      };
+      // It is no child of the caller — `owner` created it itself — so the label says which session
+      // spoke rather than that a parent did.
+      return yield* Effect.promise(() => this.deliverToObject(caller, input, homed, "Session"));
     }
+
+    // A remote child of this one: nothing of its transcript is visible here, so the message is
+    // handed to the object that hosts it. Only this object's own documents are ever written from
+    // this side, and a delivery to a remote child writes none of them.
+    if (reached.remote !== undefined)
+      return yield* Effect.promise(() =>
+        this.deliverToObject(caller, input, reached.remote, "Your parent session"),
+      );
 
     const target = reached.target;
 

@@ -516,6 +516,7 @@ import { sessionOriginKey, sessionOriginRecord, type SessionOriginRecord } from 
 import {
   canonicalSessionId,
   isLocalConversationId,
+  isObjectSessionId,
   mintObjectSessionId,
   mintPublicId,
   parsePublicId,
@@ -2433,6 +2434,11 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
       ),
     reachesAll: (id) => this.startedFromWeb(id).catch(() => false),
+    // A session `owner` created itself in an object of its own (a web start): `send` asks this on a
+    // miss, so a web-started session here can message one. Only `owner` keeps those records, and a
+    // session object answers nothing — there `reachesAll` reads any adopted conversation as
+    // web-started, and nothing in an object may widen a worker's reach.
+    homedTarget: (id) => this.homedTarget(id),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -4860,6 +4866,59 @@ export class Agent extends DurableObject<Env> {
     const home = await this.ctx.storage.get<string>(homeKey(publicId));
 
     return home === undefined ? undefined : this.env.AGENT.getByName(home);
+  }
+
+  /**
+   * The session `id` names, when it is one `owner` created itself in an object of its own: the
+   * canonical public id, or undefined. `Coordination.send`'s last rung, for a sender that may reach
+   * every session, so a web-started session here can message a web session that lives in its own
+   * object (the two names `reach` knew before were a local conversation and a remote child of its
+   * own).
+   *
+   * Everything comes from `owner`'s own records, never from the caller: the home it wrote when it
+   * minted the id, the parent a spawn would have recorded, and the origin record of a session it
+   * created itself (`session-origin.ts`). One batched get, the three keys `sessionFacts` reads for
+   * the same question, and no write of any kind: this answer is remembered nowhere.
+   *
+   * A session object answers nothing and reads nothing. It keeps none of these records, and there
+   * `reachesAll` reads its own adopted conversation as web-started (it is `ownerless`, with no
+   * GitHub or Slack thread to say otherwise), so an answer there would let any adopted worker message
+   * every session. `homes:any` is the gate before the read: it is written with the first home and
+   * never cleared, so when it is absent this deployment has recorded none and nothing can be hosted
+   * elsewhere.
+   */
+  private async homedTarget(id: string): Promise<string | undefined> {
+    if (this.role !== "owner") return undefined;
+
+    if (this.homesRecorded !== true) return undefined;
+
+    const publicId = parsePublicId(id);
+
+    // Only the 16-character form is minted for a session in its own object (`mintObjectSessionId`),
+    // so every other id names a session in `owner` and is refused before any storage read.
+    if (publicId === undefined || !isObjectSessionId(publicId)) return undefined;
+
+    const recorded = await this.ctx.storage.get<unknown>([
+      homeKey(publicId),
+      remoteParentKey(publicId),
+      sessionOriginKey(publicId),
+    ]);
+
+    const home = recorded.get(homeKey(publicId));
+    const parent = recorded.get(remoteParentKey(publicId));
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+    );
+
+    // Both legs are required, as `ownerAutomations` requires them: a web creation writes no parent
+    // record and a spawned worker writes no web origin, so either alone would refuse this; both
+    // together mean a later creation path that gains one record without the other still cannot pass.
+    // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
+    if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
+      return undefined;
+
+    return publicId;
   }
 
   /**
