@@ -21,6 +21,7 @@ import { sessionDirKey } from "../src/session-directory";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
 import {
   Agent,
+  RUN_CREATION_ABANDON_MS,
   RUN_CREATION_STALL_MS,
   RUN_CREATION_WINDOW_MS,
   type BeginInput,
@@ -1752,6 +1753,112 @@ it("refuses a webhook begin whose commit lands past the creation deadline, and r
 
   begin.mockRestore();
 }, 120_000);
+
+it("releases a wedged creation at the abandon bound, freeing the row for a manual run", async () => {
+  let now = Date.UTC(2032, 4, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Free at last"));
+
+  await switchOn();
+
+  const created = await create({ name: "Wedged", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const commit = await slowCreation(() => {
+    now += RUN_CREATION_STALL_MS + 1_000;
+  });
+
+  expect(await deliver(created.id, secret, '{"issue":"wedged body"}', "delivery-wedged")).toEqual({
+    status: 503,
+    error: "This delivery has not run yet; retry it",
+  });
+
+  await restoreCommit(commit);
+
+  const [claimed] = await runsOf(created.id);
+  const id = claimed?.sessionId;
+
+  if (id === undefined) throw new Error("the stalled creation recorded no session");
+
+  // The object has the method but never answers it: wedged, not slow.
+  const wedged = vi.spyOn(Agent.prototype, "sessionBegun").mockImplementation(async () => {
+    throw new Error("this object is wedged");
+  });
+
+  // The first pass past the window keeps asking: the marker is not old enough to abandon.
+  now = Date.UTC(2032, 4, 1, 0, 3, 31);
+
+  await runDurableObjectAlarm(owner());
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "running", sessionId: id });
+  expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeDefined();
+
+  // Four windows on, the object has still not answered: the creation is abandoned. The row fails
+  // with no id, the marker goes, and the alarm stops asking.
+  now = Date.UTC(2032, 4, 1, 0, 10, 1);
+
+  await runDurableObjectAlarm(owner());
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "failed" });
+  expect((await runsOf(created.id))[0]?.sessionId).toBeUndefined();
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
+  expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
+
+  wedged.mockRestore();
+
+  // The row is free: a manual run of the same automation starts and answers normally.
+  const manual = await runByHand(created.id);
+
+  expect(manual.status).toBe(202);
+
+  await expect
+    .poll(async () => (await runsOf(created.id)).find((run) => run.trigger === "manual")?.status, {
+      timeout: 20_000,
+    })
+    .toBe("succeeded");
+
+  expect(requests).toHaveLength(1);
+}, 90_000);
+
+it("never releases a begun creation, even past the abandon bound", async () => {
+  model(() => answer("Admitted once"));
+
+  await switchOn();
+
+  const created = await create({ name: "Begun before the bound", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const restore = await crashAt("after-begin");
+
+  expect(
+    (await deliverThatMayCrash(created.id, secret, '{"issue":"admitted"}', "delivery-begun-bound"))
+      ?.status ?? 0,
+  ).not.toBe(200);
+
+  await restoreCreator(restore);
+
+  const [admitted] = await runsOf(created.id);
+  const id = admitted?.sessionId;
+
+  if (id === undefined) throw new Error("the begun run recorded no session");
+
+  const start = Date.now();
+
+  vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_ABANDON_MS + 60_000);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  // The object answers "begun": the id is kept and only the marker goes, whatever the marker's age.
+  expect((await runsOf(created.id))[0]?.sessionId).toBe(id);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
+}, 90_000);
 
 it("does not acknowledge a stop whose settle did not land, and settles it on the resend", async () => {
   model(() => answer("Settled twice"));

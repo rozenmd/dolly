@@ -2378,6 +2378,15 @@ export const RUN_CREATION_STALL_MS = 30_000;
 export const RUN_CREATION_WINDOW_MS = 120_000;
 
 /**
+ * How old a run marker must be before a session object that has `sessionBegun` but never answers it
+ * (wedged, not slow) is given up on as an abandoned creation: four creation windows, eight minutes.
+ * Several windows past the begin deadline, so a begin still in flight for that object is one this
+ * build refuses; an object on a build without the deadline is never released on age (see
+ * `abandonAutomationRun`).
+ */
+export const RUN_CREATION_ABANDON_MS = 4 * RUN_CREATION_WINDOW_MS;
+
+/**
  * How many `create:` claims one repair pass reads and finishes. A pass continues where the last one
  * stopped and wraps at the end, so a session created long after the first is still probed.
  */
@@ -10363,18 +10372,24 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Whether the session behind `publicId` records that `owner` committed it, or undefined when its
-   * object cannot say (a previous build without the answer, an RPC fault). An unknown is never read
-   * as "not begun": nothing is released on it.
+   * Whether the session behind `publicId` records that `owner` committed it, or why its object could
+   * not say: `unsupported` when it does not implement `sessionBegun` at all (a previous build, which
+   * therefore also ignores the begin deadline), `unreachable` for any other fault (an object that has
+   * the method but did not answer). An unknown is never read as "not begun": nothing is released on
+   * it without the age bound `abandonAutomationRun` applies.
    */
   private async runSessionBegun(
     publicId: PublicSessionId,
     requestId: string,
-  ): Promise<boolean | undefined> {
+  ): Promise<{ begun: boolean } | { unknown: "unsupported" | "unreachable" }> {
     try {
-      return await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId);
-    } catch {
-      return undefined;
+      return {
+        begun: await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId),
+      };
+    } catch (error) {
+      // The runtime rejects a method a previous build does not have with a TypeError (the repair
+      // test models it the same way); any other fault is an object that has it but did not answer.
+      return { unknown: error instanceof TypeError ? "unsupported" : "unreachable" };
     }
   }
 
@@ -16809,11 +16824,11 @@ export class Agent extends DurableObject<Env> {
       return "released";
     }
 
-    const begun = await this.runSessionBegun(publicId, `automation:${automationId}:${runKey}`);
+    const answer = await this.runSessionBegun(publicId, `automation:${automationId}:${runKey}`);
 
-    if (begun === undefined) return "unknown";
+    if ("unknown" in answer) return "unknown";
 
-    if (begun) {
+    if (answer.begun) {
       await this.publishRemote(publicId);
       await this.abandonRunMarker(automationId, runKey);
 
@@ -17209,7 +17224,7 @@ export class Agent extends DurableObject<Env> {
 
         if (
           "error" in answered &&
-          !(await this.abandonAutomationRun(run, publicId, answered.error))
+          (await this.abandonAutomationRun(run, publicId, answered.error)) === "open"
         )
           this.runCycleOpen += 1;
       } catch (error) {
@@ -17244,54 +17259,76 @@ export class Agent extends DurableObject<Env> {
    * remove the marker. A session that has already pushed facts published itself, so only the marker
    * goes — the row is its own object's to settle.
    *
-   * Answers whether the marker is gone. `false` is a marker left for a later pass — younger than the
-   * creation window (its creation may still be in flight between its record and its begin, and
-   * releasing it would let a sender's retry claim a second run) or an object that cannot say — and
-   * the repair counts it as unfinished, so its alarm comes back for the pass that may release it. A
-   * marker this build cannot name is left for a later build and counted for nobody, as the web
-   * repair does.
+   * `settled` answers a marker removed; `open` one left for a later pass and counted as unfinished,
+   * so the repair's alarm comes back; `left` one this build leaves for good — a value it cannot name,
+   * or an object that reports `sessionBegun` missing (a build without the begin deadline) once the
+   * marker is past RUN_CREATION_ABANDON_MS. A `left` marker is kept and its row stays as it is until
+   * that object answers; the alarm stops asking for it.
+   *
+   * A younger marker is not this pass's to give up on: between the record that named the session and
+   * the begin, the creation may still be in flight, and releasing the row would let the sender's
+   * retry claim a second run whose body the first creation could still admit. The time is the
+   * marker's own, from the `session-origin` record written with it, on `owner`'s clock; past the
+   * window and one stall, any creation that could still begin has given up (the creating path checks
+   * both). An object that has `sessionBegun` but never answers it (wedged, not slow) is released at
+   * RUN_CREATION_ABANDON_MS instead: several windows past the 120 s begin deadline, so a begin still
+   * in flight for it is one this build refuses. An object that reports the method missing is a build
+   * without that deadline; its queued begin could still admit the body, so it is never released on
+   * age — the row stays stuck until the object answers (the next deploy), and the alarm stops asking
+   * once the marker is past the bound.
    */
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
     publicId: string,
     error: string,
-  ): Promise<boolean> {
+  ): Promise<"settled" | "open" | "left"> {
     const answered = parsePublicId(publicId);
 
-    if (answered === undefined) return true;
+    if (answered === undefined) return "left";
 
     // A creation whose session recorded that `owner` committed it admitted its first prompt: it is
     // published and kept, and the marker goes, so a sender's retry is a duplicate and submits
-    // nothing. An object that cannot answer leaves the marker for the next pass and releases nothing.
-    const begun = await this.runSessionBegun(
+    // nothing. No origin read on that path.
+    const answer = await this.runSessionBegun(
       answered,
       `automation:${run.automationId}:${run.runKey}`,
     );
 
-    if (begun === undefined) return false;
+    if ("unknown" in answer) {
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+      const age = origin === undefined ? undefined : Date.now() - origin.at;
 
-    if (begun) {
+      if (answer.unknown === "unsupported")
+        return age !== undefined && age >= RUN_CREATION_ABANDON_MS ? "left" : "open";
+
+      if (age === undefined || age < RUN_CREATION_ABANDON_MS) return "open";
+
+      // A wedged object is given up on as abandoned: the run's sender gets a fresh run on its
+      // retry, and the row stops blocking it.
+      console.warn("automation_run_abandoned", {
+        event: "automation_run_abandoned",
+        automationId: run.automationId,
+        runKey: run.runKey,
+        publicId,
+        age,
+      });
+    } else if (answer.begun) {
       await this.publishRemote(answered);
       await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
 
-      return true;
+      return "settled";
+    } else {
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+
+      if (
+        origin === undefined ||
+        Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
+      )
+        return "open";
     }
 
-    // A young marker is not this pass's to give up on: between the record that named this session
-    // and the begin, the creation may still be in flight, and releasing the row here would let the
-    // sender's retry claim a second run whose body the first creation could still admit. The time is
-    // the marker's own, from the `session-origin` record written with it, on `owner`'s clock. Past
-    // the window and one stall, any creation that could still begin has given up (the creating path
-    // checks both), so this pass may settle it as before. A creation that never recorded an origin
-    // cannot be dated: it is left, never released.
-    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
-
-    if (
-      origin === undefined ||
-      Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
-    )
-      return false;
-
+    // Past the window and one stall — or, for a wedged object, past the abandon bound — no creation
+    // that could still begin is left: settle the row and drop the marker.
     const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
 
     if (!published) {
@@ -17307,7 +17344,7 @@ export class Agent extends DurableObject<Env> {
 
     await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
 
-    return true;
+    return "settled";
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {

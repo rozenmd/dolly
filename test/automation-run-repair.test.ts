@@ -8,7 +8,12 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import { Agent, RUN_CREATION_STALL_MS, RUN_CREATION_WINDOW_MS } from "../src/agent";
+import {
+  Agent,
+  RUN_CREATION_ABANDON_MS,
+  RUN_CREATION_STALL_MS,
+  RUN_CREATION_WINDOW_MS,
+} from "../src/agent";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
 import { headers, signIn } from "./session";
@@ -612,6 +617,18 @@ it("releases nothing when the run's object predates sessionBegun and the call is
     expect(await stored("owner", sessionOriginKey(publicId))).toEqual(origin);
     expect(await listedSessions("Older build")).toEqual([]);
     expect(model.requests).toHaveLength(1);
+
+    // Past the abandon bound an object without the method is still never released on age: it is a
+    // build without the begin deadline, so a queued begin there could still admit the body. The row
+    // stays stuck until the object answers — but the pass stops counting the marker, so the alarm
+    // stops asking for ever.
+    const start = Date.now();
+
+    vi.spyOn(Date, "now").mockImplementation(() => start + RUN_CREATION_ABANDON_MS + 1_000);
+
+    expect(await repair()).toEqual({ unfinished: 0, more: false });
+    expect(await runOf(created.id)).toMatchObject({ status: "running", sessionId: publicId });
+    expect(await stored("owner", marker)).toBe(publicId);
   } finally {
     older.mockRestore();
   }
