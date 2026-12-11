@@ -54,6 +54,8 @@ import {
   buildChildSessionPrompt,
   evidenceFromTranscript,
   formatHandoffEvidence,
+  lastReply,
+  lastReplyTail,
   type ChildCheckout,
   type EvidenceState,
   type HandoffEvidence,
@@ -402,9 +404,20 @@ const title = (content: string, secrets: readonly string[]) =>
 
 /**
  * A child's title, from its record of either shape. A record with none is an older one: its task
- * line, cut as titles always were, and redacted when it is served.
+ * line, masked with the list titles are stored against and only then cut, in the order {@link title}
+ * stores them. Cutting first would leave a fragment of a secret crossing the limit that nothing
+ * matches, and this line is served as a session's own title (`childTitle`), so it travels to
+ * `owner`'s status answer and to another object's tool result.
+ *
+ * `secrets` is the list the caller already read: this helper never reads it, and a record with a
+ * title does not use it at all. `Coordination.titleOfRecord` is the single-record reader, which
+ * reads the list only for a record that has no title.
  */
-const titleOf = (child: Child) => child.title ?? firstLine(child.content ?? "").slice(0, 80);
+const titleOf = (child: Child, secrets: readonly string[]) => {
+  if (child.title !== undefined) return child.title;
+
+  return redact(firstLine(child.content ?? ""), secrets).slice(0, 80);
+};
 
 /**
  * A child's title when the secrets to redact it against could not be read: it names nothing of the
@@ -653,28 +666,40 @@ const blockText = (content: readonly { type: string; text?: string }[]) =>
   content.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join(" ");
 
 /** The newest `lines` transcript items, one per line: who, whether it failed, and its text. */
-export function transcriptTail(entries: readonly EntryRecord[], lines: number) {
+export function transcriptTail(
+  entries: readonly EntryRecord[],
+  lines: number,
+  /**
+   * Applied to each item's WHOLE text, before `oneLine` clips it: an answer that leaves this object
+   * is masked first and cut second, because a secret cut at the limit no longer matches the stored
+   * value and its fragment would be served (session-list.ts and `title` order it the same way).
+   * Passed by both readers whose answer leaves — `Agent.status` and `Coordination.hostedStatus` —
+   * and absent for the text a `task_status` renders inside this object.
+   */
+  mask?: (text: string) => string,
+) {
+  const clip = (text: string) => oneLine(mask === undefined ? text : mask(text));
   const items: string[] = [];
 
   for (const message of entries.flatMap((entry) => entry.model ?? [])) {
     if (message.role === "user")
       items.push(
-        `• user: ${oneLine(Schema.is(Schema.String)(message.content) ? message.content : blockText(message.content))}`,
+        `• user: ${clip(Schema.is(Schema.String)(message.content) ? message.content : blockText(message.content))}`,
       );
 
     if (message.role === "assistant")
       for (const block of message.content) {
         if (block.type === "text" && block.text.trim())
-          items.push(`• assistant: ${oneLine(block.text)}`);
+          items.push(`• assistant: ${clip(block.text)}`);
 
         if (block.type === "toolCall")
-          items.push(`• tool:${block.name}: ${oneLine(JSON.stringify(block.arguments))}`);
+          items.push(`• tool:${block.name}: ${clip(JSON.stringify(block.arguments))}`);
       }
 
     // An errored tool call rendering identically to a successful one is misleading in a status view.
     if (message.role === "toolResult")
       items.push(
-        `• tool_result${message.isError ? " ✗" : ""}: ${oneLine(blockText(message.content))}`,
+        `• tool_result${message.isError ? " ✗" : ""}: ${clip(blockText(message.content))}`,
       );
   }
 
@@ -871,12 +896,18 @@ export type CoordinationDeps = {
     automated?: true;
   }) => Promise<{ ok: true; status?: DeliveryStatus } | { ok: false; error: string }>;
   /**
-   * Whether `id` has the 16-character shape a public id `owner` creates in an object of its own has
-   * (`mintObjectSessionId`), answered from memory in either role. `statusElsewhere` asks it before it
-   * asks `owner` anything, so an id that cannot name such a session costs no RPC and no read —
-   * including inside a session object, where `homedPossible` answers false by design.
+   * Whether `id` could name a session `statusElsewhere` answers for on this deployment, answered
+   * from memory in either role. `statusElsewhere` asks it before it asks `owner` anything, so an id
+   * that cannot name one costs no RPC and no read — including inside a session object, where
+   * `homedPossible` answers false by design.
+   *
+   * In `owner` that is the 16-character shape a public id created in an object of its own has
+   * (`mintObjectSessionId`): a session `owner` hosts is a conversation its own `reach` places. In a
+   * session object it is any public id, because `owner` is the one object that can say whether such
+   * an id names a session it hosts as a conversation (`statusFrom`'s own rung) or one in an object
+   * of its own.
    */
-  homedId?: (id: string) => boolean;
+  elsewhereId?: (id: string) => boolean;
   /**
    * `task_status` for a target that lives in an object of its own, when `reach` did not place it:
    * the "if every session were hosted in `owner`" rule, decided by the object that keeps the
@@ -899,6 +930,19 @@ export type CoordinationDeps = {
   ) => Promise<RemoteStatus | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
+  /**
+   * `cancel_task` for a task `owner` hosts that `reach` could not place, asked by the session in an
+   * object of its own that spawned it. `owner` decides from its own record of the target's parent
+   * (`child-parent:`, the one thing main's rule needs) and answers in `cancel_task`'s own words;
+   * undefined keeps this object's refusal, which is also main's answer for every task the caller
+   * did not spawn.
+   *
+   * Absent in `owner`: a target it hosts is a conversation here, which `reach` places, and whether
+   * it is the caller's child is the caller's own `Children` document — the same records main reads.
+   * The caller is never an argument: a session object names itself from its own stored identity, as
+   * on every call it makes (scripts/session-identity.test.mjs reads that at the call site).
+   */
+  cancelElsewhere?: (id: string) => Promise<string | undefined>;
   /** A session's link in the web app. */
   link?: (id: string) => Promise<string>;
   /** A session's title, as the sidebar shows it. */
@@ -1407,6 +1451,29 @@ export class Coordination {
     return { target: reached.target };
   };
 
+  /**
+   * The list a fallback title is masked with, read at most once per caller, or undefined when it
+   * cannot be read: a list that failed half way holds none of the credentials read before it
+   * failed, so the task line is not served at all then (`UNTITLED_TASK` names the record nothing of
+   * its task, as a spawn whose list failed does).
+   */
+  private async titleSecretsOrUndefined(): Promise<readonly string[] | undefined> {
+    try {
+      return (await this.deps.titleSecrets?.()) ?? [];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** One child's title, the list read only for a record that has none (see `titleOf`). */
+  private async titleOfRecord(child: Child): Promise<string> {
+    if (child.title !== undefined) return child.title;
+
+    const secrets = await this.titleSecretsOrUndefined();
+
+    return secrets === undefined ? UNTITLED_TASK : titleOf(child, secrets);
+  }
+
   /** The title of a session as its parent knows it: its task's first line. */
   childTitle = async (id: ConversationId) => {
     const parent = await this.harness.commit((tx) => parentOf(tx, id), BACKGROUND_CONTEXT);
@@ -1415,7 +1482,7 @@ export class Coordination {
 
     const record = findChild(await this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT), id);
 
-    return record ? titleOf(record) : undefined;
+    return record ? await this.titleOfRecord(record) : undefined;
   };
 
   /**
@@ -2314,11 +2381,26 @@ export class Coordination {
       ),
     );
 
+    // A record written before titles were stored falls back to its task line, masked before it is
+    // cut (`titleOf`). The list is read ONCE for the whole page — one `owner` RPC from a session
+    // object, whatever the number of untitled children — and only when one of them needs it: a
+    // page of modern records costs no read at all. A read that fails names those records nothing of
+    // their task (`UNTITLED_TASK`) rather than failing the list.
+    const needsSecrets = shown.some((child) => child.title === undefined);
+
+    const secrets = needsSecrets
+      ? yield* attempt("children.title_secrets", () => this.titleSecretsOrUndefined())
+      : undefined;
+
+    const titles = shown.map(
+      (child) => child.title ?? (secrets === undefined ? UNTITLED_TASK : titleOf(child, secrets)),
+    );
+
     return {
       children: shown.map((child, index) => ({
         id: refOf(child),
         model: current[index] ?? child.model,
-        title: titleOf(child),
+        title: titles[index] ?? UNTITLED_TASK,
         mode: child.mode ?? "code",
         state: stateOf(child),
       })),
@@ -2351,7 +2433,7 @@ export class Coordination {
 
       if ("error" in elsewhere) return { ok: false as const, error: elsewhere.error };
 
-      return this.remoteStatusText(id, elsewhere);
+      return yield* attempt("session.status_text", () => this.remoteStatusText(id, elsewhere));
     }
 
     // A child in its own session object: its transcript, its workspace and its runs are there, so
@@ -2369,7 +2451,9 @@ export class Coordination {
 
       const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
 
-      return this.remoteStatusText(target, status, reached.child);
+      return yield* attempt("session.status_text", () =>
+        this.remoteStatusText(target, status, reached.child),
+      );
     }
 
     const target = reached.target;
@@ -2387,7 +2471,7 @@ export class Coordination {
         this.subtreeWorking(target, context),
         this.harness.commit((tx) => parentOf(tx, target), context),
         conversation.agent(context),
-        reached.child ? Promise.resolve(titleOf(reached.child)) : this.deps.title?.(target),
+        reached.child ? this.titleOfRecord(reached.child) : this.deps.title?.(target),
       ]),
     );
 
@@ -2430,9 +2514,10 @@ export class Coordination {
    * state, title, evidence and transcript tail — and nothing the answer never carried, so a status
    * read of a session hosted elsewhere is a clearly labelled subset of the local one.
    */
-  private remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
+  private async remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
     const state = REMOTE_STATES[status.state];
-    const named = child === undefined ? (status.title ?? "") : titleOf(child);
+
+    const named = child === undefined ? (status.title ?? "") : await this.titleOfRecord(child);
 
     const meta = [
       status.state,
@@ -2459,16 +2544,137 @@ export class Coordination {
   }
 
   /**
+   * A session `owner` hosts as a conversation, in the shape a session in an object of its own
+   * answers its own status with (`RemoteStatus`, session-remote.ts): the state a local `task_status`
+   * reads for it, its title, its evidence block and its transcript tail. A session object cannot
+   * read one — a conversation is this object's storage, not another's — so this is what `owner`
+   * hands a session object's `statusFrom`/`waitFrom` for such a target, and `remoteStatusText`
+   * renders it exactly as it renders a session object's own answer.
+   *
+   * The state is the one a local read uses (`subtreeWorking`: a session whose own turn ended while a
+   * child it spawned still runs is still working on its task), so the two hosts answer the same
+   * thing for the same session. `stateOnly` is the cheap read a registration and a nap make: one
+   * working check and no transcript, workspace, title or secrets read.
+   *
+   * Everything in the answer is redacted with the list `owner` itself redacts titles with
+   * (`titleSecrets`: model credentials, MCP header values and tokens), at the object that holds
+   * them, so this answer can leave for another object with nothing in it that `owner` would keep out
+   * of its own transcript read. The target's own object applies the same redaction before its answer
+   * leaves; this is that rule for a session that has no other object to ask.
+   */
+  hostedStatus = Effect.fn("Coordination.hosted_status")(function* (
+    this: Coordination,
+    id: ConversationId,
+    publicId: string,
+    lines: number,
+    options: { stateOnly?: boolean } = {},
+  ) {
+    const working = yield* attempt("session.hosted_working", () =>
+      this.subtreeWorking(id, BACKGROUND_CONTEXT),
+    );
+
+    if (options.stateOnly === true)
+      return {
+        state: working ? ("running" as const) : ("idle" as const),
+        tail: [],
+      } satisfies RemoteStatus;
+
+    const [entries, workspace, title, secrets] = yield* attempt("session.hosted_read", () =>
+      Promise.all([
+        readTranscript(this.harness, id, EVIDENCE_SCAN_ENTRIES, BACKGROUND_CONTEXT),
+        this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT),
+        this.deps.title?.(id),
+        this.deps.titleSecrets?.() ?? Promise.resolve([]),
+      ]),
+    );
+
+    const masked = (text: string) => redact(text, secrets);
+
+    // The mask runs before the extraction's own clips (a command head's 60 characters, a failure
+    // subject's 200, an error's head and tail, a commit summary's 80), so no fragment of a secret
+    // survives one of them and reaches the caller.
+    const facts = evidenceFromTranscript(entries, masked);
+    // The status's own state, and the evidence block's wording for the same thing (`done`, as a
+    // local read renders it, is `idle` to a session that runs in its own object).
+    const failed = !working && facts.lastRunError !== undefined;
+    const state = working ? ("running" as const) : failed ? ("error" as const) : ("idle" as const);
+    const evidenceState: EvidenceState = working ? "running" : failed ? "error" : "done";
+    const config = workspace?.config;
+
+    // The same block a local read renders and a session object computes for itself, so a poll of
+    // either host tells the same story. It is named by the target's PUBLIC id: a session in its own
+    // object is told no `owner`-side conversation number, which names a conversation of this
+    // object's own and nothing the caller ever holds.
+    //
+    // Its strings are masked BEFORE they are formatted, and the block is masked again after: the
+    // formatter clips a long run error and each status line clips its text, so masking last would
+    // serve the fragment of a secret that crossed a cutoff (`redact` matches the whole stored value,
+    // not a fragment). The second call is a belt for text the formatter adds around them.
+    const evidence = redact(
+      formatHandoffEvidence({
+        sessionId: publicId,
+        state: evidenceState,
+        files: facts.files.map(masked),
+        failures: facts.failures.map((failure) => ({
+          tool: masked(failure.tool),
+          what: masked(failure.what),
+          errorTail: masked(failure.errorTail),
+          laterPassed: failure.laterPassed,
+        })),
+        commands: facts.commands.map(masked),
+        git: facts.git.map(masked),
+        turns: facts.turns,
+        ...(facts.pr !== undefined && { pr: masked(facts.pr) }),
+        ...(facts.lastRunError !== undefined && { lastRunError: masked(facts.lastRunError) }),
+        ...(config && { branch: masked(config.branch), repository: masked(config.repository) }),
+        ...(workspace?.sharedWith !== undefined && { shared: true }),
+      }),
+      secrets,
+    );
+
+    const reply = lastReply(entries);
+    const named = redact(title ?? "", secrets).trim();
+
+    // The newest assistant entry's stop reason, as `Agent.status` reads it: a turn the owner stopped
+    // after it committed output is `aborted`, and a waiter's wake must say "cancelled" rather than
+    // "finished" for it.
+    const last = entries
+      .flatMap((entry) => entry.model ?? [])
+      .findLast((message) => message.role === "assistant");
+
+    const stopReason = last?.role === "assistant" ? last.stopReason : undefined;
+    const stopped = stopReason === "error" || stopReason === "aborted" ? stopReason : undefined;
+
+    const errorMessage =
+      stopped === "error" && last?.role === "assistant" ? last.errorMessage : undefined;
+
+    return {
+      state,
+      ...(named.length > 0 && { title: named }),
+      ...(stopped !== undefined && { stopped }),
+      ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
+      // Masked before the reply is clipped: a secret at the 600-character cutoff would otherwise be
+      // served as a fragment.
+      ...(reply.trim() && { lastAssistant: lastReplyTail(redact(reply, secrets)) }),
+      // The tail masks each item's whole text before `oneLine` clips it, for the same reason.
+      tail: transcriptTail(entries, lines, (text) => redact(text, secrets)).split("\n"),
+      evidence,
+    } satisfies RemoteStatus;
+  });
+
+  /**
    * The target in an object of its own that `reach` did not place, read through the rung that keeps
    * the records (`CoordinationDeps.statusElsewhere`): `owner`'s own in `owner`, and `owner` asked
    * from a session object, where nothing but `owner` has them.
    *
    * The in-memory shape gate comes first: it is the one `homed` asks for a message, so an id that
    * cannot name a session in an object of its own costs no read and no RPC — which is what a
-   * deployment that hosts nothing sees. The caller's read-only workspace travels as a thunk, so it
-   * is read only where the rung that keeps the records would use it: a `reach`-shaped miss asks
-   * nothing of it, and the deployed path is the bytes it always was. A rung that fails is a refusal
-   * in this object's words, never a failed call.
+   * deployment that hosts nothing sees. (In a session object the same gate also admits a public id
+   * `owner` could host as a conversation: the rung behind `statusElsewhere` is the only place that
+   * can place one, and a deployment that hosts nothing answers it in memory.) The caller's read-only
+   * workspace travels as a thunk, so it is read only where the rung that keeps the records would use
+   * it: a `reach`-shaped miss asks nothing of it, and the deployed path is the bytes it always was.
+   * A rung that fails is a refusal in this object's words, never a failed call.
    */
   private async statusElsewhere(
     caller: ConversationId,
@@ -2478,7 +2684,7 @@ export class Coordination {
   ): Promise<RemoteStatus | { error: string } | undefined> {
     const elsewhere = this.deps.statusElsewhere;
 
-    if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
+    if (elsewhere === undefined || this.deps.elsewhereId?.(id) !== true) return undefined;
 
     try {
       return await elsewhere(caller, id, lines, async () =>
@@ -2497,8 +2703,27 @@ export class Coordination {
   ) {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
-    if (!reached.ok || !reached.child)
+    if (!reached.ok || !reached.child) {
+      const elsewhere = this.deps.cancelElsewhere;
+
+      // A task `owner` hosts that this session spawned: `reach` cannot place a conversation in
+      // another object's storage, and `owner`'s own record of the target's parent is what decides
+      // it (main's rule, unchanged). Asked only for an id that could name one — in memory, so a
+      // deployment that hosts nothing and a bare conversation id cost no RPC — and undefined keeps
+      // this tool's refusal below.
+      if (elsewhere !== undefined && this.deps.elsewhereId?.(id) === true) {
+        // A rung that throws is this tool's refusal, never a failed tool call: an `owner` that
+        // cannot answer is one that did not say this session spawned the target.
+        const answered = yield* Effect.orElseSucceed(
+          attempt("session.cancel_elsewhere", () => elsewhere(id)),
+          () => undefined,
+        );
+
+        if (answered !== undefined) return answered;
+      }
+
       return `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
+    }
 
     // A child in its own session object: its runs are that object's, so it stops them itself. It
     // answers whether anything was running; the sessions under it stop with it, as here.
@@ -2515,94 +2740,107 @@ export class Coordination {
         : `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
     }
 
-    const target = reached.target;
+    return yield* this.stopTask(reached.target, id, context);
+  });
 
-    // A child whose own turn ended while one of its children still runs is still cancellable,
-    // and cancelling it stops every session under it — including the ones that run in their own
-    // objects, which the walk hands back by public id instead of adding to the local subtree.
-    const hosted: string[] = [];
+  /**
+   * Stop one task `owner` hosts and everything under it, and answer the sentence `cancel_task` gives
+   * (`Cancelled task …`, `Nothing to cancel on …`, `Nothing was running …`).
+   *
+   * The one path both callers take, so a stop reaches exactly the same runs and reads the same
+   * whether the caller is a conversation here (`cancel`, after `reach` placed its child) or a
+   * session in an object of its own (`cancelFrom`, after `owner`'s own record of the target's
+   * parent said it spawned it).
+   */
+  stopTask(target: ConversationId, id: string, context: Context = BACKGROUND_CONTEXT) {
+    return Effect.gen({ self: this }, function* (this: Coordination) {
+      // A child whose own turn ended while one of its children still runs is still cancellable,
+      // and cancelling it stops every session under it — including the ones that run in their own
+      // objects, which the walk hands back by public id instead of adding to the local subtree.
+      const hosted: string[] = [];
 
-    const ids = yield* attempt("target.subtree", () =>
-      subtreeOf(this.harness, target, context, hosted),
-    );
-
-    const working = yield* attempt("target.working", () =>
-      Promise.all(
-        ids.map((session) => this.harness.commit((tx) => isWorking(tx, session), context)),
-      ),
-    );
-
-    const anyLocal = working.some(Boolean);
-
-    // Local work is aborted first, exactly as before: a remote object that is slow to answer must
-    // not keep a worker here running and writing to a shared checkout.
-    for (const [index, session] of ids.entries()) {
-      if (!working[index]) continue;
-
-      const conversation = yield* attempt("target.open", () =>
-        this.harness.conversation(session, context),
+      const ids = yield* attempt("target.subtree", () =>
+        subtreeOf(this.harness, target, context, hosted),
       );
 
-      if (conversation) {
-        yield* Effect.promise(async () => await this.deps.stopped?.(conversation.id));
-        yield* attempt("target.abort", () => conversation.abort(context, { background: true }));
-      }
-    }
-
-    // Then the remote children of the subtree, asked their state first in batches of
-    // REMOTE_STOP_LOOKUPS (bounded round trips, and a retry still reaches the ones a first call
-    // missed): only one its object says is running is stopped. These results only shape the reply.
-    const remote = this.deps.remote;
-    let stopped = 0;
-    let failed = 0;
-
-    for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
-      const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
-
-      const results = yield* attempt("target.remote_stops", () =>
+      const working = yield* attempt("target.working", () =>
         Promise.all(
-          batch.map(async (publicId) => {
-            if (!remote) return 0;
-
-            // A state-only read: its own object's answer, without its transcript or evidence.
-            let state: RemoteStatus["state"];
-
-            try {
-              state = (await remote.status(publicId, 1, { stateOnly: true })).state;
-            } catch {
-              // Unreachable: try to stop it anyway rather than leave a run behind.
-              state = "running";
-            }
-
-            if (state !== "running") return 0;
-
-            try {
-              return (await remote.stop(publicId)).ok ? 1 : -1;
-            } catch {
-              return -1;
-            }
-          }),
+          ids.map((session) => this.harness.commit((tx) => isWorking(tx, session), context)),
         ),
       );
 
-      for (const result of results) {
-        if (result > 0) stopped++;
+      const anyLocal = working.some(Boolean);
 
-        if (result < 0) failed++;
+      // Local work is aborted first, exactly as before: a remote object that is slow to answer must
+      // not keep a worker here running and writing to a shared checkout.
+      for (const [index, session] of ids.entries()) {
+        if (!working[index]) continue;
+
+        const conversation = yield* attempt("target.open", () =>
+          this.harness.conversation(session, context),
+        );
+
+        if (conversation) {
+          yield* Effect.promise(async () => await this.deps.stopped?.(conversation.id));
+          yield* attempt("target.abort", () => conversation.abort(context, { background: true }));
+        }
       }
-    }
 
-    const idleRemotes = hosted.length - stopped - failed;
+      // Then the remote children of the subtree, asked their state first in batches of
+      // REMOTE_STOP_LOOKUPS (bounded round trips, and a retry still reaches the ones a first call
+      // missed): only one its object says is running is stopped. These results only shape the reply.
+      const remote = this.deps.remote;
+      let stopped = 0;
+      let failed = 0;
 
-    if (!anyLocal && stopped === 0 && failed === 0)
-      return hosted.length === 0
-        ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
-        : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
+      for (let index = 0; remote && index < hosted.length; index += REMOTE_STOP_LOOKUPS) {
+        const batch = hosted.slice(index, index + REMOTE_STOP_LOOKUPS);
 
-    if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
+        const results = yield* attempt("target.remote_stops", () =>
+          Promise.all(
+            batch.map(async (publicId) => {
+              if (!remote) return 0;
 
-    return `Cancelled task \`${id}\`. Its remote children run in their own session objects: it stopped ${stopped} of them${failed > 0 ? `, and ${failed} could not be stopped` : ""}${idleRemotes > 0 ? `, while ${idleRemotes} had nothing running` : ""}.`;
-  });
+              // A state-only read: its own object's answer, without its transcript or evidence.
+              let state: RemoteStatus["state"];
+
+              try {
+                state = (await remote.status(publicId, 1, { stateOnly: true })).state;
+              } catch {
+                // Unreachable: try to stop it anyway rather than leave a run behind.
+                state = "running";
+              }
+
+              if (state !== "running") return 0;
+
+              try {
+                return (await remote.stop(publicId)).ok ? 1 : -1;
+              } catch {
+                return -1;
+              }
+            }),
+          ),
+        );
+
+        for (const result of results) {
+          if (result > 0) stopped++;
+
+          if (result < 0) failed++;
+        }
+      }
+
+      const idleRemotes = hosted.length - stopped - failed;
+
+      if (!anyLocal && stopped === 0 && failed === 0)
+        return hosted.length === 0
+          ? `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`
+          : `Nothing was running on \`${id}\` (its own tasks have finished, and its ${hosted.length} remote child(ren) are idle too).`;
+
+      if (stopped === 0 && failed === 0) return `Cancelled task \`${id}\`.`;
+
+      return `Cancelled task \`${id}\`. Its remote children run in their own session objects: it stopped ${stopped} of them${failed > 0 ? `, and ${failed} could not be stopped` : ""}${idleRemotes > 0 ? `, while ${idleRemotes} had nothing running` : ""}.`;
+    });
+  }
 
   /**
    * Tell a worker's parent that its run died here. A worker reports with send_to_session; one
