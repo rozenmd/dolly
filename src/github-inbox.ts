@@ -462,7 +462,7 @@ type PullHead = { open: boolean; sha: string; ref: string; repository: string | 
  * or an object that answers it hosts no session): the review is already posted and nothing else
  * will deliver this head's findings, so it is retried on the same request id before it is given up.
  */
-const REMOTE_HANDOFF_ATTEMPTS = 4;
+export const REMOTE_HANDOFF_ATTEMPTS = 4;
 
 /**
  * How long a delivery waits before asking `owner` again whether its review's turn has come: 5 s

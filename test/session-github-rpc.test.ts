@@ -13,6 +13,7 @@ import {
   GitHubThreads,
   githubThreadKey,
   previousReviewOf,
+  REMOTE_HANDOFF_ATTEMPTS,
 } from "../src/github-inbox";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
@@ -267,6 +268,105 @@ it("waits when the previous review's object cannot answer, and proceeds once it 
 
   // And once it answers that nothing is running, the review proceeds.
   expect(await owner().githubPrompt(currentSession, current)).toEqual({ skip: "disabled" });
+});
+
+it("retries a hand-off whose delivery failed, and never reports a lost one as done", async () => {
+  const delivery = review();
+  const session = mintObjectSessionId();
+  const opener = mintObjectSessionId();
+
+  await recordHome(session);
+  await recordThread(delivery, session);
+
+  // The PR as the hand-off reads it: Dolly's own review of the head it is handing off, so the head
+  // has findings to deliver.
+  const context = (sha: string) => ({
+    title: "Feature",
+    author: "trusted",
+    body: "",
+    baseRef: "main",
+    self: "dolly-test[bot]",
+    discussion: [],
+    threads: [],
+    reviews: [
+      {
+        id: 1,
+        author: "dolly-test[bot]",
+        trusted: true,
+        state: "CHANGES_REQUESTED",
+        body: "This is wrong",
+        commit: sha,
+      },
+    ],
+  });
+
+  // The session that opened the pull request lives in an object of its own, and the first delivery
+  // to it fails the way a reset object does.
+  let attempts = 0;
+  const sent: { publicId: string; requestId: string }[] = [];
+
+  await runInDurableObject(owner(), (agent) => {
+    const deps = agent["githubHandoffDeps"];
+
+    deps.reviewer = () => Effect.succeed({ prompt: "Review it" });
+    deps.head = (review) =>
+      Effect.succeed({
+        open: true,
+        sha: review.sha,
+        ref: "feature",
+        repository: review.repository,
+      });
+    deps.pull = (review) => Effect.succeed(context(review.sha));
+    deps.owner = async () => ({ kind: "remote" as const, publicId: opener });
+    deps.remote = async (publicId, message) => {
+      attempts += 1;
+      sent.push({ publicId, requestId: message.requestId });
+
+      return attempts === 1
+        ? { ok: false as const, error: "The object reset before it admitted the message" }
+        : { ok: true as const };
+    };
+  });
+
+  expect(
+    await owner().githubHandoff(session, delivery, { blocking: 1, findings: 1, confidence: 2 }),
+  ).toEqual({ ok: true });
+
+  // Two attempts, the same message: the retry is the body's own, with the attempt it recorded, and
+  // the request id it carries is what makes the object admit it once.
+  expect(attempts).toBe(2);
+  expect(sent[0]).toEqual(sent[1]);
+  expect(await handoffsOf("octo/app", 7)).toMatchObject({ rounds: 1, lastSha: delivery.sha });
+
+  // And when every attempt fails, the call says so rather than reporting a hand-off nobody got: the
+  // object's task retries it later, keyed on the review and its verdict.
+  const next = review("f".repeat(40));
+
+  await recordThread(next, session);
+
+  let failed = 0;
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["githubHandoffDeps"].remote = async () => {
+      failed += 1;
+
+      return { ok: false as const, error: "down" };
+    };
+
+    agent["githubHandoffDeps"].owner = async () => ({ kind: "remote" as const, publicId: opener });
+  });
+
+  // Every attempt fails: the body runs its own bound and ends the way main ends it — a missed
+  // hand-off costs a fix round, never the review — so the call answers done after four attempts,
+  // and no round is recorded for a head whose findings nobody got.
+  expect(
+    await owner().githubHandoff(session, next, { blocking: 1, findings: 1, confidence: 2 }),
+  ).toEqual({ ok: true });
+  expect(failed).toBe(REMOTE_HANDOFF_ATTEMPTS);
+  expect(await handoffsOf("octo/app", 7)).toMatchObject({
+    rounds: 1,
+    lastSha: delivery.sha,
+  });
 });
 
 it("orders reviews of one pull request across both kinds of host", () => {

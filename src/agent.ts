@@ -185,6 +185,7 @@ import {
   type GitHubWaiting,
   GITHUB_DELIVERY_KEYS_MAX,
   readGitHubHandoffAnswer,
+  REMOTE_HANDOFF_ATTEMPTS,
   readGitHubPromptAnswer,
   reviewDelivery,
   reviewHandoff,
@@ -196,6 +197,7 @@ import {
   type GitHubSessionClaim,
   type HandoffDeps,
   type HandoffOwner,
+  type HandoffTask,
 } from "./github-inbox";
 import {
   admitSlackToChief,
@@ -14247,29 +14249,61 @@ export class Agent extends DurableObject<Env> {
       return { ok: false, error: `${fromPublicId} is not the session of this GitHub thread.` };
 
     try {
-      await Effect.runPromise(
-        reviewHandoff(
-          {
-            input: delivery,
-            state: { checkpoint: { phase: "handoff", text: "", verdict: decided } },
-          },
-          {
-            commit: (work) => this.harness.commit(work, BACKGROUND_CONTEXT).then(() => undefined),
-            conversation: async (id) =>
-              Option.getOrUndefined(await Effect.runPromise(this.conversation(String(id)))),
-            // Main's own retry of a failed remote delivery, as the task makes it.
-            sleepUntil: (until) =>
-              until <= Date.now()
-                ? Promise.resolve()
-                : new Promise<void>((resolve) => setTimeout(resolve, until - Date.now())),
-            now: () => Date.now(),
-          },
-          BACKGROUND_CONTEXT,
-          this.githubHandoffDeps,
-        ),
-      );
+      // One checkpoint carried across the body's own retries. A remote delivery that failed asks to
+      // be re-run with the attempt it recorded (`sleepUntil`); answering `ok` there would report a
+      // hand-off that never reached the session, so the loop re-runs the body with that checkpoint —
+      // the attempt count moves and the message keeps its request id, which the object admits once.
+      // Past the attempts the body allows, the call answers a failure and the object's task retries
+      // it later, keyed on the review and its verdict.
+      let checkpoint: HandoffTask["state"]["checkpoint"] = {
+        phase: "handoff",
+        text: "",
+        verdict: decided,
+      };
 
-      return { ok: true };
+      for (let pass = 0; pass <= REMOTE_HANDOFF_ATTEMPTS; pass += 1) {
+        let again: HandoffTask["state"]["checkpoint"] | undefined;
+
+        await Effect.runPromise(
+          reviewHandoff(
+            { input: delivery, state: { checkpoint } },
+            {
+              // The body's commits write `owner`'s own documents for real; the state it returns is
+              // this call's checkpoint, not a task record — there is no task here.
+              commit: async (work) => {
+                await this.harness.commit(async (tx) => {
+                  const next = await work(tx);
+
+                  // The hand-off body only ever carries a hand-off checkpoint back; a value of
+                  // another phase is not one this call can resume from.
+                  if (
+                    next !== undefined &&
+                    "checkpoint" in next &&
+                    next.checkpoint?.phase === "handoff"
+                  )
+                    checkpoint = next.checkpoint;
+                }, BACKGROUND_CONTEXT);
+              },
+              conversation: async (id) =>
+                Option.getOrUndefined(await Effect.runPromise(this.conversation(String(id)))),
+              sleepUntil: async (_until, next) => {
+                // The body's own retries are hand-off checkpoints (this is the hand-off phase); a
+                // value of another phase is not one this call can resume from.
+                if (next.phase === "handoff") again = next;
+              },
+              now: () => Date.now(),
+            },
+            BACKGROUND_CONTEXT,
+            this.githubHandoffDeps,
+          ),
+        );
+
+        if (again === undefined) return { ok: true };
+
+        checkpoint = again;
+      }
+
+      return { ok: false, error: "The hand-off asked for another attempt after its last one." };
     } catch (error) {
       console.warn("github_handoff_failed", {
         event: "github_handoff_failed",
