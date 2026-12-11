@@ -28,7 +28,7 @@ export function issueKeyParts(key: string): { code: string; number: number } | u
 }
 
 export const IssuesToolDescription =
-  "Read and update the built-in issue tracker: projects, issues, comments, epics and linked pull requests. Actions: projects, list, get, create, update, comment, link_pull, unlink_pull, epic_create, epic_update. Writes land in the session's own project (membership is resolved by the tracker, not by this tool) and need a UUID requestId; a retry with the same id returns the same answer. Text is redacted before it is stored.";
+  "Read and update the built-in issue tracker: projects, issues, comments, epics and linked pull requests. Writes go to the session's own project and need a UUID requestId; a retry with the same id is the same answer. Keys look like ACME-12. Text is redacted before it is stored.";
 
 const Status = Schema.Literals(["needs you", "in review", "done"]);
 

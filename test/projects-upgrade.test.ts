@@ -32,6 +32,10 @@ function seedDirectory(version: "1" | "2" | "none") {
 
     sql.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
 
+    // These fixtures are deployments that had explicitly turned the tracker off; the default-on
+    // deploy (no row) is covered in test/projects-default-on.test.ts.
+    sql.exec("INSERT INTO meta (key, value) VALUES ('enabled', 'false')");
+
     if (version !== "none")
       sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', ?)", version);
 
@@ -92,6 +96,10 @@ function seedProject(code: string) {
     const sql = state.storage.sql;
 
     sql.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
+
+    // These fixtures are deployments that had explicitly turned the tracker off; the default-on
+    // deploy (no row) is covered in test/projects-default-on.test.ts.
+    sql.exec("INSERT INTO meta (key, value) VALUES ('enabled', 'false')");
     sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', '1')");
     sql.exec(`CREATE TABLE seq (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
     sql.exec("INSERT INTO seq (name, value) VALUES ('item', 1)");

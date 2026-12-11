@@ -149,6 +149,10 @@ async function api(method: string, path: string, body?: SentBody) {
 
 beforeEach(signIn);
 
+beforeEach(async () => {
+  await directory().setSettings({ enabled: false });
+});
+
 it("numbers epics from the sequence issues share and derives their status from their issues", async () => {
   await newProject();
 
@@ -632,6 +636,14 @@ it("reads rows an earlier build left: no counts, a stored epic, a plain link and
           archived: false,
           createdAt: NOW,
           counts: { needsYou: 0, inReview: 1, done: 0 },
+        },
+        {
+          code: "GEN",
+          title: "General",
+          description: null,
+          archived: false,
+          createdAt: expect.any(Number),
+          counts: { needsYou: 0, inReview: 0, done: 0 },
         },
       ],
     },

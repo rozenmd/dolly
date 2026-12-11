@@ -452,6 +452,7 @@ it("refuses while the tracker is off, with the one directory call that says so",
     home.script(scripted([{ say: "Ready" }]));
 
     await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: false });
 
     const access = vi.spyOn(Projects.prototype, "issuesAccess");
     const list = vi.spyOn(Projects.prototype, "listProjects");

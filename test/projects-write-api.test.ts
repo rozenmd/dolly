@@ -218,6 +218,11 @@ function trackerCalls() {
 
 beforeEach(signIn);
 
+beforeEach(async () => {
+  // These writes start from the old off state; default-on is covered separately.
+  await directory().setSettings({ enabled: false });
+});
+
 // The spies below patch a class prototype in the isolate the whole worker shares: leave nothing
 // installed for the next test.
 afterEach(() => vi.restoreAllMocks());
@@ -354,7 +359,7 @@ it("keeps every tracker write answering the unmatched path while the switch is o
   // Nothing above changed the switch, and a read of it wrote nothing: the settings PUT is the only
   // way to change it.
   expect((await call("GET", "/api/settings/projects")).body).toEqual({ enabled: false });
-  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(2);
 });
 
 it("answers and changes the switch while the tracker is off, filing GEN once", async () => {
@@ -364,7 +369,7 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
     status: 200,
     body: { enabled: false },
   });
-  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
+  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(2);
 
   // Off: the tracker's own routes do not exist.
   expect(
@@ -394,7 +399,7 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
   clear();
 
   expect(await call("PUT", "/api/settings/projects", { enabled: true })).toEqual(on);
-  expect(calls()).toEqual({ ...NONE, settings: 1, setSettings: 1 });
+  expect(calls()).toEqual({ ...NONE, settings: 1, ensureGeneralProject: 1, setSettings: 1 });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 
   // Off again. `GEN` is a project, not part of the switch: turning the tracker off keeps it.
@@ -469,7 +474,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
 
   expect(
     (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
-  ).toEqual(["ACME"]);
+  ).toEqual(["ACME", "GEN"]);
 
   // A rename answers the new code, and the route makes the second call that tells the project
   // object, so its own answers name it too.
@@ -522,10 +527,12 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
 
   expect(archived.status).toBe(200);
   expect(archived.body.project).toMatchObject({ code: "ZENO", archived: true });
-  expect((await call("GET", "/api/projects")).body.projects).toEqual([]);
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
+  ).toEqual(["GEN"]);
   expect(
     (await call("GET", "/api/projects?archived=1")).body.projects?.map((project) => project.code),
-  ).toEqual(["ZENO"]);
+  ).toEqual(["GEN", "ZENO"]);
 
   // Archiving hides a project from the tray; it does not close its tracker, so its issues and its
   // title are still writable.
@@ -550,7 +557,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
   ).toMatchObject({ archived: false });
   expect(
     (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
-  ).toEqual(["ZENO"]);
+  ).toEqual(["GEN", "ZENO"]);
 });
 
 it("opens an issue, moves it and comments on it with the owner as author", async () => {
@@ -1009,6 +1016,9 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
   vi.spyOn(Projects.prototype, "settings").mockRejectedValue(
     new Error('The RPC receiver does not implement "settings".'),
   );
+  vi.spyOn(Projects.prototype, "listProjects").mockRejectedValue(
+    new Error('The RPC receiver does not implement "listProjects".'),
+  );
 
   expect(await call("GET", "/api/settings/projects")).toEqual({
     status: 503,
@@ -1094,7 +1104,7 @@ it("calls the directory and the project object exactly as many times as the cont
       method: "GET",
       path: "/api/settings/projects",
       status: 200,
-      calls: { settings: 1 },
+      calls: { listProjects: 1 },
     },
     {
       name: "the switch, already on",
@@ -1102,7 +1112,7 @@ it("calls the directory and the project object exactly as many times as the cont
       path: "/api/settings/projects",
       body: { enabled: true },
       status: 200,
-      calls: { settings: 1, setSettings: 1 },
+      calls: { settings: 1, ensureGeneralProject: 1, setSettings: 1 },
     },
     {
       name: "a project",

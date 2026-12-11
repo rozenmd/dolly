@@ -24,6 +24,10 @@ const directory = () => env.PROJECTS.getByName(DIRECTORY);
 
 beforeEach(signIn);
 
+beforeEach(async () => {
+  await directory().setSettings({ enabled: false });
+});
+
 afterEach(() => vi.restoreAllMocks());
 
 type Event = ProjectsEvent;

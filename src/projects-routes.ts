@@ -4,7 +4,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
-import { DIRECTORY, isProjectCode, isProjectObjectName, type IssueStatus } from "./projects";
+import {
+  DIRECTORY,
+  GENERAL_BOOTSTRAP_REQUEST,
+  isProjectCode,
+  isProjectObjectName,
+  type IssueStatus,
+} from "./projects";
 import type { Env } from "./env";
 
 /**
@@ -885,6 +891,55 @@ async function currentSetting(
 }
 
 /**
+ * The switch from the one list call: a settings read gets the same answer as the list, and the list
+ * itself has already proved (or created) the general project behind "on". That is what lets an
+ * older directory that still has GEN answer without a bootstrap call it does not implement.
+ */
+async function listedSetting(
+  c: Context<{ Bindings: Env }>,
+): Promise<{ readonly ok: true; readonly enabled: boolean } | Refused> {
+  const read = await callWrite("projects.list", () =>
+    directory(c).listProjects({ includeArchived: true }),
+  );
+
+  if (!read.ok) return read;
+
+  const decoded = Schema.decodeUnknownOption(SettingsAnswer)(read.value);
+
+  if (Option.isNone(decoded)) {
+    console.error("projects_answer_unreadable", "projects.list");
+
+    return { ok: false, status: 503, error: UNAVAILABLE };
+  }
+
+  return { ok: true, enabled: decoded.value.enabled };
+}
+
+/**
+ * The general project behind an "on" answer: one fixed-request-id write, so the first request after
+ * deploy writes one project row and one request row in the directory, and every later request is a
+ * replay that writes nothing. A failure is a 503 and the switch is not reported on; the next
+ * request tries again because the failed transaction wrote no marker.
+ */
+async function ensureGeneral(c: Context<{ Bindings: Env }>): Promise<true | Refused> {
+  const general = await callWrite("projects.ensureGeneral", () =>
+    directory(c).ensureGeneralProject(Date.now(), { requestId: GENERAL_BOOTSTRAP_REQUEST }),
+  );
+
+  if (!general.ok) return general;
+
+  // An answer this build cannot read is not proof the general project exists, so "on" is not
+  // reported: the tracker must never read on with no general project behind it.
+  if (Option.isNone(Schema.decodeUnknownOption(ProjectAnswer)(general.value))) {
+    console.error("projects_answer_unreadable", "projects.ensureGeneral");
+
+    return { ok: false, status: 503, error: UNAVAILABLE };
+  }
+
+  return true;
+}
+
+/**
  * `GET /api/settings/projects`: whether the tracker is on, and the one answer that works while it is
  * off — this and the PUT are how it gets turned on, so neither is gated by the switch the way every
  * `/api/projects…` route is.
@@ -894,7 +949,7 @@ async function currentSetting(
  * clean 503: unlike the tracker's own routes, this one must not report "off" when it cannot tell.
  */
 projectsRoutes.get("/api/settings/projects", async (c) => {
-  const setting = await currentSetting(c);
+  const setting = await listedSetting(c);
 
   if (!setting.ok) return c.json({ error: setting.error }, setting.status);
 
@@ -923,20 +978,13 @@ projectsRoutes.put("/api/settings/projects", async (c) => {
 
   if (!setting.ok) return c.json({ error: setting.error }, setting.status);
 
-  if (wanted.value.enabled && !setting.enabled) {
-    const general = await callWrite("projects.ensureGeneral", () =>
-      directory(c).ensureGeneralProject(Date.now(), {
-        requestId: crypto.randomUUID(),
-        ownerSession: OWNER,
-      }),
-    );
+  // Turning it on always proves the general project, including the default-on deploy whose switch
+  // has no stored row yet: `true` is stored only after GEN is readable. Turning it off writes no
+  // project.
+  if (wanted.value.enabled) {
+    const general = await ensureGeneral(c);
 
-    if (!general.ok) return c.json({ error: general.error }, general.status);
-
-    // An answer this build cannot read is not proof the general project exists, so the switch is not
-    // written: the tracker must never read on with no general project behind it.
-    if (Option.isNone(Schema.decodeUnknownOption(ProjectAnswer)(general.value)))
-      return unreadable(c, "projects.ensureGeneral");
+    if (general !== true) return c.json({ error: general.error }, general.status);
   }
 
   const saved = await callWrite("projects.setSettings", () =>

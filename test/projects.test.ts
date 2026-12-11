@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vite-plus/test";
+import { beforeEach, expect, it } from "vite-plus/test";
 import { projectObjectName, type Projects } from "../src/projects";
 
 /**
@@ -18,6 +18,12 @@ import { projectObjectName, type Projects } from "../src/projects";
 const NOW = 1_700_000_000_000;
 
 const directory = () => env.PROJECTS.getByName("projects");
+
+beforeEach(async () => {
+  // These are the directory's own low-level behaviours; the default-on route behaviour is covered
+  // in test/projects-default-on.test.ts, so keep this file's switch explicitly off.
+  await directory().setSettings({ enabled: false });
+});
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
@@ -58,7 +64,7 @@ it("creates the schema once and survives a second initialisation", async () => {
 
   expect(await schema()).toEqual({
     version: "4",
-    versions: 1,
+    versions: 2,
     tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 0,
   });
@@ -75,7 +81,7 @@ it("creates the schema once and survives a second initialisation", async () => {
 
   expect(await schema()).toEqual({
     version: "4",
-    versions: 1,
+    versions: 2,
     tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 1,
   });

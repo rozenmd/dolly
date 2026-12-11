@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vite-plus/test";
+import { beforeEach, expect, it } from "vite-plus/test";
 import { projectObjectName, type Projects } from "../src/projects";
 
 /**
@@ -23,6 +23,11 @@ const LATER = NOW + 1_000;
 const uuid = () => crypto.randomUUID();
 
 const directory = () => env.PROJECTS.getByName("projects");
+
+beforeEach(async () => {
+  // This file covers the directory's own calls; the default-on routes have their own test file.
+  await directory().setSettings({ enabled: false });
+});
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
@@ -1646,7 +1651,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     })),
   ).toEqual({
     version: "4",
-    versions: 1,
+    versions: 2,
     columns: [
       "archived_at",
       "code",

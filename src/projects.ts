@@ -107,6 +107,13 @@ const VERSION_KEY = "schema_version";
  */
 const ENABLED_KEY = "enabled";
 
+/**
+ * The fixed request id the default-on bootstrap uses to create GEN. A fixed id makes the first
+ * request after deploy write one `project` row and one `request` row in this directory, and every
+ * later bootstrap a replay that writes nothing; two first requests racing still find one answer.
+ */
+export const GENERAL_BOOTSTRAP_REQUEST = "00000000-0000-4000-8000-000000000001";
+
 /** A project object's `meta` key holding the code it currently answers under. */
 const CODE_KEY = "code";
 
@@ -1151,15 +1158,17 @@ function statusCounts(sql: SqlStorage): ProjectCounts {
 }
 
 /**
- * The tracker's switch as the directory's `meta` table holds it: `"true"` is on, and a missing row
- * or any other value is off. Nothing else about the switch is stored, and nothing is written here.
+ * The tracker's switch as the directory's `meta` table holds it: a deployment that has never chosen
+ * is ON (this is the change that turns the tracker on for everyone), an explicit `"false"` is OFF,
+ * and an explicit `"true"` is ON. A read never rewrites the row, so a choice survives a restart and
+ * an upgrade; only `setSettings` writes it, and it stores both choices.
  */
 function enabledSetting(sql: SqlStorage): boolean {
   const stored = sql
     .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", ENABLED_KEY)
     .toArray()[0]?.value;
 
-  return stored === "true";
+  return stored === undefined ? true : stored === "true";
 }
 
 /** The newest rename revision a project object has applied; 0 until the first sync. */
@@ -1750,6 +1759,14 @@ export class Projects extends DurableObject<Env> {
 
     if (Option.isNone(decoded)) throw new Error("Expected { includeArchived?: boolean }");
 
+    const enabled = enabledSetting(sql);
+
+    // The general project is part of "on": a list that says on must be able to show it. A missing
+    // one is created once with the fixed bootstrap id; a failed write throws, and the route answers
+    // 503 instead of claiming the tracker is readable.
+    if (enabled && findProject(sql, GENERAL_CODE) === undefined)
+      await this.ensureGeneralProject(Date.now(), { requestId: GENERAL_BOOTSTRAP_REQUEST });
+
     const projects = sql
       .exec<ProjectRow>(
         `SELECT ${PROJECT_COLUMNS} FROM project
@@ -1759,13 +1776,14 @@ export class Projects extends DurableObject<Env> {
       .toArray()
       .map(projectRecord);
 
-    return { projects, enabled: enabledSetting(sql) };
+    return { projects, enabled };
   }
 
   /**
-   * The tracker's switch as this directory stores it, OFF unless it was turned on. The tracker's
-   * routes are the only readers: they exist only while it says on, and `false` answers exactly what
-   * a path the Worker does not know answers.
+   * The tracker's switch as this directory stores it: ON when no choice was stored (the default-on
+   * deploy), and otherwise exactly the stored boolean. The tracker's routes are the only readers;
+   * `false` answers exactly what a path the Worker does not know answers. This method only reads:
+   * the route that answers "on" ensures the general project before it does.
    *
    * It lives here and not in `owner` on purpose: `owner` is the busiest object in the system, and a
    * tracker request must not put the tracker on its hot path. This object is asked once per tracker
