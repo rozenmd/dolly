@@ -1495,8 +1495,10 @@ it("masks its own answer before clipping it, as the hosted read does", async () 
 
   expect(read.errorMessage).toContain("[redacted]");
 
-  // Four characters of the secret would survive the extraction's subject clip, five its command head
-  // and error head, ten its last answer, and eleven the run error in the evidence block.
+  // Without the mask, five characters of the secret would survive the extraction's command head
+  // (60), five its error head (200), eighteen the last answer's tail (600) and five the run error's
+  // clip (300) in the evidence block; four the transcript line (280, its `• user: ` prefix
+  // included).
   const answer = JSON.stringify(read);
 
   expect(answer).not.toContain(SECRET);
@@ -1656,6 +1658,72 @@ it("keeps redaction out of the matching that says a failure was later got past",
   expect(read.evidence).not.toContain("a later attempt got past this");
   expect(read.evidence).not.toContain(first);
   expect(read.evidence).not.toContain(second);
+}, 90_000);
+
+it("reads the title list once for a list_children page, and only when a record needs it", async () => {
+  const SECRET = "the-owner-only-refresh-token";
+
+  await seedSecret(SECRET);
+
+  // A session in an object of its own: its title list is one `owner` RPC (`ownerSecrets`), so that
+  // is what a page of untitled records must spend at most once.
+  const caller = await webSessionInObject();
+  const conversation = await adoptedConversation(caller);
+
+  // SAFETY: a conversation id is a small integer in this object's own namespace, and these are the
+  // numbers the fixture seeds; nothing resolves them as a public id.
+  const record = (id: number, title?: string) => ({
+    id: id as ConversationId,
+    model: MODEL,
+    content: title === undefined ? `${"t".repeat(76)}${SECRET}` : `The task of ${title}`,
+    ...(title !== undefined && { title }),
+  });
+
+  const write = async (children: ReturnType<typeof record>[]) => {
+    await runInDurableObject(object(caller), async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        const doc = await tx.doc(Children, conversation);
+
+        doc.children = Object.fromEntries(children.map((child) => [String(child.id), child]));
+      }, BACKGROUND_CONTEXT);
+    });
+  };
+
+  const listed = () =>
+    runInDurableObject(object(caller), (agent) =>
+      Effect.runPromise(agent["coordination"].list(conversation)),
+    );
+
+  const read = vi.spyOn(Agent.prototype, "ownerSecrets");
+
+  // Three records written before titles were stored: one read for the page, not one per record.
+  await write([record(1), record(2), record(3)]);
+
+  const untitled = await listed();
+
+  expect(read.mock.calls.length).toBe(1);
+  expect(untitled.children.map((child) => child.title)).toEqual([
+    `${"t".repeat(76)}[red`,
+    `${"t".repeat(76)}[red`,
+    `${"t".repeat(76)}[red`,
+  ]);
+
+  // A page of modern records needs no read at all.
+  await write([record(4, "first"), record(5, "second")]);
+
+  expect((await listed()).children.map((child) => child.title)).toEqual(["first", "second"]);
+  expect(read.mock.calls.length).toBe(1);
+
+  // A read that fails does not fail the list: those records name nothing of their task.
+  await write([record(6)]);
+  read.mockRejectedValueOnce(
+    new Error('The RPC receiver does not implement the method "ownerSecrets".'),
+  );
+
+  const fallback = await listed();
+
+  expect(fallback.children.map((child) => child.title)).toEqual(["Spawned task"]);
+  expect(JSON.stringify(fallback)).not.toContain(SECRET);
 }, 90_000);
 
 it("asks owner about a cancel only for an id it could host as a conversation", async () => {

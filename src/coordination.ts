@@ -411,12 +411,10 @@ const title = (content: string, secrets: readonly string[]) =>
  *
  * `secrets` is read only for a record that has no title, so a modern child costs nothing here.
  */
-const titleOf = async (child: Child, secrets?: () => Promise<readonly string[]>) => {
+const titleOf = (child: Child, secrets: readonly string[]) => {
   if (child.title !== undefined) return child.title;
 
-  const line = firstLine(child.content ?? "");
-
-  return (secrets === undefined ? line : redact(line, await secrets())).slice(0, 80);
+  return redact(firstLine(child.content ?? ""), secrets).slice(0, 80);
 };
 
 /**
@@ -1433,6 +1431,29 @@ export class Coordination {
     return { target: reached.target };
   };
 
+  /**
+   * The list a fallback title is masked with, read at most once per caller, or undefined when it
+   * cannot be read: a list that failed half way holds none of the credentials read before it
+   * failed, so the task line is not served at all then (`UNTITLED_TASK` names the record nothing of
+   * its task, as a spawn whose list failed does).
+   */
+  private async titleSecretsOrUndefined(): Promise<readonly string[] | undefined> {
+    try {
+      return (await this.deps.titleSecrets?.()) ?? [];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** One child's title, the list read only for a record that has none (see `titleOf`). */
+  private async titleOfRecord(child: Child): Promise<string> {
+    if (child.title !== undefined) return child.title;
+
+    const secrets = await this.titleSecretsOrUndefined();
+
+    return secrets === undefined ? UNTITLED_TASK : titleOf(child, secrets);
+  }
+
   /** The title of a session as its parent knows it: its task's first line. */
   childTitle = async (id: ConversationId) => {
     const parent = await this.harness.commit((tx) => parentOf(tx, id), BACKGROUND_CONTEXT);
@@ -1441,7 +1462,7 @@ export class Coordination {
 
     const record = findChild(await this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT), id);
 
-    return record ? await titleOf(record, this.deps.titleSecrets) : undefined;
+    return record ? await this.titleOfRecord(record) : undefined;
   };
 
   /**
@@ -2341,9 +2362,18 @@ export class Coordination {
     );
 
     // A record written before titles were stored falls back to its task line, masked before it is
-    // cut (`titleOf`): read here, where the list is built, so a modern child costs no read.
-    const titles = yield* attempt("children.titles", () =>
-      Promise.all(shown.map((child) => titleOf(child, this.deps.titleSecrets))),
+    // cut (`titleOf`). The list is read ONCE for the whole page — one `owner` RPC from a session
+    // object, whatever the number of untitled children — and only when one of them needs it: a
+    // page of modern records costs no read at all. A read that fails names those records nothing of
+    // their task (`UNTITLED_TASK`) rather than failing the list.
+    const needsSecrets = shown.some((child) => child.title === undefined);
+
+    const secrets = needsSecrets
+      ? yield* attempt("children.title_secrets", () => this.titleSecretsOrUndefined())
+      : undefined;
+
+    const titles = shown.map(
+      (child) => child.title ?? (secrets === undefined ? UNTITLED_TASK : titleOf(child, secrets)),
     );
 
     return {
@@ -2421,7 +2451,7 @@ export class Coordination {
         this.subtreeWorking(target, context),
         this.harness.commit((tx) => parentOf(tx, target), context),
         conversation.agent(context),
-        reached.child ? titleOf(reached.child, this.deps.titleSecrets) : this.deps.title?.(target),
+        reached.child ? this.titleOfRecord(reached.child) : this.deps.title?.(target),
       ]),
     );
 
@@ -2467,8 +2497,7 @@ export class Coordination {
   private async remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
     const state = REMOTE_STATES[status.state];
 
-    const named =
-      child === undefined ? (status.title ?? "") : await titleOf(child, this.deps.titleSecrets);
+    const named = child === undefined ? (status.title ?? "") : await this.titleOfRecord(child);
 
     const meta = [
       status.state,
