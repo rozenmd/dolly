@@ -6,6 +6,7 @@ import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
 import { expect, it, vi } from "vite-plus/test";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
+import { issuesOtherProjectRefusal } from "../src/issues-tool";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
@@ -24,7 +25,8 @@ import { forEachHome, Home, prepare, scripted, type ToolArguments } from "./pari
  *
  * The scenarios cover each actor the membership rule names — a worker whose parent owns a project,
  * an orchestrator that owns its own, a depth-2 worker resolving through the chain, an unbound web
- * session and the chief (GEN), a GitHub-started session (refused with no tracker call) and a
+ * session and the chief (GEN by default, or any named project), a GitHub-started session
+ * (refused with no tracker call) and a
  * read-only session (reads yes, writes refused) — plus the storage rules that come with them:
  * member rows are written once by a write and never by a read, a secret never reaches a project
  * object, the switch is read once per call and off refuses, and an older directory or an existing
@@ -262,7 +264,7 @@ forEachHome(
   },
 );
 
-it("an unbound web session writes GEN, and the chief's record does not change that", async () => {
+it("the chief may write GEN by default and ACME by name", async () => {
   await prepare("owner");
 
   const home = new Home("owner");
@@ -272,9 +274,9 @@ it("an unbound web session writes GEN, and the chief's record does not change th
 
     await home.startWeb("Ready?", { answer: "Ready" });
     await trackerOn();
+    await newProject("ACME");
 
-    // The session is the chief of staff: its record names this conversation, and it still resolves
-    // to GEN, the only project it writes (the open question — any project — is not built).
+    // The session is the chief of staff: its record names this conversation.
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put(CHIEF_KEY, {
         session: home.publicId,
@@ -284,22 +286,378 @@ it("an unbound web session writes GEN, and the chief's record does not change th
     });
 
     home.script(
-      issueCall({ action: "create", title: "From the chief", requestId: uuid() }, "Made"),
+      issueCall({ action: "create", title: "Default GEN", requestId: uuid() }, "Made default"),
     );
 
-    await home.prompt("File it", { answer: "Made" });
+    await home.prompt("File it", { answer: "Made default" });
+
+    const fallback = await issueResult(home);
+
+    expect(fallback.isError).toBe(false);
+    expect(fallback.body.project).toBe("GEN");
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Named ACME", requestId: uuid() },
+        "Made ACME",
+      ),
+    );
+
+    await home.prompt("File it there", { answer: "Made ACME" });
+
+    const named = await issueResult(home);
+
+    expect(named.isError).toBe(false);
+    expect(named.body.project).toBe("ACME");
+
+    expect((await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title)).toEqual([
+      "Default GEN",
+    ]);
+    expect((await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+      ["Named ACME"],
+    );
+
+    // The chief's named write claims no member row in ACME; its default GEN write did.
+    expect(await members()).toEqual([{ public_id: home.publicId, project: "GEN", via: "general" }]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a non-chief naming another project, before any tracker write", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+    await newProject("OTHER");
+
+    const create = vi.spyOn(Projects.prototype, "createIssue");
+
+    home.script(
+      issueCall(
+        {
+          action: "create",
+          project: "OTHER",
+          title: "Not mine",
+          requestId: uuid(),
+          // Fields no schema offers cannot turn this into a chief call.
+          actor: "chief",
+          author: "chief",
+          by: "chief",
+        },
+        "Refused",
+      ),
+    );
+
+    await home.prompt("File it elsewhere", { answer: "Refused" });
 
     const result = await issueResult(home);
 
-    expect(result.isError).toBe(false);
-    expect(result.body.project).toBe("GEN");
+    expect(result.isError).toBe(true);
+    expect(result.text).toBe(issuesOtherProjectRefusal("ACME"));
+    expect(create).not.toHaveBeenCalled();
+    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
+    expect(await members()).toEqual([]);
 
-    const issues = (await projectObject("GEN").listIssues({})).issues;
+    // Naming the project the session already resolves to is allowed, and is still a write.
+    home.script(
+      issueCall({ action: "create", project: "ACME", title: "Mine", requestId: uuid() }, "Allowed"),
+    );
+    await home.prompt("File it at home", { answer: "Allowed" });
 
-    expect(issues.map((issue) => ({ number: issue.number, title: issue.title }))).toEqual([
-      { number: 1, title: "From the chief" },
-    ]);
-    expect(await members()).toEqual([{ public_id: home.publicId, project: "GEN", via: "general" }]);
+    const allowed = await issueResult(home);
+
+    expect(allowed.isError).toBe(false);
+    expect(allowed.body.project).toBe("ACME");
+    expect((await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+      ["Mine"],
+    );
+    expect(await members()).toEqual([{ public_id: home.publicId, project: "ACME", via: "owner" }]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("does not treat a worker of the chief as the chief", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.start("Wait for the project", { answer: "Ready" });
+    await trackerOn();
+    await newProject("OTHER");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, { session: home.parent } satisfies ChiefRecord);
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "OTHER", title: "Not the chief", requestId: uuid() },
+        "Refused",
+      ),
+    );
+
+    await home.prompt("File it elsewhere", { answer: "Refused" });
+
+    const result = await issueResult(home);
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toBe(issuesOtherProjectRefusal("GEN"));
+    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("a chief in its own object may name a project, but a stale chief answer is never cached", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.start("Wait for the project", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    // The conversation-less record is the shape a chief in an object of its own has.
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, { session: home.publicId } satisfies ChiefRecord);
+    });
+
+    const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "From the chief object", requestId: uuid() },
+        "Made",
+      ),
+    );
+
+    await home.prompt("File it in ACME", { answer: "Made" });
+
+    const made = await issueResult(home);
+
+    expect(made.isError).toBe(false);
+    expect(made.body.project).toBe("ACME");
+    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
+
+    // A new chief is created: this session is no longer the chief. The next write is scoped again;
+    // a cached `chief: true` would still have let it write ACME.
+    const successor = mintPublicId();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, { session: successor } satisfies ChiefRecord);
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "After replacement", requestId: uuid() },
+        "Refused",
+      ),
+    );
+
+    await home.prompt("File it after replacement", { answer: "Refused" });
+
+    const refused = await issueResult(home);
+
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe(issuesOtherProjectRefusal("GEN"));
+    expect(origin).toHaveBeenCalledTimes(2);
+    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
+    expect(await members()).toEqual([]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("lets a chief created in its own object write another project", async () => {
+  await prepare("owner");
+
+  try {
+    await trackerOn();
+    await newProject("ACME");
+
+    const owner = env.AGENT.getByName("owner");
+
+    await owner.setSessionObjects(true, undefined, { chief: true });
+
+    const record = await runInDurableObject(owner, (agent) => agent["ensureChief"]());
+
+    expect(record?.session).toHaveLength(16);
+    expect(record?.conversation).toBeUndefined();
+
+    if (record === undefined) throw new Error("the chief was not created");
+
+    const chief = env.AGENT.getByName(`session-${record.session}`);
+
+    const answer = await runInDurableObject(chief, async (agent) => {
+      // SAFETY: a session object's adoption record is its own `AdoptedSession` (agent.ts), which
+      // names the conversation this object hosts; an undeclared object has none.
+      const adopted = agent["adopted"] as { conversation: ConversationId } | undefined;
+
+      if (adopted === undefined) throw new Error("the chief's object has no adoption record");
+
+      return agent["runIssuesTool"](
+        {
+          action: "create",
+          project: "ACME",
+          title: "From the real chief object",
+          requestId: uuid(),
+        },
+        adopted.conversation,
+      );
+    });
+
+    expect(answer).toMatchObject({ project: "ACME" });
+    expect((await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+      ["From the real chief object"],
+    );
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a read-only chief before any tracker call", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, {
+        session: home.publicId,
+        // SAFETY: `localId` is the chief conversation's canonical id in `owner`.
+        conversation: Number(home.localId) as ConversationId,
+      } satisfies ChiefRecord);
+    });
+
+    await runInDurableObject(home.stub, async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        // SAFETY: `localId` is the conversation id the object hosting this session adopted.
+        const id = Number(home.localId) as ConversationId;
+        const state = await tx.doc(ConversationWorkspace, id);
+
+        state.config = workspaceConfig({ repository: "rozenmd/dolly" }, String(id), {
+          readOnly: true,
+        });
+      }, BACKGROUND_CONTEXT);
+    });
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Chief cannot", requestId: uuid() },
+        "Refused",
+      ),
+    );
+
+    await home.prompt("File it read-only", { answer: "Refused" });
+
+    const result = await issueResult(home);
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("read-only");
+    expect(access).not.toHaveBeenCalled();
+    expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a chief's archived or unknown project name and resolves renamed aliases", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(CHIEF_KEY, {
+        session: home.publicId,
+        // SAFETY: `localId` is the chief conversation's canonical id in `owner`.
+        conversation: Number(home.localId) as ConversationId,
+      } satisfies ChiefRecord);
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "NOPE", title: "Unknown", requestId: uuid() },
+        "Refused",
+      ),
+    );
+    await home.prompt("Name an unknown project", { answer: "Refused" });
+
+    const unknown = await issueResult(home);
+
+    expect(unknown.isError).toBe(true);
+    expect(unknown.text).toBe("Project `NOPE` was not found.");
+
+    await directory().archiveProject(Date.now(), { code: "ACME", requestId: uuid() });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Archived", requestId: uuid() },
+        "Refused archived",
+      ),
+    );
+    await home.prompt("Name an archived project", { answer: "Refused archived" });
+
+    const archived = await issueResult(home);
+
+    expect(archived.isError).toBe(true);
+    expect(archived.text).toContain("is archived");
+    expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+
+    await directory().unarchiveProject(Date.now(), { code: "ACME", requestId: uuid() });
+    await directory().renameProjectCode(Date.now(), {
+      code: "ACME",
+      newCode: "ZENO",
+      requestId: uuid(),
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", project: "ACME", title: "Through the alias", requestId: uuid() },
+        "Made alias",
+      ),
+    );
+    await home.prompt("Name the old code", { answer: "Made alias" });
+
+    const aliased = await issueResult(home);
+
+    expect(aliased.isError).toBe(false);
+    expect(aliased.body.project).toBe("ZENO");
+    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
@@ -431,6 +789,62 @@ it("lets an automation run use the tracker, and a read-only automation read but 
     expect(readOnlyWrite.isError).toBe(true);
     expect(readOnlyWrite.text).toContain("read-only");
     expect(access).toHaveBeenCalledTimes(1);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a worker spawned from a GitHub, Slack or review root", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    const worker = mintPublicId();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+      state.storage.put(remoteParentKey(worker), home.publicId),
+    );
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+    const setThreads = (
+      github: Record<string, { id: ConversationId; events: Record<string, never> }>,
+      slack: Record<string, { id: ConversationId; events: Record<string, never> }>,
+    ) =>
+      runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+        agent["harness"].commit(async (tx) => {
+          const githubDoc = await tx.doc(GitHubThreads);
+          const slackDoc = await tx.doc(SlackThreads);
+
+          githubDoc.threads = github;
+          slackDoc.threads = slack;
+        }, BACKGROUND_CONTEXT),
+      );
+
+    // SAFETY: `localId` is the conversation id owner hosts this web session under.
+    const root = Number(home.localId) as ConversationId;
+
+    await setThreads({ "github:42": { id: root, events: {} } }, {});
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: false,
+    });
+
+    await setThreads({}, { "C123:1700000000.000100": { id: root, events: {} } });
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: false,
+    });
+
+    await setThreads({ "review:owner/repo#1@sha": { id: root, events: {} } }, {});
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: false,
+    });
+    expect(access).not.toHaveBeenCalled();
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
@@ -586,6 +1000,7 @@ it("resolves a depth-2 worker through its stored family chain, not through tool 
     await expect(env.AGENT.getByName("owner").issuesOrigin(second)).resolves.toEqual({
       canRead: true,
       ancestors: [second, first, orchestrator],
+      chief: false,
     });
 
     // The directory resolves the chain to the orchestrator's project, and records the worker's one
@@ -647,7 +1062,98 @@ it("stops a family walk at an older session object that has no adoptedParent", a
     await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toEqual({
       canRead: false,
       ancestors: [worker],
+      chief: false,
     });
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a bounded family walk that did not reach a parentless root", async () => {
+  await prepare("owner");
+
+  try {
+    const ids = Array.from({ length: 10 }, () => mintPublicId());
+
+    const parents = Object.fromEntries(
+      ids.slice(0, -1).map((id, index) => [remoteParentKey(id), ids[index + 1]!]),
+    );
+
+    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+      state.storage.put(parents),
+    );
+
+    const result = await env.AGENT.getByName("owner").issuesOrigin(ids[0]!);
+
+    expect(result.canRead).toBe(false);
+    expect(result.ancestors).toEqual(ids.slice(0, 9));
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a family gate whose thread records cannot be read", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const original = agent["sessionOrigin"];
+
+      agent["sessionOrigin"] = async () => {
+        throw new Error("thread record unreadable");
+      };
+
+      try {
+        // SAFETY: `localId` is the conversation id `owner` hosts this web session under.
+        await expect(agent["trackerMayRead"](Number(home.localId) as ConversationId)).resolves.toBe(
+          false,
+        );
+      } finally {
+        agent["sessionOrigin"] = original;
+      }
+    });
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("re-asks a refused family answer and caches only a positive one", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    const origin = vi
+      .spyOn(Agent.prototype, "issuesOrigin")
+      .mockResolvedValueOnce({ canRead: false, ancestors: [home.publicId], chief: false });
+
+    home.script(issueCall({ action: "projects" }, "Refused"));
+    await home.prompt("First", { answer: "Refused" });
+
+    const refused = await issueResult(home);
+
+    expect(refused.isError).toBe(true);
+    expect(origin).toHaveBeenCalledTimes(1);
+
+    home.script(issueCall({ action: "projects" }, "Allowed"));
+    await home.prompt("Second", { answer: "Allowed" });
+
+    const allowed = await issueResult(home);
+
+    expect(allowed.isError).toBe(false);
+    expect(origin).toHaveBeenCalledTimes(2);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
@@ -821,7 +1327,7 @@ it("masks every string in every tool answer, including text stored over HTTP", a
   }
 });
 
-it("pages list with nextAfter and clips descriptions after masking", async () => {
+it("pages list with the answer's own nextAfter and clips descriptions after masking", async () => {
   await prepare("owner");
 
   const home = new Home("owner");
@@ -833,53 +1339,46 @@ it("pages list with nextAfter and clips descriptions after masking", async () =>
     await trackerOn();
     await newProject("ACME", home.publicId);
 
-    await projectObject("ACME").createIssue(Date.now(), {
-      title: "Long",
-      description: "x".repeat(400),
-      author: "owner",
-      requestId: uuid(),
-    });
+    for (const [index, title] of ["First", "Second", "Third"].entries())
+      await projectObject("ACME").createIssue(Date.now() + index, {
+        title,
+        description: index === 2 ? "x".repeat(400) : `${title} description`,
+        author: "owner",
+        requestId: uuid(),
+      });
 
-    home.script(
-      scripted([
-        { call: { name: "issues", arguments: () => ({ action: "list", project: "ACME" }) } },
-        {
-          call: {
-            name: "issues",
-            arguments: () => ({
-              action: "list",
-              project: "ACME",
-              after: { updatedAt: 0, number: 1 },
-            }),
-          },
-        },
-        { say: "Paged" },
-      ]),
-    );
+    home.script(issueCall({ action: "list", project: "ACME", limit: 1 }, "First page"));
+    await home.prompt("Page one", { answer: "First page" });
 
-    await home.prompt("Page it", { answer: "Paged" });
-
-    const results = await home.toolResults();
-
-    // SAFETY: every successful tracker result is one JSON object (agent.ts stringifies the
-    // tracker's answer), so parsing a successful result yields that object's fields.
-    const answers = results
-      .filter((entry) => entry.tool === "issues" && !entry.isError)
-      .map((entry) => JSON.parse(entry.text) as { readonly [key: string]: Schema.Json });
+    const first = await issueResult(home);
 
     // SAFETY: the list answer's `issues` is the array of issue records src/projects.ts describes.
-    const first = answers[0]?.issues as {
+    const firstPage = first.body.issues as {
+      number: number;
       description: string | null;
       descriptionClipped?: boolean;
     }[];
 
-    // SAFETY: a list past the cursor is the same page shape, with no rows.
-    const second = answers[1]?.issues as unknown[];
+    // SAFETY: `nextAfter` is the cursor object listIssues returns for the next page.
+    const cursor = first.body.nextAfter as { updatedAt: number; number: number };
 
-    expect(first).toHaveLength(1);
-    expect(first[0]?.description).toHaveLength(200);
-    expect(first[0]?.descriptionClipped).toBe(true);
-    expect(second).toEqual([]);
+    expect(firstPage).toHaveLength(1);
+    expect(firstPage[0]?.description).toHaveLength(200);
+    expect(firstPage[0]?.descriptionClipped).toBe(true);
+    expect(cursor).toMatchObject({ updatedAt: expect.any(Number), number: firstPage[0]?.number });
+
+    home.script(
+      issueCall({ action: "list", project: "ACME", limit: 1, after: cursor }, "Second page"),
+    );
+    await home.prompt("Page two", { answer: "Second page" });
+
+    const second = await issueResult(home);
+
+    // SAFETY: the second page has the same list answer shape as the first.
+    const secondPage = second.body.issues as { number: number }[];
+
+    expect(secondPage).toHaveLength(1);
+    expect(secondPage[0]?.number).not.toBe(firstPage[0]?.number);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();

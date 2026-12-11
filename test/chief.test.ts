@@ -10,7 +10,14 @@ import {
   isChiefSession,
   type ChiefRecord,
 } from "../src/chief";
-import { sessionMetadataKey } from "../src/model-defaults";
+import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
+import { homeKey } from "../src/session-home";
+import { sessionOriginKey } from "../src/session-origin";
+import { remoteParentKey } from "../src/session-facts";
+import { Agent } from "../src/agent";
+import { AgentDoc } from "@earendil-works/pi-durable";
+import { pullOwnerKey } from "../src/github";
+import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { headers, signIn } from "./session";
 import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -815,15 +822,16 @@ it("treats a chief recorded without a conversation as no conversation's chief", 
   const [chief] = chiefOf(await list());
 
   const isChief = (conversation: ConversationId) =>
-    runInDurableObject(owner(), (agent) => agent["isChief"](conversation));
+    runInDurableObject(owner(), (agent) => agent["hostsChief"](conversation));
 
   const before = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<ChiefRecord>(CHIEF_KEY),
   );
 
-  // The Slack origin and relay checks ask isChief, and a Slack turn can no longer be reached with a
-  // conversation-less record (the intake refuses first, test/slack-chief.test.ts), so the reader
-  // they ask is asked here, before and after the record loses its conversation.
+  // The Slack origin and relay checks ask `hostsChief` (the reader that also answers for a chief in
+  // an object of its own), and a Slack turn can no longer be reached with a conversation-less record
+  // (the intake refuses first, test/slack-chief.test.ts), so the reader they ask is asked here,
+  // before and after the record loses its conversation.
   expect(await isChief(before!.conversation!)).toBe(true);
 
   const record = await forgetChiefConversation();
@@ -966,3 +974,718 @@ it("never answers yes for a malformed chief record, or an id that is not one", (
   expect(isChiefConversation(stringSession, 42)).toBe(false);
   expect(isChiefConversation(undefined, undefined)).toBe(false);
 });
+
+// ── A new chief, in an object of its own (`chief` switch) ───────────────────────────────────────
+
+/** The conversations one object's own Pi storage holds. */
+function conversationsOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const page = await agent["harness"].commit(
+      (tx) => tx.scanConversations({}, 10),
+      BACKGROUND_CONTEXT,
+    );
+
+    return page.items.map((record) => String(record.id));
+  });
+}
+
+/** One session object's own conversation id, which its storage keys are written under. */
+async function conversationOf(name: string): Promise<ConversationId> {
+  const conversation = await runInDurableObject(
+    env.AGENT.getByName(name),
+    (agent) => agent["adopted"]?.conversation,
+  );
+
+  if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+  return conversation;
+}
+
+/** Send the push the creation's own coalesced timer would, now. */
+async function pushFacts(name: string) {
+  await runInDurableObject(env.AGENT.getByName(name), (agent) => agent["flushRemoteFacts"]());
+}
+
+/** The switch this track is behind, on and alone: the worker switch and every other kind stay off. */
+async function switchChiefOn() {
+  await owner().setSessionObjects(false, undefined, { chief: true });
+}
+
+/** The chief as `owner` makes it: the record `ensureChief` answers, or undefined when it refuses. */
+function ensureChief() {
+  return runInDurableObject(owner(), (agent) => agent["ensureChief"]());
+}
+
+/** `owner`'s key-value calls from here until the spies are restored, and only its own. */
+function countStorage() {
+  return runInDurableObject(owner(), (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+}
+
+/** The storage operations those spies recorded, as the counts this change is measured by. */
+function counted(spies: {
+  get: { mock: { calls: readonly unknown[][] } };
+  put: { mock: { calls: readonly unknown[][] } };
+  list: { mock: { calls: readonly unknown[][] } };
+  delete: { mock: { calls: readonly unknown[][] } };
+}) {
+  return {
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+    delete: spies.delete.mock.calls.length,
+  };
+}
+
+/** Every key the recorded `get` calls read, one entry per key (a batched read is flattened). */
+function getKeysOf(spies: { get: { mock: { calls: readonly unknown[][] } } }) {
+  return spies.get.mock.calls.flatMap((call) => (Array.isArray(call[0]) ? call[0] : [call[0]]));
+}
+
+/** The keys one `put` call wrote: the entries object it was handed, or the single key. */
+function putKeys(call: readonly unknown[]): string[] {
+  const [first, ...rest] = call;
+
+  if (rest.length > 0) return [String(first)];
+
+  // SAFETY: the entries form hands `put` one object, whose own keys are the keys it writes.
+  return Object.keys(first as object);
+}
+
+/** One value in one object's key-value storage. */
+function stored<T>(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/** Every key one object's own key-value storage holds. */
+function keysOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
+    ...(await state.storage.list()).keys(),
+  ]);
+}
+
+/** The chief's row, once its object's first push has landed. */
+async function chiefRow(id: string) {
+  await expect
+    .poll(async () => (await list()).some((session) => session.id === id), { timeout: 20_000 })
+    .toBe(true);
+
+  return (await list()).find((session) => session.id === id);
+}
+
+it("creates a new chief in an object of its own, in one claim put, behind the `chief` switch", async () => {
+  await switchChiefOn();
+
+  // The object's first push is held, so everything counted below is the creation itself.
+  const held = vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+  const puts = await countStorage();
+
+  const record = await ensureChief();
+
+  // The counts first: `stored()` reads `owner`'s storage too, and would be counted.
+  //
+  // The start `startSession` runs settles the model and the owner's defaults (four credential
+  // reads, the Go account's list, one batched defaults read), then the creation reads its claim,
+  // settles them again for what it stores (the same four, the search object a parentless session
+  // takes, the nine-key defaults batch), and `owner`'s own publication reads the three records
+  // that say it made the session. Sixteen reads for a chief nobody asked for by name — the web
+  // creation's own ten, plus `startSession`'s five, plus its record, read before the switch.
+  expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
+    CHIEF_KEY,
+    "credential:openai",
+    "credential:anthropic",
+    "credential:opencode-go",
+    "opencode-go:models",
+    [
+      "settings:default-model",
+      "settings:default-effort",
+      "settings:default-speed",
+      "settings:auto-fallback",
+      "settings:fallback-model",
+      "settings:fallback-effort",
+      "settings:fallback-speed",
+    ],
+    // The creator's own claim read: the record, which names the id it resumes from.
+    CHIEF_KEY,
+    "credential:openai",
+    "credential:anthropic",
+    "credential:opencode-go",
+    "opencode-go:models",
+    "search-shard:current",
+    [
+      "settings:default-model",
+      "settings:default-effort",
+      "settings:default-speed",
+      "settings:auto-fallback",
+      "settings:fallback-model",
+      "settings:fallback-effort",
+      "settings:fallback-speed",
+      "opencode-go:models",
+      "settings:claude-transport",
+    ],
+    // Its publication: no parent's registry holds it, so the two records that say `owner` made it
+    // and its home.
+    remoteParentKey(asPublicId(record!.session)),
+    sessionOriginKey(asPublicId(record!.session)),
+    homeKey(asPublicId(record!.session)),
+  ]);
+  expect(counted(puts)).toEqual({ get: 16, put: 1, list: 0, delete: 1 });
+
+  // SAFETY: a chief's id is minted by `createSessionObjectNow` (`mintObjectSessionId`), so it is a
+  // public id; `homeKey` and `sessionObjectNameOf` are what take one, and `record` is `{session}`.
+  const id = asPublicId(record!.session);
+  const home = sessionObjectNameOf(id);
+
+  // One put of five keys — the claim (the chief's own record), the home, the origin record, the
+  // open marker and the routing gate's flag — and nothing else: no `create:` key, no parent, no
+  // branch list, no per-session record of the search object, no workspace record.
+  expect(puts.put.mock.calls.map(putKeys)).toEqual([
+    [CHIEF_KEY, homeKey(id), sessionOriginKey(id), `create-open:${id}`, "homes:any"],
+  ]);
+
+  // Published, so the marker it wrote is gone: one delete in the session's life.
+  expect(puts.delete.mock.calls.map((call) => call[0])).toEqual([`create-open:${id}`]);
+
+  // Its record is the claim, and the claim is the record: the session and nothing else.
+  expect(record).toEqual({ session: id });
+  expect(id).toHaveLength(16);
+
+  held.mockRestore();
+
+  expect(await stored("owner", CHIEF_KEY)).toEqual({ session: id });
+  expect(await stored("owner", homeKey(id))).toBe(home);
+  expect(await stored("owner", sessionOriginKey(id))).toEqual({
+    kind: "web",
+    at: expect.any(Number),
+  });
+  expect(await stored("owner", "homes:any")).toBe(true);
+
+  const keys = await keysOf("owner");
+
+  expect(keys.filter((key) => key.startsWith("create:"))).toEqual([]);
+  expect(keys.filter((key) => key.startsWith("create-open:"))).toEqual([]);
+  expect(keys).not.toContain(`child-parent:${id}`);
+  expect(keys).not.toContain(`child-branch:${id}`);
+  expect(keys).not.toContain(`session:${id}`);
+  expect(keys).not.toContain(`session-alias:${id}`);
+
+  // Its own object: one conversation, its own meta with the flag its creation settled, and nothing
+  // of `owner`'s.
+  expect(await conversationsOf(home)).toHaveLength(1);
+  expect(
+    await stored<SessionMetadata>(home, sessionMetadataKey(await conversationOf(home))),
+  ).toMatchObject({ chief: true, speed: "standard", autoFallback: true });
+
+  // Nothing is listed before its object reports: the row is that push's.
+  expect((await owner().sessions()).find((row) => row.id === id)).toBeUndefined();
+
+  await pushFacts(home);
+
+  // Marked as the chief and titled by the name in Settings, on the row the list serves: the same
+  // two things `owner` does for a chief it hosts itself.
+  expect(await chiefRow(id)).toMatchObject({ id, chief: true, title: "Dolly", repository: "" });
+  expect(chiefOf(await list())).toHaveLength(1);
+}, 60_000);
+
+it("answers a repeat with the record it wrote, and writes nothing again", async () => {
+  await switchChiefOn();
+
+  const first = await ensureChief();
+
+  const puts = await countStorage();
+
+  expect(await ensureChief()).toEqual(first);
+  // One read: the record that already names the chief. No claim written, no second mint, no adoption
+  // and no publication — everything after the record exists is main's answer.
+  expect(counted(puts)).toEqual({ get: 1, put: 0, list: 0, delete: 0 });
+  expect(await keysOf("owner")).not.toContain(`create-open:${first!.session}`);
+});
+
+it("converges on one chief when two creations for the same claim run at once", async () => {
+  await switchChiefOn();
+
+  // Straight into the creation, past `ensureChief`'s per-instance promise: the per-claim permit is
+  // what serialises these, and the second reads the claim the first wrote and resumes its id.
+  const start = () => runInDurableObject(owner(), (agent) => agent["startSession"]({}, "chief"));
+
+  const puts = await countStorage();
+  const answers = await Promise.all(Array.from({ length: 6 }, start));
+
+  const ids = new Set(answers.map((answer) => ("error" in answer ? answer.error : answer.id)));
+
+  expect([...ids]).toHaveLength(1);
+  // One put and one delete between the six: the claim was written once and published once.
+  expect(counted(puts)).toEqual({ get: expect.any(Number), put: 1, list: 0, delete: 1 });
+
+  const mints = await runInDurableObject(owner(), async (_, state) => ({
+    homes: [...(await state.storage.list({ prefix: "home:" })).keys()],
+    opens: [...(await state.storage.list({ prefix: "create-open:" })).keys()],
+  }));
+
+  expect(mints.homes).toEqual([homeKey(asPublicId([...ids][0]!))]);
+  expect(mints.opens).toEqual([]);
+  expect(await ensureChief()).toEqual({ session: [...ids][0] });
+}, 60_000);
+
+it("keeps main's path, and one cached setting read, when the `chief` switch is off", async () => {
+  const puts = await countStorage();
+  const record = await ensureChief();
+
+  // Main's chief: a session hosted here, recorded with the conversation it lives in.
+  expect(record?.conversation).toBeDefined();
+  expect(isChiefConversation(record, record?.conversation)).toBe(true);
+  expect(await stored("owner", CHIEF_KEY)).toEqual(record);
+
+  // One added read over main — the switch, cached for the instance's life — and no home, no marker
+  // and no object-hosted record.
+  expect(getKeysOf(puts).filter((key) => key === "settings:session-objects")).toHaveLength(1);
+  expect([...(await keysOf("owner"))].filter((key) => key.startsWith("home:"))).toEqual([]);
+
+  // The next call pays the one get it always did: the record. (Not a strict total: creating the
+  // session above leaves the list store's own maintenance running on this instance.)
+  puts.get.mockClear();
+  puts.put.mockClear();
+
+  expect(await ensureChief()).toEqual(record);
+  expect(getKeysOf(puts).filter((key) => key === CHIEF_KEY)).toHaveLength(1);
+  expect(getKeysOf(puts).filter((key) => key === "settings:session-objects")).toEqual([]);
+  expect(puts.put.mock.calls.map(putKeys).flat()).not.toContain(CHIEF_KEY);
+}, 60_000);
+
+/** Run the alarm's repair pass now, as the deadline a create armed would. */
+async function repairNow() {
+  await runInDurableObject(owner(), async (agent) => {
+    agent["webRepairAt"] = Date.now() - 1;
+
+    await agent.alarm();
+  });
+}
+
+it("finishes a chief creation that died after its claim, from its alarm", async () => {
+  await switchChiefOn();
+
+  // The create dies where a crash between the claim's put and the session's own object leaves it.
+  const died = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementationOnce(() =>
+      Promise.resolve({ error: "the session object could not be reached" }),
+    );
+
+  // A creation that failed after its claim is answered by its record, not by `undefined`: a caller
+  // that can retry (Slack's intake) must see the chief exists and take the path it takes for one,
+  // and `owner`'s repair finishes it from the alarm.
+  const announced = await ensureChief();
+
+  expect(announced).toMatchObject({ session: expect.any(String) });
+  expect(await ensureChief()).toEqual(announced);
+
+  died.mockRestore();
+
+  const claimed = await stored<ChiefRecord>("owner", CHIEF_KEY);
+
+  expect(claimed).toEqual(announced);
+  expect(claimed?.conversation).toBeUndefined();
+
+  const id = asPublicId(claimed!.session);
+
+  // Claimed and open, and nothing else yet: no row, no conversation.
+  expect(await stored("owner", `create-open:${id}`)).toBe(CHIEF_KEY);
+  expect(await conversationsOf(sessionObjectNameOf(id))).toEqual([]);
+  expect((await owner().sessions()).find((row) => row.id === id)).toBeUndefined();
+
+  // A retry answers the record it wrote — one chief, the same id — and the alarm's repair finishes
+  // the creation from the claim.
+  expect(await ensureChief()).toEqual(claimed);
+
+  await repairNow();
+
+  expect(await chiefRow(id)).toMatchObject({ id, chief: true });
+  expect(await conversationsOf(sessionObjectNameOf(id))).toHaveLength(1);
+  expect(await stored("owner", CHIEF_KEY)).toEqual(claimed);
+  expect(await stored("owner", `create-open:${id}`)).toBeUndefined();
+  expect((await list()).filter((row) => row.chief === true)).toHaveLength(1);
+
+  // The repair adopted with a search object: the chief's claim is `{session}` and can never carry
+  // one, so an open claim that resumes picks the current object — otherwise the session is adopted
+  // without a shard and its transcript feed stays off for good (search-assignment.ts).
+  const adopted = await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(id)),
+    (agent) => agent["adopted"],
+  );
+
+  expect(adopted?.shard).toMatch(/^search-\d+$/);
+}, 60_000);
+
+it("finishes a chief creation that died before `begin`, from its alarm", async () => {
+  await switchChiefOn();
+
+  const stuck = vi
+    .spyOn(Agent.prototype, "begin")
+    .mockImplementationOnce(() => Promise.resolve({ error: "the session object is not ready" }));
+
+  // The claim is answered (see the test above): the object adopted, the creation is open, and the
+  // alarm's repair begins and publishes it.
+  expect(await ensureChief()).toMatchObject({ session: expect.any(String) });
+
+  stuck.mockRestore();
+
+  const claimed = await stored<ChiefRecord>("owner", CHIEF_KEY);
+  const id = asPublicId(claimed!.session);
+
+  // Adopted, not begun: one conversation, no row, and the marker still open.
+  expect(await conversationsOf(sessionObjectNameOf(id))).toHaveLength(1);
+  expect(await stored("owner", `create-open:${id}`)).toBe(CHIEF_KEY);
+  expect((await owner().sessions()).find((row) => row.id === id)).toBeUndefined();
+
+  await repairNow();
+
+  expect(await chiefRow(id)).toMatchObject({ id, chief: true });
+  expect(await conversationsOf(sessionObjectNameOf(id))).toHaveLength(1);
+  expect(await stored("owner", CHIEF_KEY)).toEqual(claimed);
+  expect(await stored("owner", `create-open:${id}`)).toBeUndefined();
+}, 60_000);
+
+it("finishes a chief creation that published and died before removing its marker", async () => {
+  await switchChiefOn();
+
+  const claimed = await ensureChief();
+  const id = asPublicId(claimed!.session);
+
+  await chiefRow(id);
+
+  // The state a crash between the publication and the marker's delete leaves: published, marker
+  // still there. The repair runs the same creation again (every step is idempotent), removes the
+  // marker and starts no second conversation.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:${id}`, CHIEF_KEY),
+  );
+  await repairNow();
+
+  expect(await stored("owner", `create-open:${id}`)).toBeUndefined();
+  expect(await conversationsOf(sessionObjectNameOf(id))).toHaveLength(1);
+  expect(await stored("owner", CHIEF_KEY)).toEqual(claimed);
+  expect(await ensureChief()).toEqual(claimed);
+  expect((await list()).filter((row) => row.chief === true)).toHaveLength(1);
+}, 60_000);
+
+it("waits for a model before claiming a chief, and writes nothing when none can run", async () => {
+  await switchChiefOn();
+  await disconnectChatGPT();
+
+  const puts = await countStorage();
+
+  expect(await ensureChief()).toBeUndefined();
+  expect(counted(puts)).toEqual({ get: expect.any(Number), put: 0, list: 0, delete: 0 });
+
+  // Nothing was claimed, so the next call claims afresh.
+  expect(await stored("owner", CHIEF_KEY)).toBeUndefined();
+  expect(
+    [...(await keysOf("owner"))].filter(
+      (key) => key.startsWith("home:") || key.startsWith("create-open:"),
+    ),
+  ).toEqual([]);
+
+  await connectChatGPT();
+
+  expect(await ensureChief()).toMatchObject({ session: expect.any(String) });
+}, 60_000);
+
+/** The tools document one object wrote for its own conversation. */
+function toolsOf(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
+    const conversation = agent["adopted"]?.conversation;
+
+    if (conversation === undefined) throw new Error("the session object adopted no conversation");
+
+    return agent["harness"].snapshot(AgentDoc, conversation, BACKGROUND_CONTEXT);
+  });
+}
+
+it("briefs and titles the chief from its own flag, and refuses to rename or archive it there", async () => {
+  await rename("Ada");
+  await switchChiefOn();
+
+  const record = await ensureChief();
+  const id = asPublicId(record!.session);
+
+  expect(await chiefRow(id)).toMatchObject({ id, chief: true, title: "Ada" });
+
+  // The deep link's row is the object's own answer: marked and titled from `owner`'s records.
+  const row = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
+  expect(row.status).toBe(200);
+  expect(await row.json()).toMatchObject({ id, chief: true, title: "Ada" });
+
+  // Archived: refused inside the object, with main's words, and the session is left alone.
+  const refused = await archive(id, true);
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toEqual({ error: "The chief of staff can't be archived" });
+
+  const bodies = mockModel([() => toolCall("retitle_session", { title: "Desk" }), () => answer()]);
+
+  await send(id, "Call yourself something else");
+  expect(await requestWith(bodies, "always titled by its name")).not.toBe("");
+
+  const turn = mockModel();
+
+  await send(id, "Who is working on what?");
+  await expect.poll(() => turn.length).toBeGreaterThanOrEqual(1);
+
+  // The briefing, from the flag its creation wrote and the name `owner` keeps: main's text.
+  expect(turn[0]).toContain("You are Ada, the owner's chief of staff.");
+  expect(turn[0]).toContain("Route to orchestrators first.");
+  expectDraftRule(turn[0] ?? "", "task");
+
+  // The automatic title skips it: the sidebar's name is the setting's, never a generated title.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  const home = sessionObjectNameOf(id);
+
+  const metadata = await stored<SessionMetadata>(
+    home,
+    sessionMetadataKey(await conversationOf(home)),
+  );
+
+  expect(metadata?.autoTitled).toBeUndefined();
+  expect(metadata?.title).toBeUndefined();
+  expect(metadata).toMatchObject({ chief: true });
+}, 90_000);
+
+it("names the chief the moment it is renamed, in the sidebar and in its next briefing", async () => {
+  await rename("Ada");
+  await switchChiefOn();
+
+  const record = await ensureChief();
+  const id = asPublicId(record!.session);
+
+  // A first turn, so the object holds the name it was created under.
+  const first = mockModel();
+  await send(id, "Who is working on what?");
+  await expect.poll(() => first.length).toBeGreaterThanOrEqual(1);
+  expect(first[0]).toContain("You are Ada, the owner's chief of staff.");
+
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+
+  // The list is `owner`'s own: the chief's row is retitled from the setting it just wrote, without
+  // waiting for the object to push a row built before the rename.
+  expect((await chiefRow(id))?.title).toBe("Grace");
+
+  // The next briefing, in the same object instance, carries the name `owner` pushed on the rename.
+  const next = mockModel();
+  await send(id, "Who is working on what?");
+  await expect.poll(() => next.length).toBeGreaterThanOrEqual(1);
+  expect(next[0]).toContain("You are Grace, the owner's chief of staff.");
+}, 90_000);
+
+it("renames a chief whose object cannot be told, and retitles its row anyway", async () => {
+  // An older object has no `chiefNameChanged`, and a call that fails leaves the same state: the
+  // rename is `owner`'s, the row is `owner`'s, and the briefing picks the name up at the object's
+  // next start (stated as a version-skew limit on the PR).
+  await switchChiefOn();
+
+  const record = await ensureChief();
+  const id = asPublicId(record!.session);
+
+  expect(await chiefRow(id)).toBeDefined();
+
+  const older = vi.spyOn(Agent.prototype, "chiefNameChanged").mockImplementation(async () => {
+    throw new Error("the object predates this call");
+  });
+
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+  expect((await chiefRow(id))?.title).toBe("Grace");
+
+  older.mockRestore();
+}, 90_000);
+
+it("keeps ask_owner for the chief's workers, and takes it from every other session object's", async () => {
+  // A web session in an object of its own, beside the chief: the non-chief parent.
+  await owner().setSessionObjects(false, undefined, { chief: true, web: true });
+
+  const chief = await ensureChief();
+  const web = await owner().createWebSession({ model: "gpt-6-luna" });
+
+  if ("error" in web) throw new Error(web.error);
+
+  const spawn = async (parent: string) => {
+    const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content: "Fix the bug", requestId: crypto.randomUUID() }),
+    });
+
+    expect(response.status).toBe(202);
+
+    return (await response.json<{ id: string }>()).id;
+  };
+
+  const delegated = await spawn(chief!.session);
+  const nested = await spawn(web.publicId);
+
+  // `owner` decides from its own record, not from the caller's word: the chief's child keeps
+  // ask_owner (nothing removes it), and another session object's child loses it as on main.
+  expect((await toolsOf(sessionObjectNameOf(delegated)))?.modelTools).toBeUndefined();
+  expect((await toolsOf(sessionObjectNameOf(nested)))?.modelTools).toEqual({
+    remove: ["ask_owner"],
+  });
+
+  // And the row says the chief's child is the chief's: it keeps the workspace it starts.
+  await expect
+    .poll(async () => (await list()).find((row) => row.id === delegated)?.parentId, {
+      timeout: 20_000,
+    })
+    .toBe(chief!.session);
+
+  const rows = new Map((await list()).map((row) => [row.id, row]));
+
+  expect(rows.get(delegated)?.workspaceId).toBeDefined();
+  expect(rows.get(delegated)?.workspaceId).not.toBe(rows.get(chief!.session)?.workspaceId);
+}, 90_000);
+
+it("grants the chief in its own object the draft authority for either kind of opener, and nothing to another session object", async () => {
+  await owner().setSessionObjects(false, undefined, { chief: true, web: true });
+
+  const chief = await ensureChief();
+  const web = await owner().createWebSession({ model: "gpt-6-luna" });
+
+  if ("error" in web) throw new Error(web.error);
+
+  // The three things a `pr-owner:` claim can be: a public id of a session in an object of its own
+  // (a string), a conversation id of a session `owner` hosts (a number, which is what main's own
+  // `pr-owner:` holds for its own sessions), and no claim at all (a person opened it).
+  const claim = (value?: string | number) =>
+    runInDurableObject(owner(), async (_, state) =>
+      value === undefined
+        ? state.storage.delete(pullOwnerKey("octo/app", 7))
+        : state.storage.put(pullOwnerKey("octo/app", 7), value),
+    );
+
+  // One batched read, whichever claim: the chief's grant is inside the read this call already
+  // makes, so it costs no operation more than a non-chief caller's refusal does. Main's own chief
+  // is granted a pull request opened by any session, whichever kind opened it, and this answers
+  // the same way for both kinds.
+  const count = async (id: string) => {
+    const ops = await countStorage();
+    const granted = await owner().ownerPullAuthority(id, "octo/app", 7);
+    // eslint-disable-next-line no-console
+
+    return { granted, counted: counted(ops) };
+  };
+
+  await claim("some-other-session");
+
+  // The chief's grant is decided by the batched read alone: one get, where a non-chief caller needs
+  // the parent read as well.
+  expect(await count(chief!.session)).toEqual({
+    granted: true,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+  expect(await count(web.publicId)).toEqual({
+    granted: false,
+    counted: { get: 2, put: 0, list: 0, delete: 0 },
+  });
+
+  await claim(4242);
+
+  expect(await count(chief!.session)).toEqual({
+    granted: true,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+  expect(await count(web.publicId)).toEqual({
+    granted: false,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+
+  await claim();
+
+  expect(await count(chief!.session)).toEqual({
+    granted: false,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+}, 60_000);
+
+it("creates nothing beside a record an older owner wrote, and nothing when a session object drops the flag", async () => {
+  // An older `owner` reading a `{session}` record: it is a record, so the chief exists — no second
+  // mint, no write, and Slack's merged retryable refusal answers for it (test/slack-chief.test.ts).
+  await switchChiefOn();
+
+  const first = await ensureChief();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(CHIEF_KEY, { session: first!.session } satisfies ChiefRecord),
+  );
+
+  const puts = await countStorage();
+
+  expect(await ensureChief()).toEqual({ session: first!.session });
+  expect(counted(puts)).toEqual({ get: 1, put: 0, list: 0, delete: 0 });
+  expect(await stored("owner", `create-open:${first!.session}`)).toBeUndefined();
+
+  // A session object that does not record the flag (an older object, in the first minutes after a
+  // deploy): `begin` answers without it, so the creation refuses to publish a chief that would not
+  // know it is one, and leaves the marker open for the repair.
+  await owner().setSessionObjects(false);
+  await runInDurableObject(owner(), (_, state) => state.storage.delete(CHIEF_KEY));
+  await switchChiefOn();
+
+  const older = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async function (
+    this: Agent,
+  ) {
+    const adopted = this["adopted"];
+
+    // The answer an object built before the field existed gives: begun, and no `chief`.
+    return { ok: true as const, publicId: adopted?.publicId ?? "" };
+  });
+
+  // The claim is answered, so Slack's intake takes the chief-in-an-object path and is told to retry
+  // (503); the creation stays open until the object answers as this build does.
+  expect(await ensureChief()).toMatchObject({ session: expect.any(String) });
+
+  older.mockRestore();
+
+  const claimed = await stored<ChiefRecord>("owner", CHIEF_KEY);
+  const id = asPublicId(claimed!.session);
+
+  // Nothing was published: no row, no marker gone, and the record names no conversation.
+  expect(await stored("owner", `create-open:${id}`)).toBe(CHIEF_KEY);
+  expect((await list()).find((row) => row.id === id)).toBeUndefined();
+
+  // A repair that cannot finish says which creation it was for: the chief's marker is its own key,
+  // so the log names it rather than a `create-open:` value nothing else would explain.
+  const failed = vi.spyOn(Agent.prototype, "begin").mockImplementation(async () => {
+    throw new Error("storage unavailable");
+  });
+
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  await repairNow();
+
+  failed.mockRestore();
+  expect(warned.mock.calls.map((call) => JSON.stringify(call)).join("\n")).toContain(
+    '"claim":"chief:session"',
+  );
+  warned.mockRestore();
+
+  // The object answers as this build does: the repair finishes the same creation, same id, flag
+  // recorded — and the chief now knows it is one.
+  await repairNow();
+
+  expect(await chiefRow(id)).toMatchObject({ id, chief: true });
+  expect(await stored("owner", `create-open:${id}`)).toBeUndefined();
+  expect(await stored("owner", CHIEF_KEY)).toEqual(claimed);
+
+  const home = sessionObjectNameOf(id);
+
+  expect(
+    await stored<SessionMetadata>(home, sessionMetadataKey(await conversationOf(home))),
+  ).toMatchObject({ chief: true });
+}, 90_000);

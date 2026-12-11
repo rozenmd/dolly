@@ -230,24 +230,53 @@ export type SlackSenderDecision =
   | { ok: false; reason: "no_members" | "not_listed" | "shared_channel" };
 
 /**
+ * The facts the rule is decided from, whichever object holds them: `owner` keeps the settings (the
+ * member list and the shared-channel flag), and the object that hosts the chief keeps the threads it
+ * already has. A chief in an object of its own is handed these by the object that owns the Slack
+ * app, so the rule reads the same fields wherever the chief lives and nothing else travels.
+ */
+export type SlackSenderFacts = {
+  listed: boolean;
+  noMembers: boolean;
+  sharedChannel: boolean;
+  knownThread: boolean;
+};
+
+/**
  * May this Slack user drive the chief? Runs after the signature and home-team checks, which are
  * unchanged: a sender from another workspace never gets here.
+ *
+ * Pure on purpose: the caller deciding for a chief in an object of its own has the same four facts
+ * (some from `owner`, the thread from its own storage), and both decisions are this function.
  */
+export function slackSenderRule(
+  rule: SlackSenderRule,
+  facts: SlackSenderFacts,
+): SlackSenderDecision {
+  if (rule === "listed") {
+    if (facts.sharedChannel) return { ok: false, reason: "shared_channel" };
+
+    if (facts.noMembers) return { ok: false, reason: "no_members" };
+
+    return facts.listed ? { ok: true } : { ok: false, reason: "not_listed" };
+  }
+
+  return facts.knownThread || facts.noMembers || facts.listed
+    ? { ok: true }
+    : { ok: false, reason: "not_listed" };
+}
+
+/** The rule, for a caller that holds the settings in `owner`'s own shape (the chief it hosts). */
 export function slackSenderAllowed(
   rule: SlackSenderRule,
   check: SlackSenderCheck,
 ): SlackSenderDecision {
   const listed = check.members.includes(check.user);
 
-  if (rule === "listed") {
-    if (check.sharedChannel) return { ok: false, reason: "shared_channel" };
-
-    if (!check.members.length) return { ok: false, reason: "no_members" };
-
-    return listed ? { ok: true } : { ok: false, reason: "not_listed" };
-  }
-
-  return check.knownThread || !check.members.length || listed
-    ? { ok: true }
-    : { ok: false, reason: "not_listed" };
+  return slackSenderRule(rule, {
+    listed,
+    noMembers: check.members.length === 0,
+    sharedChannel: check.sharedChannel,
+    knownThread: check.knownThread,
+  });
 }
