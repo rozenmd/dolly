@@ -21,7 +21,9 @@ import {
   selfQuery,
   type HomedSearchFilter,
   type HomedSearchHit,
+  type HomedSearchSource,
   type SelfQueryDeps,
+  type TailWindow,
 } from "../src/self-query";
 import {
   SEARCH_ROLES,
@@ -1250,11 +1252,26 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   // A UUID that names nothing is still "no session", not "hosted".
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining(ids.missing) });
 
-  // Searching inside a hosted session says its transcript is not here, rather than reading its
-  // UUID as a number and answering that no session matched the filters.
+  // Searching inside a hosted session asks the search objects for it — `owner`'s provider is wired
+  // now — rather than reading its UUID as a number and answering that no session matched the
+  // filters. Nothing has been pushed for this session, so the answer is empty, not a refusal.
+  // Searching inside a hosted session asks the search objects for it and merges what they hold: its
+  // pushed row gives the metadata, its entry id is the hosting object's numbering, and its
+  // visibility stays unknown (what it attached is not visible here), so the private note comes too.
   expect(searched).toMatchObject({
-    ok: false,
-    error: expect.stringContaining("runs in its own object"),
+    ok: true,
+    hits: expect.arrayContaining([
+      expect.objectContaining({
+        session: ids.hostedPublic,
+        title: "Do the hosted thing",
+        repository: publicRepo,
+        visibility: "unknown",
+        snippet: expect.stringContaining("«Hosted»"),
+      }),
+    ]),
+    notes: expect.arrayContaining([
+      expect.stringContaining("describe this object's own index only"),
+    ]),
   });
   // A UUID that names nothing is searched as before: no session, not a hosted one.
   expect(searchedMissing).toMatchObject({
@@ -1320,7 +1337,8 @@ const homedSearchHit = (
   entry: number,
   snippet: string,
   time = SEARCH_TIME,
-): HomedSearchHit => ({ session, entry, role: "user", time, snippet });
+  seq = entry,
+): HomedSearchHit => ({ session, seq, entry, role: "user", time, snippet });
 
 /** The role filter a hit belongs to, as the index's role clauses group them. */
 const searchRoleOf = (hit: IndexHit): SearchRole =>
@@ -1338,7 +1356,13 @@ function searchDeps(options: {
   attached?: [number, string[]][];
   visibilities?: Record<string, Visibility>;
   caller?: string;
+  /** The row a hosted session pushed, and the tail its own object answers with. */
+  remoteSession?: SavedSession;
+  remoteTail?: TailWindow;
+  canReadSessions?: boolean;
   homedSearch?: SelfQueryDeps["homedSearch"];
+  /** A raw answer, for the tests that hand the tool what a provider would never return. */
+  homedAnswer?: unknown;
 }): SelfQueryDeps {
   const hits = options.hits ?? [];
   const known = options.visibilities ?? {};
@@ -1348,8 +1372,8 @@ function searchDeps(options: {
     usage: async () => [],
     sessions: async () => options.sessions ?? [],
     sessionTail: async () => undefined,
-    remoteTail: async () => undefined,
-    remoteSession: async () => undefined,
+    remoteTail: async () => options.remoteTail,
+    remoteSession: async () => options.remoteSession,
     conversationIds: async () => new Map(options.conversations ?? []),
     search: async (filter) => {
       const matching = hits.filter(
@@ -1382,11 +1406,16 @@ function searchDeps(options: {
       return found;
     },
     callerRepository: async () => options.caller,
-    canReadSessions: async () => true,
+    canReadSessions: async () => options.canReadSessions ?? true,
     lastUsageRefresh: async () => undefined,
     markUsageRefresh: async () => {},
     now: () => SEARCH_TIME,
     ...(options.homedSearch && { homedSearch: options.homedSearch }),
+    ...(options.homedAnswer !== undefined && {
+      // SAFETY: `homedAnswer` is deliberately not a HomedSearchSource[]: these tests hand the tool
+      // an answer a real provider would never return, which is exactly what is under test.
+      homedSearch: async () => options.homedAnswer as readonly HomedSearchSource[],
+    }),
   };
 }
 
@@ -1579,7 +1608,10 @@ it("pages through a merged answer without duplicates or gaps", async () => {
   expect(new Set(seen).size).toBe(240);
 });
 
-it("stops merging at 250 hits and answers from this object's index past it", async () => {
+it("answers the last page before 250 short, and pages locally only past it", async () => {
+  // Two lists of 300: the fusion alternates them, so `fusedEntry` is the entry a fused index holds.
+  const fusedEntry = (index: number) => (index % 2 === 0 ? index / 2 + 1 : 900 + (index - 1) / 2);
+
   const local = Array.from({ length: 300 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
@@ -1600,8 +1632,7 @@ it("stops merging at 250 hits and answers from this object's index past it", asy
     },
   });
 
-  // The last page a merged answer can serve ends exactly at the search objects' own cap, so it has
-  // no next page even though both totals say more matches exist.
+  // A page that ends exactly at the cap is the last full one: no cursor, and nothing is missing.
   const last = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 225 }, deps),
   );
@@ -1609,54 +1640,222 @@ it("stops merging at 250 hits and answers from this object's index past it", asy
   expect(depths).toEqual([250]);
   expect(last.hits).toHaveLength(25);
   expect(last.nextOffset).toBeUndefined();
+  expect(last.partial).toBeUndefined();
 
-  // Past the cap there is no merged page: this object's index answers as it did before, and says
-  // what it cannot reach. Its source is not asked at all.
-  const past = searchAnswer(
+  // A limit that does not divide the cap still reaches the hits just before it: the page is merged
+  // and comes back short, with `partial`, instead of switching to this object's index.
+  const tail = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 230 }, deps),
   );
 
-  expect(depths).toEqual([250]);
+  expect(depths).toEqual([250, 250]);
+  expect(tail.hits?.map((hit) => hit.entry)).toEqual(
+    Array.from({ length: 20 }, (_, step) => fusedEntry(230 + step)),
+  );
+  expect(tail).toMatchObject({ partial: true });
+  expect(tail.partialNote).toContain("250");
+  expect(tail.nextOffset).toBeUndefined();
+
+  // Past the depth itself there is no merged page: this object's index answers as it did before,
+  // and the source is not asked at all.
+  const past = searchAnswer(
+    await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 250 }, deps),
+  );
+
+  expect(depths).toEqual([250, 250]);
   expect(past).toMatchObject({ ok: true, partial: true, total: 300 });
   expect(past.partialNote).toContain("250");
   expect(past.hits?.map((hit) => hit.session)).toEqual(Array(25).fill(LOCAL_ONE.id));
-  expect(past.hits?.[0].entry).toBe(231);
+  expect(past.hits?.[0].entry).toBe(251);
 
-  // A cursor the same limit would follow past the cap is not offered: following it would answer from
-  // this object's index alone, silently skipping the merged hits in between. The answer says why.
+  // A cursor into the tail is offered while the next page still starts inside the depth, and
+  // following it with the same limit stays merged: it can never switch to local ordering mid-walk.
   const nearCap = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 220 }, deps),
   );
 
-  expect(nearCap.hits).toHaveLength(25);
-  expect(nearCap.nextOffset).toBeUndefined();
-  expect(nearCap).toMatchObject({ partial: true });
-  expect(nearCap.partialNote).toContain("250");
+  expect(nearCap.nextOffset).toBe(245);
+  expect(nearCap.partial).toBeUndefined();
 
-  // The last reachable page is still a merged one when the limit fits inside the cap: it continues
-  // the fused order (shard entry 1022 next), where the same offset with a 25-hit limit answers
-  // locally at entry 246.
-  const fitted = searchAnswer(
-    await selfQuery({ action: "search_sessions", query: "notes", limit: 5, offset: 245 }, deps),
-  );
-
-  expect(fitted.hits?.map((hit) => hit.entry)).toEqual([1022, 124, 1023, 125, 1024]);
-  expect(fitted.nextOffset).toBeUndefined();
-
-  // Nothing merged is reachable past that depth while both totals say more matches exist, so the
-  // page says so too.
-  expect(fitted).toMatchObject({ partial: true });
-  expect(fitted.partialNote).toContain("250");
-
-  const explicit = searchAnswer(
+  const followed = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 245 }, deps),
   );
 
-  expect(explicit.hits?.[0].entry).toBe(246);
-  expect(explicit).toMatchObject({ partial: true });
-  // Each merged page asked its sources for exactly the page it ended at; the two requests past the
-  // cap asked nothing at all.
-  expect(depths).toEqual([250, 245, 250]);
+  expect(depths).toEqual([250, 250, 245, 250]);
+  expect(followed.hits?.map((hit) => hit.entry)).toEqual(
+    Array.from({ length: 5 }, (_, step) => fusedEntry(245 + step)),
+  );
+  expect(followed.nextOffset).toBeUndefined();
+  expect(followed).toMatchObject({ partial: true });
+});
+
+it("does not advertise a page a cut source cannot fill", async () => {
+  // A source whose own answer was cut by its character cap keeps its `total` but serves the same
+  // short page every time. Once this object's index is exhausted too, one more page would be empty:
+  // the cursor has to stop where the served window ends, not where the totals say.
+  const local = Array.from({ length: 20 }, (_, index) =>
+    localSearchHit(1, index + 1, `local ${index}`),
+  );
+
+  const cut = Array.from({ length: 5 }, (_, index) =>
+    homedSearchHit(HOMED_ONE.id, 500 + index, `cut ${index}`),
+  );
+
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: local,
+    homedSearch: async ({ depth }) => [{ hits: cut.slice(0, depth), total: 100, partial: true }],
+  });
+
+  const seen: string[] = [];
+  const pages: number[] = [];
+  let offset = 0;
+
+  for (;;) {
+    const answer = searchAnswer(
+      await selfQuery({ action: "search_sessions", query: "notes", limit: 10, offset }, deps),
+    );
+
+    seen.push(...(answer.hits ?? []).map((hit) => `${hit.session}:${hit.entry}`));
+    pages.push(offset);
+
+    if (answer.nextOffset === undefined) break;
+
+    offset = answer.nextOffset;
+  }
+
+  // Three pages for the 25 hits that exist, and no fourth, empty one.
+  expect(pages).toEqual([0, 10, 20]);
+  expect(seen).toHaveLength(25);
+  expect(new Set(seen).size).toBe(25);
+});
+
+it("treats a malformed provider answer as a failed source", async () => {
+  const malformed: unknown[] = [
+    "not an answer",
+    [{ hits: undefined, total: 1 }],
+    [{ hits: [{ entry: 21, snippet: "no session" }], total: 1 }],
+    [{ hits: [], total: -1 }],
+    [{ hits: [], total: Number.NaN }],
+  ];
+
+  for (const answer of malformed) {
+    const deps = searchDeps({
+      ...searchFixture(),
+      hits: [localSearchHit(1, 11, "local notes")],
+      homedAnswer: answer,
+    });
+
+    const searched = searchAnswer(
+      await selfQuery({ action: "search_sessions", query: "notes" }, deps),
+    );
+
+    // The source that broke its contract costs its own hits, not the call: this object's index is
+    // still served, and the answer says it is partial.
+    expect(searched).toMatchObject({ ok: true, partial: true, total: 1 });
+    expect(searched.partialNote).toContain("did not answer this query in full");
+    expect(searched.hits?.map((hit) => hit.entry)).toEqual([11]);
+  }
+});
+
+it("counts a part two sources both answered for once", async () => {
+  const shared = homedSearchHit(HOMED_ONE.id, 21, "one notes", SEARCH_TIME, 7);
+
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: [localSearchHit(1, 11, "local notes")],
+    homedSearch: async () => [
+      { hits: [shared], total: 2 },
+      { hits: [shared, homedSearchHit(HOMED_TWO.id, 31, "two notes", SEARCH_TIME, 3)], total: 2 },
+    ],
+  });
+
+  const answer = searchAnswer(await selfQuery({ action: "search_sessions", query: "notes" }, deps));
+
+  // One hit per part: the repeat is neither served twice nor counted twice (1 + 2 + 2 - 1).
+  expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21, 31]);
+  expect(answer.total).toBe(4);
+});
+
+it("says where merged results stop for a hosted session asked past them", async () => {
+  const asked = vi.fn(async () => []);
+  const deps = searchDeps({ ...searchFixture(), hits: LOCAL_HITS, homedSearch: asked });
+
+  const answer = searchAnswer(
+    await selfQuery(
+      { action: "search_sessions", query: "notes", session: HOMED_ONE.id, limit: 25, offset: 250 },
+      deps,
+    ),
+  );
+
+  // Past the depth there is no merged page, and "not searchable" would be false: say where it stops.
+  expect(asked).not.toHaveBeenCalled();
+  expect(answer).toMatchObject({ ok: true, partial: true, hits: [] });
+  expect(answer.partialNote).toContain("250");
+});
+
+it("takes a source's repository filter as applied, with an exact total", async () => {
+  const asked: HomedSearchFilter[] = [];
+
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: [localSearchHit(1, 11, "local notes")],
+    homedSearch: async (filter) => {
+      asked.push(filter);
+
+      return [
+        {
+          hits: [homedSearchHit(HOMED_ONE.id, 21, "one notes")],
+          total: 4,
+          applied: { repository: "example-org/app" },
+        },
+      ];
+    },
+  });
+
+  const answer = searchAnswer(
+    await selfQuery(
+      { action: "search_sessions", query: "notes", repository: "  Example-Org/App  " },
+      deps,
+    ),
+  );
+
+  // The filter a source applied is passed in the same form the local filter uses, its hits need no
+  // second pass here, and its total counts exactly what the filter leaves.
+  expect(asked[0].repository).toBe("example-org/app");
+  expect(answer.hits?.map((hit) => hit.session)).toEqual([LOCAL_ONE.id, HOMED_ONE.id]);
+  expect(answer.total).toBe(5);
+  expect(answer.partial).toBeUndefined();
+});
+
+it("still post-filters kind when a source applied the repository filter", async () => {
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: [localSearchHit(1, 11, "local notes")],
+    homedSearch: async () => [
+      {
+        hits: [
+          homedSearchHit(HOMED_ONE.id, 21, "work notes"),
+          homedSearchHit(HOMED_REVIEW.id, 31, "review notes"),
+        ],
+        total: 2,
+        applied: { repository: "example-org/app" },
+      },
+    ],
+  });
+
+  const answer = searchAnswer(
+    await selfQuery(
+      { action: "search_sessions", query: "notes", repository: "example-org/app", kind: "review" },
+      deps,
+    ),
+  );
+
+  // No source knows a session's kind, so kind is still applied here: the answer is a floor and says
+  // so, whatever the repository filter did.
+  expect(answer.hits?.map((hit) => hit.session)).toEqual([HOMED_REVIEW.id]);
+  expect(answer).toMatchObject({ partial: true, total: 1 });
+  expect(answer.partialNote).toContain("floor");
 });
 
 it("finds a post-filtered hit a later page would otherwise promote", async () => {
@@ -1789,24 +1988,141 @@ it("serves a withheld snippet as the provider left it", async () => {
   });
 });
 
-it("never asks a search object for a visibility: public query", async () => {
-  const asked = vi.fn(async () => [
-    { hits: [homedSearchHit(HOMED_ONE.id, 21, "one notes")], total: 1 },
-  ]);
+it("asks for public-only hits and shows a proven one as public", async () => {
+  const asked: HomedSearchFilter[] = [];
 
-  const deps = searchDeps({ ...searchFixture(), hits: LOCAL_HITS, homedSearch: asked });
-  const alone = searchDeps({ ...searchFixture(), hits: LOCAL_HITS });
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: LOCAL_HITS,
+    homedSearch: async (filter) => {
+      asked.push(filter);
+
+      return [
+        {
+          hits: [homedSearchHit(HOMED_ONE.id, 21, "one notes")],
+          total: 1,
+          applied: { publicOnly: true },
+        },
+      ];
+    },
+  });
+
+  const answer = searchAnswer(
+    await selfQuery({ action: "search_sessions", query: "notes", visibility: "public" }, deps),
+  );
+
+  // A search object cannot settle this filter from its push-time snapshot, so it is asked to prove
+  // it, and only what it proves is shown: as public, because that is what proving it means.
+  expect(asked).toHaveLength(1);
+  expect(asked[0]).toMatchObject({ publicOnly: true, depth: 10 });
+  expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21, 12]);
+  expect(answer.hits?.every((hit) => hit.visibility === "public")).toBe(true);
+  expect(answer.total).toBe(3);
+  expect(answer.partial).toBeUndefined();
+  expect(answer.privateHits).toBeUndefined();
+});
+
+it("shows nothing from a source that did not prove the public-only filter", async () => {
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: LOCAL_HITS,
+    homedSearch: async () => [{ hits: [homedSearchHit(HOMED_ONE.id, 21, "one notes")], total: 1 }],
+  });
 
   const request = { action: "search_sessions", query: "notes", visibility: "public" } as const;
-
   const answer = searchAnswer(await selfQuery(request, deps));
 
-  // A search object holds a push-time snapshot and cannot prove a session is public now, so the
-  // filter is answered by this object's index alone: the same answer, and no source asked.
+  const alone = searchAnswer(
+    await selfQuery(request, searchDeps({ ...searchFixture(), hits: LOCAL_HITS })),
+  );
+
+  // The source did not say it applied the filter, so its hits are not shown: unproven is not public.
+  // What is served is what this object's index answers without a provider, and the answer says why
+  // part of it is missing.
+  expect(answer.hits).toEqual(alone.hits);
+  expect(answer.total).toBe(2);
+  expect(answer).toMatchObject({ partial: true });
+  expect(answer.partialNote).toContain("public-only");
+  expect(JSON.stringify(answer)).not.toContain("one notes");
+});
+
+it("keeps read_session's hosted note as it was when nothing merges hits", async () => {
+  const base = {
+    ...searchFixture(),
+    remoteSession: HOMED_ONE,
+    remoteTail: {
+      messages: [{ entry: 1, role: "user", text: "hello" }],
+      more: false,
+      newer: false,
+    } satisfies TailWindow,
+  };
+
+  const alone = searchAnswer(
+    await selfQuery({ action: "read_session", session: HOMED_ONE.id }, searchDeps(base)),
+  );
+
+  const merged = searchAnswer(
+    await selfQuery(
+      { action: "read_session", session: HOMED_ONE.id },
+      searchDeps({ ...base, homedSearch: async () => [] }),
+    ),
+  );
+
+  // A search hit names nothing in a hosted transcript only while nothing merges those hits: with a
+  // provider, one for this session carries the numbering this read pages on.
+  expect(alone.notes?.join(" ")).toContain(
+    "or with search_sessions hits, which are indexed here and name nothing there",
+  );
+  expect(merged.notes?.join(" ")).not.toContain("name nothing there");
+  expect(merged.notes?.join(" ")).toContain("not comparable with another session's entry ids");
+});
+
+it("asks the search objects with the filters they can apply themselves", async () => {
+  const asked: HomedSearchFilter[] = [];
+
+  const deps = searchDeps({
+    ...searchFixture(),
+    hits: [localSearchHit(1, 11, "local notes")],
+    homedSearch: async (filter) => {
+      asked.push(filter);
+
+      return [];
+    },
+  });
+
+  await selfQuery(
+    {
+      action: "search_sessions",
+      query: "notes",
+      since: "2026-03-01",
+      until: "2026-03-02",
+      roles: ["tool"],
+    },
+    deps,
+  );
+
+  expect(asked[0]).toMatchObject({
+    since: Date.UTC(2026, 2, 1),
+    until: Date.UTC(2026, 2, 2),
+    roles: ["tool"],
+  });
+});
+
+it("never asks a search object for a caller that may not read sessions", async () => {
+  const asked = vi.fn(async () => []);
+
+  const denied = await selfQuery(
+    { action: "search_sessions", query: "notes" },
+    searchDeps({
+      ...searchFixture(),
+      hits: LOCAL_HITS,
+      canReadSessions: false,
+      homedSearch: asked,
+    }),
+  );
+
+  expect(denied).toMatchObject({ ok: false });
   expect(asked).not.toHaveBeenCalled();
-  expect(answer).toEqual(searchAnswer(await selfQuery(request, alone)));
-  expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 12]);
-  expect(answer.hits?.every((hit) => hit.visibility === "public")).toBe(true);
 });
 
 it("searches a session hosted in its own object through the search objects", async () => {

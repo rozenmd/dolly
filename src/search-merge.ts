@@ -19,10 +19,11 @@ import { MAX_QUERY_HITS } from "./search-shard";
  * copied from uses (Cormack, Clarke and Büttcher, 2009): large enough that a single list's ordering
  * matters less than a hit appearing in several lists, small enough that it still counts.
  *
- * Ties are broken so the order is total and stable: the control-plane index first (it is always
- * list 0), then the sources in the order they were asked, then the newer hit. A hit has one
- * position in one list, so two hits tie on score only by holding the same rank in different lists,
- * and the last comparison is there to make the order total rather than to decide anything real.
+ * Ties are broken by list order and nothing else: the control-plane index first (it is always list
+ * 0), then the sources in the order they were asked. Two hits tie on score only by holding the same
+ * rank in different lists, so list order decides every tie; within a list the positions differ and
+ * so do the scores. (A time tie-break was tried here and dropped: list order settles every tie
+ * first, so it never decided anything.)
  *
  * Nothing here reads storage, redacts anything or knows what a hit is about: the lists arrive
  * already authorised, masked and filtered, and this only decides their order.
@@ -43,13 +44,10 @@ export const MERGE_DEPTH = MAX_QUERY_HITS;
  * Fuse ranked lists into one, best first, by reciprocal rank fusion over their positions.
  *
  * `lists[0]` is the control-plane index and the rest are search objects in the order they were
- * asked. `timeOf` is what the last tie-break sorts by: newest first, and a hit with no time as the
- * oldest.
+ * asked. The order is total: a tie on score goes to the earlier list, and within one list the
+ * positions (and so the scores) differ.
  */
-export function fuseByRank<T>(
-  lists: readonly (readonly T[])[],
-  timeOf: (hit: T) => number | undefined,
-): T[] {
+export function fuseByRank<T>(lists: readonly (readonly T[])[]): T[] {
   const ranked = lists.flatMap((hits, list) =>
     hits.map((hit, position) => ({
       hit,
@@ -63,7 +61,6 @@ export function fuseByRank<T>(
     (a, b) =>
       b.score - a.score ||
       a.list - b.list ||
-      (timeOf(b.hit) ?? 0) - (timeOf(a.hit) ?? 0) ||
       // Only to make the order total: a list holds one hit per position.
       a.position - b.position,
   );
