@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import * as Effect from "effect/Effect";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { sessionObjectNameOf } from "./session-id";
@@ -7,11 +8,16 @@ import { Agent } from "../src/agent";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { homeKey } from "../src/session-home";
-import { GitHubDeliveries, GitHubThreads, githubThreadKey } from "../src/github-inbox";
+import {
+  GitHubDeliveries,
+  GitHubThreads,
+  githubThreadKey,
+  previousReviewOf,
+} from "../src/github-inbox";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
 import { sessionObjectName } from "../src/session-id";
-import type { TaskId } from "@earendil-works/pi-durable";
+import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 
 /**
  * The two calls a GitHub delivery's session makes to `owner` when it lives in an object of its own:
@@ -183,7 +189,8 @@ it("waits for the previous review of the pull request while its own object still
 
       state.threads[githubThreadKey(previous)] = {
         publicId: previousSession,
-        events: {},
+        // SAFETY: this object's own receipt, a task id `owner` writes into its thread record.
+        events: { [deliveryKey(previous)]: 1 as TaskId<null> },
         at: Date.now() - 1_000,
       };
       state.threads[githubThreadKey(current)] = {
@@ -235,7 +242,8 @@ it("waits when the previous review's object cannot answer, and proceeds once it 
 
       state.threads[githubThreadKey(previous)] = {
         publicId: previousSession,
-        events: {},
+        // SAFETY: the receipt `owner` writes for a taken delivery is a task id, a number.
+        events: { [deliveryKey(previous)]: 1 as TaskId<null> },
         at: Date.now() - 1_000,
       };
       state.threads[githubThreadKey(current)] = {
@@ -261,6 +269,113 @@ it("waits when the previous review's object cannot answer, and proceeds once it 
   expect(await owner().githubPrompt(currentSession, current)).toEqual({ skip: "disabled" });
 });
 
+it("orders reviews of one pull request across both kinds of host", () => {
+  // SAFETY: task and conversation ids are numbers at runtime; these fixtures only order records.
+  const task = 7 as TaskId<null>;
+  // SAFETY: as above.
+  const conversation = 5 as ConversationId;
+
+  const hosted = "review:octo/app#7@" + "a".repeat(40);
+  const inObject = "review:octo/app#7@" + "b".repeat(40);
+
+  // A review hosted in `owner`: its own task is its last receipt.
+  expect(
+    previousReviewOf(
+      { [hosted]: { id: conversation, events: { "review:aaaa": task }, at: 100 } },
+      undefined,
+      "octo/app#7",
+    ),
+  ).toEqual({ after: 7 });
+
+  // One in an object: the thread key, which the next review's join asks about.
+  expect(
+    previousReviewOf(
+      { [inObject]: { publicId: "aaaaaaaaaaaaaaaa", events: {}, at: 100 } },
+      undefined,
+      "octo/app#7",
+    ),
+  ).toEqual({ previous: inObject });
+
+  // Both: the newer admission wins, whatever kind it is — that is the whole point of one helper.
+  expect(
+    previousReviewOf(
+      {
+        [hosted]: { id: conversation, events: { "review:aaaa": task }, at: 100 },
+        [inObject]: { publicId: "aaaaaaaaaaaaaaaa", events: {}, at: 200 },
+      },
+      undefined,
+      "octo/app#7",
+    ),
+  ).toEqual({ previous: inObject });
+
+  expect(
+    previousReviewOf(
+      {
+        [hosted]: { id: conversation, events: { "review:aaaa": task }, at: 200 },
+        [inObject]: { publicId: "aaaaaaaaaaaaaaaa", events: {}, at: 100 },
+      },
+      undefined,
+      "octo/app#7",
+    ),
+  ).toEqual({ after: 7 });
+
+  // A pull request whose reviews were all admitted before `at` existed: `owner`'s newest task.
+  expect(previousReviewOf({}, { "octo/app#7": task }, "octo/app#7")).toEqual({ after: task });
+
+  // The thread being admitted is never its own predecessor.
+  expect(
+    previousReviewOf(
+      { [inObject]: { publicId: "aaaaaaaaaaaaaaaa", events: {}, at: 200 } },
+      undefined,
+      "octo/app#7",
+      inObject,
+    ),
+  ).toEqual({});
+});
+
+it("tells a hosted review whether the previous review in an object is still coming", async () => {
+  const previous = review("e".repeat(40));
+  const previousSession = mintObjectSessionId();
+
+  // `owner`'s record names the session before it has a receipt: the creation window, still coming.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(previous)] = {
+        publicId: previousSession,
+        events: {},
+        at: Date.now(),
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const live = (key: string) =>
+    runInDurableObject(owner(), (agent) => {
+      const ask = agent["githubHandoffDeps"].previousLive;
+
+      if (ask === undefined) throw new Error("owner has no previous-review join");
+
+      return Effect.runPromise(ask(key));
+    });
+
+  expect(await live(githubThreadKey(previous))).toBe(true);
+
+  // With a receipt and an object that has no such delivery, it ended: the next review proceeds.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      // SAFETY: a taken delivery's receipt is a task id, a number.
+      state.threads[githubThreadKey(previous)].events = {
+        [deliveryKey(previous)]: 1 as TaskId<null>,
+      };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(await live(githubThreadKey(previous))).toBe(false);
+});
+
 it("runs a posted review's hand-off in owner for the session its thread records", async () => {
   const delivery = review();
   const session = mintObjectSessionId();
@@ -279,8 +394,19 @@ it("runs a posted review's hand-off in owner for the session its thread records"
       blocking: 0,
       findings: 1,
       confidence: 4,
-      sha: delivery.kind === "review" && delivery.sha,
+      sha: delivery.sha,
     },
+  });
+
+  // A retried call — the answer to the first was lost — is the same review and the same verdict:
+  // the head it acted on is `lastSha`, so the retry neither advances the round nor delivers again.
+  expect(
+    await owner().githubHandoff(session, delivery, { blocking: 0, findings: 1, confidence: 4 }),
+  ).toEqual({ ok: true });
+
+  expect(await handoffsOf("octo/app", 7)).toMatchObject({
+    rounds: 0,
+    lastReview: { sha: delivery.sha },
   });
 
   // A caller the thread's record does not name never runs it: nothing is written for it.

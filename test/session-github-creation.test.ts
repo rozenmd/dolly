@@ -18,6 +18,7 @@ import {
   GITHUB_CLAIM_PREFIX,
   GitHubDeliveries,
   GitHubThreads,
+  githubWaitingKey,
   githubClaimKey,
   githubThreadKey,
 } from "../src/github-inbox";
@@ -594,8 +595,20 @@ it("delivers a delivery that arrived in the creation window, once, from the repa
     agent["harness"].commit(async (tx) => {
       const state = await tx.doc(GitHubThreads);
 
-      state.threads[githubThreadKey(delivery)] = { publicId, events: {}, pending: delivery };
+      state.threads[githubThreadKey(delivery)] = { publicId, events: {} };
     }, BACKGROUND_CONTEXT),
+  );
+
+  // The window's delivery waits under its own marker (the creation itself is the one above).
+  const waiting = githubWaitingKey(githubThreadKey(delivery), deliveryKey(delivery));
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(waiting, {
+      thread: githubThreadKey(delivery),
+      publicId,
+      delivery,
+      at: Date.now(),
+    }),
   );
 
   // Before the creation: the object has no session to deliver to, and writes nothing.
@@ -627,8 +640,141 @@ it("delivers a delivery that arrived in the creation window, once, from the repa
       .then((state) => state?.threads[githubThreadKey(delivery)]),
   );
 
-  expect(thread?.pending).toBeUndefined();
+  expect(await stored("owner", waiting)).toBeUndefined();
   expect(Object.keys(thread?.events ?? {})).toEqual(["11"]);
+}, 60_000);
+
+it("delivers two deliveries that arrived in the creation window, once each and in order", async () => {
+  await switchGitHubOn();
+
+  const first = comment(11);
+  const second = comment(12);
+  const publicId = mintObjectSessionId();
+
+  // The creation's marker and its thread record, and two deliveries that arrived before the session
+  // existed: each waits under its own marker, so neither can overwrite the other.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [markerKey(first)]: {
+        publicId,
+        delivery: first,
+        model: MODEL,
+        review: false,
+        at: Date.now(),
+      },
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: sessionOriginRecord({
+        kind: "github",
+        review: false,
+        at: Date.now(),
+      }),
+      "homes:any": true,
+      [githubWaitingKey(githubThreadKey(first), deliveryKey(second))]: {
+        thread: githubThreadKey(first),
+        publicId,
+        delivery: second,
+        at: Date.now(),
+      },
+    });
+  });
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(first)] = { publicId, events: {} };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // The marker above is the creation's, so the session finishes from it — and takes the delivery
+  // that waited, in arrival order.
+  await repair();
+
+  const object = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  const record = await runInDurableObject(object, (agent) =>
+    agent["harness"]
+      .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+      .then((state) => state?.deliveries),
+  );
+
+  expect(Object.keys(record ?? {})).toEqual([deliveryKey(second)]);
+  expect(
+    await stored("owner", githubWaitingKey(githubThreadKey(first), deliveryKey(second))),
+  ).toBeUndefined();
+
+  // The second drain takes nothing again: the object's own record answers both deliveries.
+  await repair();
+
+  expect(
+    Object.keys(
+      (await runInDurableObject(object, (agent) =>
+        agent["harness"]
+          .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+          .then((state) => state?.deliveries),
+      )) ?? {},
+    ),
+  ).toEqual([deliveryKey(second)]);
+}, 60_000);
+
+it("takes what waited when a webhook's own retry finishes the creation", async () => {
+  await switchGitHubOn();
+
+  const first = comment(11);
+  const second = comment(12);
+  const publicId = mintObjectSessionId();
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [markerKey(first)]: {
+        publicId,
+        delivery: first,
+        model: MODEL,
+        review: false,
+        at: Date.now(),
+      },
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: sessionOriginRecord({
+        kind: "github",
+        review: false,
+        at: Date.now(),
+      }),
+      "homes:any": true,
+      [githubWaitingKey(githubThreadKey(first), deliveryKey(second))]: {
+        thread: githubThreadKey(first),
+        publicId,
+        delivery: second,
+        at: Date.now(),
+      },
+    });
+  });
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(first)] = { publicId, events: {} };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // The webhook's own retry of the creating delivery — not the repair — finishes the creation, and
+  // the drain that follows takes the delivery that waited.
+  expect(await create(first)).toMatchObject({ publicId });
+
+  const record = await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(publicId)),
+    (agent) =>
+      agent["harness"]
+        .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+        .then((state) => state?.deliveries),
+  );
+
+  // The delivery that waited is taken; the creating delivery itself is taken by the admission path
+  // that called the creation, not by the creation.
+  expect(Object.keys(record ?? {})).toEqual([deliveryKey(second)]);
+  expect(
+    await stored("owner", githubWaitingKey(githubThreadKey(first), deliveryKey(second))),
+  ).toBeUndefined();
 }, 60_000);
 
 it("reads a marker a build cannot decode as a creation it does not run", async () => {

@@ -85,12 +85,6 @@ export type GitHubThreadRecord = {
    * review hosted here is `after`, its task.
    */
   previous?: string;
-  /**
-   * A delivery that arrived while the session was not adopted yet (the creation window): the event
-   * itself, waiting for the repair that finishes that creation to deliver it, once, and then clear
-   * it. Only a thread whose session lives in an object of its own ever has one.
-   */
-  pending?: GitHubDelivery;
 };
 
 export const GitHubThreads = defineDoc<{
@@ -190,6 +184,48 @@ export function reviewThreadPull(key: string): string | undefined {
   return match === null ? undefined : `${match[1]}#${match[2]}`;
 }
 
+/** What a review runs after: `owner`'s task for one hosted here, a thread key for one in an object. */
+export type ReviewOrder = { after?: TaskId<null>; previous?: string };
+
+/**
+ * The review of one pull request that a review admitted now runs after: `owner`'s one answer for
+ * both kinds of host, from both ordering records.
+ *
+ * The newest review thread of the pull request, by the `at` its admission wrote, decides — a thread
+ * whose session lives in `owner` answers with its own task (`after`), one in an object answers with
+ * its thread key (`previous`), which is what the next review's join asks about. A pull request with
+ * no review thread `at` yet (every admission before `at` existed) falls back to `latestReview`, the
+ * hosted tasks `owner` keeps.
+ */
+export function previousReviewOf(
+  threads: Readonly<Record<string, GitHubThreadRecord>>,
+  latestReview: Readonly<Record<string, TaskId<null>>> | undefined,
+  pull: string,
+  /** The thread being admitted: never its own predecessor. */
+  except?: string,
+): ReviewOrder {
+  const newest = Object.entries(threads)
+    .filter(
+      ([key, thread]) =>
+        key !== except && reviewThreadPull(key) === pull && thread.at !== undefined,
+    )
+    .sort(([, left], [, right]) => (right.at ?? 0) - (left.at ?? 0))[0];
+
+  if (newest === undefined) {
+    const hosted = latestReview?.[pull];
+
+    return hosted === undefined ? {} : { after: hosted };
+  }
+
+  const [key, thread] = newest;
+
+  if (thread.id === undefined) return { previous: key };
+
+  const task = Object.values(thread.events).at(-1);
+
+  return task === undefined ? {} : { after: task };
+}
+
 /** The delivery key (a review's own idempotency key) a review thread key names, or undefined. */
 export function reviewThreadDeliveryKey(key: string): string | undefined {
   const match = REVIEW_THREAD_KEY.exec(key);
@@ -202,6 +238,44 @@ export function reviewThreadDeliveryKey(key: string): string | undefined {
  * boundary that takes one, so a call carrying something else is refused before anything is read.
  */
 export const GitHubDeliverySchema = Schema.Union([GitHubEvent, GitHubReview]);
+/**
+ * Where a delivery that arrives before its session object adopted its session waits (the creation
+ * window): its own marker, one per delivery, under the creation prefix the repair already lists.
+ *
+ * A marker is written in one put (never overwritten: its key is the delivery's own), deleted only
+ * once THAT delivery has been taken by its object, and drained after any successful delivery or
+ * creation of its thread as well as by the repair, in arrival order. A thread may hold
+ * `GITHUB_WAITINGS_MAX` of them; past that `owner` answers 503 for the new delivery, so GitHub
+ * redelivers it later rather than anything being dropped silently.
+ */
+
+export const GITHUB_WAITING_PREFIX = "create-open-github-wait:";
+
+/** How many deliveries one thread may have waiting for its session. */
+export const GITHUB_WAITINGS_MAX = 32;
+
+/** One waiting delivery's marker key: its own, so two deliveries never share one. */
+export const githubWaitingKey = (thread: string, delivery: string) =>
+  `${GITHUB_WAITING_PREFIX}${thread}:${delivery}`;
+
+/** A delivery waiting for its thread's session to exist, as its marker holds it. */
+export const GitHubWaiting = Schema.Struct({
+  /** The thread it belongs to, so the repair can drain it without parsing the key. */
+  thread: Schema.String,
+  /** The session `owner`'s record names for that thread. */
+  publicId: Schema.String,
+  delivery: GitHubDeliverySchema,
+  at: Schema.Number,
+});
+
+export type GitHubWaiting = typeof GitHubWaiting.Type;
+
+/** `value` read as a waiting delivery this build can deliver, or undefined. */
+export function claimedGitHubWaiting(
+  value: GitHubWaiting | GitHubSessionClaim | string | undefined,
+): GitHubWaiting | undefined {
+  return Option.getOrUndefined(Schema.decodeUnknownOption(GitHubWaiting)(value));
+}
 
 /** The idempotency key a review's first prompt is submitted under: one per reviewed head. */
 export const reviewRequestId = (review: Review) =>
@@ -454,6 +528,13 @@ export type HandoffDeps = {
   slackNotice: ReturnType<typeof slackNotice>;
   /** Posts a comment on the PR. */
   comment: (review: Review, body: string) => Effect.Effect<void, OperationError>;
+  /**
+   * Whether the review of the same pull request that this one follows, whose session lives in an
+   * object of its own, is still running: `true` while it is (or while its delivery has not been
+   * taken yet), `false` once it ended however it ended, and `undefined` when that object could not
+   * answer — which the join treats as "not yet" and asks again.
+   */
+  previousLive?: (thread: string) => Effect.Effect<boolean | undefined, never>;
 };
 
 /**
@@ -651,18 +732,62 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
               const review = event;
 
               let after: TaskId<null> | undefined;
+              let previous: string | undefined;
 
               yield* attempt("github.after", () =>
                 runtime.commit(async (tx) => {
-                  after = (await tx.doc(GitHubThreads)).threads[reviewThreadKey(review)]?.after;
+                  const thread = (await tx.doc(GitHubThreads)).threads[reviewThreadKey(review)];
+
+                  after = thread?.after;
+                  previous = thread?.previous;
 
                   return undefined;
                 }, context),
               );
 
               if (after) {
-                const previous = after;
-                yield* attempt("github.after.wait", () => runtime.waitForTask(previous, context));
+                const task = after;
+                yield* attempt("github.after.wait", () => runtime.waitForTask(task, context));
+              }
+
+              // The previous review of this pull request may live in an object of its own: its task
+              // is that object's, so `owner` asks it, with the same backoff and the same day-long
+              // stop the remote join uses. A failed or stopped review ends there like any other and
+              // this one proceeds: nothing waits for ever on a review that cannot finish.
+              if (previous !== undefined && handoff.previousLive !== undefined) {
+                const thread = previous;
+                const ask = handoff.previousLive;
+
+                let waited = 0;
+
+                while (true) {
+                  const live = yield* ask(thread);
+
+                  if (live === false) break;
+
+                  waited += 1;
+
+                  if (waited > JOIN_ATTEMPTS_MAX) {
+                    yield* Effect.logError({
+                      event: "github_review_join_abandoned",
+                      pull: `${review.repository}#${review.number}`,
+                      sha: review.sha,
+                      previous: thread,
+                      attempts: waited,
+                    });
+
+                    break;
+                  }
+
+                  yield* attempt("github.after.previous", () =>
+                    runtime.sleepUntil(
+                      Date.now() +
+                        Math.min(2 ** Math.min(waited - 1, 16) * 5_000, JOIN_BACKOFF_MAX_MS),
+                      { phase: "deliver", attempts: waited },
+                      context,
+                    ),
+                  );
+                }
               }
 
               const decision = yield* reviewDelivery(
@@ -1326,7 +1451,12 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
       // writes nothing. The caller delivers to that object (`Agent.deliverGitHubObject`), which is
       // also what a switch that was turned off again leaves working: the switch decides where a new
       // thread's session starts, never where an existing one answers.
-      const hostedElsewhere = thread?.id === undefined ? thread?.publicId : undefined;
+      // A record this build cannot read names no session to deliver to: `owner`'s own path takes the
+      // thread instead of refusing every delivery to it for ever (`admitGitHubObject` logs it once).
+      const hostedElsewhere =
+        thread?.id === undefined && parsePublicId(thread?.publicId ?? "") !== undefined
+          ? thread?.publicId
+          : undefined;
 
       if (hostedElsewhere !== undefined)
         return {
@@ -1362,12 +1492,19 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
         );
         thread = { id: conversation.id, events: {} };
 
-        // Reviews of one PR run one after another, each after the previous head's.
-        const previous = review
-          ? (state.latestReview?.[pull] ?? Object.values(legacy?.events ?? {}).at(-1))
+        // Reviews of one PR run one after another, each after the previous head's — whether that
+        // head's session lives here (a task to wait for) or in an object (its thread, asked).
+        const before = review
+          ? previousReviewOf(state.threads, state.latestReview, pull, key)
           : undefined;
 
-        if (previous) thread.after = previous;
+        const legacyTask = Object.values(legacy?.events ?? {}).at(-1);
+
+        if (before?.after !== undefined) thread.after = before.after;
+        else if (before?.previous !== undefined) thread.previous = before.previous;
+        else if (legacyTask !== undefined) thread.after = legacyTask;
+
+        if (review) thread.at = Date.now();
       }
 
       // The conversation this thread's session is: the one it was created with, and a thread that had
