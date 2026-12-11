@@ -120,9 +120,14 @@ type Read = { head: string; problems: string[]; awaitingReview: boolean };
  * and then the session's own state, asked of the object hosting it.
  */
 export type RemoteWatch = {
-  /** The opener's parent session in this object, when it is hosted here; undefined if not. */
-  parent(publicId: string): Promise<ConversationId | undefined>;
-  /** Whether the opener can take the message now, read from its own object. */
+  /**
+   * The opener's parent, resolved from `owner`'s own `child-parent:` and `home:` records: a
+   * conversation of this object when it is hosted here, a public id when it lives in an object of
+   * its own, undefined when those records name no parent this object can reach (the rung is then
+   * skipped, as it is for a missing local parent).
+   */
+  parent(publicId: string): Promise<RemoteParent | undefined>;
+  /** Whether the session `publicId` names can take the message now, read from its own object. */
   available(publicId: string): Promise<"available" | "busy" | "unavailable">;
   /**
    * Deliver the rung's message there: "refused" when the object says it will never take it (a
@@ -133,6 +138,11 @@ export type RemoteWatch = {
     message: { requestId: string; content: string },
   ): Promise<"delivered" | "retry" | "refused">;
 };
+
+/** Where a remote opener's parent lives: a conversation here, or a session in its own object. */
+export type RemoteParent =
+  | { kind: "local"; id: ConversationId }
+  | { kind: "remote"; publicId: string };
 
 export const DRAFT_WATCH_INTERVAL = 120_000;
 
@@ -303,11 +313,12 @@ export class DraftWatch {
 
     if (!stage || stage === "owner") return;
 
-    // A session hosted in its own object is asked through that object. The parent rung resolves a
-    // parent only when it is a conversation here, so a grandchild whose parent is itself hosted
-    // skips it and the nudge goes to the owner: the watch still reaches a person, one rung later.
+    // A session hosted in its own object is asked through that object, on either rung: its own
+    // object when it opened the pull request, and its parent's object when the parent is itself
+    // hosted, resolved from `owner`'s `child-parent:` and `home:` records. A parent those records
+    // do not name is skipped, exactly as a missing local parent is.
     if (this.remote && pull.remote === true) {
-      if (stage === "session") return this.askRemote(key, pull, now);
+      if (stage === "session") return this.askRemote(key, now, "session", pull.opener);
 
       const parent = await this.remote.parent(pull.opener);
 
@@ -317,7 +328,9 @@ export class DraftWatch {
         return;
       }
 
-      return this.askLocal(key, pull, stage, parent, now);
+      if (parent.kind === "remote") return this.askRemote(key, now, stage, parent.publicId);
+
+      return this.askLocal(key, pull, stage, parent.id, now);
     }
 
     // SAFETY: opener comes from the durable pr-owner key, written with the conversation id.
@@ -395,9 +408,16 @@ export class DraftWatch {
    * One rung for a session hosted in its own object: its conversation, its live run and its receipt
    * are not readable here, so the rung is one message (deduped by its request id there) and then the
    * session's own state. A run that ended — or an object that is gone — moves the rung up, exactly
-   * as a receipt that is no longer queued does for a session of this object.
+   * as a receipt that is no longer queued does for a session of this object. `stage` is the rung the
+   * message is for, and `publicId` the session it goes to: the opener at the session rung, and the
+   * parent at the parent rung, whether that parent is this session's or another object's.
    */
-  private async askRemote(key: string, pull: Pull, now: number) {
+  private async askRemote(
+    key: string,
+    now: number,
+    stage: "session" | "parent",
+    publicId: string,
+  ) {
     const remote = this.remote;
 
     if (!remote) return;
@@ -405,32 +425,32 @@ export class DraftWatch {
     const state = await this.harness.snapshot(PullWatches, BACKGROUND_CONTEXT);
     const watch = state?.watches[key];
 
-    if (!watch || watch.stage !== "session" || watch.evaluatedAt !== now) return;
+    if (!watch || watch.stage !== stage || watch.evaluatedAt !== now) return;
 
-    const available = await remote.available(pull.opener);
+    const available = await remote.available(publicId);
 
     // Asked once inside one run of the rung: wait for what it does with it.
     if (available === "busy") return;
 
     if (available === "available" && watch.nudged === undefined) {
-      const delivered = await remote.deliver(pull.opener, {
-        requestId: `draft-watch:${key}:session:${watch.epoch ?? 0}:${watch.head ?? "none"}`,
-        content: rungMessage(key, "session"),
+      const delivered = await remote.deliver(publicId, {
+        requestId: `draft-watch:${key}:${stage}:${watch.epoch ?? 0}:${watch.head ?? "none"}`,
+        content: rungMessage(key, stage),
       });
 
       // Its object could not take it: leave the watch unasked, so the next pass tries again.
       if (delivered === "retry") return;
 
       // It never will (a read-only session and automation): escalate rather than ask forever.
-      if (delivered === "refused") return this.advance(key, "session", now);
+      if (delivered === "refused") return this.advance(key, stage, now);
 
       await this.harness.commit(async (tx) => {
         const current = (await tx.doc(PullWatches)).watches[key];
 
-        if (!current || current.stage !== "session" || current.evaluatedAt !== now) return;
+        if (!current || current.stage !== stage || current.evaluatedAt !== now) return;
 
         current.nudged = {
-          stage: "session",
+          stage,
           ...(current.head !== undefined && { head: current.head }),
           at: now,
         };
@@ -439,7 +459,7 @@ export class DraftWatch {
       return;
     }
 
-    await this.advance(key, "session", now);
+    await this.advance(key, stage, now);
   }
 
   /** Move a watch up one rung, unless a newer evaluation or another rung got there first. */

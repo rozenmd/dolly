@@ -17,6 +17,7 @@ import { ingress } from "../src/ingress";
 import { GitHubIngress } from "../src/github-ingress";
 import type { GitHubRequest } from "../src/github-contracts";
 import { sessionObjectNameOf } from "./session-id";
+import { mintObjectSessionId } from "../src/session-id";
 import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { PullWatches } from "../src/pull-watch";
 import type { Agent } from "../src/agent";
@@ -400,6 +401,37 @@ async function remoteChild(
 
 /** The key `owner` records a pull request's owner under. */
 const prOwnerKey = () => `pr-owner:${repository}#${pull.number}`;
+
+/**
+ * A worker of that worker: its parent is itself hosted in an object of its own, which is the parent
+ * rung `owner` has to resolve from `child-parent:` and `home:`.
+ */
+async function remoteGrandchild(
+  worker: Awaited<ReturnType<typeof remoteChild>>,
+  content = "Open a PR",
+) {
+  const spawned = await worker.stub.spawnChild(worker.publicId, {
+    content,
+    requestId: crypto.randomUUID(),
+    isolatedWorktree: true,
+    repo: repository,
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return {
+    publicId: spawned.id,
+    stub: env.AGENT.getByName(sessionObjectNameOf(spawned.id)),
+  };
+}
+
+/** The draft watch `owner` keeps for one pull request, read in `owner`'s own document. */
+const watchOf = (number: number) =>
+  runInDurableObject(owner(), async (agent) => {
+    const state = await agent["harness"].snapshot(PullWatches, BACKGROUND_CONTEXT);
+
+    return state?.watches[`${repository}#${number}`];
+  });
 
 /** A completed check suite on the pull request, as GitHub sends it to this App. */
 type CheckSuiteHook = {
@@ -1173,3 +1205,197 @@ it("leaves every path a session in owner unchanged", async () => {
     await runInDurableObject(owner(), (agent) => agent["pullOwner"](repository, pull.number)),
   ).toEqual({ kind: "conversation", id: Number(conversation) });
 }, 40_000);
+
+it("nudges a parent in its own object through owner's records, once", async () => {
+  const worker = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);
+
+  const grand = await remoteGrandchild(worker);
+  const number = pull.number + 1;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${number}`), { timeout: 20_000 })
+    .toBe(grand.publicId);
+
+  const sweep = (at: number) =>
+    runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+  const nudge = `[Draft pull request watch] ${repository}#${number}`;
+
+  // Ask up the ladder a pass at a time: the session rung nudges the grandchild in its own object,
+  // and once its run has ended the parent rung asks the worker in its own object.
+  let tick = 0;
+  const next = () => Date.now() + 300_000 + ++tick * 10_000;
+
+  await expect
+    .poll(
+      async () => {
+        await sweep(next());
+
+        return occurrences(worker.stub, worker.publicId, nudge);
+      },
+      { timeout: 40_000, interval: 1_000 },
+    )
+    .toBe(1);
+
+  // It was resolved by `owner`'s own records — `child-parent:` names the worker, `home:` names its
+  // object — and delivered through the same remote path as the opener's rung, under its own id.
+  expect(await watchOf(number)).toMatchObject({
+    opener: grand.publicId,
+    stage: "parent",
+    nudged: { stage: "parent" },
+  });
+  expect(await occurrences(grand.stub, grand.publicId, nudge)).toBe(1);
+}, 60_000);
+
+it("retries the parent rung on one request id, so the parent is nudged once", async () => {
+  const worker = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);
+
+  const grand = await remoteGrandchild(worker);
+  const number = pull.number + 1;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${number}`), { timeout: 20_000 })
+    .toBe(grand.publicId);
+
+  const sweep = (at: number) =>
+    runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+  const nudge = `[Draft pull request watch] ${repository}#${number}`;
+
+  // The parent's object admits the message, then its answer is lost on the way back, as an object
+  // reset after the commit does. Every attempt is recorded, so the ids can be compared.
+  const sent: string[] = [];
+  let lose = true;
+
+  await runInDurableObject(owner(), (agent) => {
+    const original = agent["deliverToRemote"].bind(agent);
+
+    agent["deliverToRemote"] = async (publicId, message) => {
+      if (publicId !== worker.publicId || !message.content.includes(`#${number}`))
+        return original(publicId, message);
+
+      sent.push(message.requestId);
+
+      const answer = await original(publicId, message);
+
+      if (lose) throw new Error("the answer never came back");
+
+      return answer;
+    };
+  });
+
+  let tick = 0;
+  const next = () => Date.now() + 300_000 + ++tick * 10_000;
+
+  // The ladder climbs to the parent rung and the first attempt is admitted.
+  await expect
+    .poll(
+      async () => {
+        await sweep(next());
+
+        return occurrences(worker.stub, worker.publicId, nudge);
+      },
+      { timeout: 40_000, interval: 1_000 },
+    )
+    .toBe(1);
+
+  // Nothing recorded the delivery: the watch is still on the parent rung, unasked.
+  expect(await watchOf(number)).toMatchObject({ stage: "parent" });
+  expect((await watchOf(number))?.nudged).toBeUndefined();
+  expect(sent).toHaveLength(1);
+
+  // The next pass resends the same message under the same request id: the object admits one input
+  // per id, so the worker runs once, and only then is the rung recorded as asked.
+  lose = false;
+
+  await expect.poll(() => worker.stub.status(0, true).then((view) => view.state), { timeout: 20_000 }).toBe("idle");
+
+  await expect
+    .poll(
+      async () => {
+        await sweep(next());
+
+        return (await watchOf(number))?.nudged?.stage;
+      },
+      { timeout: 40_000, interval: 1_000 },
+    )
+    .toBe("parent");
+
+  expect(await occurrences(worker.stub, worker.publicId, nudge)).toBe(1);
+  expect(new Set(sent).size).toBe(1);
+  expect(sent.length).toBeGreaterThanOrEqual(2);
+}, 60_000);
+
+it("skips the parent rung when owner's records name no reachable parent", async () => {
+  const worker = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);
+
+  const first = await remoteGrandchild(worker);
+  const firstNumber = pull.number + 1;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${firstNumber}`), { timeout: 20_000 })
+    .toBe(first.publicId);
+
+  const second = await remoteGrandchild(worker);
+  const secondNumber = pull.number + 2;
+
+  await expect
+    .poll(() => ownerStored(`pr-owner:${repository}#${secondNumber}`), { timeout: 20_000 })
+    .toBe(second.publicId);
+
+  // One opener's `child-parent:` says nothing; the other's names a public id whose `home:` record
+  // names a different object. Neither is a parent `owner` can reach, so neither rung is asked.
+  const forged = mintObjectSessionId();
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.delete(`child-parent:${first.publicId}`);
+    await state.storage.put({
+      [`child-parent:${second.publicId}`]: forged,
+      [`home:${forged}`]: sessionObjectNameOf(mintObjectSessionId()),
+    });
+  });
+
+  const sweep = (at: number) =>
+    runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+
+  let tick = 0;
+  const next = () => Date.now() + 300_000 + ++tick * 10_000;
+
+  // Both go up their ladder: session rung, then the parent rung is skipped and the watch stops at
+  // the owner, exactly as a missing local parent's does.
+  await expect
+    .poll(
+      async () => {
+        await sweep(next());
+
+        const [one, two] = await Promise.all([watchOf(firstNumber), watchOf(secondNumber)]);
+
+        return [one?.stage, two?.stage];
+      },
+      { timeout: 60_000, interval: 1_000 },
+    )
+    .toEqual(["owner", "owner"]);
+
+  expect(await watchOf(firstNumber)).toMatchObject({ stuckSince: expect.any(Number) });
+  expect(await watchOf(secondNumber)).toMatchObject({ stuckSince: expect.any(Number) });
+
+  // The worker was never asked for either grandchild's draft.
+  expect(
+    await occurrences(
+      worker.stub,
+      worker.publicId,
+      `[Draft pull request watch] ${repository}#${firstNumber}`,
+    ),
+  ).toBe(0);
+  expect(
+    await occurrences(
+      worker.stub,
+      worker.publicId,
+      `[Draft pull request watch] ${repository}#${secondNumber}`,
+    ),
+  ).toBe(0);
+}, 90_000);

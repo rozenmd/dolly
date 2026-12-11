@@ -2279,14 +2279,28 @@ export class Agent extends DurableObject<Env> {
         parent: async (publicId) => {
           const parent = await this.ctx.storage.get<string>(remoteParentKey(publicId));
 
-          // A session object in this programme can spawn, so its parent may itself be hosted: a
-          // public id here names no conversation this object can ask, and the rung is skipped (the
-          // watch goes to the owner, which is the same message one rung later). A decimal parent is
-          // still one of this object's conversations.
-          if (parent === undefined || !isLocalConversationId(parent)) return undefined;
+          // A decimal `child-parent:` is a conversation here, which is what every spawn for a
+          // parent `owner` hosts writes: the rung it always was, and no extra read for it.
+          if (parent === undefined) return undefined;
 
-          // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
-          return Number(parent) as ConversationId;
+          if (isLocalConversationId(parent)) {
+            // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
+            return { kind: "local" as const, id: Number(parent) as ConversationId };
+          }
+
+          // A session object in this programme can spawn, so the parent it recorded is the public
+          // id of a session in an object of its own. The `home:` record — the one `owner` wrote
+          // when it minted that id — is what says the object exists and hosts it; without a match
+          // the rung is skipped, exactly as it is for a missing local parent.
+          const id = parsePublicId(parent);
+
+          if (id === undefined) return undefined;
+
+          const home = await this.ctx.storage.get<string>(homeKey(id));
+
+          return home === sessionObjectName(id)
+            ? { kind: "remote" as const, publicId: id }
+            : undefined;
         },
         available: async (publicId) => {
           const stub = await this.homeStub(publicId);
