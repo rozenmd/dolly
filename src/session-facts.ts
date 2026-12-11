@@ -85,6 +85,21 @@ export type SessionFacts = {
    */
   ownWorkspace?: true;
   /**
+   * Recorded by `owner`, never sent by the session object: this session is an automatic pull request
+   * review, by the one record that decides it — its own `session-origin:` record, a `github` origin
+   * with `review: true` — read in the batched get the push already makes and stored with the facts.
+   *
+   * The list needs it for exactly what the local rows get from `owner`'s own reviews record: a
+   * review is listed under Reviews, counted there, and kept out of Active and Archived (session-list
+   * applies those rules to its own rows). A pushed `automation` marker is NOT that evidence — it also
+   * marks read-only workers — so a remote review's scopes and counts would otherwise read it as an
+   * ordinary active session.
+   *
+   * Absent on every value stored before the field existed, and on every session whose origin record
+   * is not a review: a row without it keeps the classification a remote row always had.
+   */
+  review?: true;
+  /**
    * Recorded by `owner` on a push that says the session stopped running, never sent by the
    * session object: the `owner`-clock instant that push was stored, and the conversations whose
    * `session_turn` waits named the child then (none when none did), a registration still reading
@@ -170,7 +185,7 @@ type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
  */
 export type RowFacts = Pick<
   SessionFacts,
-  "publicId" | "row" | "running" | "activity" | "ownWorkspace"
+  "publicId" | "row" | "running" | "activity" | "ownWorkspace" | "review"
 >;
 
 /**
@@ -526,33 +541,35 @@ export function addCounts(base: SessionListCounts, extra: SessionListCounts): Se
  * automated — so classification must not take it as provenance, or such a session would be listed and
  * counted under Reviews.
  */
-function inScope(row: SavedSession, scope: SessionScope | undefined) {
+function inScope(facts: RowFacts, scope: SessionScope | undefined) {
   if (scope === undefined || scope === "all") return true;
 
-  const archived = row.archived === true;
+  const archived = facts.row.archived === true;
+  const review = facts.review === true;
 
   switch (scope) {
     case "active":
-      return !archived;
+      return !archived && !review;
     case "archived":
-      return archived;
+      return archived && !review;
     case "reviews":
+      return review;
     case "pinned":
-      return false;
+      return review && !archived && facts.row.pinnedAt !== undefined;
   }
 }
 
 /**
  * One row's contribution to the five counts, by the same scope predicates the list applies, so a
- * remote row is counted exactly as a stored row with the same fields would be. Only Active and
- * Archived can take a remote row (a remote row is never a review, see `inScope`); the tally stays
- * on `inScope` so it and the list can never disagree.
+ * remote row is counted exactly as a stored row with the same fields would be — a review in an
+ * object under Reviews and not under Active, like the same review `owner` hosts. The tally stays on
+ * `inScope` so it and the list can never disagree.
  */
-function countInto(counts: SessionListCounts, row: SavedSession, sign: 1 | -1) {
+function countInto(counts: SessionListCounts, facts: RowFacts, sign: 1 | -1) {
   counts.all += sign;
 
   for (const scope of ["active", "archived", "reviews", "pinned"] as const)
-    if (inScope(row, scope)) counts[scope] += sign;
+    if (inScope(facts, scope)) counts[scope] += sign;
 }
 
 export type RemoteRowOptions = {
@@ -697,7 +714,7 @@ function ownWorkspaceOf(facts: readonly SessionFacts[], publicId: string): strin
 
 /** One scope's rows of a generation, ordered as the sidebar shows them. */
 function orderScope(all: readonly SessionFacts[], scope: SessionScope) {
-  return all.filter((facts) => inScope(facts.row, scope)).sort(byRemoteOrder);
+  return all.filter((facts) => inScope(facts, scope)).sort(byRemoteOrder);
 }
 
 /**
@@ -714,7 +731,7 @@ function selectScope(
   if (only !== undefined) {
     const facts = all.find((held) => held.publicId === only);
 
-    return facts !== undefined && inScope(facts.row, scope) ? [facts] : NO_FACTS;
+    return facts !== undefined && inScope(facts, scope) ? [facts] : NO_FACTS;
   }
 
   const key = scope ?? "all";
@@ -767,7 +784,7 @@ export function remoteRows(
 
     const row = remoteRow(fact, remote.parents.get(fact.publicId));
 
-    if (!inScope(row, options.scope)) continue;
+    if (!inScope(fact, options.scope)) continue;
     added.push(row);
   }
 
@@ -1036,9 +1053,9 @@ export class RemoteFacts {
    * badges are current from the pushes themselves, never from a scan of the facts or the table.
    */
   private recount(stored: SessionFacts | undefined, facts: SessionFacts) {
-    if (stored !== undefined) countInto(this.counted, stored.row, -1);
+    if (stored !== undefined) countInto(this.counted, stored, -1);
 
-    countInto(this.counted, facts.row, 1);
+    countInto(this.counted, facts, 1);
   }
 
   /** Tests only: start from a cold cache, as a fresh isolate does. */
@@ -1074,8 +1091,8 @@ export class RemoteFacts {
     }
 
     for (const [scope, rows] of this.scopes) {
-      const was = inScope(stored.row, scope);
-      const is = inScope(facts.row, scope);
+      const was = inScope(stored, scope);
+      const is = inScope(facts, scope);
 
       // An activity-only push keeps the row's sort key and its scope: replace its slot in place
       // instead of shifting the rest of the list out and back in.
@@ -1131,7 +1148,7 @@ export class RemoteFacts {
     const scopes = new Map<SessionScope, SessionFacts[]>();
 
     for (const [scope, rows] of this.scopes) {
-      const touched = added.filter((facts) => inScope(facts.row, scope));
+      const touched = added.filter((facts) => inScope(facts, scope));
 
       if (touched.length === 0) {
         scopes.set(scope, rows);

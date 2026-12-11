@@ -4608,6 +4608,12 @@ export class Agent extends DurableObject<Env> {
         // What its own build had seen, kept only as a finite number: it can only hide this
         // session's own `pr_ready` badge, and a value that is not a time hides nothing sane.
         ...(rest.seenAt !== undefined && Number.isFinite(rest.seenAt) && { seenAt: rest.seenAt }),
+        // The list's own evidence that this is an automatic review (`SessionFacts.review`): the
+        // origin record `owner` wrote, in the batched get this push already made. A review is listed
+        // and counted under Reviews and kept out of Active, exactly like the review `owner` hosts,
+        // and no pushed marker can claim it.
+        ...(recordedOrigin?.kind === "github" &&
+          recordedOrigin.review === true && { review: true as const }),
         // `owner`'s own record of the check above, in the value the push already writes: the merge
         // trusts a stored row's pull request only when this stamp is here (`pullClaimed`).
         ...(pullClaimed && { pullClaimed: true as const }),

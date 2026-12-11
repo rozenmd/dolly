@@ -673,6 +673,29 @@ async function listedAs(id: string) {
   };
 }
 
+/**
+ * One scope's answer for this session: whether the list carries it, and the counts it sent beside
+ * the rows (`X-Dolly-Counts`, `X-Dolly-Pinned`). The counts are compared as the headers themselves:
+ * two homes that classify one session the same way answer byte for byte, and a home that disagrees
+ * cannot hide it behind a decode.
+ */
+async function scoped(scope: "active" | "archived" | "reviews", id: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions?scope=${scope}`, { headers });
+  const text = await response.text();
+
+  const body = Option.getOrUndefined(
+    Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(SavedSession)))(text),
+  );
+
+  return {
+    status: response.status,
+    listed: body?.some((session) => session.id === id) ?? null,
+    counts: response.headers.get("X-Dolly-Counts"),
+    pinned: response.headers.get("X-Dolly-Pinned"),
+    raw: body === undefined ? text.slice(0, 200) : undefined,
+  };
+}
+
 /** The child id a `spawn_task` result names: its address, spelled differently by each host. */
 function spawnedChild(results: readonly { text: string }[]): string | undefined {
   const spawned = results
@@ -839,6 +862,11 @@ async function observe(kind: "review" | "comment", hosted: boolean) {
     results,
     row: await rowOf(self.id),
     list: await listedAs(self.id),
+    scopes: {
+      reviews: await scoped("reviews", self.id),
+      active: await scoped("active", self.id),
+      archived: await scoped("archived", self.id),
+    },
     posted: githubCalls.posted.length,
     reviews: githubCalls.reviews.length,
     patches: githubCalls.patches.length,
@@ -902,6 +930,19 @@ for (const kind of ["review", "comment"] as const)
         isError: true,
         text: CONNECTIONS.object,
       });
+    }
+
+    // The scope classification and the counts, measured rather than assumed: the same review is
+    // listed under Reviews and not under Active in BOTH homes, and the session ``owner`` hosts is
+    // not double-counted because one of them lives in an object. A comment thread is the other way
+    // round. Archived carries neither, and the pinned count is the same on both sides.
+    for (const home of [off, on]) {
+      expect(home.scopes.reviews.listed).toBe(kind === "review");
+      expect(home.scopes.active.listed).toBe(kind === "comment");
+      expect(home.scopes.archived.listed).toBe(false);
+      expect(home.scopes.reviews.counts).toContain(`"reviews":${kind === "review" ? 1 : 0}`);
+      expect(home.scopes.archived.counts).toContain('"archived":0');
+      expect(home.scopes.archived.pinned).toBe("0");
     }
 
     // Everything else is compared as it is.
