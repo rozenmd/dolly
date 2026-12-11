@@ -646,6 +646,27 @@ it("refuses a handoff to a web session whose model cannot run", async () => {
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
 }, 60_000);
 
+it("leaves an automated delivery on its existing path when the model cannot run", async () => {
+  const target = await webSessionInObject();
+
+  // The owner disconnects ChatGPT after the draft was opened. A draft watch (or a review hand-off)
+  // must still be admitted, or its adapter reads the refusal as `retry` and the watch never leaves
+  // this rung, so a stuck draft never reaches the owner's Feed.
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
+
+  const message = "A draft nudge";
+
+  expect(
+    await object(target).deliver({
+      requestId: "draft-watch:test:session:0:none",
+      content: message,
+      automated: true,
+    }),
+  ).toEqual({ ok: true });
+
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
+}, 60_000);
+
 it("answers the generic refusal when the model preflight itself cannot read", async () => {
   const sender = await webSessionInOwner();
   const target = await webSessionInObject();

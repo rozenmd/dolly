@@ -6065,7 +6065,15 @@ export class Agent extends DurableObject<Env> {
         // A spawned worker is unchanged: its parent can ask `task_status` and is told when its run
         // dies. Not `messageStart`: a message from another session does not switch this session onto
         // its fallback, exactly as `send_to_session` to a session here does not.
-        if (adopted.kind === "web" && adopted.parentPublicId === undefined) {
+        //
+        // Only a session's message (`automated` unset). A draft watch's nudge is automation, and its
+        // adapter reads this refusal as `retry`: it would keep the watch on this rung every sweep, so
+        // a stuck draft would never reach the owner's Feed. Automation keeps the path it had.
+        if (
+          adopted.kind === "web" &&
+          adopted.parentPublicId === undefined &&
+          input.automated !== true
+        ) {
           const unavailable = yield* Effect.promise(() =>
             this.deliverableModel(conversation, adopted.publicId),
           );
