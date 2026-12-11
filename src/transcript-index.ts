@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import * as Predicate from "effect/Predicate";
+import { summaryText } from "./compaction-summary";
 import { redact, redactedJson, redactText } from "./diagnostics";
 
 /**
@@ -73,11 +74,6 @@ export type TranscriptPart = {
   text: string;
 };
 
-const SUMMARY_PREFIX =
-  /^The conversation history before this point was compacted into the following summary:\s*<summary>\s*/;
-
-const SUMMARY_SUFFIX = /\s*<\/summary>\s*$/;
-
 /** A text cut to `limit`, with the marker the index appends where it stopped; shared with the search shard. */
 export const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit)}… [clipped]` : text;
@@ -109,9 +105,7 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
     const at = "timestamp" in message ? message.timestamp : undefined;
 
     if (compaction) {
-      const summary = textOf(message.content)
-        .replace(SUMMARY_PREFIX, "")
-        .replace(SUMMARY_SUFFIX, "");
+      const summary = summaryText(textOf(message.content));
 
       add({ role: "compaction", kind: "summary", at }, redact(summary, secrets), TEXT_CHARS);
     } else if (message.role === "user") {
