@@ -408,6 +408,25 @@ import {
 import { ASK_OWNER_TOOL_NAME, AskOwnerInput, askOwnerDescription, pullReady } from "./attention";
 import { SNIPPET_WITHHELD, TranscriptIndex, type SearchFilter } from "./transcript-index";
 import {
+  FEED_CURSOR_KEY,
+  FEED_START,
+  FeedCursorSchema,
+  feedBatch,
+  feedSettled,
+  type FeedBatch,
+  type FeedCursor,
+  type FeedPosition,
+  type FeedRow,
+} from "./transcript-feed";
+import {
+  MAX_PUSH_PARTS,
+  SearchPushAnswerSchema,
+  isSearchObjectName,
+  type SearchPush,
+  type SearchPushAnswer,
+} from "./search-shard";
+import type { TranscriptSearch } from "./transcript-search";
+import {
   advanceScopes,
   listDrift,
   sameCounts,
@@ -614,6 +633,15 @@ type AdoptedSession = {
    * reads it back.
    */
   begun?: boolean;
+  /**
+   * The search shard this session's transcript feed pushes to (search-shard.ts's `SEARCH_NAME`),
+   * recorded when `adopt` was given one. Absent on every object adopted before the feed existed, on
+   * every object adopted by a build that does not know the field, and on every object adopted today:
+   * a missing shard means no feed at all, not a failed one, so the feed is dormant until the step
+   * that assigns shards passes one. A stored record without it reads as "no feed" for good, and
+   * nothing rewrites this record to add one.
+   */
+  shard?: string;
 };
 
 /** What `owner` asks a session object to host. Its model comes from the spawn, not from settings. */
@@ -639,6 +667,18 @@ export type AdoptInput = {
    * Recorded at adoption and again by `begin`, so a retried spawn converges on the same depth.
    */
   parentDepth?: number;
+  /**
+   * The search shard this session's transcript feed pushes to (search-shard.ts's `SEARCH_NAME`),
+   * when the caller has decided one. Recorded with the adoption, in the same write, and never again:
+   * a restart reads it back with the rest of the record.
+   *
+   * Optional in both directions of a rolling deploy, and nothing passes it today: an `owner` built
+   * before the feed calls this object with none, which records none (no feed — exactly today's
+   * behaviour), and this build's `owner` still calls `adopt` without it until the step that assigns
+   * shards lands. A value that does not name a shard is dropped rather than refused, so a caller can
+   * never fail a spawn with one.
+   */
+  searchShard?: string;
 };
 
 /**
@@ -1077,6 +1117,61 @@ const REMOTE_ORIGIN_HOPS = 4;
 
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
+
+/**
+ * How many local index rows one feed read takes: a whole push, plus the one row that says there are
+ * more. A push carries at most MAX_PUSH_PARTS parts, so 64 rows fill it and the 65th decides whether
+ * another read is worth making.
+ */
+const FEED_PAGE = MAX_PUSH_PARTS + 1;
+
+/**
+ * How many pushes one pass (a turn's `afterRun`, or one alarm) makes before it hands the rest to the
+ * object's alarm: a turn is not a place to spend an unbounded number of RPCs, and a long transcript
+ * catches up over a few passes instead.
+ */
+const FEED_PUSHES_PER_PASS = 4;
+
+/**
+ * The most rows a pass reads to re-find its place when the shard's watermark is past the push it
+ * just answered. One push's worth is the reachable case (a cursor write lost to an eviction); this
+ * bound only stops a damaged cursor from turning the check into a scan.
+ */
+const FEED_RECOVER_ROWS = MAX_PUSH_PARTS;
+
+/** The first wait after a rejected push; it doubles per failure up to FEED_RETRY_MAX_MS. */
+const FEED_RETRY_MS = 5_000;
+
+/** The longest wait between retries of a rejected push: a wedge does not become a spin. */
+const FEED_RETRY_MAX_MS = 10 * 60_000;
+
+/** A refused push that names its watermark: the one field of a refusal this object acts on. */
+const RefusedPush = Schema.Struct({
+  watermark: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+/** A watermark written into a refusal's message, as an object's error text carries it. */
+const WATERMARK_IN_MESSAGE = /\bwatermark\b[^0-9]{0,40}?(\d+)/i;
+
+/**
+ * The watermark a refused push carried, when it carried one. A shard that refuses because this
+ * object's parts do not start where its own stream continues says where it really is, and that is
+ * the same correction its answer would have given: a caller reads it here and carries on from it
+ * instead of backing off from a push the shard will never accept. Anything else — an unreachable
+ * object, an object too old to have `push` — carries none, and is a failure.
+ */
+function refusalWatermark(cause: unknown): number | undefined {
+  // A watermark field survives if the refusal was raised in this runtime; over RPC only the message
+  // does, which is why the message is read as well.
+  const field = Option.getOrUndefined(Schema.decodeUnknownOption(RefusedPush)(cause));
+
+  if (field !== undefined) return field.watermark;
+
+  const message = cause instanceof Error ? cause.message : String(cause);
+  const found = WATERMARK_IN_MESSAGE.exec(message);
+
+  return found === null ? undefined : Number(found[1]);
+}
 
 /**
  * How many attempts a stopped push gets (the first send and its resends, same seq and same wake)
@@ -2268,6 +2363,18 @@ export class Agent extends DurableObject<Env> {
   private factsWakeAttempts = 0;
   private factsSeq: number | undefined;
   private factsRetryAt: number | undefined;
+  /**
+   * The transcript feed's cursor (`search-feed:cursor`), read once per instance and written after
+   * every push the shard answered. Kept here so a turn's four pushes cost one read, not four.
+   */
+  private feedCursor: FeedCursor | undefined;
+  private feedCursorLoaded = false;
+  /** One push in flight at a time; a turn that arrives during one takes the trailing edge. */
+  private feedSending = false;
+  private feedPending = false;
+  /** When a rejected push retries and how many have failed in a row: the feed's back-off. */
+  private feedRetryAt: number | undefined;
+  private feedFailures = 0;
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
   private factsGraph?: AbortController | undefined;
   private factsRunning: boolean | undefined;
@@ -6056,6 +6163,11 @@ export class Agent extends DurableObject<Env> {
             conversation: conversation.id,
             ...(input.kind !== undefined && { kind: input.kind }),
             ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
+            // The shard the feed pushes to, when the caller named one, and only when it is one: the
+            // value is stored as given, so a name that is not a search object is dropped here and
+            // the session adopts with no feed, rather than failing a spawn over a bad name.
+            ...(input.searchShard !== undefined &&
+              isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
           };
 
           // The completed record replaces the intent in one write: an object either hosts a session
@@ -7004,6 +7116,236 @@ export class Agent extends DurableObject<Env> {
    */
   private sendRemoteFacts(facts: SessionFacts): Promise<SessionFactsAnswer> {
     return this.env.AGENT.getByName("owner").sessionFacts(facts);
+  }
+
+  // ── The transcript feed into this session's search object (role `session`) ──
+
+  /**
+   * Feed the parts this turn just indexed to the search object this session was adopted with.
+   *
+   * Dormant by construction: only a session object whose adoption record names a shard feeds
+   * anything, and nothing passes a shard yet (the assignment is a later step). The gate is the
+   * record this object already holds in memory, so an object with no shard — every object today,
+   * and `owner` always — does no storage read, no statement, no call and no alarm here. The one new
+   * call between objects, and the only session this object ever names to it, is its own stored id.
+   *
+   * Nothing in here may fail or delay the turn: every failure is caught, kept, and handed to the
+   * object's own alarm with a back-off.
+   */
+  private feedTranscript(): Promise<void> {
+    const adopted = this.adopted;
+    const shard = adopted?.shard;
+
+    if (this.role !== "session" || adopted === undefined || shard === undefined)
+      return Promise.resolve();
+
+    return this.rows.scope("transcript_feed", () => this.flushTranscriptFeed());
+  }
+
+  /** One feed pass, serialised: a second request during one takes the trailing edge. */
+  private async flushTranscriptFeed(): Promise<void> {
+    const adopted = this.adopted;
+    const shard = adopted?.shard;
+
+    if (this.role !== "session" || adopted === undefined || shard === undefined) return;
+
+    if (this.feedSending) {
+      this.feedPending = true;
+
+      return;
+    }
+
+    this.feedSending = true;
+
+    try {
+      await this.feedPasses(adopted.publicId, shard);
+    } catch (error) {
+      await this.retryFeed(error);
+    } finally {
+      this.feedSending = false;
+    }
+
+    if (this.feedPending) {
+      this.feedPending = false;
+
+      await this.feedTranscript();
+    }
+  }
+
+  /**
+   * Up to FEED_PUSHES_PER_PASS pushes, one at a time, each settled by the shard's own answer before
+   * the next is built. More rows than that go to the alarm rather than to this turn.
+   */
+  private async feedPasses(session: string, shard: string): Promise<void> {
+    for (let pass = 0; pass < FEED_PUSHES_PER_PASS; pass += 1) {
+      const cursor = await this.feedFrom();
+      const rows = this.feedRows(cursor.local, FEED_PAGE);
+
+      if (rows.length === 0) return;
+
+      const batch = feedBatch({ session, cursor, rows });
+
+      if (batch === undefined) return;
+
+      const answer = await this.pushToSearch(shard, batch.push);
+      const next = this.settleFeedCursor(cursor, batch, answer.watermark);
+
+      // Nothing advanceable in the answer — the shard is ahead of this cursor by more than one push
+      // (its rows could not be found), or behind it (it holds nothing this object pushed). Pushing
+      // the same rows again would repeat or skip text, so this backs off until the two can agree
+      // instead of spinning on a push that cannot move the cursor.
+      if (next === undefined || next === cursor)
+        throw new Error(
+          `The search object answers watermark ${answer.watermark}, which this object's cursor (${cursor.pushed}) cannot follow`,
+        );
+
+      // Only after the answer: a lost write here replays parts the shard already has, and its
+      // watermark is what corrects the cursor, so nothing is stored twice and no part is skipped.
+      await this.ctx.storage.put(FEED_CURSOR_KEY, next);
+
+      this.feedCursor = next;
+      this.feedCursorLoaded = true;
+      this.feedFailures = 0;
+      this.feedRetryAt = undefined;
+
+      // A short read is the end of the index; a push that left rows behind has more to send.
+      if (!batch.more && rows.length < FEED_PAGE) return;
+    }
+
+    await this.continueFeed();
+  }
+
+  /**
+   * The cursor, read from this object's own storage once per instance. No shard, no read: the gate
+   * is above this. A stored value this build cannot read is treated as no cursor, which only costs
+   * a replay of parts the shard already holds — its watermark settles the rest.
+   */
+  private async feedFrom(): Promise<FeedCursor> {
+    if (this.feedCursorLoaded && this.feedCursor !== undefined) return this.feedCursor;
+
+    const stored = await this.ctx.storage.get(FEED_CURSOR_KEY);
+    const cursor = Option.getOrUndefined(Schema.decodeUnknownOption(FeedCursorSchema)(stored));
+
+    if (stored !== undefined && cursor === undefined)
+      console.warn(
+        "transcript-feed.cursor",
+        "unreadable cursor; restarting the feed from its start",
+      );
+
+    this.feedCursor = cursor ?? FEED_START;
+    this.feedCursorLoaded = true;
+
+    return this.feedCursor;
+  }
+
+  /**
+   * The local index rows after a position, oldest first: the feed's one read, over the table the
+   * turn's index pass just wrote. `(entry_id, seq)` is the table's own key, so this is a range scan
+   * and the cursor is its start.
+   */
+  private feedRows(after: FeedPosition, limit: number): FeedRow[] {
+    return this.rows.sql
+      .exec<{
+        entry_id: number;
+        seq: number;
+        role: FeedRow["role"];
+        kind: FeedRow["kind"];
+        tool: string | null;
+        at: number | null;
+        text: string;
+      }>(
+        `SELECT entry_id, seq, role, kind, tool, at, text
+           FROM app_transcript_text
+          WHERE entry_id > ?1 OR (entry_id = ?1 AND seq > ?2)
+          ORDER BY entry_id, seq
+          LIMIT ?3`,
+        after.entryId,
+        after.seq,
+        limit,
+      )
+      .toArray()
+      .map((row) => ({
+        entryId: row.entry_id,
+        seq: row.seq,
+        role: row.role,
+        kind: row.kind,
+        text: row.text,
+        ...(row.tool !== null && { tool: row.tool }),
+        ...(row.at !== null && { at: row.at }),
+      }));
+  }
+
+  /**
+   * One push, to the shard this session was adopted with, and its decoded answer.
+   *
+   * The two version-skew cases this has to survive are here: a deploy that predates the shard has no
+   * `SEARCH` binding at all, and an object that predates `push` rejects the call. Both are failures
+   * to back off from, never a crash or a failed turn. A refusal that says where the shard really is
+   * (`watermark`, in the error or its message) is not a failure: it is the same correction a
+   * successful answer gives, so it is answered as one and the feed carries on from there.
+   */
+  private async pushToSearch(shard: string, push: SearchPush): Promise<SearchPushAnswer> {
+    // SAFETY: the binding is typed on Env, but a deploy older than the search object does not define
+    // it at all; reading it as optional is how this object finds that out instead of throwing.
+    const search = (this.env as { SEARCH?: DurableObjectNamespace<TranscriptSearch> }).SEARCH;
+
+    if (search === undefined) throw new Error("the SEARCH binding is missing");
+
+    let answer: SearchPushAnswer;
+
+    try {
+      answer = await search.getByName(shard).push(push);
+    } catch (cause) {
+      const watermark = refusalWatermark(cause);
+
+      if (watermark === undefined) throw cause;
+
+      answer = { watermark, stored: 0 };
+    }
+
+    const decoded = Option.getOrUndefined(
+      Schema.decodeUnknownOption(SearchPushAnswerSchema)(answer),
+    );
+
+    if (decoded === undefined) throw new Error("the search object answered no usable watermark");
+
+    return decoded;
+  }
+
+  /**
+   * The cursor after a push, from the shard's watermark. One push's worth of lead is the reachable
+   * case (a cursor write lost to an eviction, so the shard stored parts this object did not
+   * record); the rows it already has are counted from the cursor to find where they end, so the
+   * next push starts after them instead of skipping text the shard never got.
+   */
+  private settleFeedCursor(cursor: FeedCursor, batch: FeedBatch, watermark: number) {
+    const settled = feedSettled(cursor, batch.sent, watermark);
+
+    if (settled !== undefined) return settled;
+
+    const lead = watermark - cursor.pushed;
+
+    if (lead > FEED_RECOVER_ROWS) return undefined;
+
+    return feedSettled(cursor, this.feedRows(cursor.local, lead), watermark);
+  }
+
+  /** A rejected push: the cursor stays, the failure backs off, and the alarm retries it. */
+  private async retryFeed(cause: unknown) {
+    this.feedFailures += 1;
+    this.feedRetryAt =
+      Date.now() + Math.min(FEED_RETRY_MAX_MS, FEED_RETRY_MS * 2 ** (this.feedFailures - 1));
+
+    if (cause !== undefined) console.warn("transcript-feed", cause);
+
+    await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+  }
+
+  /** More to push than one pass carries: the object's alarm continues the feed straight away. */
+  private async continueFeed() {
+    this.feedRetryAt = Date.now();
+
+    await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
   }
 
   // ── A run that ended in error, told to the parent in `owner` ──
@@ -9016,10 +9358,21 @@ export class Agent extends DurableObject<Env> {
             // Also outside the run: a status line for listings, from state Dolly already keeps.
             this.ctx.waitUntil(this.recordStatus(api.conversationId, run));
             // And the run's new entries into transcript search, from the conversation's watermark.
+            // A session object that was given a search shard then feeds those parts to it, in this
+            // same chain, once the local pass has written them. Every other object does exactly
+            // what it did before: with no shard the check below is one comparison on the adoption
+            // record already in memory, and no storage read, no statement, no call and no alarm.
+
+            const indexed = this.transcripts
+              .index(api.conversationId)
+              .catch((error) => console.warn("transcripts.index", error));
+
             this.ctx.waitUntil(
-              this.transcripts
-                .index(api.conversationId)
-                .catch((error) => console.warn("transcripts.index", error)),
+              this.role === "session" && this.adopted?.shard !== undefined
+                ? indexed
+                    .then(() => this.feedTranscript())
+                    .catch((error) => console.warn("transcript-feed", error))
+                : indexed,
             );
 
             const sandboxes = workspaceSandboxes(state, this.workspaceNameOf(api.conversationId));
@@ -10523,6 +10876,10 @@ export class Agent extends DurableObject<Env> {
         const pullOwnedAt =
           this.role === "session" ? (this.pullOwnedRetryAt ?? Infinity) : Infinity;
 
+        // And a transcript feed with more to push than one turn carries, or one whose push was
+        // rejected, continues here.
+        const feedAt = this.role === "session" ? (this.feedRetryAt ?? Infinity) : Infinity;
+
         const at = Math.min(
           harnessAt ?? Infinity,
           automationAt,
@@ -10531,6 +10888,7 @@ export class Agent extends DurableObject<Env> {
           factsAt,
           failedAt,
           pullOwnedAt,
+          feedAt,
           webCreationAt,
           // Only `owner` advances this deadline; a session object must never keep waking for one
           // it cannot clear (see the open_pull_request bookkeeping).
@@ -10595,6 +10953,20 @@ export class Agent extends DurableObject<Env> {
             this.pullOwnedRetryAt = undefined;
             yield* Effect.promise(() =>
               this.rows.scope("alarm:pull_owned", () => this.flushPullOwned()),
+            );
+          }
+
+          // The transcript feed continues here: either it has more rows than one pass pushes, or
+          // its last push was rejected. Both set the deadline this slot reads, and a feed with
+          // nothing open arms nothing at all.
+          if (
+            this.role === "session" &&
+            this.feedRetryAt !== undefined &&
+            this.feedRetryAt <= now
+          ) {
+            this.feedRetryAt = undefined;
+            yield* Effect.promise(() =>
+              this.rows.scope("alarm:transcript_feed", () => this.feedTranscript()),
             );
           }
 

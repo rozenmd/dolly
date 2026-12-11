@@ -1,4 +1,3 @@
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { MAX_PUSH_PARTS, MAX_PUSH_UNITS, type SearchPart, type SearchPush } from "./search-shard";
 import type { TranscriptRole } from "./transcript-index";
@@ -99,8 +98,9 @@ export const FEED_START: FeedCursor = { local: { entryId: 0, seq: 0 }, pushed: 0
 
 /**
  * The shape a stored cursor is decoded as. The value is this object's own, but it is read back from
- * storage, which is I/O: a value this build cannot read is treated as no cursor at all rather than
- * trusted, and the shard's next answer re-derives where the stream really is.
+ * storage, which is I/O: the reader decodes it at that boundary (`Schema.decodeUnknownOption`), and
+ * a value this build cannot read is treated as no cursor at all rather than trusted — the shard's
+ * next answer re-derives where the stream really is.
  */
 export const FeedCursorSchema = Schema.Struct({
   local: Schema.Struct({
@@ -109,14 +109,6 @@ export const FeedCursorSchema = Schema.Struct({
   }),
   pushed: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 });
-
-/**
- * The stored cursor as a {@link FeedCursor}, or undefined for anything this build does not
- * recognise — a value written by a build with another shape, or by nothing at all.
- */
-export function storedFeedCursor(value: unknown) {
-  return Option.getOrUndefined(Schema.decodeUnknownOption(FeedCursorSchema)(value));
-}
 
 /** One push, the rows it carried, and where they leave the feed. */
 export type FeedBatch = {
