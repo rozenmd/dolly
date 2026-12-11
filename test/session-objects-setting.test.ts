@@ -20,9 +20,9 @@ import { asPublicId } from "./session-id";
 
 /**
  * The per-kind switches on `settings:session-objects` (`web`, `orchestrator`, `automation`,
- * `chief`): additive and inert in this pull request, so these tests are about the shape, not a
- * decision. `automation` and `chief` are the switches no start reads: each is stored, round-tripped
- * and read back like the others, and moves nothing.
+ * `chief`): each is stored, round-tripped and read back like the others, and gates only its own
+ * kind. `web` and `orchestrator` gate a start from the composer, `chief` gates where a NEW chief is
+ * created (an object of its own, agent.ts `ensureChief`), and `automation` still moves nothing.
  *
  * Real Durable Objects and real storage throughout: the route tests go through `SELF` into the
  * built Worker, the decode tests seed the key `owner` really reads, and the cost proof spies on
@@ -767,7 +767,7 @@ describe("the automation switch", () => {
 });
 
 describe("the chief switch", () => {
-  it("moves no start: the chief is created where it always is, and writes no home", async () => {
+  it("moves the chief's creation: a new chief lives in an object of its own, in one claim put", async () => {
     // A stored credential, so `ensureChief` has a model to create the chief on. No request is made
     // and no model is called: listing sessions is what creates it.
     await runInDurableObject(owner(), (_, state) =>
@@ -779,7 +779,7 @@ describe("the chief switch", () => {
       }),
     );
 
-    // The switch on, written the way the settings route writes it. Nothing reads it yet.
+    // The switch on, written the way the settings route writes it.
     expect(await (await put({ enabled: true, chief: true })).json()).toEqual({
       enabled: true,
       chief: true,
@@ -789,25 +789,37 @@ describe("the chief switch", () => {
     const listed = await SELF.fetch("https://worker/api/sessions", { headers });
 
     expect(listed.status).toBe(200);
-    expect((await listed.json<{ chief?: boolean }[]>()).some((row) => row.chief === true)).toBe(
-      true,
-    );
 
-    const record = await readKey<{ session: string }>(CHIEF_KEY);
+    const record = await readKey<{ session: string; conversation?: number }>(CHIEF_KEY);
 
     if (record === undefined) throw new Error("no chief was created");
 
-    // The chief is still the session `owner` creates and hosts itself: its directory record says
-    // `owner` hosts it, there is no home in an object of its own, and no origin record.
-    expect(
-      await readKey<SessionDirRecord>(sessionDirKey(asPublicId(record.session))),
-    ).toMatchObject({
-      home: "owner",
-    });
-    expect(await keysWithPrefix("home:")).toEqual([]);
-    expect(await keysWithPrefix(SESSION_ORIGIN_PREFIX)).toEqual([]);
+    // The record names the session alone: a chief in an object of its own has no conversation here,
+    // and the record is also the claim its creation wrote.
+    expect(record.conversation).toBeUndefined();
+    expect(record.session).toHaveLength(16);
+
+    const id = asPublicId(record.session);
+
+    // The rest of that one put: its home in an object of its own and `owner`'s record that it made
+    // the session itself. The marker the creation wrote is gone — it published before the list.
+    expect(await readKey(`home:${id}`)).toBe(`session-${id}`);
+    expect(await readKey(`session-origin:${id}`)).toMatchObject({ kind: "web" });
+    expect(await keysWithPrefix("create-open:")).toEqual([]);
+
+    // Its directory record rides its own first push and says its object hosts it; the sidebar then
+    // lists it as the chief, under the name in Settings.
+    await expect
+      .poll(async () => await readKey<SessionDirRecord>(sessionDirKey(id)), { timeout: 20_000 })
+      .toMatchObject({ home: `session-${id}` });
+
+    await expect
+      .poll(async () => (await owner().sessions()).find((row) => row.id === id), {
+        timeout: 20_000,
+      })
+      .toMatchObject({ chief: true, title: "Dolly" });
 
     // The stored value is exactly what the PUT sent.
     expect(await readRaw()).toEqual({ enabled: true, chief: true });
-  });
+  }, 60_000);
 });

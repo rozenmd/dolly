@@ -62,13 +62,20 @@ export function modelName(id: string) {
 /** The compact name a pill has room for: "Claude Opus 5.5" → "Opus 5.5". */
 export const shortModelName = (id: string) => modelName(id).replace(/^Claude /, "");
 
-const SUBSCRIPTION_MODELS: PickerOption[] = [
+/**
+ * The subscription models a picker offers, in menu order: the one list every menu, Settings' model
+ * rows and an automation's model picker read. Newest first; a released model is added ahead of the
+ * generation it replaces, never in place of one.
+ */
+export const SUBSCRIPTION_MODELS: PickerOption[] = [
   { value: "", label: "Default" },
-  ...["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map((value) => ({
-    value,
-    label: modelName(value),
-    group: CHATGPT,
-  })),
+  ...["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map(
+    (value) => ({
+      value,
+      label: modelName(value),
+      group: CHATGPT,
+    }),
+  ),
   ...["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"].map(
     (value) => ({ value, label: modelName(value), group: CLAUDE }),
   ),
