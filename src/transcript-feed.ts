@@ -130,12 +130,36 @@ export const FeedCursorSchema = Schema.Struct({
  */
 export const FEED_STUCK_KEY = "search-feed:stuck";
 
+/**
+ * The reason codes a stuck marker may carry: a CLOSED set, so the record and the line it logs can
+ * never hold text from a search object's answer (or anything else a caller puts in `error`). A
+ * shard's prose is classified into one of these, and nothing else about it is kept.
+ *
+ * - `refused`: an answer named this position and refused the push without naming a reason this
+ *   object understands.
+ * - `invalid_push`: the shard threw its schema refusal for the body.
+ * - `too_large`: the shard threw its limit refusal (more parts or code units than a push carries).
+ * - `position_missing`: the shard named a part this object's own index has no row for.
+ */
+export const FEED_STUCK_REASONS = [
+  "refused",
+  "invalid_push",
+  "too_large",
+  "position_missing",
+] as const;
+
+/** One of {@link FEED_STUCK_REASONS}. */
+export type FeedStuckReason = (typeof FEED_STUCK_REASONS)[number];
+
 /** What a feed that gave up recorded: where it stopped, why, and when. */
 export type FeedStuck = {
-  /** The session-wide part number the feed stopped in front of; the next push would carry it. */
+  /**
+   * The session-wide part number the shard last acknowledged — the cursor's `pushed` when the feed
+   * gave up — so the part after it is where this object stopped. 0 when the shard acknowledged none.
+   */
   pushed: number;
-  /** A short code for the refusal (`invalid-push`), never any of its text. */
-  reason: string;
+  /** One of the closed reason codes, never any of a search object's text. */
+  reason: FeedStuckReason;
   /** When it gave up, in epoch milliseconds. */
   at: number;
 };
@@ -143,7 +167,7 @@ export type FeedStuck = {
 /** The shape a stored stuck marker is decoded as, at the storage boundary. */
 export const FeedStuckSchema = Schema.Struct({
   pushed: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  reason: Schema.String.check(Schema.isMinLength(1)),
+  reason: Schema.Literals(FEED_STUCK_REASONS),
   at: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 

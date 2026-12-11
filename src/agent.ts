@@ -416,6 +416,7 @@ import {
   FEED_STUCK_KEY,
   FeedCursorSchema,
   FeedStuckSchema,
+  type FeedStuckReason,
   feedBatch,
   feedSettled,
   type FeedBatch,
@@ -1180,13 +1181,17 @@ const FEED_RETRY_MAX_MS = 10 * 60_000;
 const PERMANENT_REFUSAL = /invalid push|a push carries at most/i;
 
 /**
- * The reason code for a push the shard will never accept, or undefined for a failure worth
- * retrying: the shard's limits and schema refusals are the permanent ones.
+ * The closed-set code for a push the shard will never accept, or undefined for a failure worth
+ * retrying: the shard's limits and schema refusals are the permanent ones. Its text picks a code
+ * and is then dropped — nothing a shard writes reaches the marker or its log line.
  */
-function refusalReason(cause: unknown): string | undefined {
+function refusalReason(cause: unknown): FeedStuckReason | undefined {
   const message = cause instanceof Error ? cause.message : String(cause);
 
-  return PERMANENT_REFUSAL.test(message) ? "invalid-push" : undefined;
+  if (!PERMANENT_REFUSAL.test(message)) return undefined;
+
+  // The size refusal says "at most" with the limit it exceeded; the schema refusal is the other one.
+  return /at most/i.test(message) ? "too_large" : "invalid_push";
 }
 
 /**
@@ -7508,12 +7513,19 @@ export class Agent extends DurableObject<Env> {
 
       const next = this.settleFeedCursor(cursor, batch, answer.watermark);
 
-      // Nothing usable to advance to: the shard names the position this object already holds (a
-      // refusal without a code), or names a part this object has no row for. Back off — or, when it
-      // refused with a code, count it towards giving up — and never push the same rows in a loop.
-      if (next === undefined || next === cursor) {
+      // Nothing usable to advance to. A refusal at the position this object already holds counts
+      // towards giving up; so does a watermark naming a part this object's index has no row for,
+      // which no retry can ever fix. Anything else is a failure to back off from. Never push the
+      // same rows again in a loop.
+      if (next === undefined) {
+        await this.refuseFeed("position_missing");
+
+        return;
+      }
+
+      if (next === cursor) {
         if (answer.error === undefined) await this.retryFeed();
-        else await this.refuseFeed(answer.error);
+        else await this.refuseFeed("refused");
 
         return;
       }
@@ -7716,7 +7728,7 @@ export class Agent extends DurableObject<Env> {
    * and an alarm every few minutes for the object's life — and hold every later part of the session
    * behind it. The marker is the operator's signal; the next start tries once more.
    */
-  private async refuseFeed(reason: string) {
+  private async refuseFeed(reason: FeedStuckReason) {
     this.feedRefusals += 1;
 
     if (this.feedRefusals < FEED_STUCK_AFTER) {
