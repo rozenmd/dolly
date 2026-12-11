@@ -459,6 +459,21 @@ test(
       await expect(page.locator(".issues-section").first()).toBeVisible();
       await expect(page.locator(".issue-detail")).toHaveCount(0);
 
+      // A failed list answers an alert with Retry; Retry asks again and keeps the alert while the
+      // answer still fails. This is the one state the preview tool cannot stage (no interception).
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.route("**/api/projects/*/issues?status=*&limit=50", (route) =>
+        route.fulfill({ status: 500, json: { error: "The list is unavailable." } }),
+      );
+      await page.goto(`/issues?project=${acme}`);
+      await dismissDialog(page);
+      await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await page.locator(".inline-alert .secondary-button").click();
+      await sleep(500);
+      await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible();
+
       // Off means the link is gone and the page says how to turn it back on.
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, "/settings/account", "#issue-tracker");
