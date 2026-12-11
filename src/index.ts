@@ -12,6 +12,7 @@ import { githubRoutes, githubSetupRoutes } from "./github-routes";
 import { slackRoutes } from "./slack-routes";
 import { mcpRoutes } from "./mcp-routes";
 import { automationRoutes } from "./automation-routes";
+import { projectsRoutes } from "./projects-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import {
   RENEWAL_COOKIE,
@@ -1576,6 +1577,8 @@ app.route("/", slackRoutes);
 app.route("/", mcpRoutes);
 
 app.route("/", automationRoutes);
+
+app.route("/", projectsRoutes);
 
 export default app;
 

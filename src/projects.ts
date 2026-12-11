@@ -29,8 +29,12 @@ import type { Env } from "./env";
  * it, and always accepts that name's code too. The directory is the only authority on which code
  * names which object, and the sync call only changes what the object displays.
  *
- * This class is INERT in this deploy: no HTTP route, agent tool or web view calls it, and nothing
- * in `owner` reads or writes it. The first caller arrives in a later change, behind a setting.
+ * The tracker's read routes (`GET /api/projects…`, src/projects-routes.ts) are its only callers,
+ * and they answer only while this directory's own switch says the tracker is on (`settings`, off by
+ * default). There is no agent tool and no web view yet, and nothing in `owner` reads or writes the
+ * tracker: the switch lives in this object's `meta` table beside the schema version, so a tracker
+ * request never costs `owner` a call. The switch needs no table and no schema version of its own,
+ * and an object written before it existed answers off.
  *
  * Adding a Durable Object class cannot be rolled back on Cloudflare: an object's storage outlives
  * the Worker version that created it. So the class name (`Projects`), the binding (`PROJECTS`) and
@@ -45,7 +49,12 @@ import type { Env } from "./env";
  * says 2) and keeps using the tables and columns it knows.
  */
 
-const DIRECTORY = "projects";
+/**
+ * The directory object's name: the one object every project is found through. It is exported
+ * because a caller has to name that object to ask it anything, and this is the only definition of
+ * it.
+ */
+export const DIRECTORY = "projects";
 
 /** A project object's name is this prefix and its uppercase code. */
 const PROJECT_PREFIX = "project-";
@@ -75,6 +84,13 @@ const GENERAL_TITLE = "General";
 const SCHEMA_VERSION = 2;
 
 const VERSION_KEY = "schema_version";
+
+/**
+ * The directory's `meta` key holding the tracker's switch: `"true"` when its routes answer. `meta`
+ * is the key/value table every object already has, so the switch needs no table, no column and no
+ * schema version of its own, and an object created before it existed simply has no row.
+ */
+const ENABLED_KEY = "enabled";
 
 /** A project object's `meta` key holding the code it currently answers under. */
 const CODE_KEY = "code";
@@ -147,6 +163,8 @@ const ADD_COMMENT_RULE =
 
 const SET_CODE_RULE =
   "Expected { code: 3 to 6 letters A-Z, revision: positive integer (the codeRevision a rename answered), requestId: UUID }";
+
+const SET_SETTINGS_RULE = "Expected { enabled: boolean }";
 
 const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
 
@@ -258,6 +276,8 @@ const Resolve = Schema.Struct({ code: Code });
 const ListProjects = Schema.Struct({ includeArchived: Schema.optional(Schema.Boolean) });
 
 const Describe = Schema.Struct({ code: Schema.optional(Code) });
+
+const SetSettings = Schema.Struct({ enabled: Schema.Boolean });
 
 const SetCode = Schema.Struct({
   code: Code,
@@ -420,6 +440,9 @@ export type ProjectCounts = {
   epics: number;
 };
 
+/** The tracker's switch: `true` only when the directory was told to turn its routes on. */
+export type SettingsAnswer = { readonly enabled: boolean };
+
 export type DescribeAnswer = {
   readonly code: string;
   readonly schemaVersion: number;
@@ -506,6 +529,20 @@ export function projectObjectName(code: string): string {
     throw new Error(`Expected a project code of 3 to 6 letters A-Z, not \`${code}\``);
 
   return `${PROJECT_PREFIX}${upper}`;
+}
+
+/**
+ * Whether a code is one a caller may spell: 3 to 6 letters, any case (it is upper-cased before it
+ * is stored or compared). The one definition of that rule, for a caller that has to answer 400
+ * before it names an object.
+ */
+export function isProjectCode(value: string): boolean {
+  return CODE_INPUT.test(value);
+}
+
+/** Whether a name is one a caller may reach as a project object (`project-<CODE>`). */
+export function isProjectObjectName(value: string): boolean {
+  return PROJECT_NAME.test(value);
 }
 
 /** The object name a stored (or absent) `object_name` means: a rename records it for good. */
@@ -706,6 +743,18 @@ function statusCounts(sql: SqlStorage): ProjectCounts {
     sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM epic").toArray()[0]?.count ?? 0;
 
   return counts;
+}
+
+/**
+ * The tracker's switch as the directory's `meta` table holds it: `"true"` is on, and a missing row
+ * or any other value is off. Nothing else about the switch is stored, and nothing is written here.
+ */
+function enabledSetting(sql: SqlStorage): boolean {
+  const stored = sql
+    .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", ENABLED_KEY)
+    .toArray()[0]?.value;
+
+  return stored === "true";
 }
 
 /** The newest rename revision a project object has applied; 0 until the first sync. */
@@ -1097,9 +1146,13 @@ export class Projects extends DurableObject<Env> {
    * and `includeArchived: true` lists them too.
    *
    * The directory's only list: it returns what a list shows and nothing that lives in a project's
-   * object, plus `objectName`, which is where a caller finds that project's issues.
+   * object, plus `objectName`, which is where a caller finds that project's issues. It answers the
+   * tracker's switch too (`enabled`), so the list route's one call both gates it and lists;
+   * `settings` is the one call for a caller that only wants the switch.
    */
-  async listProjects(value: typeof ListProjects.Type = {}): Promise<{ projects: ProjectRecord[] }> {
+  async listProjects(
+    value: typeof ListProjects.Type = {},
+  ): Promise<{ projects: ProjectRecord[]; enabled: boolean }> {
     const { sql } = this.directory("listProjects");
     const decoded = Schema.decodeUnknownOption(ListProjects)(value);
 
@@ -1114,7 +1167,47 @@ export class Projects extends DurableObject<Env> {
       .toArray()
       .map(projectRecord);
 
-    return { projects };
+    return { projects, enabled: enabledSetting(sql) };
+  }
+
+  /**
+   * The tracker's switch as this directory stores it, OFF unless it was turned on. The tracker's
+   * routes are the only readers: they exist only while it says on, and `false` answers exactly what
+   * a path the Worker does not know answers.
+   *
+   * It lives here and not in `owner` on purpose: `owner` is the busiest object in the system, and a
+   * tracker request must not put the tracker on its hot path. This object is asked once per tracker
+   * request, and only by a tracker route.
+   */
+  async settings(): Promise<SettingsAnswer> {
+    const { sql } = this.directory("settings");
+
+    return { enabled: enabledSetting(sql) };
+  }
+
+  /**
+   * Turn the tracker's routes on or off. Nothing in the Worker calls this yet: a settings step adds
+   * the route and its Settings UI, and this step's tests turn the tracker on here. The value is one
+   * idempotent boolean, so it claims no request id and takes no clock, and nothing in the tracker's
+   * tables is read, moved or deleted by changing it either way.
+   */
+  async setSettings(value: typeof SetSettings.Type): Promise<SettingsAnswer> {
+    const { sql } = this.directory("setSettings");
+    const decoded = Schema.decodeUnknownOption(SetSettings)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${SET_SETTINGS_RULE} (failed: ${failedFields(SetSettings.fields, value)})`);
+
+    const enabled = decoded.value.enabled === true;
+
+    sql.exec(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ENABLED_KEY,
+      enabled ? "true" : "false",
+    );
+
+    return { enabled };
   }
 
   /**
