@@ -7,13 +7,19 @@ import {
   MAX_QUERY_HITS,
   SearchPartsAnswerSchema,
   SearchQueryAnswerSchema,
+  comparedRepository,
+  filtersApplied,
+  type SearchAppliedFilters,
   type SearchHit,
   type SearchParts,
   type SearchPartsAnswer,
   type SearchQuery,
   type SearchQueryAnswer,
+  type SearchSessionMeta,
 } from "./search-shard";
+import type { Visibility } from "./repository-privacy";
 import { canonicalSessionId } from "./session-id";
+import type { SavedSession } from "./session-contracts";
 import type { HomedSearchFilter, HomedSearchHit, HomedSearchSource } from "./self-query";
 import { SNIPPET_WITHHELD } from "./transcript-index";
 
@@ -116,10 +122,28 @@ export type HomedSearchObjects = {
   count: number;
   /** The object a name (`search-1`) is, or a stand-in for one that cannot be reached. */
   object: (name: string) => SearchObject | undefined;
-  /** Whether `owner` holds a row for this canonical public id: its authorisation of a hit. */
-  knows: (id: string) => boolean;
+  /** The row `owner` itself lists for this canonical public id: its authorisation of a hit. */
+  row: (id: string) => SavedSession | undefined;
   /** `owner`'s current secrets, read once per query (`titleSecrets`). */
   secrets: () => Promise<readonly string[]>;
+  /**
+   * GitHub's visibility of these repository names NOW, as `owner` can tell it: a name it cannot
+   * tell must be absent or `unknown`, never `public`. Asked once per public-only query.
+   */
+  visibilities: (names: readonly string[]) => Promise<Readonly<Record<string, Visibility>>>;
+};
+
+/**
+ * The two filters `search_sessions` can hand a search object (self-query.ts's
+ * `HomedSearchFilter`): the repository, and public-only. Read through one widening so this file
+ * compiles whether or not the interface names them yet, and applies them the moment it does: a
+ * request that names neither is a plain query, exactly as before.
+ */
+type FilteredHomedSearch = HomedSearchFilter & {
+  /** The primary repository a hit must be in, compared case-insensitively. */
+  repository?: string;
+  /** Only hits whose session's text is public NOW by `owner`'s own records and lookups. */
+  publicOnly?: boolean;
 };
 
 /** One hit that survived authorisation, with the object that answered it and its part's key. */
@@ -131,8 +155,17 @@ type Candidate = {
   hit: SearchHit;
 };
 
-/** One object's answer, as far as this module uses it: its page, its total, its own partial flag. */
-type Page = { hits: readonly SearchHit[]; total: number; partial: boolean };
+/**
+ * One object's answer, as far as this module uses it: its page, its total, its own partial flag,
+ * and the echo of the filters it says it applied (an older object leaves it out).
+ */
+type Page = {
+  hits: readonly SearchHit[];
+  total: number;
+  partial: boolean;
+  applied?: SearchAppliedFilters;
+  sessions?: Readonly<Record<string, SearchSessionMeta>>;
+};
 
 /**
  * Ask every numbered search object the same query, in parallel, and answer one source per object,
@@ -143,10 +176,20 @@ export async function searchHomed(
   objects: HomedSearchObjects,
   filter: HomedSearchFilter,
 ): Promise<readonly HomedSearchSource[]> {
+  // SAFETY: the two optional fields are the contract's (see `FilteredHomedSearch`); a filter that
+  // carries neither is the interface this module has always taken.
+  const asked = filter as FilteredHomedSearch;
+  const repository = comparedRepository(asked.repository);
+  const publicOnly = asked.publicOnly === true;
   const count = Number.isSafeInteger(objects.count) ? Math.max(0, objects.count) : 0;
   const names = Array.from({ length: count }, (_, index) => searchShardName(index + 1));
 
   const pages = await Promise.all(names.map((name) => ask(objects, name, filter)));
+
+  // The sessions a public-only query may serve at all: the ones `owner` can prove are public now,
+  // from its own row and from every repository name the object echoed. One batched lookup for the
+  // whole query; a query that is not public-only answers with no lookup and no set.
+  const publicSessions = publicOnly ? await publicNow(objects, pages) : undefined;
 
   // A hit is served only for a session `owner` itself lists a row for: the objects' pages are
   // ranked lists of parts of sessions, not a directory, and the title and repository a merged hit
@@ -155,10 +198,25 @@ export async function searchHomed(
   const lists: Candidate[][] = pages.map((page, index) => {
     const shard = names[index]!;
 
-    return (page?.hits ?? []).flatMap((hit) => {
-      const session = canonicalSessionId(hit.session);
+    if (page === undefined) return [];
 
-      return objects.knows(session) ? [{ shard, session, hit }] : [];
+    // An object that cannot prove it applied `publicOnly` is not narrowed at all — an older one
+    // ignores the field and returns every match — so none of its hits may be served as public.
+    if (publicOnly && !filtersApplied({ publicOnly: true }, page)) return [];
+
+    return page.hits.flatMap((hit) => {
+      const session = canonicalSessionId(hit.session);
+      const row = objects.row(session);
+
+      if (row === undefined) return [];
+
+      if (publicSessions !== undefined && !publicSessions.has(session)) return [];
+
+      // A repository filter is answered from `owner`'s row, never from the object: an older object
+      // does not apply it, and the row is what the merged hit is served from anyway.
+      if (repository !== undefined && comparedRepository(row.repository) !== repository) return [];
+
+      return [{ shard, session, hit }];
     });
   });
 
@@ -166,6 +224,11 @@ export async function searchHomed(
 
   return pages.map((page, index) => {
     if (page === undefined) return { hits: [], total: 0, partial: true as const };
+
+    // A page that could not prove it applied public-only was not served at all: its hits are
+    // missing, not merely uncountable, so the answer is partial.
+    if (publicOnly && !filtersApplied({ publicOnly: true }, page))
+      return { hits: [], total: 0, partial: true as const };
 
     const shard = names[index]!;
 
@@ -197,9 +260,14 @@ async function ask(
   name: string,
   filter: HomedSearchFilter,
 ): Promise<Page | undefined> {
+  // SAFETY: the two filters are the contract's optional fields (see `FilteredHomedSearch`).
+  const asked = filter as FilteredHomedSearch;
+
   const request: SearchQuery = {
     match: filter.query,
     ...(filter.session !== undefined && { session: filter.session }),
+    ...(asked.repository !== undefined && { repository: asked.repository }),
+    ...(asked.publicOnly === true && { publicOnly: true }),
     ...(filter.since !== undefined && { since: filter.since }),
     ...(filter.until !== undefined && { until: filter.until }),
     roles: [...filter.roles],
@@ -232,7 +300,72 @@ async function ask(
 
   if (answer.error !== undefined) return { hits: [], total: 0, partial: true };
 
-  return { hits: answer.hits, total: answer.total, partial: answer.partial === true };
+  return {
+    hits: answer.hits,
+    total: answer.total,
+    partial: answer.partial === true,
+    ...(answer.applied !== undefined && { applied: answer.applied }),
+    ...(answer.sessions !== undefined && { sessions: answer.sessions }),
+  };
+}
+
+/**
+ * The sessions a public-only page may serve: every one whose `owner` row names a primary repository
+ * AND whose object echoed a non-empty repository list, with EVERY name public by `owner`'s lookup
+ * now. One batched lookup for the whole query, over the names the objects echoed and the primary
+ * repository of each row they name.
+ *
+ * Nothing here trusts a name the object supplied beyond asking about it: the echo is a push-time
+ * snapshot (`SearchSessionMeta`), so it decides which names to look up, never whether they are
+ * public. A session with no `sessions` entry, an empty list, a name `owner` cannot answer for, or a
+ * lookup that failed is absent from the set, and every hit for it is dropped.
+ */
+async function publicNow(
+  objects: HomedSearchObjects,
+  pages: readonly (Page | undefined)[],
+): Promise<Set<string>> {
+  /** The names each page echoed, by the session's canonical id. */
+  const echoed = new Map<string, readonly string[]>();
+
+  for (const page of pages)
+    for (const [id, meta] of Object.entries(page?.sessions ?? {}))
+      echoed.set(canonicalSessionId(id), meta.repositories);
+
+  const wanted = new Set<string>();
+
+  for (const [session, names] of echoed) {
+    for (const name of names) wanted.add(name);
+
+    const own = objects.row(session)?.repository;
+
+    if (own) wanted.add(own);
+  }
+
+  // One lookup, and a failure is an answer of its own: an empty map means no name is public.
+  const visibility = await objects.visibilities([...wanted]).catch(() => ({}));
+  const allowed = new Set<string>();
+
+  for (const [session, names] of echoed) {
+    const own = objects.row(session)?.repository;
+
+    if (own === undefined || own.trim() === "") continue;
+
+    if (!names.length) continue;
+
+    if (!everyNamePublic(visibility, [own, ...names])) continue;
+
+    allowed.add(session);
+  }
+
+  return allowed;
+}
+
+/** Whether every one of these names is public by this visibility answer: unknown never is. */
+function everyNamePublic(
+  visibility: Readonly<Record<string, Visibility>>,
+  names: readonly string[],
+): boolean {
+  return names.every((name) => visibility[name] === "public");
 }
 
 /**

@@ -8386,7 +8386,13 @@ export class Agent extends DurableObject<Env> {
 
       if (rows.length === 0) return;
 
-      const batch = feedBatch({ session, cursor, rows });
+      // The session's own repositories, and whether every one of them is public now, carried with
+      // this batch's parts: a public-only search trusts `public` (search-wiring.ts), so it is only
+      // true when GitHub says every name is public. Asked here, so only a pass with rows to push
+      // pays for it, and no pass makes an extra push for it.
+      const metadata = await this.feedMetadata();
+
+      const batch = feedBatch({ session, cursor, rows, ...metadata });
 
       if (batch === undefined) return;
 
@@ -8445,6 +8451,40 @@ export class Agent extends DurableObject<Env> {
     }
 
     await this.continueFeed();
+  }
+
+  /**
+   * The metadata a push carries beside its parts: every repository the session's text can come from
+   * — the primary checkout first, then each it attached — and whether ALL of them are public now.
+   *
+   * `public` is the field a public-only search trusts, so it is decided the safe way: only every
+   * name being exactly `public` makes it true. No checkout, a name GitHub does not answer for, or a
+   * failed visibility read (which `repositoryVisibility` answers as an empty map) leaves it false.
+   * A wrong true would show private text in a public context; a wrong false only hides text that
+   * could have been shown.
+   *
+   * The names come from the workspace document this object already reads for its own row, so a pass
+   * costs one snapshot and one visibility lookup, and no storage key of its own. `owner` recorded
+   * the push's provenance before any of this, and the shard still treats both fields as data.
+   */
+  private async feedMetadata(): Promise<{ repositories: string[]; public: boolean }> {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { repositories: [], public: false };
+
+    const state = await this.harness
+      .snapshot(ConversationWorkspace, adopted.conversation, BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    const repositories = [state?.config, ...(state?.attached ?? [])].flatMap((config) =>
+      config ? [config.repository] : [],
+    );
+
+    if (!repositories.length) return { repositories: [], public: false };
+
+    const visibility = await this.repositoryVisibility(state);
+
+    return { repositories, public: repositories.every((name) => visibility[name] === "public") };
   }
 
   /**
@@ -18342,14 +18382,18 @@ export class Agent extends DurableObject<Env> {
     // The rows `owner` itself lists: its own sessions, and the row each session in its own object
     // pushed (`remote-facts:<public id>`, which `sessions` folds in). A hit for anything else is
     // not a session here, whatever a search object answered.
-    const listed = new Set(rows.map((row) => row.id));
+    const listed = new Map(rows.map((row) => [row.id, row]));
 
     return searchHomed(
       {
         count: current?.n ?? SEARCH_SHARD_FIRST,
         object: (name) => this.env.SEARCH.getByName(name),
-        knows: (id) => listed.has(id),
+        row: (id) => listed.get(id),
         secrets: () => this.transcripts.secrets(),
+        // The same lookup `search_sessions` makes for its own hits, and the only one a public-only
+        // query adds: one batched GitHub call, and an empty answer when GitHub cannot say (which is
+        // never public).
+        visibilities: (names) => this.repositoryVisibilities(names),
       },
       filter,
     );
