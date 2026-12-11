@@ -65,14 +65,15 @@ const StoredKindSwitch = Schema.optional(Schema.Unknown);
 const PutKindSwitch = Schema.optional(Schema.Boolean);
 
 /**
- * The value `settings:session-objects` stores. `web` and `orchestrator` are the per-kind switches
- * (`SessionObjectSwitchKind`): independent of `enabled`, which stays the worker switch.
+ * The value `settings:session-objects` stores. `web`, `orchestrator` and `chief` are the per-kind
+ * switches (`SessionObjectSwitchKind`): independent of `enabled`, which stays the worker switch.
  */
 const StoredSessionObjectsSetting = Schema.Struct({
   enabled: Schema.Boolean,
   parents: Parents,
   web: StoredKindSwitch,
   orchestrator: StoredKindSwitch,
+  chief: StoredKindSwitch,
 });
 
 /**
@@ -84,6 +85,7 @@ export const SessionObjectsSettingBody = Schema.Struct({
   parents: Parents,
   web: PutKindSwitch,
   orchestrator: PutKindSwitch,
+  chief: PutKindSwitch,
 });
 
 /**
@@ -99,12 +101,13 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 
 /**
  * A switch on the setting, one per kind of session it can send to its own object besides a spawned
- * worker: `web` is a session the owner starts from the web app that is not an orchestrator, and
- * `orchestrator` is a session started as an orchestrator. Each is a separate switch, off unless
- * stored as true. Deliberately not `SessionObjectKind`, which `agent.ts` uses for the directory
- * record's object-hosted kind: that is what a session is, this is a switch about what to create.
+ * worker: `web` is a session the owner starts from the web app that is not an orchestrator,
+ * `orchestrator` is a session started as an orchestrator, and `chief` is the chief of staff, whose
+ * record then names its session alone (chief.ts). Each is a separate switch, off unless stored as
+ * true. Deliberately not `SessionObjectKind`, which `agent.ts` uses for the directory record's
+ * object-hosted kind: that is what a session is, this is a switch about what to create.
  */
-export type SessionObjectSwitchKind = "web" | "orchestrator";
+export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief";
 
 /**
  * The stored `settings:session-objects` setting.
@@ -113,12 +116,12 @@ export type SessionObjectSwitchKind = "web" | "orchestrator";
  * the parent sessions it names, and an empty list allows none. A setting stored before the list
  * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
  *
- * `web` and `orchestrator` are the per-kind switches and mean exactly what
+ * `web`, `orchestrator` and `chief` are the per-kind switches and mean exactly what
  * `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch) and of each
  * other, so a stored `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators
  * start in their own object, workers do not. Absent (or false) is off. A setting stored before they
- * existed has neither, so both read as off. A stored switch of any other type is off too, and never
- * affects `enabled` or `parents`.
+ * existed has none of them, so each reads as off. A stored switch of any other type is off too, and
+ * never affects `enabled` or `parents`.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
@@ -127,6 +130,8 @@ export type SessionObjectsSetting = {
   web?: boolean;
   /** A session started as an orchestrator. */
   orchestrator?: boolean;
+  /** The chief of staff. */
+  chief?: boolean;
 };
 
 /**
@@ -173,6 +178,7 @@ export async function storedSessionObjects(
     ...(decoded.value.orchestrator !== undefined && {
       orchestrator: decoded.value.orchestrator === true,
     }),
+    ...(decoded.value.chief !== undefined && { chief: decoded.value.chief === true }),
   };
 }
 
