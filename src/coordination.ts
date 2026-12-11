@@ -2570,6 +2570,7 @@ export class Coordination {
 
     const stopReason = last?.role === "assistant" ? last.stopReason : undefined;
     const stopped = stopReason === "error" || stopReason === "aborted" ? stopReason : undefined;
+
     const errorMessage =
       stopped === "error" && last?.role === "assistant" ? last.errorMessage : undefined;
 

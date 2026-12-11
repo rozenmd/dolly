@@ -1269,6 +1269,34 @@ it("adds no read and no call on any path when nothing is homed", async () => {
   expect(asked.mock.calls.length).toBe(localBefore);
 }, 180_000);
 
+it("asks owner about a cancel only for an id it could host as a conversation", async () => {
+  const caller = await webSessionInObject();
+  const conversation = await adoptedConversation(caller);
+  const other = await webSessionInObject();
+
+  const asked = vi.spyOn(Agent.prototype, "cancelFrom");
+
+  // A session in an object of its own names a task in an object of its own: `reach` either places
+  // it as this session's child or the refusal is main's, taken here without asking `owner`.
+  expect(await cancelIn(sessionObjectNameOf(caller), conversation, other)).toBe(
+    cannotCancel(other),
+  );
+
+  // The caller itself, which no parent record can ever name.
+  expect(await cancelIn(sessionObjectNameOf(caller), conversation, caller)).toBe(
+    cannotCancel(caller),
+  );
+
+  // An id that cannot name a session at all costs no call either: the shape gate answers first.
+  expect(await cancelIn(sessionObjectNameOf(caller), conversation, "not-a-session")).toBe(
+    cannotCancel("not-a-session"),
+  );
+
+  // Not one RPC: the only id this rung exists for is a session `owner` hosts (`isHostedId`), which
+  // a deployment that hosts nothing answers without reading anything (see the test above).
+  expect(asked).not.toHaveBeenCalled();
+}, 180_000);
+
 it("refuses cleanly against an owner and objects one deploy behind", async () => {
   const target = await webSessionInObject();
   const sender = await webSessionInObject();

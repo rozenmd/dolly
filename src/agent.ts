@@ -2824,6 +2824,12 @@ export class Agent extends DurableObject<Env> {
     // the caller's own `Children` document already answer.
     ...(this.role === "session" && {
       cancelElsewhere: async (id: string) => {
+        // Nothing to ask: only a session `owner` hosts as a conversation can be one this object
+        // never spawned. An id of the caller's own shape names a session that runs in an object of
+        // its own — this one, its child, or nothing it spawned — which `reach` decides here and
+        // `owner` refuses before reading anything, so main spent no call and this one spends none.
+        if (!isHostedId(id)) return undefined;
+
         try {
           const answered = await this.env.AGENT.getByName("owner").cancelFrom(
             this.callerName(),

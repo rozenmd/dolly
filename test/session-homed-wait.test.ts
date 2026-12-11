@@ -761,33 +761,41 @@ it("wakes a waiter on a hosted turn the owner stopped as cancelled", async () =>
       start(stream) {
         controller = stream;
 
-        const send = (event: string, data: unknown) =>
-          stream.enqueue(
-            new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
-          );
+        // Each frame is serialised here, where the event it carries is written.
+        const send = (event: string, data: string) =>
+          stream.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${data}\n\n`));
 
-        send("response.created", {
-          type: "response.created",
-          response: { id: "resp_stalled", status: "in_progress", output: [] },
-        });
-        send("response.output_item.added", {
-          type: "response.output_item.added",
-          output_index: 0,
-          item: {
-            type: "message",
-            id: "msg_stalled",
-            role: "assistant",
-            status: "in_progress",
-            content: [],
-          },
-        });
-        send("response.output_text.delta", {
-          type: "response.output_text.delta",
-          item_id: "msg_stalled",
-          output_index: 0,
-          content_index: 0,
-          delta: "The first half of the answer",
-        });
+        send(
+          "response.created",
+          JSON.stringify({
+            type: "response.created",
+            response: { id: "resp_stalled", status: "in_progress", output: [] },
+          }),
+        );
+        send(
+          "response.output_item.added",
+          JSON.stringify({
+            type: "response.output_item.added",
+            output_index: 0,
+            item: {
+              type: "message",
+              id: "msg_stalled",
+              role: "assistant",
+              status: "in_progress",
+              content: [],
+            },
+          }),
+        );
+        send(
+          "response.output_text.delta",
+          JSON.stringify({
+            type: "response.output_text.delta",
+            item_id: "msg_stalled",
+            output_index: 0,
+            content_index: 0,
+            delta: "The first half of the answer",
+          }),
+        );
       },
     });
 
@@ -1020,21 +1028,19 @@ it("wakes a wait on a session that is archived while it waits", async () => {
   );
 }, 90_000);
 
-it("waits on a session owner hosts when owner's answer predates `registered`", async () => {
+it("waits on a session in its own object when owner's answer predates `registered`", async () => {
   const release = holdTurns("Finished without a registration answer");
 
   const waiter = await webSessionInObject();
+  const target = await webSessionInObject();
   const conversation = await adoptedConversation(waiter);
-  const target = await webSessionInOwner();
 
-  await startHostedTurn(target.publicId, "Work on the older owner");
+  await startTurn(target);
 
-  await expect
-    .poll(() => hostedState(waiter, conversation, target.publicId), { timeout: 30_000 })
-    .toBe("running");
-
-  // An `owner` whose `waitFrom` answer predates `registered`: the field is absent, which this build
-  // reads as "not registered" — the nap-only wait, exactly what this pairing does anyway.
+  // An `owner` whose `waitFrom` answer predates `registered`: the field is absent, and the
+  // registration it made is real (the target holds the waiter). Nothing may turn that absence into
+  // a refusal or into a wait that never ends — the answer still carries the status the decision and
+  // the wake are built from.
   const original = Agent.prototype.waitFrom;
 
   vi.spyOn(Agent.prototype, "waitFrom").mockImplementation(async function (
@@ -1046,16 +1052,14 @@ it("waits on a session owner hosts when owner's answer predates `registered`", a
     return "status" in answer ? { status: answer.status } : answer;
   });
 
-  const waited = await waitIn(sessionObjectNameOf(waiter), conversation, {
-    session_id: target.publicId,
-  });
+  const waited = await waitIn(sessionObjectNameOf(waiter), conversation, { session_id: target });
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
-  expect(waited.waiting_on).toContain(target.publicId);
-
-  // Nothing is registered anywhere, and the waiter's own timer completes the wait.
-  expect(await stored("owner", "waiters")).toBeUndefined();
+  expect(waited.waiting_on).toContain(target);
+  expect(await stored(sessionObjectNameOf(target), "waiters")).toEqual({
+    [waiter]: { deadline: expect.any(Number), token: expect.any(String) },
+  });
 
   release();
 
@@ -1067,6 +1071,7 @@ it("waits on a session owner hosts when owner's answer predates `registered`", a
     "Finished without a registration answer",
   );
 }, 180_000);
+
 it("refuses cleanly against an owner and a target one deploy behind", async () => {
   mockFetch(async () => answer("Noted"));
 
