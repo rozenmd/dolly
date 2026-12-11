@@ -11,6 +11,7 @@ import {
   parseIssueKey,
   projectChoices,
   projectList,
+  projectNeedsYou,
   sectionFromPages,
   type Issue,
   type IssuePage,
@@ -266,5 +267,52 @@ describe("issue detail", () => {
     ]);
     expect(thread.pulls[0]).toMatchObject({ repository: "acme/web", number: 41 });
     expect(thread.nextCommentId).toBeNull();
+  });
+});
+
+describe("project counts", () => {
+  it("sums the project answers when every count is known", () => {
+    const listed = [
+      { ...project("ACME", "Acme"), counts: { needsYou: 2, inReview: 1, done: 3 } },
+      { ...project("BOLT", "Bolt"), counts: { needsYou: 1, inReview: 0, done: 0 } },
+    ];
+
+    expect(projectNeedsYou(listed)).toBe(3);
+  });
+
+  it("answers null when any project's count is unknown, so the badge falls back", () => {
+    const listed = [
+      { ...project("ACME", "Acme"), counts: { needsYou: 2, inReview: 1, done: 3 } },
+      project("BOLT", "Bolt"),
+    ];
+
+    expect(projectNeedsYou(listed)).toBeNull();
+  });
+
+  it("reads an optional counts object from the projects answer", () => {
+    const listed = projectList(
+      JSON.stringify({
+        projects: [
+          {
+            code: "ACME",
+            title: "Acme",
+            description: null,
+            archived: false,
+            createdAt: 1,
+            counts: { needsYou: 4, inReview: 2, done: 9 },
+          },
+          {
+            code: "BOLT",
+            title: "Bolt",
+            description: null,
+            archived: false,
+            createdAt: 1,
+          },
+        ],
+      }),
+    );
+
+    expect(projectNeedsYou(listed)).toBeNull();
+    expect(listed[0]?.counts).toEqual({ needsYou: 4, inReview: 2, done: 9 });
   });
 });

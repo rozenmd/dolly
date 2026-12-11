@@ -32,12 +32,20 @@ export const STATUS_QUERIES: Readonly<Record<IssueStatus, string>> = {
   done: "done",
 };
 
+/** A project's exact counts, when the directory has repaired them; absent means unknown. */
+const ProjectCounts = Schema.Struct({
+  needsYou: Schema.Finite,
+  inReview: Schema.Finite,
+  done: Schema.Finite,
+});
+
 const ProjectRecord = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   archived: Schema.Boolean,
   createdAt: Schema.Finite,
+  counts: Schema.optional(ProjectCounts),
 });
 
 export type Project = typeof ProjectRecord.Type;
@@ -167,6 +175,19 @@ export function projectChoices(projects: readonly Project[]): ProjectChoice[] {
       label: `${project.code} · ${project.title}`,
     })),
   ];
+}
+
+/** The badge's count from the projects answer alone: null when any project's count is unknown. */
+export function projectNeedsYou(projects: readonly Project[]): number | null {
+  let total = 0;
+
+  for (const project of projects) {
+    if (project.counts === undefined) return null;
+
+    total += project.counts.needsYou;
+  }
+
+  return total;
 }
 
 /** The project's name for an issue row, or its code when the list no longer holds it. */
