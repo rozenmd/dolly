@@ -18573,6 +18573,19 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in agent) return { error: agent.error };
 
+    // A webhook creation that spent its window before its own adoption has nothing safe to store: the
+    // repair may already have released the row (it found no copy and no submission), and writing the
+    // copy now would leave one nothing ever begins. Give up before the adopt, as the inline path
+    // does; the sender is told the delivery has not run and may retry, and the row, marker and any
+    // copy are the repair's to settle.
+    if (
+      plan.repair !== true &&
+      trigger === "webhook" &&
+      (Date.now() - plan.startedAt > RUN_CREATION_STALL_MS ||
+        Date.now() - at > RUN_CREATION_WINDOW_MS)
+    )
+      return { pending: true };
+
     // One adoption per run, whatever created it and however often: the object hosts one session, and
     // a repeat of this key answers the conversation it already made.
     const spawnKey = `automation-run:${automationId}:${runKey}`;
@@ -18764,9 +18777,10 @@ export class Agent extends DurableObject<Env> {
       return { publicId };
     }
 
-    // A webhook creation of an older object (no `pending` answer) has no stored body: keep the
-    // inline begin and its deadline, and give up past the stall/window as before. A manual or
-    // scheduled run needs no such guard: its prompt is rebuilt under the same request id, so a
+    // A webhook creation of an older object (no `pending` answer) has no stored body: the inline
+    // begin and its deadline are all it has. The pre-adopt guard caught one that was already late;
+    // this one catches a record commit that took it past the window while it was in flight. A manual
+    // or scheduled run needs no such guard: its prompt is rebuilt under the same request id, so a
     // repeat admits one turn and never a second.
     if (
       trigger === "webhook" &&
@@ -18904,7 +18918,10 @@ export class Agent extends DurableObject<Env> {
    * still begin has given up (the window and one stall). A stored copy is never released: it is
    * begun, also past the window, so the delivery's body runs once without its sender. A row that is
    * no longer running cannot begin anything: a submission already committed is published, but a
-   * stored copy is left alone, never begun for a run nothing can list.
+   * stored copy is left alone, never begun for a run whose settled row it would contradict. A row
+   * that is **gone** (the automation was deleted, or history moved on) is main's accepted task
+   * without a definition: its stored copy is still begun and its session published, because on main
+   * a task that was accepted runs whether or not its automation still exists; nothing can settle it.
    *
    * `settled` answers a marker removed; `open` one left for a later pass and counted as unfinished,
    * so the repair's alarm comes back; `left` one this build leaves for good — a value it cannot name,
@@ -18918,6 +18935,35 @@ export class Agent extends DurableObject<Env> {
    * "nothing stored and nothing submitted" releases. The marker's time is its own, from the
    * `session-origin` record written with it, on `owner`'s clock.
    */
+  /**
+   * An object that could not answer an own-object run's creation question: never released. A method
+   * the object does not have is a previous build and is left at once (a later creation probes again);
+   * one that has the method but did not answer is asked until the unanswered bound and left then.
+   */
+  private async leaveAutomationRun(
+    run: { automationId: string; runKey: string },
+    publicId: string,
+    answered: PublicSessionId,
+    reason: "unsupported" | "unreachable",
+  ): Promise<"open" | "left"> {
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+    const age = origin === undefined ? undefined : Date.now() - origin.at;
+
+    if (reason === "unreachable" && age !== undefined && age < RUN_CREATION_UNANSWERED_MS)
+      return "open";
+
+    console.warn("automation_run_unanswered", {
+      event: "automation_run_unanswered",
+      automationId: run.automationId,
+      runKey: run.runKey,
+      publicId,
+      age,
+      reason,
+    });
+
+    return "left";
+  }
+
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
     publicId: string,
@@ -18931,10 +18977,29 @@ export class Agent extends DurableObject<Env> {
     const state = await this.automationState(run.automationId);
     const row = state?.runs.find((entry) => entry.key === run.runKey);
 
-    // A rooted row: only a running one may begin. A prompt already committed is published (the body
-    // ran); a stored copy is left exactly where it is — never begun for a run nothing can list, never
-    // released.
-    if (row?.status !== "running") {
+    // The automation (or the run's row) is gone: on main the task an accepted delivery created still
+    // runs after its definition is deleted, and nothing settles. The stored copy is this run's task,
+    // so it is begun and its session published; an object that cannot answer is left, never released.
+    if (row === undefined) {
+      const answer = await this.runCreationAnswer(answered, requestId);
+
+      if ("unknown" in answer)
+        return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
+
+      if ("begun" in answer) {
+        await this.publishRemote(answered);
+        await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+
+        return "settled";
+      }
+
+      return "left";
+    }
+
+    // A settled row cannot begin anything: a prompt already committed is published (the body ran); a
+    // stored copy is left exactly where it is — never begun for a run whose settled row it would
+    // contradict, never released.
+    if (row.status !== "running") {
       const begun = await this.runSessionBegun(answered, requestId);
 
       if (!("unknown" in begun) && begun.begun) {
@@ -18954,30 +19019,8 @@ export class Agent extends DurableObject<Env> {
 
     const answer = await this.runCreationAnswer(answered, requestId);
 
-    if ("unknown" in answer) {
-      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
-      const age = origin === undefined ? undefined : Date.now() - origin.at;
-
-      // Never released on an unknown: the prompt may already be committed, and a retry must not run
-      // the body a second time. Only an explicit "nothing stored and nothing submitted" releases. A
-      // method the object does not have is a previous build: it cannot answer until it is upgraded,
-      // so it is left at once (not counted; a later creation's probe looks again). An object that
-      // has the method but did not answer may be transiently wedged, so it is asked until the
-      // unanswered bound and left then.
-      if (answer.unknown === "unreachable" && age !== undefined && age < RUN_CREATION_UNANSWERED_MS)
-        return "open";
-
-      console.warn("automation_run_unanswered", {
-        event: "automation_run_unanswered",
-        automationId: run.automationId,
-        runKey: run.runKey,
-        publicId,
-        age,
-        reason: answer.unknown,
-      });
-
-      return "left";
-    }
+    if ("unknown" in answer)
+      return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
 
     if ("begun" in answer) {
       await this.publishRemote(answered);

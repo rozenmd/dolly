@@ -2783,7 +2783,7 @@ it("a sender that never retries is finished after a crash at any step, with one 
   }
 }, 180_000);
 
-it("keeps a stored body and never begins it when the automation is deleted after its adoption", async () => {
+it("runs the stored body when the automation is deleted after its adoption, as main's accepted task does", async () => {
   const requests = model(() => answer("Deleted automation"));
 
   await switchOn();
@@ -2824,16 +2824,115 @@ it("keeps a stored body and never begins it when the automation is deleted after
 
   expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
 
-  // Nothing can list a run of an automation that is gone: the repair never begins the stored body
-  // (no row would settle it) and never releases it — the copy and its marker stay.
+  // On main an accepted run's task outlives its automation and still submits its prompt; the stored
+  // copy is this run's task, so the repair begins it and publishes the session. There is no row left
+  // to settle, but the body runs once and the copy and marker are consumed.
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 0,
     more: false,
   });
 
-  expect(await stored("owner", marker)).toBe(id);
-  expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toHaveLength(1);
-  expect(requests).toHaveLength(0);
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  expect(await stored("owner", marker)).toBeUndefined();
+  expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toEqual([]);
+  expect((await transcript(id)).split("orphan body").length - 1).toBe(1);
+  expect((await api(`/automations/${created.id}`)).status).toBe(404);
+}, 90_000);
+
+it("gives up before its adopt when a webhook creation stalled past the window, and writes no copy", async () => {
+  let now = Date.UTC(2032, 7, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Late retry"));
+
+  await switchOn();
+
+  const created = await create({ name: "Before adopt", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-before-adopt";
+
+  // Park the creating path after its marker and before its adopt (finishAutomationRun is called
+  // with the plan, before its pre-adopt guard), then let the repair run and release the row.
+  let first = true;
+  let release: () => void = () => {};
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await runInDurableObject(owner(), (agent) => {
+    const real = agent["finishAutomationRun"];
+
+    agent["finishAutomationRun"] = async (plan: Parameters<typeof real>[0]) => {
+      if (first) {
+        first = false;
+        await held;
+      }
+
+      return await real.call(agent, plan);
+    };
+  });
+
+  const inFlight = deliver(created.id, secret, '{"issue":"before adopt body"}', delivery);
+
+  // The marker exists and the row names no session: the creation is parked before its adopt.
+  await expect
+    .poll(
+      async () =>
+        (await keysOf("owner")).find(
+          (key) => key.startsWith("create-open:run:") && key.endsWith(`:webhook:${delivery}`),
+        ),
+      { timeout: 10_000 },
+    )
+    .toBeDefined();
+
+  const marker = (await keysOf("owner")).find(
+    (key) => key.startsWith("create-open:run:") && key.endsWith(`:webhook:${delivery}`),
+  );
+
+  if (marker === undefined) throw new Error("the creation wrote no marker");
+
+  const id = await stored<string>("owner", marker);
+
+  if (id === undefined) throw new Error("the marker names no session");
+
+  const name = sessionObjectNameOf(asPublicId(id));
+
+  now = Date.UTC(2032, 7, 1, 0, 3, 1);
+
+  // The repair releases the row: no copy, no submission, past the window and one stall.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [released] = await runsOf(created.id);
+
+  expect(released).toMatchObject({ status: "failed" });
+  expect(released?.sessionId).toBeUndefined();
+  expect(await stored("owner", marker)).toBeUndefined();
+
+  release();
+
+  const late = await inFlight;
+
+  // The late creating path gives up before its adopt: the delivery is told to retry, and no copy
+  // (and no orphan) is written after the release.
+  expect(late).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
+  expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toEqual([]);
+
+  // Its retry carries the body and starts the one run it asked for.
+  const retried = await deliver(created.id, secret, '{"issue":"before adopt body"}', delivery);
+
+  expect(retried.status).toBe(202);
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  expect((await transcript(retried.sessionId!)).split("before adopt body").length - 1).toBe(1);
 }, 90_000);
 
 it("does not release a stalled creation's id while its begin can still land", async () => {
