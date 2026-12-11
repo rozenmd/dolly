@@ -36,6 +36,13 @@ import type { Env } from "./env";
  * request never costs `owner` a call. The switch needs no table and no schema version of its own,
  * and an object written before it existed answers off.
  *
+ * Live updates are this directory's own, too (`fetch` and `announceProjects` below): web clients
+ * hold a hibernatable WebSocket to the directory, and every successful tracker write tells it which
+ * project codes moved so it can push one small event to them. Nothing about a socket is stored, no
+ * read ever announces anything, and `owner` is not on that path either. A client whose tracker is
+ * off gets no socket at all (the route answers the unmatched-path 404), and turning the switch off
+ * closes the sockets that were open.
+ *
  * Adding a Durable Object class cannot be rolled back on Cloudflare: an object's storage outlives
  * the Worker version that created it. So the class name (`Projects`), the binding (`PROJECTS`) and
  * the meaning of every table and column below are fixed for good; a later `schema_version` may only
@@ -121,6 +128,23 @@ const BODY_MAX = 20_000;
 
 const SESSION_MAX = 128;
 
+/**
+ * The tracker's live-update feed. A web client opens one hibernatable WebSocket to the DIRECTORY
+ * object and the directory pushes one event per successful tracker write; nothing is stored for it
+ * (hibernation keeps the accepted sockets itself), so a tracker read never touches it and an idle
+ * client does not keep the object awake.
+ */
+const FEED_PATH = "/events";
+
+/** The hibernation tag of feed sockets, apart from any other socket the object may accept. */
+const FEED_TAG = "projects-feed";
+
+/** The most live feed sockets one directory keeps; past it a new upgrade is refused (429). */
+const FEED_MAX = 64;
+
+/** The most project codes one event names; a change naming more says "refetch" instead. */
+const EVENT_CODES_MAX = 8;
+
 /** A page of issues or of a thread's comments: this many unless the caller asks for fewer. */
 const DEFAULT_LIMIT = 20;
 
@@ -165,6 +189,9 @@ const SET_CODE_RULE =
   "Expected { code: 3 to 6 letters A-Z, revision: positive integer (the codeRevision a rename answered), requestId: UUID }";
 
 const SET_SETTINGS_RULE = "Expected { enabled: boolean }";
+
+/** The one argument `announceProjects` reads: the project codes a write moved, if it names any. */
+const AnnounceProjects = Schema.Struct({ codes: Schema.optional(Schema.Array(Schema.String)) });
 
 const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
 
@@ -777,6 +804,46 @@ function currentCode(sql: SqlStorage, nameCode: string): string {
   return upper !== undefined && CODE.test(upper) ? upper : nameCode;
 }
 
+/** One live-update event: the shape the web app reads on `/api/projects/events`. */
+export type ProjectsEvent = {
+  readonly type: "projects";
+  /**
+   * Orders the events one connection saw. It is this object instance's counter lifted to the clock
+   * (`Math.max(last + 1, Date.now())`), so it keeps moving up across an eviction and a client may
+   * compare two events it received, but it is not stored and two different objects' events are not
+   * comparable.
+   */
+  readonly version: number;
+  /** The projects whose data moved; absent means "the tracker changed, refetch what you show". */
+  readonly codes?: readonly string[];
+};
+
+/**
+ * The codes one event names, or undefined to mean "the tracker changed, refetch what you show".
+ *
+ * The event is sent to browsers, so nothing a caller passes is trusted: a list naming a value that
+ * is not a distinct upper-case project code, or naming more than `EVENT_CODES_MAX` projects, names
+ * no project at all rather than a partial (misleading) set. The RPC boundary decodes the list as
+ * strings first (`AnnounceProjects`), so this only has to decide what may be published.
+ */
+export function projectEventCodes(
+  value: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+
+  const codes: string[] = [];
+
+  for (const entry of value) {
+    const code = entry.toUpperCase();
+
+    if (!CODE.test(code)) return undefined;
+
+    if (!codes.includes(code)) codes.push(code);
+  }
+
+  return codes.length > 0 && codes.length <= EVENT_CODES_MAX ? codes : undefined;
+}
+
 /** The next number in the sequence issues and epics share, claimed inside the caller's transaction. */
 function nextNumber(sql: SqlStorage): number {
   const row = sql
@@ -851,6 +918,12 @@ export class Projects extends DurableObject<Env> {
 
   /** The schema version the database holds; version 1 objects are upgraded on first use. */
   private version = SCHEMA_VERSION;
+
+  /**
+   * The last live-update version this instance sent. Memory only: the version is lifted to the
+   * clock when it is used, so an eviction cannot move it backwards and nothing needs storing.
+   */
+  private feedVersion = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1064,6 +1137,93 @@ export class Projects extends DurableObject<Env> {
     return this.role;
   }
 
+  /**
+   * The tracker's own live-update WebSocket, on the directory object: `/api/projects/events` in the
+   * Worker forwards its upgrade here after checking the switch, and this handler checks it again
+   * before accepting anything, so an object reached directly cannot hand a socket to a client whose
+   * tracker is off.
+   *
+   * A socket is hibernatable (`acceptWebSocket` with `FEED_TAG`): an idle tab does not keep this
+   * object resident, and nothing about the connection is written to storage. At most `FEED_MAX`
+   * are kept; past that a new upgrade is refused with a 429 rather than evicting a live one, and a
+   * client retries on its own schedule.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    if (this.role?.kind !== "directory" || new URL(request.url).pathname !== FEED_PATH)
+      return new Response("Not found", { status: 404 });
+
+    this.init(this.role);
+
+    if (!enabledSetting(this.ctx.storage.sql)) return new Response("Not found", { status: 404 });
+
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+      return new Response("Expected a WebSocket upgrade", { status: 426 });
+
+    if (this.ctx.getWebSockets(FEED_TAG).length >= FEED_MAX)
+      return new Response("Too many tracker connections", { status: 429 });
+
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server, [FEED_TAG]);
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /**
+   * Tell every open tracker feed that a write moved `codes` — or, with none, that the tracker
+   * changed in a way no one project code names (its switch moved). The write routes call this once
+   * after a successful write; a read never does.
+   *
+   * This is not a write: nothing is stored, the switch is re-read from this object's own `meta`
+   * (off sends nothing, and closes any socket that outlived it), and there is no work here for any
+   * request that is not a tracker write. A directory object from the build before this method
+   * existed refuses the RPC, which the caller catches: the write it already made stays made.
+   */
+  async announceProjects(value: typeof AnnounceProjects.Type = {}): Promise<void> {
+    const { sql } = this.directory("announceProjects");
+
+    if (!enabledSetting(sql)) {
+      this.closeFeed("The issue tracker is off");
+
+      return;
+    }
+
+    if (this.ctx.getWebSockets(FEED_TAG).length === 0) return;
+
+    const decoded = Schema.decodeUnknownOption(AnnounceProjects)(value);
+    const codes = projectEventCodes(Option.isSome(decoded) ? decoded.value.codes : undefined);
+    const version = (this.feedVersion = Math.max(this.feedVersion + 1, Date.now()));
+
+    this.sendToFeed({
+      type: "projects",
+      version,
+      ...(codes !== undefined && { codes }),
+    });
+  }
+
+  /** One event to every open feed socket; a socket closing as we send is not a failure. */
+  private sendToFeed(event: ProjectsEvent) {
+    const body = JSON.stringify(event);
+
+    for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
+      try {
+        socket.send(body);
+      } catch {
+        // A socket closing as we send; hibernation drops it from the list itself.
+      }
+    }
+  }
+
+  /** Close every feed socket: the tracker was turned off, or this object no longer serves it. */
+  private closeFeed(reason: string) {
+    for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
+      try {
+        socket.close(1000, reason);
+      } catch {
+        // Already closing.
+      }
+    }
+  }
+
   /** The answer an earlier request with this id recorded, or a refusal that it answered another kind. */
   private priorAnswer(sql: SqlStorage, requestId: string, kind: string): string | undefined {
     const prior = sql
@@ -1206,6 +1366,10 @@ export class Projects extends DurableObject<Env> {
       ENABLED_KEY,
       enabled ? "true" : "false",
     );
+
+    // A client whose tracker is off holds no tracker socket: the route refuses a new upgrade while
+    // off, and a socket opened while it was on is closed here rather than left receiving nothing.
+    if (!enabled) this.closeFeed("The issue tracker is off");
 
     return { enabled };
   }

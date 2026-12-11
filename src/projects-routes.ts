@@ -25,6 +25,12 @@ import type { Env } from "./env";
  * answer (a storage failure, or an object still running a previous version for a few minutes after
  * a deploy) is a 503 — never a 500, and never a stack.
  *
+ * Live updates are the directory's (`GET /api/projects/events` and `Projects.fetch`), not
+ * `owner`'s: after each successful write this file tells the directory which project codes moved,
+ * and it pushes one `{"type":"projects","version","codes"}` event to the web clients holding a
+ * socket there. That is one extra call on the same object per write and nothing on a read; a
+ * failure to announce never fails the write.
+ *
  * Writes are idempotent: every one names a client-made `requestId`, which the object's own request
  * log turns into one write and one answer however many times the request arrives, concurrently
  * included. The author of a write (and the `by` of a status change) is never read from the body:
@@ -115,6 +121,30 @@ async function trackerOn(c: Context<{ Bindings: Env }>): Promise<boolean> {
   return trackerSwitch(() =>
     Effect.runPromise(rpc("projects.settings", () => directory(c).settings())),
   );
+}
+
+/**
+ * Tell every open tracker feed what a successful write moved, in the background: the write has
+ * already committed, so a feed that cannot be told — no socket, an object still running the build
+ * before this method existed, a transport failure — must never fail the request or be retried by it.
+ *
+ * No tracker data is stored by this call and `owner` is not on the path: it is one call on the
+ * tracker's own directory object. `codes` omitted means "the tracker changed, refetch what you
+ * show" (the switch moved); a write always passes the project code(s) it changed.
+ */
+function announceProjects(c: Context<{ Bindings: Env }>, codes?: readonly string[]): void {
+  const announce = directory(c)
+    .announceProjects(codes === undefined ? {} : { codes: [...codes] })
+    .catch((cause) => {
+      console.error("projects_announce_failed", exceptionDetails(cause).message);
+    });
+
+  try {
+    c.executionCtx.waitUntil(announce);
+  } catch {
+    // No execution context (an internal call rather than a Worker request): still attempt it.
+    void announce;
+  }
 }
 
 /** What one call on a `Projects` object answered, or the refusal the route answers with. */
@@ -790,7 +820,52 @@ projectsRoutes.put("/api/settings/projects", async (c) => {
 
   if (Option.isNone(decoded)) return unreadable(c, "projects.setSettings");
 
+  // The switch is not one project's data: no code to name, so every open feed refetches.
+  announceProjects(c);
+
   return c.json({ enabled: decoded.value.enabled });
+});
+
+/**
+ * `GET /api/projects/events`: the tracker's own live-update WebSocket, served by the directory
+ * object (`Projects.fetch`), not by `owner`.
+ *
+ * Off, this is the unmatched-path 404 every tracker route answers, after the same one read-only
+ * switch call and with no socket opened. On, the upgrade is forwarded to the directory object,
+ * which re-checks its own switch, keeps at most its own bound of hibernatable sockets and refuses
+ * the rest with a 429; the Worker forwards that answer unchanged. Same-origin is enforced here, as
+ * `/api/events` does, because a WebSocket handshake is not covered by CORS.
+ *
+ * Every event is `{"type":"projects","version","codes"}`: `codes` are the projects whose data
+ * changed, and its absence means "the tracker changed, refetch what you show". Events are only
+ * sent by a successful tracker write; reads announce nothing. A client that reconnects has missed
+ * what arrived while it was away, so it refetches on open.
+ *
+ * Calls: one read-only call on the directory for the switch, then the upgrade request on the same
+ * object. No `owner`, and no project object.
+ */
+projectsRoutes.get("/api/projects/events", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const origin = c.req.header("Origin");
+
+  if (origin && origin !== new URL(c.req.url).origin)
+    return c.json({ error: "Cross-origin WebSocket connections are forbidden" }, 403);
+
+  if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
+    return c.json({ error: "Expected a WebSocket upgrade" }, 426);
+
+  try {
+    return await c.env.PROJECTS.getByName(DIRECTORY).fetch(
+      new Request("https://projects/events", { headers: { Upgrade: "websocket" } }),
+    );
+  } catch (cause) {
+    // An object from the build before this feed existed has no fetch handler for it: a client
+    // treats this like any failed handshake and retries on its own schedule, and no write fails.
+    console.error("projects_feed_failed", exceptionDetails(cause).message);
+
+    return c.notFound();
+  }
 });
 
 /** A created or updated project, as the directory answers it. Exported so a test pins the skew cases. */
@@ -924,6 +999,8 @@ projectsRoutes.post("/api/projects", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "projects.create");
 
+  announceProjects(c, [answer.value.project.code]);
+
   return c.json({ project: projectView(answer.value.project) }, 201);
 });
 
@@ -966,6 +1043,8 @@ projectsRoutes.patch("/api/projects/:code", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "projects.update");
 
+  announceProjects(c, [answer.value.project.code]);
+
   return c.json({ project: projectView(answer.value.project) });
 });
 
@@ -1007,6 +1086,8 @@ async function setArchived(c: Context<{ Bindings: Env }>, archive: boolean) {
   const answer = Schema.decodeUnknownOption(ProjectAnswer)(write.value);
 
   if (Option.isNone(answer)) return unreadable(c, operation);
+
+  announceProjects(c, [answer.value.project.code]);
 
   return c.json({ project: projectView(answer.value.project) });
 }
@@ -1102,6 +1183,11 @@ projectsRoutes.post("/api/projects/:code/rename", async (c) => {
 
   const renamed = answer.value.project;
 
+  // Clients may be showing the project under the code it had (the one this URL names) and will
+  // show it under the new one: name both, and do it before the sync below so a failed sync still
+  // tells them the code moved.
+  announceProjects(c, [code.toUpperCase(), renamed.code]);
+
   if (answer.value.codeRevision >= 1) {
     // An answer this build cannot use never reaches an object: a name that is not a project object
     // would read some other project's data, and a code a sync could not carry is not one.
@@ -1170,6 +1256,8 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "issues.create");
 
+  announceProjects(c, [project.value.code]);
+
   return c.json(
     { code: project.value.code, issue: issueView(answer.value.issue, project.value.code) },
     201,
@@ -1227,6 +1315,8 @@ projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "issues.update");
 
+  announceProjects(c, [project.value.code]);
+
   return c.json({
     code: project.value.code,
     issue: issueView(answer.value.issue, project.value.code),
@@ -1279,6 +1369,8 @@ projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => 
   const answer = Schema.decodeUnknownOption(CommentAnswer)(write.value);
 
   if (Option.isNone(answer)) return unreadable(c, "issues.comment");
+
+  announceProjects(c, [project.value.code]);
 
   return c.json({ code: project.value.code, comment: answer.value.comment }, 201);
 });
