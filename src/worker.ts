@@ -9,6 +9,7 @@ import type { Env } from "./env";
 export {
   Agent,
   Auth,
+  Projects,
   Sandbox,
   GitHubIngress,
   SlackIngress,

@@ -1,0 +1,347 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import { expect, it } from "vite-plus/test";
+import type { Projects } from "../src/projects";
+
+/**
+ * The projects objects (src/projects.ts), against real Durable Objects and real SQLite storage: a
+ * directory named `projects` and one object per project named `project-<CODE>`.
+ *
+ * Nothing calls the class from the Worker yet, so these tests are the only proof that its schema,
+ * its naming and its answers work; test/storage.ts resets this namespace between tests.
+ *
+ * Successful calls go through the RPC stub, as a caller will. A refusal is asserted on the object
+ * itself (`call`), because this runtime also reports every error thrown across RPC as an uncaught
+ * exception of its own, which would flood the log with errors the test already expected.
+ */
+
+const NOW = 1_700_000_000_000;
+
+const directory = () => env.PROJECTS.getByName("projects");
+
+const projectObject = (code: string) => env.PROJECTS.getByName(`project-${code}`);
+
+/** One call on the object itself: a refusal is an ordinary exception, not a transport error. */
+function call<T>(name: string, run: (instance: Projects) => T) {
+  return runInDurableObject(env.PROJECTS.getByName(name), (instance) => run(instance));
+}
+
+/** One synchronous read or write inside an object, through its own SQLite handle. */
+function inObject<T>(name: string, run: (sql: SqlStorage) => T) {
+  return runInDurableObject(env.PROJECTS.getByName(name), (_instance, state) =>
+    run(state.storage.sql),
+  );
+}
+
+function count(sql: SqlStorage, table: string) {
+  return sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).toArray()[0]?.count;
+}
+
+const ZERO_COUNTS = { needsYou: 0, inReview: 0, done: 0, epics: 0 };
+
+it("creates the schema once and survives a second initialisation", async () => {
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+
+  const schema = () =>
+    inObject("projects", (sql) => ({
+      version: sql
+        .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")
+        .toArray()[0]?.value,
+      versions: count(sql, "meta"),
+      tables: sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .toArray()
+        .map((row) => row.name)
+        .sort(),
+      projects: count(sql, "project"),
+    }));
+
+  expect(await schema()).toEqual({
+    version: "1",
+    versions: 1,
+    tables: ["member", "meta", "project", "request"],
+    projects: 0,
+  });
+
+  // Evict every object, then write: a second initialisation finds its schema in place and adds
+  // nothing to it.
+  await abortAllDurableObjects();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme work",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(await schema()).toEqual({
+    version: "1",
+    versions: 1,
+    tables: ["member", "meta", "project", "request"],
+    projects: 1,
+  });
+});
+
+it("decides each object's role from its name, and refuses a name it does not use", async () => {
+  // The directory answers directory methods.
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+
+  // A project object answers project methods.
+  await expect(projectObject("ACME").describe()).resolves.toEqual({
+    code: "ACME",
+    schemaVersion: 1,
+    counts: ZERO_COUNTS,
+  });
+
+  // A method the object's role does not serve is refused.
+  await expect(call("projects", (object) => object.describe())).rejects.toThrow(
+    /is a project method/,
+  );
+  await expect(call("project-ACME", (object) => object.listProjects())).rejects.toThrow(
+    /is a directory method/,
+  );
+  await expect(
+    call("project-ACME", (object) =>
+      object.createProject(NOW, {
+        code: "ACME",
+        title: "Acme work",
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/is a directory method/);
+
+  // Any other name is refused by every method, before storage is touched.
+  for (const name of [
+    "",
+    "nonsense",
+    "projects-ACME",
+    "project-acme",
+    "project-AB",
+    "project-ABCDEFG",
+    "project-ACME-2",
+  ]) {
+    await expect(call(name, (object) => object.listProjects())).rejects.toThrow(
+      /Expected the object name/,
+    );
+    await expect(call(name, (object) => object.describe())).rejects.toThrow(
+      /Expected the object name/,
+    );
+    await expect(
+      call(name, (object) =>
+        object.createProject(NOW, {
+          code: "ACME",
+          title: "Acme work",
+          requestId: crypto.randomUUID(),
+        }),
+      ),
+    ).rejects.toThrow(/Expected the object name/);
+  }
+});
+
+it("describes a fresh project object with zero counts", async () => {
+  await expect(projectObject("ZERO").describe()).resolves.toEqual({
+    code: "ZERO",
+    schemaVersion: 1,
+    counts: ZERO_COUNTS,
+  });
+});
+
+it("claims a code once, and answers a repeated requestId with the same answer", async () => {
+  const requestId = crypto.randomUUID();
+
+  const first = await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme work",
+    description: "The launch",
+    ownerSession: "session-1",
+    requestId,
+  });
+
+  expect(first).toEqual({
+    project: {
+      code: "ACME",
+      title: "Acme work",
+      description: "The launch",
+      ownerSession: "session-1",
+      createdAt: NOW,
+      archivedAt: null,
+    },
+  });
+
+  // The same request id returns the recorded answer, even when the input is spelled differently:
+  // a retry never creates a second project or rewrites the first.
+  await expect(
+    directory().createProject(NOW + 1, {
+      code: "acme",
+      title: "A different title",
+      requestId,
+    }),
+  ).resolves.toEqual(first);
+
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [first.project] });
+
+  expect(
+    await inObject("projects", (sql) => ({
+      projects: count(sql, "project"),
+      requests: count(sql, "request"),
+    })),
+  ).toEqual({ projects: 1, requests: 1 });
+});
+
+it("upper-cases a code and refuses one another project already holds", async () => {
+  await directory().createProject(NOW, {
+    code: "acme",
+    title: "Acme work",
+    requestId: crypto.randomUUID(),
+  });
+
+  const stored = await directory().listProjects();
+
+  expect(stored.projects.map((project) => project.code)).toEqual(["ACME"]);
+
+  for (const code of ["ACME", "acme", "AcMe"])
+    await expect(
+      call("projects", (object) =>
+        object.createProject(NOW, {
+          code,
+          title: "Another project",
+          requestId: crypto.randomUUID(),
+        }),
+      ),
+    ).rejects.toThrow(/already exists/);
+
+  // The column's own collation is case-insensitive too: even a direct write cannot add `acme`
+  // beside `ACME`.
+  await expect(
+    inObject("projects", (sql) =>
+      sql.exec("INSERT INTO project (code, title, created_at) VALUES ('acme', 'Direct', ?)", NOW),
+    ),
+  ).rejects.toThrow(/UNIQUE constraint failed/);
+
+  expect(await directory().listProjects()).toMatchObject({ projects: [{ code: "ACME" }] });
+});
+
+it("refuses codes that are not 3 to 6 letters, or are reserved", async () => {
+  for (const code of ["AB", "ABCDEFG", "AB1", "1AB", "AB C", "ACME!"])
+    await expect(
+      call("projects", (object) =>
+        object.createProject(NOW, {
+          code,
+          title: "Bad code",
+          requestId: crypto.randomUUID(),
+        }),
+      ),
+    ).rejects.toThrow(/failed: code/);
+
+  // Reserved codes are refused whatever their case, after upper-casing.
+  for (const code of ["ALL", "NEW", "API", "all", "new", "api"])
+    await expect(
+      call("projects", (object) =>
+        object.createProject(NOW, {
+          code,
+          title: "Reserved code",
+          requestId: crypto.randomUUID(),
+        }),
+      ),
+    ).rejects.toThrow(/reserved project code/);
+
+  // A refused claim leaves nothing behind: no project row and no request row.
+  await expect(directory().listProjects()).resolves.toEqual({ projects: [] });
+  expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(0);
+});
+
+it("refuses a project call that names another code", async () => {
+  // The object's name is its identity: a code passed to the call never decides which project
+  // answers, so a caller that names another project is talking to the wrong object.
+  await expect(
+    call("project-ACME", (object) => object.describe({ code: "OTHER" })),
+  ).rejects.toThrow(/answers only for its own code/);
+
+  // The same code in another case is the same project.
+  await expect(projectObject("ACME").describe({ code: "acme" })).resolves.toMatchObject({
+    code: "ACME",
+  });
+});
+
+it("ignores an unknown input field and refuses one of the wrong type", async () => {
+  const input = { code: "ACME", title: "Acme work", requestId: crypto.randomUUID() };
+
+  // SAFETY: what the RPC actually receives is a JSON body, not a typed value; an extra field is
+  // exactly what a newer caller would send, and the object must ignore it rather than refuse it.
+  const withExtra = { ...input, extra: true } as never;
+
+  await expect(directory().createProject(NOW, withExtra)).resolves.toEqual({
+    project: {
+      code: "ACME",
+      title: "Acme work",
+      description: null,
+      ownerSession: null,
+      createdAt: NOW,
+      archivedAt: null,
+    },
+  });
+
+  // SAFETY: as above — a title that is not a string is what a broken caller sends, and the schema
+  // must refuse it by field name.
+  const wrongTitle = { ...input, title: 42, requestId: crypto.randomUUID() } as never;
+
+  await expect(call("projects", (object) => object.createProject(NOW, wrongTitle))).rejects.toThrow(
+    /failed: title/,
+  );
+
+  // SAFETY: as above — a create call with no requestId at all.
+  const noRequest = { code: "ACME", title: "Acme work" } as never;
+
+  await expect(call("projects", (object) => object.createProject(NOW, noRequest))).rejects.toThrow(
+    /failed: requestId/,
+  );
+
+  // SAFETY: as above — a code that is not a string at all.
+  const wrongCode = { ...input, code: 12, requestId: crypto.randomUUID() } as never;
+
+  await expect(call("projects", (object) => object.createProject(NOW, wrongCode))).rejects.toThrow(
+    /failed: code/,
+  );
+});
+
+it("rejects an issue status the tracker does not have, and counts the three it does", async () => {
+  await projectObject("ACME").describe();
+
+  const issue = (number: number, status: string) =>
+    inObject("project-ACME", (sql) =>
+      sql.exec(
+        `INSERT INTO issue (number, title, status, author, created_at, updated_at)
+         VALUES (?, 'An issue', ?, 'someone', ?, ?)`,
+        number,
+        status,
+        NOW,
+        NOW,
+      ),
+    );
+
+  const epic = (number: number) =>
+    inObject("project-ACME", (sql) =>
+      sql.exec(
+        `INSERT INTO epic (number, title, author, created_at, updated_at)
+         VALUES (?, 'An epic', 'someone', ?, ?)`,
+        number,
+        NOW,
+        NOW,
+      ),
+    );
+
+  // The table itself is the authority on status: a fourth one is a schema change, not a value.
+  for (const status of ["blocked", "in progress", "Done", ""])
+    await expect(issue(1, status)).rejects.toThrow(/CHECK constraint failed/);
+
+  await issue(1, "needs you");
+  await issue(2, "in review");
+  await issue(3, "done");
+  await epic(4);
+  await epic(5);
+
+  await expect(projectObject("ACME").describe()).resolves.toEqual({
+    code: "ACME",
+    schemaVersion: 1,
+    counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
+  });
+});
