@@ -85,6 +85,17 @@ const FULL_READ_EVERY_MS = 5 * MINUTE;
 /** A webhook doesn't replace a wait whose next poll is already this close. */
 const NUDGE_MIN_MS = 5_000;
 
+/**
+ * How a wait on a session in an object of its own re-checks it, to recover a wake that never
+ * arrived: the first look comes sooner (so a target that has already finished costs one short
+ * nap), then one check per interval, backing off to the cap while it is still running. Each check
+ * is a stored sleep — the task holds no invocation between them — and the values are the CI wait's
+ * vocabulary (`FIRST_POLL_MS`, `PR_POLL_MS`, `UNCHANGED_POLL_MS`) at the pace a turn ends at.
+ */
+const HOMED_CHECK_FIRST_MS = 15_000;
+const HOMED_CHECK_MS = 30_000;
+const HOMED_CHECK_MAX_MS = 2 * MINUTE;
+
 /** A report older than this no longer suppresses a wake. */
 const REPORT_TTL_MS = 24 * 60 * MINUTE;
 
@@ -186,6 +197,17 @@ type SessionTarget = {
   children?: true;
   /** Watched remote children's public ids. */
   remote?: string[];
+  /**
+   * Watched sessions in an object of their own that this object did not spawn — resolved and
+   * authorised by the records `owner` keeps, through the same decision `statusFrom` makes
+   * (`SessionWatch.homed`), by public id. They are watched like `remote` ones: the target's own
+   * object names them when its turn ends, and each nap re-reads their state, so a lost wake only
+   * delays the result.
+   *
+   * Additive: a wait stored before it has `remote` (or a local id) and no `homed`, and reads as the
+   * wait it always was.
+   */
+  homed?: string[];
 };
 
 /** The watched sessions whose turns are read in this object. */
@@ -198,6 +220,7 @@ const localIds = (target: SessionTarget) => [
 const watchedIds = (target: SessionTarget) => [
   ...localIds(target).map(String),
   ...(target.remote ?? []),
+  ...(target.homed ?? []),
 ];
 
 type SessionWaitInput = {
@@ -247,6 +270,30 @@ export type SessionWatch = {
       lines: number,
       options?: { stateOnly?: boolean },
     ): Promise<RemoteStatus>;
+  };
+  /**
+   * A target in an object of its own that `reach` did not place — a session this object did not
+   * spawn — resolved and authorised by the same decision `task_status` makes (`statusFrom`,
+   * `statusInHomedObject`), so who may wait on whom is exactly who may read the target's status.
+   * Absent, such a target keeps `reach`'s refusal, as it always had.
+   *
+   * `claim` is the whole registration: it authorises, reads the target's state, and — only when
+   * that state is running — writes this waiter into the target's own storage. Nothing is stored in
+   * `owner`. `status` is the same read on its own, for the naps that recover a lost wake.
+   */
+  homed?: {
+    claim(
+      caller: ConversationId,
+      id: string,
+      deadlineAt: number,
+      options?: { stateOnly?: boolean },
+    ): Promise<{ homed: string; status: RemoteStatus } | { error: string } | undefined>;
+    status(
+      caller: ConversationId,
+      publicId: string,
+      lines: number,
+      options?: { stateOnly?: boolean },
+    ): Promise<RemoteStatus | undefined>;
   };
 };
 
@@ -1487,6 +1534,144 @@ async function remoteStates(sessions: SessionWatch | undefined, ids: readonly st
   return { busy, idle };
 }
 
+/**
+ * A homed target's state for a nap: its own object's answer through the same decision the
+ * registration made. `unknown` is a read that failed or was refused, which a nap treats as still
+ * running — the deadline then reports what happened, rather than waking for a state nobody saw.
+ */
+async function homedState(
+  sessions: SessionWatch | undefined,
+  waiter: ConversationId,
+  publicId: string,
+): Promise<RemoteStatus["state"] | "unknown"> {
+  if (sessions?.homed === undefined) return "unknown";
+
+  try {
+    return (
+      (await sessions.homed.status(waiter, publicId, 1, { stateOnly: true }))?.state ?? "unknown"
+    );
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * A homed target's full state for a wake, read the same way: the schema the registration's answer
+ * carries, or why it could not be read. The waiter is woken either way, as for a remote child.
+ */
+async function readHomed(
+  sessions: SessionWatch | undefined,
+  waiter: ConversationId,
+  publicId: string,
+): Promise<{ status?: RemoteStatus; readError?: string }> {
+  if (sessions?.homed === undefined)
+    return { readError: "this object cannot read a session that runs in its own object" };
+
+  try {
+    const status = await sessions.homed.status(waiter, publicId, 1);
+
+    return status === undefined
+      ? { readError: `\`${publicId}\` is no longer readable by this session` }
+      : { status };
+  } catch (error) {
+    return { readError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * When the next look at a homed target is due (see HOMED_CHECK_FIRST_MS): derived from the wait's
+ * own `createdAt` and the clock, so a restarted object computes the same schedule with no stored
+ * state, and a nap never goes past the deadline.
+ */
+function nextHomedCheck(input: { createdAt: number; deadlineAt: number }, now: number) {
+  let at = input.createdAt + HOMED_CHECK_FIRST_MS;
+  let interval = HOMED_CHECK_MS;
+
+  while (at <= now) {
+    at += interval;
+    interval = Math.min(interval * 2, HOMED_CHECK_MAX_MS);
+  }
+
+  return Math.min(at, input.deadlineAt);
+}
+
+/**
+ * One look at a wait that watches a session in an object of its own, with the local and remote
+ * children it also names: the deadline first (so an out-of-time wait says what the local and
+ * remote-only waits say), then every watched target's state. Undefined means nothing has ended
+ * yet, so the caller naps to the next check and comes back.
+ *
+ * A session here is read the way `awaitChildTurnEnd` reads one — nothing working under it, from the
+ * live tasks — without holding an invocation, because a task that naps cannot also be waiting on
+ * one. A homed target is read through the same decision its registration made, and only a definite
+ * "not running" wakes: a read that failed leaves it running until the next look.
+ */
+async function homedRound(
+  harness: Harness,
+  sessions: SessionWatch | undefined,
+  input: SessionWaitInput,
+  watched: {
+    waiter: ConversationId;
+    local: readonly ConversationId[];
+    remote: readonly string[];
+    homed: readonly string[];
+    children: boolean;
+  },
+  context: Context,
+  now: number,
+): Promise<{ outcome: CiWaitOutcome; headline: string; detail: string } | undefined> {
+  const { waiter, local, remote, homed, children } = watched;
+
+  if (now >= input.deadlineAt) {
+    const [first] = local;
+
+    if (first !== undefined)
+      return sessionTurnWake(harness, sessions, first, "timed_out", context, {
+        others: local.filter((other) => String(other) !== String(first)),
+        waiter,
+        children,
+      });
+
+    const child = homed[0] ?? remote[0] ?? "";
+
+    const read =
+      homed.length > 0
+        ? await readHomed(sessions, waiter, child)
+        : await readRemote(sessions, child);
+
+    return remoteTurnWake({ child, ...read, at: now }, "timed_out");
+  }
+
+  for (const id of local) {
+    const ids = (await subtreeOf(harness, id, context)).filter(
+      (session) => String(session) !== String(waiter),
+    );
+
+    if ((await harness.commit((tx) => workingIn(tx, ids), context)) !== undefined) continue;
+
+    return sessionTurnWake(harness, sessions, id, "idle", context, {
+      others: local.filter((other) => String(other) !== String(id)),
+      waiter,
+      children,
+    });
+  }
+
+  for (const id of homed) {
+    const state = await homedState(sessions, waiter, id);
+
+    if (state === "unknown" || state === "running") continue;
+
+    const read = await readHomed(sessions, waiter, id);
+
+    return remoteTurnWake(
+      { child: id, ...read, at: now },
+      read.status === undefined ? "missing" : "idle",
+    );
+  }
+
+  return undefined;
+}
+
 const TURN_OUTCOME: Record<TurnOutcome, { wake: CiWaitOutcome; describe: string }> = {
   idle: { wake: "finished", describe: "idle (turn finished)" },
   failed: { wake: "failed", describe: "failed (the run ended on an error)" },
@@ -1702,6 +1887,7 @@ function sessionTurnTask(
         const target = input.target;
         const local = localIds(target);
         const remote = target.remote ?? [];
+        const homed = target.homed ?? [];
         const children = target.children === true;
 
         // A remote child's turn ended while this wait held no invocation: its own object's facts
@@ -1712,6 +1898,31 @@ function sessionTurnTask(
 
         if (pushed !== undefined) {
           wake = remoteTurnWake(pushed, "idle");
+        } else if (homed.length > 0) {
+          // A wait that watches a session in an object of its own never holds an invocation: it
+          // naps to min(deadline, next check) and re-reads what it watches, so a wake that never
+          // arrived — an object one deploy behind, a push that failed — only delays the result.
+          // Its own object wakes it sooner when it can (the facts push, `homedTurnEnded`).
+          const round = await homedRound(
+            harness,
+            sessions(),
+            input,
+            { waiter: runtime.conversationId, local, remote, homed, children },
+            context,
+            runtime.now(),
+          );
+
+          if (round === undefined) {
+            await runtime.sleepUntil(
+              Math.min(input.deadlineAt, nextHomedCheck(input, runtime.now())),
+              { phase: "watch" },
+              context,
+            );
+
+            return;
+          }
+
+          wake = round;
         } else if (local.length === 0 && remote.length > 0) {
           // Only remote children: no turn in this object to await, so hold no invocation at all.
           // The facts push replaces this task when one ends; otherwise it resumes at the deadline.
@@ -2129,6 +2340,8 @@ export class CiWaiter {
     expected: string,
     wake: Omit<RemoteWake, "child">,
     cutoff?: number,
+    /** Which list of the wait names the target: its own children, or a session it may read. */
+    kind: "remote" | "homed" = "remote",
   ) {
     const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
 
@@ -2142,7 +2355,9 @@ export class CiWaiter {
         current === undefined ||
         isCiWait(current) ||
         String(current.taskId) !== expected ||
-        !(current.target.remote ?? []).includes(child)
+        !(kind === "homed" ? (current.target.homed ?? []) : (current.target.remote ?? [])).includes(
+          child,
+        )
       )
         return undefined;
 
@@ -2152,9 +2367,17 @@ export class CiWaiter {
 
       // The ids this wake leaves for whatever waits next: the woken one is never watched again by
       // this wait, so a second push for it can't replace the wake before it is delivered.
-      const remaining = (current.target.remote ?? []).filter((id) => id !== child);
-      const { remote: _watched, ...rest } = current.target;
-      const target: SessionTarget = remaining.length ? { ...rest, remote: remaining } : rest;
+      const remaining = (
+        kind === "homed" ? (current.target.homed ?? []) : (current.target.remote ?? [])
+      ).filter((id) => id !== child);
+
+      const { remote: _watched, homed: _homed, ...rest } = current.target;
+
+      const target: SessionTarget = { ...rest };
+
+      if (kind === "homed") {
+        if (remaining.length) target.homed = remaining;
+      } else if (remaining.length) target.remote = remaining;
 
       const input: SessionWaitInput = {
         target,
@@ -2185,7 +2408,11 @@ export class CiWaiter {
 
       delete index.waits[String(previous)];
 
-      if (remaining.length) index.waits[String(next)] = { conversationId, remote: remaining };
+      // Only remote children live in the shared index: a homed target is found through the
+      // waiter its own object registered, never through this document.
+      const stillRemote = target.remote ?? [];
+
+      if (stillRemote.length) index.waits[String(next)] = { conversationId, remote: stillRemote };
 
       return { previous, next: String(next) };
     }, BACKGROUND_CONTEXT);
@@ -2196,9 +2423,69 @@ export class CiWaiter {
     await this.harness.abortTask(replaced.previous, BACKGROUND_CONTEXT).catch(() => {});
 
     // The woken child is no longer watched by this wait; a newer wait on it keeps its own entry.
-    this.forgetRemoteWaiter(child, conversationId, expected);
+    if (kind === "remote") this.forgetRemoteWaiter(child, conversationId, expected);
 
     return replaced;
+  }
+
+  /**
+   * A session this object waits on, in an object of its own, stopped running: its facts push named
+   * this waiter, and `owner` relayed it here (`waitedTurnEnded` in agent.ts, or this object's own
+   * `owner` when it hosts the wait). The wait is replaced with the wake in one commit against the
+   * waiter's own conversation, so a wait that already finished or was replaced is never resurrected.
+   *
+   * `status` is the state the target's own object answered, read once for every waiter by `owner`;
+   * without it (an `owner` that relays no state) this object reads it itself, through the same
+   * decision the registration made. `cutoff` is the instant the stop was stored at: a wait
+   * registered after it is a later turn's, and a replay of the stop leaves it watching.
+   *
+   * No index and no in-memory mirror is involved: the waiter is named by the target, not found by a
+   * lookup, so this costs one read of the waiter's own wait document and the commit that replaces it.
+   */
+  async homedTurnEnded(input: {
+    child: string;
+    waiter: ConversationId;
+    status?: RemoteStatus;
+    readError?: string;
+    cutoff?: number;
+  }): Promise<boolean> {
+    const waits = await this.harness.snapshot(CiWaits, input.waiter, BACKGROUND_CONTEXT);
+    const current = waits?.current;
+
+    // Nothing waits here, or this wait watches something else now: the wake is not owed.
+    if (
+      current === undefined ||
+      isCiWait(current) ||
+      !(current.target.homed ?? []).includes(input.child)
+    )
+      return false;
+
+    let status = input.status;
+    let readError = input.readError;
+
+    if (status === undefined && readError === undefined) {
+      const read = await readHomed(this.sessions?.(), input.waiter, input.child);
+
+      status = read.status;
+      readError = read.readError;
+    }
+
+    const wake: Omit<RemoteWake, "child"> = {
+      ...(status !== undefined && { status }),
+      ...(readError !== undefined && { readError }),
+      at: this.now(),
+    };
+
+    const replaced = await this.replaceWithWake(
+      input.waiter,
+      input.child,
+      String(current.taskId),
+      wake,
+      input.cutoff,
+      "homed",
+    );
+
+    return replaced !== undefined && replaced !== "later";
   }
 
   private target(input: WaitForInput): { target: CiTarget } | { error: string } {
@@ -2276,10 +2563,40 @@ export class CiWaiter {
     // named starts from the remote children the registry just listed.
     const remotes: string[] = named.length ? [] : [...spawned.remote];
 
+    const now = this.now();
+    const minutes = input.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES;
+    const deadlineAt = now + minutes * MINUTE;
+
+    /**
+     * The sessions named that run in an object of their own and this object did not spawn. Each is
+     * resolved and authorised by `owner`'s own records, through the same decision `task_status`
+     * makes (`statusFrom`), and registered as a waiter there when it is running — so an idle one
+     * costs no write, and an unauthorised one is refused in `task_status`'s words. The status the
+     * registration answered is the read this needs: there is no second one.
+     */
+    const homed: { id: string; status: RemoteStatus }[] = [];
+
     for (const id of named) {
       const reached = await sessions.reach(conversationId, id, context);
 
-      if ("error" in reached) return { error: reached.error };
+      if ("error" in reached) {
+        const claimed = await sessions.homed?.claim(conversationId, id, deadlineAt, {
+          stateOnly: true,
+        });
+
+        // Nothing `owner`'s records place: `reach`'s refusal, which is what this id always got.
+        if (claimed === undefined) return { error: reached.error };
+
+        if ("error" in claimed) return { error: claimed.error };
+
+        if (String(claimed.homed) === String(conversationId))
+          return { error: "A session can't wait for its own turn to end" };
+
+        if (!homed.some((watched) => watched.id === claimed.homed))
+          homed.push({ id: claimed.homed, status: claimed.status });
+
+        continue;
+      }
 
       if ("remote" in reached) {
         if (sessions.remote === undefined)
@@ -2302,8 +2619,6 @@ export class CiWaiter {
         targets.push(reached.target);
     }
 
-    const now = this.now();
-    const minutes = input.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES;
     const conversation = await this.harness.conversation(conversationId, context);
 
     if (!conversation) return { error: "Session not found" };
@@ -2394,15 +2709,44 @@ export class CiWaiter {
 
     if (several) for (const id of targets) if (!busy.includes(id)) idleTargets.push(String(id));
 
+    // The sessions in objects of their own the registration saw: a running one is watched like a
+    // remote child, and one that has already ended is named as idle (or, for the one explicit
+    // session_id, read once more in full and woken at once, as an idle session here is).
+    const homedBusy: string[] = [];
+    const idleHomed: string[] = [];
+
+    for (const watched of homed) {
+      if (several) {
+        if (watched.status.state === "running") homedBusy.push(watched.id);
+        else idleHomed.push(watched.id);
+
+        continue;
+      }
+
+      const read = await readHomed(sessions, conversationId, watched.id);
+
+      immediate = {
+        child: watched.id,
+        ...(read.status !== undefined && { status: read.status }),
+        ...(read.readError !== undefined && { readError: read.readError }),
+        at: now,
+      };
+    }
+
     // The idle ones by id, newest last, at most IDLE_NAMED of them, and how many there are.
-    const idle: string[] = [...idleChildren.map(String), ...idleTargets, ...idleRemote];
+    const idle: string[] = [
+      ...idleChildren.map(String),
+      ...idleTargets,
+      ...idleRemote,
+      ...idleHomed,
+    ];
 
     const idleShown = {
       idle: implicit ? idle.slice(-IDLE_NAMED) : idle,
       ...(implicit && idle.length > IDLE_NAMED && { idleCount: idle.length }),
     };
 
-    if (several && !busy.length && !remoteBusy.length)
+    if (several && !busy.length && !remoteBusy.length && !homedBusy.length)
       return {
         waiting_on: "nothing",
         now: "no wait registered: none of these sessions is running, so there is nothing to wake you for",
@@ -2412,7 +2756,7 @@ export class CiWaiter {
 
     const watched = several ? busy : targets;
 
-    if (!watched.length && !remoteBusy.length && immediate === undefined)
+    if (!watched.length && !remoteBusy.length && !homedBusy.length && immediate === undefined)
       return { error: "No session to wait for" };
 
     const [target, ...others] = watched;
@@ -2423,6 +2767,7 @@ export class CiWaiter {
       ...(others.length && { others }),
       ...(implicit && { children: true as const }),
       ...(remoteBusy.length && { remote: remoteBusy }),
+      ...(homedBusy.length && { homed: homedBusy }),
     };
 
     const subtree = implicit ? [] : (await Promise.all(watched.map(subtreeOfTarget))).flat();
@@ -2472,9 +2817,9 @@ export class CiWaiter {
         return {
           previous,
           taskId,
-          // A remote child still running (or one that could not be read) is something the wait is
-          // waiting on, even when no local session here is working.
-          working: working || (remoteBusy.length > 0 && immediate === undefined),
+          // A remote child or a homed target still running (or one that could not be read) is
+          // something the wait is waiting on, even when no local session here is working.
+          working: working || remoteBusy.length > 0 || homedBusy.length > 0,
         };
       }, context);
     } catch (error) {
@@ -2516,6 +2861,7 @@ export class CiWaiter {
     const named_ = [
       ...watched.map(String),
       ...remoteBusy,
+      ...homedBusy,
       ...(immediate === undefined ? [] : [immediate.child]),
     ];
 

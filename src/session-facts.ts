@@ -97,6 +97,16 @@ export type SessionFacts = {
   wakeAt?: number;
   wakeConversations?: readonly string[];
   /**
+   * Sent by the session object on a push that says the session stopped running, never stored by
+   * `owner`: the sessions waiting for this one's turn to end, as its own object's `waiters` key
+   * names them (session-waiters.ts). `owner` forwards a wake to each of them and keeps nothing —
+   * the list is the target's own registration, not a record of `owner`'s — and the target clears
+   * exactly the ids it sent once the push is confirmed (`woke: true`). Absent when nothing waits,
+   * and from an object that predates the field (or of an `owner` that drops it): the waiter's own
+   * re-check then completes the wait, a nap later.
+   */
+  waiters?: readonly string[];
+  /**
    * What its object's build had already seen when it pushed: its max(`attentionSeenAt`,
    * `promptedAt`) (session-list.ts), one number in the value `save` writes, so the push costs no
    * storage operation for it. `owner` uses it to decide whether a `pr_ready` badge is due on the
