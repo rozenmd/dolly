@@ -4057,6 +4057,12 @@ export class Agent extends DurableObject<Env> {
   ) {
     if (parsed === undefined) return;
 
+    // One read first, so a repeated stopped push for a run that is already settled commits nothing:
+    // every push after the end carries the same outcome, and only the first may write it.
+    const state = await this.automationState(automationId);
+
+    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running")) return;
+
     const text = (value: string | undefined) =>
       value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
 
@@ -15425,6 +15431,7 @@ export class Agent extends DurableObject<Env> {
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
       start: (request) => this.startAutomationRun(request),
       marker: (automationId, runKey) => this.runMarker(automationId, runKey),
+      abandon: (automationId, runKey) => this.abandonRunMarker(automationId, runKey),
       live: (publicId) => this.objectRunLive(publicId),
     };
   }
@@ -15439,6 +15446,14 @@ export class Agent extends DurableObject<Env> {
       // A retired document (`Automations.remove`) is not readable any more, which is exactly "gone".
       return undefined;
     }
+  }
+
+  /**
+   * Drop a run's open marker: its row was settled failed, so the repair must not finish (or publish)
+   * the session its creation was making. One delete of a key that is usually already gone.
+   */
+  private async abandonRunMarker(automationId: string, runKey: string) {
+    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
   }
 
   /** The public id a run's open marker names, or undefined when its creation minted none yet. */
@@ -15520,6 +15535,11 @@ export class Agent extends DurableObject<Env> {
     const run = state.runs.find((entry) => entry.key === runKey);
 
     if (run === undefined) return { error: "This run is no longer recorded" };
+
+    // A run whose row is settled is finished: a creation (or a repair) that ran after it was settled
+    // would begin and publish a session for a run that already has an outcome, and `owner` would
+    // never settle it again. The marker is dropped by whoever settled it.
+    if (run.status !== "running") return { error: "This run is no longer running" };
 
     // Nothing stores a webhook body, so a run of one whose begin never happened cannot be finished:
     // its sender was never acknowledged, and its own retry starts the run it asked for.
