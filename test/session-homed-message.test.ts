@@ -396,6 +396,105 @@ it("refuses an id whose home names another object", async () => {
   ).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
 }, 60_000);
 
+/** A refusal's storage cost: the two existing miss reads, then the one batched read, and no write. */
+const REFUSED_TARGET = { get: 3, put: 0, list: 0, delete: 0 };
+
+it("refuses a target another session spawned in its own object, and writes nothing", async () => {
+  const sender = await webSessionInOwner();
+  const target = mintObjectSessionId();
+
+  // `owner`'s records for a worker another session spawned: a home, a parent that is not the sender,
+  // and (defence in depth) a web origin a later creation path could also write.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      "homes:any": true,
+      [homeKey(target)]: sessionObjectNameOf(target),
+      [`child-parent:${target}`]: mintObjectSessionId(),
+      [sessionOriginKey(target)]: { kind: "web", at: Date.now() },
+    }),
+  );
+
+  // The instance reads the durable flag it has not seen yet, so the refusal below is the record
+  // check rather than the in-memory gate.
+  await owner().hasHomes();
+
+  const spies = await countStorage();
+  const message = "Another session's worker";
+
+  const sent = await send(sender.conversation, {
+    id: target,
+    message,
+    deliveryId: "tool:spawned-elsewhere",
+  });
+
+  const total = counted(spies);
+
+  // Main's own words for a name `reach` cannot place: a spawned child in its own object is its
+  // parent's to reach, not any web session's, and nothing is delivered or written.
+  expect(sent).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
+  expect(total).toEqual(REFUSED_TARGET);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+}, 60_000);
+
+it("refuses a target whose home has no origin record, and writes nothing", async () => {
+  const sender = await webSessionInOwner();
+  const target = mintObjectSessionId();
+
+  // A home that names its own object and no origin record: `owner` cannot say how it came to be
+  // (a create that died before the put would leave no home at all), so it is not a session this
+  // rung may reach.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({ "homes:any": true, [homeKey(target)]: sessionObjectNameOf(target) }),
+  );
+
+  await owner().hasHomes();
+
+  const spies = await countStorage();
+  const message = "No origin record";
+
+  expect(
+    await send(sender.conversation, { id: target, message, deliveryId: "tool:no-origin" }),
+  ).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
+
+  expect(counted(spies)).toEqual(REFUSED_TARGET);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+}, 60_000);
+
+it("lets a spawned worker owner reads as web-started reach it, as it reaches a session here", async () => {
+  const parent = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  // A worker here, not in an object of its own: its root is the web session that spawned it, so
+  // `owner`'s existing rule already lets it reach any session, and the rung rides on that rule
+  // unchanged — it neither widens nor narrows what a worker could do to a session hosted here.
+  await owner().setSessionObjects(false);
+
+  const spawned = await owner().spawnChild(parent.publicId, {
+    content: "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  // SAFETY: a locally spawned child is named by its conversation id in `owner`, which is what
+  // `Coordination.spawn` answers as the task id.
+  const worker = Number(spawned.id) as ConversationId;
+
+  expect(await runInDurableObject(owner(), (agent) => startedFromWeb(agent, worker))).toBe(true);
+
+  const message = "From a spawned worker";
+
+  expect(await send(worker, { id: target, message, deliveryId: "tool:worker" })).toMatchObject({
+    ok: true,
+    status: "sent",
+  });
+
+  const transcript = await transcriptOf(sessionObjectNameOf(target), target);
+
+  expect(transcript).toContain(`[Message from session ${String(worker)}]`);
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(1);
+}, 60_000);
+
 it("adds no storage operation and reads no sender state when nothing is homed", async () => {
   const sender = await webSessionInOwner();
 
@@ -543,6 +642,25 @@ it("refuses a handoff to a web session whose model cannot run", async () => {
   expect(
     await send(sender.conversation, { id: target, message, deliveryId: "tool:no-model" }),
   ).toEqual({ ok: false, error: "Connect ChatGPT first" });
+
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+}, 60_000);
+
+it("answers the generic refusal when the model preflight itself cannot read", async () => {
+  const sender = await webSessionInOwner();
+  const target = await webSessionInObject();
+  const message = "Unknown availability";
+
+  // The account's subscriptions cannot be read (`ownerConnected` is what a session object borrows):
+  // the preflight cannot say the target can run, so the sender is told the generic refusal rather
+  // than the raw operation message, and nothing is submitted.
+  vi.spyOn(Agent.prototype, "ownerConnected").mockImplementationOnce(async () => {
+    throw new Error("storage unavailable");
+  });
+
+  expect(
+    await send(sender.conversation, { id: target, message, deliveryId: "tool:unknown-model" }),
+  ).toEqual({ ok: false, error: `\`${target}\` did not take the message.` });
 
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
 }, 60_000);

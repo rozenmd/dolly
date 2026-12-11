@@ -256,6 +256,16 @@ const REMOTE_STATES: Record<RemoteStatus["state"], "running" | "done" | "error">
 const REMOTE_DELIVERY_RECEIPT =
   "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.";
 
+/**
+ * The refusal a sender is told when the object hosting the target did not take the message: one
+ * answer this build does not know, or a preflight that could not say. It names the target and no
+ * other object, so a reader learns nothing about which side refused, and no raw operation message
+ * ever stands in for a refusal.
+ */
+export function messageNotTaken(id: string) {
+  return `\`${id}\` did not take the message.`;
+}
+
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
   version: 1,
@@ -1285,7 +1295,7 @@ export class Coordination {
       error:
         Schema.is(Schema.String)(answered.error) && answered.error.length > 0
           ? answered.error
-          : `\`${input.id}\` did not take the message.`,
+          : messageNotTaken(input.id),
     };
   }
 

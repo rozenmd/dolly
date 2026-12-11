@@ -46,6 +46,7 @@ import {
   Coordination,
   indexSession,
   isWorking,
+  messageNotTaken,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
   SessionIndex,
@@ -5973,6 +5974,28 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Why this session cannot take a message from another session now, or undefined when it can.
+   *
+   * The local message path's own preflight (`Coordination.send`'s `modelUnavailable`): the model the
+   * conversation is on, against the account's connected providers. A read that fails is not a yes —
+   * and its raw operation message is not the sender's answer either — so the sender is told the same
+   * generic refusal a delivery this object cannot take answers (`messageNotTaken`).
+   */
+  private async deliverableModel(conversation: StreamConversation, publicId: string) {
+    try {
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+
+      const agent = await conversation.agent(BACKGROUND_CONTEXT);
+
+      const model = agent.model?.modelId;
+
+      return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
+    } catch {
+      return messageNotTaken(publicId);
+    }
+  }
+
+  /**
    * Deliver a message to this session's adopted conversation from `owner` (a parent's follow-up,
    * or a report). Idempotent on `requestId`: the library admits one input per request id, so a
    * retried delivery doesn't start a second turn.
@@ -6043,16 +6066,9 @@ export class Agent extends DurableObject<Env> {
         // dies. Not `messageStart`: a message from another session does not switch this session onto
         // its fallback, exactly as `send_to_session` to a session here does not.
         if (adopted.kind === "web" && adopted.parentPublicId === undefined) {
-          const { connected, goModels } = yield* this.modelAccess;
-
-          const agent = yield* attempt("session.deliver.model", () =>
-            conversation.agent(BACKGROUND_CONTEXT),
+          const unavailable = yield* Effect.promise(() =>
+            this.deliverableModel(conversation, adopted.publicId),
           );
-
-          const model = agent.model?.modelId;
-
-          const unavailable =
-            model === undefined ? undefined : modelUnavailable(model, connected, goModels);
 
           if (unavailable) return { ok: false as const, error: unavailable };
         }
