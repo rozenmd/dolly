@@ -7310,11 +7310,13 @@ export class Agent extends DurableObject<Env> {
    * this object hosts. Nothing wider: not a grandparent, a sibling or a stranger.
    *
    * Asked only when the caller's object has no `pr-owner:` record to decide locally, so an opener
-   * and every session `owner` hosts pay nothing for it. The caller is the asking object's adopted
-   * public id (`this.callerName()`), never tool input; `repository` and `number` are looked up and
-   * never trusted. Fails closed: an id that is not a public id, no claim, a claim naming a
-   * conversation here, a different parent, or a `home:` record that does not name the caller's own
-   * object all answer false, which is today's `not_pull_owner`.
+   * and every session `owner` hosts pay nothing for it. RPC carries no caller identity, so the
+   * call is unauthenticated by construction: its safety rests on every call site passing the
+   * asking object's own adopted public id (`this.adopted?.publicId`), which the identity inventory
+   * and its static check enforce. `repository` and `number` are looked up and never trusted. Fails
+   * closed: an id that is not a public id, no claim, a claim naming a conversation here, a
+   * different parent, or a `home:` record that does not name the caller's own object all answer
+   * false, which is today's `not_pull_owner`.
    */
   async ownerPullAuthority(publicId: string, repository: string, number: number): Promise<boolean> {
     this.ownerOnly();
