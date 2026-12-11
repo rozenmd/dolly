@@ -17,6 +17,7 @@ import { parseCiWaitMessage, type CiWaitOutcome } from "../../../src/ci-wait-mes
 import { parseSessionMessage, type SessionMessage } from "../../../src/child-report-message";
 import { slackMessageBody } from "../../../src/slack-message";
 import { stepDetail } from "../../../src/tool-activity";
+import { compactionSummary } from "../../../src/compaction-summary";
 import { ASK_OWNER_TOOL_NAME } from "../../../src/attention";
 import { interrupts, stripInterruptNote } from "../../../src/interrupt-message";
 
@@ -192,6 +193,11 @@ export type TurnItem =
 
 export type Turn = {
   id: string;
+  /**
+   * A compaction summary at its place in the transcript: a notice, not the owner's message. Nobody
+   * typed it, so it is no prompt, no rail mark and nothing to send again.
+   */
+  compaction?: { id: string; text: string; at?: number };
   prompt?: {
     text: string;
     at?: number;
@@ -581,8 +587,21 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         text: notice.text,
       });
 
-    for (const [index, message] of (entry.model ?? []).entries())
-      add(message, `${entry.id}-${index}`);
+    // The same predicate the turn index uses: an odd entry stays the owner's message in both.
+    const summary = compactionSummary(entry);
+
+    if (summary) {
+      const compaction: NonNullable<Turn["compaction"]> = {
+        id: String(entry.id),
+        text: summary.text,
+      };
+
+      if (summary.at !== undefined) compaction.at = summary.at;
+
+      turns.push({ id: `${entry.id}-0`, compaction, items: [], steps: 0, running: false });
+    } else
+      for (const [index, message] of (entry.model ?? []).entries())
+        add(message, `${entry.id}-${index}`);
     const turn = turns.at(-1);
 
     // A Slack message to the chief: labelled with its sender and place, shown without its header.

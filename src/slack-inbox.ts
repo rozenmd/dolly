@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import type { ChiefRecord } from "./chief";
 import { exceptionDetails } from "./diagnostics";
 import { attempt, OperationError } from "./operations";
 import {
@@ -806,14 +807,38 @@ export const slackThreadKey = (channel: string, threadTs: string) => `${channel}
  * Durably admit one Slack message to the chief before acknowledging Slack: a delivery task in the
  * chief's conversation, recorded once per Slack message so Slack's retries are not admitted again.
  * A carry that has gone quiet on the way is dropped here, and its messages lose their :eyes:.
+ *
+ * The chief's record is what names that conversation (chief.ts), so a record without one — the
+ * shape a chief hosted in an object of its own will be recorded as — refuses here, typed and
+ * logged, before any task is created: `undefined` never reaches `createTask` as a conversation id.
+ * The caller answers Slack an error for it (`handleSlackEvent`'s failed intake), so Slack retries
+ * the message rather than the message being lost.
  */
 export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
   harness: Harness,
   delivery: ReturnType<typeof slackDelivery>,
   reply: ReturnType<typeof slackChiefReply>,
-  chief: ConversationId,
+  chief: ChiefRecord,
   event: SlackDelivery,
 ) {
+  const conversation = chief.conversation;
+
+  if (conversation === undefined) {
+    yield* Effect.logError({
+      event: "slack_chief_unreachable",
+      reason: "chief-record-without-conversation",
+      session: chief.session,
+    });
+
+    return yield* Effect.fail(
+      new OperationError({
+        operation: "slack.intake",
+        message: `The chief of staff's record names no conversation, so a Slack message cannot be delivered to it: ${chief.session}`,
+        details: { reason: "chief-record-without-conversation" },
+      }),
+    );
+  }
+
   return yield* attempt("slack.intake", () =>
     harness.commit(async (tx) => {
       const state = await tx.doc(SlackChiefThreads);
@@ -833,11 +858,11 @@ export const admitSlackToChief = Effect.fn("Slack.admitToChief")(function* (
             source: "none",
             messages: carried.messages,
           },
-          { conversationId: chief, ownership: { kind: "conversation" }, background: true },
+          { conversationId: conversation, ownership: { kind: "conversation" }, background: true },
         );
 
       const taskId = await tx.createTask(delivery, event, {
-        conversationId: chief,
+        conversationId: conversation,
         ownership: { kind: "conversation" },
         background: true,
       });

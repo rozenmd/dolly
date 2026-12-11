@@ -93,6 +93,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   // The general form of the read above: any target `owner`'s records say the caller may read, not
   // only a child of its own (statusFrom in agent.ts).
   { rpc: "statusFrom", caller: { at: "argument", index: 0 } },
+  // The same decision, for a wait: the caller is the waiter the registration is written for
+  // (waitFrom in agent.ts).
+  { rpc: "waitFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
@@ -259,6 +262,21 @@ it("names its own id, never another session's, on every call its tools make to o
     await agent["ciWaiter"].waitFor(
       adopted.conversation,
       { kind: "session_turn", session_id: childId, timeout_minutes: 5 },
+      BACKGROUND_CONTEXT,
+    );
+  });
+
+  // The wait's other resolve path: a session in an object of its own that A did not spawn, which
+  // `reach` cannot place and `owner` decides through the same records (waitFrom). A is web-rooted
+  // and B has already gone quiet, so the wait answers at once and registers nothing.
+  await runInDurableObject(home(aId), async (agent: Agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("A adopted no session");
+
+    await agent["ciWaiter"].waitFor(
+      adopted.conversation,
+      { kind: "session_turn", session_id: bId, timeout_minutes: 5 },
       BACKGROUND_CONTEXT,
     );
   });
@@ -504,6 +522,7 @@ function watch() {
     remoteChildStatus: vi.spyOn(Agent.prototype, "remoteChildStatus"),
     remoteChildStop: vi.spyOn(Agent.prototype, "remoteChildStop"),
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
+    waitFrom: vi.spyOn(Agent.prototype, "waitFrom"),
   };
 
   const childReport = vi.spyOn(Agent.prototype, "childReport");

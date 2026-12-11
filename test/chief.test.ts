@@ -3,10 +3,16 @@ import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudfl
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
-import { CHIEF_KEY, CHIEF_NAME_KEY, type ChiefRecord } from "../src/chief";
+import {
+  CHIEF_KEY,
+  CHIEF_NAME_KEY,
+  isChiefConversation,
+  isChiefSession,
+  type ChiefRecord,
+} from "../src/chief";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { headers, signIn } from "./session";
-import { mockFetch } from "./titles";
+import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -574,6 +580,22 @@ it("starts a workspace for each session the chief spawns, unlike other sessions'
   });
 
   expect(refused.status).toBe(409);
+
+  // The chief's delegation names a workspace of its own because the record says it is the chief's
+  // child (workspaceSource); a chief recorded without a conversation (chief.ts) is no child's
+  // chief, so the same join answers as another session's child's does.
+  await runInDurableObject(owner(), async (_, state) => {
+    const current = await state.storage.get<ChiefRecord>(CHIEF_KEY);
+    await state.storage.put(CHIEF_KEY, { session: current!.session } satisfies ChiefRecord);
+  });
+
+  const orphaned = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ workspaceId: byId.get(delegated)?.workspaceId }),
+  });
+
+  expect(orphaned.status).toBe(409);
 }, 30_000);
 
 it("starts an orchestrator that is listed as one and briefed to delegate its area", async () => {
@@ -752,4 +774,195 @@ it("offers the chief, an orchestrator and an ordinary session a spawn_task with 
       ["branch", "isolatedWorktree", "mode", "prompt", "repo"],
     ]);
   }
+});
+
+/**
+ * The chief's record with its conversation dropped: the shape a later step writes for a chief that
+ * lives in a session object of its own (`ChiefRecord` in chief.ts). Nothing writes it yet, so the
+ * key is seeded directly — as test/session-objects-setting.test.ts seeds a stored setting — and the
+ * record it replaced is returned, for the id and conversation the readers are asked about.
+ */
+async function forgetChiefConversation() {
+  return runInDurableObject(owner(), async (_, state) => {
+    const stored = await state.storage.get<ChiefRecord>(CHIEF_KEY);
+    await state.storage.put(CHIEF_KEY, { session: stored!.session } satisfies ChiefRecord);
+
+    return stored!;
+  });
+}
+
+/** The chief's stored session metadata, by the conversation its record names. */
+async function chiefMetadata(publicId: string) {
+  return runInDurableObject(owner(), async (_, state) => {
+    const conversation = await state.storage.get<ConversationId>(`session:${publicId}`);
+
+    return state.storage.get<{ title?: string; autoTitled?: boolean }>(
+      sessionMetadataKey(conversation!),
+    );
+  });
+}
+
+/** Wait for a faked model request carrying `text`, and return it. */
+async function requestWith(bodies: readonly string[], text: string) {
+  await expect
+    .poll(() => bodies.some((body) => body.includes(text)), { timeout: 15_000 })
+    .toBe(true);
+
+  return bodies.find((body) => body.includes(text)) ?? "";
+}
+
+it("treats a chief recorded without a conversation as no conversation's chief", async () => {
+  const [chief] = chiefOf(await list());
+
+  const isChief = (conversation: ConversationId) =>
+    runInDurableObject(owner(), (agent) => agent["isChief"](conversation));
+
+  const before = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<ChiefRecord>(CHIEF_KEY),
+  );
+
+  // The Slack origin and relay checks ask isChief, and a Slack turn can no longer be reached with a
+  // conversation-less record (the intake refuses first, test/slack-chief.test.ts), so the reader
+  // they ask is asked here, before and after the record loses its conversation.
+  expect(await isChief(before!.conversation!)).toBe(true);
+
+  const record = await forgetChiefConversation();
+
+  expect(record.conversation).toBeDefined();
+  expect(record.conversation).toBe(before?.conversation);
+  expect(await isChief(record.conversation!)).toBe(false);
+
+  // The session-keyed readers still find it: one row, marked as the chief and titled by its name,
+  // and the record left exactly as seeded — nothing re-created a chief beside it or rewrote one.
+  const sessions = await list();
+
+  expect(chiefOf(sessions).map((session) => [session.id, session.title])).toEqual([
+    [chief!.id, "Dolly"],
+  ]);
+  expect(
+    await runInDurableObject(owner(), (_, state) => state.storage.get<ChiefRecord>(CHIEF_KEY)),
+  ).toEqual({ session: record.session });
+
+  // The briefing is no conversation's any more (chief.ts), and the turn still runs: the prompt
+  // section answers "not the chief" rather than throwing, and nothing else skips the session.
+  const bodies = mockModel();
+
+  await send(chief!.id, "Who is working on what?");
+  await expect.poll(() => bodies.length).toBeGreaterThanOrEqual(1);
+  expect(bodies[0]).not.toContain("chief of staff");
+
+  // autoTitle skips the chief; with no conversation to be the chief of, it titles the session like
+  // any other, in the one cheap model call a chief never makes (test/titles.ts answers it, so it
+  // never reaches the request bodies above).
+  await expect
+    .poll(() => chiefMetadata(chief!.id), { timeout: 15_000 })
+    .toMatchObject({
+      autoTitled: true,
+      title: TEST_TITLE,
+    });
+}, 30_000);
+
+it("lets a chief recorded without a conversation be retitled and archived", async () => {
+  const [chief] = chiefOf(await list());
+  await forgetChiefConversation();
+
+  // nameSession refuses the chief, because the sidebar shows its configured name; with no
+  // conversation it saves the exact title like any other session, and the tool says so.
+  const bodies = mockModel([() => toolCall("retitle_session", { title: "Desk" })]);
+
+  await send(chief!.id, "Call yourself something else");
+  const answered = await requestWith(bodies, "Desk");
+
+  expect(answered).not.toBe("");
+  expect(answered).not.toContain("always titled by its name");
+
+  // The archive refusal is conversation-keyed too: the session archives instead of 409ing, and the
+  // record is still the one it was seeded with.
+  expect((await archive(chief!.id, true)).status).toBe(200);
+  expect((await list()).find((session) => session.id === chief!.id)?.archived).toBe(true);
+}, 30_000);
+
+it("keeps ask_owner for the chief's children only while its record names a conversation", async () => {
+  const [chief] = chiefOf(await list());
+
+  const spawn = async (content: string) => {
+    const response = await SELF.fetch(`https://worker/api/sessions/${chief!.id}/children`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+    });
+
+    expect(response.status).toBe(202);
+
+    return (await response.json<{ id: string }>()).id;
+  };
+
+  const ask = async (child: string, content: string) => {
+    const sent = await SELF.fetch(
+      `https://worker/api/sessions/${chief!.id}/children/${child}/messages`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+      },
+    );
+
+    expect(sent.status).toBe(202);
+  };
+
+  // The spawn rule (childrenAskOwner): a chief's delegation keeps ask_owner, so it can flag the
+  // owner, and a spawned worker's decisions otherwise go to its parent.
+  const offered = mockModel();
+
+  const first = await spawn("First task");
+  const child = await requestWith(offered, "First task");
+
+  expect(child).toContain('"ask_owner"');
+
+  // The runtime rule (askOwner) agrees: the question is the owner's, so it is accepted.
+  const allowed = mockModel([() => toolCall("ask_owner", { question: "Which one?" })]);
+
+  await ask(first, "Ask the owner");
+  expect(await requestWith(allowed, "End your turn now with the question in your reply")).not.toBe(
+    "",
+  );
+
+  // With the conversation gone from the record, neither answers for the chief any more: the same
+  // session's question is refused with the spawned-session rule, and a new delegation is spawned
+  // without the tool at all.
+  await forgetChiefConversation();
+
+  const refused = mockModel([() => toolCall("ask_owner", { question: "Which one?" })]);
+
+  await ask(first, "Ask the owner again");
+  expect(await requestWith(refused, "This is a spawned session")).not.toBe("");
+
+  const after = mockModel();
+
+  await spawn("Second task");
+  expect(await requestWith(after, "Second task")).not.toContain('"ask_owner"');
+}, 60_000);
+
+it("never answers yes for a malformed chief record, or an id that is not one", () => {
+  // The record is read from storage as a `ChiefRecord` whatever it holds, so both helpers must
+  // answer no for an id that is absent — an unguarded `undefined === undefined` would say yes — and
+  // for a `session` that is not a string at all.
+  // SAFETY: these are the shapes a malformed stored record can hold, read as the record is read
+  // from storage; the helpers are what must survive them, which is what this test asks.
+  const noSession = JSON.parse('{"conversation":7}') as ChiefRecord;
+  // SAFETY: as above: a stored `session` of the wrong type, which no writer here produces.
+  const stringSession = JSON.parse('{"session":42}') as ChiefRecord;
+
+  expect(isChiefSession({ session: "abc" }, "abc")).toBe(true);
+  expect(isChiefSession({ session: "abc" }, "abd")).toBe(false);
+  expect(isChiefSession({ session: "abc" }, undefined)).toBe(false);
+  expect(isChiefSession(noSession, undefined)).toBe(false);
+  expect(isChiefSession(stringSession, "42")).toBe(false);
+  expect(isChiefSession(undefined, undefined)).toBe(false);
+
+  // The conversation-keyed helper answers the same way about the same records.
+  expect(isChiefConversation(noSession, 7)).toBe(true);
+  expect(isChiefConversation(noSession, undefined)).toBe(false);
+  expect(isChiefConversation(stringSession, 42)).toBe(false);
+  expect(isChiefConversation(undefined, undefined)).toBe(false);
 });

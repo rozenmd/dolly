@@ -65,15 +65,16 @@ const StoredKindSwitch = Schema.optional(Schema.Unknown);
 const PutKindSwitch = Schema.optional(Schema.Boolean);
 
 /**
- * The value `settings:session-objects` stores. `web`, `orchestrator` and `automation` are the
- * per-kind switches (`SessionObjectSwitchKind`): independent of `enabled`, which stays the worker
- * switch.
+ * The value `settings:session-objects` stores. `web`, `orchestrator`, `chief` and `automation` are
+ * the per-kind switches (`SessionObjectSwitchKind`): independent of `enabled`, which stays the
+ * worker switch.
  */
 const StoredSessionObjectsSetting = Schema.Struct({
   enabled: Schema.Boolean,
   parents: Parents,
   web: StoredKindSwitch,
   orchestrator: StoredKindSwitch,
+  chief: StoredKindSwitch,
   automation: StoredKindSwitch,
 });
 
@@ -86,6 +87,7 @@ export const SessionObjectsSettingBody = Schema.Struct({
   parents: Parents,
   web: PutKindSwitch,
   orchestrator: PutKindSwitch,
+  chief: PutKindSwitch,
   automation: PutKindSwitch,
 });
 
@@ -103,12 +105,13 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 /**
  * A switch on the setting, one per kind of session it can send to its own object besides a spawned
  * worker: `web` is a session the owner starts from the web app that is not an orchestrator,
- * `orchestrator` is a session started as an orchestrator, and `automation` is a run of an
- * automation (automations.ts). Each is a separate switch, off unless stored as true. Deliberately
- * not `SessionObjectKind`, which `agent.ts` uses for the directory record's object-hosted kind:
- * that is what a session is, this is a switch about what to create.
+ * `orchestrator` is a session started as an orchestrator, `chief` is the chief of staff, whose
+ * record then names its session alone (chief.ts), and `automation` is a run of an automation
+ * (automations.ts). Each is a separate switch, off unless stored as true. Deliberately not
+ * `SessionObjectKind`, which `agent.ts` uses for the directory record's object-hosted kind: that is
+ * what a session is, this is a switch about what to create.
  */
-export type SessionObjectSwitchKind = "web" | "orchestrator" | "automation";
+export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automation";
 
 /**
  * The stored `settings:session-objects` setting.
@@ -117,12 +120,16 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "automation";
  * the parent sessions it names, and an empty list allows none. A setting stored before the list
  * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
  *
- * `web`, `orchestrator` and `automation` are the per-kind switches and mean exactly what
+ * `web`, `orchestrator`, `chief` and `automation` are the per-kind switches and mean exactly what
  * `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch) and of each
  * other, so a stored `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators
  * start in their own object, workers do not. Absent (or false) is off. A setting stored before they
- * existed has none of them, so all read as off. A stored switch of any other type is off too, and
+ * existed has none of them, so each reads as off. A stored switch of any other type is off too, and
  * never affects `enabled` or `parents`.
+ *
+ * `chief` is the chief of staff: its switch exists and nothing reads it yet — the change that does
+ * must not rely on a write made in the window a deploy overlaps, exactly as `automation`'s note
+ * below says.
  *
  * `automation` is read by `Automations.admit` (automations.ts) on every run, from `owner`'s cached
  * read of this setting: on, the run is claimed in its document and created in an object of its own
@@ -139,6 +146,14 @@ export type SessionObjectsSetting = {
   web?: boolean;
   /** A session started as an orchestrator. */
   orchestrator?: boolean;
+  /**
+   * The chief of staff: read by nothing yet, like `automation` below.
+   *
+   * A write of it can land in the window a deploy overlaps, exactly as `automation`'s note below
+   * says, and nothing reads it yet: the change that does read it must not rely on a write made in
+   * that window.
+   */
+  chief?: boolean;
   /**
    * A run of an automation (automations.ts): on, it is created in an object of its own; off or absent,
    * it is a conversation in `owner`, as it always was.
@@ -195,6 +210,7 @@ export async function storedSessionObjects(
     ...(decoded.value.orchestrator !== undefined && {
       orchestrator: decoded.value.orchestrator === true,
     }),
+    ...(decoded.value.chief !== undefined && { chief: decoded.value.chief === true }),
     ...(decoded.value.automation !== undefined && {
       automation: decoded.value.automation === true,
     }),
@@ -269,7 +285,10 @@ export function readStatusAnswer(answer: RemoteStatus): RemoteStatus | undefined
  * rather than a crash.
  */
 const StatusFromAnswerSchema = Schema.Union([
-  Schema.Struct({ status: RemoteStatusSchema }),
+  // `registered` rides on the answer a registration gets (`waitFrom`): whether the target's own
+  // object took the waiter. Absent from a build that predates it and ignored everywhere the answer
+  // is a plain status read, where the wait's own re-check covers an unregistered waiter either way.
+  Schema.Struct({ status: RemoteStatusSchema, registered: Schema.optional(Schema.Boolean) }),
   Schema.Struct({ error: Schema.String }),
 ]);
 
@@ -281,6 +300,33 @@ export function readStatusFromAnswer(answer: StatusFromAnswer): StatusFromAnswer
   const wire: unknown = answer;
 
   return Option.getOrUndefined(Schema.decodeUnknownOption(StatusFromAnswerSchema)(wire));
+}
+
+/**
+ * What a session in an object of its own answers a waiter registration (`registerWaiter`): the
+ * waiter is in its `waiters` key, or the bound it keeps there is full and the wait is refused.
+ *
+ * It crosses an object boundary in both directions, so a caller reads it through
+ * {@link readWaiterAnswer}: an object one deploy behind has no such method at all (the RPC rejects,
+ * which the caller reads as "not registered" rather than as a failed call), and an answer shaped
+ * some other way is read the same way — the waiter's own re-check completes the wait either way.
+ */
+const WaiterAnswerSchema = Schema.Union([
+  Schema.Struct({ ok: Schema.Literal(true) }),
+  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+]);
+
+export const WaiterAnswer = WaiterAnswerSchema;
+
+export type WaiterAnswer = typeof WaiterAnswerSchema.Type;
+
+/** `answer` read as a registration answer this build knows, or undefined. */
+export function readWaiterAnswer(answer: WaiterAnswer): WaiterAnswer | undefined {
+  // SAFETY: the answer crossed an object boundary, so another build's shape is read as unknown
+  // input and decoded here, before any of it is trusted.
+  const wire: unknown = answer;
+
+  return Option.getOrUndefined(Schema.decodeUnknownOption(WaiterAnswerSchema)(wire));
 }
 
 /**

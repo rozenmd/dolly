@@ -717,11 +717,13 @@ app.put("/api/settings/preferences", (c) =>
  * names (absent: every spawn, empty: none); each entry is a session id (the id its URL shows, or
  * its conversation id), trimmed, and there are at most SESSION_OBJECT_PARENTS_MAX of them.
  *
- * `web`, `orchestrator` and `automation` are the per-kind switches beside it (session-remote.ts): a
- * session started from the web app that is not an orchestrator, a session started as an
- * orchestrator, and a run of an automation. They are independent of `enabled` and of each other,
- * absent means off, and nothing reads them to make a decision yet. The PUT writes the whole value,
- * so an omitted optional field clears a stored one — the rule `parents` already follows.
+ * `web`, `orchestrator`, `chief` and `automation` are the per-kind switches beside it
+ * (session-remote.ts): a session started from the web app that is not an orchestrator, a session
+ * started as an orchestrator, the chief of staff, and a run of an automation. They are independent
+ * of `enabled` and of each other, and absent means off. `web` and `orchestrator` choose the home a
+ * new web start is created in (`startSession`); nothing reads `chief` or `automation` yet, so
+ * storing either changes nothing. The PUT writes the whole value, so an omitted optional field
+ * clears a stored one — the rule `parents` already follows.
  */
 app.get("/api/settings/session-objects", (c) =>
   handle(
@@ -743,7 +745,7 @@ app.put("/api/settings/session-objects", (c) =>
         Effect.mapError(
           () =>
             new InvalidInput({
-              message: `Expected { enabled: boolean, parents?: string[], web?: boolean, orchestrator?: boolean, automation?: boolean } with at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
+              message: `Expected { enabled: boolean, parents?: string[], web?: boolean, orchestrator?: boolean, chief?: boolean, automation?: boolean } with at most ${SESSION_OBJECT_PARENTS_MAX} session ids`,
             }),
         ),
       );
@@ -754,6 +756,7 @@ app.put("/api/settings/session-objects", (c) =>
           await owner(c).setSessionObjects(input.enabled, input.parents, {
             web: input.web,
             orchestrator: input.orchestrator,
+            chief: input.chief,
             automation: input.automation,
           }),
       );

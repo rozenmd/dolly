@@ -22,10 +22,55 @@ import {
  * metadata is ignored.
  */
 
-/** Where the chief's public session id and conversation id are recorded. */
+/** Where the chief's public session id and, today, its conversation id are recorded. */
 export const CHIEF_KEY = "chief:session";
 
-export type ChiefRecord = { session: string; conversation: ConversationId };
+/**
+ * What `CHIEF_KEY` holds: the chief's public session id, and the conversation it lives in when
+ * `owner` hosts it, which every chief has today.
+ *
+ * The conversation is optional because a chief that lives in a session object of its own has no
+ * conversation in `owner`: its record will name the session alone. Nothing writes such a record
+ * yet; the helpers below are what makes every reader of the record answer for one — a
+ * conversation-keyed reader answers "not the chief" instead of comparing against `undefined`, and
+ * a session-keyed one still names the chief. See `isChiefConversation` and `isChiefSession`.
+ */
+export type ChiefRecord = { session: string; conversation?: ConversationId };
+
+/**
+ * Whether `record` names `conversationId` as the chief of staff's conversation. Every reader that
+ * asks about a conversation asks this, so a record without a conversation (see `ChiefRecord`) is
+ * no conversation's chief: it never compares against `undefined`, and never passes `undefined` on
+ * as a conversation id.
+ */
+export function isChiefConversation(
+  record: ChiefRecord | undefined,
+  conversationId: number | undefined,
+): boolean {
+  return record?.conversation !== undefined && record.conversation === conversationId;
+}
+
+/**
+ * Whether `record` names `publicId` as the chief of staff's session. A session-keyed reader — the
+ * sidebar row it titles and marks, the children it treats as its own — asks this, and a record
+ * without a conversation still answers yes: the conversation-less record only takes the chief away
+ * from the conversation-keyed readers.
+ *
+ * Both halves are guarded the way `isChiefConversation` guards its own: a record read from storage
+ * can be malformed, and neither `record.session` nor `publicId` being absent (or a `session` that
+ * is not a string at all) may answer yes, which an unguarded `undefined === undefined` would.
+ */
+export function isChiefSession(
+  record: ChiefRecord | undefined,
+  publicId: string | undefined,
+): boolean {
+  return (
+    record !== undefined &&
+    Schema.is(Schema.String)(record.session) &&
+    publicId !== undefined &&
+    record.session === publicId
+  );
+}
 
 /** Owner setting: the chief's display name. */
 export const CHIEF_NAME_KEY = "settings:chief-name";

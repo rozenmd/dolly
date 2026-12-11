@@ -587,6 +587,14 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
 
   return (
     <section className="turn" data-turn={turn.prompt ? turn.id : undefined}>
+      {turn.compaction && (
+        <CompactionNotice
+          id={turn.compaction.id}
+          text={turn.compaction.text}
+          at={turn.compaction.at}
+          now={now}
+        />
+      )}
       {turn.prompt?.scheduled && (
         <ScheduledNotice
           id={turn.id}
@@ -737,6 +745,39 @@ function ScheduledNotice({
         {deliveredAt !== undefined && (
           <time dateTime={new Date(deliveredAt).toISOString()}>{ago(deliveredAt, now)}</time>
         )}
+        <ChevronRightIcon className="disclosure" />
+      </summary>
+      <div className="scheduled-body">
+        <Prose text={text} />
+      </div>
+    </details>
+  );
+}
+
+/**
+ * A compaction summary: the earlier conversation folded into a summary the agent carries forward.
+ * A notice rather than the owner's bubble, since nobody typed it, and folded shut because it is
+ * long: its text stays one click away, as a delivered schedule's or another session's message does.
+ */
+function CompactionNotice({
+  id,
+  text,
+  at,
+  now,
+}: {
+  id: string;
+  text: string;
+  at?: number;
+  now: number;
+}) {
+  const disclosure = useDisclosure(`compaction-${id}`, false);
+
+  return (
+    <details className="scheduled-notice" aria-label="conversation summary" {...disclosure}>
+      <summary>
+        <DocumentTextIcon aria-hidden="true" />
+        <span className="scheduled-title">Earlier conversation summarised</span>
+        {at !== undefined && <time dateTime={new Date(at).toISOString()}>{ago(at, now)}</time>}
         <ChevronRightIcon className="disclosure" />
       </summary>
       <div className="scheduled-body">

@@ -6,7 +6,10 @@ import {
   abortAllDurableObjects,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Schema from "effect/Schema";
 import { mockFetch } from "./titles";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { isLocalConversationId, mintPublicId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import {
@@ -102,6 +105,24 @@ function keys(name: string) {
 
 function stored(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
+}
+
+/**
+ * The keys one storage call names: the single key of `get(key)` / `put(key, value)`, the keys of a
+ * batched get's array, or the entries of a batched put's object — the form `RemoteFacts.save` uses,
+ * so a chief key added to that batch is counted rather than read as `[object Object]`.
+ */
+function storageKeys(call: readonly unknown[]): string[] {
+  const [first, ...rest] = call;
+
+  if (rest.length > 0) return [String(first)];
+
+  if (Schema.is(Schema.String)(first)) return [first];
+
+  if (Array.isArray(first)) return first.map(String);
+
+  // SAFETY: the entries form hands the call one object, whose own keys are the keys it names.
+  return Object.keys(first as object);
 }
 
 /** The public id of a session `owner` created, as the composer would. */
@@ -716,3 +737,117 @@ it("builds a chief's delegation row from its own workspace, without the review m
   expect(root).not.toHaveProperty("workspaceId");
   expect(root).not.toHaveProperty("parentId");
 });
+
+/**
+ * The chief reader in the push path (chief.ts, `isChiefSession`): whether a pushed row belongs to a
+ * chief's delegation is decided from the record the push's one batched get already carries, so the
+ * decision adds no storage operation — and a record without a conversation is still the chief's for
+ * its children, exactly as it was when the record always had one.
+ */
+it("decides a chief's child from the record it already read, in one read and no write", async () => {
+  mockFetch(async () => answer("Done"));
+
+  await owner().setSessionObjects(true);
+
+  const parent = await createSession();
+  const parentConversation = await conversationOf(parent);
+
+  const chiefRecord = (conversation?: ConversationId): ChiefRecord => ({
+    session: parent,
+    ...(conversation !== undefined && { conversation }),
+  });
+
+  const push = (publicId: string): SessionFacts => ({
+    publicId,
+    seq: 1,
+    row: {
+      id: publicId,
+      model: "gpt-6-sol",
+      title: "Pushed by the worker",
+      repository: "",
+      updatedAt: Date.now(),
+      // What a read-only worker's own object sets: it cannot see that its parent is the chief.
+      automation: "review",
+    },
+    running: false,
+    at: Date.now(),
+  });
+
+  const first = mintPublicId();
+  const second = mintPublicId();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [`home:${first}`]: sessionObjectNameOf(first),
+      [remoteParentKey(first)]: parentConversation,
+      [`home:${second}`]: sessionObjectNameOf(second),
+      [remoteParentKey(second)]: parentConversation,
+      "homes:any": true,
+    }),
+  );
+
+  const spy = await runInDurableObject(owner(), (_, state) => ({
+    get: vi.spyOn(state.storage, "get"),
+    put: vi.spyOn(state.storage, "put"),
+  }));
+
+  spy.get.mockClear();
+  spy.put.mockClear();
+
+  const names = (call: readonly unknown[]) => storageKeys(call);
+
+  const chiefReads = () => spy.get.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
+  const chiefWrites = () => spy.put.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
+
+  // The first delegation pushes before the record names a chief at all, so its stored row keeps the
+  // marker a read-only worker sets: that is the value the serving path below must drop.
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.sessionFacts(push(first))),
+  ).toMatchObject({ stored: true });
+
+  // One read, in the batched get the push already makes; the record is never written back.
+  expect(chiefReads()).toHaveLength(1);
+  expect(Array.isArray(chiefReads()[0]?.[0])).toBe(true);
+  expect(chiefWrites()).toHaveLength(0);
+  expect((await factsOf(first)).row.automation).toBe("review");
+
+  // Now the record names the chief, with the conversation `owner` gives it today.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(
+      CHIEF_KEY,
+      // SAFETY: `conversationOf` answers the conversation id `owner` stored, a number as text.
+      chiefRecord(Number(parentConversation) as ConversationId),
+    ),
+  );
+
+  spy.get.mockClear();
+  spy.put.mockClear();
+
+  expect(
+    await runInDurableObject(owner(), (agent) => agent.sessionFacts(push(second))),
+  ).toMatchObject({ stored: true });
+
+  expect(chiefReads()).toHaveLength(1);
+  expect(chiefWrites()).toHaveLength(0);
+  // Its delegation is not an automatic review: the marker a read-only worker sets is dropped.
+  expect((await factsOf(second)).row.automation).toBeUndefined();
+
+  // Both rows are served after the record lost its conversation, and both go through `rowOrigin`,
+  // which asks the record's session. A non-chief answer would add the parent's workspace to the row
+  // and keep the first row's stored marker, so the row that answer builds — parented to the chief,
+  // no workspace it would inherit, no marker — is the only one these assertions accept.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(CHIEF_KEY, chiefRecord() satisfies ChiefRecord),
+  );
+
+  const served = (publicId: string) =>
+    runInDurableObject(owner(), (agent) => agent.remoteSessionRow(publicId));
+
+  for (const publicId of [first, second]) {
+    const row = await served(publicId);
+
+    expect(row).toMatchObject({ id: publicId, parentId: parent });
+    expect(row).not.toHaveProperty("automation");
+    expect(row).not.toHaveProperty("workspaceId");
+  }
+}, 30_000);
