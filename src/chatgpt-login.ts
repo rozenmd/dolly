@@ -494,10 +494,11 @@ export function chatgptProvider(
     baseUrl: RESOURCE,
     models: [
       ...Object.values(OPENAI_MODELS).filter((model) => openaiIds.includes(model.id)),
-      // Until Pi's catalog includes 6.2, inherit the previous generation's transport and
+      // Until Pi's catalog includes 6.2 and 6.3, inherit the previous generation's transport and
       // capabilities. Prefer Pi's own definitions as soon as they become available.
       ...(
         [
+          ["gpt-6.3-astra", "gpt-6-astra", "GPT-6.3 Astra"],
           ["gpt-6.2-astra", "gpt-6-astra", "GPT-6.2 Astra"],
           ["gpt-6.2-sol", "gpt-6.1-sol", "GPT-6.2 Sol"],
         ] as const

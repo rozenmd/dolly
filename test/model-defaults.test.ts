@@ -4,6 +4,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
+import {
+  effectiveSpeed,
+  fastSupported,
+  modelEfforts,
+  normalizeEffort,
+  serviceTier,
+  ultrafastSupported,
+} from "../src/model-capabilities";
+import { CHEAPEST_MODEL, DEFAULT_OPENAI_MODEL } from "../src/models";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -225,4 +234,62 @@ it("keeps each session's effort to what its model accepts", async () => {
     model: "gpt-6.2-sol",
     thinkingLevel: "high",
   });
+});
+
+/**
+ * GPT-6.3 Astra is an option, not a default: it is in the catalogue the routes accept, it takes
+ * exactly the efforts and speeds OpenAI documents for it, and every built-in default, the cheapest
+ * model and the 6.2 generation's answers stay what they were.
+ */
+it("offers GPT-6.3 Astra with the efforts and speeds its documentation lists, and no default changes", async () => {
+  // No default, no fallback and no cheapest model moved.
+  expect(DEFAULT_OPENAI_MODEL).toBe("gpt-6-luna");
+  expect(CHEAPEST_MODEL.openai).toBe("gpt-6-luna");
+  expect(await (await call("/settings/model")).json()).toMatchObject({
+    model: null,
+    effective: "gpt-6-luna",
+    usable: true,
+    thinkingLevel: "medium",
+    speed: "standard",
+    autoFallback: true,
+    fallback: { model: null, usable: true },
+  });
+
+  // Efforts: low, medium, high, xhigh and max (no "none"), the same five GPT-6.2 accepts.
+  expect(modelEfforts("gpt-6.3-astra")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  expect(modelEfforts("gpt-6.2-astra")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  expect(modelEfforts("gpt-6.2-sol")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  expect(normalizeEffort("gpt-6.3-astra", "off")).toBe("high");
+  expect(normalizeEffort("gpt-6.3-astra", "max")).toBe("max");
+
+  // Speeds: Fast serves it and Ultrafast does not (OpenAI: it "doesn't support Ultrafast mode"),
+  // while GPT-6.2's answers are unchanged.
+  expect(fastSupported("gpt-6.3-astra")).toBe(true);
+  expect(ultrafastSupported("gpt-6.3-astra")).toBe(false);
+  expect(effectiveSpeed("fast", "gpt-6.3-astra")).toBe("fast");
+  expect(effectiveSpeed("ultrafast", "gpt-6.3-astra", true)).toBe("fast");
+  expect(serviceTier("fast", "gpt-6.3-astra")).toBe("priority");
+  expect(serviceTier("ultrafast", "gpt-6.3-astra", "pro")).toBe("priority");
+
+  expect(fastSupported("gpt-6.2-astra")).toBe(true);
+  expect(ultrafastSupported("gpt-6.2-astra")).toBe(true);
+  expect(effectiveSpeed("ultrafast", "gpt-6.2-sol", true)).toBe("ultrafast");
+  expect(serviceTier("ultrafast", "gpt-6.2-sol", "pro")).toBe("ultrafast");
+
+  // A session starts on it through the routes, and an effort it doesn't take is normalised.
+  const session = await (
+    await call("/sessions", "POST", { model: "gpt-6.3-astra", thinkingLevel: "off" })
+  ).json<Listed>();
+
+  expect(session).toMatchObject({ model: "gpt-6.3-astra", thinkingLevel: "high" });
+  expect(await listed(session.id)).toMatchObject({ model: "gpt-6.3-astra", thinkingLevel: "high" });
+
+  // Its own speed is kept as chosen, and the tier it would send is Fast.
+  const speeded = await call(`/sessions/${session.id}/settings`, "PUT", { speed: "ultrafast" });
+
+  expect(await speeded.json()).toMatchObject({ speed: "ultrafast" });
+  expect(serviceTier("ultrafast", session.model, "pro")).toBe("priority");
+
+  // With the new option in the catalogue, a new session still starts on the built-in default.
+  expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({ model: "gpt-6-luna" });
 });

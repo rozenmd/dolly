@@ -1990,6 +1990,9 @@ export class Projects extends DurableObject<Env> {
       }
     }
 
+    // Only a session with no owned or member project needs GEN. An archived GEN therefore blocks
+    // that fallback (and list/settings/feed), while a session in its own project and per-project
+    // routes keep working.
     if (code === undefined || objectName === undefined) {
       const general = findProject(sql, GENERAL_CODE);
 

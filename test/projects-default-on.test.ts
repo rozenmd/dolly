@@ -3,7 +3,7 @@ import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:tes
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { Agent } from "../src/agent";
 import { IssuesToolDescription, IssuesToolInput } from "../src/issues-tool";
-import { GENERAL_BOOTSTRAP_REQUEST, Projects } from "../src/projects";
+import { GENERAL_BOOTSTRAP_REQUEST, Projects, projectObjectName } from "../src/projects";
 import { Home, prepare, scripted } from "./parity";
 import { headers, signIn } from "./session";
 
@@ -331,6 +331,51 @@ it("refuses on with an archived GEN and never unarchives it silently", async () 
   await directory().unarchiveProject(NOW + 2, { code: "GEN", requestId: crypto.randomUUID() });
 
   await expect(setting().then((response) => response.json())).resolves.toEqual({ enabled: true });
+});
+
+it("blocks only operations that need GEN when GEN is archived", async () => {
+  expect((await setting()).status).toBe(200);
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    ownerSession: "owner-session",
+    requestId: crypto.randomUUID(),
+  });
+
+  await env.PROJECTS.getByName(projectObjectName("ACME")).createIssue(NOW, {
+    title: "Kept",
+    author: "owner",
+    requestId: crypto.randomUUID(),
+  });
+
+  await inObject("projects", (sql) =>
+    sql.exec("UPDATE project SET archived_at = ? WHERE code = 'GEN'", NOW + 1),
+  );
+
+  expect((await setting()).status).toBe(503);
+  expect((await projects()).status).toBe(503);
+  expect(
+    (
+      await SELF.fetch("https://worker/api/projects/events", {
+        headers: { ...headers, Upgrade: "websocket" },
+      })
+    ).status,
+  ).toBe(503);
+
+  // A per-project route and a session resolving to its own project do not need GEN.
+  expect((await SELF.fetch("https://worker/api/projects/ACME/issues", { headers })).status).toBe(
+    200,
+  );
+  await expect(
+    directory().issuesAccess({ actor: "owner-session", ancestors: [], write: false }),
+  ).resolves.toMatchObject({ enabled: true, code: "ACME" });
+
+  await runInDurableObject(directory(), async (instance) => {
+    await expect(
+      instance.issuesAccess({ actor: "unbound-session", ancestors: [], write: false }),
+    ).rejects.toThrow("archived");
+  });
 });
 
 it("checks the switch itself, while the internal bootstrap may run just before turn-on", async () => {

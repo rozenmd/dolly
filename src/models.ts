@@ -8,6 +8,7 @@ import { GO_CATALOG, OPENCODE_GO_FALLBACK_ID, OPENCODE_GO_PREFIX } from "./openc
  * their definitions; this list matches the models other connected agents offer.
  */
 export const openaiIds = [
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6.1-sol",

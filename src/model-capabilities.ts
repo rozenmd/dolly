@@ -10,7 +10,7 @@ export type Effort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "
 
 const OPENAI_EFFORTS: readonly Effort[] = ["off", "low", "medium", "high", "xhigh"];
 
-/** GPT-6.2 rejects reasoning effort none. */
+/** GPT-6.2 and GPT-6.3 Astra reject reasoning effort none. */
 const OPENAI_REASONING_EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const CLAUDE_EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 const ALL_EFFORTS: readonly Effort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -50,7 +50,10 @@ export function modelEfforts(model: string): readonly Effort[] {
 
   if (go) return go;
 
-  if (/^gpt-6\.2-(?:astra|sol)$/.test(model)) return OPENAI_REASONING_EFFORTS;
+  // GPT-6.3 Astra lists the same efforts as the 6.2 generation (low, medium, high, xhigh, max) and
+  // refuses none, so it joins their branch rather than the permissive default below.
+  if (model === "gpt-6.3-astra" || /^gpt-6\.2-(?:astra|sol)$/.test(model))
+    return OPENAI_REASONING_EFFORTS;
 
   if (/^(?:gpt-6\.1-sol|gpt-6\.1-terra|gpt-6-sol|gpt-6-luna)$/.test(model))
     return [...OPENAI_EFFORTS, "max"];
@@ -74,14 +77,15 @@ export function normalizeEffort(model: string, effort?: string | null): Effort {
 
 /**
  * Session speeds. Fast sends ChatGPT's `priority` service tier; Ultrafast sends `ultrafast`,
- * which only Astra and Sol serve, and only to a ChatGPT Pro login ($200 or $500). Claude
- * subscriptions have no faster tier.
+ * which only GPT-6.2 Astra/Sol, GPT-6 Astra and GPT-6.1 Sol serve, and only to a ChatGPT Pro
+ * login ($200 or $500). Claude subscriptions have no faster tier.
  */
 export const SPEEDS = ["standard", "fast", "ultrafast"] as const;
 
 export type Speed = (typeof SPEEDS)[number];
 
 const FAST_MODELS = new Set([
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6-astra",
@@ -94,6 +98,10 @@ const FAST_MODELS = new Set([
   "gpt-5.6-luna",
 ]);
 
+/**
+ * GPT-6.3 Astra is deliberately absent: OpenAI documents Fast mode for it and says it "doesn't
+ * support Ultrafast mode", so an Ultrafast session on it runs Fast. Do not add it here.
+ */
 const ULTRAFAST_MODELS = new Set(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]);
 
 /**
