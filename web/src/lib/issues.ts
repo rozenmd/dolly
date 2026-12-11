@@ -356,8 +356,9 @@ export async function changeIssueStatus(
   number: number,
   status: IssueStatus,
   comment?: string,
+  requestId: string = crypto.randomUUID(),
 ): Promise<IssueUpdate> {
-  const body: ApiBody = { status, requestId: crypto.randomUUID() };
+  const body: ApiBody = { status, requestId };
 
   if (comment) body.comment = comment;
 
@@ -376,11 +377,38 @@ export async function addIssueComment(
   code: string,
   number: number,
   text: string,
+  requestId: string = crypto.randomUUID(),
 ): Promise<AddedIssueComment> {
   return Schema.decodeUnknownSync(Schema.fromJsonString(CommentAnswer))(
     await request(`/projects/${encodeURIComponent(code)}/issues/${number}/comments`, {
       text,
-      requestId: crypto.randomUUID(),
+      requestId,
     }),
   );
+}
+
+/** One write's id, kept while its payload is unchanged so a retry is the same write. */
+export function stableRequest(
+  held: { readonly key: string; readonly id: string } | undefined,
+  key: string,
+  mint: () => string,
+) {
+  return held?.key === key ? held : { key, id: mint() };
+}
+
+/** Apply a status answer without dropping comments that arrived while the move was in flight. */
+export function applyStatus(thread: IssueThread, update: IssueUpdate): IssueThread {
+  const comments =
+    update.comment && !thread.comments.some((entry) => entry.id === update.comment?.id)
+      ? [...thread.comments, update.comment]
+      : thread.comments;
+
+  return { ...thread, issue: update.issue, comments };
+}
+
+/** Append a comment to the thread as it is now, after any status answer that landed first. */
+export function applyComment(thread: IssueThread, comment: IssueComment): IssueThread {
+  if (thread.comments.some((entry) => entry.id === comment.id)) return thread;
+
+  return { ...thread, comments: [...thread.comments, comment] };
 }

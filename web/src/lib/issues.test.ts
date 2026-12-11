@@ -4,6 +4,8 @@ import {
   STATUS_QUERIES,
   STATUS_TITLES,
   countsFor,
+  applyComment,
+  applyStatus,
   issuePage,
   issueThread,
   mergeIssues,
@@ -13,7 +15,9 @@ import {
   projectList,
   projectNeedsYou,
   sectionFromPages,
+  stableRequest,
   type Issue,
+  type IssueComment,
   type IssuePage,
   type Project,
 } from "./issues";
@@ -314,5 +318,67 @@ describe("project counts", () => {
 
     expect(projectNeedsYou(listed)).toBeNull();
     expect(listed[0]?.counts).toEqual({ needsYou: 4, inReview: 2, done: 9 });
+  });
+});
+
+const comment = (id: number, body: string): IssueComment => ({
+  id,
+  itemKind: "issue",
+  itemNumber: 1,
+  body,
+  author: "owner",
+  authorTitle: null,
+  createdAt: 1_700_000_000_000 + id,
+});
+
+const threadWith = (comments: IssueComment[]) =>
+  issueThread(
+    JSON.stringify({
+      code: "ACME",
+      issue: issue({ code: "ACME", number: 1, title: "Fix the redirect" }),
+      comments,
+      pulls: [],
+      nextCommentId: null,
+    }),
+  );
+
+describe("detail writes", () => {
+  it("reuses one request id while the payload is unchanged and mints on a change", () => {
+    const first = stableRequest(undefined, "ACME-1\u0000Checked.", () => "id-one");
+    const retry = stableRequest(first, "ACME-1\u0000Checked.", () => "id-two");
+    const edited = stableRequest(retry, "ACME-1\u0000Checked again.", () => "id-three");
+
+    expect(first.id).toBe("id-one");
+    expect(retry.id).toBe("id-one");
+    expect(edited.id).toBe("id-three");
+  });
+
+  it("keeps a comment that landed during a move and a move that landed after a comment", () => {
+    const base = threadWith([comment(1, "First."), comment(2, "Second.")]);
+
+    const moved = {
+      code: "ACME",
+      issue: { ...base.issue, status: "in review" as const },
+      comment: comment(3, "Back to review."),
+    };
+
+    const later = comment(4, "Landed during the move.");
+
+    const commentThenMove = applyComment(base, later);
+    const moveAfterComment = applyStatus(commentThenMove, moved);
+
+    expect(moveAfterComment.issue.status).toBe("in review");
+    expect(moveAfterComment.comments.map((entry) => entry.id)).toEqual([1, 2, 4, 3]);
+
+    const moveThenComment = applyComment(applyStatus(base, moved), later);
+
+    expect(moveThenComment.issue.status).toBe("in review");
+    expect(moveThenComment.comments.map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("does not append the same comment twice", () => {
+    const base = threadWith([comment(1, "First.")]);
+
+    expect(applyComment(base, comment(1, "First.")).comments).toHaveLength(1);
   });
 });

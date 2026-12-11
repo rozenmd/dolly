@@ -4,9 +4,12 @@ import {
   ISSUE_STATUSES,
   STATUS_TITLES,
   addIssueComment,
+  applyComment,
+  applyStatus,
   changeIssueStatus,
   parseIssueKey,
   readIssueThread,
+  stableRequest,
   type IssueStatus,
   type IssueThread,
 } from "../lib/issues";
@@ -45,6 +48,8 @@ export function IssueDetail({
   const [commentError, setCommentError] = useState("");
   const [reloadVersion, setReloadVersion] = useState(0);
   const loaded = useRef(false);
+  const statusRequest = useRef<{ key: string; id: string } | undefined>(undefined);
+  const commentRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const parsed = parseIssueKey(issueKey);
 
   const load = useCallback(
@@ -121,18 +126,30 @@ export function IssueDetail({
     setStatusError("");
     setThread({ ...thread, issue: { ...thread.issue, status } });
 
-    try {
-      const update = await changeIssueStatus(parsed.code, parsed.number, status, text || undefined);
+    const request = stableRequest(
+      statusRequest.current,
+      `${parsed.code}-${parsed.number}\u0000${status}\u0000${text}`,
+      () => crypto.randomUUID(),
+    );
 
-      setThread({
-        ...before,
-        issue: update.issue,
-        comments: update.comment ? [...before.comments, update.comment] : before.comments,
-      });
+    statusRequest.current = request;
+
+    try {
+      const update = await changeIssueStatus(
+        parsed.code,
+        parsed.number,
+        status,
+        text || undefined,
+        request.id,
+      );
+
+      statusRequest.current = undefined;
+      setThread((held) => (held ? applyStatus(held, update) : held));
       setComment("");
       onChanged();
     } catch (cause) {
-      setThread(before);
+      // The exact issue before the optimistic move, keeping any comment that landed meanwhile.
+      setThread((held) => (held ? { ...held, issue: before.issue } : before));
       setStatusError(errorText(cause, "Could not move this issue."));
     } finally {
       setStatusBusy(null);
@@ -149,10 +166,19 @@ export function IssueDetail({
     setCommentBusy(true);
     setCommentError("");
 
-    try {
-      const added = await addIssueComment(parsed.code, parsed.number, text);
+    const request = stableRequest(
+      commentRequest.current,
+      `${parsed.code}-${parsed.number}\u0000${text}`,
+      () => crypto.randomUUID(),
+    );
 
-      setThread({ ...thread, comments: [...thread.comments, added.comment] });
+    commentRequest.current = request;
+
+    try {
+      const added = await addIssueComment(parsed.code, parsed.number, text, request.id);
+
+      commentRequest.current = undefined;
+      setThread((held) => (held ? applyComment(held, added.comment) : held));
       setComment("");
       onChanged();
     } catch (cause) {
@@ -171,7 +197,9 @@ export function IssueDetail({
             <XMarkIcon />
           </IconButton>
         </div>
-        <p className="inline-alert">That issue address is not valid. Use a key like ACME-12.</p>
+        <p className="inline-alert" role="alert">
+          That issue address is not valid. Use a key like ACME-12.
+        </p>
       </aside>
     );
   }
@@ -200,7 +228,7 @@ export function IssueDetail({
           </button>
         </div>
       ) : !thread ? (
-        <div className="issue-detail-skeleton" aria-label="Loading issue">
+        <div className="issue-detail-skeleton" role="status" aria-label="Loading issue">
           <span />
           <span />
           <span />

@@ -370,6 +370,7 @@ test(
       await page.getByText(acmeNeeds[0]!.title, { exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`/issues/${acmeNeeds[0]!.key}\\?project=${acme}$`));
       await expect(page.locator(".issue-detail")).toBeVisible();
+      await expect(page.locator("#issues-project")).toBeVisible();
       await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
       await expect(
         page.getByText("The callback drops the state parameter.", { exact: true }),
@@ -461,6 +462,12 @@ test(
       await expect(needsHeading).toHaveText("Needs you 0", { timeout: 15_000 });
       await expect(badge).toHaveText("1 need you", { timeout: 15_000 });
 
+      // An issue with no comments says so.
+      await open(page, `/issues/${acmeReview.key}?project=${acme}`, ".issue-detail");
+      await expect(page.getByText("No comments yet.", { exact: true })).toBeVisible();
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
+      await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
+
       // On a phone the panel is the page: no list beside it, 44px controls, and Close returns to
       // the list with the project still selected.
       await page.setViewportSize({ width: 390, height: 844 });
@@ -486,12 +493,49 @@ test(
       await expect(page.locator(".issues-section").first()).toBeVisible();
       await expect(page.locator(".issue-detail")).toHaveCount(0);
 
-      // A failed list answers an alert with Retry; Retry asks again and keeps the alert while the
-      // answer still fails. This is the one state the preview tool cannot stage (no interception).
+      // A failed status move rolls the buttons back to the issue's prior state.
       await page.setViewportSize({ width: 1280, height: 900 });
-      await page.route("**/api/projects/*/issues?status=*&limit=50", (route) =>
-        route.fulfill({ status: 500, json: { error: "The list is unavailable." } }),
-      );
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
+      await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
+
+      let detailFetches = 0;
+
+      await page.route("**/api/projects/*/issues/*", (route) => {
+        detailFetches += 1;
+
+        return route.fulfill({
+          status: 500,
+          json: {
+            error:
+              route.request().method() === "PATCH"
+                ? "The move failed."
+                : "The detail is unavailable.",
+          },
+        });
+      });
+      await statusButtons.nth(2).click();
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true", {
+        timeout: 15_000,
+      });
+      await expect(page.getByText("The move failed.", { exact: true })).toBeVisible();
+
+      // A detail whose read fails says so and offers Retry.
+      await page.goto(`/issues/${acmeReview.key}?project=${acme}`);
+      await dismissDialog(page);
+      await expect(page.getByText("The detail is unavailable.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page.locator(".issue-detail .inline-alert .secondary-button")).toBeVisible();
+
+      // A failed list answers an alert with Retry; Retry asks again (two needs-you list hits), not
+      // a no-op. This is the one state the preview tool cannot stage (no interception).
+      let listNeedsHits = 0;
+
+      await page.route("**/api/projects/*/issues?status=*&limit=50", (route) => {
+        if (route.request().url().includes("status=needs-you")) listNeedsHits += 1;
+
+        return route.fulfill({ status: 500, json: { error: "The list is unavailable." } });
+      });
       await page.goto(`/issues?project=${acme}`);
       await dismissDialog(page);
       await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible({
@@ -500,6 +544,7 @@ test(
       await page.locator(".inline-alert .secondary-button").click();
       await sleep(500);
       await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible();
+      expect(listNeedsHits).toBe(2);
 
       // Off means the link is gone and the page says how to turn it back on.
       await page.setViewportSize({ width: 1280, height: 900 });
@@ -522,6 +567,12 @@ test(
         "href",
         "/settings/account",
       );
+
+      // A detail address with the tracker off is the off page, not a hidden panel that fetches.
+      detailFetches = 0;
+      await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".empty-state");
+      await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
+      expect(detailFetches).toBe(0);
     } finally {
       // Leave the tracker off: this spec's last act is the switch, and a failed run must not leave
       // every later local run with a tracker it did not expect.
