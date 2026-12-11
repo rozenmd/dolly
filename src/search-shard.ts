@@ -33,7 +33,8 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   at most MAX_QUERY_ANSWER_CHARS of JSON. Because the shard masks nothing, a caller that shows a
  *   snippet must read that part's stored text and mask it with the secrets it holds now — so a hit
  *   names its part exactly (`session` and `seq`, the shard's own key for a row) even though it does
- *   not carry the text. Fetching one part by that key is the caller step's to add.
+ *   not carry the text. `parts` is that read: the whole stored text of the parts a hit names, one
+ *   session at a time, still with no caller (the merging step in `owner` will be the first).
  * - `rank` is this shard's own score. bm25 counts a corpus's document frequencies and average
  *   length, so two shards' scores are not comparable; merging pages across shards needs an explicit
  *   policy and must not sort by it.
@@ -58,6 +59,12 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   whose `after` is ahead of the watermark — and retries from that watermark. Nothing is written on
  *   either side and the hole is never stored, so a sender that keeps offering one keeps being
  *   refused: a safe dead end, never a watermark moved past a missing part.
+ * - `parts` is a method an older shard does not have: calling it on one is not an answer at all but
+ *   a rejected RPC (the object has no such method). That is the one direction a new method cannot
+ *   smooth over, so the future caller treats every failed read — no method, a failed call, a part
+ *   absent from an answer — as "this snippet is withheld": a hit whose whole text could not be
+ *   checked against the secrets configured now is not safe to show, so it is not shown. Nothing is
+ *   built for that here; the read is dormant until the merging step wires it up.
  */
 
 /**
@@ -95,10 +102,11 @@ export const MAX_PUSH_PARTS = 64;
 export const MAX_PUSH_UNITS = 64 * 1024;
 
 /**
- * The most JSON one query answer may carry, in UTF-16 code units of its serialization: the same
- * ceiling `search_sessions` puts on its own answer (`MAX_RESPONSE_CHARS`, self-query.ts). A page that
- * would pass it loses its lowest-ranked hits and answers `partial`, rather than growing without
- * bound as snippets and metadata add up.
+ * The most JSON one answer may carry, in UTF-16 code units of its serialization: the same ceiling
+ * `search_sessions` puts on its own answer (`MAX_RESPONSE_CHARS`, self-query.ts). A query page that
+ * would pass it loses its lowest-ranked hits and answers `partial`, and a parts read that would pass
+ * it leaves out the parts that do not fit and answers `partial` — rather than growing without bound
+ * as snippets, metadata or whole texts add up.
  */
 export const MAX_QUERY_ANSWER_CHARS = 40_000;
 
@@ -107,6 +115,19 @@ export const MAX_QUERY_ANSWER_CHARS = 40_000;
  * pass it is answered short (with `partial`), not refused.
  */
 export const MAX_QUERY_HITS = 250;
+
+/**
+ * The most parts one `parts` read may ask for.
+ *
+ * It is capped below MAX_QUERY_HITS on purpose. The answer's size is what really binds a read
+ * (MAX_QUERY_ANSWER_CHARS: a single maximum-sized part can fill it), so asking for a whole page of
+ * 250 hits would read far more text than one answer can carry and throw most of it away. 64 is one
+ * push's worth (MAX_PUSH_PARTS), which keeps a read a bounded handful of indexed point lookups
+ * rather than a walk over a session's stream; a caller that needs more asks again for the sequences
+ * its answer did not carry (`partial`, SearchPartsAnswer) — the same way a push continues from a
+ * watermark.
+ */
+export const MAX_PARTS_LOOKUPS = 64;
 
 /**
  * The schema version the shard's tables are at (transcript-search.ts). A later version only adds
@@ -286,11 +307,12 @@ export type SearchQuery = {
  * several parts (a message's text, each tool call, each result), so two tool calls can share the
  * entry, role, tool and timestamp and differ only in `seq`.
  *
- * Fetching a part by `(session, seq)` is the caller step's bounded lookup, and it is not in this
- * contract yet. A caller that cannot read a hit's part — no lookup wired, the part gone, the read
- * failed — must WITHHOLD that hit's snippet: a snippet whose text could not be checked for a secret
- * configured since it was indexed is not safe to show. This answer stays small on purpose
- * (`MAX_QUERY_ANSWER_CHARS`) and never carries the text.
+ * Reading a part by `(session, seq)` is `parts` (SearchParts): one session and the exact sequences a
+ * page of hits named, bounded in count and in answer size. A caller that cannot read a hit's part —
+ * no read wired (an older shard without `parts` rejects the call), the part gone, the read failed,
+ * the part too large for an answer — must WITHHOLD that hit's snippet: a snippet whose text could
+ * not be checked for a secret configured since it was indexed is not safe to show. This answer stays
+ * small on purpose (`MAX_QUERY_ANSWER_CHARS`) and never carries the text.
  */
 export type SearchHit = {
   /** The public id of the session the part belongs to. */
@@ -343,6 +365,84 @@ export type SearchQueryAnswer = {
   /**
    * The index could not run the expression at all, not even with every word quoted: a clean error
    * answer, with no hits, rather than a failed call. Absent on success.
+   */
+  error?: string;
+};
+
+/**
+ * A read of whole parts: one session, and the exact sequences to fetch.
+ *
+ * This is the other half of a hit (SearchHit). A hit names its part by `session` and `seq` and
+ * carries only a clipped, «»-marked snippet, so a caller that must mask that part with the secrets
+ * configured since it was pushed reads the whole text here (`owner` is the only holder of that
+ * list). It is not a search: there is no expression, no pattern and no range, only the keys a hit
+ * already gave, so one call can never widen into a walk over a session's stream — each sequence is
+ * one lookup in the shard's unique `(session, seq)` key.
+ *
+ * `session` is decoded like a query's: a public id (session-id.ts), compared in canonical form, so a
+ * part of any other session is unreachable however the call is shaped. A shape that cannot name a
+ * session is answered as an error value, not searched for (SearchPartsAnswer).
+ */
+export type SearchParts = {
+  /** The session whose parts to read: a public id (session-id.ts). */
+  session: string;
+  /**
+   * At most MAX_PARTS_LOOKUPS exact sequences, each a non-negative integer.
+   *
+   * A sequence that is not stored — never pushed, forgotten, or a number this shard never reached —
+   * is simply absent from the answer, with no error: a caller is walking the keys its hits named,
+   * and a missing part is one more hit whose snippet it withholds. A sequence repeated in the
+   * request is answered once, ascending.
+   */
+  seqs: readonly number[];
+};
+
+/**
+ * One stored part's whole text, keyed by the sequence a hit names.
+ *
+ * It is NEVER clipped, because a clipped part cannot be checked for a secret: a clip can cut one in
+ * half, and a half does not match. A part that would not fit the answer's budget is left out of the
+ * answer instead, with `partial` (SearchPartsAnswer), and a caller that cannot read a part withholds
+ * that hit's snippet — what it must never do is decide a snippet is safe from a piece of the text.
+ */
+export type SearchPartText = {
+  /** The sequence this text was pushed under; with the read's session it is the part's key. */
+  seq: number;
+  /** The stored text, exactly as pushed. At least one character. */
+  text: string;
+};
+
+/**
+ * What a parts read found: the stored text of the requested parts that exist and fit, in ascending
+ * `seq` order, and whether a bound cut it short.
+ */
+export type SearchPartsAnswer = {
+  /** At most MAX_PARTS_LOOKUPS parts, ascending by `seq`; empty when none exists or none fit. */
+  parts: readonly SearchPartText[];
+  /**
+   * The answer was cut by MAX_QUERY_ANSWER_CHARS: some requested parts that are stored are not in
+   * `parts`, so a caller asks again for the sequences it did not get, in a smaller batch.
+   *
+   * Absent when every requested part that exists came back. A sequence the shard does not hold is
+   * NOT a reason to set this — it would never fit either — so a caller can tell "not stored" from
+   * "not in this answer".
+   *
+   * The bound is measured on the answer a part would really make, so a part that fits a COMPLETE
+   * answer is returned whole and this stays absent; nothing is charged for a `partial` the answer
+   * would not carry. A part whose own complete answer passes the bound cannot be read back at all:
+   * the answer is `partial` with no parts, and that hit's snippet is withheld, which is safe. That
+   * takes a part pushed straight at MAX_PUSH_UNITS (65,536 code units, whose JSON alone is already
+   * over MAX_QUERY_ANSWER_CHARS), or one as the sender clips it (TEXT_CHARS, 32,000 code units) that
+   * is mostly characters JSON escapes; ordinary clipped text fits with room to spare.
+   */
+  partial?: true;
+  /**
+   * The call could not be read as a request: not a public session id, a `seqs` element that is not
+   * a non-negative integer (a pattern, a range or a string is refused here, not interpreted), or
+   * more sequences than MAX_PARTS_LOOKUPS. `parts` is empty and the call itself succeeded — an
+   * error a caller can act on, not a failed call, the way a query's `error` answers an expression
+   * the index cannot run. This is the one difference from `push` and `forget`, which throw: a read
+   * is how a caller learns it must withhold, so it answers instead of failing.
    */
   error?: string;
 };
@@ -417,6 +517,20 @@ export const SearchQueryInput = Schema.Struct({
 /** The forget boundary: one session. */
 export const SearchForgetInput = Schema.Struct({ session: Schema.String });
 
+/**
+ * The parts boundary: one session, and the exact sequences to read.
+ *
+ * Every sequence is a non-negative integer and the list is bounded by MAX_PARTS_LOOKUPS, so nothing
+ * in a read can be a pattern (`"1-9"`), a range or a list of strings: the element type is what makes
+ * that true, not a parse inside the method.
+ */
+export const SearchPartsInput = Schema.Struct({
+  session: Schema.String,
+  seqs: Schema.Array(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).check(
+    Schema.isMaxLength(MAX_PARTS_LOOKUPS),
+  ),
+});
+
 /** A push's answer, as a caller checks it. Fields may be added; unknown ones are ignored. */
 export const SearchPushAnswerSchema = Schema.Struct({
   watermark: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -442,6 +556,19 @@ export const SearchQueryAnswerSchema = Schema.Struct({
   total: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   partial: Schema.optional(Schema.Literal(true)),
   quoted: Schema.optional(Schema.Literal(true)),
+  error: Schema.optional(Schema.String),
+});
+
+/** One part's whole text, as a caller reads it. */
+export const SearchPartTextSchema = Schema.Struct({
+  seq: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  text: Schema.String.check(Schema.isMinLength(1)),
+});
+
+/** A parts answer, as a caller checks it: the parts that fit, and the flags a read may carry. */
+export const SearchPartsAnswerSchema = Schema.Struct({
+  parts: Schema.Array(SearchPartTextSchema),
+  partial: Schema.optional(Schema.Literal(true)),
   error: Schema.optional(Schema.String),
 });
 
