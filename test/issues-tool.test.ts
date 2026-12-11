@@ -437,6 +437,62 @@ it("lets an automation run use the tracker, and a read-only automation read but 
   }
 });
 
+it("refuses a worker spawned from a GitHub, Slack or review root", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    const worker = mintPublicId();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+      state.storage.put(remoteParentKey(worker), home.publicId),
+    );
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+    const setThreads = (
+      github: Record<string, { id: ConversationId; events: Record<string, never> }>,
+      slack: Record<string, { id: ConversationId; events: Record<string, never> }>,
+    ) =>
+      runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+        agent["harness"].commit(async (tx) => {
+          const githubDoc = await tx.doc(GitHubThreads);
+          const slackDoc = await tx.doc(SlackThreads);
+
+          githubDoc.threads = github;
+          slackDoc.threads = slack;
+        }, BACKGROUND_CONTEXT),
+      );
+
+    // SAFETY: `localId` is the conversation id owner hosts this web session under.
+    const root = Number(home.localId) as ConversationId;
+
+    await setThreads({ "github:42": { id: root, events: {} } }, {});
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: false,
+    });
+
+    await setThreads({}, { "C123:1700000000.000100": { id: root, events: {} } });
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: false,
+    });
+
+    await setThreads({ "review:owner/repo#1@sha": { id: root, events: {} } }, {});
+    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+      canRead: false,
+    });
+    expect(access).not.toHaveBeenCalled();
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
 it("refuses a Slack-started session with no tracker call", async () => {
   await prepare("owner");
 
@@ -654,6 +710,96 @@ it("stops a family walk at an older session object that has no adoptedParent", a
   }
 });
 
+it("refuses a bounded family walk that did not reach a parentless root", async () => {
+  await prepare("owner");
+
+  try {
+    const ids = Array.from({ length: 10 }, () => mintPublicId());
+
+    const parents = Object.fromEntries(
+      ids.slice(0, -1).map((id, index) => [remoteParentKey(id), ids[index + 1]!]),
+    );
+
+    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+      state.storage.put(parents),
+    );
+
+    const result = await env.AGENT.getByName("owner").issuesOrigin(ids[0]!);
+
+    expect(result.canRead).toBe(false);
+    expect(result.ancestors).toEqual(ids.slice(0, 9));
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("refuses a family gate whose thread records cannot be read", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const original = agent["sessionOrigin"];
+
+      agent["sessionOrigin"] = async () => {
+        throw new Error("thread record unreadable");
+      };
+
+      try {
+        // SAFETY: `localId` is the conversation id `owner` hosts this web session under.
+        await expect(agent["trackerMayRead"](Number(home.localId) as ConversationId)).resolves.toBe(
+          false,
+        );
+      } finally {
+        agent["sessionOrigin"] = original;
+      }
+    });
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("re-asks a refused family answer and caches only a positive one", async () => {
+  await prepare("session-object");
+
+  const home = new Home("session-object");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    const origin = vi
+      .spyOn(Agent.prototype, "issuesOrigin")
+      .mockResolvedValueOnce({ canRead: false, ancestors: [home.publicId] });
+
+    home.script(issueCall({ action: "projects" }, "Refused"));
+    await home.prompt("First", { answer: "Refused" });
+
+    const refused = await issueResult(home);
+
+    expect(refused.isError).toBe(true);
+    expect(origin).toHaveBeenCalledTimes(1);
+
+    home.script(issueCall({ action: "projects" }, "Allowed"));
+    await home.prompt("Second", { answer: "Allowed" });
+
+    const allowed = await issueResult(home);
+
+    expect(allowed.isError).toBe(false);
+    expect(origin).toHaveBeenCalledTimes(2);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
 it("refuses while the tracker is off, with the one directory call that says so", async () => {
   await prepare("owner");
 
@@ -821,7 +967,7 @@ it("masks every string in every tool answer, including text stored over HTTP", a
   }
 });
 
-it("pages list with nextAfter and clips descriptions after masking", async () => {
+it("pages list with the answer's own nextAfter and clips descriptions after masking", async () => {
   await prepare("owner");
 
   const home = new Home("owner");
@@ -833,53 +979,46 @@ it("pages list with nextAfter and clips descriptions after masking", async () =>
     await trackerOn();
     await newProject("ACME", home.publicId);
 
-    await projectObject("ACME").createIssue(Date.now(), {
-      title: "Long",
-      description: "x".repeat(400),
-      author: "owner",
-      requestId: uuid(),
-    });
+    for (const [index, title] of ["First", "Second", "Third"].entries())
+      await projectObject("ACME").createIssue(Date.now() + index, {
+        title,
+        description: index === 2 ? "x".repeat(400) : `${title} description`,
+        author: "owner",
+        requestId: uuid(),
+      });
 
-    home.script(
-      scripted([
-        { call: { name: "issues", arguments: () => ({ action: "list", project: "ACME" }) } },
-        {
-          call: {
-            name: "issues",
-            arguments: () => ({
-              action: "list",
-              project: "ACME",
-              after: { updatedAt: 0, number: 1 },
-            }),
-          },
-        },
-        { say: "Paged" },
-      ]),
-    );
+    home.script(issueCall({ action: "list", project: "ACME", limit: 1 }, "First page"));
+    await home.prompt("Page one", { answer: "First page" });
 
-    await home.prompt("Page it", { answer: "Paged" });
-
-    const results = await home.toolResults();
-
-    // SAFETY: every successful tracker result is one JSON object (agent.ts stringifies the
-    // tracker's answer), so parsing a successful result yields that object's fields.
-    const answers = results
-      .filter((entry) => entry.tool === "issues" && !entry.isError)
-      .map((entry) => JSON.parse(entry.text) as { readonly [key: string]: Schema.Json });
+    const first = await issueResult(home);
 
     // SAFETY: the list answer's `issues` is the array of issue records src/projects.ts describes.
-    const first = answers[0]?.issues as {
+    const firstPage = first.body.issues as {
+      number: number;
       description: string | null;
       descriptionClipped?: boolean;
     }[];
 
-    // SAFETY: a list past the cursor is the same page shape, with no rows.
-    const second = answers[1]?.issues as unknown[];
+    // SAFETY: `nextAfter` is the cursor object listIssues returns for the next page.
+    const cursor = first.body.nextAfter as { updatedAt: number; number: number };
 
-    expect(first).toHaveLength(1);
-    expect(first[0]?.description).toHaveLength(200);
-    expect(first[0]?.descriptionClipped).toBe(true);
-    expect(second).toEqual([]);
+    expect(firstPage).toHaveLength(1);
+    expect(firstPage[0]?.description).toHaveLength(200);
+    expect(firstPage[0]?.descriptionClipped).toBe(true);
+    expect(cursor).toMatchObject({ updatedAt: expect.any(Number), number: firstPage[0]?.number });
+
+    home.script(
+      issueCall({ action: "list", project: "ACME", limit: 1, after: cursor }, "Second page"),
+    );
+    await home.prompt("Page two", { answer: "Second page" });
+
+    const second = await issueResult(home);
+
+    // SAFETY: the second page has the same list answer shape as the first.
+    const secondPage = second.body.issues as { number: number }[];
+
+    expect(secondPage).toHaveLength(1);
+    expect(secondPage[0]?.number).not.toBe(firstPage[0]?.number);
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();

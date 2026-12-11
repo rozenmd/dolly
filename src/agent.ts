@@ -1453,6 +1453,12 @@ const REMOTE_ORIGIN_HOPS = 4;
 /** The most family ids one tracker access call names: the session and its eight nearest ancestors. */
 const ISSUES_FAMILY_MAX = 9;
 
+/** One step of `owner`'s family walk: a recorded parent, a confirmed parentless root, or unknown. */
+type IssuesParentStep =
+  | { readonly kind: "parent"; readonly id: string }
+  | { readonly kind: "root" }
+  | { readonly kind: "unknown" };
+
 /** What the `issues` tool answers when the session may not use the tracker at all. */
 const ISSUES_READ_REFUSAL =
   "This session may not use the issue tracker: only sessions started from the web app or an automation may.";
@@ -2776,9 +2782,12 @@ export class Agent extends DurableObject<Env> {
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
   };
   /**
-   * The `issues` tool's resolution of this object's own session, cached for the instance: the
-   * adoption record is immutable, and `owner`'s answer about its origin and family is stable, so
-   * one RPC per object instance is enough (an eviction resolves again).
+   * The `issues` tool's POSITIVE resolution of this object's own session, cached for the instance.
+   * There is no TTL: the adoption record is immutable and `owner`'s answer about its origin and
+   * family is stable, so a positive answer lives for this object's lifetime (an eviction resolves
+   * again). A refusal is never cached, so a late origin record can be seen by the next tool call.
+   * Nothing on this branch writes an automation origin record yet; that arrives with the
+   * automation-runs pull request.
    */
   private issuesActorCache?:
     | {
@@ -20027,12 +20036,25 @@ export class Agent extends DurableObject<Env> {
     const ancestors: string[] = [id];
     let current: string = id;
 
+    let reachedRoot = false;
+
     for (let hop = 0; hop < ISSUES_FAMILY_MAX - 1; hop++) {
-      const next = await this.issuesParent(current);
+      let step: IssuesParentStep;
 
-      if (next === undefined) break;
+      try {
+        step = await this.issuesParent(current);
+      } catch {
+        step = { kind: "unknown" };
+      }
 
-      const parent = parsePublicId(next);
+      if (step.kind === "unknown") break;
+
+      if (step.kind === "root") {
+        reachedRoot = true;
+        break;
+      }
+
+      const parent = parsePublicId(step.id);
 
       if (parent === undefined || ancestors.includes(parent)) break;
 
@@ -20040,15 +20062,22 @@ export class Agent extends DurableObject<Env> {
       current = parent;
     }
 
+    // A bounded walk that did not reach a parentless id cannot name a trustworthy root: refuse,
+    // even if the last id happens to have an otherwise usable record.
+    if (!reachedRoot) return { canRead: false, ancestors };
+
     // The root's origin, from `owner`'s own records. Automatic reviews are refused entirely (reads
     // included), just like GitHub- and Slack-started sessions; web sessions and automation runs are
-    // allowed. A failed or unknown walk refuses, never allows.
+    // allowed. `sessionOrigin` rejects when either thread document cannot be read, and that failure
+    // is a refusal here; its web default is trusted only after both reads completed with no thread
+    // record for the root.
     const origin = (await this.hostedFrom(id).catch(() => undefined))?.origin;
     let canRead = originMayUseTracker(origin);
 
     // An automation object's own record is not an origin `hostedFrom` walks to (the other security
     // readers keep refusing it), so the tracker reads the root's raw record here: the run and its
     // workers keep the tracker, while `originMayReadSessions` still refuses them other sessions.
+    // Nothing on this branch writes such a record yet; the automation-runs pull request will.
     if (!canRead) {
       const root = ancestors.at(-1);
       const recorded = root === undefined ? undefined : await this.ownedOrigin(root);
@@ -20066,39 +20095,70 @@ export class Agent extends DurableObject<Env> {
    * worker or its child has instead of an owner-side edge (a session object records its own
    * parent in its own storage; `owner` records only the home it minted).
    */
-  private async issuesParent(current: string) {
+  private async issuesParent(current: string): Promise<IssuesParentStep> {
     const local = await this.ctx.storage.get<string>(remoteParentKey(current));
 
-    const recorded = local ?? (await this.remoteParentOfHomed(current));
+    if (local === undefined) {
+      const remote = await this.remoteParentOfHomed(current);
 
-    if (recorded === undefined) return undefined;
+      if (remote.kind === "parent") return this.parentStep(remote.id);
 
+      if (remote.kind === "unknown") {
+        // A session `owner` hosts has no home and no `child-parent:`. It is a root when it names a
+        // conversation here, or when `hostedFrom` can place its origin; an unresolvable id stays
+        // unknown, never a root.
+        const conversation = await this.conversationOf(current).catch(() => undefined);
+
+        if (conversation !== undefined) return { kind: "root" };
+
+        const placed = await this.hostedFrom(current).catch(() => undefined);
+
+        if (placed?.origin !== undefined) return { kind: "root" };
+      }
+
+      return remote;
+    }
+
+    return this.parentStep(local);
+  }
+
+  /** A recorded parent address as a family step: public id, aliased conversation, or unknown. */
+  private async parentStep(recorded: string): Promise<IssuesParentStep> {
     // A spawn records the address it was given: a public id for a parent in an object of its own,
     // and the parent conversation's canonical id for one this object hosts. The public id is the
-    // name the tracker's project links, so a conversation id is mapped through `owner`'s own alias
-    // here; anything else is not a session and ends the walk.
+    // name the tracker's project links, so a conversation id is mapped through owner's own alias.
     const parent = parsePublicId(recorded);
 
-    if (parent !== undefined) return parent;
+    if (parent !== undefined) return { kind: "parent", id: parent };
 
     const conversation = Number(recorded);
 
-    if (!Number.isSafeInteger(conversation) || conversation <= 0) return undefined;
+    if (!Number.isSafeInteger(conversation) || conversation <= 0) return { kind: "unknown" };
 
-    // SAFETY: the record was checked to be a positive safe integer here, and a conversation id is
-    // exactly that number branded (pi-durable).
-    return this.sessionAlias(conversation as ConversationId).catch(() => undefined);
+    // SAFETY: the record was checked to be a positive safe integer immediately above, and a
+    // conversation id is exactly that number branded (pi-durable).
+    const aliased = await this.sessionAlias(conversation as ConversationId).catch(() => undefined);
+
+    return aliased === undefined ? { kind: "unknown" } : { kind: "parent", id: aliased };
   }
 
-  /** The parent record a session object holds for the session it adopted, asked through its home. */
-  private async remoteParentOfHomed(current: string) {
+  /**
+   * The parent record a session object holds for the session it adopted, asked through its home.
+   * No home is an id owner cannot place; a home whose object answers no parent is a confirmed root;
+   * a failed or unreadable RPC is `unknown`, never a parentless root.
+   */
+  private async remoteParentOfHomed(current: string): Promise<IssuesParentStep> {
     const home = await this.ctx.storage.get<string>(homeKey(current));
 
-    if (home === undefined) return undefined;
+    if (home === undefined) return { kind: "unknown" };
 
-    return this.env.AGENT.getByName(home)
-      .adoptedParent(current)
-      .catch(() => undefined);
+    try {
+      const id = await this.env.AGENT.getByName(home).adoptedParent(current);
+
+      return id === undefined ? { kind: "root" } : { kind: "parent", id };
+    } catch {
+      return { kind: "unknown" };
+    }
   }
 
   /**
@@ -20138,7 +20198,11 @@ export class Agent extends DurableObject<Env> {
 
       const cached = this.issuesActorCache;
 
-      if (cached !== undefined && cached.for === adopted.publicId) return cached.actor;
+      // Only a positive answer is cached, for the object's life (there is no expiry): a refusal is
+      // re-asked on the next tool call, so a late automation origin record cannot lock a run out
+      // until eviction. The automation-runs pull request is what starts writing such records.
+      if (cached !== undefined && cached.for === adopted.publicId && cached.actor.canRead)
+        return cached.actor;
 
       const origin = await this.env.AGENT.getByName("owner")
         .issuesOrigin(adopted.publicId)
@@ -20152,7 +20216,7 @@ export class Agent extends DurableObject<Env> {
         canRead: origin.canRead,
       };
 
-      this.issuesActorCache = { for: adopted.publicId, actor };
+      if (actor.canRead) this.issuesActorCache = { for: adopted.publicId, actor };
 
       return actor;
     }
@@ -20179,17 +20243,25 @@ export class Agent extends DurableObject<Env> {
     const conversations = await this.harness.commit(async (tx) => {
       const ids: ConversationId[] = [];
       let record = await tx.conversation(conversationId);
+      let reachedRoot = false;
 
       for (let hop = 0; record !== undefined && hop < ISSUES_FAMILY_MAX; hop++) {
         ids.push(record.id);
-        record =
-          record.owner === undefined
-            ? undefined
-            : await tx.conversation(record.owner.conversationId);
+
+        if (record.owner === undefined) {
+          reachedRoot = true;
+          break;
+        }
+
+        record = await tx.conversation(record.owner.conversationId);
       }
 
-      return ids;
+      // A bounded walk that did not end at a parentless conversation cannot name a root; refuse
+      // rather than treating the last hop as if it were one.
+      return reachedRoot ? ids : [];
     }, BACKGROUND_CONTEXT);
+
+    if (conversations.length === 0) return [];
 
     const aliases = await Promise.all(conversations.map((id) => this.sessionAlias(id)));
 
@@ -20535,9 +20607,18 @@ export class Agent extends DurableObject<Env> {
     return originMayReadSessions(await this.sessionOrigin(conversationId));
   }
 
-  /** The tracker's narrower gate: only a session whose root started from the web app. */
+  /**
+   * The tracker's own gate. `sessionOrigin` reads both the GitHub and Slack thread documents; if
+   * either read is unreadable it rejects, and this catch refuses rather than falling through to a
+   * web default. The web default is trusted only when both reads completed and neither has a
+   * thread record for the root. This does not change the shared origin default other gates use.
+   */
   private async trackerMayRead(conversationId: ConversationId) {
-    return originMayUseTracker(await this.sessionOrigin(conversationId));
+    try {
+      return originMayUseTracker(await this.sessionOrigin(conversationId));
+    } catch {
+      return false;
+    }
   }
 
   /** GitHub's visibility of each repository the App can reach; an empty map when GitHub can't say. */
