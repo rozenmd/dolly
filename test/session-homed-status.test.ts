@@ -1,0 +1,655 @@
+import { env } from "cloudflare:workers";
+import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { mockFetch } from "./titles";
+import { sessionObjectNameOf } from "./session-id";
+import { mintObjectSessionId } from "../src/session-id";
+import { homeKey } from "../src/session-home";
+import { sessionOriginKey } from "../src/session-origin";
+import { GitHubThreads } from "../src/github-inbox";
+import { ConversationWorkspace } from "../src/workspace";
+import { Agent } from "../src/agent";
+
+/**
+ * `task_status` and `cancel_task` on a session that lives in its own object
+ * (`session-<16-character id>`), for every caller/target pair this step covers.
+ *
+ * `owner` is the only object that keeps the records saying where a session lives (`home:`), who
+ * spawned it (`child-parent:`) and what it is (`session-origin:`). A target in an object of its own
+ * is no conversation here, so `Coordination.reach` cannot place it and both tools used to answer a
+ * name they did not know — even for a caller main would allow, if every session were hosted here.
+ *
+ * The rule this file pins, which is main's rule read with both sessions in `owner`:
+ *
+ * | caller                          | target                                 | task_status | cancel_task |
+ * | ------------------------------- | -------------------------------------- | ----------- | ----------- |
+ * | web-rooted, writable            | a parentless web session in its object  | reads       | refuses     |
+ * | web-rooted, writable            | another session's worker in its object  | reads       | refuses     |
+ * | web-rooted, writable            | its own child in its object             | reads       | stops it    |
+ * | web-rooted, read-only           | either stranger above                   | refuses     | refuses     |
+ * | not web-rooted                  | either stranger above                   | refuses     | refuses     |
+ * | a session in its own object     | a parentless web session in its object  | reads       | refuses     |
+ * | a session in its own object     | another session's worker in its object  | reads       | refuses     |
+ * | a session in its own object     | its own child in its object             | reads       | stops it    |
+ *
+ * "reads" is what `task_status` shows for a session in its own object: its state, its title, its
+ * evidence block when its object sends one, and its transcript tail — the fields the tool shows for
+ * a local session, minus the mode, model and creation instant, which only the target's own parent
+ * records here.
+ *
+ * Real Durable Objects, real storage and real RPC throughout: `createSession`, `createWebSession`
+ * and `spawnChild` are the production creation paths, `Coordination.status`/`cancel` are the calls
+ * the tools' execute makes, and the transcript read is the target object's own. The fake provider
+ * answers the runs a spawn starts; nothing here contacts a provider, a container or GitHub.
+ */
+
+/** What every seeded credential carries: a JWT with an account id and a far-future expiry. */
+const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+/** The refresh token the seeded credential carries; no test here needs a refresh. */
+const REFRESH = "test-refresh";
+
+/** An OpenAI catalogue model, so a session started here is one this build knows. */
+const MODEL = "gpt-6-luna";
+
+const owner = () => env.AGENT.getByName("owner");
+
+/** The object that hosts a session: its home, named by the public id `owner` minted. */
+const object = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+/** One value in one object's key-value storage. */
+function stored<T>(name: string, key: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
+}
+
+/**
+ * `owner`'s key-value calls, from here until the spies are restored, and **only** those: the spies
+ * are installed on `owner`'s own storage instance, so a session object's reads and writes are not
+ * recorded here.
+ */
+function countStorage() {
+  return runInDurableObject(owner(), (_, state) => {
+    const spies = {
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      list: vi.spyOn(state.storage, "list"),
+      delete: vi.spyOn(state.storage, "delete"),
+    };
+
+    for (const spy of Object.values(spies)) spy.mockClear();
+
+    return spies;
+  });
+}
+
+/** The keys one `get` call read: the batched array of keys, or the single key. */
+function getKeys(call: readonly unknown[]): string[] {
+  const [first] = call;
+
+  return Array.isArray(first) ? first.map(String) : [String(first)];
+}
+
+/** The storage operations those spies recorded, as the counts a change is measured by. */
+function counted(spies: {
+  get: { mock: { calls: readonly unknown[][] } };
+  put: { mock: { calls: readonly unknown[][] } };
+  list: { mock: { calls: readonly unknown[][] } };
+  delete: { mock: { calls: readonly unknown[][] } };
+}) {
+  return {
+    get: spies.get.mock.calls.length,
+    put: spies.put.mock.calls.length,
+    list: spies.list.mock.calls.length,
+    delete: spies.delete.mock.calls.length,
+  };
+}
+
+/** A Codex Responses SSE stream answering `text`, so a delivered turn ends cleanly. */
+function answer(text: string) {
+  const item = {
+    type: "message",
+    id: "msg_homed",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_homed", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_homed",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+/**
+ * A session the web app starts while the `web` switch is off: `owner` hosts it, as it does on main,
+ * and its root conversation is what makes it a session started from the web app.
+ */
+async function webSessionInOwner(workspace?: { repository: string }) {
+  await owner().setSessionObjects(false);
+
+  const created = await owner().createSession(workspace === undefined ? {} : { workspace });
+
+  if (!("id" in created)) throw new Error(`owner refused the start: ${JSON.stringify(created)}`);
+
+  const conversation = await stored<ConversationId>("owner", `session:${created.id}`);
+
+  if (conversation === undefined) throw new Error(`owner hosts no session ${created.id}`);
+
+  return { publicId: created.id, conversation };
+}
+
+/** A web session `owner` creates in an object of its own, through the one web creation path. */
+async function webSessionInObject() {
+  await owner().setSessionObjects(false, undefined, { web: true });
+
+  const created = await owner().createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
+
+  if ("error" in created) throw new Error(`the web creation was refused: ${created.error}`);
+
+  return created.publicId;
+}
+
+/** A worker `owner` spawned into its own object from `parentPublicId`, behind the setting. */
+async function workerInObject(
+  parentPublicId: string,
+  request: { content?: string; mode?: "ask" | "code" | "scratch" } = {},
+) {
+  await owner().setSessionObjects(true);
+
+  const spawned = await owner().spawnChild(parentPublicId, {
+    content: request.content ?? "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+    ...(request.mode !== undefined && { mode: request.mode }),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  return spawned.id;
+}
+
+/** The conversation a session object adopted: the id its own transcripts are keyed by. */
+function adoptedConversation(publicId: string) {
+  return runInDurableObject(object(publicId), (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error(`${publicId} adopted no conversation`);
+
+    return adopted.conversation;
+  });
+}
+
+/** Whether `agent` reads a conversation as a session started from the web app. */
+function startedFromWeb(agent: Agent, conversation: ConversationId) {
+  return agent["startedFromWeb"](conversation);
+}
+
+/** Wait until a session object reports its own session idle: a spawned child's first turn ends. */
+const idle = (publicId: string) =>
+  expect
+    .poll(
+      async () =>
+        await object(publicId)
+          .status()
+          .then((status) => status.state)
+          .catch(() => "unreadable"),
+      { timeout: 60_000, interval: 100 },
+    )
+    .toBe("idle");
+
+/** `Coordination.status`, the call `task_status`'s execute makes, in the object hosting `caller`. */
+function statusIn(name: string, caller: ConversationId, id: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    Effect.runPromise(agent["coordination"].status(caller, id)),
+  );
+}
+
+/** `Coordination.cancel`, the call `cancel_task`'s execute makes, in the object hosting `caller`. */
+function cancelIn(name: string, caller: ConversationId, id: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) =>
+    Effect.runPromise(agent["coordination"].cancel(caller, id)),
+  );
+}
+
+/** Main's refusal for a name neither the caller's records nor `owner`'s place. */
+const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
+
+/** Main's refusal for a session that exists but this caller may not read. */
+const notReachable = (id: string) => `\`${id}\` is not a task this session spawned or its parent.`;
+
+/** Main's sentence for a target this session did not spawn. */
+const cannotCancel = (id: string) =>
+  `\`${id}\` was not spawned by this session; cancel_task only cancels tasks this session started with spawn_task.`;
+
+/** The sentence `cancel_task` gives a child of its own with nothing running. */
+const nothingToCancel = (id: string) =>
+  `Nothing to cancel on \`${id}\` (idle, done, or an external run this server doesn't own).`;
+
+beforeEach(async () => {
+  await reset();
+
+  // The owner is the only object with a credential: a session object reaches it through
+  // OwnerServices, never by keeping a copy.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access: ACCESS,
+      refresh: REFRESH,
+      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+      expires: Date.now() + 30 * 86_400_000,
+    });
+  });
+
+  // Every run a spawn starts is answered by the fake provider, so nothing reaches a network.
+  mockFetch(async () => answer("Noted"));
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await abortAllDurableObjects();
+});
+
+it("reads a parentless web session in its own object from a web session owner hosts", async () => {
+  const sender = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  // The rule this rides on, from `owner`'s own conversation: a session started from the web app may
+  // reach every session.
+  expect(
+    await runInDurableObject(owner(), (agent) => startedFromWeb(agent, sender.conversation)),
+  ).toBe(true);
+
+  const asked = vi.spyOn(Agent.prototype, "statusFrom");
+  const read = await statusIn("owner", sender.conversation, target);
+
+  if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+
+  // The fields the tool shows for a session here: its state, its title, its evidence block and its
+  // transcript tail. The target has run nothing, so it reads idle and done.
+  expect(read.state).toBe("done");
+  expect(read.text).toContain(`Task \`${target}\` — *done* (idle)`);
+  expect(read.text).toContain("*Recent transcript:*");
+  // No mode, model or creation instant: those are the target's own parent's record of it, and this
+  // caller is not its parent.
+  expect(read.text).not.toContain("createdAt=");
+  expect(read.text).not.toContain(MODEL);
+
+  // A caller `owner` hosts reads it here: the relay a session object makes is not on this path, so
+  // no `statusFrom` call is made for it at all.
+  expect(asked).not.toHaveBeenCalled();
+}, 120_000);
+
+it("reads another session's worker from a web-rooted caller, as main lets it reach any session", async () => {
+  const sender = await webSessionInOwner();
+
+  // A worker of a session that is not the sender: no edge between the two, and no registry entry.
+  const other = await webSessionInOwner();
+  const worker = await workerInObject(other.publicId);
+
+  await idle(worker);
+
+  const read = await statusIn("owner", sender.conversation, worker);
+
+  if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+
+  expect(read.text).toContain(`Task \`${worker}\` — *done* (idle)`);
+
+  // A stop is main's narrower rule: a session may only stop the tasks it spawned, so this is
+  // refused in main's words — for a worker of another session exactly as for a web session.
+  expect(await cancelIn("owner", sender.conversation, worker)).toBe(cannotCancel(worker));
+}, 120_000);
+
+it("refuses a reader who is not web-rooted, and a read-only one, exactly as main does", async () => {
+  const sender = await webSessionInOwner({ repository: "octo/app" });
+  const target = await webSessionInObject();
+
+  // A session whose root is a GitHub thread rather than the composer: not web-started, so the rule
+  // that lets a web session reach every session does not apply to it.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const threads = await tx.doc(GitHubThreads);
+
+      threads.threads["octo/app#1"] = { id: sender.conversation, events: {} };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  expect(
+    await runInDurableObject(owner(), (agent) => startedFromWeb(agent, sender.conversation)),
+  ).toBe(false);
+
+  expect(await statusIn("owner", sender.conversation, target)).toEqual({
+    ok: false,
+    error: notReachable(target),
+  });
+
+  // The same sender, web-started but read-only (a reviewer): it must not read a session outside its
+  // own family, exactly as the local rule already says.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const threads = await tx.doc(GitHubThreads);
+      const workspace = await tx.doc(ConversationWorkspace, sender.conversation);
+
+      delete threads.threads["octo/app#1"];
+
+      const config = workspace.config;
+
+      if (config === undefined || config === null)
+        throw new Error("the sender has no checkout config to make read-only");
+
+      config.readOnly = true;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  expect(
+    await runInDurableObject(owner(), (agent) => startedFromWeb(agent, sender.conversation)),
+  ).toBe(true);
+
+  expect(await statusIn("owner", sender.conversation, target)).toEqual({
+    ok: false,
+    error: notReachable(target),
+  });
+}, 120_000);
+
+it("reads and refuses from a session in its own object, through owner's records alone", async () => {
+  const sender = await webSessionInObject();
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(sender);
+
+  // The trap: inside a session object the adopted conversation is web-started by local reading, so
+  // nothing here may rest on that answer. `owner`'s walk is what authorises — and `owner` really is
+  // the object asked, with the sender's own id.
+  expect(
+    await runInDurableObject(object(sender), (agent) => startedFromWeb(agent, conversation)),
+  ).toBe(true);
+
+  const asked = vi.spyOn(Agent.prototype, "statusFrom");
+
+  const read = await statusIn(sessionObjectNameOf(sender), conversation, target);
+
+  if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+
+  expect(read.text).toContain(`Task \`${target}\` — *done* (idle)`);
+  expect(asked).toHaveBeenCalledWith(sender, target, 12);
+
+  // A stop is main's narrower rule, and this session spawned nothing here: refused in its words,
+  // and the question went to `owner` rather than being answered in this object.
+  const askedToStop = vi.spyOn(Agent.prototype, "stopFrom");
+
+  expect(await cancelIn(sessionObjectNameOf(sender), conversation, target)).toBe(
+    cannotCancel(target),
+  );
+  expect(askedToStop).toHaveBeenCalledWith(sender, target);
+}, 120_000);
+
+it("refuses a session in its own object whose root is not the web app, or which is read-only", async () => {
+  const target = await webSessionInObject();
+
+  // A worker under a GitHub-rooted session: its own object, and `owner` records the thread as the
+  // chain's root. Main reads it as not web-started, so it may only reach its own family.
+  const rooted = await webSessionInOwner({ repository: "octo/app" });
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const threads = await tx.doc(GitHubThreads);
+
+      threads.threads["octo/app#2"] = { id: rooted.conversation, events: {} };
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const stranger = await workerInObject(rooted.publicId);
+
+  expect(
+    await statusIn(sessionObjectNameOf(stranger), await adoptedConversation(stranger), target),
+  ).toEqual({ ok: false, error: notReachable(target) });
+
+  // A worker in ask mode: its own checkout is read-only, which is main's own leg for reaching
+  // outside a family. The veto is applied where that workspace lives, before anything is asked.
+  // (It needs a repository to have a checkout at all: an ask-mode worker without one has no
+  // workspace here, exactly as a local one would have none, so it is not read-only in either home.)
+  const writable = await webSessionInOwner({ repository: "octo/app" });
+  const readonly = await workerInObject(writable.publicId, { mode: "ask" });
+  const conversation = await adoptedConversation(readonly);
+  const asked = vi.spyOn(Agent.prototype, "statusFrom");
+
+  expect(await statusIn(sessionObjectNameOf(readonly), conversation, target)).toEqual({
+    ok: false,
+    error: notReachable(target),
+  });
+  expect(asked).not.toHaveBeenCalled();
+}, 180_000);
+
+it("stops its own child in its own object idempotently, and nothing it did not spawn", async () => {
+  const sender = await webSessionInObject();
+  const conversation = await adoptedConversation(sender);
+
+  // The session object spawns its own child through the same boundary the tool uses.
+  const spawned = await runInDurableObject(object(sender), (agent) =>
+    agent["spawnChild"](sender, { content: "Do it", requestId: crypto.randomUUID() }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  await idle(spawned.id);
+
+  // Its own child is the one target `cancel_task` may act on, and a second call on an idle child is
+  // the same answer rather than a second stop or a failure.
+  const first = await cancelIn(sessionObjectNameOf(sender), conversation, spawned.id);
+  const second = await cancelIn(sessionObjectNameOf(sender), conversation, spawned.id);
+
+  expect(first).toBe(nothingToCancel(spawned.id));
+  expect(second).toBe(first);
+
+  // A parentless web session in an object of its own is not its child: refused, and nothing moves.
+  const stranger = await webSessionInObject();
+
+  expect(await cancelIn(sessionObjectNameOf(sender), conversation, stranger)).toBe(
+    cannotCancel(stranger),
+  );
+}, 180_000);
+
+it("fails closed on an unknown id, a mismatched record and a create that never finished", async () => {
+  const sender = await webSessionInOwner();
+  const unknownId = mintObjectSessionId();
+
+  // Nothing is homed yet, so the in-memory gate answers both tools for nothing at all.
+  const spies = await countStorage();
+
+  expect(await statusIn("owner", sender.conversation, unknownId)).toEqual({
+    ok: false,
+    error: unknownSession(unknownId),
+  });
+  expect(counted(spies)).toEqual({ get: 2, put: 0, list: 0, delete: 0 });
+
+  expect(await cancelIn("owner", sender.conversation, unknownId)).toBe(cannotCancel(unknownId));
+
+  // A home that names another object: `owner`'s write always names `session-<id>`, so this is not a
+  // session this object can read.
+  const mismatched = mintObjectSessionId();
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      "homes:any": true,
+      [homeKey(mismatched)]: sessionObjectNameOf(mintObjectSessionId()),
+      [sessionOriginKey(mismatched)]: { kind: "web", at: Date.now() },
+    });
+  });
+
+  await owner().hasHomes();
+
+  const mismatch = await countStorage();
+
+  expect(await statusIn("owner", sender.conversation, mismatched)).toEqual({
+    ok: false,
+    error: unknownSession(mismatched),
+  });
+
+  // The two reads a miss always cost (the alias and the recorded parent), then the one batched read
+  // of the home and the two parent edges: no read of the object, no RPC to it and no write.
+  expect(mismatch.get.mock.calls.map(getKeys)).toEqual([
+    [`session:${mismatched}`],
+    [`child-parent:${mismatched}`],
+    [homeKey(mismatched), `child-parent:${mismatched}`, `child-parent:${sender.conversation}`],
+  ]);
+  expect(counted(mismatch)).toEqual({ get: 3, put: 0, list: 0, delete: 0 });
+
+  // A home and an origin but no adoption: the object exists and hosts no session it may report on,
+  // which is still an unknown name to the caller rather than an idle worker.
+  const begun = mintObjectSessionId();
+
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [homeKey(begun)]: sessionObjectNameOf(begun),
+      [sessionOriginKey(begun)]: { kind: "web", at: Date.now() },
+    });
+  });
+
+  const creating = await countStorage();
+
+  expect(await statusIn("owner", sender.conversation, begun)).toEqual({
+    ok: false,
+    error: unknownSession(begun),
+  });
+
+  // The two miss reads, the batched read, then the home the forward resolves: and no write anywhere.
+  // The two miss reads, the batched read, then the home the forward resolves — and no write
+  // anywhere. (The unadopted object's own startup borrows `owner`'s model settings through the
+  // seam as it wakes, which is the settings read filtered out here: not this rung's cost.)
+  expect(
+    creating.get.mock.calls.map(getKeys).filter((keys) => !keys.includes("settings:default-model")),
+  ).toEqual([
+    [`session:${begun}`],
+    [`child-parent:${begun}`],
+    [homeKey(begun), `child-parent:${begun}`, `child-parent:${sender.conversation}`],
+    [homeKey(begun)],
+  ]);
+  expect(counted(creating).put).toBe(0);
+  expect(counted(creating).delete).toBe(0);
+}, 180_000);
+
+it("adds no read and no call on any path when nothing is homed", async () => {
+  const sender = await webSessionInOwner();
+  const target = mintObjectSessionId();
+
+  // The premise: no session object was ever created here, so `homes:any` was never written. This is
+  // the deployed state — the setting is off — and every path that reaches the new rung has to cost
+  // exactly what it cost before.
+  expect(await stored("owner", "homes:any")).toBeUndefined();
+
+  const asked = vi.spyOn(Agent.prototype, "statusFrom");
+  const askedToStop = vi.spyOn(Agent.prototype, "stopFrom");
+  const spies = await countStorage();
+
+  expect(await statusIn("owner", sender.conversation, target)).toEqual({
+    ok: false,
+    error: unknownSession(target),
+  });
+  expect(await cancelIn("owner", sender.conversation, target)).toBe(cannotCancel(target));
+
+  // A miss cost the alias and the recorded parent before this change, and costs the same now: the
+  // in-memory gate answers before the home is ever read, and no RPC is made either.
+  expect(spies.get.mock.calls.map(getKeys)).toEqual([
+    [`session:${target}`],
+    [`child-parent:${target}`],
+    [`session:${target}`],
+    [`child-parent:${target}`],
+  ]);
+  expect(counted(spies)).toEqual({ get: 4, put: 0, list: 0, delete: 0 });
+  expect(asked).not.toHaveBeenCalled();
+  expect(askedToStop).not.toHaveBeenCalled();
+
+  // The same inside a session object, for an id that cannot name one of its own: no RPC to `owner`
+  // either, because the shape gate answers in memory first.
+  const hosted = await webSessionInObject();
+  const conversation = await adoptedConversation(hosted);
+  const localAsked = vi.spyOn(Agent.prototype, "statusFrom");
+
+  expect(await statusIn(sessionObjectNameOf(hosted), conversation, "not-a-session")).toEqual({
+    ok: false,
+    error: unknownSession("not-a-session"),
+  });
+  expect(localAsked).not.toHaveBeenCalled();
+}, 180_000);
+
+it("refuses cleanly against an owner and objects one deploy behind", async () => {
+  const target = await webSessionInObject();
+  const sender = await webSessionInObject();
+  const conversation = await adoptedConversation(sender);
+
+  // An `owner` one deploy behind has no such methods: Durable Object RPC rejects the call. The tool
+  // answers main's refusal instead of failing, and nothing is written anywhere.
+  vi.spyOn(Agent.prototype, "statusFrom").mockImplementationOnce(async () => {
+    throw new Error('The RPC receiver does not implement the method "statusFrom".');
+  });
+  vi.spyOn(Agent.prototype, "stopFrom").mockImplementationOnce(async () => {
+    throw new Error('The RPC receiver does not implement the method "stopFrom".');
+  });
+
+  expect(await statusIn(sessionObjectNameOf(sender), conversation, target)).toEqual({
+    ok: false,
+    error: unknownSession(target),
+  });
+  expect(await cancelIn(sessionObjectNameOf(sender), conversation, target)).toBe(
+    cannotCancel(target),
+  );
+
+  // An `owner` ahead of this build: an answer shaped in a way this one does not know is a refusal,
+  // never a thrown tool call or half a status.
+  // SAFETY: the point of this mock is an answer this build's type does not describe.
+  vi.spyOn(Agent.prototype, "statusFrom").mockImplementationOnce(
+    async () => ({ future: "shape" }) as never,
+  );
+
+  expect(await statusIn(sessionObjectNameOf(sender), conversation, target)).toEqual({
+    ok: false,
+    error: unknownSession(target),
+  });
+
+  // An older target object's status answer: no title, no evidence, no last answer — every field
+  // this build treats as optional — still renders its state and its tail.
+  const older = await webSessionInOwner();
+
+  // SAFETY: an object one deploy behind answers without the fields this build's type lists.
+  vi.spyOn(Agent.prototype, "status").mockImplementationOnce(
+    async () => ({ state: "idle", tail: ["an older line"] }) as never,
+  );
+
+  const read = await statusIn("owner", older.conversation, target);
+
+  if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+
+  expect(read.text).toContain("an older line");
+  expect(read.text).toContain("*(untitled)*");
+  expect(read.text).not.toContain("*Evidence*");
+
+  // A newer object's answer, with a field this build does not know, reads the same way.
+  // SAFETY: an object one deploy ahead answers a field this build's type does not list.
+  vi.spyOn(Agent.prototype, "status").mockImplementationOnce(
+    async () => ({ state: "running", tail: [], future: true }) as never,
+  );
+
+  const newer = await statusIn("owner", older.conversation, target);
+
+  if (!newer.ok) throw new Error(`the status was refused: ${newer.error}`);
+
+  expect(newer.state).toBe("running");
+  expect(newer.text).toContain("_(no transcript yet)_");
+}, 180_000);

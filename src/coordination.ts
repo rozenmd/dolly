@@ -2243,7 +2243,7 @@ export class Coordination {
     // reach.
     if (!reached.ok) {
       const elsewhere = yield* attempt("session.status_elsewhere", () =>
-        this.statusElsewhere(caller, id, lines, context),
+        this.statusElsewhere(caller, id, lines),
       );
 
       if (elsewhere === undefined) return { ok: false as const, error: reached.error };
@@ -2362,27 +2362,22 @@ export class Coordination {
    * the records (`CoordinationDeps.statusElsewhere`): `owner`'s own in `owner`, and `owner` asked
    * from a session object, where nothing but `owner` has them.
    *
-   * Two gates come first, and both refuse for nothing. The in-memory shape gate is the one `homed`
-   * asks for a message, so an id that cannot name a session in an object of its own costs no read
-   * and no RPC — which is what a deployment that hosts nothing sees. The second is main's own
-   * read-only rule, applied where the caller's workspace lives: a read-only session stays within its
-   * own family, and this rung only ever reaches outside it, so no read-only session gains a reach
-   * `reach` refuses it. A rung that fails is a refusal in this object's words, never a failed call.
+   * The in-memory shape gate comes first: it is the one `homed` asks for a message, so an id that
+   * cannot name a session in an object of its own costs no read and no RPC — which is what a
+   * deployment that hosts nothing sees. Main's read-only rule is the rung's own business, because
+   * the caller's workspace lives in whichever object hosts it (`statusElsewhere` there). A rung that
+   * fails is a refusal in this object's words, never a failed call.
    */
   private async statusElsewhere(
     caller: ConversationId,
     id: string,
     lines: number,
-    context: Context,
   ): Promise<RemoteStatus | { error: string } | undefined> {
     const elsewhere = this.deps.statusElsewhere;
 
     if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
 
     try {
-      if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)))
-        return undefined;
-
       return await elsewhere(caller, id, lines);
     } catch {
       return undefined;

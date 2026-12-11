@@ -5020,6 +5020,13 @@ export class Agent extends DurableObject<Env> {
       return "error" in answer ? answer : answer.status;
     }
 
+    // Main's read-only leg, from the caller's own workspace, before anything is asked: a read-only
+    // session stays within its own family, and this rung only ever asks about a session outside it.
+    // `owner` cannot read this workspace, so the veto is applied here — it only ever narrows, and a
+    // refusal names the target no differently from the one `reach` gives.
+    if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)))
+      return { error: unreachableSession(id) };
+
     try {
       const answer = readStatusFromAnswer(
         await this.env.AGENT.getByName("owner").statusFrom(this.callerName(), id, lines),
