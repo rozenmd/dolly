@@ -125,8 +125,8 @@ function shellOutcome(text: string) {
   return { exitCode: code ? Number(code[1]) : undefined, output: text };
 }
 
-/** What a call was doing, for the failure list. */
-function subject(call: Call | undefined) {
+/** What a call was doing, for the failure list: masked first, clipped second (see the mask below). */
+function subject(call: Call | undefined, mask: (text: string) => string) {
   if (!call) return "";
 
   const args = call.args;
@@ -141,7 +141,7 @@ function subject(call: Call | undefined) {
   ]) {
     const text = value?.trim();
 
-    if (text) return text.replace(/\s+/g, " ").slice(0, 200);
+    if (text) return mask(text).replace(/\s+/g, " ").slice(0, 200);
   }
 
   return "";
@@ -151,8 +151,25 @@ function subject(call: Call | undefined) {
 const messagesOf = (entries: readonly EntryRecord[]): PiMessage[] =>
   entries.flatMap((entry) => entry.model ?? []);
 
-/** The facts a transcript holds: failures the tools reported, commands run, files, git and PR. */
-export function evidenceFromTranscript(entries: readonly EntryRecord[]) {
+/** The identity mask, for the callers that carry text out of its own object and for those that do not. */
+const unmasked = (text: string) => text;
+
+/**
+ * The facts a transcript holds: failures the tools reported, commands run, files, git and PR.
+ *
+ * `mask` runs on every raw string BEFORE this extraction clips it — a command head's 60 characters,
+ * a failure subject's 200, its error head and tail, a commit summary's 80 — because an answer that
+ * leaves this object is masked first and cut second: `redact` matches the whole stored value, so a
+ * secret cut at a limit no longer matches and its fragment would be served. Passed by both readers
+ * whose answer leaves: `Agent.status` (this object's own answer, which `owner` and the caller's
+ * tool result, wake and failed-run notice read) and `Coordination.hostedStatus`. Absent, the
+ * transcript is read as written — the text a `task_status` renders inside this object and the
+ * handoff block a parent here reads.
+ */
+export function evidenceFromTranscript(
+  entries: readonly EntryRecord[],
+  mask: (text: string) => string = unmasked,
+) {
   const calls = new Map<string, Call>();
   const files: string[] = [];
   const commands: string[] = [];
@@ -169,7 +186,9 @@ export function evidenceFromTranscript(entries: readonly EntryRecord[]) {
     if (message.role === "assistant") {
       // Only the newest answer decides whether the last run ended on an error.
       lastRunError =
-        message.stopReason === "error" ? message.errorMessage || "Model request failed" : undefined;
+        message.stopReason === "error"
+          ? mask(message.errorMessage || "Model request failed")
+          : undefined;
 
       for (const block of message.content)
         if (block.type === "toolCall")
@@ -185,12 +204,15 @@ export function evidenceFromTranscript(entries: readonly EntryRecord[]) {
     if (message.role !== "toolResult") continue;
     const call = calls.get(message.toolCallId);
     const tool = call?.name ?? message.toolName;
-    const what = subject(call);
-    const key = `${tool}::${what}`;
+    const what = subject(call, mask);
+    // The retry key is matched on the UNMASKED subject: two different commands that only look the
+    // same once a secret in them is masked are not a retry of each other, and keying on the masked
+    // text would report "a later attempt got past this" for a failure nothing retried.
+    const key = `${tool}::${subject(call, unmasked)}`;
     const text = textOf(message.content);
 
     if (tool === "shell" && call?.args.command) {
-      const head = commandHead(call.args.command);
+      const head = commandHead(mask(call.args.command));
 
       if (head && !commands.includes(head)) commands.push(head);
     }
@@ -204,10 +226,10 @@ export function evidenceFromTranscript(entries: readonly EntryRecord[]) {
     const refusal = Schema.decodeUnknownOption(Refusal)(text.slice(text.indexOf("{")));
     let failed: string | undefined;
 
-    if (message.isError) failed = clipError(text);
-    else if (Option.isSome(refusal)) failed = clipError(refusal.value.error);
+    if (message.isError) failed = clipError(mask(text));
+    else if (Option.isSome(refusal)) failed = clipError(mask(refusal.value.error));
     else if (outcome.exitCode !== undefined && outcome.exitCode !== 0)
-      failed = `exited ${outcome.exitCode}: ${clipError(outcome.output)}`;
+      failed = `exited ${outcome.exitCode}: ${clipError(mask(outcome.output))}`;
 
     if (failed) {
       raw.push({ tool, what, errorTail: failed, laterPassed: false, key });
@@ -222,7 +244,11 @@ export function evidenceFromTranscript(entries: readonly EntryRecord[]) {
       files.push(path);
 
     const action = call?.args.action;
-    const summary = call?.args.message?.split("\n")[0]?.slice(0, 80);
+
+    const summary =
+      call?.args.message === undefined
+        ? undefined
+        : mask(call.args.message).split("\n")[0]?.slice(0, 80);
 
     if (tool === "workspace" && (action === "commit" || action === "push"))
       git.push(action === "commit" && summary ? `commit "${summary}"` : action);
@@ -344,6 +370,14 @@ export function tail(text: string, max: number) {
   if (text.length <= max) return text;
 
   return `[… ${text.length - max} earlier characters omitted …]\n${text.slice(-max)}`;
+}
+
+/** How much of a session's last answer a status read carries back, to a parent or another object. */
+export const ASSISTANT_TAIL_CHARS = 600;
+
+/** The end of a session's last answer, clipped, saying how much came before it. */
+export function lastReplyTail(text: string) {
+  return tail(text.trim(), ASSISTANT_TAIL_CHARS);
 }
 
 export type ChildCheckout =
