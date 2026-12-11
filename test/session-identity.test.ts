@@ -96,6 +96,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   // The same decision, for a wait: the caller is the waiter the registration is written for
   // (waitFrom in agent.ts).
   { rpc: "waitFrom", caller: { at: "argument", index: 0 } },
+  // The same session, for a stop: `owner` checks the target's recorded parent against it before
+  // anything is stopped (cancelFrom in agent.ts).
+  { rpc: "cancelFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
   // A GitHub delivery's session asking `owner` for its prompt, and handing a posted review back
@@ -457,9 +460,13 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
     ({ childId }) => ({ name: "cancel_task", arguments: { taskId: childId } }),
     // A stranger in an object of its own. A's root is the web app, so a status read of it is
     // allowed ("if every session were hosted in owner") and reaches `owner`'s general rung, made
-    // with A's own id and never with the target's; a stop of it is main's refusal, as it always was.
+    // with A's own id and never with the target's; a stop of it is main's refusal, and asks `owner`
+    // nothing at all — a session in an object of its own is not one `owner` hosts.
     () => ({ name: "task_status", arguments: { taskId: bId } }),
     () => ({ name: "cancel_task", arguments: { taskId: bId } }),
+    // A target `owner` could host as a conversation, which it does not: the one shape a stop from
+    // here asks about, refused from `owner`'s own records and made with A's own id.
+    () => ({ name: "cancel_task", arguments: { taskId: mintPublicId() } }),
     () => ({
       name: "send_to_session",
       arguments: { id: parentAddress, message: "Report to my parent" },
@@ -537,6 +544,7 @@ function watch() {
     remoteChildStop: vi.spyOn(Agent.prototype, "remoteChildStop"),
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
     waitFrom: vi.spyOn(Agent.prototype, "waitFrom"),
+    cancelFrom: vi.spyOn(Agent.prototype, "cancelFrom"),
     githubPrompt: vi.spyOn(Agent.prototype, "githubPrompt"),
     githubHandoff: vi.spyOn(Agent.prototype, "githubHandoff"),
   };
