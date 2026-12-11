@@ -1,0 +1,221 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { MAX_PUSH_PARTS, MAX_PUSH_UNITS, type SearchPart, type SearchPush } from "./search-shard";
+import type { TranscriptRole } from "./transcript-index";
+
+/**
+ * The feed from one session object's own transcript index into its search object: the push a local
+ * index pass leaves behind, the cursor the object resumes from, and how the shard's answer corrects
+ * that cursor.
+ *
+ * A session object already indexes its own transcript into `app_transcript_text` after every turn
+ * (transcript-index.ts, from `entryParts`), and in a session object that index is written and never
+ * read. The `TranscriptSearch` object (transcript-search.ts) stores what an object that hosted a
+ * session pushes to it, and answers the session's watermark. This module is the pure half of the
+ * feed between them: no storage, no clock, no RPC — rows and a cursor in, one push out.
+ *
+ * WHAT IS PUSHED. Every row of the local index becomes exactly one part, in (entry_id, seq) order,
+ * so the k-th row after the cursor is the k-th part of the session's stream after the shard's
+ * watermark: `seq` is the cursor's `pushed` + 1, + 2, and so on. Nothing is filtered out, which is
+ * what keeps the stream free of holes — a hole would hold the watermark back or, worse, let a later
+ * part be dropped as already stored. The text is the text the local index wrote, which `entryParts`
+ * already redacted with `owner`'s secret list as it indexed and then clipped; this module neither
+ * redacts nor clips, so it can never leak text the index did not already hold, and it never masks a
+ * secret added after the text was indexed (nothing at read time does, either: the shard stores what
+ * it was sent).
+ *
+ * THE LIMITS. A push carries at most MAX_PUSH_PARTS parts and at most MAX_PUSH_UNITS (65,536) UTF-16
+ * code units of text (search-shard.ts), so a caller sizes a push here before it makes one. A part is
+ * at most 32,000 code units of user, assistant or summary text, or 8,000 of tool text, plus the
+ * 11-code-unit clip marker `entryParts` appends: 32,011 at the very most, under half the budget. One
+ * maximum part therefore always fits, and the first row of a push is taken whole however large it is
+ * — a push never fails for being unable to carry even one row.
+ *
+ * THE CURSOR. A feed's position has two halves and they are stored together (`FEED_CURSOR_KEY`), in
+ * the session object's own storage, written only after the shard has answered:
+ *
+ * - `local` is the last row of the object's own index that has been pushed, keyed the way
+ *   `app_transcript_text` is keyed (entry_id, seq). The next read is one range scan after it, so a
+ *   resumed feed costs a read, not a recount of everything already sent.
+ * - `pushed` is the search object's own sequence: the highest part of this session's stream that the
+ *   shard said it holds. It is what the next push sends as `after` and the base its part sequences
+ *   count from.
+ *
+ * The two advance together, one part per row, so the pair is a single position in the stream — but
+ * only `local` can be found in this object's storage, and only the shard can say where `pushed`
+ * really is. That is why a push's answer settles the cursor ({@link feedSettled}) instead of the
+ * count of parts sent: a cursor write lost to an eviction, a replayed push or a shard that was
+ * already ahead all leave the object's own count short, and the shard's watermark is the truth.
+ *
+ * Nothing here calls anything: `Agent` (agent.ts) is the one caller, and only in a session object
+ * whose adoption record names a shard. Nothing assigns a shard yet, so this feed pushes nothing in
+ * production today.
+ */
+
+/**
+ * The key in the session object's own storage that holds its feed cursor. One small value, written
+ * after every push the shard answered and never rewritten by a turn that pushes nothing.
+ */
+export const FEED_CURSOR_KEY = "search-feed:cursor";
+
+/**
+ * One row of this object's own index: the columns of `app_transcript_text` the feed needs, in the
+ * order the feed reads them.
+ */
+export type FeedRow = {
+  /** The entry this part came from, in this object's own transcript numbering. */
+  entryId: number;
+  /** The part's sequence within that entry: with `entryId` it is the row's key. */
+  seq: number;
+  /** Who said it, in the index's own vocabulary. */
+  role: TranscriptRole;
+  /** What part of the entry it is, in the index's own vocabulary. */
+  kind: SearchPart["kind"];
+  /** The tool a call or result names, when it names one. */
+  tool?: string;
+  /** When the part was written, in epoch milliseconds, when the index had a time for it. */
+  at?: number;
+  /** The text the local index already redacted and clipped: pushed as it is. */
+  text: string;
+};
+
+/** A position in the local index: the key of one `app_transcript_text` row. */
+export type FeedPosition = { entryId: number; seq: number };
+
+/**
+ * Where the feed stands: the last local row pushed, and the search sequence the shard
+ * acknowledged for it. See the module comment for why both halves are kept and why only the shard
+ * can settle the second.
+ */
+export type FeedCursor = {
+  /** The last row of this object's index already pushed. */
+  local: FeedPosition;
+  /** The highest part of this session's stream the shard said it holds; 0 before the first push. */
+  pushed: number;
+};
+
+/** The cursor before anything has been pushed: no local row, no acknowledged sequence. */
+export const FEED_START: FeedCursor = { local: { entryId: 0, seq: 0 }, pushed: 0 };
+
+/**
+ * The shape a stored cursor is decoded as. The value is this object's own, but it is read back from
+ * storage, which is I/O: a value this build cannot read is treated as no cursor at all rather than
+ * trusted, and the shard's next answer re-derives where the stream really is.
+ */
+export const FeedCursorSchema = Schema.Struct({
+  local: Schema.Struct({
+    entryId: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    seq: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  }),
+  pushed: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+/**
+ * The stored cursor as a {@link FeedCursor}, or undefined for anything this build does not
+ * recognise — a value written by a build with another shape, or by nothing at all.
+ */
+export function storedFeedCursor(value: unknown) {
+  return Option.getOrUndefined(Schema.decodeUnknownOption(FeedCursorSchema)(value));
+}
+
+/** One push, the rows it carried, and where they leave the feed. */
+export type FeedBatch = {
+  /** The push itself: this session, the acknowledged sequence it follows, and its parts. */
+  push: SearchPush;
+  /** The rows the push carried, in order: the same rows its parts name, so the answer can settle them. */
+  sent: readonly FeedRow[];
+  /** Where the feed stands if the shard stores every part: the last row sent, one part later. */
+  next: FeedCursor;
+  /** Whether `rows` held more than this push could carry, so a caller may push again at once. */
+  more: boolean;
+};
+
+/**
+ * One push from the rows after `cursor`, or undefined when there is nothing to send.
+ *
+ * The parts count from `cursor.pushed` + 1 and are contiguous, which is what the shard requires of
+ * fresh parts, and their text is the row's text untouched (see the module comment on redaction). At
+ * most MAX_PUSH_PARTS parts and MAX_PUSH_UNITS code units of text: the first row is always taken,
+ * because one maximum part is far inside the budget (32,011 against 65,536) and a push that could
+ * carry nothing would stall the feed for ever.
+ *
+ * `next` assumes the shard stores every part. It is a caller's optimistic position only: a push
+ * that is answered with a watermark settles the cursor with {@link feedSettled}, which is the one
+ * value to store.
+ */
+export function feedBatch(input: {
+  /** The session's own public id, as the object that hosts it stores it. */
+  session: string;
+  cursor: FeedCursor;
+  rows: readonly FeedRow[];
+}): FeedBatch | undefined {
+  const parts: SearchPart[] = [];
+  const sent: FeedRow[] = [];
+  let units = 0;
+
+  for (const row of input.rows) {
+    if (sent.length >= MAX_PUSH_PARTS) break;
+
+    // The first row is taken whatever its size: one maximum part always fits, and a push that
+    // carried no part would be a push the shard refuses and this object retries for ever.
+    if (sent.length > 0 && units + row.text.length > MAX_PUSH_UNITS) break;
+
+    const part: SearchPart = {
+      seq: input.cursor.pushed + sent.length + 1,
+      entry: row.entryId,
+      role: row.role,
+      kind: row.kind,
+      text: row.text,
+      ...(row.tool !== undefined && { tool: row.tool }),
+      ...(row.at !== undefined && { at: row.at }),
+    };
+
+    parts.push(part);
+    sent.push(row);
+    units += row.text.length;
+  }
+
+  const last = sent.at(-1);
+
+  if (last === undefined) return undefined;
+
+  return {
+    push: { session: input.session, after: input.cursor.pushed, parts },
+    sent,
+    next: {
+      local: { entryId: last.entryId, seq: last.seq },
+      pushed: input.cursor.pushed + sent.length,
+    },
+    more: input.rows.length > sent.length,
+  };
+}
+
+/**
+ * The cursor after the shard answered `watermark` for a push that carried `sent`.
+ *
+ * The shard's watermark decides, never the number of parts sent: parts at or below the watermark it
+ * already holds are not stored again, and its answer is the session's real position. When that
+ * watermark is one of the parts this push carried, the cursor lands on that part's row, so the next
+ * push starts at the part after it — no duplicate and no gap, whether the push was a first send or a
+ * replay after a cursor that was never written.
+ *
+ * Undefined when the watermark is past every part this push carried: the shard holds parts this
+ * object's cursor does not account for, and these rows cannot say which local row they end at. A
+ * caller must not advance on a guess — that is the one way to skip text the shard never got — so it
+ * reads further rows from its cursor and asks again, or stops.
+ */
+export function feedSettled(
+  cursor: FeedCursor,
+  sent: readonly FeedRow[],
+  watermark: number,
+): FeedCursor | undefined {
+  // Nothing new: parts above the watermark are the ones this push had not sent before, so a
+  // watermark at or below the acknowledgement leaves the position where it was.
+  if (watermark <= cursor.pushed) return cursor;
+
+  const reached = sent[watermark - cursor.pushed - 1];
+
+  if (reached === undefined) return undefined;
+
+  return { local: { entryId: reached.entryId, seq: reached.seq }, pushed: watermark };
+}
