@@ -8,7 +8,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import { Agent } from "../src/agent";
+import { Agent, RUN_CREATION_STALL_MS, RUN_CREATION_WINDOW_MS } from "../src/agent";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
 import { headers, signIn } from "./session";
@@ -665,8 +665,21 @@ it("settles a webhook run that died before its begin, and its retry runs the bod
   expect(await listedSessions("Died before begin")).toEqual([]);
   expect(requests).toEqual([]);
 
-  // The repair cannot finish a webhook run whose body is not stored: it settles the row failed and
-  // releases the id, so the sender's retry starts the run its body belongs to.
+  // The repair cannot finish a webhook run whose body is not stored, but this marker is young: the
+  // creation may still be between its record and its begin, so this pass releases nothing.
+  expect(await repair()).toEqual(NOTHING_REPAIRED);
+  expect(await runOf(created.id)).toMatchObject({ status: "running" });
+  expect(await stored("owner", marker)).toBe(minted);
+  expect(await openMarkers()).toEqual([marker]);
+
+  // Past the window and one stall, no creation that could still begin is left: the repair settles the
+  // row failed and releases the id, so the sender's retry starts the run its body belongs to.
+  const now = Date.now();
+
+  vi.spyOn(Date, "now").mockImplementation(
+    () => now + RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000,
+  );
+
   expect(await repair()).toEqual(NOTHING_REPAIRED);
 
   expect(await runOf(created.id)).toMatchObject({

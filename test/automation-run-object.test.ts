@@ -19,6 +19,7 @@ import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origi
 import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
+import { RUN_CREATION_STALL_MS, RUN_CREATION_WINDOW_MS } from "../src/agent";
 import { READ_ONLY_TOOLS } from "../src/workspace";
 
 /**
@@ -139,7 +140,13 @@ async function runsOf(id: string) {
   expect(response.status).toBe(200);
 
   const view = await response.json<{
-    runs: { status: string; sessionId?: string; summary?: string; error?: string }[];
+    runs: {
+      status: string;
+      trigger?: string;
+      sessionId?: string;
+      summary?: string;
+      error?: string;
+    }[];
   }>();
 
   return view.runs;
@@ -1310,7 +1317,7 @@ it("finishes a delivery whose run recorded its session but never admitted its bo
   expect(await transcript(recorded!.sessionId!)).toContain("body one");
 }, 60_000);
 
-it("releases a failed delivery's recorded session, and runs its body on the retry", async () => {
+it("leaves a failed delivery's young marker, then releases it and runs the body on the retry", async () => {
   model(() => answer("After the repair"));
 
   await switchOn();
@@ -1327,8 +1334,27 @@ it("releases a failed delivery's recorded session, and runs its body on the retr
 
   await restoreCreator(restore);
 
-  // Nothing stores a webhook body, so the repair cannot finish this creation: it settles the row
-  // failed and drops the marker — and the id the row recorded, which names a session nobody began.
+  let now = Date.now();
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  // Nothing stores a webhook body, so the repair cannot finish this creation. Its marker is young,
+  // though: between the record and the begin the creation may still be in flight, so this pass
+  // releases nothing — the row stays the claim and the marker stays open.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "running" });
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toHaveLength(
+    1,
+  );
+
+  // Past the window and one stall, no creation that could still begin is left: the repair settles the
+  // row failed and drops the marker — and the id the row recorded, which names a session nobody began.
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 0,
     more: false,
@@ -1338,6 +1364,7 @@ it("releases a failed delivery's recorded session, and runs its body on the retr
 
   expect(failed).toMatchObject({ status: "failed" });
   expect(failed?.sessionId).toBeUndefined();
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:"))).toEqual([]);
 
   const retried = await deliver(created.id, secret, '{"issue":"ran now"}', "delivery-released");
 
@@ -1349,6 +1376,143 @@ it("releases a failed delivery's recorded session, and runs its body on the retr
   expect((await runsOf(created.id))[0]?.sessionId).toBe(retried.sessionId);
   expect(await transcript(retried.sessionId!)).toContain("ran now");
 }, 60_000);
+
+it("never begins a webhook creation that stalled past its limit, and runs its body once on the retry", async () => {
+  let now = Date.UTC(2032, 0, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  // Signed in at the simulated time, so the login outlives it.
+  await connect();
+
+  const requests = model(() => answer("Ran on the retry"));
+
+  await switchOn();
+
+  const created = await create({ name: "Stalled", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  // Hold the creation between its record commit and its begin, and move owner's clock past the
+  // creation's own limit while it is there: it must give up rather than admit the body.
+  const commit = await runInDurableObject(owner(), (agent) => {
+    const real = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
+      const result = await real(work, context);
+
+      if (String(work).includes("recordRunSession")) now += RUN_CREATION_STALL_MS + 1_000;
+
+      return result;
+    };
+
+    return real;
+  });
+
+  const stalled = await deliver(
+    created.id,
+    secret,
+    '{"issue":"the stalled body"}',
+    "delivery-stalled",
+  );
+
+  expect(stalled).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
+  expect(requests).toEqual([]);
+
+  const [claimed] = await runsOf(created.id);
+
+  // The claim, its row and its marker are exactly as the creation left them: nothing admitted the
+  // body, and the repair will release them only once the marker is old enough.
+  expect(claimed).toMatchObject({ status: "running" });
+  expect(claimed?.sessionId).toHaveLength(16);
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toHaveLength(
+    1,
+  );
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["harness"].commit = commit;
+  });
+
+  // The sender's retry carries the body: it finishes the same creation, and the body runs once.
+  const retried = await deliver(
+    created.id,
+    secret,
+    '{"issue":"the stalled body"}',
+    "delivery-stalled",
+  );
+
+  expect(retried).toEqual({ status: 200, sessionId: claimed?.sessionId });
+
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect(requests).toHaveLength(1);
+  expect((await runsOf(created.id))[0]?.sessionId).toBe(claimed?.sessionId);
+  expect((await transcript(claimed!.sessionId!)).split("the stalled body").length - 1).toBe(1);
+}, 90_000);
+
+it("starts a manual run and a scheduled fire whose creation outlasts the webhook limit", async () => {
+  let now = Date.UTC(2032, 5, 1, 6, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  // Signed in at the simulated time, so the login outlives the fire.
+  await connect();
+
+  const requests = model(() => answer("Still started"));
+
+  await switchOn();
+
+  // A slow creation, past the webhook limit: a manual run and a scheduled fire rebuild their prompt
+  // under the same request id, so neither carries a body a retry could run a second time, and both
+  // begin exactly as they did before the limit existed.
+  const commit = await runInDurableObject(owner(), (agent) => {
+    const real = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
+      const result = await real(work, context);
+
+      if (String(work).includes("recordRunSession")) now += RUN_CREATION_STALL_MS + 1_000;
+
+      return result;
+    };
+
+    return real;
+  });
+
+  const manual = await create({ name: "Slow manual", prompt: "Do the thing" });
+  const run = await runByHand(manual.id);
+
+  expect(run.status).toBe(202);
+
+  await expect
+    .poll(async () => (await runsOf(manual.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect(requests).toHaveLength(1);
+
+  const scheduled = await create({
+    name: "Slow scheduled",
+    prompt: "Do the thing",
+    schedule: "0 9 * * *",
+    timeZone: "UTC",
+  });
+
+  now = Date.UTC(2032, 5, 1, 9, 0, 30);
+
+  await runDurableObjectAlarm(owner());
+
+  await expect
+    .poll(async () => (await runsOf(scheduled.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect((await runsOf(scheduled.id))[0]?.trigger).toBe("schedule");
+  expect(requests).toHaveLength(2);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["harness"].commit = commit;
+  });
+}, 120_000);
 
 it("does not acknowledge a stop whose settle did not land, and settles it on the resend", async () => {
   model(() => answer("Settled twice"));

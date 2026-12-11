@@ -862,7 +862,8 @@ type Admission =
   | { status: "busy"; sessionId?: string }
   /**
    * A delivery the claim holds but whose body has not been admitted: its creation is still open and
-   * could not be finished now, so the sender must retry rather than be told it ran.
+   * could not be finished now — a creation that outlasted its limit included — so the sender must
+   * retry rather than be told it ran.
    */
   | { status: "pending" }
   | { status: "stale" }
@@ -892,7 +893,9 @@ export type AutomationObjectRuns = {
   /**
    * Create — or finish creating — this run's session in its own object, and answer its id. `trigger`
    * and `at` are the row's own, never the caller's; `payload` is a webhook body, which only the
-   * request that carries it can supply; `repair` says there is no request in hand.
+   * request that carries it can supply; `repair` says there is no request in hand. `pending` is a
+   * webhook creation that outlasted its own limit: it must not begin, its marker is left for the
+   * repair, and the request that carries the body finishes it on its retry.
    */
   start: (request: {
     automationId: string;
@@ -900,7 +903,7 @@ export type AutomationObjectRuns = {
     payload?: string;
     agent?: IntakeAgent;
     repair?: true;
-  }) => Promise<{ publicId: string } | { error: string }>;
+  }) => Promise<{ publicId: string } | { error: string } | { pending: true }>;
   /** The public id the open marker of this run's creation names, or undefined when it has none. */
   marker: (automationId: string, runKey: string) => Promise<string | undefined>;
   /**
@@ -1132,6 +1135,8 @@ async function admit(
           ...(payload !== undefined && { payload }),
         });
 
+        if ("pending" in resumed) return payload !== undefined ? { status: "pending" } : claim;
+
         if (!("error" in resumed)) return { status: "duplicate", sessionId: resumed.publicId };
 
         // A webhook delivery that could not be admitted yet is not an answer: nothing has run its
@@ -1153,6 +1158,8 @@ async function admit(
     agent,
     ...(payload !== undefined && { payload }),
   });
+
+  if ("pending" in started) return { status: "pending" };
 
   if ("error" in started) return { status: "failed", error: started.error };
 
@@ -1669,6 +1676,9 @@ export class Automations {
                     agent,
                     payload,
                   });
+
+            if ("pending" in resumed)
+              return { status: 503, error: "This delivery has not run yet; retry it" };
 
             if ("error" in resumed) return { status: 503, error: resumed.error };
 

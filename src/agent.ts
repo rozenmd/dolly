@@ -2344,6 +2344,30 @@ const PRESENCE_INTERVAL_MS = 30_000;
 const WEB_CREATION_REPAIR_MS = 30_000;
 
 /**
+ * How long a webhook creation may be in flight before it must give up instead of beginning. Its own
+ * elapsed time is measured in memory, so nothing is stored; a creation slower than this answers its
+ * sender as a delivery that has not run (503, retry) and leaves its marker, because between its
+ * record commit and its `begin` the repair cannot tell whether it is still alive.
+ *
+ * One repair pass (`WEB_CREATION_REPAIR_MS`) and half the liveness grace
+ * (`OBJECT_RUN_LIVENESS_GRACE_MS`), so a stalled creation always gives up before either the repair's
+ * window or a retry's liveness check can settle its row.
+ */
+export const RUN_CREATION_STALL_MS = 30_000;
+
+/**
+ * How old a run's creation may be before it gives up on age, and — plus one stall — before the repair
+ * may release its marker. The marker's time is the `session-origin` record's `at`, from `owner`'s
+ * clock, written in the same put that made the session exist; a creation that passed this age must
+ * not begin either, so a retry that resumes it cannot admit a body the repair is about to release.
+ *
+ * Four repair passes, long enough that a slow object is never mistaken for a dead one; the repair
+ * waits one stall more, so a begin that passed the age check is visible to `sessionBegun` before the
+ * marker is released.
+ */
+export const RUN_CREATION_WINDOW_MS = 120_000;
+
+/**
  * How many `create:` claims one repair pass reads and finishes. A pass continues where the last one
  * stopped and wraps at the end, so a session created long after the first is still probed.
  */
@@ -16862,8 +16886,12 @@ export class Agent extends DurableObject<Env> {
     agent?: IntakeAgent;
     /** Set by the repair, which has no request in hand: a webhook run's body cannot be rebuilt. */
     repair?: true;
-  }): Promise<{ publicId: string } | { error: string }> {
+  }): Promise<{ publicId: string } | { error: string } | { pending: true }> {
     this.ownerOnly();
+
+    // The creating path's own clock, kept in memory only: a creation that spends too long before its
+    // `begin` gives up rather than admit a body the repair may already have released.
+    const startedAt = Date.now();
 
     const { automationId, runKey } = request;
     const markerKey = runOpenKey(automationId, runKey);
@@ -16950,6 +16978,7 @@ export class Agent extends DurableObject<Env> {
       automation: state.automation,
       trigger: run.trigger,
       at: run.at,
+      startedAt,
     });
   }
 
@@ -16960,10 +16989,12 @@ export class Agent extends DurableObject<Env> {
     runKey: string;
     trigger: Trigger;
     at: number;
+    /** When this creation attempt started, from `owner`'s clock: in memory, never stored. */
+    startedAt: number;
     automation: Automation;
     payload?: string;
     agent?: IntakeAgent;
-  }): Promise<{ publicId: string } | { error: string }> {
+  }): Promise<{ publicId: string } | { error: string } | { pending: true }> {
     const { publicId, automationId, runKey, trigger, at, automation } = plan;
 
     // A repair has no caller: the model is the one this automation would start on now, chosen by the
@@ -17012,6 +17043,20 @@ export class Agent extends DurableObject<Env> {
 
       return { error: "The automation no longer records this run" };
     }
+
+    // Past its limit a webhook creation must not begin: the repair may already have found the run
+    // "not begun" and be about to release its row, and the body this would admit is the one the
+    // sender's retry then runs in a second run. It stops as a delivery that has not run, leaving the
+    // marker for the repair — the sender's retry finishes this creation with its body instead. A
+    // retry is measured from its own start but bounded by the marker's age, so one resumed after the
+    // window cannot begin either. A manual or scheduled run needs no such guard: its prompt is
+    // rebuilt under the same request id, so a repeat admits one turn and never a second.
+    if (
+      trigger === "webhook" &&
+      (Date.now() - plan.startedAt > RUN_CREATION_STALL_MS ||
+        Date.now() - at > RUN_CREATION_WINDOW_MS)
+    )
+      return { pending: true };
 
     const begun = await stub.begin({
       kind: "automation",
@@ -17082,7 +17127,9 @@ export class Agent extends DurableObject<Env> {
    * A creation that cannot be finished at all is settled and its marker removed, never left to keep
    * the alarm armed: the automation is gone, the run has left the history, or — for a webhook run, the
    * only trigger whose prompt is not rebuildable — its begin never happened because nothing stores
-   * the body. The sender was never acknowledged, so its retry starts the run it asked for.
+   * the body. The sender was never acknowledged, so its retry starts the run it asked for. A marker
+   * younger than the creation window is not settled yet: its creation may still be in flight, and a
+   * later pass (once the marker is old enough) gives up on it then.
    *
    * One bounded list per pass, in cycles like the web repair's: a page that never drains cannot starve
    * a marker past it, and a pass that ends its cycle clean leaves the deadline to whoever armed it.
@@ -17129,7 +17176,10 @@ export class Agent extends DurableObject<Env> {
           repair: true,
         });
 
-        if ("error" in answered) await this.abandonAutomationRun(run, publicId, answered.error);
+        if ("pending" in answered) continue;
+
+        if ("error" in answered)
+          await this.abandonAutomationRun(run, publicId, answered.error, true);
       } catch (error) {
         // An object that cannot answer stays open for the next window: nothing here can make a
         // session visible wrongly, and a wedged object is retried rather than lost.
@@ -17161,11 +17211,17 @@ export class Agent extends DurableObject<Env> {
    * Give up on one run's creation: settle its row as failed (the sender was never acknowledged) and
    * remove the marker. A session that has already pushed facts published itself, so only the marker
    * goes — the row is its own object's to settle.
+   *
+   * The repair passes `repair: true`, which only gives up on a marker older than the creation window:
+   * a younger one may still be in flight between its record and its begin, and releasing it there
+   * would let a sender's retry claim a second run. The creating path calls this after its own attempt
+   * has stopped, so it gives up at once.
    */
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
     publicId: string,
     error: string,
+    repair = false,
   ) {
     const answered = parsePublicId(publicId);
 
@@ -17186,6 +17242,23 @@ export class Agent extends DurableObject<Env> {
       await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
 
       return;
+    }
+
+    // A young marker is not the repair's to give up on: between the record that named this session
+    // and the begin, the creation may still be in flight, and releasing the row here would let the
+    // sender's retry claim a second run whose body the first creation could still admit. The time is
+    // the marker's own, from the `session-origin` record written with it, on `owner`'s clock. Past
+    // the window and one stall, any creation that could still begin has given up (the creating path
+    // checks both), so this pass may settle it as before. A creation that never recorded an origin
+    // cannot be dated: it is left, never released.
+    if (repair) {
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+
+      if (
+        origin === undefined ||
+        Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
+      )
+        return;
     }
 
     const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
