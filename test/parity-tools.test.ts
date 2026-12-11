@@ -741,38 +741,27 @@ forEachHome(
 
     await home.startWeb("Spawn a worker", { answer: "Spawned" });
 
-    return { results: await toolFacts(home), children: await childrenOf(home) };
+    return {
+      // The reply names the child's own id, its url and its creation instant, which are per home (a
+      // conversation id and an empty url there, a public id and a link here): the observation pins
+      // what the tool said happened, not the number it names.
+      results: (await toolFacts(home)).map(({ tool, isError, text }) => ({
+        tool,
+        isError,
+        spawned: text?.startsWith("Spawned task `") === true,
+      })),
+      children: await childrenOf(home),
+    };
   },
   {
-    // No gap in the owner home: a web-app session there is a conversation at the root of the tree,
-    // and its `spawn_task` creates a child exactly as any other session's does.
+    // A web-app session is a session at the root of the tree in either home: its `spawn_task`
+    // creates a child exactly as any other session's does, and the child's object is recorded under
+    // it. (A web root records no spawn depth, and the boundary accepts the `0` a session at the top
+    // of its own tree sends — agent.ts `createChildForSessionObject`.)
     baseline: (observation) => {
-      // Its own task id and session id are per home (a conversation id here), so the reply is
-      // pinned by what it says happened, not by the number it names.
-      expect(observation.results).toMatchObject([
-        { tool: "spawn_task", isError: false, text: expect.stringContaining("Spawned task") },
-      ]);
+      expect(observation.results).toEqual([{ tool: "spawn_task", isError: false, spawned: true }]);
       expect(observation.children).toBe(1);
     },
-    // Recorded gap: a session object's spawn has to come from at least one hop out
-    // (`createChildForSessionObject`), and a web creation is a root with no recorded depth, so a
-    // web-started session in an object of its own cannot spawn at all. The orchestrator/tree PR
-    // owns the depth a web root starts its tree at, and turns this refusal into the spawn.
-    expectedGap: () => ({
-      reason: "a web root in its own object records no spawn depth, so its first spawn is refused",
-      expect: {
-        results: [
-          {
-            tool: "spawn_task",
-            // The refusal is the tool's own answer rather than a failed run: it says what happened
-            // and creates nothing.
-            isError: false,
-            text: "A session in its own object spawns from at least one hop out.",
-          },
-        ],
-        children: 0,
-      },
-    }),
   },
 );
 

@@ -16,8 +16,10 @@ import {
  * true for the rest of the object's life once one exists. Recording is behind the stored
  * `settings:session-objects` setting, which defaults to off and may name an allowlist of parent
  * sessions (`sessionObjects()` / `setSessionObjects()` on `owner`, exposed as
- * `GET|PUT /api/settings/session-objects` in index.ts); turning it off again only stops new homes,
- * so existing ones keep routing here.
+ * `GET|PUT /api/settings/session-objects` in index.ts); turning it off again only stops new homes
+ * for sessions that start in `owner`, so existing ones keep routing here — and a session already in
+ * an object of its own keeps spawning new sessions elsewhere (`owner` decides that from its own
+ * records, never from the setting).
  *
  * The gate and `homeOf` are paid by the id shapes that cannot say where they live: a 12-character
  * NanoID, a legacy UUID, a conversation id and its alias. A 16-character id is minted only for a
