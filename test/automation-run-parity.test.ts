@@ -738,6 +738,9 @@ it("starts a run of every kind the same way for permissions: the trigger changes
   // The target first: creating it rewrites the switches with only `web` on.
   const target = await webSessionInObject();
 
+  // `webSessionInObject` writes the setting the web kind needs, so the automation switch it
+  // replaced is turned back on before any run is created: otherwise the scheduled and webhook runs
+  // start in `owner`, and this test compares a conversation against an object.
   await owner().setSessionObjects(false, undefined, { automation: true });
 
   // Signed in at the simulated time, so the browser session and the login outlive the schedule.
@@ -811,9 +814,10 @@ it("starts a run of every kind the same way for permissions: the trigger changes
  * nothing, and that it reads only the record the path always read.
  */
 function countStorage() {
-  return runInDurableObject(owner(), (_, state) => {
+  return runInDurableObject(owner(), (agent, state) => {
     const prototype = Object.getPrototypeOf(state.storage);
     const sql = Object.getPrototypeOf(state.storage.sql);
+    const harness = Object.getPrototypeOf(agent["harness"]);
 
     const spies = {
       get: vi.spyOn(prototype, "get"),
@@ -822,6 +826,10 @@ function countStorage() {
       list: vi.spyOn(prototype, "list"),
       transaction: vi.spyOn(prototype, "transaction"),
       exec: vi.spyOn(sql, "exec"),
+      // The durable documents: a read is a `snapshot`, a read-modify-write is a `commit`, and both
+      // are what a widening would add if it read one more record.
+      snapshot: vi.spyOn(harness, "snapshot"),
+      commit: vi.spyOn(harness, "commit"),
     };
 
     resetCounts(spies);
@@ -870,7 +878,7 @@ function keysOfCall(args: readonly unknown[]): string[] {
   return Array.isArray(first) ? first : Object.keys(first);
 }
 
-/** What those spies recorded since they were last reset. */
+/** What those spies recorded since they were last reset: the numbers, and the records `get` named. */
 function counted(spies: StorageSpies) {
   return {
     get: spies.get.mock.calls.length,
@@ -879,8 +887,20 @@ function counted(spies: StorageSpies) {
     list: spies.list.mock.calls.length,
     transaction: spies.transaction.mock.calls.length,
     exec: spies.exec.mock.calls.length,
+    snapshot: spies.snapshot.mock.calls.length,
+    commit: spies.commit.mock.calls.length,
     keys: spies.get.mock.calls.flatMap(keysOfCall).map(recordName),
   };
+}
+
+/**
+ * The numeric cost alone. Key literals end in the fixture's own session ids — two sessions' records
+ * of one kind cost the same get with different keys — so parity compares these numbers.
+ */
+function counters(counts: ReturnType<typeof counted>) {
+  const { get, put, delete: deleted, list, transaction, exec, snapshot, commit } = counts;
+
+  return { get, put, delete: deleted, list, transaction, exec, snapshot, commit };
 }
 
 /**
@@ -908,10 +928,11 @@ it("adds no storage operation and no call between objects to a non-run session o
   const otherTarget = await webSessionInObject();
   const hostedTarget = await hostedWebSession();
 
-  // The cross-object calls: a widening must not add one either.
+  // The calls between objects: a widening must not add one either.
   const calls = {
     selfQueryFor: vi.spyOn(Agent.prototype, "selfQueryFor"),
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
+    waitFrom: vi.spyOn(Agent.prototype, "waitFrom"),
     deliverFrom: vi.spyOn(Agent.prototype, "deliverFrom"),
     deliver: vi.spyOn(Agent.prototype, "deliver"),
   };
@@ -925,7 +946,12 @@ it("adds no storage operation and no call between objects to a non-run session o
     for (const spy of Object.values(calls)) spy.mockClear();
   };
 
-  /** Measure one path for a caller/target whose record is `web` or `automation`. */
+  /**
+   * One path, measured for a web session and for a run of an automation: the same storage counters
+   * and the same calls between objects, whichever record says `owner` created the session. The web
+   * session is the non-run one, so its numbers are the numbers main pays on the path: the widenings
+   * are pinned against them below.
+   */
   const both = async (
     web: () => Promise<MeasuredAnswer>,
     automation: () => Promise<MeasuredAnswer>,
@@ -945,8 +971,14 @@ it("adds no storage operation and no call between objects to a non-run session o
     return { fromWeb, fromAutomation, webCalls, automationCalls };
   };
 
-  // 1. The target leg of a message: `homedTarget` reads one batched get, whichever kind of record
-  //    says `owner` created the session. A run costs a web session's exactly.
+  /** The path's cost for a non-run session and for a run alike: numerics equal, calls equal. */
+  const parity = (pair: Awaited<ReturnType<typeof both>>) => {
+    expect(counters(pair.fromAutomation.counts)).toEqual(counters(pair.fromWeb.counts));
+    expect(pair.webCalls).toEqual(pair.automationCalls);
+  };
+
+  // 1. The target leg of a message: `homedTarget` reads one batched get — the home, the parent and
+  //    the origin — whichever kind of record says `owner` created the session.
   const homes = await both(
     () => runInDurableObject(owner(), (agent) => agent["homedTarget"](target)),
     () => runInDurableObject(owner(), (agent) => agent["homedTarget"](runObject.id)),
@@ -954,20 +986,26 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(homes.fromWeb.result).toBe(target);
   expect(homes.fromAutomation.result).toBe(runObject.id);
-  expect(homes.fromAutomation.counts).toEqual(homes.fromWeb.counts);
-  expect(homes.fromWeb.counts).toEqual({
+  parity(homes);
+
+  // What main's `homedTarget` reads for a non-run session: exactly these three keys, in one get, and
+  // nothing else — no put, no delete, no list, no document statement.
+  expect(homes.fromWeb.counts.keys).toEqual(["home:*", "child-parent:*", "session-origin:*"]);
+
+  // What main's `homedTarget` reads for a non-run session: one get and nothing else — no put, no
+  // delete, no list, no document read or write.
+  expect(counters(homes.fromWeb.counts)).toEqual({
     get: 1,
     put: 0,
     delete: 0,
     list: 0,
     transaction: 0,
     exec: 0,
-    keys: expect.any(Array),
+    snapshot: 0,
+    commit: 0,
   });
-  expect(homes.fromWeb.counts.keys).toHaveLength(3);
-  expect(homes.webCalls).toEqual(homes.automationCalls);
 
-  // 2. A status read: the same records, the same kind of answer, the same operations.
+  // 2. A status read: the same records and the same answer, so the same cost.
   const statuses = await both(
     async () => await owner().statusFrom(webObject, target, 5),
     async () => await owner().statusFrom(runObject.id, target, 5),
@@ -975,13 +1013,25 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(statuses.fromWeb.result).toMatchObject({ status: { state: "idle" } });
   expect(statuses.fromAutomation.result).toEqual(statuses.fromWeb.result);
-  expect(statuses.fromAutomation.counts).toEqual(statuses.fromWeb.counts);
-  expect(statuses.webCalls).toEqual(statuses.automationCalls);
+  parity(statuses);
 
-  // 3. A message's target leg through `deliverFrom`: the target's own record is read in the same
-  //    one batched get, and delivered to in the same one call. The target object's `deliver` is
-  //    stubbed here: a real one starts the target's turn, and that turn's own reads of `owner`
-  //    (credentials, defaults) would be counted as if they were the permission path's.
+  // A non-run session's status read, as main pays it: the target's records, the walk to the
+  // caller's origin, the target's own object, and the meter's one document read and commit.
+  expect(counters(statuses.fromWeb.counts)).toEqual({
+    get: 5,
+    put: 0,
+    delete: 0,
+    list: 0,
+    transaction: 0,
+    exec: 13,
+    snapshot: 1,
+    commit: 1,
+  });
+
+  // 3. A message's target leg through `deliverFrom`: the target's own record is read in the same one
+  //    batched get, and delivered to in the same one call. The target object's `deliver` is stubbed:
+  //    a real one starts the target's turn, and that turn's own reads of `owner` (credentials,
+  //    defaults) would be counted as if they were the permission path's.
   const deliver = vi
     .spyOn(Agent.prototype, "deliver")
     .mockImplementation(async () => ({ ok: true, status: "started" }));
@@ -1001,8 +1051,18 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(targets.fromWeb.result).toMatchObject({ ok: true });
   expect(targets.fromAutomation.result).toMatchObject({ ok: true });
-  expect(targets.fromAutomation.counts).toEqual(targets.fromWeb.counts);
-  expect(targets.webCalls).toEqual(targets.automationCalls);
+  parity(targets);
+
+  expect(counters(targets.fromWeb.counts)).toEqual({
+    get: 5,
+    put: 0,
+    delete: 0,
+    list: 0,
+    transaction: 0,
+    exec: 1,
+    snapshot: 0,
+    commit: 0,
+  });
 
   // 4. A message's sender leg through `deliverFrom`: the sender's own origin record is the one the
   //    walk already read, so a run's send costs a web session's exactly.
@@ -1021,8 +1081,18 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(senders.fromWeb.result).toMatchObject({ ok: true });
   expect(senders.fromAutomation.result).toMatchObject({ ok: true });
-  expect(senders.fromAutomation.counts).toEqual(senders.fromWeb.counts);
-  expect(senders.webCalls).toEqual(senders.automationCalls);
+  parity(senders);
+
+  expect(counters(senders.fromWeb.counts)).toEqual({
+    get: 5,
+    put: 0,
+    delete: 0,
+    list: 0,
+    transaction: 0,
+    exec: 1,
+    snapshot: 0,
+    commit: 0,
+  });
 
   deliver.mockRestore();
 
@@ -1036,28 +1106,78 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   expect(reads.fromWeb.result).toMatchObject({ ok: true });
   expect(reads.fromAutomation.result).toMatchObject({ ok: true });
-  expect(reads.fromAutomation.counts).toEqual(reads.fromWeb.counts);
-  expect(reads.webCalls).toEqual(reads.automationCalls);
+  parity(reads);
+
+  expect(counters(reads.fromWeb.counts)).toEqual({
+    get: 12,
+    put: 0,
+    delete: 0,
+    list: 1,
+    transaction: 0,
+    exec: 44,
+    snapshot: 15,
+    commit: 5,
+  });
 
   const hostedReads = await both(
-    () =>
-      runInDurableObject(owner(), (agent) =>
+    async () =>
+      await runInDurableObject(owner(), (agent) =>
         agent["answerSelfQuery"]({ action: "list_sessions" }, hostedTarget.conversation),
       ),
-    () =>
-      runInDurableObject(owner(), (agent) =>
+    async () =>
+      await runInDurableObject(owner(), (agent) =>
         agent["answerSelfQuery"]({ action: "list_sessions" }, runHosted.conversation),
       ),
   );
 
   expect(hostedReads.fromWeb.result).toMatchObject({ ok: true });
   expect(hostedReads.fromAutomation.result).toMatchObject({ ok: true });
-  expect(hostedReads.fromAutomation.counts).toEqual(hostedReads.fromWeb.counts);
-  expect(hostedReads.webCalls).toEqual(hostedReads.automationCalls);
+  parity(hostedReads);
 
-  // 6. And a session of another origin is not made to pay for any of it: a GitHub-rooted sender is
-  //    refused after reading its own records, reads no more than the web caller above and writes
-  //    nothing.
+  expect(counters(hostedReads.fromWeb.counts)).toEqual({
+    get: 10,
+    put: 0,
+    delete: 0,
+    list: 1,
+    transaction: 0,
+    exec: 46,
+    snapshot: 17,
+    commit: 6,
+  });
+
+  // 6. The switch plays no part in any of it: the same web session, on the same path, with the
+  //    session-objects switch turned off after the records were written, pays the same counters.
+  await owner().setSessionObjects(false);
+
+  const deliverOff = vi
+    .spyOn(Agent.prototype, "deliver")
+    .mockImplementation(async () => ({ ok: true, status: "started" }));
+
+  const off = {
+    selfQueryFor: await measure(
+      spies,
+      async () =>
+        await owner().selfQueryFor({ caller: webObject, request: { action: "list_sessions" } }),
+    ),
+    statusFrom: await measure(spies, async () => await owner().statusFrom(webObject, target, 5)),
+    deliverFrom: await measure(
+      spies,
+      async () =>
+        await owner().deliverFrom(webObject, target, {
+          requestId: crypto.randomUUID(),
+          content: "Hi",
+        }),
+    ),
+  };
+
+  deliverOff.mockRestore();
+
+  expect(counters(off.statusFrom.counts)).toEqual(counters(statuses.fromWeb.counts));
+  expect(counters(off.deliverFrom.counts)).toEqual(counters(targets.fromWeb.counts));
+  expect(counters(off.selfQueryFor.counts)).toEqual(counters(reads.fromWeb.counts));
+
+  // 7. And a session of another origin is not made to pay for any of it: a GitHub-rooted worker is
+  //    refused after reading its own records, writes nothing, and reads no more than the web caller.
   const github = await hostedWebSession({ repository: REPOSITORY });
 
   await runInDurableObject(owner(), async (agent) => {
@@ -1077,6 +1197,6 @@ it("adds no storage operation and no call between objects to a non-run session o
   });
   const githubCounts = counted(spies);
 
-  expect(githubCounts.get).toBeLessThanOrEqual(statuses.fromWeb.counts.get);
+  expect(counters(githubCounts).get).toBeLessThanOrEqual(counters(statuses.fromWeb.counts).get);
   expect(githubCounts.put + githubCounts.delete).toBe(0);
 }, 300_000);
