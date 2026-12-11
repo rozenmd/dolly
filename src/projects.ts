@@ -128,16 +128,19 @@ function roleOf(name: string | undefined): Role | undefined {
 
 /** Which fields of a create call fail their own schema: names only, never a value. */
 function failedFields(value: Partial<typeof CreateProject.Encoded>) {
+  // A caller can send anything over RPC, including nothing at all: the fields are then all that is
+  // left to name, and reading them off a non-object must not be the error the caller sees.
   const { code, title, description, ownerSession, requestId } = CreateProject.fields;
+  const sent = value ?? {};
 
   const failed = [
-    Option.isNone(Schema.decodeUnknownOption(code)(value.code)) ? "code" : "",
-    Option.isNone(Schema.decodeUnknownOption(title)(value.title)) ? "title" : "",
-    Option.isNone(Schema.decodeUnknownOption(description)(value.description)) ? "description" : "",
-    Option.isNone(Schema.decodeUnknownOption(ownerSession)(value.ownerSession))
+    Option.isNone(Schema.decodeUnknownOption(code)(sent.code)) ? "code" : "",
+    Option.isNone(Schema.decodeUnknownOption(title)(sent.title)) ? "title" : "",
+    Option.isNone(Schema.decodeUnknownOption(description)(sent.description)) ? "description" : "",
+    Option.isNone(Schema.decodeUnknownOption(ownerSession)(sent.ownerSession))
       ? "ownerSession"
       : "",
-    Option.isNone(Schema.decodeUnknownOption(requestId)(value.requestId)) ? "requestId" : "",
+    Option.isNone(Schema.decodeUnknownOption(requestId)(sent.requestId)) ? "requestId" : "",
   ].filter((name) => name !== "");
 
   return failed.length > 0 ? failed.join(", ") : "unknown";

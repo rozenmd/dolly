@@ -301,6 +301,17 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
   await expect(call("projects", (object) => object.createProject(NOW, wrongCode))).rejects.toThrow(
     /failed: code/,
   );
+
+  // SAFETY: as above — no input at all, which is what a call with a missing body sends. The refusal
+  // names the fields a create needs instead of failing on the missing object itself.
+  await expect(
+    call("projects", (object) => object.createProject(NOW, null as never)),
+  ).rejects.toThrow(/failed: code, title, requestId/);
+
+  // SAFETY: as above — describe's optional input, sent as no object at all.
+  await expect(call("project-ACME", (object) => object.describe(null as never))).rejects.toThrow(
+    /Expected \{ code\?: 3 to 6 letters A-Z \}/,
+  );
 });
 
 it("rejects an issue status the tracker does not have, and counts the three it does", async () => {
