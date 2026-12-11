@@ -10,6 +10,7 @@ import { mintObjectSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { GitHubThreads } from "../src/github-inbox";
+import { SlackThreads } from "../src/slack-inbox";
 import { ConversationWorkspace } from "../src/workspace";
 import { Agent } from "../src/agent";
 
@@ -395,13 +396,19 @@ it("refuses an id whose home names another object", async () => {
   ).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
 }, 60_000);
 
-it("adds no storage operation when nothing is homed", async () => {
+it("adds no storage operation and reads no sender state when nothing is homed", async () => {
   const sender = await webSessionInOwner();
 
   // The premise: no session object was ever created here, so `homes:any` was never written.
   expect(await stored("owner", "homes:any")).toBeUndefined();
 
   const spies = await countStorage();
+
+  // The gate is synchronous and in memory, so the sender's own state (its workspace, its origin)
+  // is not read either: those go through the harness's SQLite store, which the KV spies cannot see.
+  const snapshots = await runInDurableObject(owner(), (agent) =>
+    vi.spyOn(agent["harness"], "snapshot"),
+  );
 
   const target = mintObjectSessionId();
 
@@ -414,8 +421,15 @@ it("adds no storage operation when nothing is homed", async () => {
   // Read before the assertions below, whose own reads the same spy counts.
   const gets = spies.get.mock.calls.map(getKeys);
   const total = counted(spies);
+  const documents = snapshots.mock.calls.map((call) => call[0]);
 
   expect(sent).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
+
+  // No read of the sender's workspace (the read-only leg of the rule) and no walk of its origin
+  // (the web-started leg): the in-memory gate answers first.
+  expect(documents).not.toContain(ConversationWorkspace);
+  expect(documents).not.toContain(GitHubThreads);
+  expect(documents).not.toContain(SlackThreads);
 
   // Exactly the two reads a miss cost before this change: the alias and the recorded parent. The
   // rung answers from the in-memory flag and touches nothing, so no `home:` key is read at all.
@@ -512,6 +526,54 @@ it("enables nothing inside a session object, where every adopted conversation re
   ).toEqual({ ok: false, error: `No task/session with id \`${target}\`.` });
 
   expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+}, 60_000);
+
+it("refuses a handoff to a web session whose model cannot run", async () => {
+  const sender = await webSessionInOwner();
+  const target = await webSessionInObject();
+
+  // The owner disconnects ChatGPT: the target can no longer run on its model, and (unlike a spawned
+  // worker) it has no parent to notice the run that would fail.
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
+
+  const message = "Work the target cannot do";
+
+  // The local message path's own words for the same situation (`Coordination.send` refuses a local
+  // target whose model cannot run before it submits): the sender is told, and nothing is submitted.
+  expect(
+    await send(sender.conversation, { id: target, message, deliveryId: "tool:no-model" }),
+  ).toEqual({ ok: false, error: "Connect ChatGPT first" });
+
+  expect(await occurrences(sessionObjectNameOf(target), target, message)).toBe(0);
+}, 60_000);
+
+it("keeps a remote child's transport failure a typed failure", async () => {
+  const parent = await webSessionInOwner();
+
+  await owner().setSessionObjects(true);
+
+  const spawned = await owner().spawnChild(parent.publicId, {
+    content: "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  // Its object restarting mid-delivery: Durable Object RPC rejects the call.
+  vi.spyOn(Agent.prototype, "deliver").mockImplementationOnce(() => {
+    throw new Error('The RPC receiver does not implement the method "deliver".');
+  });
+
+  // A remote child's delivery keeps main's typed failure: the tool reports a failed call (which
+  // `tool_failures` counts), not ordinary text a reader would take for a delivered message. The new
+  // homed path is the one that turns a rejected call into a refusal the sender is told.
+  await expect(
+    send(parent.conversation, {
+      id: spawned.id,
+      message: "Do the tests too",
+      deliveryId: "tool:child-transport",
+    }),
+  ).rejects.toThrow('The RPC receiver does not implement the method "deliver".');
 }, 60_000);
 
 it("keeps task_status, wait_for and cancel_task refusing a homed target", async () => {

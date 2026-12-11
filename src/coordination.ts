@@ -37,7 +37,7 @@ import {
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
 import { attempt } from "./operations";
-import { exceptionDetails, redact } from "./diagnostics";
+import { redact } from "./diagnostics";
 import {
   REMOTE_CHILD_PLACEHOLDER,
   type RemoteChildConfig,
@@ -795,6 +795,14 @@ export type CoordinationDeps = {
    * there would widen a spawned worker's reach to every session.
    */
   homedTarget?: (id: string) => Promise<string | undefined>;
+  /**
+   * Whether `id` could name a session in an object of its own on this deployment, answered from
+   * memory: `owner` has recorded a home at all, and `id` has the 16-character shape
+   * `mintObjectSessionId` is the only mint of. No storage read and no conversation read, and asked
+   * before the sender's own origin and workspace are read, so a deployment that hosts nothing pays
+   * nothing for a message that names nothing (and a target `owner` hosts pays nothing at all).
+   */
+  homedPossible?: (id: string) => boolean;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -1186,11 +1194,11 @@ export class Coordination {
    * has a home and an origin record and no parent, and it is no conversation here for `reach` to
    * name; `owner` is asked for it (`homedTarget`), in one batched read of those three records.
    *
-   * The permission is the one the local rule gives — a session started from the web app, never a
-   * read-only one — and it is asked before the read, so a sender that may not reach every session
-   * costs nothing here. A session object's `reachesAll` reads its adopted conversation as
-   * web-started, which is why the answer has to come from `owner` and why its own `homedTarget`
-   * answers nothing: nothing inside a session object may widen a worker's reach.
+   * The in-memory gate comes first and the permission second, and the batched read last: a
+   * deployment with nothing homed, an id that cannot be one, and a sender that may not reach every
+   * session each cost no storage read. A session object's `reachesAll` reads its adopted
+   * conversation as web-started, which is why the answer has to come from `owner` and why its own
+   * `homedTarget` answers nothing: nothing inside a session object may widen a worker's reach.
    */
   private async homed(
     caller: ConversationId,
@@ -1198,8 +1206,14 @@ export class Coordination {
     context: Context,
   ): Promise<string | undefined> {
     const homedTarget = this.deps.homedTarget;
+    const possible = this.deps.homedPossible;
 
-    if (homedTarget === undefined) return undefined;
+    if (homedTarget === undefined || possible === undefined) return undefined;
+
+    // In memory first: `owner` answers whether it has recorded a home and whether `id` has the shape
+    // of one, so a deployment that hosts nothing (or an id that cannot be homed) costs neither a
+    // storage read nor a read of the sender's own origin and workspace.
+    if (!possible(id)) return undefined;
 
     if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)))
       return undefined;
@@ -1220,9 +1234,11 @@ export class Coordination {
    * task ids can be the same one. The `session-message:` prefix stays either way, so a chief's Slack
    * thread still attributes the delivery to the session its header names.
    *
-   * The answer crosses an object boundary, so a call that fails — an object one deploy behind that
-   * has no such path, a restart mid-call — is a refusal the sender is told, never a thrown tool call
-   * and never a receipt for a message nobody took.
+   * The answer crosses an object boundary, so the shape it is read as is checked here: a build that
+   * answers something this one does not know is refused in this object's words, rather than handed
+   * to the tool as an empty error beside a delivery that never happened. A rejected call is left to
+   * the caller, which decides whether it is a typed failure (a remote child, as before) or a
+   * refusal the sender is told (a session created by `owner`, which has no other way to report it).
    */
   private async deliverToObject(
     caller: ConversationId,
@@ -1244,38 +1260,33 @@ export class Coordination {
     // a session allowed to address it.
     const from = this.deps.address ? await this.deps.address(caller) : String(caller);
 
-    try {
-      const delivered = await remote.deliver(target, {
-        requestId:
-          relation === "Your parent session"
-            ? `session-message:${input.deliveryId}`
-            : `session-message:from:${from}:${input.deliveryId}`,
-        content: sessionNoticeMessage({ from, relation, message: input.message }),
-      });
+    const delivered = await remote.deliver(target, {
+      requestId:
+        relation === "Your parent session"
+          ? `session-message:${input.deliveryId}`
+          : `session-message:from:${from}:${input.deliveryId}`,
+      content: sessionNoticeMessage({ from, relation, message: input.message }),
+    });
 
-      if (delivered.ok)
-        return {
-          ok: true,
-          deliveryId: input.deliveryId,
-          status: "sent",
-          message: REMOTE_DELIVERY_RECEIPT,
-        };
-
-      // SAFETY: a refusal is typed with `error`, but this answer crossed an object boundary: a build
-      // that answers a shape this one does not know is refused in this object's own words, rather
-      // than handed to the tool as an empty error beside a delivery that never happened.
-      const answered = delivered as { error?: unknown };
-
+    if (delivered.ok)
       return {
-        ok: false,
-        error:
-          Schema.is(Schema.String)(answered.error) && answered.error.length > 0
-            ? answered.error
-            : `\`${input.id}\` did not take the message.`,
+        ok: true,
+        deliveryId: input.deliveryId,
+        status: "sent",
+        message: REMOTE_DELIVERY_RECEIPT,
       };
-    } catch (error) {
-      return { ok: false, error: exceptionDetails(error).message };
-    }
+
+    // SAFETY: a refusal is typed with `error`, but this answer crossed an object boundary: a build
+    // that answers a shape this one does not know is refused in this object's own words.
+    const answered = delivered as { error?: unknown };
+
+    return {
+      ok: false,
+      error:
+        Schema.is(Schema.String)(answered.error) && answered.error.length > 0
+          ? answered.error
+          : `\`${input.id}\` did not take the message.`,
+    };
   }
 
   /**
@@ -1938,15 +1949,20 @@ export class Coordination {
       if (homed === undefined) return { ok: false as const, error: reached.error };
 
       // It is no child of the caller — `owner` created it itself — so the label says which session
-      // spoke rather than that a parent did.
-      return yield* Effect.promise(() => this.deliverToObject(caller, input, homed, "Session"));
+      // spoke rather than that a parent did. This sender has no task_status or wait_for to read a
+      // failed run, so a delivery call that fails is a refusal it is told, not a failed tool call.
+      return yield* attempt("session.homed_deliver", () =>
+        this.deliverToObject(caller, input, homed, "Session"),
+      ).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })));
     }
 
     // A remote child of this one: nothing of its transcript is visible here, so the message is
     // handed to the object that hosts it. Only this object's own documents are ever written from
-    // this side, and a delivery to a remote child writes none of them.
+    // this side, and a delivery to a remote child writes none of them. A call that fails stays a
+    // typed failure, exactly as it was: the tool records it as a failure, and the parent has
+    // task_status and the child's failure notice to find out what happened.
     if (reached.remote !== undefined)
-      return yield* Effect.promise(() =>
+      return yield* attempt("target.remote_deliver", () =>
         this.deliverToObject(caller, input, reached.remote, "Your parent session"),
       );
 
