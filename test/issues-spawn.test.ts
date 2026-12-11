@@ -140,6 +140,67 @@ it("links a spawned session to the issue its spawn names", async () => {
   }
 });
 
+it("redacts a spawn link's project mismatch reason", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+  const secret = "ABCDEF";
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: true });
+    await newProject(secret, home.publicId);
+    await newProject("OTHER");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+      agent["redaction"]?.invalidate();
+    });
+
+    const spawned = await spawnWithIssue(home, "OTHER-1");
+
+    expect(spawned.isError).toBe(false);
+    expect(spawned.text).toContain("was not linked");
+    expect(spawned.text).not.toContain(secret);
+    expect(spawned.text).toContain("[redacted]");
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("redacts a spawn link's unknown-project reason", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+  const secret = "ABCDEF";
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: true });
+    await newProject("OTHER", home.publicId);
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+      agent["redaction"]?.invalidate();
+    });
+
+    const spawned = await spawnWithIssue(home, `${secret}-1`);
+
+    expect(spawned.isError).toBe(false);
+    expect(spawned.text).toContain("was not linked");
+    expect(spawned.text).not.toContain(secret);
+    expect(spawned.text).toContain("[redacted]");
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
 it("checks the tracker switch before resolving any spawn issue code", async () => {
   await prepare("owner");
 

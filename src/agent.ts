@@ -20321,6 +20321,17 @@ export class Agent extends DurableObject<Env> {
 
     if (parts === undefined) return { linked: false, reason: "expected an issue key like ACME-12" };
 
+    // Reasons from this path are part of a spawn's tool answer, not an exception the issues tool's
+    // own `refuse()` handles. Read secrets lazily, only when there is a reason to mask, and never
+    // fail the spawn because that read failed: built-in redaction still applies with an empty list.
+    let reasonSecrets: readonly string[] | undefined;
+
+    const safeReason = async (reason: string) => {
+      reasonSecrets ??= await Effect.runPromise(this.secrets()).catch(() => []);
+
+      return redact(reason, reasonSecrets);
+    };
+
     try {
       const actor = await this.issuesActor(input.parent);
 
@@ -20352,7 +20363,7 @@ export class Agent extends DurableObject<Env> {
             linked: false,
             reason:
               reason.startsWith("Project `") || reason.includes(" is archived")
-                ? reason
+                ? await safeReason(reason)
                 : ISSUES_UNAVAILABLE,
           };
         }
@@ -20383,13 +20394,16 @@ export class Agent extends DurableObject<Env> {
               linked: false,
               reason:
                 reason.startsWith("Project `") || reason.includes(" is archived")
-                  ? reason
+                  ? await safeReason(reason)
                   : ISSUES_UNAVAILABLE,
             };
           }
 
           if (access.code !== target.code)
-            return { linked: false, reason: issuesOtherProjectRefusal(access.code) };
+            return {
+              linked: false,
+              reason: await safeReason(issuesOtherProjectRefusal(access.code)),
+            };
         }
 
         const joined = await directory.issuesAccess({
@@ -20413,7 +20427,7 @@ export class Agent extends DurableObject<Env> {
         await object.getIssue({ number: parts.number });
       } catch (cause) {
         if (cause instanceof Error && cause.message.endsWith(" was not found"))
-          return { linked: false, reason: missing };
+          return { linked: false, reason: await safeReason(missing) };
 
         throw cause;
       }
@@ -20439,7 +20453,10 @@ export class Agent extends DurableObject<Env> {
           ? `Issue \`${parts.code}-${parts.number}\` was not found in this project.`
           : ISSUES_UNAVAILABLE;
 
-      return { linked: false, reason };
+      return {
+        linked: false,
+        reason: reason === ISSUES_UNAVAILABLE ? reason : await safeReason(reason),
+      };
     }
   }
 
@@ -20473,7 +20490,12 @@ export class Agent extends DurableObject<Env> {
 
     if (!isProjectObjectName(resolved.objectName)) throw new Error(ISSUES_UNAVAILABLE);
 
-    if (refuseArchived && resolved.archivedAt !== null)
+    // `!= null` is deliberate: an older directory's `resolve` answer predates `archivedAt`, so
+    // the field is absent at runtime during a rolling deploy. This build treats absence as "not
+    // archived" rather than refusing every chief write for minutes. The previous build's named
+    // target helper called `listProjects` and could see an archived row; this one does not list,
+    // so it has no evidence to refuse on and must not invent one.
+    if (refuseArchived && resolved.archivedAt != null)
       throw new Error(
         `Project \`${resolved.code}\` is archived; unarchive it in Settings before writing to it.`,
       );
