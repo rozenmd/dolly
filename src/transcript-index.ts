@@ -78,7 +78,8 @@ const SUMMARY_PREFIX =
 
 const SUMMARY_SUFFIX = /\s*<\/summary>\s*$/;
 
-const clip = (text: string, limit: number) =>
+/** A text cut to `limit`, with the marker the index appends where it stopped; shared with the search shard. */
+export const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit)}… [clipped]` : text;
 
 type Content = Exclude<Message, { role: "system" }>["content"];
@@ -430,7 +431,8 @@ export const SNIPPET_WITHHELD =
 /** Characters of context a snippet keeps; FTS5 counts tokens, so it is clipped after too. */
 export const SNIPPET_CHARS = 300;
 
-const ROLE_CLAUSES: Record<SearchRole, string> = {
+/** The SQL each role filter means; shared with the search shard so both index the same roles. */
+export const ROLE_CLAUSES: Record<SearchRole, string> = {
   user: "t.role = 'user'",
   assistant: "(t.role = 'assistant' AND t.kind = 'text')",
   tool: "t.kind IN ('toolCall', 'toolResult')",

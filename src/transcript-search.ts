@@ -5,6 +5,7 @@ import type { Env } from "./env";
 import {
   MAX_PUSH_PARTS,
   MAX_PUSH_UNITS,
+  MAX_QUERY_ANSWER_CHARS,
   MAX_QUERY_HITS,
   SEARCH_NAME_RULE,
   SEARCH_SCHEMA_VERSION,
@@ -22,7 +23,14 @@ import {
   type SearchStatsAnswer,
 } from "./search-shard";
 import { parsePublicId } from "./session-id";
-import { SEARCH_ROLES, SNIPPET_CHARS, quoteQuery, type SearchRole } from "./transcript-index";
+import {
+  ROLE_CLAUSES,
+  SEARCH_ROLES,
+  SNIPPET_CHARS,
+  clip,
+  quoteQuery,
+  type SearchRole,
+} from "./transcript-index";
 
 /**
  * The `TranscriptSearch` object: one shard of the transcript search index, and nothing else.
@@ -65,10 +73,12 @@ import { SEARCH_ROLES, SNIPPET_CHARS, quoteQuery, type SearchRole } from "./tran
  * snippet when one matches (`SNIPPET_WITHHELD`, transcript-index.ts). Moving masking in here would
  * mean copying the secret list into every shard, which is what today's design avoids.
  *
- * So a hit answers with the WHOLE indexed part beside its snippet (`SearchHit.text`, search-shard.ts)
- * and the caller runs that same check on it before showing anything: a highlighted snippet cannot be
- * checked (its marks split a secret), and clipping loses the rest of the text. The shard never
- * decides that a hit is safe; it only hands the caller what the decision needs.
+ * So an answer carries each hit's clipped snippet and metadata, never the whole part: it is bounded
+ * by MAX_QUERY_ANSWER_CHARS, and the caller runs that same check on the part's stored text before it
+ * shows a snippet. The snippet alone cannot answer it (its «» marks split a secret, and its clip can
+ * cut one), so the caller reads the text it needs — a bounded per-part lookup is the caller step's to
+ * add, and no hit can leave here more than a snippet until it does. The shard never decides that a
+ * hit is safe.
  *
  * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
  * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run
@@ -99,18 +109,6 @@ const SESSIONS_KEY = "sessions";
  */
 const FTS_SYNTAX_ERROR = /fts5|syntax|no such column|unterminated|unknown special query/i;
 
-/**
- * The role clauses a query uses, mirrored from `ROLE_CLAUSES` (src/transcript-index.ts:433-441):
- * `tool` is tool calls *and* their results, and `assistant` is its text alone, because a tool call
- * row is also an assistant row.
- */
-const ROLE_CLAUSES: Record<SearchRole, string> = {
-  user: "t.role = 'user'",
-  assistant: "(t.role = 'assistant' AND t.kind = 'text')",
-  tool: "t.kind IN ('toolCall', 'toolResult')",
-  compaction: "t.role = 'compaction'",
-};
-
 /** A hit as the page query reads it, before it is narrowed to `SearchHit`. */
 type HitRow = {
   session: string;
@@ -120,7 +118,6 @@ type HitRow = {
   tool: string | null;
   at: number | null;
   snippet: string;
-  text: string;
   rank: number;
 };
 
@@ -147,11 +144,10 @@ function publicId(value: string, what: string) {
   return id;
 }
 
-/** A snippet cut to `SNIPPET_CHARS`, with the same marker `owner`'s index appends. */
-const clip = (text: string, limit: number) =>
-  text.length > limit ? `${text.slice(0, limit)}… [clipped]` : text;
-
-/** The UTF-8 bytes `text` occupies, the measure both the push limit and the counter use. */
+/**
+ * The UTF-8 bytes `text` occupies: what the byte counter records. The push limit is counted in code
+ * units instead (search-shard.ts's MAX_PUSH_UNITS), so a maximum part of multibyte text still fits.
+ */
 const textBytes = (text: string) => new TextEncoder().encode(text).length;
 
 /** Which fields of a push fail their own schema: names only, never transcript text. */
@@ -159,13 +155,15 @@ function pushFailures(value: SearchPush) {
   const fields = SearchPushInput.fields;
 
   const failed = [
-    Option.isNone(Schema.decodeUnknownOption(fields.session)(value.session)) ? "session" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.after)(value.after)) ? "after" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.parts)(value.parts)) ? "parts" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.repository)(value.repository))
+    // A call with nothing at all has none of these fields; reading one must not throw a TypeError
+    // out of the refusal path.
+    Option.isNone(Schema.decodeUnknownOption(fields.session)(value?.session)) ? "session" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.after)(value?.after)) ? "after" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.parts)(value?.parts)) ? "parts" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.repository)(value?.repository))
       ? "repository"
       : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.public)(value.public)) ? "public" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.public)(value?.public)) ? "public" : "",
   ].filter((name) => name !== "");
 
   return failed.length > 0 ? failed.join(", ") : "unknown";
@@ -176,19 +174,21 @@ function queryFailures(value: SearchQuery) {
   const fields = SearchQueryInput.fields;
 
   const failed = [
-    Option.isNone(Schema.decodeUnknownOption(fields.match)(value.match)) ? "match" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.session)(value.session)) ? "session" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.repository)(value.repository))
+    // A call with nothing at all has none of these fields; reading one must not throw a TypeError
+    // out of the refusal path.
+    Option.isNone(Schema.decodeUnknownOption(fields.match)(value?.match)) ? "match" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.session)(value?.session)) ? "session" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.repository)(value?.repository))
       ? "repository"
       : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.roles)(value.roles)) ? "roles" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.since)(value.since)) ? "since" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.until)(value.until)) ? "until" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.publicOnly)(value.publicOnly))
+    Option.isNone(Schema.decodeUnknownOption(fields.roles)(value?.roles)) ? "roles" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.since)(value?.since)) ? "since" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.until)(value?.until)) ? "until" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.publicOnly)(value?.publicOnly))
       ? "publicOnly"
       : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.limit)(value.limit)) ? "limit" : "",
-    Option.isNone(Schema.decodeUnknownOption(fields.offset)(value.offset)) ? "offset" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.limit)(value?.limit)) ? "limit" : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.offset)(value?.offset)) ? "offset" : "",
   ].filter((name) => name !== "");
 
   return failed.length > 0 ? failed.join(", ") : "unknown";
@@ -455,6 +455,15 @@ export class TranscriptSearch extends DurableObject<Env> {
     // The same refusal `search_sessions` makes for an empty query.
     if (!match) return { hits: [], total: 0, error: "match is required." };
 
+    // A time that is not a finite number cannot bound anything (NaN compares false to every row),
+    // so it is answered the way `search_sessions` answers one rather than filtering silently.
+    if (!Number.isFinite(input.since ?? 0) || !Number.isFinite(input.until ?? 0))
+      return {
+        hits: [],
+        total: 0,
+        error: "since and until take finite times in epoch milliseconds.",
+      };
+
     const session = input.session === undefined ? undefined : parsePublicId(input.session);
 
     if (input.session !== undefined && session === undefined)
@@ -485,17 +494,14 @@ export class TranscriptSearch extends DurableObject<Env> {
     try {
       const page = this.page(filter);
 
-      return partial === undefined ? page : { ...page, partial };
+      return this.pageAnswer(page.hits, page.total, partial);
     } catch (error) {
       if (!FTS_SYNTAX_ERROR.test(String(error))) throw error;
 
       try {
-        const page: SearchQueryAnswer = {
-          ...this.page({ ...filter, match: quoteQuery(match) }),
-          quoted: true,
-        };
+        const page = this.page({ ...filter, match: quoteQuery(match) });
 
-        return partial === undefined ? page : { ...page, partial };
+        return this.pageAnswer(page.hits, page.total, partial, true);
       } catch (again) {
         return {
           hits: [],
@@ -504,6 +510,46 @@ export class TranscriptSearch extends DurableObject<Env> {
         };
       }
     }
+  }
+
+  /**
+   * One page as it leaves the shard: at most MAX_QUERY_ANSWER_CHARS of JSON, dropping the
+   * lowest-ranked hits from the end (as `searchSessions` trims its own answer) and setting `partial`
+   * so the caller knows the page is shorter than the limit it asked for. `total` is unchanged: it
+   * counts matches, not what fitted.
+   */
+  private pageAnswer(
+    hits: readonly SearchHit[],
+    total: number,
+    partial: true | undefined,
+    quoted?: true,
+  ): SearchQueryAnswer {
+    const answer: SearchQueryAnswer = { hits: [], total };
+
+    if (partial !== undefined) answer.partial = true;
+
+    if (quoted) answer.quoted = true;
+
+    // Count what each hit costs once, so a full page is one pass, not one serialization per hit.
+    let used = JSON.stringify(answer).length + 1;
+    const kept: SearchHit[] = [];
+
+    for (const hit of hits) {
+      const cost = JSON.stringify(hit).length + 1;
+
+      // The first hit stays whatever it costs: a hit is already bounded by its snippet.
+      if (kept.length > 0 && used + cost > MAX_QUERY_ANSWER_CHARS) {
+        answer.partial = true;
+        break;
+      }
+
+      kept.push(hit);
+      used += cost;
+    }
+
+    answer.hits = kept;
+
+    return answer;
   }
 
   /**
@@ -565,7 +611,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     // results, so the total falls out of it; otherwise count the matches (once) for `total`.
     const rows = sql
       .exec<HitRow>(
-        `SELECT t.session, t.entry, t.role, t.kind, t.tool, t.at, t.text,
+        `SELECT t.session, t.entry, t.role, t.kind, t.tool, t.at,
           snippet(app_search_fts, 0, '«', '»', '…', 48) AS snippet,
           bm25(app_search_fts) AS rank
          ${from}
@@ -579,6 +625,9 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     const reachedEnd = rows.length < filter.limit && (rows.length > 0 || filter.offset === 0);
 
+    // Counting over the index alone is exact because every text row is written to the index in the
+    // same transaction, and a forgotten session deletes from both: the join could only drop a row
+    // for a part present on one side and missing from the other, which this shard never creates.
     const total = reachedEnd
       ? filter.offset + rows.length
       : (sql
@@ -601,8 +650,6 @@ export class TranscriptSearch extends DurableObject<Env> {
               ? row.role
               : "assistant",
         snippet: clip(row.snippet, SNIPPET_CHARS),
-        // The caller masks at read time with the secrets it holds now, which needs the whole part.
-        text: row.text,
         rank: row.rank,
       };
 

@@ -21,8 +21,11 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   object into a shape it does not store: an unknown field is ignored and a wrong type is refused.
  * - The limits below are part of the contract, so a sender can size a push before it makes one and
  *   a caller knows how deep a page may go.
- * - A hit carries the whole indexed part beside its snippet, because the caller — `owner` — masks at
- *   read time with the secrets it holds now and cannot do that from a highlighted fragment.
+ * - A hit is its clipped snippet and its metadata, never the whole indexed part: an answer carries
+ *   at most MAX_QUERY_ANSWER_CHARS of JSON. Because the shard masks nothing, a caller that shows a
+ *   snippet must read that part's stored text and mask it with the secrets it holds now; a bounded
+ *   per-part lookup is the caller step's to add (`SearchHit` says why the snippet cannot be checked
+ *   on its own).
  * - `rank` is this shard's own score. bm25 counts a corpus's document frequencies and average
  *   length, so two shards' scores are not comparable; merging pages across shards needs an explicit
  *   policy and must not sort by it.
@@ -60,8 +63,20 @@ export const MAX_PUSH_PARTS = 64;
  * of tool text; counting this budget in bytes instead would refuse a legitimate part of CJK or
  * emoji text (32,000 CJK characters are 96,000 UTF-8 bytes), and a sender could not even retry it in
  * smaller batches. Refused as a whole, so a push is all or nothing.
+ *
+ * In bytes a full push is at most 196,608 (three bytes per code unit is the worst case, for BMP text
+ * above U+07FF; an astral character is two code units for four bytes, so it is lighter). The byte
+ * counter and `stats().textBytes` still count UTF-8 bytes.
  */
 export const MAX_PUSH_UNITS = 64 * 1024;
+
+/**
+ * The most JSON one query answer may carry, in UTF-16 code units of its serialization: the same
+ * ceiling `search_sessions` puts on its own answer (`MAX_RESPONSE_CHARS`, self-query.ts). A page that
+ * would pass it loses its lowest-ranked hits and answers `partial`, rather than growing without
+ * bound as snippets and metadata add up.
+ */
+export const MAX_QUERY_ANSWER_CHARS = 40_000;
 
 /**
  * The most hits one `query` may return, and the deepest match a call may reach: a page that would
@@ -133,9 +148,13 @@ export type SearchPush = {
    * Whether this text may be shown as public: the least public visibility of the repositories the
    * session's text came from, as the sender knew it. Unknown is not public, so the sender leaves
    * this out rather than guessing.
+   *
+   * It is a SNAPSHOT taken at push time, never a live gate: the repositories a session worked in and
+   * their visibility both change after a push, and this flag keeps what the sender knew then. A
+   * caller exposing a hit to a reader must re-check the session's current visibility itself.
    */
   public?: boolean;
-  /** At most MAX_PUSH_PARTS, at most MAX_PUSH_BYTES of text, `seq` strictly increasing. */
+  /** At most MAX_PUSH_PARTS, at most MAX_PUSH_UNITS of text, `seq` strictly increasing. */
   parts: readonly SearchPart[];
 };
 
@@ -165,23 +184,39 @@ export type SearchQuery = {
   since?: number;
   /** Parts written at or before this epoch millisecond. */
   until?: number;
-  /** Only parts the sender declared public. */
+  /**
+   * Only parts whose push declared them public (`SearchPush.public`).
+   *
+   * This is a filter on a stored snapshot, NOT a visibility check: a session's repositories can
+   * become private (or public) after it pushed, and this flag still says what the sender knew.
+   * A caller that returns hits to a reader re-checks current visibility per session.
+   */
   publicOnly?: boolean;
   /** At most MAX_QUERY_HITS; a page that would pass the shard's cap comes back short. */
   limit: number;
-  /** How many ranked matches to skip; 0 for the first page. */
+  /**
+   * How many ranked matches to skip; 0 for the first page.
+   *
+   * `limit + offset` is capped at MAX_QUERY_HITS, so the deepest match any sequence of calls can
+   * reach is that cap: past it every page comes back empty with `partial`, and there is no next
+   * page. A caller that needs more narrows the query (a session, a repository, a time range)
+   * instead of paging deeper.
+   */
   offset: number;
 };
 
 /**
- * One ranked hit: the whole indexed part, and a snippet of it whose matched words are marked with «».
+ * One ranked hit: a snippet of one indexed part, its matched words marked with «», and the metadata
+ * that names the part.
  *
- * The text is NOT already safe to show. The shard stores text the sender redacted when it was
- * indexed, and a secret configured since then is in the stored text but not in any redaction pass;
- * only the caller holds the owner's current secret list (`owner`). So a hit carries the whole part,
- * not just the fragment, and the caller checks it before showing anything — the same check `owner`
- * makes on its own index (`redact(text, secrets) === text`, else `SNIPPET_WITHHELD`,
- * transcript-index.ts) — and strips the text from whatever it returns.
+ * It is NOT already safe to show. The shard stores text the sender redacted when it was indexed, and
+ * a secret configured since then is in that stored text but not in any redaction pass that ran then;
+ * only the caller holds the owner's current secret list (`owner`). The snippet alone cannot decide
+ * it: the «» marks split a secret so it no longer matches, and the clip can cut one in half. So a
+ * caller that shows a snippet first reads that part's stored text and checks it the way `owner`
+ * checks its own index (`redact(text, secrets) === text`, else `SNIPPET_WITHHELD`,
+ * transcript-index.ts). Reading one part is a bounded lookup the caller step adds; this answer stays
+ * small on purpose (`MAX_QUERY_ANSWER_CHARS`), so it never carries the whole text.
  */
 export type SearchHit = {
   /** The public id of the session the part belongs to. */
@@ -197,12 +232,6 @@ export type SearchHit = {
   /** A window of the text around the match, matched words wrapped in «…», clipped as today. */
   snippet: string;
   /**
-   * The whole indexed part, unclipped and unhighlighted, for the caller's read-time masking (see
-   * the type's own note). Never shown to a reader as it stands: a caller either withholds the
-   * snippet or returns its own redaction of the text.
-   */
-  text: string;
-  /**
    * FTS5's bm25 score **within this shard's own statistics**: lower (more negative) is a better
    * match, and that is the order a page arrives in. It is not comparable across shards — bm25
    * counts the corpus's document frequencies and average document length, so the same rows split
@@ -214,15 +243,17 @@ export type SearchHit = {
 };
 
 /**
- * One ranked page. `total` counts every match the filters leave, not just this page, so a caller
- * can tell whether another page exists.
+ * One ranked page. `total` counts every match the filters leave, not just this page, so a caller can
+ * tell whether another page exists — but `total` can be larger than any page can reach: matching is
+ * capped at MAX_QUERY_HITS (limit + offset), so beyond that depth there is no next page.
  */
 export type SearchQueryAnswer = {
   hits: readonly SearchHit[];
   total: number;
   /**
-   * This page was cut short by the shard's cap (limit + offset beyond MAX_QUERY_HITS), so it holds
-   * fewer hits than the limit asked for while `total` says more matches remain. Absent otherwise.
+   * This page holds fewer hits than `limit` asked for, while `total` says more matches remain: it
+   * was cut either by the depth cap (limit + offset beyond MAX_QUERY_HITS, past which no page
+   * exists) or by MAX_QUERY_ANSWER_CHARS. Absent otherwise.
    */
   partial?: true;
   /**
@@ -321,7 +352,6 @@ export const SearchHitSchema = Schema.Struct({
   tool: Schema.optional(Schema.String),
   time: Schema.optional(Schema.Number),
   snippet: Schema.String,
-  text: Schema.String,
   rank: Schema.Number,
 });
 

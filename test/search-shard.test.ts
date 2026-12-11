@@ -5,6 +5,7 @@ import { expect, it } from "vite-plus/test";
 import {
   MAX_PUSH_PARTS,
   MAX_PUSH_UNITS,
+  MAX_QUERY_ANSWER_CHARS,
   MAX_QUERY_HITS,
   SEARCH_SCHEMA_VERSION,
   SearchForgetAnswerSchema,
@@ -44,7 +45,7 @@ const AT = Date.UTC(2026, 0, 1);
 
 const encoder = new TextEncoder();
 
-/** The UTF-8 bytes of these texts: the measure the shard counts and limits pushes in. */
+/** The UTF-8 bytes of these texts: the measure the shard's byte counter records (a push's limit is in code units). */
 const bytes = (...texts: readonly string[]) =>
   texts.reduce((total, text) => total + encoder.encode(text).length, 0);
 
@@ -368,14 +369,17 @@ it("stores a push's parts and advances the watermark", async () => {
     ]),
   );
 
-  // A hit carries the whole part beside its snippet: the caller checks it against the secrets that
-  // exist now before showing anything, which a highlighted fragment cannot answer.
-  expect(
-    (await search("nests", { session: alpha })).hits.find((one) => one.entry === 5),
-  ).toMatchObject({
-    text: "Counted three albatross nests",
+  // A hit is its snippet and metadata: the whole part never appears in an answer, because an answer
+  // is bounded and a caller that shows a snippet reads the part's text itself to mask it.
+  const hit = (await search("nests", { session: alpha })).hits.find((one) => one.entry === 5);
+
+  expect(hit).toMatchObject({
+    session: alpha,
+    entry: 5,
     snippet: "Counted three albatross «nests»",
+    rank: expect.any(Number),
   });
+  expect(hit).not.toHaveProperty("text");
 });
 
 it("stores a repeated push once, and ignores parts at or below the watermark", async () => {
@@ -540,16 +544,16 @@ it("ranks the obvious best match first and marks the match in its snippet", asyn
   expect(untimed.hits[0]).not.toHaveProperty("tool");
   expect(untimed.hits.every((hit) => hit.time !== undefined)).toBe(true);
 
-  // The snippet is a window; the text is the whole part, however long it is, because that is what
-  // the caller's read-time secret check has to read.
+  // The snippet is a clipped window of a long part, and the whole text is nowhere in the answer.
   const long = `albatross ${"filler ".repeat(200)}`;
 
   await store(gamma, [part(1, long)]);
 
   const carried = (await search("albatross", { session: gamma })).hits[0]!;
 
-  expect(carried.text).toBe(long);
-  expect(carried.text.length).toBeGreaterThan(carried.snippet.length);
+  expect(carried.snippet.length).toBeLessThan(long.length);
+  expect(carried).not.toHaveProperty("text");
+  expect(JSON.stringify(carried).length).toBeLessThan(long.length / 2);
 });
 
 it("filters by session, repository, role, time range and public", async () => {
@@ -630,6 +634,147 @@ it("reports the same total at every paging boundary", async () => {
   expect(walked).toEqual(whole.hits.map((hit) => hit.entry));
   expect(new Set(walked).size).toBe(5);
   expect(whole.hits).toHaveLength(whole.total);
+});
+
+it("stops at the depth cap instead of paging forever", async () => {
+  const texts = Array.from(
+    { length: MAX_QUERY_HITS + 1 },
+    (_, index) => `albatross note ${index + 1}`,
+  );
+
+  for (let start = 0; start < texts.length; start += MAX_PUSH_PARTS) {
+    const batch = texts.slice(start, start + MAX_PUSH_PARTS);
+
+    await push({
+      session: alpha,
+      after: start,
+      parts: batch.map((text, index) =>
+        part(start + index + 1, text, { entry: start + index + 1 }),
+      ),
+    });
+  }
+
+  // The last match a call can reach is the 250th; `total` still counts all 251.
+  const deepest = await search("albatross", { limit: 1, offset: MAX_QUERY_HITS - 1 });
+
+  expect(deepest).toMatchObject({ total: MAX_QUERY_HITS + 1 });
+  expect(deepest.hits).toHaveLength(1);
+  expect(deepest.partial).toBeUndefined();
+
+  // Past the cap there is no page, however small: partial says the answer is not the whole story.
+  for (const page of [
+    { limit: 1, offset: MAX_QUERY_HITS },
+    { limit: MAX_QUERY_HITS, offset: MAX_QUERY_HITS },
+  ]) {
+    const past = await search("albatross", page);
+
+    expect(past.hits).toHaveLength(0);
+    expect(past.total).toBe(MAX_QUERY_HITS + 1);
+    expect(past.partial).toBe(true);
+  }
+});
+
+it("bounds an answer by its size and says the page was cut", async () => {
+  const wave = Array.from({ length: MAX_PUSH_PARTS }, (_, index) =>
+    part(index + 1, `albatross ${"note ".repeat(120)}`, { entry: index + 1 }),
+  );
+
+  await store(alpha, wave);
+  await push({
+    session: alpha,
+    after: MAX_PUSH_PARTS,
+    parts: wave.map((item, index) => ({
+      ...item,
+      seq: MAX_PUSH_PARTS + index + 1,
+      entry: MAX_PUSH_PARTS + index + 1,
+    })),
+  });
+
+  // 128 matches with long snippets cannot fit one answer, so it is cut and says so.
+  const page = await search("albatross", { limit: 128, offset: 0 });
+
+  expect(page.total).toBe(128);
+  expect(page.hits.length).toBeGreaterThan(0);
+  expect(page.hits.length).toBeLessThan(128);
+  expect(page.partial).toBe(true);
+  expect(JSON.stringify(page).length).toBeLessThanOrEqual(MAX_QUERY_ANSWER_CHARS);
+
+  // The cut is a page like any other: the next one starts where this one stopped, with no repeats.
+  const next = await search("albatross", { limit: 128, offset: page.hits.length });
+  const walked = [...page.hits, ...next.hits].map((hit) => hit.entry);
+
+  expect(new Set(walked).size).toBe(walked.length);
+
+  // A page that fits is untouched: the budget only cuts what would not fit.
+  const small = await search("albatross", { limit: 5, offset: 0 });
+
+  expect(small.hits).toHaveLength(5);
+  expect(small.partial).toBeUndefined();
+});
+
+it("answers a time filter that is not a finite instant cleanly", async () => {
+  await seedCorpus();
+
+  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    expect(await search("pangolin", { since: value })).toMatchObject({
+      hits: [],
+      total: 0,
+      error: expect.stringContaining("finite"),
+    });
+    expect(await search("pangolin", { until: value })).toMatchObject({
+      hits: [],
+      total: 0,
+      error: expect.stringContaining("finite"),
+    });
+  }
+
+  // A finite range still filters, whatever its instant is.
+  expect((await search("pangolin", { since: AT })).total).toBe(2);
+});
+
+it("breaks a rank tie by the newest part, then by the newest row", async () => {
+  // Equal scores (one mention, the same three tokens each): the newer part is first.
+  await store(alpha, [
+    part(1, "albatross note older", { entry: 1, at: AT }),
+    part(2, "albatross note newer", { entry: 2, at: AT + 1 }),
+  ]);
+
+  expect((await search("albatross")).hits.map((hit) => hit.entry)).toEqual([2, 1]);
+
+  // Equal scores and no times at all: the row written later is first.
+  await store(beta, [
+    part(1, "albatross note first", { entry: 1 }),
+    part(2, "albatross note second", { entry: 2 }),
+  ]);
+
+  expect((await search("albatross", { session: beta })).hits.map((hit) => hit.entry)).toEqual([
+    2, 1,
+  ]);
+});
+
+it("refuses a call with no argument, rather than failing on a missing field", async () => {
+  // SAFETY: the call carries no argument at all; the boundary must refuse it, not throw a TypeError.
+  const nothing = undefined as never;
+
+  expect(await refusal(shard().push(nothing))).toMatch(/Invalid push \(session, after, parts\)/);
+  expect(await refusal(shard().query(nothing))).toMatch(/Invalid query \(match, limit, offset\)/);
+  expect(await refusal(shard().forget(nothing))).toMatch(/Invalid forget \(session\)/);
+
+  // The object is untouched and still answers.
+  expect(await store(alpha, [part(1, "albatross census")])).toEqual({ watermark: 1, stored: 1 });
+});
+
+it("refuses an object id that has no name", async () => {
+  const nameless = env.SEARCH.get(env.SEARCH.newUniqueId());
+
+  expect(await refusal(nameless.stats())).toMatch(/Not a search object/);
+  expect(await refusal(nameless.push({ session: alpha, after: 0, parts: [part(1, "x")] }))).toMatch(
+    /Not a search object/,
+  );
+  expect(await refusal(nameless.query({ match: "x", limit: 1, offset: 0 }))).toMatch(
+    /Not a search object/,
+  );
+  expect(await refusal(nameless.forget({ session: alpha }))).toMatch(/Not a search object/);
 });
 
 it("returns at most 250 results per call and answers the page that would pass it short", async () => {
