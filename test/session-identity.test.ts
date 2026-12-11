@@ -53,6 +53,13 @@ type OwnerCall = {
   /** The `OwnerServices` method that reaches it, when the call goes through the seam. */
   readonly seam?: string;
   readonly caller: CallerIdentity;
+  /**
+   * True for a call no session tool makes: the chief's object makes it while delivering a Slack
+   * message, so the tool drive below never reaches it. Its caller identity is proved by
+   * test/slack-chief-remote.test.ts, which drives the real object and asserts that a session that
+   * is not the chief is refused and no Slack request is made.
+   */
+  readonly slackOnly?: boolean;
 };
 
 /**
@@ -69,6 +76,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "ownerDefaults", seam: "defaults", caller: { at: "none" } },
   { rpc: "ownerClaudeTransport", seam: "claudeTransport", caller: { at: "none" } },
   { rpc: "ownerSecrets", seam: "secrets", caller: { at: "none" } },
+  // The chief of staff's display name, for the object that hosts a chief in an object of its own:
+  // one ask per instance, and the setting is the owner's, so nothing in the call names a session.
+  { rpc: "chiefSettings", caller: { at: "none" } },
   { rpc: "ownerGitHub", seam: "github", caller: { at: "none" } },
   { rpc: "ownerAutomations", seam: "automations", caller: { at: "argument", index: 0 } },
   { rpc: "ownerMcp", seam: "mcp", caller: { at: "argument", index: 0 } },
@@ -79,6 +89,12 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   // The draft-state gate's cross-object half: the caller's public id, checked against `owner`'s
   // `pr-owner:`, `child-parent:` and `home:` records.
   { rpc: "ownerPullAuthority", caller: { at: "argument", index: 0 } },
+  // Slack on behalf of a chief in an object of its own: every call names the object's own id, and
+  // `owner` grants it only when its `chief:session` and `home:` records both name that session.
+  { rpc: "ownerSlackReply", caller: { at: "argument", index: 0 }, slackOnly: true },
+  { rpc: "ownerSlackWorking", caller: { at: "argument", index: 0 }, slackOnly: true },
+  { rpc: "ownerSlackPrepare", caller: { at: "argument", index: 0 }, slackOnly: true },
+  { rpc: "ownerSlackEnabled", caller: { at: "argument", index: 0 }, slackOnly: true },
   // The explicit call sites: one per `getByName("owner")` in a session object's own code.
   { rpc: "ownsChild", caller: { at: "argument", index: 0 } },
   // Names the session to publish, never the publisher: `owner` reads that session's own records
@@ -123,7 +139,7 @@ const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
 
 /** The inventory's RPCs that carry a caller identity, sorted: one watcher per entry. */
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
-  call.caller.at === "none" ? [] : [call.rpc],
+  call.caller.at === "none" || call.slackOnly === true ? [] : [call.rpc],
 ).sort();
 
 /** The seam's methods actually built by one object, sorted. */

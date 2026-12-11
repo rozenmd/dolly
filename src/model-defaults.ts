@@ -323,6 +323,14 @@ export type SessionMetadata = {
   /** Started as an orchestrator (orchestrator.ts): its system prompt carries the briefing. */
   orchestrator?: boolean;
   /**
+   * The chief of staff, in an object of its own (chief.ts): the flag its creation wrote here, in
+   * the session's own metadata, so being the chief costs it no read of `owner`. `owner`'s
+   * `chief:session` record names the same session; this is the object's own copy, written once by
+   * `begin` and never rewritten. A session `owner` hosts has none: its chief is that record's,
+   * and a conversation-keyed reader never looks here.
+   */
+  chief?: boolean;
+  /**
    * When the owner last sent this session a message (Agent `prompt`, steers included, or the
    * owner's follow-up to a worker). Schedules, CI and session wakes, other sessions' messages and
    * Slack or GitHub items never set it. Sessions from before it was recorded get it once, frozen

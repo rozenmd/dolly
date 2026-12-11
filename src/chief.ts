@@ -27,15 +27,40 @@ export const CHIEF_KEY = "chief:session";
 
 /**
  * What `CHIEF_KEY` holds: the chief's public session id, and the conversation it lives in when
- * `owner` hosts it, which every chief has today.
+ * `owner` hosts it.
  *
  * The conversation is optional because a chief that lives in a session object of its own has no
- * conversation in `owner`: its record will name the session alone. Nothing writes such a record
- * yet; the helpers below are what makes every reader of the record answer for one — a
- * conversation-keyed reader answers "not the chief" instead of comparing against `undefined`, and
- * a session-keyed one still names the chief. See `isChiefConversation` and `isChiefSession`.
+ * conversation in `owner`: its record names the session alone. That record is also the claim its
+ * creation writes (`chiefClaim`), so one key is the whole of it — there is no second record naming
+ * a chief in an object of its own. Every reader answers for both shapes: a conversation-keyed
+ * reader answers "not the chief" instead of comparing against `undefined`, and a session-keyed one
+ * still names the chief. See `isChiefConversation` and `isChiefSession`.
  */
 export type ChiefRecord = { session: string; conversation?: ConversationId };
+
+/**
+ * The value a chief's creation claims `CHIEF_KEY` with: the record itself, naming the session it
+ * minted and nothing else (`ChiefRecord` above).
+ *
+ * It is deliberately the whole record, so that one write both creates the claim a retry or the
+ * alarm repair resumes from and records the chief every reader of `CHIEF_KEY` asks about. And it
+ * is deliberately nothing more: the model, the workspace and the meta a web creation usually
+ * stores in its claim are not here, because each attempt derives them again from the owner's own
+ * settings and the session object's `adopt` and `begin` keep the first attempt's values
+ * (agent.ts's chief creation). A chief's search object is not here either: it is the session
+ * object's adoption record, exactly as for any other parentless web session.
+ */
+export function chiefClaim(publicId: string): ChiefRecord {
+  return { session: publicId };
+}
+
+/** What a stored `CHIEF_KEY` value must decode as to be read as a chief's creation claim. */
+export const ClaimedChief = Schema.Struct({
+  session: Schema.String,
+  // The existing chief's record carries one and a claim written by this step never does; either
+  // way the field is the record's, never the claim's to interpret, so it is read and dropped.
+  conversation: Schema.optional(Schema.Unknown),
+});
 
 /**
  * Whether `record` names `conversationId` as the chief of staff's conversation. Every reader that
