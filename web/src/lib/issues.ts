@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { request, RequestError } from "./api";
+import { request, RequestError, type ApiBody } from "./api";
 
 /**
  * The issue tracker's read side in the web app: the wire shapes of `GET /api/projects` and
@@ -322,14 +322,14 @@ export async function changeIssueStatus(
   status: IssueStatus,
   comment?: string,
 ): Promise<IssueThread> {
+  const body: ApiBody = { status, requestId: crypto.randomUUID() };
+
+  if (comment) body.comment = comment;
+
   return issueThread(
     await request(
       `/projects/${encodeURIComponent(code)}/issues/${number}`,
-      {
-        status,
-        requestId: crypto.randomUUID(),
-        ...(comment ? { comment } : {}),
-      },
+      body,
       undefined,
       "PATCH",
     ),
