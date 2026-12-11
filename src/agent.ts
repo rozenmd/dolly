@@ -5839,11 +5839,27 @@ export class Agent extends DurableObject<Env> {
       // write cannot interleave with another creation's.
       if (thread?.publicId !== undefined) return thread.publicId;
 
+      // A review's order is written with its record, before its task can run: a later review
+      // admitted in the same window sees it here, and this review's own predecessor is whatever was
+      // older than it NOW. Computing this again when its receipt lands would let a review admitted
+      // after it become its predecessor, each waiting for the other.
+      const order =
+        "kind" in claim.delivery
+          ? previousReviewOf(
+              state.threads,
+              state.latestReview,
+              `${claim.delivery.repository}#${claim.delivery.number}`,
+              key,
+            )
+          : {};
+
       state.threads[key] = {
         ...thread,
         publicId: claim.publicId,
         events: thread?.events ?? {},
         ...("kind" in claim.delivery && { at: Date.now() }),
+        ...(order.after !== undefined && { after: order.after }),
+        ...(order.previous !== undefined && { previous: order.previous }),
       };
 
       return claim.publicId;
@@ -14006,14 +14022,18 @@ export class Agent extends DurableObject<Env> {
       // one is the review this one follows, and where that review runs decides what the join reads
       // (`after` for one hosted here, `previous` for one in an object).
 
-      const previous = review
-        ? previousReviewOf(
-            state.threads,
-            state.latestReview,
-            `${event.repository}#${event.number}`,
-            key,
-          )
-        : undefined;
+      // The record written before this delivery already carries the review's order (`at`, `after`,
+      // `previous`); a record an older build wrote has none, and is ordered here. Recomputing it for
+      // every receipt would let a review admitted after this one become its predecessor.
+      const previous =
+        review && current?.at === undefined
+          ? previousReviewOf(
+              state.threads,
+              state.latestReview,
+              `${event.repository}#${event.number}`,
+              key,
+            )
+          : undefined;
 
       const rest = current ?? { events: {} };
 
@@ -14021,7 +14041,7 @@ export class Agent extends DurableObject<Env> {
         ...rest,
         publicId,
         events: { ...rest.events, [delivery]: task },
-        ...(review && { at: Date.now() }),
+        ...(review && rest.at === undefined && { at: Date.now() }),
         ...(previous?.after !== undefined && { after: previous.after }),
         ...(previous?.previous !== undefined && { previous: previous.previous }),
       };
@@ -14144,7 +14164,10 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = this.adopted;
 
-    if (adopted === undefined) return { notYet: true };
+    // Adoption is not setup: `adopt` makes the conversation, `begin` the checkout and (for a review)
+    // the read-only allowlist. A delivery taken in between would run the task before `owner`'s repair
+    // installs them - a review without its allowlist - so it waits for the begun mark instead.
+    if (adopted === undefined || adopted.begun !== true) return { notYet: true };
 
     const key = deliveryKey(delivery);
 

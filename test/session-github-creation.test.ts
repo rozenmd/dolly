@@ -958,6 +958,36 @@ it("drops a waiting marker it cannot read, and still delivers the ones after it"
   expect(warned.filter((event) => event === "github_waiting_unreadable")).toHaveLength(1);
 }, 60_000);
 
+it("orders a review when its record is written, so two overlapping reviews cannot wait for each other", async () => {
+  await switchGitHubOn();
+
+  const first = review("a".repeat(40));
+  const second = review("b".repeat(40));
+  const firstId = created(await create(first));
+  const secondId = created(await create(second));
+
+  const threads = () =>
+    runInDurableObject(owner(), (agent) =>
+      agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT).then((state) => state?.threads),
+    );
+
+  // Before either has run: the first has no predecessor, and the second already names it. Ordering
+  // is on the record, not on a receipt that a later review could have overtaken.
+  expect((await threads())?.[githubThreadKey(first)]?.previous).toBeUndefined();
+  expect((await threads())?.[githubThreadKey(second)]?.previous).toBe(githubThreadKey(first));
+
+  // The first review's receipt now lands. It must not adopt the review admitted after it as its own
+  // predecessor (each would then wait for the other until the join times out).
+  await runInDurableObject(owner(), (agent) => agent["deliverGitHubObject"](first, firstId, false));
+
+  const after = (await threads())?.[githubThreadKey(first)];
+
+  expect(after?.after).toBeUndefined();
+  expect(after?.previous).toBeUndefined();
+  expect(Object.keys(after?.events ?? {})).toEqual([deliveryKey(first)]);
+  expect(secondId).not.toBe(firstId);
+}, 60_000);
+
 it("reads a marker a build cannot decode as a creation it does not run", async () => {
   await switchGitHubOn();
 

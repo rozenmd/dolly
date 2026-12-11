@@ -117,6 +117,31 @@ it("answers not yet, and writes nothing, before its session is adopted", async (
   expect(await stub.githubDeliveryLive(deliveryKey(comment(11)))).toEqual({ live: false });
 });
 
+it("answers not yet until its session is begun, not merely adopted", async () => {
+  const delivery = comment(11);
+  const publicId = mintObjectSessionId();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+  const spawnKey = "create-open-github:github:octo/app#7:comment:11";
+
+  expect(await stub.adopt({ publicId, spawnKey, model: MODEL, kind: "github" })).toMatchObject({
+    publicId,
+  });
+
+  // Adopted but not begun - the state a creation leaves when its `begin` failed - has the
+  // conversation and nothing else: the checkout and a review's allowlist come from `begin`, so the
+  // delivery waits for the repair instead of starting a turn without them.
+  expect(await stub.githubDeliver(delivery)).toEqual({ notYet: true });
+  expect(await deliveriesOf(publicId)).toBeUndefined();
+
+  expect(await stub.begin({ kind: "github", spawnKey, config: {} })).not.toHaveProperty("error");
+
+  // Begun setups its checkout and tools, and `published` is what says the session is ready: the
+  // creation publishes before it drains anything.
+  expect(await stub.published()).not.toHaveProperty("error");
+
+  expect(await stub.githubDeliver(delivery)).toEqual({ task: expect.any(String) });
+});
+
 it("starts one task per delivery, and answers a duplicate with the task it already started", async () => {
   const delivery = comment(11);
   const publicId = await created(delivery);
