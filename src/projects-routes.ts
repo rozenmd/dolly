@@ -223,7 +223,7 @@ const INVALID_INPUT = /\(failed: | is a reserved project code$/;
  * holds, a code a rename retired, a request id already spent on another kind of call — which the
  * route answers as a 409, again in the object's words.
  */
-const CONFLICT = /already exists$|was retired|already answered a `/;
+const CONFLICT = /already exists$|was retired|already answered a `|already owns project/;
 
 /**
  * One write on a `Projects` object, classified. The classification is the one difference from
@@ -1004,17 +1004,23 @@ export const RenameAnswer = Schema.Struct({
 });
 
 const CREATE_PROJECT_RULE =
-  "Expected { code: string, title: string, description?: string, requestId: UUID }";
+  "Expected { code: string, title: string, description?: string, ownerSession?: string, requestId: UUID }";
 
 /**
  * A project create's body: the shape of it. What the code, title and description must BE (the
  * code's spelling, a reserved code, the 200 and 4,000 character caps, well-formed text) is the
  * object's, and its refusal is the route's 400.
+ *
+ * `ownerSession` is the public id of the orchestrator the project belongs to, when the web app
+ * creates one for a session. The directory records it and refuses a second project owned by the
+ * same session, so "the project this session owns" always names one; the id is opaque here, and a
+ * session's own `issues` tool resolves its project through it.
  */
 const CreateProjectBody = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.optional(Schema.String),
+  ownerSession: Schema.optional(Schema.String),
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
@@ -1112,6 +1118,7 @@ projectsRoutes.post("/api/projects", async (c) => {
       code: input.value.code,
       title: input.value.title,
       ...(input.value.description !== undefined && { description: input.value.description }),
+      ...(input.value.ownerSession !== undefined && { ownerSession: input.value.ownerSession }),
       requestId: input.value.requestId,
     }),
   );

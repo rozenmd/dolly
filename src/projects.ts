@@ -163,6 +163,9 @@ const PULL_LINKS_MAX = 20;
 /** A status count is bounded so a decoded cached answer cannot hold nonsense. */
 const COUNT_MAX = 1_000_000_000;
 
+/** The most ancestors a tracker access call may name besides the acting session. */
+const ISSUES_ANCESTORS_MAX = 8;
+
 /** A page of issues or of a thread's comments: this many unless the caller asks for fewer. */
 const DEFAULT_LIMIT = 20;
 
@@ -219,6 +222,9 @@ const UNLINK_PULL_RULE = LINK_PULL_RULE;
 
 const RECORD_COUNTS_RULE =
   "Expected { code: 3 to 6 letters A-Z, counts: { needsYou, inReview, done } non-negative integers, at: positive number }";
+
+const ISSUES_ACCESS_RULE =
+  "Expected { actor: 1 to 200 characters, ancestors: at most 8 session ids, write: boolean }, with well-formed text";
 
 const ADD_COMMENT_RULE =
   "Expected { itemKind: `issue` | `epic`, itemNumber: positive integer, body: 1 to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
@@ -462,6 +468,21 @@ const RecordProjectCounts = Schema.Struct({
   at: Instant,
 });
 
+/** A session id the access call names: bounded text, never authenticated (see `issuesAccess`). */
+const Actor = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(SESSION_MAX),
+  WellFormed,
+);
+
+const Ancestors = Schema.Array(Actor).check(
+  Schema.makeFilter((value: readonly string[]) => value.length <= ISSUES_ANCESTORS_MAX, {
+    message: `Expected at most ${ISSUES_ANCESTORS_MAX} ancestor session ids`,
+  }),
+);
+
+const IssuesAccess = Schema.Struct({ actor: Actor, ancestors: Ancestors, write: Schema.Boolean });
+
 const AddComment = Schema.Struct({
   itemKind: Schema.Literals(["issue", "epic"]),
   itemNumber: IssueNumber,
@@ -477,7 +498,7 @@ interface SentBody {
 }
 
 /** A value an RPC body can carry for one field: what a caller can send whatever the schema says. */
-type FieldValue = string | number | boolean | null | undefined | SentBody;
+type FieldValue = string | number | boolean | null | undefined | SentBody | readonly FieldValue[];
 
 /**
  * Which of a call's fields fail their own schema: names only, never a value. A caller can send
@@ -741,6 +762,15 @@ export type LinkedPullsAnswer = {
   /** Whether an unlink removed a link; a link call never carries it. */
   readonly removed?: boolean;
 };
+
+/**
+ * The project a session's `issues` tool may act in, or that the tracker is off. `code` is the
+ * project's current code and `objectName` the object holding it, so the caller never derives one
+ * from the other.
+ */
+export type IssuesAccessAnswer =
+  | { readonly enabled: false }
+  | { readonly enabled: true; readonly code: string; readonly objectName: string };
 
 /** Every shape a write records as the answer its request id got. */
 type StoredResponse =
@@ -1780,6 +1810,109 @@ export class Projects extends DurableObject<Env> {
   }
 
   /**
+   * The project a session's `issues` tool acts in, or that the tracker is off.
+   *
+   * This is the one tracker call that names a session, and it is not authentication: Durable Object
+   * RPC carries no caller identity, so `actor` is the calling object's own recorded public id (the
+   * tool never takes it from model input), `ancestors` the same object's stored parent chain, and
+   * the directory trusts them exactly as it trusts the session name a write records. What that can
+   * choose is bounded: a session can only name a project it owns, a project an ancestor owns or
+   * joined, or GEN — never a project another session owns unless it is in that chain.
+   *
+   * Resolution, in order: a project the actor owns (`owner_session`), then a project an ancestor
+   * owns, then a member row for the actor, then one for the nearest ancestor, then GEN. A member
+   * row is written at most once per session, and only by a write call; a read never writes one, so
+   * a session that resolves through its parent or to GEN costs no storage.
+   *
+   * GEN is ensured here if it is somehow missing, so the tool always has a readable home. Off
+   * answers `{ enabled: false }` and touches nothing else; a directory object from the build before
+   * this method has none of it, and the tool refuses as it does for any unreadable answer.
+   */
+  async issuesAccess(value: typeof IssuesAccess.Type): Promise<IssuesAccessAnswer> {
+    const { sql } = this.directory("issuesAccess");
+    const decoded = Schema.decodeUnknownOption(IssuesAccess)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${ISSUES_ACCESS_RULE} (failed: ${failedFields(IssuesAccess.fields, value)})`,
+      );
+
+    if (!enabledSetting(sql)) return { enabled: false };
+
+    const ids: string[] = [];
+
+    for (const id of [decoded.value.actor, ...decoded.value.ancestors])
+      if (!ids.includes(id)) ids.push(id);
+
+    let code: string | undefined;
+    let objectName: string | undefined;
+    let via = "parent";
+
+    for (const [index, id] of ids.entries()) {
+      // Ownership wins over a member row a session may have written before it owned a project, so
+      // one project per owner (`createProject`) is also the one the tool resolves.
+      const owned = sql
+        .exec<ProjectRow>(
+          `SELECT ${PROJECT_COLUMNS} FROM project WHERE owner_session = ?
+           ORDER BY archived_at IS NOT NULL, code LIMIT 1`,
+          id,
+        )
+        .toArray()[0];
+
+      if (owned !== undefined) {
+        code = owned.code;
+        objectName = objectNameOf(owned.code, owned.object_name);
+        via = index === 0 ? "owner" : "parent";
+        break;
+      }
+
+      const member = sql
+        .exec<{ project: string }>("SELECT project FROM member WHERE public_id = ?", id)
+        .toArray()[0];
+
+      if (member !== undefined) {
+        const joined = findProject(sql, member.project);
+
+        if (joined !== undefined) {
+          code = joined.code;
+          objectName = objectNameOf(joined.code, joined.object_name);
+          via = index === 0 ? "member" : "parent";
+          break;
+        }
+      }
+    }
+
+    if (code === undefined || objectName === undefined) {
+      const general = findProject(sql, GENERAL_CODE);
+
+      if (general !== undefined) {
+        code = general.code;
+        objectName = objectNameOf(general.code, general.object_name);
+      } else {
+        const created = await this.ensureGeneralProject(Date.now(), {
+          requestId: crypto.randomUUID(),
+        });
+
+        code = created.project.code;
+        objectName = created.project.objectName;
+      }
+
+      via = "general";
+    }
+
+    if (decoded.value.write)
+      sql.exec(
+        "INSERT OR IGNORE INTO member (public_id, project, via, at) VALUES (?, ?, ?, ?)",
+        decoded.value.actor,
+        code,
+        via,
+        Date.now(),
+      );
+
+    return { enabled: true, code, objectName };
+  }
+
+  /**
    * Claim a code for a new project. The claim and the answer's record are one transaction: the row
    * exists in `project` and the answer exists in `request` before this returns, so a retried call
    * with the same `requestId` gets that exact answer back, and a call whose code is taken leaves
@@ -1801,6 +1934,23 @@ export class Projects extends DurableObject<Env> {
     const code = decoded.value.code.toUpperCase();
 
     if (RESERVED.has(code)) throw new Error(`\`${code}\` is a reserved project code`);
+
+    const ownerSession = decoded.value.ownerSession;
+
+    // One project per orchestrator: a second project naming the same session would make "the
+    // project this session owns" ambiguous, and the lookup that resolves it would answer one of
+    // them by accident.
+    if (ownerSession !== undefined) {
+      const owned = sql
+        .exec<{ code: string }>(
+          "SELECT code FROM project WHERE owner_session = ? LIMIT 1",
+          ownerSession,
+        )
+        .toArray()[0];
+
+      if (owned !== undefined)
+        throw new Error(`Session \`${ownerSession}\` already owns project \`${owned.code}\``);
+    }
 
     const project: ProjectRecord = {
       code,

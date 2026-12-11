@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { OwnerServices } from "../src/owner-services";
 import { mintPublicId } from "../src/session-id";
+import { IssuesToolInput } from "../src/issues-tool";
 import { Snapshot } from "../src/transcript";
 import { sessionObjectNameOf } from "./session-id";
 import { answer, messageText, prepare, toolCall, type ToolArguments } from "./parity";
@@ -105,6 +106,49 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "selfQueryFor", caller: { at: "field", field: "caller" } },
 ];
 
+/**
+ * Every call a session makes on a tracker object, and where (if anywhere) the acting session's id
+ * sits. This is the tracker half of the same rule, kept separate from the `owner` inventory above
+ * on purpose: the tracker is not `owner`, and the lists must not be mixed.
+ *
+ * The tool schema has no actor, session, parent, author or by field, so no value a model chooses can
+ * reach one of these; `scripts/session-identity.test.mjs` checks each call site's expression is
+ * `actor.id`, bound from `issuesActor` (the object's own adoption record in a session object, or
+ * `owner`'s own family records in `owner`).
+ */
+type TrackerCall = {
+  /** The tracker RPC, exactly as the calling code invokes it. */
+  readonly rpc: string;
+  readonly caller: { readonly at: "field"; readonly field: string } | { readonly at: "none" };
+};
+
+const TRACKER_CALLS: readonly TrackerCall[] = [
+  // One call resolves the switch and the session's project; the caller is the field it names.
+  { rpc: "issuesAccess", caller: { at: "field", field: "actor" } },
+  // Writes are attributed to the actor; the field is the object's own `author`/`by` slot.
+  { rpc: "createIssue", caller: { at: "field", field: "author" } },
+  { rpc: "updateIssue", caller: { at: "field", field: "by" } },
+  { rpc: "addComment", caller: { at: "field", field: "author" } },
+  { rpc: "createEpic", caller: { at: "field", field: "author" } },
+  { rpc: "updateEpic", caller: { at: "field", field: "by" } },
+  // Reads and links name a project, an issue or a pull request, never a caller.
+  { rpc: "listProjects", caller: { at: "none" } },
+  { rpc: "resolve", caller: { at: "none" } },
+  { rpc: "announceProjects", caller: { at: "none" } },
+  { rpc: "getIssue", caller: { at: "none" } },
+  { rpc: "listIssues", caller: { at: "none" } },
+  { rpc: "linkPull", caller: { at: "none" } },
+  { rpc: "unlinkPull", caller: { at: "none" } },
+];
+
+/** The tracker calls that carry a caller identity, sorted by RPC. */
+const TRACKER_IDENTITY_CALLS = TRACKER_CALLS.filter((call) => call.caller.at === "field");
+
+/** The identity fields the tracker calls name, which the tool input must not offer. */
+const TRACKER_IDENTITY_FIELDS = TRACKER_IDENTITY_CALLS.map((call) =>
+  call.caller.at === "field" ? call.caller.field : "",
+);
+
 /** The seam part of the inventory: every `OwnerServices` method, and the RPC behind each. */
 const SEAM_CALLS = OWNER_CALLS.filter((call) => call.seam !== undefined);
 
@@ -160,6 +204,15 @@ it("lists every RPC a session object makes to owner, and the seam is exactly tha
   for (const seam of ["mcp", "mcpRefresh", "rowOrigin", "rowPull", "automations"]) {
     expect(SEAM_METHODS).toContain(seam);
   }
+});
+
+it("offers no issues tool field a model could use to name a session or its parent", () => {
+  const fields = Object.keys(IssuesToolInput.fields);
+
+  for (const field of TRACKER_IDENTITY_FIELDS) expect(fields).not.toContain(field);
+
+  for (const field of ["session", "sessionId", "parent", "parentId", "actor", "author", "by"])
+    expect(fields).not.toContain(field);
 });
 
 it("refuses to adopt as a session the object is not, and writes nothing", async () => {

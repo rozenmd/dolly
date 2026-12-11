@@ -295,6 +295,13 @@ import {
 } from "./git-identity";
 import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
 import {
+  ISSUES_TOOL_NAME,
+  ISSUES_WRITE_ACTIONS,
+  IssuesToolDescription,
+  IssuesToolInput,
+} from "./issues-tool";
+import { DIRECTORY, type IssuesAccessAnswer } from "./projects";
+import {
   Papercuts,
   PapercutRequest,
   PapercutToolInput,
@@ -1257,6 +1264,23 @@ const REMOTE_TAIL_DEADLINE_MS = 15_000;
  * reading for ever.
  */
 const REMOTE_ORIGIN_HOPS = 4;
+
+/** The most family ids one tracker access call names: the session and its eight nearest ancestors. */
+const ISSUES_FAMILY_MAX = 9;
+
+/** What the `issues` tool answers when the session may not use the tracker at all. */
+const ISSUES_READ_REFUSAL =
+  "This session may not use the issue tracker: only sessions started from the web app or an automatic review may.";
+
+/** What it answers when a read-only session asks it to write. */
+const ISSUES_READ_ONLY_REFUSAL =
+  "This session is read-only: it may read the issue tracker but not write to it.";
+
+/** What it answers while the tracker's switch is off. */
+const ISSUES_OFF = "The issue tracker is off.";
+
+/** What it answers when the tracker cannot be reached, including an older directory object. */
+const ISSUES_UNAVAILABLE = "The issue tracker is unavailable right now.";
 
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
@@ -2430,6 +2454,22 @@ export class Agent extends DurableObject<Env> {
     active: () => this.claudeTransport === "claude-code",
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
   };
+  /**
+   * The `issues` tool's resolution of this object's own session, cached for the instance: the
+   * adoption record is immutable, and `owner`'s answer about its origin and family is stable, so
+   * one RPC per object instance is enough (an eviction resolves again).
+   */
+  private issuesActorCache?:
+    | {
+        readonly for: string;
+        readonly actor: {
+          readonly id: string;
+          readonly ancestors: string[];
+          readonly canRead: boolean;
+        };
+      }
+    | undefined;
+
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
@@ -3042,6 +3082,28 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
 
     await this.ctx.storage.put("migration:session-mcp-tool", true);
+  }
+
+  /**
+   * Add the `issues` tool to the one conversation this object hosts, once, if the spawn's tool list
+   * predates it. Unlike the write tools, a read-only worker gets it too: it may read the tracker,
+   * and the tool refuses its writes.
+   */
+  private async upgradeIssuesTool() {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return;
+
+    if (await this.ctx.storage.get("migration:session-issues-tool")) return;
+
+    await this.harness.commit(async (tx) => {
+      const agent = await tx.doc(AgentDoc, adopted.conversation);
+
+      for (const names of [agent.tools, agent.modelTools])
+        if (Array.isArray(names) && !names.includes(ISSUES_TOOL_NAME)) names.push(ISSUES_TOOL_NAME);
+    }, BACKGROUND_CONTEXT);
+
+    await this.ctx.storage.put("migration:session-issues-tool", true);
   }
 
   /** Work only the control plane does: creating sessions, automations, the list, settings. */
@@ -10616,6 +10678,29 @@ export class Agent extends DurableObject<Env> {
       },
     } satisfies ToolRegistration;
 
+    // The built-in issue tracker, read and written by a session (issues-tool.ts). The actor is
+    // resolved from this object's own records, never from the input; a session that may not read
+    // other sessions, and a read-only session's writes, are refused before any tracker call.
+    const issuesTool = {
+      name: ISSUES_TOOL_NAME,
+      description: IssuesToolDescription,
+      parameters: toolParameters(IssuesToolInput),
+      replay: "unsafe",
+      executionMode: "sequential",
+      execute: async (input: IssuesToolInput, api) => {
+        const parsed = Schema.decodeUnknownSync(IssuesToolInput)(input);
+
+        return {
+          output: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(await this.runIssuesTool(parsed, api.conversationId)),
+            },
+          ],
+        };
+      },
+    } satisfies ToolRegistration;
+
     const tools: ToolRegistration[] = [
       shell,
       shellJobs,
@@ -10632,6 +10717,7 @@ export class Agent extends DurableObject<Env> {
       mcpTool,
       automationTool,
       connectionsTool,
+      issuesTool,
       {
         name: "preview",
         description:
@@ -11382,6 +11468,9 @@ export class Agent extends DurableObject<Env> {
     if (this.role === "session")
       yield* attempt("mcp.session.tools.update", () => this.upgradeMcpTool());
 
+    if (this.role === "session")
+      yield* attempt("issues.session.tools.update", () => this.upgradeIssuesTool());
+
     if (
       !(yield* attempt("automations.migration.read", () =>
         this.migrationDone("migration:automations-tool"),
@@ -11470,6 +11559,33 @@ export class Agent extends DurableObject<Env> {
             } while (cursor);
           }, BACKGROUND_CONTEXT)
           .then(() => this.ctx.storage.put("migration:connections-tool", true)),
+      );
+
+    // The issue tracker tool goes to every conversation, read-only ones included: they may read,
+    // and the tool refuses their writes before it calls anything.
+    if (
+      !(yield* attempt("issues.migration.read", () => this.migrationDone("migration:issues-tool")))
+    )
+      yield* attempt("issues.tools.update", () =>
+        this.harness
+          .commit(async (tx) => {
+            let cursor: Cursor | undefined;
+
+            do {
+              const page = await tx.scanConversations({}, 100, cursor);
+
+              for (const conversation of page.items) {
+                const agent = await tx.doc(AgentDoc, conversation.id);
+
+                for (const names of [agent.tools, agent.modelTools])
+                  if (Array.isArray(names) && !names.includes(issuesTool.name))
+                    names.push(issuesTool.name);
+              }
+
+              cursor = page.next;
+            } while (cursor);
+          }, BACKGROUND_CONTEXT)
+          .then(() => this.ctx.storage.put("migration:issues-tool", true)),
       );
 
     // Sessions saved with an explicit tool list get ask_owner too; only top-level ones use it.
@@ -18381,6 +18497,417 @@ export class Agent extends DurableObject<Env> {
     if (githubThread) return { kind: "github", review: githubThread[0].startsWith("review:") };
 
     return { kind: "web" };
+  }
+
+  /**
+   * `owner`'s answer about one session in its own object, for the `issues` tool: whether that
+   * session may read other sessions at all (the same `originMayReadSessions` gate the `dolly` tool
+   * uses), and the family chain up from it — its own public id first, then each `child-parent:`
+   * ancestor, bounded.
+   *
+   * The caller is claimed by the session object: Durable Object RPC names no caller, so this trusts
+   * the id exactly as it trusts any push, and what it can choose is bounded by the directory's own
+   * resolution (its own project, an ancestor's, or GEN). It is a read: nothing here is written.
+   */
+  async issuesOrigin(caller: string): Promise<{ canRead: boolean; ancestors: string[] }> {
+    this.ownerOnly();
+
+    const id = parsePublicId(caller);
+
+    if (id === undefined) return { canRead: false, ancestors: [] };
+
+    const ancestors: string[] = [id];
+    let current: string = id;
+
+    for (let hop = 0; hop < ISSUES_FAMILY_MAX - 1; hop++) {
+      const next = await this.issuesParent(current);
+
+      if (next === undefined) break;
+
+      const parent = parsePublicId(next);
+
+      if (parent === undefined || ancestors.includes(parent)) break;
+
+      ancestors.push(parent);
+      current = parent;
+    }
+
+    // The root's origin, from `owner`'s own records: the same walk the `dolly` tool makes. A failed
+    // or unknown walk refuses, never allows.
+    const origin = (await this.hostedFrom(id).catch(() => undefined))?.origin;
+
+    return { canRead: originMayReadSessions(origin), ancestors };
+  }
+
+  /**
+   * One hop up a session's family for {@link issuesOrigin}: `owner`'s own `child-parent:` record,
+   * or — for a session that lives in an object of its own — that object's adoption record, asked
+   * only from the home `owner` wrote for the id. The second hop costs one RPC and is what a remote
+   * worker or its child has instead of an owner-side edge (a session object records its own
+   * parent in its own storage; `owner` records only the home it minted).
+   */
+  private async issuesParent(current: string) {
+    const local = await this.ctx.storage.get<string>(remoteParentKey(current));
+
+    const recorded = local ?? (await this.remoteParentOfHomed(current));
+
+    if (recorded === undefined) return undefined;
+
+    // A spawn records the address it was given: a public id for a parent in an object of its own,
+    // and the parent conversation's canonical id for one this object hosts. The public id is the
+    // name the tracker's project links, so a conversation id is mapped through `owner`'s own alias
+    // here; anything else is not a session and ends the walk.
+    const parent = parsePublicId(recorded);
+
+    if (parent !== undefined) return parent;
+
+    const conversation = Number(recorded);
+
+    if (!Number.isSafeInteger(conversation) || conversation <= 0) return undefined;
+
+    // SAFETY: the record was checked to be a positive safe integer here, and a conversation id is
+    // exactly that number branded (pi-durable).
+    return this.sessionAlias(conversation as ConversationId).catch(() => undefined);
+  }
+
+  /** The parent record a session object holds for the session it adopted, asked through its home. */
+  private async remoteParentOfHomed(current: string) {
+    const home = await this.ctx.storage.get<string>(homeKey(current));
+
+    if (home === undefined) return undefined;
+
+    return this.env.AGENT.getByName(home)
+      .adoptedParent(current)
+      .catch(() => undefined);
+  }
+
+  /**
+   * The parent a session object's own adoption record names, for `owner`'s family walk. Answers
+   * only about the session this object hosts; any other id gets nothing.
+   */
+  async adoptedParent(publicId: string) {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.publicId !== publicId) return undefined;
+
+    return adopted.parentPublicId;
+  }
+
+  /**
+   * The session the `issues` tool acts for, and the family it may resolve a project through. The id
+   * is never tool input: in a session object it is the object's own adoption record (and `owner`'s
+   * answer about its family, one RPC per object instance), and in `owner` it is this conversation
+   * mapped through its own aliases and family records.
+   *
+   * `undefined` (or `canRead: false`) is the tool's refusal, made before any tracker call.
+   */
+  private async issuesActor(conversationId: ConversationId): Promise<
+    | {
+        readonly id: string;
+        readonly ancestors: string[];
+        readonly canRead: boolean;
+      }
+    | undefined
+  > {
+    if (this.role === "session") {
+      const adopted = this.adopted;
+
+      if (adopted === undefined) return undefined;
+
+      const cached = this.issuesActorCache;
+
+      if (cached !== undefined && cached.for === adopted.publicId) return cached.actor;
+
+      const origin = await this.env.AGENT.getByName("owner")
+        .issuesOrigin(adopted.publicId)
+        .catch(() => undefined);
+
+      if (origin === undefined) return undefined;
+
+      const actor = {
+        id: adopted.publicId,
+        ancestors: origin.ancestors.filter((id) => id !== adopted.publicId),
+        canRead: origin.canRead,
+      };
+
+      this.issuesActorCache = { for: adopted.publicId, actor };
+
+      return actor;
+    }
+
+    const ids = await this.issuesFamilyIds(conversationId);
+    const id = ids[0];
+
+    if (id === undefined) return undefined;
+
+    return {
+      id,
+      ancestors: ids.slice(1),
+      canRead: await this.mayReadSessions(conversationId).catch(() => false),
+    };
+  }
+
+  /**
+   * A conversation's family in `owner`, its own id first: the public id where the conversation has
+   * one (the `session:` alias, cached), else its conversation id, then each owner chain hop. One
+   * harness commit and up to two alias lookups; a conversation with no public alias is named by its
+   * canonical id, which is stable in this object and names no other session.
+   */
+  private async issuesFamilyIds(conversationId: ConversationId): Promise<string[]> {
+    const conversations = await this.harness.commit(async (tx) => {
+      const ids: ConversationId[] = [];
+      let record = await tx.conversation(conversationId);
+
+      for (let hop = 0; record !== undefined && hop < ISSUES_FAMILY_MAX; hop++) {
+        ids.push(record.id);
+        record =
+          record.owner === undefined
+            ? undefined
+            : await tx.conversation(record.owner.conversationId);
+      }
+
+      return ids;
+    }, BACKGROUND_CONTEXT);
+
+    const aliases = await Promise.all(conversations.map((id) => this.sessionAlias(id)));
+
+    return conversations.map((id, index) => aliases[index] ?? String(id));
+  }
+
+  /**
+   * One `issues` tool call, against the real tracker objects. The order is the access rule: the
+   * session gate and the read-only veto come first (no tracker call when either refuses), then one
+   * directory call answers the switch and the session's project together. A write announces its
+   * project on the directory's live feed, exactly as an HTTP write does.
+   *
+   * Every write's `author`/`by` is the actor resolved above, never an input field, and text is
+   * redacted with the secrets configured now before it leaves this object: the tracker stores what
+   * a session wrote, and a credential must not be stored by an issue.
+   */
+  private async runIssuesTool(
+    input: IssuesToolInput,
+    conversationId: ConversationId,
+  ): Promise<Schema.Json> {
+    const write = ISSUES_WRITE_ACTIONS.has(input.action);
+    const actor = await this.issuesActor(conversationId);
+
+    if (actor === undefined || !actor.canRead) throw new Error(ISSUES_READ_REFUSAL);
+
+    if (write && (await this.isReadOnly(conversationId))) throw new Error(ISSUES_READ_ONLY_REFUSAL);
+
+    if (write && input.project !== undefined)
+      throw new Error("Writes always go to your own project; `project` is only for reads.");
+
+    const directory = this.env.PROJECTS.getByName(DIRECTORY);
+    const now = Date.now();
+    let access: IssuesAccessAnswer;
+
+    try {
+      access = await directory.issuesAccess({
+        actor: actor.id,
+        ancestors: [...actor.ancestors],
+        write,
+      });
+    } catch (cause) {
+      console.warn("issues_access_failed", exceptionDetails(cause).message);
+
+      throw new Error(ISSUES_UNAVAILABLE);
+    }
+
+    if (!access.enabled) throw new Error(ISSUES_OFF);
+
+    const code = access.code;
+
+    if (input.action === "projects") {
+      const answer = await directory.listProjects({ includeArchived: false });
+
+      const projects = answer.projects.slice(0, 50).map((project) => ({
+        code: project.code,
+        title: project.title,
+        description: project.description,
+        ...(project.counts !== undefined && { counts: project.counts }),
+      }));
+
+      return { projects, truncated: answer.projects.length > projects.length };
+    }
+
+    const object = this.env.PROJECTS.getByName(access.objectName);
+
+    /** The project a read names, or the session's own; a write never reaches this. */
+    const readTarget = async (): Promise<{ code: string; objectName: string }> => {
+      if (input.project === undefined) return { code, objectName: access.objectName };
+
+      const resolved = await directory.resolve({ code: input.project });
+
+      return { code: resolved.code, objectName: resolved.objectName };
+    };
+
+    const requestId = (): string => {
+      const decoded =
+        input.requestId === undefined
+          ? Option.none()
+          : Schema.decodeUnknownOption(Schema.String.check(Schema.isUUID()))(input.requestId);
+
+      if (Option.isNone(decoded))
+        throw new Error(
+          "Every write needs a UUID requestId, so a retry with the same id is the same write.",
+        );
+
+      return decoded.value;
+    };
+
+    const redactText = async (text: string) =>
+      redact(text, await Effect.runPromise(this.secrets()));
+
+    const announce = (changed: string) => {
+      const call = directory.announceProjects({ codes: [changed] }).catch((cause) => {
+        console.warn("issues_announce_failed", exceptionDetails(cause).message);
+      });
+
+      this.ctx.waitUntil(call);
+    };
+
+    const required = <A>(value: A | undefined, message: string): A => {
+      if (value === undefined) throw new Error(message);
+
+      return value;
+    };
+
+    switch (input.action) {
+      case "list": {
+        const target = await readTarget();
+
+        const answer = await this.env.PROJECTS.getByName(target.objectName).listIssues({
+          ...(input.status !== undefined && { status: input.status }),
+          limit: Math.min(required(input.limit ?? 20, "Expected a limit"), 100),
+        });
+
+        return { project: target.code, ...answer };
+      }
+
+      case "get": {
+        const target = await readTarget();
+
+        const answer = await this.env.PROJECTS.getByName(target.objectName).getIssue({
+          number: required(input.number, "`get` needs the issue number"),
+          limit: Math.min(input.limit ?? 20, 100),
+        });
+
+        return { project: target.code, ...answer };
+      }
+
+      case "create": {
+        const title = required(input.title, "`create` needs a title");
+
+        const answer = await object.createIssue(now, {
+          title: await redactText(title),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          ...(input.status !== undefined && { status: input.status }),
+          ...(input.epic !== undefined && input.epic !== null && { epicNumber: input.epic }),
+          author: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return { project: code, ...answer };
+      }
+
+      case "update": {
+        const answer = await object.updateIssue(now, {
+          number: required(input.number, "`update` needs the issue number"),
+          ...(input.title !== undefined && { title: await redactText(input.title) }),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          ...(input.status !== undefined && { status: input.status }),
+          ...(input.epic !== undefined && { epicNumber: input.epic }),
+          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
+          by: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return { project: code, ...answer };
+      }
+
+      case "comment": {
+        const body = required(input.comment, "`comment` needs the comment text");
+
+        const answer = await object.addComment(now, {
+          itemKind: "issue",
+          itemNumber: required(input.number, "`comment` needs the issue number"),
+          body: await redactText(body),
+          author: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return { project: code, ...answer };
+      }
+
+      case "link_pull":
+      case "unlink_pull": {
+        const request = {
+          number: required(input.number, `\`${input.action}\` needs the issue number`),
+          repository: required(input.repository, `\`${input.action}\` needs a repository`),
+          pullNumber: required(
+            input.pull_number,
+            `\`${input.action}\` needs the pull request number`,
+          ),
+          requestId: requestId(),
+        };
+
+        const answer =
+          input.action === "link_pull"
+            ? await object.linkPull(now, request)
+            : await object.unlinkPull(now, request);
+
+        announce(code);
+
+        return { project: code, ...answer };
+      }
+
+      case "epic_create": {
+        const title = required(input.title, "`epic_create` needs a title");
+
+        const answer = await object.createEpic(now, {
+          title: await redactText(title),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          author: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return { project: code, ...answer };
+      }
+
+      case "epic_update": {
+        const answer = await object.updateEpic(now, {
+          number: required(input.number, "`epic_update` needs the epic number"),
+          ...(input.title !== undefined && { title: await redactText(input.title) }),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
+          by: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return { project: code, ...answer };
+      }
+    }
   }
 
   /**
