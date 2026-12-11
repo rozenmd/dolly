@@ -9,7 +9,10 @@ import type { Env } from "./env";
 
 /**
  * The issue tracker's HTTP API: `GET /api/projects…` reads it and `POST`/`PATCH`/`PUT` writes it,
- * the only callers of the `Projects` objects (src/projects.ts).
+ * the only callers of the `Projects` objects (src/projects.ts). It answers projects, issues with
+ * their comments and linked pull requests, and epics (whose status is derived from their issues,
+ * never written); `GET /api/projects` carries each project's issue counts when the directory knows
+ * them.
  *
  * It reads the directory object named `projects` and, through the directory's `resolve`, one
  * `project-<CODE>` object. `owner` is not on the path at all: the switch that turns the tracker's
@@ -318,12 +321,25 @@ function decodeCursor(
  * reading it is what lets a directory written by step 1 (which answered no such field) decode here
  * unchanged.
  */
+const AnsweredProjectCounts = Schema.Struct({
+  needsYou: Schema.Finite,
+  inReview: Schema.Finite,
+  done: Schema.Finite,
+});
+
 const AnsweredProject = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   archivedAt: Schema.NullOr(Schema.Finite),
   createdAt: Schema.Finite,
+  /**
+   * Where the project's data lives: not published to clients (`projectView` drops it), but the
+   * list route needs it to ask a project with unknown counts for them.
+   */
+  objectName: Schema.optional(Schema.String),
+  /** Absent from a directory built before it cached counts, and from a row nobody reported yet. */
+  counts: Schema.optional(AnsweredProjectCounts),
 });
 
 /**
@@ -344,7 +360,12 @@ export type ProjectView = {
   readonly description: string | null;
   readonly archived: boolean;
   readonly createdAt: number;
+  /** Absent means unknown, never zero: a client then reads that project's issues instead. */
+  readonly counts?: CountsView3;
 };
+
+/** The three issue statuses' counts a list row shows; `epics` is not part of the badge. */
+export type CountsView3 = typeof AnsweredProjectCounts.Type;
 
 /**
  * One project as these routes answer it: a row of the list, a created or updated project, and the
@@ -357,6 +378,7 @@ export function projectView(project: {
   readonly description: string | null;
   readonly archivedAt: number | null;
   readonly createdAt: number;
+  readonly counts?: CountsView3;
 }): ProjectView {
   return {
     code: project.code,
@@ -364,6 +386,7 @@ export function projectView(project: {
     description: project.description,
     archived: project.archivedAt !== null,
     createdAt: project.createdAt,
+    ...(project.counts !== undefined && { counts: project.counts }),
   };
 }
 
@@ -403,7 +426,8 @@ const AnsweredIssue = Schema.Struct({
   number: Schema.Finite,
   code: Schema.String,
   key: Schema.String,
-  epicNumber: Schema.NullOr(Schema.Finite),
+  /** Absent from an object built before epics existed, and then read as null. */
+  epicNumber: Schema.optional(Schema.NullOr(Schema.Finite)),
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   status: Schema.String,
@@ -462,7 +486,7 @@ export type IssuePageView = {
  * two codes (`ZENO` in the envelope and `ACME-1` in a row).
  */
 function issueView(issue: (typeof IssuePageAnswer.Type.issues)[number], code: string) {
-  return { ...issue, code, key: `${code}-${issue.number}` };
+  return { ...issue, epicNumber: issue.epicNumber ?? null, code, key: `${code}-${issue.number}` };
 }
 
 /** A page of issues as this API answers it: every id under the current code, and the cursor. */
@@ -597,6 +621,89 @@ function issueNumberParam(value: string): number | undefined {
   return Number.isSafeInteger(number) && number >= 1 ? number : undefined;
 }
 
+/** The most unknown project counts one list call repairs; the rest answer without counts. */
+const COUNTS_REPAIR_MAX = 10;
+
+/** A project object's `describe` answer, as far as the list needs it. */
+const DescribedCounts = Schema.Struct({
+  counts: Schema.Struct({
+    needsYou: Schema.Finite,
+    inReview: Schema.Finite,
+    done: Schema.Finite,
+    epics: Schema.Finite,
+  }),
+});
+
+/**
+ * The counts of the visible projects whose directory row has none yet, asked from the projects
+ * themselves: a project from before the directory cached counts, a directory from before it cached
+ * them, or a project no issue write has reported since.
+ *
+ * At most `COUNTS_REPAIR_MAX` are asked per list, in parallel; a project whose answer cannot be
+ * read stays unknown (and its row is not written), and the rest answer without counts, which a
+ * client reads as "ask this project's issues" — the path that worked before the badge existed.
+ * A successful read is recorded in the directory for the next list, in the background: a list is a
+ * read and never fails because the cache could not be written.
+ */
+async function repairProjectCounts(
+  c: Context<{ Bindings: Env }>,
+  projects: readonly (typeof ProjectsAnswer.Type.projects)[number][],
+  visible: ReadonlySet<string>,
+): Promise<Map<string, CountsView3>> {
+  const unknown = projects
+    .filter(
+      (project) =>
+        visible.has(project.code) &&
+        project.counts === undefined &&
+        project.objectName !== undefined &&
+        isProjectObjectName(project.objectName),
+    )
+    .slice(0, COUNTS_REPAIR_MAX);
+
+  const repaired = new Map<string, CountsView3>();
+
+  await Promise.all(
+    unknown.map(async (project) => {
+      const objectName = project.objectName;
+
+      if (objectName === undefined) return;
+
+      const read = await callProjects("projects.counts", "Project not found", () =>
+        c.env.PROJECTS.getByName(objectName).describe({}),
+      );
+
+      if (!read.ok) return;
+
+      const decoded = Schema.decodeUnknownOption(DescribedCounts)(read.value);
+
+      if (Option.isNone(decoded)) return;
+
+      const counts: CountsView3 = {
+        needsYou: decoded.value.counts.needsYou,
+        inReview: decoded.value.counts.inReview,
+        done: decoded.value.counts.done,
+      };
+
+      repaired.set(project.code, counts);
+
+      const recorded = directory(c)
+        .recordProjectCounts({ code: project.code, counts, at: Date.now() })
+        .catch((cause) => {
+          console.error("projects_counts_record_failed", exceptionDetails(cause).message);
+        });
+
+      try {
+        c.executionCtx.waitUntil(recorded);
+      } catch {
+        // No execution context (an internal call rather than a Worker request): still attempt it.
+        void recorded;
+      }
+    }),
+  );
+
+  return repaired;
+}
+
 /**
  * `GET /api/projects`: every project, and an archived one only when `?archived=1` asks for it.
  *
@@ -634,7 +741,21 @@ projectsRoutes.get("/api/projects", async (c) => {
 
   if ("error" in archived) return c.json({ error: archived.error }, 400);
 
-  return c.json({ projects: projectViews(decoded.value, archived.includeArchived) });
+  const views = projectViews(decoded.value, archived.includeArchived);
+
+  const repaired = await repairProjectCounts(
+    c,
+    decoded.value.projects,
+    new Set(views.map((view) => view.code)),
+  );
+
+  return c.json({
+    projects: views.map((view) => {
+      const counts = repaired.get(view.code);
+
+      return counts === undefined ? view : { ...view, counts };
+    }),
+  });
 });
 
 /**
@@ -944,6 +1065,8 @@ const UpdateIssueBody = Schema.Struct({
   title: Schema.optional(Schema.String),
   description: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
+  /** The epic this issue belongs to; `null` takes it out of one. */
+  epic: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
   comment: Schema.optional(Schema.String),
   requestId: Schema.String.check(Schema.isUUID()),
 });
@@ -1302,6 +1425,7 @@ projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
         ...(input.value.title !== undefined && { title: input.value.title }),
         ...(input.value.description !== undefined && { description: input.value.description }),
         ...(input.value.status !== undefined && { status: input.value.status }),
+        ...(input.value.epic !== undefined && { epicNumber: input.value.epic }),
         ...(input.value.comment !== undefined && { comment: input.value.comment }),
         by: OWNER,
         requestId: input.value.requestId,
@@ -1373,4 +1497,432 @@ projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => 
   announceProjects(c, [project.value.code]);
 
   return c.json({ code: project.value.code, comment: answer.value.comment }, 201);
+});
+
+/** One epic as this API answers it: the object's record with its id under the current code. */
+const AnsweredEpic = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  status: Schema.String,
+  counts: Schema.Struct({ issues: Schema.Finite, done: Schema.Finite }),
+});
+
+/** One epic as this API answers it, with `code` and `key` built from the directory's code. */
+function epicView(epic: typeof AnsweredEpic.Type, code: string) {
+  return { ...epic, code, key: `${code}-${epic.number}` };
+}
+
+/**
+ * A page of epics. `nextAfter` is optional for the same reason the issue page's cursor is: an
+ * object from another version may not carry it, and an absent cursor reads as the last page.
+ */
+export const EpicPageAnswer = Schema.Struct({
+  epics: Schema.Array(AnsweredEpic),
+  nextAfter: Schema.optional(Schema.NullOr(Schema.Finite)),
+});
+
+/** One epic and its thread. `nextAfter` follows the issue thread's meaning. */
+export const EpicThreadAnswer = Schema.Struct({
+  epic: AnsweredEpic,
+  comments: Schema.Array(AnsweredComment),
+  nextAfter: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
+});
+
+const EpicAnswer = Schema.Struct({ epic: AnsweredEpic });
+
+const EpicUpdateAnswer = Schema.Struct({
+  epic: AnsweredEpic,
+  comment: Schema.NullOr(AnsweredComment),
+});
+
+const PullsAnswer = Schema.Struct({
+  pulls: Schema.Array(AnsweredPull),
+  removed: Schema.optional(Schema.Boolean),
+});
+
+const CREATE_EPIC_RULE = "Expected { title: string, description?: string, requestId: UUID }";
+
+/** An epic's create body; what the title and description must be is the object's to refuse. */
+const CreateEpicBody = Schema.Struct({
+  title: Schema.String,
+  description: Schema.optional(Schema.String),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const UPDATE_EPIC_RULE =
+  "Expected { title?: string, description?: string or null (null clears it), comment?: string, requestId: UUID }";
+
+/** An epic update. There is no status field: an epic's status is derived from its issues. */
+const UpdateEpicBody = Schema.Struct({
+  title: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  comment: Schema.optional(Schema.String),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const LINK_PULL_RULE = "Expected { repository: string, number: positive integer, requestId: UUID }";
+
+/** A pull request link: `owner/repo` and the number; no GitHub read is made or needed. */
+const LinkPullBody = Schema.Struct({
+  repository: Schema.String,
+  number: Schema.Int.check(Schema.isGreaterThan(0)),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
+const UNLINK_PULL_RULE = LINK_PULL_RULE;
+
+/** The `cursor` an epic page answered: the last epic number, as a decimal string. */
+function epicCursor(value: string): number | undefined {
+  return NUMBER_PARAM.test(value) ? issueNumberParam(value) : undefined;
+}
+
+/**
+ * `GET /api/projects/:code/epics`: one page of a project's epics, newest number first, with the
+ * cursor (the last epic number as a decimal string) that continues the traversal.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.get("/api/projects/:code/epics", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const cursor = c.req.query("cursor");
+  const after = cursor === undefined ? undefined : epicCursor(cursor);
+
+  if (cursor !== undefined && after === undefined) return c.json({ error: CURSOR_RULE }, 400);
+
+  const limit = c.req.query("limit");
+  let page = ISSUE_PAGE;
+
+  if (limit !== undefined) {
+    if (!NUMBER_PARAM.test(limit)) return c.json({ error: LIMIT_RULE }, 400);
+
+    page = Math.min(Number(limit), ISSUE_PAGE_MAX);
+  }
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const read = await callProjects("epics.list", "Project not found", () =>
+    c.env.PROJECTS.getByName(project.value.objectName).listEpics({
+      limit: page,
+      ...(after !== undefined && { after }),
+    }),
+  );
+
+  if (!read.ok) return c.json({ error: read.error }, read.status);
+
+  const decoded = Schema.decodeUnknownOption(EpicPageAnswer)(read.value);
+
+  if (Option.isNone(decoded)) return unreadable(c, "epics.list");
+
+  const nextAfter = decoded.value.nextAfter;
+
+  return c.json({
+    code: project.value.code,
+    epics: decoded.value.epics.map((epic) => epicView(epic, project.value.code)),
+    nextCursor: nextAfter === undefined || nextAfter === null ? null : String(nextAfter),
+  });
+});
+
+/**
+ * `GET /api/projects/:code/epics/:number`: one epic, its derived status and counts, and one bounded
+ * page of its comments (`nextCommentId` is where a later page starts, or null).
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.get("/api/projects/:code/epics/:number", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const epicNumber = issueNumberParam(c.req.param("number"));
+
+  if (epicNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const read = await callProjects("epic.read", "Epic not found", () =>
+    c.env.PROJECTS.getByName(project.value.objectName).getEpic({
+      number: epicNumber,
+      limit: COMMENT_PAGE,
+    }),
+  );
+
+  if (!read.ok) return c.json({ error: read.error }, read.status);
+
+  const decoded = Schema.decodeUnknownOption(EpicThreadAnswer)(read.value);
+
+  if (Option.isNone(decoded)) return unreadable(c, "epic.read");
+
+  return c.json({
+    code: project.value.code,
+    epic: epicView(decoded.value.epic, project.value.code),
+    comments: decoded.value.comments,
+    nextCommentId: decoded.value.nextAfter ?? null,
+  });
+});
+
+/**
+ * `POST /api/projects/:code/epics`: open an epic. The author is the route's `OWNER`; the epic's
+ * number comes from the sequence issues share, so `ACME-12` names exactly one item.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.post("/api/projects/:code/epics", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, CreateEpicBody);
+
+  if (Option.isNone(input)) return c.json({ error: CREATE_EPIC_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite("epics.create", () =>
+    c.env.PROJECTS.getByName(project.value.objectName).createEpic(Date.now(), {
+      title: input.value.title,
+      ...(input.value.description !== undefined && { description: input.value.description }),
+      author: OWNER,
+      requestId: input.value.requestId,
+    }),
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(EpicAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "epics.create");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json(
+    { code: project.value.code, epic: epicView(answer.value.epic, project.value.code) },
+    201,
+  );
+});
+
+/**
+ * `PATCH /api/projects/:code/epics/:number`: change an epic's title or description, and say why in
+ * the same call with an optional `comment`. There is no status to set: it is derived from the
+ * epic's issues. A call that changes nothing is a no-op answer, not an error.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.patch("/api/projects/:code/epics/:number", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const epicNumber = issueNumberParam(c.req.param("number"));
+
+  if (epicNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const input = await readBody(c, UpdateEpicBody);
+
+  if (Option.isNone(input)) return c.json({ error: UPDATE_EPIC_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "epics.update",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).updateEpic(Date.now(), {
+        number: epicNumber,
+        ...(input.value.title !== undefined && { title: input.value.title }),
+        ...(input.value.description !== undefined && { description: input.value.description }),
+        ...(input.value.comment !== undefined && { comment: input.value.comment }),
+        by: OWNER,
+        requestId: input.value.requestId,
+      }),
+    "Epic not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(EpicUpdateAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "epics.update");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json({
+    code: project.value.code,
+    epic: epicView(answer.value.epic, project.value.code),
+    comment: answer.value.comment,
+  });
+});
+
+/**
+ * `POST /api/projects/:code/epics/:number/comments`: say something on an epic.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.post("/api/projects/:code/epics/:number/comments", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const epicNumber = issueNumberParam(c.req.param("number"));
+
+  if (epicNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const input = await readBody(c, CommentBody);
+
+  if (Option.isNone(input)) return c.json({ error: COMMENT_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "epics.comment",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).addComment(Date.now(), {
+        itemKind: "epic",
+        itemNumber: epicNumber,
+        body: input.value.text,
+        author: OWNER,
+        requestId: input.value.requestId,
+      }),
+    "Epic not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(CommentAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "epics.comment");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json({ code: project.value.code, comment: answer.value.comment }, 201);
+});
+
+/**
+ * `POST /api/projects/:code/issues/:number/pulls`: link a pull request to an issue, as
+ * `owner/repository` and a number. Nothing is fetched from GitHub: the link is what the caller
+ * names, and the rest of its record stays null until a read-back step fills it. One issue links at
+ * most 20 pull requests; the object refuses the 21st.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.post("/api/projects/:code/issues/:number/pulls", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const issueNumber = issueNumberParam(c.req.param("number"));
+
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const input = await readBody(c, LinkPullBody);
+
+  if (Option.isNone(input)) return c.json({ error: LINK_PULL_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.linkPull",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).linkPull(Date.now(), {
+        number: issueNumber,
+        repository: input.value.repository,
+        pullNumber: input.value.number,
+        requestId: input.value.requestId,
+      }),
+    "Issue not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(PullsAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.linkPull");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json({ code: project.value.code, pulls: answer.value.pulls }, 201);
+});
+
+/**
+ * `POST /api/projects/:code/issues/:number/pulls/unlink`: remove a pull request link. Unlinking a
+ * link that is not there is a no-op answer with `removed: false`, not an error.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object.
+ */
+projectsRoutes.post("/api/projects/:code/issues/:number/pulls/unlink", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const issueNumber = issueNumberParam(c.req.param("number"));
+
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const input = await readBody(c, LinkPullBody);
+
+  if (Option.isNone(input)) return c.json({ error: UNLINK_PULL_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.unlinkPull",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).unlinkPull(Date.now(), {
+        number: issueNumber,
+        repository: input.value.repository,
+        pullNumber: input.value.number,
+        requestId: input.value.requestId,
+      }),
+    "Issue not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(PullsAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.unlinkPull");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json({
+    code: project.value.code,
+    pulls: answer.value.pulls,
+    removed: answer.value.removed ?? false,
+  });
 });

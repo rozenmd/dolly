@@ -75,6 +75,7 @@ type Body = {
     description: string | null;
     archived: boolean;
     createdAt: number;
+    counts?: { needsYou: number; inReview: number; done: number };
   }[];
   code?: string;
   issues?: { number: number; code: string; key: string; status: string; updatedAt: number }[];
@@ -208,7 +209,14 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
     status: 200,
     body: {
       projects: [
-        { code: "ACME", title: "Acme work", description: null, archived: false, createdAt: NOW },
+        {
+          code: "ACME",
+          title: "Acme work",
+          description: null,
+          archived: false,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
       ],
     },
   });
@@ -217,8 +225,22 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
     status: 200,
     body: {
       projects: [
-        { code: "ACME", title: "Acme work", description: null, archived: false, createdAt: NOW },
-        { code: "BETA", title: "Beta work", description: null, archived: true, createdAt: NOW },
+        {
+          code: "ACME",
+          title: "Acme work",
+          description: null,
+          archived: false,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
+        {
+          code: "BETA",
+          title: "Beta work",
+          description: null,
+          archived: true,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
       ],
     },
   });
@@ -472,7 +494,14 @@ it("keeps an archived project's issues readable, and lists it only when asked", 
     status: 200,
     body: {
       projects: [
-        { code: "ACME", title: "Acme work", description: null, archived: true, createdAt: NOW },
+        {
+          code: "ACME",
+          title: "Acme work",
+          description: null,
+          archived: true,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 1, done: 0 },
+        },
       ],
     },
   });

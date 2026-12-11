@@ -98,6 +98,7 @@ type Body = {
     description: string | null;
     archived: boolean;
     createdAt: number;
+    counts?: { needsYou: number; inReview: number; done: number };
   };
   code?: string;
   issues?: { number: number; code: string; key: string; status: string }[];
@@ -461,6 +462,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
         description: "The launch",
         archived: false,
         createdAt: expect.any(Number),
+        counts: { needsYou: 0, inReview: 0, done: 0 },
       },
     },
   });
@@ -499,6 +501,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
         description: null,
         archived: false,
         createdAt: expect.any(Number),
+        counts: { needsYou: 0, inReview: 0, done: 0 },
       },
     },
   });

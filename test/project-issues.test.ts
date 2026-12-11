@@ -240,7 +240,7 @@ it("creates an issue, numbering it from the sequence epics share", async () => {
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 2,
+    schemaVersion: 3,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 3, done: 1, epics: 1 },
   });
@@ -999,9 +999,11 @@ it("refuses an unknown issue number the same way from every method", async () =>
   expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "request"))).toBe(1);
 });
 
-it("refuses a comment on an epic for now, and an item kind it does not know", async () => {
+it("refuses a comment on an epic that does not exist, and an item kind it does not know", async () => {
   const { issue } = await newIssue("ACME", "An issue", NOW);
 
+  // An issue and an epic share one number sequence, so the kind the caller names decides which
+  // item it meant; there is no epic 1 here, and the refusal says so rather than answering an issue.
   await expect(
     call(projectObjectName("ACME"), (object) =>
       object.addComment(NOW, {
@@ -1012,7 +1014,7 @@ it("refuses a comment on an epic for now, and an item kind it does not know", as
         requestId: uuid(),
       }),
     ),
-  ).rejects.toThrow(/Comments on epics arrive in a later step/);
+  ).rejects.toThrow(/Epic `ACME-1` was not found/);
 
   // SAFETY: what the RPC receives is a JSON body, so an item kind the tracker has never had is a
   // value a broken caller can send.
@@ -1047,6 +1049,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-GEN",
+    counts: { needsYou: 0, inReview: 0, done: 0 },
   });
 
   // A second call — any request id, any time — answers the project that already exists.
@@ -1086,7 +1089,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
   // The general project's own object answers like any other project's.
   await expect(projectObject("GEN").describe()).resolves.toEqual({
     code: "GEN",
-    schemaVersion: 2,
+    schemaVersion: 3,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
   });
@@ -1185,6 +1188,7 @@ it("renames a project's title, clears its description and refuses a reused reque
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-ACME",
+    counts: { needsYou: 0, inReview: 0, done: 0 },
   });
 
   // A retry answers what the first call wrote, whatever the body now says.
@@ -1268,6 +1272,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     archivedAt: null,
     // The object is named after the code the project had when it was created, for good.
     objectName: "project-ACME",
+    counts: { needsYou: 0, inReview: 1, done: 0 },
   });
 
   // The answer names the revision a sync must carry; the whole rename is one request, so a retry
@@ -1323,7 +1328,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
 
   await expect(projectObject("ACME").describe()).resolves.toMatchObject({
     code: "ZENO",
-    schemaVersion: 2,
+    schemaVersion: 3,
     codeRevision: 1,
   });
   await expect(projectObject("ACME").describe({ code: "ZENO" })).resolves.toMatchObject({
@@ -1605,7 +1610,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 2,
+    schemaVersion: 3,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 1, done: 0, epics: 0 },
   });
@@ -1618,8 +1623,8 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     newComment("ACME", created.issue.number, "A comment", LATER + 1),
   ).resolves.toMatchObject({ comment: { id: 1, body: "A comment" } });
 
-  // Both objects record version 2, the directory has the column the upgrade added, and it is the
-  // only schema difference: nothing version 1 wrote was renamed, repurposed or dropped.
+  // Both objects record version 3, the directory has the columns the upgrades added, and they are
+  // the only schema difference: nothing version 1 wrote was renamed, repurposed or dropped.
   expect(
     await inObject("projects", (sql) => ({
       version: sql
@@ -1638,12 +1643,16 @@ it("upgrades a version 1 object in place and answers every new method", async ()
         .sort(),
     })),
   ).toEqual({
-    version: "2",
+    version: "3",
     versions: 1,
     columns: [
       "archived_at",
       "code",
       "code_revision",
+      "counts_at",
+      "counts_done",
+      "counts_in_review",
+      "counts_needs_you",
       "created_at",
       "description",
       "object_name",
@@ -1670,5 +1679,5 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     ),
   ).toHaveLength(1);
 
-  await expect(projectObject("ACME").describe()).resolves.toMatchObject({ schemaVersion: 2 });
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({ schemaVersion: 3 });
 });
