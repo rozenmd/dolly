@@ -27,7 +27,7 @@ const SettingsAnswer = Schema.Struct({ enabled: Schema.Boolean });
 const CreatedProject = Schema.Struct({ project: Schema.Struct({ code: Schema.String }) });
 
 const CreatedIssue = Schema.Struct({
-  issue: Schema.Struct({ key: Schema.String, title: Schema.String }),
+  issue: Schema.Struct({ number: Schema.Finite, key: Schema.String, title: Schema.String }),
 });
 
 /** A body the tracker's write routes accept: every field is a string or a boolean. */
@@ -118,7 +118,7 @@ test(
       return response.text();
     }
 
-    const write = (method: "POST" | "PUT", path: string, body: WriteBody) =>
+    const write = (method: "POST" | "PUT" | "PATCH", path: string, body: WriteBody) =>
       text(path, {
         method,
         headers: { "Content-Type": "application/json" },
@@ -219,12 +219,10 @@ test(
       // The link and its count appear only while the tracker is on.
       await open(page, "/", "#workspace-navigation");
 
-      const issuesLink = page.getByRole("link", { name: /Issues/ });
+      const issuesLink = page.locator('a[href="/issues"]');
 
       await expect(issuesLink).toBeVisible({ timeout: 15_000 });
-      await expect(page.locator('a[href="/issues"] .workspace-worker-count')).toHaveText(
-        "3 need you",
-      );
+      await expect(issuesLink).toHaveText(/Issues\s*3 need you/);
 
       await issuesLink.click();
       await expect(page).toHaveURL(/\/issues$/);
@@ -434,6 +432,35 @@ test(
         "Back to the owner: the redirect still fails.",
       );
 
+      // The feed updates the badge, the filtered list and the open detail with no reload. Give the
+      // socket a moment to finish its handshake after the last reload first.
+      await sleep(2_000);
+
+      await write("PATCH", `/projects/${acme}/issues/${acmeNeeds[1]!.number}`, {
+        status: "done",
+        requestId: uuid(),
+      });
+      await expect(needsHeading).toHaveText("Needs you 1", { timeout: 15_000 });
+      await expect(badge).toHaveText("2 need you", { timeout: 15_000 });
+
+      await write("POST", `/projects/${acme}/issues/1/comments`, {
+        text: "A live comment.",
+        requestId: uuid(),
+      });
+      await expect(page.getByText("A live comment.", { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await write("PATCH", `/projects/${acme}/issues/1`, {
+        status: "in review",
+        requestId: uuid(),
+      });
+      await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true", {
+        timeout: 15_000,
+      });
+      await expect(needsHeading).toHaveText("Needs you 0", { timeout: 15_000 });
+      await expect(badge).toHaveText("1 need you", { timeout: 15_000 });
+
       // On a phone the panel is the page: no list beside it, 44px controls, and Close returns to
       // the list with the project still selected.
       await page.setViewportSize({ width: 390, height: 844 });
@@ -487,7 +514,7 @@ test(
 
       await open(page, "/", "#workspace-navigation");
       await sleep(1_000);
-      await expect(page.getByRole("link", { name: /Issues/ })).toHaveCount(0);
+      await expect(page.locator('a[href="/issues"]')).toHaveCount(0);
 
       await open(page, "/issues", ".empty-state");
       await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
