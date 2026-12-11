@@ -318,6 +318,7 @@ import {
   unanswered,
   AUTOMATION_TOOL_REFUSAL,
   AutomationToolInput,
+  type AutomationToolResult,
   automationPatch,
   automationToolDescription,
   listOutput,
@@ -380,9 +381,13 @@ import {
 } from "./session-list-store";
 import {
   pullReadySince,
+  pullRow,
   pullSummaryKey,
+  rowWithPull,
   type CachedPullSummary,
   type PullRef,
+  type RowPull,
+  type RowPullRef,
 } from "./pull-summary";
 import {
   restoreGeneration,
@@ -414,8 +419,15 @@ import {
   reportTotals,
   type RowsAllReport,
   type RowsAllSession,
-  type RowsTotals,
+  type RowsObjectTotals,
 } from "./rows-meter";
+import {
+  listTables,
+  measureKv,
+  measureTable,
+  type StorageAsk,
+  type StorageReport,
+} from "./storage-report";
 import { SavedSession, SESSION_TEXT_FIELDS, type SessionScope } from "./session-contracts";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
@@ -436,7 +448,7 @@ import {
   type TranscriptWindow,
 } from "./self-query";
 import { SlackThreads } from "./slack-inbox";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, StreamFunction, StreamOptions } from "@earendil-works/pi-ai";
 import {
   fallbackEffort,
   modelError,
@@ -484,7 +496,7 @@ import {
   type OwnerDefaults,
   type OwnerServices,
 } from "./owner-services";
-import { refreshStoredCredential } from "./credential-refresh";
+import { credentialRejected, refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import {
   BORROWED_MCP_TTL_MS,
@@ -517,6 +529,9 @@ import {
   remoteActivity,
   remoteParentKey,
   remoteProjection,
+  remotePullKeys,
+  remotePullRow,
+  remotePullRows,
   remoteRow,
   remoteRowAtOrigin,
   type RemoteSessionsView,
@@ -541,6 +556,21 @@ type SessionOrigin =
   | { kind: "web" }
   | { kind: "github"; review: boolean }
   | { kind: "slack"; thread: { channel: string; threadTs: string } };
+
+/**
+ * The part of the `session-origin:` value (`session-origin.ts`) this check reads: `owner`'s own web
+ * creation writes `kind: "web"`, and a value with no such field, or another kind, does not pass.
+ * The record's `at` (and its possible `orchestrator`) are not decoded here, so this says nothing
+ * about them.
+ */
+const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
+
+/**
+ * A forwarded `automations` call `owner` would not act on: the public id the caller claimed is not
+ * one of its own web session objects. It is a tag rather than a thrown error, so the refusal
+ * crosses the RPC as a value and the session object raises the tool's own error for it there.
+ */
+const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 /**
  * Whether a session started this way may read other sessions' history (the `dolly` tool's session
@@ -684,6 +714,29 @@ const SessionFactsInput = Schema.Struct({
    * knows. Absent from an object that predates the field.
    */
   kind: Schema.optional(Schema.Unknown),
+  /**
+   * What its build had already seen of the session's own attention: max(`attentionSeenAt`,
+   * `promptedAt`) (session-list.ts). A number, so a value of another type costs the push its
+   * facts rather than letting a string through; it can only hide this session's own badge
+   * (`SessionFacts.seenAt`). Absent from an object that predates the field.
+   */
+  seenAt: Schema.optional(Schema.Number),
+  /**
+   * Declared only to be dropped: `owner` sets `SessionFacts.pullClaimed` from its own `pr-owner:`
+   * record, so a push carrying it must not be able to claim ownership by itself. Decoded as
+   * `Unknown` so a value of any type costs the push nothing, and never read below.
+   */
+  pullClaimed: Schema.optional(Schema.Unknown),
+});
+
+/**
+ * The ref a session object's row request names (`OwnerServices.rowPull`): the pull request the row
+ * it just built shows. Only these two fields key `owner`'s records, so only these two are taken;
+ * a caller can neither name a ref it does not show nor ask about a whole repository.
+ */
+const RowPullRefInput = Schema.Struct({
+  repository: Schema.String.check(Schema.isMinLength(1)),
+  number: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
@@ -1291,6 +1344,17 @@ function chiefChildFacts(
   const { automation: _automation, ...row } = facts.row;
 
   return { ...facts, row };
+}
+
+/**
+ * The `pr-owner:` key a pushed row's pull request is claimed by (`pullOwned`), or undefined when
+ * the row names none. `owner` records that key — and only it — after GitHub confirmed the pull
+ * request is open on a branch it handed the session, so the push intake keeps a row's pull request
+ * only when the record names the very session that pushed it (see `sessionFacts`). A session
+ * object never reads this key; it is `owner`'s own record of what the session opened.
+ */
+function pushedPullOwnerKey(pull: SavedSession["pullRequest"] | undefined) {
+  return pull === undefined ? undefined : pullOwnerKey(pull.repository, pull.number);
 }
 
 /**
@@ -2760,6 +2824,13 @@ export class Agent extends DurableObject<Env> {
   /** A session object's in-memory copy of the owner's transport, and when it was read. */
   private borrowedTransport?: { at: number; value: ClaudeTransport };
 
+  /**
+   * The session object's borrowed-credential cache, held so the provider-stream guard can drop a
+   * credential the provider rejects (`guardBorrowedCredential` → `BorrowedCredentials.forget`,
+   * owner-services.ts). `owner` has none: its own paths read its storage directly.
+   */
+  private borrowedCredentials?: BorrowedCredentials;
+
   /** The transport borrow in flight, so request attempts in one window share an RPC. */
   private borrowingTransport?: Promise<ClaudeTransport>;
 
@@ -2791,6 +2862,48 @@ export class Agent extends DurableObject<Env> {
     return this.borrowingTransport;
   }
 
+  /**
+   * A provider's stream function, wrapped so a terminal response that says the credential was
+   * rejected drops this session object's borrowed copy (`rejectBorrowedCredential`). The wrappers
+   * around every provider are the one path every model call in this object goes through — a
+   * generation, a title (`generateTitle`), a compaction summary and an automation one-shot — so a
+   * 401 seen by any of them invalidates the borrow the next request would otherwise reuse. The
+   * stream is returned unchanged: its caller consumes the events and the result, not this wrapper.
+   * `owner` holds no borrowed copy, so there it is a pass-through.
+   */
+  private guardBorrowedCredential<TApi extends Api, TOptions extends StreamOptions>(
+    fn: StreamFunction<TApi, TOptions>,
+  ): StreamFunction<TApi, TOptions> {
+    return (model, context, options) => {
+      const stream = fn(model, context, options);
+
+      if (this.borrowedCredentials !== undefined)
+        void stream
+          .result()
+          .then((message) => this.rejectBorrowedCredential(message))
+          // The caller sees its own failure; watching for a rejection must not add an unhandled
+          // rejection of its own.
+          .catch(() => undefined);
+
+      return stream;
+    };
+  }
+
+  /**
+   * Drop a borrowed credential the provider rejected, under the provider the response names
+   * (`message.provider` is the credential's own provider id, whatever model id came back). A 403
+   * is not a rejection (`credentialRejected`), and a model or provider switch needs nothing: the
+   * cache is per provider, and a switch uses another provider's own entry.
+   */
+  private rejectBorrowedCredential(message: AssistantMessage) {
+    if (message.stopReason !== "error") return;
+
+    const error = message.errorMessage;
+
+    if (error !== undefined && credentialRejected(error))
+      this.borrowedCredentials?.forget(message.provider);
+  }
+
   /** `OwnerServices` in role `owner`: today's calls, unchanged (owner-services.ts). */
   private localOwnerServices(): OwnerServices {
     return {
@@ -2802,6 +2915,7 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: async () => this.claudeTransport,
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
+      automations: (input) => this.automationAction(input),
       mcp: async (publicId) =>
         await readBorrowedMcp(this.ctx.storage, await this.workerScope(publicId)),
       mcpRefresh: (publicId, name, binding) => this.refreshWorkerGrant(publicId, name, binding),
@@ -2814,6 +2928,7 @@ export class Agent extends DurableObject<Env> {
           ),
         ),
       rowOrigin: (publicId) => this.rowOrigin(canonicalSessionId(publicId)),
+      rowPull: (publicId, pull) => this.ownerRowPull(publicId, pull),
     };
   }
 
@@ -2868,10 +2983,27 @@ export class Agent extends DurableObject<Env> {
       claudeTransport: () => owner().ownerClaudeTransport(),
       secrets: () => owner().ownerSecrets(),
       github: () => owner().ownerGitHub(),
+      automations: async (input) => {
+        const answer = await owner().ownerAutomations(this.callerName(), input);
+
+        // A claim `owner` could not confirm is raised here, where the tool's own refusal is raised,
+        // so the forward is a failed tool result rather than a successful `{error}` answer.
+        if (Schema.is(RefusedAutomations)(answer))
+          throw new OperationError({
+            operation: "automations.refused",
+            message: answer.refused,
+            details: null,
+          });
+
+        // SAFETY: not a refusal, so this is exactly the JSON `ownerAutomations` answered with; the
+        // RPC stub's type only wraps a serializable value.
+        return answer as AutomationToolResult;
+      },
       mcp: (publicId) => owner().ownerMcp(publicId),
       mcpRefresh: (publicId, name, binding) => owner().ownerMcpRefresh(publicId, name, binding),
       coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
       rowOrigin: (publicId) => owner().ownerRowOrigin(publicId),
+      rowPull: (publicId, pull) => owner().ownerRowPull(publicId, pull),
     };
   }
 
@@ -3170,12 +3302,14 @@ export class Agent extends DurableObject<Env> {
    * naming exactly its own object (`session-<public id>`), and either a `child-parent:` — a parent
    * spawned it — or a `session-origin:` record, which says `owner` created it itself with no parent
    * (session-origin.ts). All of them are read in one batched get, so the second route costs the push
-   * one more key in a read that already happens, never a storage operation. The contract's
-   * `RemoteFacts.save` keeps one key per remote session and writes only a strictly newer `seq`, so
-   * a duplicate, a retry or an out-of-order push changes nothing. A kept push then bumps the list
-   * and feed exactly as a local row change does, with the row projection the sidebar can apply
-   * without a rebuild. Nothing here moves or deletes stored data: a refused push writes nothing,
-   * and no path removes a fact.
+   * one more key in a read that already happens, never a storage operation. That same read is where
+   * `owner` decides the one row field its own records settle: a session it created itself keeps the
+   * workspace its row states (`SessionFacts.ownWorkspace`), and every other push's is dropped as it
+   * always was. The contract's `RemoteFacts.save` keeps one key per remote session and writes only a
+   * strictly newer `seq`, so a duplicate, a retry or an out-of-order push changes nothing. A kept
+   * push then bumps the list and feed exactly as a local row change does, with the row projection the
+   * sidebar can apply without a rebuild. Nothing here moves or deletes stored data: a refused push
+   * writes nothing, and no path removes a fact.
    *
    * A push that says the child stopped running also owes its parent's `session_turn` wait a wake,
    * and answers whether that step ran (`woke`). A resend of the same `seq` is not stored again and
@@ -3201,16 +3335,29 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined) return { stored: false };
 
-    // One batched read, four keys: the parent is one authorization (a home with no recorded parent
-    // and no origin record was never created here), the origin record is the other (a session
-    // `owner` created itself, with no parent), the home proves the id names this exact object rather
-    // than another one, and the chief record is what a chief-spawned row is compared against (see
-    // below).
-    const recorded = await this.ctx.storage.get<string | ChiefRecord | SessionOriginRecord>([
+    // What the push names of a pull request, if anything: `owner`'s claim record is what decides
+    // whether the ref may be kept (below), and the cached read is what a list or a projection
+    // merges over it. Both travel in the one batched get the push already makes, so a push that
+    // names a pull request costs two more keys in a read that happens anyway, never an operation.
+    const pushedPull = pushed.row.pullRequest;
+    const claimKey = pushedPullOwnerKey(pushedPull);
+    const summaryKey = pushedPull === undefined ? undefined : pullSummaryKey(pushedPull);
+
+    // One batched read: the parent is one authorization (a home with no recorded parent and no
+    // origin record was never created here), the origin record is the other (a session `owner`
+    // created itself, with no parent), the home proves the id names this exact object rather than
+    // another one, and the chief record is what a chief-spawned row is compared against (see
+    // below). A push that names a pull request adds `owner`'s own claim record for it and its
+    // cached GitHub read, two keys and no operation more.
+    const recorded = await this.ctx.storage.get<
+      string | ChiefRecord | SessionOriginRecord | CachedPullSummary
+    >([
       remoteParentKey(publicId),
       homeKey(publicId),
       sessionOriginKey(publicId),
       CHIEF_KEY,
+      ...(claimKey === undefined ? [] : [claimKey]),
+      ...(summaryKey === undefined ? [] : [summaryKey]),
     ]);
 
     // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
@@ -3221,6 +3368,24 @@ export class Agent extends DurableObject<Env> {
     const origin = recorded.get(sessionOriginKey(publicId)) as SessionOriginRecord | undefined;
     // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
     const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
+    // SAFETY: `claimKey` names `owner`'s `pr-owner:` record, a `PullOwner` (github.ts): written
+    // only by `pullOwned`, and only after GitHub confirmed the head branch.
+    const claimed = claimKey === undefined ? undefined : recorded.get(claimKey);
+
+    // SAFETY: `summaryKey` names a `pull-summary:` value `owner` itself stores (pull-summary.ts).
+    const cached =
+      summaryKey === undefined
+        ? undefined
+        : (recorded.get(summaryKey) as CachedPullSummary | undefined);
+
+    // The pull request is this session's only when `owner`'s own record says so: the ref is what a
+    // push asked for, the record is what `owner` accepted after checking it with GitHub. A decimal
+    // conversation id can never equal a public id, so a local session's record cannot vouch for an
+    // object-hosted one: an unclaimed push is stored without the pull request rather than with it.
+    const pullClaimed =
+      pushedPull !== undefined &&
+      claimed !== undefined &&
+      canonicalSessionId(String(claimed)) === publicId;
 
     // Where this session came from, from `owner`'s own records only: a recorded parent, or `owner`'s
     // record that it created the session itself with none. Neither, and the push is refused exactly
@@ -3249,8 +3414,9 @@ export class Agent extends DurableObject<Env> {
     // stored, so `owner` never keeps a string an unauthenticated push chose. That is also what keeps
     // `redactFacts`' contract — every string a session object put in the push is masked — true for
     // this field without masking it: the only value that can reach the stored facts is a kind this
-    // build knows (`web` or `worker`), and no kind's name is secret text.
-    const { kind: stated, ...rest } = pushed;
+    // build knows (`web` or `worker`), and no kind's name is secret text. A pushed `pullClaimed` is
+    // dropped the same way: `owner` writes that one from its own claim record below.
+    const { kind: stated, pullClaimed: _pushedClaim, ...rest } = pushed;
 
     // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
     // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
@@ -3268,10 +3434,31 @@ export class Agent extends DurableObject<Env> {
     const agreed: SessionObjectKind = "parent" in provenance ? "worker" : provenance.origin.kind;
     const kind = statedKind === agreed ? statedKind : undefined;
 
+    // The row is everything the push said, except the two fields `owner` decides:
+    //
+    // - a pull request is kept only when `owner`'s own `pr-owner:` record claims it for this
+    //   session (`pullClaimed`), so a push can never show one `owner` did not accept;
+    // - a pushed `attention: { reason: "pr_ready" }` is dropped: only `owner` computes that badge,
+    //   from its own cached read, and a push could otherwise set one it has no record for. Every
+    //   other attention reason is the session's own state and is kept as it was.
+    //
+    // The facts are otherwise byte for byte what the push said.
+    const { pullRequest: _pushedPull, ...rowWithoutPull } = rest.row;
+    const claimedRow = pushedPull !== undefined && !pullClaimed ? rowWithoutPull : rest.row;
+    const { attention: pushedAttention, ...rowWithoutBadge } = claimedRow;
+    const ownedRow = pushedAttention?.reason === "pr_ready" ? rowWithoutBadge : claimedRow;
+
     const facts = this.redactFacts(
       {
         ...rest,
+        row: ownedRow,
         ...(kind !== undefined && { kind }),
+        // What its own build had seen, kept only as a finite number: it can only hide this
+        // session's own `pr_ready` badge, and a value that is not a time hides nothing sane.
+        ...(rest.seenAt !== undefined && Number.isFinite(rest.seenAt) && { seenAt: rest.seenAt }),
+        // `owner`'s own record of the check above, in the value the push already writes: the merge
+        // trusts a stored row's pull request only when this stamp is here (`pullClaimed`).
+        ...(pullClaimed && { pullClaimed: true as const }),
       },
       secrets,
     );
@@ -3294,11 +3481,17 @@ export class Agent extends DurableObject<Env> {
     // replacing the row. A chief-spawned worker's row is the delegation's, marker and all (see
     // `chiefChildFacts`), applied to this one value so nothing can disagree with it. A stopped push
     // also carries what a replay of it may wake.
+    //
+    // A session `owner` created itself with no parent keeps the workspace its row states
+    // (`SessionFacts.ownWorkspace`): its own origin record above is what decides that, in the batched
+    // get this push already made, and the list reads the decision with the facts rather than asking
+    // again. Every other push stores exactly the value it did before, field for field.
     const canonical = chiefChildFacts(
       {
         ...facts,
         publicId,
         row: { ...facts.row, id: publicId },
+        ...("origin" in provenance && { ownWorkspace: true as const }),
         ...(wake !== undefined && wake),
       },
       parentId,
@@ -3335,7 +3528,13 @@ export class Agent extends DurableObject<Env> {
           "writer:remote_facts",
           [publicId],
           [remoteActivity(canonical)],
-          [remoteProjection(canonical, parentId, this.cachedListCounts())],
+          [
+            remoteProjection(canonical, parentId, this.cachedListCounts(), {
+              now: Date.now(),
+              ...(cached !== undefined && { cached }),
+              secrets,
+            }),
+          ],
         );
       }
     }
@@ -3520,27 +3719,65 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return undefined;
 
-    return remoteRowAtOrigin(facts, await this.rowOrigin(publicId));
+    const row = remoteRowAtOrigin(facts, await this.rowOrigin(publicId));
+
+    // A row stored before the ownership gate existed shows what main showed: no summary, no badge.
+    if (facts.pullClaimed !== true) return row;
+
+    const pull = facts.row.pullRequest;
+
+    if (pull === undefined) return row;
+
+    // The row route reads the same two records (`ownerRowPull`): the cached read owner holds,
+    // merged by the one function both paths apply, so the reference answer and the session
+    // object's own row cannot describe different pull states. The title is masked with the same
+    // list the push's row was masked with.
+    const cached = await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull));
+
+    return remotePullRow(row, facts, cached, Date.now(), await this.titleSecrets()).row;
   }
 
   /**
    * The half of a session object's sidebar row only `owner` can decide (session-facts.ts's
    * `RowOrigin`): the parent it recorded when it minted the home, as the sidebar lists that parent,
-   * whether that parent is the chief of staff, and — for a parent that is not the chief — the
-   * workspace the row joins.
+   * whether that parent is the chief of staff, the workspace a row under any other parent joins —
+   * and, for a session it created itself with no parent, the fact that its own row's workspace is
+   * the one it starts.
    *
-   * Read from `owner`'s own storage (`child-parent:`, the parent's alias, the chief record and the
-   * parent's metadata), the same reads the row it serves for a local child makes. The session object
-   * applies the answer to the row it builds from its own conversation, so both paths decide these
-   * fields in one place. Nothing about it is a secret, and nothing here is a session object's to
-   * record: `owner` stays the only object that knows who a spawned session's parent is.
+   * Read from `owner`'s own storage (`child-parent:` and `session-origin:` in one batched get, then
+   * the parent's alias, the chief record and the parent's metadata), the same reads the row it
+   * serves for a local child makes and no storage operation more: a parentless session needs only the
+   * first, and stops there. The session object applies the answer to the row it builds from its own
+   * conversation, so both paths decide these fields in one place. Nothing about it is a secret, and
+   * nothing here is a session object's to record: `owner` stays the only object that knows who a
+   * spawned session's parent is, and which sessions it created itself.
    */
   private async rowOrigin(publicId: string): Promise<RowOrigin> {
-    const recorded = await this.ctx.storage.get<string>(remoteParentKey(publicId));
+    // Both records are keyed by a public id, and only a public id names a session object: an id that
+    // is not one has neither.
+    const id = parsePublicId(publicId);
 
-    if (recorded === undefined) return NO_ROW_ORIGIN;
+    if (id === undefined) return NO_ROW_ORIGIN;
 
-    const parentId = await this.sidebarParentOf(recorded);
+    const recorded = await this.ctx.storage.get<string | SessionOriginRecord>([
+      remoteParentKey(id),
+      sessionOriginKey(id),
+    ]);
+
+    // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
+    const recordedParent = recorded.get(remoteParentKey(id)) as string | undefined;
+
+    // No parent recorded. `owner`'s own origin record says whether it created this session itself,
+    // whose row states the workspace it starts, or whether it knows nothing about this id (a root
+    // the scope places, as it places a local one).
+    if (recordedParent === undefined) {
+      // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
+      const origin = recorded.get(sessionOriginKey(id)) as SessionOriginRecord | undefined;
+
+      return origin === undefined ? NO_ROW_ORIGIN : { chiefChild: false, ownWorkspace: true };
+    }
+
+    const parentId = await this.sidebarParentOf(recordedParent);
     const chief = (await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY))?.session;
     const chiefChild = parentId === chief;
 
@@ -3549,9 +3786,9 @@ export class Agent extends DurableObject<Env> {
     // The workspace a local child joins: its root's, read from the parent's metadata as the list's
     // lineage does. A parent recorded before workspaces existed is a workspace of its own id, which
     // `remoteRowAtOrigin` falls back to.
-    // SAFETY: the guard proves `recorded` is a decimal conversation id, the type Pi's ids are.
-    const parentConversation = isLocalConversationId(recorded)
-      ? (Number(recorded) as ConversationId)
+    // SAFETY: the guard proves `recordedParent` is a decimal conversation id, the type Pi's ids are.
+    const parentConversation = isLocalConversationId(recordedParent)
+      ? (Number(recordedParent) as ConversationId)
       : undefined;
 
     const parentWorkspace =
@@ -5124,6 +5361,20 @@ export class Agent extends DurableObject<Env> {
 
     await this.ctx.storage.put(key, publicId);
 
+    // A push built before this claim landed was stored without its pull request (the intake keeps
+    // only what this record claims). Ask the object to push fresh facts, once per accepted claim,
+    // so the sidebar converges now instead of at its next unrelated change. Best effort: a failed
+    // ask is not a failed claim, and the object's own next push reads this record too.
+    //
+    // Not awaited: the claim's answer and the draft-watch write below must not wait on another
+    // object's round trip. `waitUntil` keeps this object alive until the ask settles, so the call
+    // is still made before the RPC returns.
+    this.ctx.waitUntil(
+      this.env.AGENT.getByName(sessionObjectName(publicId))
+        .refreshSidebarFacts()
+        .catch(() => undefined),
+    );
+
     // The same arm the local path does: the sweep evaluates it on its next pass.
     this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
     await this.ctx.storage.put("draft-watch:next", this.draftWatchAt);
@@ -6030,6 +6281,21 @@ export class Agent extends DurableObject<Env> {
     this.remoteFactsChanged();
   }
 
+  /**
+   * `owner` recorded this session's pull request ownership (`pullOwned`, owner role): rebuild and
+   * push the facts now, so a push that raced the claim — built and stored while `owner` did not
+   * yet hold the `pr-owner:` record, and so without its pull request — converges immediately.
+   * Called by `owner` only, once per accepted claim; the push itself is the coalesced one every
+   * row change uses, so a burst of claims costs one build. A session that has not published yet
+   * pushes nothing (`remoteFactsChanged`), exactly as any other change before publication.
+   */
+  refreshSidebarFacts() {
+    this.sessionOnly();
+    this.remoteFactsChanged();
+
+    return { ok: true as const };
+  }
+
   /** A change to the row, running state or activity: fold it into the next push. */
   private remoteFactsChanged() {
     // Every row change in a session object comes through here, including the session metadata
@@ -6559,6 +6825,9 @@ export class Agent extends DurableObject<Env> {
       row: built.row,
       running: built.row.running === true,
       at: Date.now(),
+      // What this build had seen of its own attention, so `owner` can hide a `pr_ready` badge the
+      // owner has already seen: one number of the value the push already stores, no I/O.
+      ...(built.seenAt !== undefined && { seenAt: built.seenAt }),
       // What this session is, as its creation decided it: one field of the value the push already
       // stores, so `owner` writes the directory record from this session's own answer and the push
       // costs no storage operation more than it did (session-directory.ts). An object that adopted
@@ -6761,7 +7030,8 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * `OwnerServices.rowOrigin` for a session object: the parent `owner` recorded for it, whether
-   * that parent is the chief of staff and the workspace a row under any other parent joins
+   * that parent is the chief of staff, the workspace a row under any other parent joins, and whether
+   * `owner` created the session itself with no parent — whose row keeps the workspace it states
    * (`rowOrigin` above). The object asks once per instance, for `GET /api/sessions/:id/row`, and
    * keeps the answer in memory; `owner` itself reads the same fields when it applies them to a
    * pushed row (`remoteSessionRow`).
@@ -6775,6 +7045,74 @@ export class Agent extends DurableObject<Env> {
     this.rows.count("ownerServices.rowOrigin");
 
     return await this.rowOrigin(canonicalSessionId(publicId));
+  }
+
+  /**
+   * `OwnerServices.rowPull` for a session object: the pull-request half of the row it just built,
+   * for the reference that row names, from `owner`'s own claim record and cached GitHub read for
+   * that exact reference (`pull-summary.ts`'s `pullRow`). Asked per row request and only when the
+   * row names a pull request; a row with none answers nothing and costs no read. Never kept:
+   * readiness expires, so the next request asks again rather than serving a badge past its window.
+   *
+   * The reference is the caller's, never the one its last push stored: a push may lag the row it
+   * shows, and answering from the stored facts would swap in a different pull request. Only
+   * `owner`'s `pr-owner:` record for that exact reference can vouch for it — any object that knows
+   * an id can ask — so an unclaimed one answers `claimed: false` and the object drops the reference
+   * from its row, which is what the list does with the same ref (`sessionFacts`). A claimed ref is
+   * a pull request the session opened, the only one that can be `pr_ready`, and it shows even
+   * before the push naming it lands.
+   */
+  async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.rowPull");
+
+    // The ref the caller's live row names, not the one its stored facts still hold: the route must
+    // answer about the row it sends, and its facts push may not have landed yet. Decoded at the
+    // boundary because it crosses an RPC.
+    const ref = Option.getOrUndefined(Schema.decodeUnknownOption(RowPullRefInput)(pull));
+
+    if (ref === undefined) return { claimed: false };
+
+    const id = canonicalSessionId(publicId);
+    const claimKey = pullOwnerKey(ref.repository, ref.number);
+
+    // One batched get for the exact ref asked about: `owner`'s claim record and its cached GitHub
+    // read. No other ref's values can be merged, so the route can neither swap nor drop the ref.
+    const recorded = await this.ctx.storage.get<PullOwner | CachedPullSummary>([
+      claimKey,
+      pullSummaryKey(ref),
+    ]);
+
+    const claimed = recorded.get(claimKey);
+
+    // Only `owner`'s own record can vouch for the pairing: any object that knows an id can ask. An
+    // unclaimed ref answers `claimed: false`, and the object then drops it from the row exactly as
+    // the list drops it (`sessionFacts`), so a route never shows a pull request the list would not
+    // — a pending claim shows nothing, a refused one nothing, and both agree with the list.
+    if (claimed === undefined || canonicalSessionId(String(claimed)) !== id)
+      return { claimed: false };
+
+    // SAFETY: the second key is a `pull-summary:` value `owner` itself stores (pull-summary.ts).
+    const cached = recorded.get(pullSummaryKey(ref)) as CachedPullSummary | undefined;
+
+    // Readiness also needs what the session waits on and whether it runs; the pushed facts hold
+    // those (in memory after the first load), and the list merges from the same values.
+    const facts = await this.remoteFacts.one(id, this.homesRecorded === true);
+
+    const fields = pullRow({
+      namesPull: true,
+      cached,
+      now: Date.now(),
+      created: true,
+      waitingOn: facts?.row.status?.waitingOn,
+      running: facts?.running ?? false,
+    });
+
+    return {
+      claimed: true,
+      ...(fields.summary !== undefined && { summary: fields.summary }),
+      ...(fields.readySince !== undefined && { readySince: fields.readySince }),
+    };
   }
 
   /**
@@ -6822,6 +7160,64 @@ export class Agent extends DurableObject<Env> {
     if (parsed.action === "log") return this.papercuts.log(input);
 
     return this.papercuts.logOnce(parsed.key, input);
+  }
+
+  /**
+   * The `automations` tool's one call, from a session object: every automation lives in `owner`'s
+   * store and is fired by `owner`'s alarm, so the call runs here and the caller's own empty store is
+   * never read or written. The answer is the tool's output, built exactly as an `owner`-hosted
+   * session's is (`automation-tool.ts`), with the webhook URL's secret dropped by `forModel` before
+   * it is built, so it never crosses the RPC.
+   *
+   * `publicId` is claimed by the calling object, as in `ownerMcp`: Durable Object RPC carries no
+   * caller identity, so `owner` checks the claim against its own records and nothing else — a
+   * `home:` naming this session's object, no `child-parent:` (a spawned worker wrote one), and a
+   * `session-origin:` whose kind is `web`, which only `owner`'s own web creation writes. That is
+   * what it can check; it cannot check that the caller really is that object rather than another
+   * object naming it, and it cannot see the session's transcript, so the owner-typed-turn rule
+   * stays enforced where it always was, on the sender (the tool's execute) before it asks. A
+   * per-session token would bind the first; none exists yet.
+   *
+   * A claim this cannot confirm is answered with the `refused` tag — never with an ordinary tool
+   * result — and the forwarding seam raises it as the tool's own refusal, so the forwarded call
+   * fails rather than answering a successful `{error}` result.
+   */
+  async ownerAutomations(
+    publicId: string,
+    input: AutomationToolInput,
+  ): Promise<AutomationToolResult | { refused: string }> {
+    this.ownerOnly();
+    this.rows.count("ownerServices.automations");
+
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return { refused: AUTOMATION_TOOL_REFUSAL };
+
+    // One batched read of `owner`'s own records: the home it recorded when it minted the session,
+    // the parent a spawn recorded (absent for a session `owner` created itself), and the origin
+    // record of that creation. Nothing is taken from the caller beyond the id it names: the two
+    // stored values are compared as `owner` wrote them, and the origin record is decoded for the
+    // one field this check reads.
+    const recorded = await this.ctx.storage.get<unknown>([
+      homeKey(id),
+      remoteParentKey(id),
+      sessionOriginKey(id),
+    ]);
+
+    const home = recorded.get(homeKey(id));
+    const parent = recorded.get(remoteParentKey(id));
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(id))),
+    );
+
+    // The `child-parent:` leg is defence in depth: a web creation writes no parent record and a
+    // spawned worker writes no web origin, so either check alone would refuse this; both together
+    // mean a later creation path that gains one record without the other still cannot pass.
+    if (home !== sessionObjectName(id) || parent !== undefined || origin === undefined)
+      return { refused: AUTOMATION_TOOL_REFUSAL };
+
+    return this.automationAction(Schema.decodeUnknownSync(AutomationToolInput)(input));
   }
 
   /** `OwnerServices.github` for a session object: the GitHub App state, read-only, and nothing else. */
@@ -7157,24 +7553,34 @@ export class Agent extends DurableObject<Env> {
 
     // Pi reads the credential for each model request from this store: `owner`'s own, or — in a
     // session object, which holds no secrets — the same credentials lent over RPC (owner-services.ts).
+    // The borrowed store keeps a credential in memory for at most a minute, so a turn's requests
+    // do not each ask `owner` for it.
+    const borrowedCredentials =
+      this.role === "owner" ? undefined : new BorrowedCredentials(this.ownerServices);
+
+    this.borrowedCredentials = borrowedCredentials;
+
     const models = createModels({
-      credentials:
-        this.role === "owner" ? this.credentials : new BorrowedCredentials(this.ownerServices),
+      credentials: borrowedCredentials ?? this.credentials,
     });
 
     this.models = models;
     models.setProvider(
-      chatgptProvider(this.usageObserver("openai"), (fn) => this.steerInterrupts.wrap(fn)),
+      chatgptProvider(this.usageObserver("openai"), (fn) =>
+        this.guardBorrowedCredential(this.steerInterrupts.wrap(fn)),
+      ),
     );
     models.setProvider(
       claudeProvider(
         this.usageObserver("anthropic"),
-        (fn) => this.steerInterrupts.wrap(fn),
+        (fn) => this.guardBorrowedCredential(this.steerInterrupts.wrap(fn)),
         this.claudeCode,
       ),
     );
     models.setProvider(
-      opencodeGoProvider(this.usageObserver(OPENCODE_GO), (fn) => this.steerInterrupts.wrap(fn)),
+      opencodeGoProvider(this.usageObserver(OPENCODE_GO), (fn) =>
+        this.guardBorrowedCredential(this.steerInterrupts.wrap(fn)),
+      ),
     );
 
     const shellParameters = obj({
@@ -7846,7 +8252,12 @@ export class Agent extends DurableObject<Env> {
           });
 
         return {
-          output: [{ type: "text", text: JSON.stringify(await this.automationAction(parsed)) }],
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify(await this.ownerServices.automations(parsed)),
+            },
+          ],
         };
       },
     } satisfies ToolRegistration;
@@ -9795,6 +10206,15 @@ export class Agent extends DurableObject<Env> {
     return Effect.runPromise(
       Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
         Effect.map(Option.isSome),
+        Effect.provide(this.services),
+      ),
+    );
+  }
+  /** The write-once owner record itself, for the `auth` object's copy. Never a per-request read. */
+  authOwner() {
+    return Effect.runPromise(
+      Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
+        Effect.map(Option.getOrNull),
         Effect.provide(this.services),
       ),
     );
@@ -13291,6 +13711,14 @@ export class Agent extends DurableObject<Env> {
    * steers may manage them, and a run may not rewrite automations, its own included.
    */
   private async automationsAllowed(id: ConversationId) {
+    // A session object decides this from the record it adopted and its own workspace: the
+    // conversation it hosts is `ownerless`, so `startedFromWeb` would answer `web` for a spawned
+    // worker too (it has no GitHub or Slack thread here to say otherwise) and the spawned check
+    // below would find no parent. Only the `web` creation `owner` minted itself has no parent; an
+    // object adopted before the kind travelled is a worker, and refuses.
+    if (this.role === "session")
+      return this.adopted?.kind === "web" && !(await this.isReadOnly(id));
+
     if ((await this.isReadOnly(id)) || !(await this.startedFromWeb(id))) return false;
 
     // A spawned session works from text its parent wrote, which may be review feedback from
@@ -13915,8 +14343,10 @@ export class Agent extends DurableObject<Env> {
    * mask a push — and not the minute-long borrow the facts push uses (`pollingTitleSecrets`). A
    * borrow taken before a value was saved as a secret would serve that value in the clear while
    * `owner`'s copy of the same row is masked: `titleSecrets` in a session object is always a fresh
-   * read (it has no writers, so no cache to keep), and this is the one call to `owner` a row request
-   * makes. The borrow would remove it and re-open that window, which is why the route pays it.
+   * read (it has no writers, so no cache to keep), and it is the one call every row request makes.
+   * A row that names a pull request makes one more (`OwnerServices.rowPull`), and only then: the
+   * cached GitHub read and its readiness live in `owner`, and both expire, so neither is kept here.
+   * The borrow would remove the first call and re-open that window, which is why the route pays it.
    */
   private async buildOwnRow(raw: string): Promise<SavedSession | undefined> {
     const adopted = this.adopted;
@@ -13938,19 +14368,36 @@ export class Agent extends DurableObject<Env> {
     if (facts === undefined) return undefined;
 
     const origin = await this.ownRowOrigin(adopted.publicId);
+    const row = remoteRowAtOrigin(this.redactRowFacts(facts, secrets), origin);
 
-    return remoteRowAtOrigin(this.redactRowFacts(facts, secrets), origin);
+    // A row with no pull request is already the whole row: no RPC, no read (`0` calls for a
+    // session that opened none). When it names one, `owner` answers whether its own record claims
+    // that ref, and the cached GitHub read and readiness when it does; the route drops the ref when
+    // it does not, exactly as the list does. Asked once per request and never kept: a readiness
+    // expires, so an answer cached for the instance's life would outlive it, and the object has no
+    // `pull-summary:` of its own.
+    if (row.pullRequest === undefined) return row;
+
+    const live = row.pullRequest;
+
+    return rowWithPull(
+      row,
+      await this.ownerServices.rowPull(adopted.publicId, live),
+      facts.seenAt ?? 0,
+      secrets,
+    );
   }
 
   /**
    * `owner`'s answer for the fields of this row it alone decides (`RowOrigin`): the parent it
-   * recorded for this session, whether that parent is the chief of staff, and the workspace a row
-   * under any other parent joins.
+   * recorded for this session, whether that parent is the chief of staff, the workspace a row under
+   * any other parent joins, and whether it created the session itself with no parent — a row that
+   * keeps the workspace it states.
    *
    * Asked once per object instance and kept in memory — never stored: none of it is a secret, but it
    * is `owner`'s record rather than this object's, so nothing but the answer travels. A failed ask
    * is not remembered, so the next request asks again rather than serving a row without its parent.
-   * None of the three inputs changes today (see `rowOriginCopy`), so the one answer is right for the
+   * None of the inputs changes today (see `rowOriginCopy`), so the one answer is right for the
    * instance's life; a re-parent or a workspace move added later has to invalidate it.
    */
   private ownRowOrigin(publicId: string): Promise<RowOrigin> {
@@ -14146,19 +14593,29 @@ export class Agent extends DurableObject<Env> {
     // As titles are saved: stored and first-line titles alike are shown redacted.
     const globals = await this.listGlobals();
     const verify = this.env.DOLLY_TEST === "1";
+    // The one clock this build stamps every row with. The test-only drift check compares two
+    // builds of this request (live and stored), and both must judge a pull request's readiness
+    // freshness against the same instant, or a badge at the window's edge reads as drift.
+    const now = Date.now();
 
     // Take this build's row shape and redaction fingerprint; a mismatch queues every row.
     const ready = this.sessionList.adopt(globals.redaction);
     let built: SessionListSnapshot;
 
-    if (verify) return await this.verifiedSessions(scope, only, globals);
+    if (verify) return await this.verifiedSessions(scope, only, globals, now);
 
     if (!ready || authoritative) {
       // Until the table is filled (first use after a deploy, or a row-shape or secret change)
       // the live build serves as it did before this table existed, and stores what it builds.
-      built = await this.liveSessions(scope, only, globals, ready ? "authoritative" : "not_ready");
+      built = await this.liveSessions(
+        scope,
+        only,
+        globals,
+        now,
+        ready ? "authoritative" : "not_ready",
+      );
     } else {
-      built = await this.storedSessions(scope, only, globals);
+      built = await this.storedSessions(scope, only, globals, now);
     }
 
     // One bounded background task, never a fill, sweep and drain in the same request. The
@@ -14194,10 +14651,12 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
+    now = Date.now(),
     reason = "live",
   ): Promise<SessionListSnapshot> {
     // The marks this build covers: anything a writer marks while it reads stays dirty.
     const upto = this.sessionList.dirtySnapshot();
+    const remote = await this.remoteSessionFacts();
 
     const listed = await listSessions(
       this.harness,
@@ -14208,15 +14667,23 @@ export class Agent extends DurableObject<Env> {
       scope,
       only,
       globals.chiefTitle,
-      await this.remoteSessionFacts(),
+      remote,
+      now,
     );
+
+    // The cached reads the served rows' pull requests already need: one batched get, also the
+    // refresh queue's. The values merge into the remote rows this build serves, with the same
+    // cached read a local row's builder read for itself.
+    const cached = new Map<string, CachedPullSummary>();
+
+    await this.refreshPullsFrom(listed.sessions, now, cached, remotePullKeys(remote));
+
+    const pulled = remotePullRows(listed.sessions, remote, cached, now, globals.secrets);
 
     const expiresAt = listed.built.reduce(
       (soonest, row) => Math.min(soonest, row.readyExpires ?? Infinity),
-      Infinity,
+      pulled.expiresAt,
     );
-
-    await this.refreshPullsFrom(listed.sessions);
 
     // Keep what this build produced: a full scope fills the table, a scoped build fills its slice.
     try {
@@ -14235,7 +14702,7 @@ export class Agent extends DurableObject<Env> {
     }
 
     return {
-      sessions: listed.sessions,
+      sessions: pulled.rows,
       counts: listed.counts,
       expiresAt,
       mutated: listed.mutated,
@@ -14249,6 +14716,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
+    now = Date.now(),
   ): Promise<SessionListSnapshot> {
     // The running dot changes without a write (a run starts or ends), so compare the live task
     // graph with the stored flag and rebuild the rows it disagrees about. Read the budget after
@@ -14265,11 +14733,11 @@ export class Agent extends DurableObject<Env> {
     // A cached pull readiness that expired may no longer show `pr_ready` (attention.ts).
     dirtyBudget = Math.max(0, DIRTY_LIMIT - this.sessionList.dirtyCount());
 
-    if (dirtyBudget > 0) this.sessionList.markExpired(Date.now(), dirtyBudget);
+    if (dirtyBudget > 0) this.sessionList.markExpired(now, dirtyBudget);
 
     // One row for a deep link: its build below is the rebuild a dirty row would get, and the
     // other dirty sessions keep their marks for the next full list.
-    if (only !== undefined) return this.storedRow(only, globals);
+    if (only !== undefined) return this.storedRow(only, globals, now);
 
     // Never serve a dirty row: a writer marked its session, so build it before the read. Above
     // DIRTY_LIMIT (a global writer, a secret or row-version change) one request must not rebuild
@@ -14278,7 +14746,7 @@ export class Agent extends DurableObject<Env> {
     const dirty = this.sessionList.dirtyCount();
 
     if (dirty > DIRTY_LIMIT)
-      return await this.liveSessions(scope, only, globals, "dirty_over_limit");
+      return await this.liveSessions(scope, only, globals, now, "dirty_over_limit");
 
     let mutated = false;
 
@@ -14297,7 +14765,7 @@ export class Agent extends DurableObject<Env> {
       // A writer or a newer redaction generation outran the rebuild: serve the live scope
       // rather than a row whose mark is still set.
       if (this.sessionList.dirtyCount() > 0) {
-        const live = await this.liveSessions(scope, only, globals, "dirty_race");
+        const live = await this.liveSessions(scope, only, globals, now, "dirty_race");
 
         return {
           ...live,
@@ -14307,16 +14775,22 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    const served = this.sessionList.serve(scope, await this.remoteSessionFacts());
+    const remote = await this.remoteSessionFacts();
+    const served = this.sessionList.serve(scope, remote);
 
     const sessions = assembleServed(served, globals.chief?.session);
+    const cached = new Map<string, CachedPullSummary>();
 
-    await this.refreshPullsFrom(sessions);
+    await this.refreshPullsFrom(sessions, now, cached, remotePullKeys(remote));
+
+    const pulled = remotePullRows(sessions, remote, cached, now, globals.secrets);
 
     return {
-      sessions,
+      sessions: pulled.rows,
       counts: served.counts,
-      expiresAt: served.expiry,
+      // A remote row's ready badge is not in the table (its session's object pushed the pull
+      // request), so its expiry joins the stored rows' one: the page must rebuild by then too.
+      expiresAt: Math.min(served.expiry, pulled.expiresAt),
       mutated,
       path: "stored",
       ...(mutated && { mutationCause: "drain" as const }),
@@ -14326,7 +14800,11 @@ export class Agent extends DurableObject<Env> {
   /**
    * One row for a deep link, rebuilt now: opening a session is one of the missed-write guards.
    */
-  private async storedRow(only: string, globals: ListGlobals): Promise<SessionListSnapshot> {
+  private async storedRow(
+    only: string,
+    globals: ListGlobals,
+    now: number,
+  ): Promise<SessionListSnapshot> {
     const conversationId = await this.conversationOf(only);
     const upto = this.sessionList.dirtySnapshot();
     const pass = await this.beginPass(globals, true);
@@ -14336,7 +14814,7 @@ export class Agent extends DurableObject<Env> {
       built &&
       !this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto)
     ) {
-      const live = await this.liveSessions("all", only, globals, "deep_link_race");
+      const live = await this.liveSessions("all", only, globals, now, "deep_link_race");
 
       return { ...live, mutated: live.mutated || pass.state.mutated };
     }
@@ -14405,6 +14883,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     globals: ListGlobals,
+    now = Date.now(),
   ): Promise<SessionListSnapshot> {
     // A dirty row is one a writer marked and nothing rebuilt yet, so it is not evidence of a
     // missed writer: only compare when the table says it is current.
@@ -14414,10 +14893,10 @@ export class Agent extends DurableObject<Env> {
       this.sessionList.ready(globals.redaction) &&
       moved === 0 &&
       this.sessionList.dirtyCount() === 0
-        ? await this.serveStored(scope, only, globals)
+        ? await this.serveStored(scope, only, globals, now)
         : undefined;
 
-    const live = await this.liveSessions(scope, only, globals);
+    const live = await this.liveSessions(scope, only, globals, now);
 
     if (stored === undefined) return live;
 
@@ -14436,18 +14915,34 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** What the stored rows say for one scope, without rebuilding anything. */
-  private async serveStored(scope: SessionScope, only: string | undefined, globals: ListGlobals) {
-    const served = this.sessionList.serve(scope, await this.remoteSessionFacts());
+  private async serveStored(
+    scope: SessionScope,
+    only: string | undefined,
+    globals: ListGlobals,
+    now = Date.now(),
+  ) {
+    const remote = await this.remoteSessionFacts();
+    const served = this.sessionList.serve(scope, remote);
 
-    if (only !== undefined) {
-      const entry = served.entries.find((row) => row.id === only);
+    const rows =
+      only === undefined
+        ? assembleServed(served, globals.chief?.session)
+        : assembleServed(
+            {
+              ...served,
+              entries: served.entries.filter((row) => row.id === only),
+            },
+            globals.chief?.session,
+            only,
+          );
 
-      return entry
-        ? assembleServed({ ...served, entries: [entry] }, globals.chief?.session, only)
-        : assembleServed({ ...served, entries: [] }, globals.chief?.session, only);
-    }
+    // The same merge the serving paths apply, with the same clock and the same cached reads: the
+    // drift check must compare one row, not two descriptions of it that differ by a badge.
+    const cached = new Map<string, CachedPullSummary>();
 
-    return assembleServed(served, globals.chief?.session);
+    await this.refreshPullsFrom(rows, now, cached, remotePullKeys(remote));
+
+    return remotePullRows(rows, remote, cached, now, globals.secrets).rows;
   }
 
   /**
@@ -15025,11 +15520,30 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * Refresh the stale cached summaries of the pull requests the served rows show, in the
-   * background. Several sessions may link the same PR; prefer active sessions when equally stale.
+   * The cached GitHub reads behind the pull requests the served rows show: the read the refresh
+   * queue has always made, filled into `into` so the remote rows it covers can be merged from the
+   * same values without a second read, and the queue for the stale ones.
+   *
+   * The values are handed back so the list can merge them into the remote rows it serves
+   * (`session-facts.ts` `remotePullRows`) without a second read: a remote row's pull request is one
+   * of the served rows' keys, so the batch that decides what is stale already holds what the merge
+   * needs. When no served row names a pull request nothing is read, nothing is queued and `into`
+   * is left untouched, exactly as before this path merged remote rows.
+   *
+   * A refresh already in flight short-circuits exactly as it did before this change, with one
+   * exception: a build that has to merge a remote row's pull request reads those rows' keys only
+   * (`merge`), because the cached read they need cannot be answered any other way. A build with no
+   * such row — every build while nothing is homed — reads nothing at all, as on main; and with no
+   * refresh in flight every build reads the one batched get it always did.
    */
-  private async refreshPullsFrom(sessions: readonly SavedSession[]) {
-    if (this.pullSummaryRefresh) return;
+  private async refreshPullsFrom(
+    sessions: readonly SavedSession[],
+    now = Date.now(),
+    /** Filled with the cached reads, so the caller can merge them without a second read. */
+    into?: Map<string, CachedPullSummary>,
+    /** The keys a remote-row merge needs (`remotePullKeys`): the only read while a refresh runs. */
+    merge?: ReadonlySet<string>,
+  ): Promise<void> {
     const pulls = new Map<string, PullRef>();
 
     for (const archived of [false, true])
@@ -15041,15 +15555,23 @@ export class Agent extends DurableObject<Env> {
 
     if (!pulls.size) return;
 
-    const cached = new Map<string, CachedPullSummary>();
-    const keys = [...pulls.keys()];
-    const now = Date.now();
+    // The refreshes in flight are the queue's; a build that has to merge a remote row's pull
+    // request still needs its cached read, and only its keys, so it reads just those. Nothing to
+    // merge is the old short-circuit: no read, no queue, exactly as main did.
+    const inFlight = this.pullSummaryRefresh !== undefined;
+    const keys = inFlight ? [...pulls.keys()].filter((key) => merge?.has(key)) : [...pulls.keys()];
+
+    if (keys.length === 0) return;
+
+    const cached = into ?? new Map<string, CachedPullSummary>();
 
     for (let offset = 0; offset < keys.length; offset += 100) {
       const page = await this.ctx.storage.get<CachedPullSummary>(keys.slice(offset, offset + 100));
 
       for (const [key, value] of page) cached.set(key, value);
     }
+
+    if (inFlight) return;
 
     const stale = [...pulls].filter(([key]) => {
       const value = cached.get(key);
@@ -16559,14 +17081,18 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The same window's totals, summed in the object that counted them, for the owner-only
-   * `GET /api/debug/rows/all` route: fifty sessions' reports would be a lot of data to hand back
-   * only to add it up, so the aggregate asks for the sum instead and never moves a report.
+   * The same window's totals and the same object's database size, both summed/read in the object
+   * that counted them, for the owner-only `GET /api/debug/rows/all` route: fifty sessions' reports
+   * would be a lot of data to hand back only to add it up, so the aggregate asks for the sum instead
+   * and never moves a report. The size comes from the same `sql.databaseSize` property the report
+   * carries, so a session object that answers this costs no statement for it either.
    */
-  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsTotals> {
+  async sessionRowsTotals(hours: number, at = Date.now()): Promise<RowsObjectTotals> {
     this.sessionOnly();
 
-    return reportTotals(await this.rows.report(hours, at));
+    const report = await this.rows.report(hours, at);
+
+    return { totals: reportTotals(report), databaseSize: report.databaseSize };
   }
 
   /**
@@ -16576,6 +17102,10 @@ export class Agent extends DurableObject<Env> {
    * them. Each object is asked a batch at a time (`ROWS_ALL_PARALLEL`) and one that fails is listed
    * with its error, never thrown. It runs only when the route is called: no timer, no alarm, and
    * nothing is stored. With nothing homed it reads no `home:` key at all (`remoteSessionIds`).
+   *
+   * Each entry also carries that object's own `databaseSize`, so one call says how full every object
+   * is; the sizes stay separate because the platform's limit applies per object, so summing them
+   * would mean nothing.
    */
   async allRowsReport(hours: number): Promise<RowsAllReport> {
     this.ownerOnly();
@@ -16600,6 +17130,52 @@ export class Agent extends DurableObject<Env> {
     for (const session of sessions) if ("totals" in session) addTotals(total, session.totals);
 
     return { hours, owner, sessions, total, truncated: homes.length > chosen.length };
+  }
+
+  /**
+   * One object's SQLite storage for the owner-only `GET /api/debug/storage` route: the used bytes of
+   * its database, the tables it holds, and — when the request names one — what that one table or key
+   * prefix stores (storage-report.ts). `undefined` means the object holds no such table, which the
+   * route answers with a 404 rather than an empty measure.
+   *
+   * Nothing here runs unless the route is called: no timer, no alarm, nothing stored and nothing
+   * written. One table or one key prefix per request keeps the answer bounded to what was asked.
+   *
+   * Its statements run inside `rows.withoutFlush`, so they are counted like any other but never
+   * close the meter's window: on an otherwise idle object a diagnostic read would otherwise be the
+   * write that persists the hour's aggregate (rows-meter.ts), and a read-only route must not write.
+   */
+  async storageReport(ask: StorageAsk): Promise<StorageReport | undefined> {
+    this.ownerOnly();
+
+    const now = new Date().toISOString();
+    const sql = this.rows.sql;
+    const databaseSize = sql.databaseSize;
+    const tables = this.rows.withoutFlush(() => listTables(sql));
+
+    if (ask.table !== undefined) {
+      const name = ask.table;
+
+      // Only a table this object actually holds: a name from the request never reaches SQL first.
+      if (!tables.some((table) => table.name === name)) return undefined;
+
+      return {
+        now,
+        databaseSize,
+        tables,
+        table: this.rows.withoutFlush(() => measureTable(sql, name, ask.bytes === true)),
+      };
+    }
+
+    if (ask.kv !== undefined)
+      return {
+        now,
+        databaseSize,
+        tables,
+        kv: await measureKv(this.ctx.storage, ask.kv, ask.after),
+      };
+
+    return { now, databaseSize, tables };
   }
 
   /**
@@ -16654,20 +17230,20 @@ export class Agent extends DurableObject<Env> {
     at: number,
   ): Promise<RowsAllSession> {
     try {
-      const totals = await deadline(
+      const answer = await deadline(
         this.sessionTotals(id, hours, at),
         ROWS_ALL_TIMEOUT_MS,
         `the session object for \`${id}\``,
       );
 
-      return { id, totals };
+      return { id, totals: answer.totals, databaseSize: answer.databaseSize };
     } catch (error) {
       return { id, error: exceptionDetails(error).message };
     }
   }
 
-  /** The totals RPC itself: what `sessionRows` reads, and what its deadline races. */
-  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsTotals> {
+  /** The totals-and-size RPC itself: what `sessionRows` reads, and what its deadline races. */
+  private sessionTotals(id: PublicSessionId, hours: number, at: number): Promise<RowsObjectTotals> {
     return this.env.AGENT.getByName(sessionObjectName(id)).sessionRowsTotals(hours, at);
   }
 

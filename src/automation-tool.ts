@@ -119,6 +119,14 @@ export const AutomationToolInput = Schema.Struct({
 
 export type AutomationToolInput = typeof AutomationToolInput.Type;
 
+/**
+ * What one call answers, as the model reads it: JSON, so `owner` can hand it back over the RPC a
+ * session object forwards the call with (agent.ts's `ownerAutomations`). It is the output of the
+ * tool and never the store's own view: a webhook URL's secret is dropped by `forModel` before it is
+ * built, whichever object runs the call.
+ */
+export type AutomationToolResult = Schema.Json;
+
 export const automationToolDescription = `Manage the owner's automations (Settings > Automations): saved prompts that each start a FRESH session, with no memory of this one, on a cron schedule, once at a set time, when run by hand, or for each pull request. Use them for recurring or unattended work ("every weekday at 9 list stale PRs", "nightly dependency check"); use schedule_prompt instead to continue THIS session later. Actions: list (each automation with the start of its prompt and its latest run); read {id, offset?} (the automation and its recent runs, with its prompt in pages: when promptNext is set, read again with offset: promptNext for the rest); create {name, prompt, and schedule (five-field cron, at most every ${MIN_INTERVAL_MINUTES} minutes) with timeZone (IANA, default UTC), or runAt (ISO 8601 with an offset), or event "pull_request" to be the automatic pull request review (its prompt is the review instructions; it runs read-only on each pull request an allowed sender or a dolly session opens, marks ready or pushes to, with no schedule, repository or MCP servers; only one may exist), or neither for run-by-hand only; optional repository (owner/repo) and ref (a branch; give the repository with it, also on update), readOnly (needs a repository; runs only read and report), model, mcpServers (names from Settings > Connections that runs may use; none by default), webhook (true gives it a secret URL that starts a run with the request body as the event, false revokes it; the owner copies the URL from Settings > Automations, you never see it), enabled}; update {id, any create field; null clears schedule, timeZone, runAt, event, repository or model}; delete {id}; run {id} starts a run now and returns its session id (not for a pull_request automation). Write the prompt for a reader with no context: the repository, what to check, what to produce, and what not to do. Confirm the schedule and time zone with the user when they are ambiguous. Only in sessions the owner starts from the web app.`;
 
 /** The tool's flat fields as an API body: the repository becomes a workspace. */
@@ -141,7 +149,11 @@ function payload(input: AutomationToolInput) {
   };
 }
 
-function decode<A, I>(schema: Schema.Codec<A, I>, input: AutomationToolInput, hint: string) {
+function decode<A, I>(
+  schema: Schema.Codec<A, I>,
+  input: AutomationToolInput,
+  hint: string,
+): { value: A } | { error: string } {
   // A branch belongs to a repository: alone it would be dropped while the rest saves.
   if (input.ref !== undefined && !input.repository)
     return {
@@ -156,10 +168,14 @@ function decode<A, I>(schema: Schema.Codec<A, I>, input: AutomationToolInput, hi
   }
 }
 
-export const newAutomation = (input: AutomationToolInput) =>
+export const newAutomation = (
+  input: AutomationToolInput,
+): { value: typeof NewAutomation.Type } | { error: string } =>
   decode(NewAutomation, input, "create needs a name and a prompt");
 
-export const automationPatch = (input: AutomationToolInput) =>
+export const automationPatch = (
+  input: AutomationToolInput,
+): { value: typeof AutomationPatch.Type } | { error: string } =>
   decode(AutomationPatch, input, "update needs at least one field to change");
 
 /** An automation as the model sees it: whether it has a webhook, never the secret URL. */

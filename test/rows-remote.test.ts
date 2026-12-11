@@ -75,13 +75,26 @@ async function countStatements(publicId: string, statements: number) {
   });
 }
 
-/** One session's entry in `rows/all`, checked to have answered. */
+/**
+ * One session's entry in `rows/all`, checked to have answered.
+ */
 function sessionTotals(report: RowsAllReport, id: string): RowsTotals {
   const entry = report.sessions.find((session) => session.id === id);
 
   if (entry === undefined || "error" in entry) throw new Error(`${id} did not answer`);
 
   return entry.totals;
+}
+
+/** Store ~200 KiB of text in an object's own storage: enough to move its used bytes. */
+async function writeBigRows(stub: ReturnType<typeof owner>) {
+  await runInDurableObject(stub, async (agent) => {
+    const meter = agent["rows"];
+
+    meter.sql.exec("CREATE TABLE IF NOT EXISTS meter_size (x TEXT)");
+    meter.sql.exec("INSERT INTO meter_size (x) VALUES (?)", "x".repeat(200_000));
+    await meter.flush();
+  });
 }
 
 /** The calls counted over a report's hours, added up the way the route's grand total does. */
@@ -133,6 +146,106 @@ it("serves one session object's own rows, owner-only, and 404s an id with no hom
   // The session object's own counters, as its meter counted them in that object.
   expect(probe).toMatchObject({ statements: 1, rowsRead: 3 });
   expect(hour?.keys.some((key) => key.statement === "insert probe_rows")).toBe(true);
+});
+
+it("reports each object's SQLite database size, growing with what the object stores", async () => {
+  const publicId = crypto.randomUUID();
+
+  await recordHome(publicId);
+  await signIn();
+
+  // The platform's own figure for an object, read straight from its storage: what the field must be.
+  const stored = (stub: DurableObjectStub) =>
+    runInDurableObject(stub, (_, state) => state.storage.sql.databaseSize);
+
+  const read = async <T>(path: string) => {
+    const response = await SELF.fetch(`https://worker${path}`, { headers });
+
+    expect(response.status).toBe(200);
+
+    return response.json<T>();
+  };
+
+  const ownerBefore = await read<RowsReport>("/api/debug/rows?hours=1");
+
+  expect(Number.isInteger(ownerBefore.databaseSize)).toBe(true);
+  expect(ownerBefore.databaseSize).toBeGreaterThan(0);
+  // Bytes, and the same number the platform reports: no estimate and no probe.
+  expect(ownerBefore.databaseSize).toBe(await stored(owner()));
+
+  // A session object reports the size of its own database, and `rows/all` carries every one.
+  const sessionBefore = await read<RowsReport>(`/api/debug/rows/${publicId}?hours=1`);
+
+  expect(Number.isInteger(sessionBefore.databaseSize)).toBe(true);
+  expect(sessionBefore.databaseSize).toBeGreaterThan(0);
+  expect(sessionBefore.databaseSize).toBe(await stored(sessionObject(publicId)));
+
+  const all = await read<RowsAllReport>("/api/debug/rows/all?hours=1");
+
+  expect(all.owner.databaseSize).toBe(ownerBefore.databaseSize);
+  expect(all.sessions.find((session) => session.id === publicId)).toMatchObject({
+    databaseSize: sessionBefore.databaseSize,
+  });
+
+  // Rows an object stores take more pages: the route follows the size, it does not cache it.
+  await writeBigRows(owner());
+  await writeBigRows(sessionObject(publicId));
+
+  const ownerAfter = await read<RowsReport>("/api/debug/rows?hours=1");
+  const sessionAfter = await read<RowsReport>(`/api/debug/rows/${publicId}?hours=1`);
+
+  expect(ownerAfter.databaseSize).toBe(await stored(owner()));
+  expect(ownerAfter.databaseSize).toBeGreaterThan(ownerBefore.databaseSize);
+  expect(sessionAfter.databaseSize).toBeGreaterThan(sessionBefore.databaseSize);
+});
+
+it("answers every rows route with no SQL statement on the objects it reads", async () => {
+  const publicId = crypto.randomUUID();
+
+  await recordHome(publicId);
+
+  // Spies on the real handles: a statement from any path — the meter's, the report's, or one that
+  // bypassed the wrapped handle — is visible here, so a size that cost a query would show up.
+  const ownerExec = await runInDurableObject(owner(), (_, state) =>
+    vi.spyOn(state.storage.sql, "exec"),
+  );
+
+  const sessionExec = await runInDurableObject(sessionObject(publicId), (_, state) =>
+    vi.spyOn(state.storage.sql, "exec"),
+  );
+
+  try {
+    await signIn();
+
+    for (const path of [
+      "/api/debug/rows?hours=1",
+      `/api/debug/rows/${publicId}?hours=1`,
+      "/api/debug/rows/all?hours=1",
+    ]) {
+      const response = await SELF.fetch(`https://worker${path}`, { headers });
+
+      expect(response.status).toBe(200);
+
+      const body = await response.json<RowsAllReport | RowsReport>();
+
+      // Each answer carries a real size, so the negative below is about a figure the route returned.
+      expect("owner" in body ? body.owner.databaseSize : body.databaseSize).toBeGreaterThan(0);
+    }
+
+    // Reading them ran no statement at all: the size is one property read on each object.
+    expect(ownerExec).not.toHaveBeenCalled();
+    expect(sessionExec).not.toHaveBeenCalled();
+
+    // The spies do see statements through these handles, so neither negative is vacuous.
+    await writeBigRows(owner());
+    await writeBigRows(sessionObject(publicId));
+
+    expect(ownerExec.mock.calls.length).toBeGreaterThan(0);
+    expect(sessionExec.mock.calls.length).toBeGreaterThan(0);
+  } finally {
+    ownerExec.mockRestore();
+    sessionExec.mockRestore();
+  }
 });
 
 it("refuses to read a home that does not name the session's own object", async () => {

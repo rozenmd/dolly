@@ -13,6 +13,14 @@ import { slackRoutes } from "./slack-routes";
 import { mcpRoutes } from "./mcp-routes";
 import { automationRoutes } from "./automation-routes";
 import { accessFailure, authorizeAccess } from "./access";
+import {
+  RENEWAL_COOKIE,
+  accessCookieHeader,
+  clearedCookieHeaders,
+  cookieValue,
+  renewalCookieHeader,
+} from "./auth-cookie";
+import { resolveSignIn, sameOrigin } from "./auth-request";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import {
@@ -29,6 +37,7 @@ import { exceptionDetails } from "./diagnostics";
 import { AnthropicSetup, AnthropicProbe } from "./anthropic";
 import { OpenCodeGoSetup, OpenCodeGoProbe } from "./opencode-go";
 import { ClaudeTransportSetting } from "./claude-code";
+import { STORAGE_NAME_MAX, type StorageAsk } from "./storage-report";
 import { LoginCallback } from "./chatgpt-login";
 import type { Env } from "./env";
 import {
@@ -49,6 +58,8 @@ import { HISTORY_PAGE_LIMIT } from "./transcript-window";
 const CHIEF_NAME_RULE = `Expected a name of 1 to ${CHIEF_NAME_MAX} characters without control characters`;
 
 export { Agent } from "./agent";
+
+export { Auth } from "./auth";
 
 export { Sandbox } from "./sandbox";
 
@@ -174,14 +185,11 @@ app.use("/api/*", async (c, next) => {
  */
 const owner = (c: Context<{ Bindings: Env }>) => c.env.AGENT.getByName("owner");
 
-/** The signed-in owner's login, or null. Local dev with DEV_SIGNED_IN needs no cookie (dev-seed.ts). */
-const session = (c: Context<{ Bindings: Env }>) =>
-  devSignedIn(c.env)
-    ? rpc("auth.dev", async () => await owner(c).devSeed())
-    : rpc(
-        "auth.session",
-        async () => await owner(c).authSession(getCookie(c, SESSION_COOKIE) ?? ""),
-      );
+/**
+ * This request's sign-in: a valid access cookie is verified in the isolate and costs no object
+ * call, and anything else asks the `auth` object once for a renewal (auth-request.ts).
+ */
+const session = (c: Context<{ Bindings: Env }>) => resolveSignIn(c.req.raw, c.env);
 
 /**
  * The refusal a per-session route would answer for a session that has its own object, when the
@@ -202,6 +210,20 @@ async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   return c.json({ error: SESSION_NOT_HOME }, 409);
 }
 
+/**
+ * Nothing outside this origin changes anything. A browser puts `Origin` on every non-GET and
+ * `Sec-Fetch-Site` on every request, so both must agree with this request; a request carrying
+ * neither came from a non-browser client (a test, curl, another Worker), which no third-party page
+ * can drive. The session cookies are `__Host-` and SameSite as well, so a cross-site form post
+ * arrives without them at all.
+ */
+app.use("/api/*", async (c, next) => {
+  if (c.req.method !== "GET" && c.req.method !== "HEAD" && !sameOrigin(c.req.raw))
+    return c.json({ error: "Cross-origin request refused" }, 403);
+
+  await next();
+});
+
 // Signing in needs only Cloudflare Access. So does creating the GitHub App, until someone owns it.
 app.use("/api/*", async (c, next) => {
   if (c.req.path === "/api/auth" || c.req.path === "/api/auth/github") return next();
@@ -212,9 +234,19 @@ app.use("/api/*", async (c, next) => {
   )
     return next();
 
-  const signedIn = await Effect.runPromise(session(c));
+  const signedIn = await session(c);
 
-  if (!signedIn) return c.json({ error: "Sign in with GitHub" }, 401);
+  // An auth object that cannot answer is an outage, not a sign-out — and never a sign-in.
+  if (signedIn.state === "failed")
+    return c.json({ error: "Request failed; check Worker logs" }, 502);
+
+  if (signedIn.state === "signed-out") return c.json({ error: "Sign in with GitHub" }, 401);
+
+  // Set before the handler runs, so any response it builds carries the refreshed cookie. Raw
+  // responses (the WebSocket proxies) drop it, and their next normal request renews instead.
+  if (signedIn.state === "renewed")
+    c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
+
   await next();
 });
 
@@ -230,8 +262,6 @@ app.use("/api/*", (c, next) => {
       context.json({ error: prompt ? "Prompt body is too large" : "Body exceeds 64 KiB" }, 413),
   })(c, next);
 });
-
-const SESSION_COOKIE = "__Host-dolly-session";
 
 const DEVICE_COOKIE = "__Host-dolly-github-device";
 
@@ -257,12 +287,26 @@ app.get("/api/screenshots/:format/:hash", async (c) => {
 });
 
 app.get("/api/auth", async (c) => {
-  const [state, user] = await Promise.all([
+  const [state, signedIn] = await Promise.all([
     Effect.runPromise(rpc("auth.state", async () => await owner(c).authState())),
-    Effect.runPromise(session(c)),
+    session(c),
   ]);
 
   if ("error" in state) return c.json(state, 502);
+
+  // An auth object that cannot answer is an outage, not a sign-out: the app retries rather than
+  // showing its sign-in screen.
+  if (signedIn.state === "failed")
+    return c.json({ error: "Request failed; check Worker logs" }, 502);
+
+  // Signing in needs only Access, so a signed-out browser still gets an answer here.
+  if (signedIn.state === "renewed")
+    c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
+
+  const user =
+    signedIn.state === "signed-in" || signedIn.state === "renewed"
+      ? { login: signedIn.identity.login }
+      : null;
 
   // Settings requires a connected App. Supply its display state only for the local fixture;
   // GitHub operations continue to read the real connection from the owner's storage.
@@ -299,16 +343,59 @@ app.get("/api/auth/github", async (c) => {
   if (result.state === "denied") return c.json(result, 403);
 
   if (result.state === "expired") return c.json(result);
-  setCookie(c, SESSION_COOKIE, result.session, { ...cookie, maxAge: 30 * 24 * 60 * 60 });
+
+  // Record the sign-in before anything reaches the browser: a credential nothing stored would
+  // sign the browser out again on its next request, so a failure here sets no cookie at all.
+  let registered;
+
+  try {
+    registered = await c.env.AUTH.getByName("auth").register(Date.now(), {
+      token: result.session,
+      ownerId: result.ownerId,
+      login: result.login,
+    });
+  } catch (cause) {
+    // Never the cause's details: they must not carry a token or key to a log.
+    console.error(
+      JSON.stringify({
+        event: "auth_register_failed",
+        operation: "auth.register",
+        error: cause instanceof Error ? cause.message : String(cause),
+      }),
+    );
+
+    return c.json({ error: "Request failed; check Worker logs" }, 502);
+  }
+
+  if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);
+
+  c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
+  c.header("Set-Cookie", accessCookieHeader(registered.access), { append: true });
 
   return c.json({ state: "signed_in", login: result.login });
 });
 
 app.delete("/api/auth/session", async (c) => {
-  await Effect.runPromise(
-    rpc("auth.signout", async () => await owner(c).authSignOut(getCookie(c, SESSION_COOKIE) ?? "")),
-  );
-  deleteCookie(c, SESSION_COOKIE, { path: "/", secure: true });
+  const token = cookieValue(c.req.raw, RENEWAL_COOKIE) ?? "";
+
+  try {
+    // One object call: the tombstone, the record and the legacy copy in `owner` all go there.
+    await c.env.AUTH.getByName("auth").signOut(Date.now(), token);
+  } catch (cause) {
+    // Nothing was revoked, so this browser is not signed out: keep its credential (the only handle
+    // that can revoke the record) and say the sign-out failed, so pressing it again still works.
+    console.error(
+      JSON.stringify({
+        event: "auth_signout_failed",
+        operation: "auth.signOut",
+        error: cause instanceof Error ? cause.message : String(cause),
+      }),
+    );
+
+    return c.json({ error: "Request failed; check Worker logs" }, 502);
+  }
+
+  for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
 
   return c.json({ signedIn: false });
 });
@@ -722,6 +809,71 @@ app.get("/api/debug/rows/:id", (c) =>
       const agent = yield* rpc("debug.rows.session.object", () => agentFor(c.env, id));
 
       return c.json(yield* rpc("debug.rows.session", () => agent.sessionRowsReport(window.hours)));
+    }),
+  ),
+);
+
+/**
+ * The longest key `after` accepts: a key-value key, not a name the object has to look up.
+ */
+const STORAGE_AFTER_MAX = 512;
+
+/**
+ * What `GET /api/debug/storage` was asked to measure — one table (`table`, with `bytes=1` for its
+ * value lengths) or one key prefix (`kv`, with `after` to continue a truncated page) — or the body of
+ * the 400 that says what is wrong. Never both: one request measures one thing, so its cost stays
+ * bounded to that thing.
+ */
+function storageAsk(c: Context<{ Bindings: Env }>): { ask: StorageAsk } | { error: string } {
+  const table = c.req.query("table");
+  const kv = c.req.query("kv");
+  const after = c.req.query("after");
+  const bytes = c.req.query("bytes");
+
+  if (table !== undefined && kv !== undefined)
+    return { error: "Expected at most one of table or kv" };
+
+  if (bytes !== undefined && bytes !== "1") return { error: "Expected bytes=1" };
+
+  if (bytes !== undefined && table === undefined)
+    return { error: "Expected bytes only with table" };
+
+  if (after !== undefined && kv === undefined) return { error: "Expected after only with kv" };
+
+  for (const [name, value, most] of [
+    ["table", table, STORAGE_NAME_MAX],
+    ["kv", kv, STORAGE_NAME_MAX],
+    ["after", after, STORAGE_AFTER_MAX],
+  ] as const)
+    if (value !== undefined && (value.length === 0 || value.length > most))
+      return { error: `Expected ${name} to be 1 to ${most} characters` };
+
+  return { ask: { table, kv, after, bytes: bytes === "1" } };
+}
+
+/**
+ * Owner-only like every `/api/*` route: what one object's SQLite database holds, for seeing how much
+ * of what a Durable Object stores is in which table (storage-report.ts).
+ *
+ * Read-only and never automatic: it runs only when it is called, and it measures one table (its row
+ * count, or with `bytes=1` the byte length of its values) or one key prefix at a time. The database's
+ * used bytes are a property read (`sql.databaseSize`: used pages, so freed pages do not count), so
+ * asking without a `table` or `kv` costs one schema read. Per-table bytes are not available on this
+ * platform (no `dbstat`, `PRAGMA page_count` refused), so a table's answer is its rows and, when
+ * asked, the bytes of its values — never the pages it occupies.
+ */
+app.get("/api/debug/storage", (c) =>
+  handle(
+    c,
+    Effect.gen(function* () {
+      const parsed = storageAsk(c);
+
+      if ("error" in parsed) return c.json(parsed, 400);
+
+      const report = yield* rpc("debug.storage", () => owner(c).storageReport(parsed.ask));
+
+      // A table the object does not hold names nothing: a 404 says so instead of an empty measure.
+      return report ? c.json(report) : c.json({ error: "Table not found" }, 404);
     }),
   ),
 );

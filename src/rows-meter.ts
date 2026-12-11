@@ -76,14 +76,30 @@ export type RowsReport = {
   /** When the earliest retained hour started counting, ISO, or null before the first flush. */
   since: string | null;
   now: string;
+  /**
+   * The used part of the object's SQLite file, in bytes, from the platform's `sql.databaseSize`: one
+   * property read, no statement and no scan. workerd computes it as (page_count − freelist_count) ×
+   * page_size, so it is the pages holding data, not the file's size on disk: pages freed by a delete
+   * stop counting, and the number can fall even though SQLite still keeps them in the file. It is the
+   * figure to watch against the per-object limit, which may count free pages too. It covers
+   * everything the object stores — Pi's tables, the app tables, the transcript index and the
+   * key-value store — and says nothing about how much of it is any one table.
+   */
+  databaseSize: number;
   hours: RowsHour[];
 };
 
 /** One object's totals over a whole window: every hour's counters summed and calls added up. */
 export type RowsTotals = RowsCounters & { calls: RowsCallCounts };
 
-/** One session object's entry in `GET /api/debug/rows/all`: its totals, or why it did not answer. */
-export type RowsAllSession = { id: string; totals: RowsTotals } | { id: string; error: string };
+/** One session object's entry in `GET /api/debug/rows/all`: its totals and database size, or why it did not answer. */
+export type RowsAllSession = ({ id: string } & RowsObjectTotals) | { id: string; error: string };
+
+/**
+ * What one object answers `GET /api/debug/rows/all` about itself: its window's counters summed, and
+ * its own database size. Both cross the RPC boundary, so neither the report nor its key list does.
+ */
+export type RowsObjectTotals = { totals: RowsTotals; databaseSize: number };
 
 /**
  * What `GET /api/debug/rows/all` answers: `owner`'s own report, one entry per session object it
@@ -331,6 +347,8 @@ export class RowsMeter {
   private readonly queued: PendingWindow[] = [];
   /** Wrapped storage transactions open right now: no key-value write may run inside one. */
   private openTransactions = 0;
+  /** Depth of `withoutFlush` scopes: while one is open, no statement flushes the window. */
+  private held = 0;
   /** Serialises hour writes so two flushes never lose each other's merge. */
   private writing: Promise<void> = Promise.resolve();
 
@@ -368,6 +386,26 @@ export class RowsMeter {
       keys: [...this.counts].map(([key, counts]) => ({ key, ...splitKey(key), ...counts })),
       calls: Object.fromEntries(this.calls),
     };
+  }
+
+  /**
+   * Run statements that must not be what writes the window: while `run` is open, its statements are
+   * still counted, but neither the one-a-minute flush nor an hour boundary writes the hour's
+   * aggregate or prunes old ones. A diagnostic read route (the storage report) uses this: on an
+   * otherwise idle object it would otherwise be the write, and a read-only route must stay read-only.
+   * The counts are not lost — the next statement outside the scope, or the alarm, flushes them.
+   *
+   * `run` must be synchronous: the scope closes when it returns, so an awaited call inside it would
+   * run partly outside the scope.
+   */
+  withoutFlush<T>(run: () => T): T {
+    this.held += 1;
+
+    try {
+      return run();
+    } finally {
+      this.held = Math.max(0, this.held - 1);
+    }
   }
 
   /**
@@ -450,14 +488,19 @@ export class RowsMeter {
 
   /**
    * The retained hours' aggregates, oldest first, for the owner-only debug routes: the `hours`
-   * ending with the one `at` falls in.
+   * ending with the one `at` falls in, plus the size of the object's own database.
    *
    * `at` is when the window ends. It defaults to now; a caller that adds several objects together
    * (`GET /api/debug/rows/all`) captures it once and passes the same moment to every object it sums,
    * so an hour boundary crossed mid-read cannot drop one object's bucket while another's is kept.
    * Both bounds come from `at`, so an hour another object stored after it is not part of this window.
+   *
+   * The size is the platform handle's own `databaseSize` property (bytes): one read of a number the
+   * platform already keeps, so a report costs no statement, no scan and no extra storage call — an
+   * object can be asked about itself as often as the owner likes.
    */
   async report(hours: number, at = Date.now()): Promise<RowsReport> {
+    const databaseSize = this.sql.databaseSize;
     const keep = Math.min(Math.max(Math.trunc(hours), 1), KEEP_HOURS);
     const to = hourStart(at);
     const from = to - (keep - 1) * HOUR_MS;
@@ -479,7 +522,12 @@ export class RowsMeter {
 
     found.sort((a, b) => a.hour.localeCompare(b.hour));
 
-    return { since: found[0]?.since ?? null, now: new Date(at).toISOString(), hours: found };
+    return {
+      since: found[0]?.since ?? null,
+      now: new Date(at).toISOString(),
+      databaseSize,
+      hours: found,
+    };
   }
 
   /** One statement: count it, then hand back a cursor whose every step settles its rows. */
@@ -709,6 +757,9 @@ export class RowsMeter {
   }
 
   private maybeFlush(): void {
+    // A statement inside `withoutFlush` counts, but never closes the window: the flush is a write.
+    if (this.held > 0) return;
+
     if (Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return;
 
     void this.flush();
@@ -717,11 +768,17 @@ export class RowsMeter {
   /**
    * Start a new window when the UTC hour moved, so a window never spans a boundary and every count
    * is stored under the hour it was counted in. Statements and counted calls both call this.
+   *
+   * Inside `withoutFlush` a window that has counts is left open rather than flushed: the flush is
+   * what writes. It closes at the next statement outside the scope, and `store` files its counts
+   * under the hour the window started in, so nothing lands in the wrong hour.
    */
   private closeHour(): void {
     const at = Date.now();
 
     if (hourStart(at) === hourStart(this.windowStart)) return;
+
+    if (this.held > 0) return;
 
     if (this.counts.size || this.calls.size) void this.flush();
     else this.windowStart = at;

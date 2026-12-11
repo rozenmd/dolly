@@ -1,6 +1,8 @@
-import { SELF, reset } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import { headers, signIn } from "../session";
+import { ACCESS_COOKIE } from "../../src/auth-cookie";
 import { chatgptProvider } from "../../src/chatgpt-login";
 
 it("serves the rendered workspace at the Worker root and its real bundled assets", async () => {
@@ -17,6 +19,50 @@ it("serves the rendered workspace at the Worker root and its real bundled assets
   const asset = await SELF.fetch(new URL(stylesheet[1], "https://worker"));
   expect(asset.status).toBe(200);
   expect(asset.headers.get("content-type")).toContain("text/css");
+});
+
+it("renews a page load's access cookie and asks for none on an asset", async () => {
+  await signIn();
+
+  const counted = { renew: 0 };
+
+  // The bundle's own class is not importable here, so count on the live object's prototype — the
+  // same seam the RPC layer calls through.
+  await runInDurableObject(env.AUTH.getByName("auth"), async (auth) => {
+    // SAFETY: the prototype of the bundle's Auth class, which declares `renew`.
+    const prototype = Object.getPrototypeOf(auth) as { renew: typeof auth.renew };
+    const renew = prototype.renew;
+
+    prototype.renew = async (...args: Parameters<typeof renew>) => {
+      counted.renew += 1;
+
+      // SAFETY: the object the RPC layer addressed; `renew` reads only its own bindings.
+      return renew.apply(auth, args);
+    };
+  });
+
+  const renewal = { Cookie: "__Host-dolly-session=test-session-token" };
+
+  const document = await SELF.fetch("https://worker/", {
+    headers: { ...renewal, "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
+  });
+
+  expect(document.status).toBe(200);
+  expect(await document.clone().text()).toContain("dolly");
+  expect(document.headers.get("cache-control")).toBe("no-store");
+  expect(
+    document.headers.getSetCookie().some((cookie) => cookie.startsWith(`${ACCESS_COOKIE}=`)),
+  ).toBe(true);
+  expect(counted.renew).toBe(1);
+
+  // An asset changes nothing, so it renews nothing and addresses no object.
+  const asset = await SELF.fetch("https://worker/assets/missing.js", { headers: renewal });
+
+  expect(asset.status).toBe(404);
+  expect(
+    asset.headers.getSetCookie().filter((cookie) => cookie.startsWith(`${ACCESS_COOKIE}=`)),
+  ).toEqual([]);
+  expect(counted.renew).toBe(1);
 });
 
 it("renders the workspace at session and feed URLs", async () => {

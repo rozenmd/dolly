@@ -22,7 +22,7 @@ import type { Env } from "../src/env";
 import { remoteParentKey } from "../src/session-facts";
 import { CLAUDE_TRANSPORT_KEY } from "../src/claude-code";
 import { asPublicId } from "./session-id";
-import { signIn } from "./session";
+import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
 /**
@@ -34,8 +34,6 @@ import { mockFetch } from "./titles";
  */
 
 const TOKEN = "test-session-token";
-
-const headers = { Cookie: `__Host-dolly-session=${TOKEN}` };
 
 /**
  * A canonical public id for these tests, numbered so a failure still names the session it is about.
@@ -141,7 +139,10 @@ function answers(name: string, homes: Homes, served: Served[]) {
       // recorded for that public id: a numeric id never names a home of its own.
       return homes.recorded.get(homes.aliases.get(id) ?? id);
     },
-    authSession: async (token: string) => (token === TOKEN ? { login: "octocat" } : null),
+    // `GitHubAuth.session` now answers the owner id and the expiry with the login, so the auth
+    // object can copy a sign-in that predates it whole.
+    authSession: async (token: string) =>
+      token === TOKEN ? { login: "octocat", ownerId: 1, expires: Date.now() + 86_400_000 } : null,
     transcript: async (id: string) => {
       record("transcript");
 
@@ -345,6 +346,8 @@ const call = (env: Env, path: string, init: RequestInit = {}) => {
     context,
   );
 };
+
+beforeEach(signIn);
 
 afterEach(() => {
   resetSessionHomesForTests();

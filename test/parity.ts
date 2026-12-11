@@ -506,7 +506,14 @@ export class Home {
         facts:
           facts === undefined
             ? null
-            : { title: facts.row.title, running: facts.running, id: facts.row.id },
+            : {
+                title: facts.row.title,
+                running: facts.running,
+                id: facts.row.id,
+                // The pull request the push kept (`owner`'s own claim decides: sessionFacts), so a
+                // scenario can wait for it before asking for the list that caches its GitHub read.
+                pullRequest: facts.row.pullRequest ?? null,
+              },
       };
     });
   }
@@ -560,7 +567,12 @@ export type OwnerView = {
   readonly pullOwners: { readonly [key: string]: string };
   readonly draftWatch: boolean;
   readonly home: string | undefined;
-  readonly facts: { title: string; running: boolean; id: string } | null;
+  readonly facts: {
+    readonly title: string;
+    readonly running: boolean;
+    readonly id: string;
+    readonly pullRequest: { readonly repository: string; readonly number: number } | null;
+  } | null;
 };
 
 /** One model message, as the Snapshot schema decodes it. */
@@ -681,6 +693,9 @@ export async function prepare(home: ParityHome): Promise<void> {
     }),
   );
 
+  // The session-object home keeps the worker spawns `start` runs on; `startWeb` turns the web
+  // creation's own switch on when a scenario starts one, so the owner home, and a scenario that
+  // only spawns, stay as `prepare` left them.
   await ownerStub().setSessionObjects(home === "session-object");
 }
 

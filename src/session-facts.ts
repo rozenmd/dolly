@@ -1,3 +1,4 @@
+import { pullRow, pullSummaryKey, rowWithPull, type CachedPullSummary } from "./pull-summary";
 import type { SavedSession, SessionScope } from "./session-contracts";
 import { sessionDirKey, type SessionDirRecord } from "./session-directory";
 import type { PublicSessionId } from "./session-id";
@@ -17,8 +18,10 @@ import type { ActivityChange } from "./sessions-feed";
  * value (`kind`), decided by the creation path that made it; `owner` stores it as it came and
  * decides what its own record says from its own records — the parent it recorded for a spawned
  * session, or the origin record it wrote for one it created itself with no parent
- * (session-origin.ts) — rather than from the session's answer. Nothing is moved, rewritten or
- * deleted: a remote session's facts are additive beside the local rows.
+ * (session-origin.ts) — rather than from the session's answer. The same records decide one field of
+ * the stored value (`ownWorkspace`): for a session it created itself, and only for one of those, the
+ * workspace its row states is the workspace it starts, and the row keeps it. Nothing is moved,
+ * rewritten or deleted: a remote session's facts are additive beside the local rows.
  *
  * `owner` drops a push that is not newer than the last one it stored (`newer`), so a retry, a
  * duplicated delivery or a push that overtook an older one cannot move a row backwards.
@@ -63,6 +66,25 @@ export type SessionFacts = {
    */
   kind?: string;
   /**
+   * Recorded by `owner`, never sent by the session object: this session has no parent, by `owner`'s
+   * own records — it holds a `session-origin:` record for it and no `child-parent:`
+   * (session-origin.ts) — so the workspace its row states is the workspace it starts. `remoteRow`
+   * keeps that `workspaceId` for it, and `remoteRows` gives it a root edge in it, so its spawned
+   * workers follow it there.
+   *
+   * `owner` decides it once, at intake, from the origin record the batched get the push's provenance
+   * already reads (`Agent.sessionFacts`), and stores it with the facts: the list never reads a
+   * record of its own for it, and the push costs no storage operation more than it did. The object
+   * that hosts the session asks the same question of the same record for the row it serves
+   * (`RowOrigin.ownWorkspace`), so the two paths answer one row.
+   *
+   * Absent on every value stored before the field existed, and on every push `owner` accepted on a
+   * recorded parent: what those rows state as their workspace is still dropped, byte for byte as it
+   * was. The push cannot set it either — the push boundary decodes the fields a push declares and
+   * drops the rest.
+   */
+  ownWorkspace?: true;
+  /**
    * Recorded by `owner` on a push that says the session stopped running, never sent by the
    * session object: the `owner`-clock instant that push was stored, and the conversations whose
    * `session_turn` waits named the child then (none when none did), a registration still reading
@@ -74,6 +96,29 @@ export type SessionFacts = {
    */
   wakeAt?: number;
   wakeConversations?: readonly string[];
+  /**
+   * What its object's build had already seen when it pushed: its max(`attentionSeenAt`,
+   * `promptedAt`) (session-list.ts), one number in the value `save` writes, so the push costs no
+   * storage operation for it. `owner` uses it to decide whether a `pr_ready` badge is due on the
+   * row it merges: a cached read that found the pull request ready at or before it is one the
+   * owner has already seen, so no badge. It can only ever hide that session's own badge — the
+   * object can neither show one `owner`'s records deny nor hide one it does not own. Absent on a
+   * value stored before the field existed, which reads as 0.
+   */
+  seenAt?: number;
+  /**
+   * Recorded by `owner`, never sent by a session object: this row's `pullRequest` is one `owner`'s
+   * own `pr-owner:` record claims for this session (`pullOwned`, agent.ts). A push that names a
+   * pull request `owner` has not recorded for it is stored without the ref; when the record does
+   * name it, the ref is kept and this flag says the check happened. It is one boolean in the value
+   * `save` writes, so the push costs no storage operation for it, and the push cannot set it
+   * (`SessionFactsInput` declares it only to drop it).
+   *
+   * The merge applies a cached read and a `pr_ready` badge only to a stamped row: a value stored
+   * before this field existed (a pre-gate row) is served exactly as main served it — the reference
+   * as it was pushed, no summary and no badge — instead of being trusted after the fact.
+   */
+  pullClaimed?: true;
 };
 
 /** `remote-facts:<public id>`: one key per remote session, and the prefix a cold cache lists. */
@@ -108,11 +153,15 @@ type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
 
 /**
  * What building a remote session's row needs of its facts: the row it reports, its public id,
- * whether it runs and what it is doing. The rest of `SessionFacts` (its seq, when `owner` stored
- * it) decides ordering and replay, never the row, so the object that hosts the session can apply
- * `owner`'s decisions to the row it just built (`RowFacts` is `Omit<SessionFacts, "seq">`).
+ * whether it runs and what it is doing, and whether `owner` recorded it as parentless (so the
+ * workspace its row states stands). The rest of `SessionFacts` (its seq, when `owner` stored it)
+ * decides ordering and replay, never the row, so the object that hosts the session can apply
+ * `owner`'s decisions to the row it just built.
  */
-export type RowFacts = Pick<SessionFacts, "publicId" | "row" | "running" | "activity">;
+export type RowFacts = Pick<
+  SessionFacts,
+  "publicId" | "row" | "running" | "activity" | "ownWorkspace"
+>;
 
 /**
  * One remote session's list row: what its object pushed, with the fields only `owner` may decide
@@ -122,14 +171,18 @@ export type RowFacts = Pick<SessionFacts, "publicId" | "row" | "running" | "acti
  * and `activity` are the facts (never this object's task graph, which sees one object only), and
  * `parentId` is the parent's sidebar row id: the value `owner` recorded in `child-parent:` resolved
  * to the id that parent is listed by, which the caller does before calling this (a raw value is
- * `addressOf`'s name for the parent, not its row id). `workspaceId` and `sidebarParentId` are
- * scope-dependent (`withWorkspaces`): a pushed row must not decide which workspace a scope shows it
- * in.
+ * `addressOf`'s name for the parent, not its row id). `sidebarParentId` is scope-dependent
+ * (`withWorkspaces`), so a pushed row must not decide it.
+ *
+ * `workspaceId` is the one scope-dependent field a push may keep, and only when `owner`'s own
+ * records say the session has no parent (`ownWorkspace`): that session starts the workspace its row
+ * states, and `remoteRows` makes it that workspace's root. Every other row's pushed workspace is a
+ * scope's to decide, so it is dropped here as it always was.
  */
 export function remoteRow(facts: RowFacts, parentId?: string): SavedSession {
   const row: Editable<SavedSession> = { ...facts.row, id: facts.publicId, running: facts.running };
 
-  delete row.workspaceId;
+  if (facts.ownWorkspace !== true) delete row.workspaceId;
   delete row.sidebarParentId;
   delete row.activity;
 
@@ -143,15 +196,16 @@ export function remoteRow(facts: RowFacts, parentId?: string): SavedSession {
 
 /**
  * The half of a remote session's sidebar row that only `owner` can decide: the parent it recorded
- * when it minted the session's home, whether that parent is the chief of staff, and — for a parent
- * that is not the chief — the workspace the row joins.
+ * when it minted the session's home, whether that parent is the chief of staff, the workspace the
+ * row joins — and, for a session it created itself with no parent, the fact that its own workspace
+ * stands.
  *
  * `owner` reads it from its own storage and applies it to the facts a session object pushed
  * (`Agent.remoteSessionRow`); the object asks for the same answer once per instance and applies it
  * to the row it builds from its own conversation (`Agent.sessionRow`), so the two paths answer one
- * row instead of two descriptions of it. None of the three is a secret, and none is a session
- * object's to record: `owner` remains the only object that knows a spawned session's parent and who
- * the chief is.
+ * row instead of two descriptions of it. None of the fields is a secret, and none is a session
+ * object's to record: `owner` remains the only object that knows a spawned session's parent, who the
+ * chief is, and which sessions it created itself.
  */
 export type RowOrigin = {
   /** The sidebar row id of the parent `owner` recorded, or absent when it recorded none. */
@@ -160,6 +214,14 @@ export type RowOrigin = {
   chiefChild: boolean;
   /** The workspace a row under a parent that is not the chief joins; absent inherits `parentId`. */
   parentWorkspaceId?: string;
+  /**
+   * True when `owner` recorded no parent and did record that it created this session itself (its
+   * `session-origin:` record): the workspace its row states is the one it starts, so the row keeps
+   * that `workspaceId` and is that workspace's root. Absent for every session a parent spawned,
+   * whose row joins its parent's workspace instead, and for one with neither record (a root the
+   * scope places, as it places a local one).
+   */
+  ownWorkspace?: true;
 };
 
 /** `owner`'s answer for a session it recorded no parent for: a root, with nothing to decide. */
@@ -172,7 +234,8 @@ export const NO_ROW_ORIGIN: RowOrigin = { chiefChild: false };
  *
  * A chief delegation keeps the workspace its own row records (it starts one of its own, as a local
  * one does) and drops the automatic-review marker, which its own object cannot see the reason for;
- * any other row under a parent joins that parent's workspace, and a row with no parent recorded is
+ * any other row under a parent joins that parent's workspace; a session `owner` created itself with
+ * no parent keeps the workspace its own row states; and any other row with no parent recorded is
  * left for the scope to place, exactly as a local root is.
  */
 export function remoteRowAtOrigin(facts: RowFacts, origin: RowOrigin): SavedSession {
@@ -184,9 +247,15 @@ export function remoteRowAtOrigin(facts: RowFacts, origin: RowOrigin): SavedSess
   const { automation: _automation, ...parented } = row;
   const decided = origin.chiefChild && row.automation !== undefined ? parented : row;
 
-  // No parent: the row is a root, and no workspace is recorded for it here (`remoteRow` dropped it
-  // because a scope decides a root's workspace, and it does so for a local one the same way).
-  if (origin.parentId === undefined) return decided;
+  // No parent. A session `owner` created itself starts a workspace of its own, and its row states
+  // it, so it is kept: this is the one root whose workspace is not the scope's to place. Any other
+  // root has none of its own, exactly as a local one does not.
+  if (origin.parentId === undefined)
+    return {
+      ...decided,
+      ...(origin.ownWorkspace === true &&
+        facts.row.workspaceId !== undefined && { workspaceId: facts.row.workspaceId }),
+    };
 
   if (origin.chiefChild)
     return {
@@ -206,25 +275,174 @@ export function remoteActivity(facts: SessionFacts): ActivityChange {
 }
 
 /**
+ * A remote session's row with the pull-request half `owner` holds applied: the cached GitHub read's
+ * summary merged over the ref the row already names, the `pr_ready` badge its `seenAt` allows, and
+ * the instant that badge stops being trusted (`pull-summary.ts`'s `pullRow`/`rowWithPull`, the same
+ * pair `buildSessionRow` uses for a session in `owner`). The reference itself never moves.
+ *
+ * Only a row whose facts carry `pullClaimed` reaches here: `sessionFacts` sets it when `owner`'s
+ * own `pr-owner:` record names the session for that ref, and drops the ref otherwise, so `created`
+ * is true — a kept ref is one the session opened. The facts' `seenAt` is what its own object had
+ * seen, so a badge owner's records do not justify never shows. `secrets` masks the cached title the
+ * push's row was masked with.
+ */
+export function remotePullRow(
+  row: SavedSession,
+  facts: Pick<SessionFacts, "running" | "seenAt">,
+  cached: CachedPullSummary | undefined,
+  now: number,
+  secrets: readonly string[],
+): PulledRow {
+  const fields = pullRow({
+    namesPull: true,
+    cached,
+    now,
+    created: true,
+    waitingOn: row.status?.waitingOn,
+    running: facts.running,
+  });
+
+  return {
+    row: rowWithPull(
+      row,
+      {
+        // Only a stamped row reaches here (`pullClaimed`): `owner`'s own record already claimed it.
+        claimed: true,
+        ...(fields.summary !== undefined && { summary: fields.summary }),
+        ...(fields.readySince !== undefined && { readySince: fields.readySince }),
+      },
+      facts.seenAt ?? 0,
+      secrets,
+    ),
+    expiresAt: fields.expiresAt ?? Infinity,
+  };
+}
+
+/** One remote row with its pull request applied, and the expiry of its `pr_ready` badge. */
+export type PulledRow = {
+  row: SavedSession;
+  /** `Infinity` when no fresh ready read applies: nothing to rebuild for. */
+  expiresAt: number;
+};
+
+/** A list's remote rows after the pull merge, and the earliest expiry among them. */
+export type PulledRows = {
+  rows: SavedSession[];
+  /** `Infinity` when no served remote row's badge can go stale. */
+  expiresAt: number;
+};
+
+/** No remote row names a pull request: a build has no key to merge, and nothing extra to read. */
+const NO_PULL_KEYS: ReadonlySet<string> = new Set();
+
+/**
+ * The `pull-summary:` keys the remote rows of a view name: the exact keys a list build has to
+ * merge (`remotePullRows`), and the only read a build makes while a pull refresh is already in
+ * flight (`Agent.refreshPullsFrom`). Empty while nothing is homed, so a build with no session in
+ * its own object asks for no key and reads nothing extra.
+ */
+export function remotePullKeys(remote: RemoteSessionsView | undefined): ReadonlySet<string> {
+  if (remote === undefined || remote.facts.length === 0) return NO_PULL_KEYS;
+
+  const keys = new Set<string>();
+
+  for (const fact of remote.facts) {
+    const pull = fact.row.pullRequest;
+
+    if (pull !== undefined) keys.add(pullSummaryKey(pull));
+  }
+
+  return keys;
+}
+
+/**
+ * The remote rows a served list holds, with their pull requests' cached reads applied (and the
+ * earliest badge expiry, for the list's rebuild clock).
+ *
+ * The caller reads the `pull-summary:` values it already reads for the refresh queue and hands
+ * them here (`pull-summary.ts`), so this costs no storage operation: it is one map lookup and one
+ * merge per remote row that shows a claimed pull request. Rows that are not a remote session's,
+ * show no pull request, or were stored before the ownership gate existed (`pullClaimed` absent)
+ * come back untouched and identical; with no cached read the row is left as it was built.
+ * `secrets` masks a cached title the way the push that carried the row was masked.
+ */
+export function remotePullRows(
+  rows: SavedSession[],
+  remote: RemoteSessionsView | undefined,
+  cached: ReadonlyMap<string, CachedPullSummary>,
+  now: number,
+  secrets: readonly string[],
+): PulledRows {
+  if (remote === undefined || remote.facts.length === 0 || cached.size === 0)
+    return { rows, expiresAt: Infinity };
+
+  const facts = new Map(remote.facts.map((fact) => [fact.publicId, fact]));
+  let expiresAt = Infinity;
+  let changed = false;
+
+  const pulled = rows.map((row) => {
+    const fact = facts.get(row.id);
+    const pull = row.pullRequest;
+
+    // A pre-gate row has no stamp: it shows exactly what main showed, never a summary or badge.
+    if (fact === undefined || fact.pullClaimed !== true || pull === undefined) return row;
+
+    const read = cached.get(pullSummaryKey(pull));
+
+    if (read === undefined) return row;
+
+    const merged = remotePullRow(row, fact, read, now, secrets);
+
+    expiresAt = Math.min(expiresAt, merged.expiresAt);
+    changed = true;
+
+    return merged.row;
+  });
+
+  return { rows: changed ? pulled : rows, expiresAt };
+}
+
+/**
  * The row projection `owner` publishes when a session object's facts move its list row: the
- * running dot, the activity line and the parent at once, keyed by the public id.
+ * running dot, the activity line, the pull request and the parent at once, keyed by the public id.
  *
  * `counts` is the list's own count roll-up as `owner` computes it, and it must be what the cached
  * scopes still hold: a push that moves a remote row between scopes (`archived`, a review's pin)
  * changes a badge too, and `owner` publishes that one as a membership change instead of a row
  * delta rather than patch rows under a stale count (`Agent.sessionFacts`).
+ *
+ * `pull` is the cached read `owner`'s push intake already read for the row's pull request (one
+ * more key in the same batched get, never another storage operation), the clock the push was
+ * stored at and the secrets its row was masked with: the projection carries the merged pull
+ * request the list serves and the expiry of its badge, so a warm sidebar applies the same row a
+ * rebuild would. Absent for a row with no pull request — and for a pre-gate row, which keeps the
+ * reference main showed — and then the projection expires nothing (`Infinity`).
  */
 export function remoteProjection(
   facts: SessionFacts,
   parentId: string | undefined,
   counts: SessionListCounts,
+  pull?:
+    | {
+        cached?: CachedPullSummary | undefined;
+        now: number;
+        secrets?: readonly string[] | undefined;
+      }
+    | undefined,
 ): RowProjection {
+  const row = remoteRow(facts, parentId);
+  const ref = facts.row.pullRequest;
+
+  const pulled =
+    ref !== undefined && facts.pullClaimed === true && pull !== undefined
+      ? remotePullRow(row, facts, pull.cached, pull.now, pull.secrets ?? [])
+      : { row, expiresAt: Infinity };
+
   return {
     sourceId: facts.publicId,
-    row: remoteRow(facts, parentId),
+    row: pulled.row,
     counts,
-    // A remote row has no cached pull readiness of its own to expire.
-    expiresAt: Infinity,
+    expiresAt: pulled.expiresAt,
   };
 }
 
@@ -386,6 +604,12 @@ type ScopeAnswer = {
   rows: (scope: SessionScope | undefined, only: string | undefined) => readonly SessionFacts[];
   /** Whether this generation holds the session, shown or not. */
   has: (publicId: string) => boolean;
+  /**
+   * The workspace the session starts, when `owner` recorded it as parentless
+   * (`SessionFacts.ownWorkspace`), and undefined for every other session. One lookup by id, so a
+   * build never walks the generation to find it.
+   */
+  ownWorkspace: (publicId: string) => string | undefined;
 };
 
 /**
@@ -394,7 +618,8 @@ type ScopeAnswer = {
  * The Agent builds `{ facts: view.facts, parents }` per list build, so that array is the one object
  * a build keeps by reference. Carrying the selector here lets `serve`/`listSessions` ask for their
  * own scope's ordered rows instead of walking every remote session the factory has ever created,
- * and ask whether an ancestor is one of the generation's sessions at all.
+ * ask whether an ancestor is one of the generation's sessions at all, and ask which workspace a
+ * parentless one starts without a scan.
  * A plain array (a test's view, a caller with its own facts) has no entry and is filtered the
  * direct way.
  */
@@ -416,6 +641,22 @@ function isRemoteFact(facts: readonly SessionFacts[], publicId: string): boolean
   return answer === undefined
     ? facts.some((fact) => fact.publicId === publicId)
     : answer.has(publicId);
+}
+
+/**
+ * The workspace a parentless session starts (`SessionFacts.ownWorkspace`), or undefined for a
+ * session `owner` did not record as one: a `RemoteFacts` view answers by slot, and a plain facts
+ * array (a test's view) is looked up directly. Never a storage read, and never a walk of a
+ * generation for the list's own build.
+ */
+function ownWorkspaceOf(facts: readonly SessionFacts[], publicId: string): string | undefined {
+  const answer = scopeRows.get(facts);
+
+  if (answer !== undefined) return answer.ownWorkspace(publicId);
+
+  const fact = facts.find((held) => held.publicId === publicId);
+
+  return fact?.ownWorkspace === true ? fact.row.workspaceId : undefined;
 }
 
 /** One scope's rows of a generation, ordered as the sidebar shows them. */
@@ -502,8 +743,10 @@ export function remoteRows(
   /**
    * One row's edge and every remote ancestor above it, so `withWorkspaces` climbs to the workspace
    * and the nearest served parent without every other remote session in the map. A remote session
-   * with no recorded parent still gets an empty edge: it is a workspace root, exactly as the full
-   * lineage showed it before this narrowed one.
+   * with no recorded parent is a root: it gets an empty edge, exactly as the full lineage showed it
+   * before this narrowed one — unless `owner` recorded that it created the session itself, and then
+   * the edge names the workspace it starts, which is what makes it that workspace's root and keeps
+   * its spawned workers in it.
    */
   const walk = (start: string) => {
     const seen = new Set<string>();
@@ -515,7 +758,11 @@ export function remoteRows(
       const parentId = remote.parents.get(id);
 
       if (parentId !== undefined) lineage.set(id, { parentId });
-      else if (isRemoteFact(remote.facts, id)) lineage.set(id, {});
+      else if (isRemoteFact(remote.facts, id)) {
+        const workspaceId = ownWorkspaceOf(remote.facts, id);
+
+        lineage.set(id, workspaceId === undefined ? {} : { workspaceId });
+      }
 
       // A recorded parent names the next remote session up; an id that is not one of this
       // generation's sessions is a stored row (its edge is in the served lineage) or unknown,
@@ -762,7 +1009,12 @@ export class RemoteFacts {
   resetForTests() {
     // Invalidate the generation a held view still points at: after a reset it must answer nothing,
     // not serve the rows this instance held before.
-    if (this.all !== undefined) scopeRows.set(this.all, { rows: () => NO_FACTS, has: () => false });
+    if (this.all !== undefined)
+      scopeRows.set(this.all, {
+        rows: () => NO_FACTS,
+        has: () => false,
+        ownWorkspace: () => undefined,
+      });
 
     this.facts.clear();
     this.parents.clear();
@@ -869,6 +1121,15 @@ export class RemoteFacts {
     scopeRows.set(all, {
       rows: (scope, only) => selectScope(all, scopes, scope, only),
       has: (publicId) => slots.has(publicId),
+      ownWorkspace: (publicId) => {
+        const slot = slots.get(publicId);
+
+        if (slot === undefined) return undefined;
+
+        const facts = all[slot];
+
+        return facts?.ownWorkspace === true ? facts.row.workspaceId : undefined;
+      },
     });
   }
 
