@@ -706,8 +706,6 @@ const SettingsAnswer = Schema.Struct({ enabled: Schema.Boolean });
 /** What `PUT /api/settings/projects` answers when its body is not exactly `{ enabled: boolean }`. */
 const SETTINGS_RULE = "Expected { enabled: boolean }";
 
-/** The settings body, read strictly, is the answer's own shape: exactly one field, `enabled`. */
-
 /** The switch from one directory call: its value, or the refusal the route answers. */
 async function currentSetting(
   c: Context<{ Bindings: Env }>,
@@ -775,6 +773,11 @@ projectsRoutes.put("/api/settings/projects", async (c) => {
     );
 
     if (!general.ok) return c.json({ error: general.error }, general.status);
+
+    // An answer this build cannot read is not proof the general project exists, so the switch is not
+    // written: the tracker must never read on with no general project behind it.
+    if (Option.isNone(Schema.decodeUnknownOption(ProjectAnswer)(general.value)))
+      return unreadable(c, "projects.ensureGeneral");
   }
 
   const saved = await callWrite("projects.setSettings", () =>
@@ -1022,9 +1025,13 @@ const SYNC_NAMESPACE = "dolly/projects/rename-sync";
  * The client's own `requestId` cannot carry it. A client is free to spend one id on an issue write
  * and then on a rename, and an id the project object already recorded for another kind would turn a
  * rename that has already committed in the directory into a 409, with the object never synced and
- * every retry hitting the same conflict. This id is the same for the same sync — so a retried
- * rename replays the sync instead of recording a second one — and lives in a namespace no
- * client-chosen id shares.
+ * every retry hitting the same conflict. This id is derived rather than random: it is the same for
+ * the same sync, so a retried rename replays it instead of recording a second one.
+ *
+ * "A namespace no client id shares" is a convention, not something enforced: these routes are the
+ * owner's alone, and a client that sent exactly this UUID for this object would have to derive it
+ * the same way. With the same revision such a request replays this very sync (harmless); with
+ * another kind it is the owner's own self-inflicted 409, never another user's doing.
  */
 async function syncRequestId(objectName: string, revision: number): Promise<string> {
   const digest = new Uint8Array(
@@ -1055,11 +1062,15 @@ async function syncRequestId(objectName: string, revision: number): Promise<stri
  * project object which code it now answers under, carrying the revision the rename answered so a
  * delayed sync cannot undo a newer rename. The project object's display code is not what this API
  * answers with — every id here comes from the directory — but a lost sync would leave the object
- * describing itself under the retired code, so the route makes it. A rename to the code the project
- * already has answers revision 0 and has nothing to sync.
+ * describing itself under the retired code, so the route makes it.
+ *
+ * A rename to the code the project already has answers the revision the project is at — 0 only for a
+ * project never renamed — and writes nothing in the directory. The route still makes the sync when
+ * that revision is 1 or more: it is idempotent, changes nothing, and it is what repairs a sync a
+ * previous attempt lost after the directory had committed the rename.
  *
  * Calls: two on the directory (the switch, the rename) and one on the project object (`setCode`)
- * when the answer's revision is 1 or more; none when there is nothing to sync.
+ * when the answer's revision is 1 or more; none for a project never renamed and renamed to itself.
  */
 projectsRoutes.post("/api/projects/:code/rename", async (c) => {
   if (!(await trackerOn(c))) return c.notFound();

@@ -263,6 +263,13 @@ it("refuses a cross-origin write before any tracker object is asked", async () =
       crossOrigin,
     ),
     await request("POST", "/api/projects/ACME/archive", { requestId: uuid() }, crossOrigin),
+    await request("POST", "/api/projects/ACME/unarchive", { requestId: uuid() }, crossOrigin),
+    await request(
+      "POST",
+      "/api/projects/ACME/rename",
+      { newCode: "ZENO", requestId: uuid() },
+      crossOrigin,
+    ),
     await request(
       "POST",
       "/api/projects/ACME/issues",
@@ -326,6 +333,19 @@ it("keeps every tracker write answering the unmatched path while the switch is o
     // Exactly one read-only call on the directory (the switch), and nothing else at all.
     expect(calls(), path).toEqual({ ...NONE, settings: 1 });
   }
+
+  // A body that is not JSON at all is not parsed either: the gate answers before the body is read.
+  clear();
+
+  const unparseable = await SELF.fetch("https://worker/api/projects", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: "not json",
+  });
+
+  expect(unparseable.status).toBe(unmatched.status);
+  expect(await unparseable.text()).toBe(unmatchedBody);
+  expect(calls()).toEqual({ ...NONE, settings: 1 });
 
   // No project object was reached: its database holds no tables at all.
   expect(await tables(projectObjectName("ACME"))).toEqual([]);
@@ -395,6 +415,31 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
       body: { error: "Expected { enabled: boolean }" },
     });
   }
+
+  // An ensure answer this build cannot read is not proof the general project exists, so the switch
+  // is never written: the tracker must not read on with no general project behind it.
+  const ensure = vi.spyOn(Projects.prototype, "ensureGeneralProject");
+  const setSettings = vi.spyOn(Projects.prototype, "setSettings");
+
+  // SAFETY: the answer an object this build cannot read would return; it is not a project record,
+  // so the route must refuse it rather than trust the call succeeded.
+  const unreadableGeneral = { project: { code: "GEN" } } as never;
+
+  ensure.mockResolvedValueOnce(unreadableGeneral);
+
+  // `vi.spyOn` hands back the spy `trackerCalls` already installed, so start its count here.
+  clear();
+
+  expect(await call("PUT", "/api/settings/projects", { enabled: true })).toEqual({
+    status: 503,
+    body: { error: UNAVAILABLE },
+  });
+  expect(ensure).toHaveBeenCalledTimes(1);
+  expect(setSettings).not.toHaveBeenCalled();
+  expect(await call("GET", "/api/settings/projects")).toEqual({
+    status: 200,
+    body: { enabled: false },
+  });
 });
 
 it("creates, renames, updates, archives and unarchives a project", async () => {
@@ -458,6 +503,18 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
     },
   });
 
+  // A write through the retired code answers under the current one.
+  const throughRetired = await call("POST", "/api/projects/ACME/issues", {
+    title: "Through the retired code",
+    requestId: uuid(),
+  });
+
+  expect(throughRetired.status).toBe(201);
+  expect(throughRetired.body).toMatchObject({
+    code: "ZENO",
+    issue: { code: "ZENO", key: "ZENO-1" },
+  });
+
   const archived = await call("POST", "/api/projects/ACME/archive", { requestId: uuid() });
 
   expect(archived.status).toBe(200);
@@ -475,7 +532,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
   });
 
   expect(issue.status).toBe(201);
-  expect(issue.body.issue).toMatchObject({ key: "ZENO-1", author: "owner" });
+  expect(issue.body.issue).toMatchObject({ key: "ZENO-2", author: "owner" });
   expect(
     (await call("PATCH", "/api/projects/ZENO", { title: "Zeno, archived", requestId: uuid() })).body
       .project,
@@ -910,9 +967,14 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     codeRevision: 1,
   });
 
+  const setCode = vi.spyOn(Projects.prototype, "setCode");
+
   expect(
     await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }),
   ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
+
+  // The guard is what stops it: no project object was addressed for the sync at all.
+  expect(setCode).not.toHaveBeenCalled();
 
   // The same for an answer written before a rename carried its revision at all.
   vi.restoreAllMocks();
