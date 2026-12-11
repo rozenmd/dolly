@@ -320,8 +320,9 @@ import {
   ISSUES_WRITE_ACTIONS,
   IssuesToolDescription,
   IssuesToolInput,
+  issuesOtherProjectRefusal,
 } from "./issues-tool";
-import { DIRECTORY, isProjectObjectName, type IssuesAccessAnswer } from "./projects";
+import { DIRECTORY, isProjectObjectName, type Projects } from "./projects";
 import {
   Papercuts,
   PapercutRequest,
@@ -1458,6 +1459,17 @@ type IssuesParentStep =
   | { readonly kind: "parent"; readonly id: string }
   | { readonly kind: "root" }
   | { readonly kind: "unknown" };
+
+/** The session the `issues` tool acts for: its family, gate, and whether it is the chief. */
+type IssuesActor = {
+  readonly id: string;
+  readonly ancestors: string[];
+  readonly canRead: boolean;
+  readonly chief: boolean;
+};
+
+/** The project one `issues` write or spawn link lands in. */
+type IssuesWriteTarget = { readonly code: string; readonly objectName: string };
 
 /** What the `issues` tool answers when the session may not use the tracker at all. */
 const ISSUES_READ_REFUSAL =
@@ -2782,23 +2794,18 @@ export class Agent extends DurableObject<Env> {
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
   };
   /**
-   * The `issues` tool's POSITIVE resolution of this object's own session, cached for the instance.
-   * There is no TTL: the adoption record is immutable and `owner`'s answer about its origin and
-   * family is stable, so a positive answer lives for this object's lifetime (an eviction resolves
-   * again). A refusal is never cached, so a late origin record can be seen by the next tool call.
-   * Nothing on this branch writes an automation origin record yet; that arrives with the
-   * automation-runs pull request.
+   * The `issues` tool's positive, NON-CHIEF resolution of this object's own session, cached for the
+   * instance. There is no TTL: the adoption record is immutable and `owner`'s answer about its
+   * origin and family is stable. A refusal is never cached, so a late origin record can be seen by
+   * the next tool call.
+   *
+   * A chief answer is never cached. `CHIEF_KEY` can move to a new session, and a cached `chief:
+   * true` would keep cross-project write rights for the session that is no longer the chief. A
+   * cached non-chief answer can only deny cross-project rights if `CHIEF_KEY` later names that
+   * session, never grant them. Nothing on this branch writes an automation origin record yet; that
+   * arrives with the automation-runs pull request.
    */
-  private issuesActorCache?:
-    | {
-        readonly for: string;
-        readonly actor: {
-          readonly id: string;
-          readonly ancestors: string[];
-          readonly canRead: boolean;
-        };
-      }
-    | undefined;
+  private issuesActorCache?: { readonly for: string; readonly actor: IssuesActor } | undefined;
 
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
@@ -20017,21 +20024,37 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Whether `owner`'s own `CHIEF_KEY` names `caller` as the chief of staff. This is the only chief
+   * answer the tracker uses: never tool input and never a session object's local `meta.chief`.
+   * It is one local storage read, folded into `issuesOrigin`'s existing answer; a session object
+   * caches only a non-chief actor, so a chief is re-asked on every call and a new chief cannot
+   * inherit cached cross-project rights from the session it replaced.
+   */
+  private async chiefFor(caller: string): Promise<boolean> {
+    const record = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY).catch(() => undefined);
+
+    return isChiefSession(record, caller);
+  }
+
+  /**
    * `owner`'s answer about one session in its own object, for the `issues` tool: whether that
    * session may use the tracker at all (only a root started from the web app; automatic reviews are
-   * refused like GitHub- and Slack-started sessions), and the family chain up from it — its own
-   * public id first, then each `child-parent:` ancestor, bounded.
+   * refused like GitHub- and Slack-started sessions), whether it is the chief of staff, and the
+   * family chain up from it — its own public id first, then each `child-parent:` ancestor, bounded.
    *
    * The caller is claimed by the session object: Durable Object RPC names no caller, so this trusts
    * the id exactly as it trusts any push, and what it can choose is bounded by the directory's own
-   * resolution (its own project, an ancestor's, or GEN). It is a read: nothing here is written.
+   * resolution. `chief` is `owner`'s own record (`CHIEF_KEY`), read once here; it is not a local
+   * flag and cannot be selected by tool input. It is a read: nothing here is written.
    */
-  async issuesOrigin(caller: string): Promise<{ canRead: boolean; ancestors: string[] }> {
+  async issuesOrigin(
+    caller: string,
+  ): Promise<{ canRead: boolean; ancestors: string[]; chief: boolean }> {
     this.ownerOnly();
 
     const id = parsePublicId(caller);
 
-    if (id === undefined) return { canRead: false, ancestors: [] };
+    if (id === undefined) return { canRead: false, ancestors: [], chief: false };
 
     const ancestors: string[] = [id];
     let current: string = id;
@@ -20064,7 +20087,7 @@ export class Agent extends DurableObject<Env> {
 
     // A bounded walk that did not reach a parentless id cannot name a trustworthy root: refuse,
     // even if the last id happens to have an otherwise usable record.
-    if (!reachedRoot) return { canRead: false, ancestors };
+    if (!reachedRoot) return { canRead: false, ancestors, chief: false };
 
     // The root's origin, from `owner`'s own records. Automatic reviews are refused entirely (reads
     // included), just like GitHub- and Slack-started sessions; web sessions and automation runs are
@@ -20085,7 +20108,7 @@ export class Agent extends DurableObject<Env> {
       canRead = recorded?.kind === "automation";
     }
 
-    return { canRead, ancestors };
+    return { canRead, ancestors, chief: await this.chiefFor(id) };
   }
 
   /**
@@ -20183,40 +20206,35 @@ export class Agent extends DurableObject<Env> {
    *
    * `undefined` (or `canRead: false`) is the tool's refusal, made before any tracker call.
    */
-  private async issuesActor(conversationId: ConversationId): Promise<
-    | {
-        readonly id: string;
-        readonly ancestors: string[];
-        readonly canRead: boolean;
-      }
-    | undefined
-  > {
+  private async issuesActor(conversationId: ConversationId): Promise<IssuesActor | undefined> {
     if (this.role === "session") {
-      const adopted = this.adopted;
+      if (this.adopted === undefined) return undefined;
 
-      if (adopted === undefined) return undefined;
-
+      // The id is the object's own stored identity, never tool input. `callerName()` is the same
+      // adoption record the rest of the object uses and is what `owner`'s record is compared with.
+      const own = this.callerName();
       const cached = this.issuesActorCache;
 
-      // Only a positive answer is cached, for the object's life (there is no expiry): a refusal is
-      // re-asked on the next tool call, so a late automation origin record cannot lock a run out
-      // until eviction. The automation-runs pull request is what starts writing such records.
-      if (cached !== undefined && cached.for === adopted.publicId && cached.actor.canRead)
+      // Only a positive, non-chief answer is cached, for the object's life (there is no expiry).
+      // A refusal is re-asked on the next call; a chief answer is always re-asked so `CHIEF_KEY`
+      // moving to a new chief can never leave cross-project rights with the old one.
+      if (cached !== undefined && cached.for === own && cached.actor.canRead && !cached.actor.chief)
         return cached.actor;
 
       const origin = await this.env.AGENT.getByName("owner")
-        .issuesOrigin(adopted.publicId)
+        .issuesOrigin(this.callerName())
         .catch(() => undefined);
 
       if (origin === undefined) return undefined;
 
-      const actor = {
-        id: adopted.publicId,
-        ancestors: origin.ancestors.filter((id) => id !== adopted.publicId),
+      const actor: IssuesActor = {
+        id: own,
+        ancestors: origin.ancestors.filter((id) => id !== own),
         canRead: origin.canRead,
+        chief: origin.chief,
       };
 
-      if (actor.canRead) this.issuesActorCache = { for: adopted.publicId, actor };
+      if (actor.canRead && !actor.chief) this.issuesActorCache = { for: own, actor };
 
       return actor;
     }
@@ -20230,6 +20248,7 @@ export class Agent extends DurableObject<Env> {
       id,
       ancestors: ids.slice(1),
       canRead: await this.trackerMayRead(conversationId).catch(() => false),
+      chief: await this.chiefFor(id),
     };
   }
 
@@ -20296,25 +20315,71 @@ export class Agent extends DurableObject<Env> {
         return { linked: false, reason: ISSUES_READ_ONLY_REFUSAL };
 
       const directory = this.env.PROJECTS.getByName(DIRECTORY);
+      let objectName: string;
 
-      const access = await directory.issuesAccess({
-        actor: actor.id,
-        ancestors: [...actor.ancestors],
-        write: true,
-      });
+      if (actor.chief) {
+        // The chief may link an issue in any project; the switch still gates the tracker. Do not
+        // call `issuesAccess`, so this link claims no member row and does not move the chief's
+        // default project.
+        if (!(await directory.settings()).enabled) return { linked: false, reason: ISSUES_OFF };
 
-      if (!access.enabled) return { linked: false, reason: ISSUES_OFF };
+        try {
+          objectName = (await this.namedIssuesTarget(parts.code)).objectName;
+        } catch (cause) {
+          const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
 
-      if (access.code !== parts.code)
-        return {
-          linked: false,
-          reason: `\`${parts.code}\` is not this session's project; writes go to \`${access.code}\``,
-        };
+          return {
+            linked: false,
+            reason:
+              reason.startsWith("Project `") || reason.includes(" is archived")
+                ? reason
+                : ISSUES_UNAVAILABLE,
+          };
+        }
+      } else {
+        let target: IssuesWriteTarget;
 
-      if (!isProjectObjectName(access.objectName))
-        return { linked: false, reason: ISSUES_UNAVAILABLE };
+        try {
+          target = await this.namedIssuesTarget(parts.code);
+        } catch (cause) {
+          const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
 
-      const object = this.env.PROJECTS.getByName(access.objectName);
+          return {
+            linked: false,
+            reason:
+              reason.startsWith("Project `") || reason.includes(" is archived")
+                ? reason
+                : ISSUES_UNAVAILABLE,
+          };
+        }
+
+        // Read the session's project without joining it first: a refusal must not claim a member
+        // row for a project the link cannot use.
+        const access = await directory.issuesAccess({
+          actor: actor.id,
+          ancestors: [...actor.ancestors],
+          write: false,
+        });
+
+        if (!access.enabled) return { linked: false, reason: ISSUES_OFF };
+
+        if (access.code !== target.code)
+          return { linked: false, reason: issuesOtherProjectRefusal(access.code) };
+
+        const joined = await directory.issuesAccess({
+          actor: actor.id,
+          ancestors: [...actor.ancestors],
+          write: true,
+        });
+
+        if (!joined.enabled) return { linked: false, reason: ISSUES_OFF };
+
+        objectName = target.objectName;
+      }
+
+      if (!isProjectObjectName(objectName)) return { linked: false, reason: ISSUES_UNAVAILABLE };
+
+      const object = this.env.PROJECTS.getByName(objectName);
       const missing = `Issue \`${parts.code}-${parts.number}\` was not found in this project.`;
 
       try {
@@ -20346,6 +20411,53 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Resolve a project code a chief names, including an old code after a rename. The directory's
+   * `resolve` is the authority; an unknown code is a sentence the model can act on. The
+   * directory's own list says whether the target is archived — a named write may not use one. An
+   * archived GEN does not block a write to another project, so that one directory error is
+   * re-thrown only when GEN itself is the target.
+   */
+  private async namedIssuesTarget(code: string): Promise<IssuesWriteTarget> {
+    const directory = this.env.PROJECTS.getByName(DIRECTORY);
+    let resolved: Awaited<ReturnType<Projects["resolve"]>>;
+
+    try {
+      resolved = await directory.resolve({ code });
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "";
+
+      if (message.startsWith("Project `") && message.endsWith("was not found"))
+        throw new Error(`${message}.`);
+
+      throw new Error(ISSUES_UNAVAILABLE);
+    }
+
+    if (!isProjectObjectName(resolved.objectName)) throw new Error(ISSUES_UNAVAILABLE);
+
+    try {
+      const listed = await directory.listProjects({ includeArchived: true });
+      const row = listed.projects.find((project) => project.code === resolved.code);
+
+      if (row === undefined) throw new Error(ISSUES_UNAVAILABLE);
+
+      if (row.archivedAt !== null)
+        throw new Error(
+          `Project \`${resolved.code}\` is archived; unarchive it in Settings before writing to it.`,
+        );
+    } catch (cause) {
+      if (cause instanceof Error && cause.message.includes("The general project is archived")) {
+        if (resolved.code === "GEN") throw cause;
+
+        // GEN being archived does not close another project's tracker.
+      } else {
+        throw cause;
+      }
+    }
+
+    return { code: resolved.code, objectName: resolved.objectName };
+  }
+
+  /**
    * One `issues` tool call, against the real tracker objects. The order is the access rule: the
    * session gate and the read-only veto come first (no tracker call when either refuses), then one
    * directory call answers the switch and the session's project together. A write announces its
@@ -20368,9 +20480,6 @@ export class Agent extends DurableObject<Env> {
 
     if (write && (await this.isReadOnly(conversationId))) throw new Error(ISSUES_READ_ONLY_REFUSAL);
 
-    if (write && input.project !== undefined)
-      throw new Error("Writes always go to your own project; `project` is only for reads.");
-
     // One owner read per tool call, after every refusal that does not need it. The same list masks
     // the text this call sends and every string in the answer it returns; a per-field read would be
     // several owner calls for one write.
@@ -20381,30 +20490,43 @@ export class Agent extends DurableObject<Env> {
 
     const directory = this.env.PROJECTS.getByName(DIRECTORY);
     const now = Date.now();
-    let access: IssuesAccessAnswer;
 
-    try {
-      access = await directory.issuesAccess({
-        actor: actor.id,
-        ancestors: [...actor.ancestors],
-        write,
-      });
-    } catch (cause) {
-      console.warn("issues_access_failed", exceptionDetails(cause).message);
+    const accessFor = async (
+      join: boolean,
+    ): Promise<{ readonly enabled: true; readonly code: string; readonly objectName: string }> => {
+      try {
+        const answer = await directory.issuesAccess({
+          actor: actor.id,
+          ancestors: [...actor.ancestors],
+          write: join,
+        });
 
-      // The one access refusal the model can act on: GEN is archived, so say how to fix it rather
-      // than claiming the tracker is down.
-      if (cause instanceof Error && cause.message.includes("The general project is archived"))
-        throw new Error(cause.message);
+        if (!answer.enabled) throw new Error(ISSUES_OFF);
 
-      throw new Error(ISSUES_UNAVAILABLE);
-    }
+        return { enabled: true, code: answer.code, objectName: answer.objectName };
+      } catch (cause) {
+        if (cause instanceof Error && cause.message === ISSUES_OFF) throw cause;
 
-    if (!access.enabled) throw new Error(ISSUES_OFF);
+        console.warn("issues_access_failed", exceptionDetails(cause).message);
 
-    const code = access.code;
+        // The one access refusal the model can act on: GEN is archived, so say how to fix it rather
+        // than claiming the tracker is down.
+        if (cause instanceof Error && cause.message.includes("The general project is archived"))
+          throw new Error(cause.message);
+
+        throw new Error(ISSUES_UNAVAILABLE);
+      }
+    };
+
+    // A chief naming a project needs only the switch here; the named target supplies the project.
+    // Every other write first asks for its own project, and a non-chief's named write compares the
+    // target with it before any member row or tracker write happens.
+    const namedWrite = write && input.project !== undefined;
+    const access = namedWrite && actor.chief ? undefined : await accessFor(write && !namedWrite);
 
     if (input.action === "projects") {
+      if (access === undefined) throw new Error(ISSUES_UNAVAILABLE);
+
       const answer = await directory.listProjects({ includeArchived: false });
 
       const projects = answer.projects.slice(0, 50).map((project) => ({
@@ -20417,13 +20539,47 @@ export class Agent extends DurableObject<Env> {
       return finish({ projects, truncated: answer.projects.length > projects.length });
     }
 
-    if (!isProjectObjectName(access.objectName)) throw new Error(ISSUES_UNAVAILABLE);
+    let writeTarget: IssuesWriteTarget | undefined;
 
-    const object = this.env.PROJECTS.getByName(access.objectName);
+    if (write) {
+      if (namedWrite && actor.chief) {
+        // The chief may name any active project; the switch still gates the whole tracker. This
+        // path deliberately does not call `issuesAccess`, so a chief's cross-project write does not
+        // claim a member row in the target and does not change the project its next default write
+        // resolves to.
+        if (!(await directory.settings()).enabled) throw new Error(ISSUES_OFF);
+
+        writeTarget = await this.namedIssuesTarget(input.project!);
+      } else {
+        if (access === undefined) throw new Error(ISSUES_UNAVAILABLE);
+
+        if (namedWrite) {
+          const target = await this.namedIssuesTarget(input.project!);
+
+          if (target.code !== access.code) throw new Error(issuesOtherProjectRefusal(access.code));
+
+          // A named write to the session's own project is still a write: claim its member row
+          // exactly as an unnamed write does. The comparison above came first, so a refusal made
+          // no tracker write at all.
+          await accessFor(true);
+          writeTarget = target;
+        } else {
+          writeTarget = { code: access.code, objectName: access.objectName };
+        }
+      }
+    }
+
+    const code = writeTarget?.code ?? access?.code;
+    const objectName = writeTarget?.objectName ?? access?.objectName;
+
+    if (code === undefined || objectName === undefined || !isProjectObjectName(objectName))
+      throw new Error(ISSUES_UNAVAILABLE);
+
+    const object = this.env.PROJECTS.getByName(objectName);
 
     /** The project a read names, or the session's own; a write never reaches this. */
-    const readTarget = async (): Promise<{ code: string; objectName: string }> => {
-      if (input.project === undefined) return { code, objectName: access.objectName };
+    const readTarget = async (): Promise<IssuesWriteTarget> => {
+      if (input.project === undefined) return { code, objectName };
 
       const resolved = await directory.resolve({ code: input.project });
 

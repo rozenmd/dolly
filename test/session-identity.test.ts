@@ -151,6 +151,7 @@ const TRACKER_CALLS: readonly TrackerCall[] = [
   { rpc: "createEpic", caller: { at: "field", field: "author" } },
   { rpc: "updateEpic", caller: { at: "field", field: "by" } },
   // Reads and links name a project, an issue or a pull request, never a caller.
+  { rpc: "settings", caller: { at: "none" } },
   { rpc: "listProjects", caller: { at: "none" } },
   { rpc: "resolve", caller: { at: "none" } },
   { rpc: "announceProjects", caller: { at: "none" } },
