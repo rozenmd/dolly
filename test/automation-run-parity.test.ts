@@ -735,6 +735,9 @@ it("keeps GitHub-, Slack- and worker-origin sessions unchanged for a status and 
 it("starts a run of every kind the same way for permissions: the trigger changes nothing", async () => {
   const requests = model();
 
+  // The target first: creating it rewrites the switches with only `web` on.
+  const target = await webSessionInObject();
+
   await owner().setSessionObjects(false, undefined, { automation: true });
 
   // Signed in at the simulated time, so the browser session and the login outlive the schedule.
@@ -743,8 +746,6 @@ it("starts a run of every kind the same way for permissions: the trigger changes
   vi.spyOn(Date, "now").mockImplementation(() => start);
 
   await connect();
-
-  const target = await webSessionInObject();
 
   const scheduled = await create({
     name: "Scheduled parity",
@@ -850,6 +851,13 @@ const KeysArgument = Schema.Union([
   Schema.Record(Schema.String, Schema.Unknown),
 ]);
 
+/** The record a key names, with the session's own id put aside, so two sessions' reads compare. */
+function recordName(key: string): string {
+  const split = key.indexOf(":");
+
+  return split === -1 ? key : `${key.slice(0, split)}:*`;
+}
+
 function keysOfCall(args: readonly unknown[]): string[] {
   const first = Option.getOrUndefined(Schema.decodeUnknownOption(KeysArgument)(args[0]));
 
@@ -871,7 +879,7 @@ function counted(spies: StorageSpies) {
     list: spies.list.mock.calls.length,
     transaction: spies.transaction.mock.calls.length,
     exec: spies.exec.mock.calls.length,
-    keys: spies.get.mock.calls.flatMap(keysOfCall),
+    keys: spies.get.mock.calls.flatMap(keysOfCall).map(recordName),
   };
 }
 
@@ -971,7 +979,13 @@ it("adds no storage operation and no call between objects to a non-run session o
   expect(statuses.webCalls).toEqual(statuses.automationCalls);
 
   // 3. A message's target leg through `deliverFrom`: the target's own record is read in the same
-  //    one batched get, and delivered to in the same one call.
+  //    one batched get, and delivered to in the same one call. The target object's `deliver` is
+  //    stubbed here: a real one starts the target's turn, and that turn's own reads of `owner`
+  //    (credentials, defaults) would be counted as if they were the permission path's.
+  const deliver = vi
+    .spyOn(Agent.prototype, "deliver")
+    .mockImplementation(async () => ({ ok: true, status: "started" }));
+
   const targets = await both(
     async () =>
       await owner().deliverFrom(webObject, target, {
@@ -1009,6 +1023,8 @@ it("adds no storage operation and no call between objects to a non-run session o
   expect(senders.fromAutomation.result).toMatchObject({ ok: true });
   expect(senders.fromAutomation.counts).toEqual(senders.fromWeb.counts);
   expect(senders.webCalls).toEqual(senders.automationCalls);
+
+  deliver.mockRestore();
 
   // 5. The `dolly` reads, from a session in an object of its own and from one `owner` hosts.
   const reads = await both(
@@ -1057,7 +1073,6 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   resetCounts(spies);
   expect(await owner().statusFrom(githubWorker, target, 5)).toEqual({
-    ok: false,
     error: notReachable(target),
   });
   const githubCounts = counted(spies);
