@@ -130,6 +130,40 @@ export type HandoffDeps = {
   comment: (review: Review, body: string) => Effect.Effect<void, OperationError>;
 };
 
+/**
+ * Whether the PR already says, or now says, that the session that opened it can't take review
+ * findings: the one comment both a session this object hosts and a session in its own object get
+ * (`unavailableComment`). The PR read the handoff already made is reused when it has one; the
+ * marker on the PR catches a post whose answer was lost, so a retried task does not repeat it.
+ * Failing to post returns false, which leaves the announcement unrecorded for the next review.
+ */
+const unavailablePosted = (handoff: HandoffDeps, review: Review, known?: PullReviewContext) =>
+  Effect.gen(function* () {
+    const pull =
+      known ??
+      (yield* handoff
+        .pull(review)
+        .pipe(Effect.catchTag("OperationError", () => Effect.succeed(undefined))));
+
+    if (
+      pull?.discussion.some(
+        (comment) => comment.author === pull.self && comment.body.includes(UNAVAILABLE_MARKER),
+      )
+    )
+      return true;
+
+    return yield* handoff.comment(review, unavailableComment()).pipe(
+      Effect.as(true),
+      Effect.catchTag("OperationError", (error) =>
+        Effect.logError({
+          event: "github_review_handoff_unavailable_comment_failed",
+          error: exceptionDetails(error),
+          details: error.details,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+  });
+
 export function githubDelivery({
   reply,
   finished,
@@ -454,28 +488,7 @@ export function githubDelivery({
               !recorded?.unavailableAnnounced &&
               planHandoff(recorded, review.sha, verdict).kind === "fix"
             ) {
-              const seen = yield* handoff.pull(review).pipe(
-                Effect.map((context) =>
-                  context.discussion.some(
-                    (comment) =>
-                      comment.author === context.self && comment.body.includes(UNAVAILABLE_MARKER),
-                  ),
-                ),
-                Effect.catchTag("OperationError", () => Effect.succeed(false)),
-              );
-
-              const posted =
-                seen ||
-                (yield* handoff.comment(review, unavailableComment()).pipe(
-                  Effect.as(true),
-                  Effect.catchTag("OperationError", (error) =>
-                    Effect.logError({
-                      event: "github_review_handoff_unavailable_comment_failed",
-                      error: exceptionDetails(error),
-                      details: error.details,
-                    }).pipe(Effect.as(false)),
-                  ),
-                ));
+              const posted = yield* unavailablePosted(handoff, review);
 
               if (posted)
                 yield* attempt("github.handoff.unavailable", () =>
@@ -591,12 +604,41 @@ export function githubDelivery({
               if (!sent.ok) {
                 const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
 
-                // A refusal no retry can change (a read-only session and automation): give the task
-                // up now rather than five times, and without recording a round for it.
-                if (sent.permanent === true)
+                // A refusal no retry can change (a read-only or archived session and automation):
+                // give the task up now rather than five times, and without recording a round for it.
+                //
+                // It is also the one thing `owner`'s own records cannot say about a session in its
+                // own object, and the same state for which a session hosted here is `unavailable`
+                // before any delivery. Tell the PR once, in the same words the local case uses and
+                // on the same record, then stop: the loop is over for a reason a human should see.
+                if (sent.permanent === true) {
+                  // `pull` is the read the hand-off already made before it sent the message. A
+                  // pull request's hand-offs run one after another (each review task waits for
+                  // the previous one), so no other review could have changed the discussion
+                  // between that read and this comment.
+                  if (
+                    !recorded?.unavailableAnnounced &&
+                    message.plan.kind === "fix" &&
+                    (yield* unavailablePosted(handoff, review, pull))
+                  )
+                    yield* attempt("github.handoff.remote.unavailable.record", () =>
+                      runtime.commit(async (tx) => {
+                        const state = await tx.doc(ReviewHandoffs);
+
+                        state.pulls[key] = {
+                          ...state.pulls[key],
+                          rounds: state.pulls[key]?.rounds ?? 0,
+                          unavailableAnnounced: true,
+                        };
+
+                        return undefined;
+                      }, context),
+                    );
+
                   return yield* attempt("github.handoff.remote.unavailable", () =>
                     runtime.commit(() => done, context),
                   );
+                }
 
                 yield* Effect.logWarning({
                   event: "github_review_handoff_remote_failed",

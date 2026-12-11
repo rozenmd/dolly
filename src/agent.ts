@@ -2368,14 +2368,22 @@ export class Agent extends DurableObject<Env> {
         parent: async (publicId) => {
           const parent = await this.ctx.storage.get<string>(remoteParentKey(publicId));
 
-          // A session object in this programme can spawn, so its parent may itself be hosted: a
-          // public id here names no conversation this object can ask, and the rung is skipped (the
-          // watch goes to the owner, which is the same message one rung later). A decimal parent is
-          // still one of this object's conversations.
-          if (parent === undefined || !isLocalConversationId(parent)) return undefined;
+          // A decimal `child-parent:` is a conversation here, which is what every spawn for a
+          // parent `owner` hosts writes: the rung it always was, and no extra read for it.
+          if (parent === undefined) return undefined;
 
-          // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
-          return Number(parent) as ConversationId;
+          if (isLocalConversationId(parent)) {
+            // SAFETY: the guard proves `parent` is a decimal id, the type Pi's conversation ids are.
+            return { kind: "local" as const, id: Number(parent) as ConversationId };
+          }
+
+          // A session object in this programme can spawn, so the parent it recorded is the public
+          // id of a session in an object of its own: the same `home:` check `remoteParentStub`
+          // makes, from `owner`'s own record. Without a match the rung is skipped, exactly as it
+          // is for a missing local parent.
+          const id = await this.remoteParentName(parent);
+
+          return id === undefined ? undefined : { kind: "remote" as const, publicId: id };
         },
         available: async (publicId) => {
           const stub = await this.homeStub(publicId);
@@ -4274,15 +4282,26 @@ export class Agent extends DurableObject<Env> {
    * its home — the record the spawn that created the parent wrote — so one key read settles it.
    */
   private async remoteParentStub(parent: string): Promise<DurableObjectStub<Agent> | undefined> {
-    // A decimal value is a conversation in this object, and anything that is not a public id names
-    // no session object at all (session-id.ts), so neither costs the home read.
+    // A decimal value is a conversation in this object, so it names no session object here.
+    const id = await this.remoteParentName(parent);
+
+    return id === undefined ? undefined : this.env.AGENT.getByName(sessionObjectName(id));
+  }
+
+  /**
+   * The session object a recorded parent names, when `owner` recorded that object as its home:
+   * a value that is not a public id names no object (session-id.ts), and a `home:` record naming
+   * any other object is not that session's. One key read, for both the draft watch's parent rung
+   * and `remoteParentStub`.
+   */
+  private async remoteParentName(parent: string): Promise<PublicSessionId | undefined> {
     const id = parsePublicId(parent);
 
     if (id === undefined) return undefined;
 
     const home = await this.ctx.storage.get<string>(homeKey(id));
 
-    return home === sessionObjectName(id) ? this.env.AGENT.getByName(home) : undefined;
+    return home === sessionObjectName(id) ? id : undefined;
   }
 
   /**
@@ -7863,6 +7882,50 @@ export class Agent extends DurableObject<Env> {
    * a pull request the session opened, the only one that can be `pr_ready`, and it shows even
    * before the push naming it lands.
    */
+  /**
+   * Whether a session in its own object may change the draft state of a pull request it did not
+   * open. `owner`'s own records must say the caller is that pull request's opener, or the session
+   * that spawned the opener: exactly one hop up, which with the chief — hosted here, never in an
+   * object of its own — and the opener is the whole set `draftAuthorityRefusal` grants a session
+   * this object hosts. Nothing wider: not a grandparent, a sibling or a stranger.
+   *
+   * Asked only when the caller's object has no `pr-owner:` record to decide locally, so an opener
+   * and every session `owner` hosts pay nothing for it. RPC carries no caller identity, so the
+   * call is unauthenticated by construction: its safety rests on every call site passing the
+   * asking object's own adopted public id (`this.adopted?.publicId`), which the identity inventory
+   * and its static check enforce. `repository` and `number` are looked up and never trusted. Fails
+   * closed: an id that is not a public id, no claim, a claim naming a conversation here, a
+   * different parent, or a `home:` record that does not name the caller's own object all answer
+   * false, which is today's `not_pull_owner`.
+   */
+  async ownerPullAuthority(publicId: string, repository: string, number: number): Promise<boolean> {
+    this.ownerOnly();
+
+    const id = parsePublicId(publicId);
+
+    if (id === undefined) return false;
+
+    this.rows.count("ownerServices.pullAuthority");
+
+    const claimed = await this.ctx.storage.get<unknown>(pullOwnerKey(repository, number));
+    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(claimed));
+
+    // A conversation-id opener is a session this object hosts, and its parent is hosted here too
+    // (or absent): no session in an object of its own can be it or one hop above it.
+    if (!Schema.is(Schema.String)(opener)) return false;
+
+    const recorded = await this.ctx.storage.get<unknown>([remoteParentKey(opener), homeKey(id)]);
+
+    // The caller must be a session of an object of its own that `owner` minted: a `home:` record
+    // naming exactly its object. A missing or rewritten home names no session to grant anything.
+    if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
+
+    if (canonicalSessionId(opener) === id) return true;
+
+    // Exactly one hop: the parent the spawn recorded, never a grandparent or a sibling.
+    return recorded.get(remoteParentKey(opener)) === id;
+  }
+
   async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
     this.ownerOnly();
     this.rows.count("ownerServices.rowPull");
@@ -11284,6 +11347,29 @@ export class Agent extends DurableObject<Env> {
       ...options,
       caller: id,
       parentOf: (session) => this.sessionParent(session),
+      // A session object holds no `pr-owner:` record for a pull request its child opened: only
+      // `owner` does, so the draft-state gate asks it whether this session is the opener's parent.
+      // The id is this object's own adopted identity, never tool input, and a failed call — an
+      // older `owner` with no such method included — answers today's refusal.
+      ...(this.role === "session" && {
+        authority: async (repository, number, caller) => {
+          const own = this.adopted?.publicId;
+
+          if (own === undefined || caller !== id) return false;
+
+          try {
+            return await this.env.AGENT.getByName("owner").ownerPullAuthority(
+              own,
+              repository,
+              number,
+            );
+          } catch {
+            // An older `owner` has no such method, and a failed call proves nothing: both keep
+            // today's refusal.
+            return false;
+          }
+        },
+      }),
     });
 
     if (
