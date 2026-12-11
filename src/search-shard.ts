@@ -38,16 +38,27 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  * - `rank` is this shard's own score. bm25 counts a corpus's document frequencies and average
  *   length, so two shards' scores are not comparable; merging pages across shards needs an explicit
  *   policy and must not sort by it.
+ * - A push may carry per-session METADATA — the session's repositories (primary first, then those it
+ *   attached) and a `public` flag computed over them — and a query may narrow by `repository`
+ *   (primary only) and `publicOnly`. The shard keeps one metadata row per session, newest push wins,
+ *   and applies the filters to it. These filters are a NARROWING AID, NEVER AN AUTHORISATION: the
+ *   shard stores what it was told, at the time it was told, and can prove nothing about a session
+ *   now. A caller that shows a hit still checks it against its own records, re-checks every
+ *   repository the answer echoes against the current visibility, and treats what it cannot check as
+ *   not public. `publicOnly` is the sensitive one — a wrong `true` would show private text in a
+ *   public context — so `SearchQueryAnswer.applied` says which filters an answer really applied and
+ *   {@link filtersApplied} is how a caller tells a narrowed page from an older shard's unfiltered
+ *   one, and `SearchQueryAnswer.sessions` echoes the names `publicOnly` was decided on.
  *
- * Nothing calls these methods yet: this is the object and its contract, not the feed from session
- * objects and not the `search_sessions` path in `owner`. The rule that picks which shard a session
- * pushes to is a later step and is deliberately not decided here, which is why a shard is named by
- * a pattern rather than one fixed name.
+ * The feed from session objects and the `search_sessions` path in `owner` are separate steps; this
+ * module is the object and its contract. The rule that picks which shard a session pushes to is a
+ * later step and is deliberately not decided here, which is why a shard is named by a pattern rather
+ * than one fixed name.
  *
- * VERSION SKEW. Nothing calls `push` yet, so no caller sends a gap today: the class, its binding and
- * its tables are inert until the feed arrives, and the first caller is written against this rule.
- * Around a deploy the Worker, `owner` and a shard can still run different versions for a few
- * minutes, so each direction of this change is stated:
+ * VERSION SKEW. The feed from session objects is the push's first caller (transcript-feed.ts), and
+ * it is written against the sequence rule. Around a deploy the Worker, `owner`, a session object and
+ * a shard can still run different versions for a few minutes, so each direction of this change is
+ * stated:
  *
  * - An older shard, built before the rule, stores a contiguous push exactly as this build does: the
  *   same rows and FTS entries, the same watermark, the same counters and the same
@@ -65,6 +76,21 @@ import { SEARCH_ROLES, type SearchRole } from "./transcript-index";
  *   absent from an answer — as "this snippet is withheld": a hit whose whole text could not be
  *   checked against the secrets configured now is not safe to show, so it is not shown. Nothing is
  *   built for that here; the read is dormant until the merging step wires it up.
+ * - The session METADATA and its filters are new optional fields on existing calls, so all three
+ *   skew directions are values, not refused calls:
+ *   * An older session object pushes no `repositories` and no `public`: the shard accepts the push
+ *     as it always did, stores its parts, and records no metadata (or, for a push that carries only
+ *     the older `repository` field, a one-name list from it). No metadata matches neither filter —
+ *     a session the shard was told nothing about is never claimed to be public or to be in a
+ *     repository.
+ *   * A newer session object pushes `repositories` (and `applied`-era filters) to an older shard:
+ *     an unknown field is ignored at the boundary, so the push is accepted and stored exactly as an
+ *     older one would be. Nothing is refused, and the shard's answer is the older answer.
+ *   * An older shard receives a query with `repository` and/or `publicOnly`: the same decoding
+ *     ignores them and it answers every match, with no `applied` and no `sessions`. The caller sees
+ *     `filtersApplied` false for its request and falls back to applying the filters to the hits
+ *     itself, keeping the total a floor (`partial`) — exactly today's post-merge behaviour. So a
+ *     filtered `search_sessions` answer is never more precise than the mechanism it runs on.
  */
 
 /**
@@ -100,6 +126,18 @@ export const MAX_PUSH_PARTS = 64;
  * counter and `stats().textBytes` still count UTF-8 bytes.
  */
 export const MAX_PUSH_UNITS = 64 * 1024;
+
+/**
+ * The most repository names one session's metadata may carry (`SearchPush.repositories`): its
+ * primary plus the ones it attached.
+ *
+ * A bound, not an expectation: a session works in a handful, and a push is small. It is refused
+ * above this (the whole push, naming the field) rather than silently cut, because a caller that
+ * computed `public` over the names it could not send would be sending a flag about a list the shard
+ * does not hold; a sender with more names sends `public: false` and the first
+ * MAX_SESSION_REPOSITORIES, which narrows every filter safely.
+ */
+export const MAX_SESSION_REPOSITORIES = 32;
 
 /**
  * The most JSON one answer may carry, in UTF-16 code units of its serialization: the same ceiling
@@ -194,18 +232,52 @@ export type SearchPush = {
    */
   after: number;
   /**
-   * The repository the session works in, stored with every part of this push so a query can filter
-   * by it. Absent for a session that worked in none.
+   * The session's primary repository: the one a repository filter is matched against, because that
+   * is the repository `search_sessions` matches today (its row for a session carries the primary
+   * one). Recorded in the session's metadata beside `repositories` and, as before, stored with every
+   * part of this push, so a part's own row still says where it came from. Absent for a session that
+   * worked in none.
+   *
+   * `repositories` supersedes it for the metadata when both are present (it is the whole list, and
+   * the primary must be its first name); a push carrying only this older field describes a session
+   * with one repository.
    */
   repository?: string;
   /**
-   * Whether this text may be shown as public: the least public visibility of the repositories the
-   * session's text came from, as the sender knew it. Unknown is not public, so the sender leaves
-   * this out rather than guessing.
+   * Every repository the session's text can come from, the PRIMARY one first and then each it
+   * attached: the list `public` was computed over, and the record of what a session's text belongs
+   * to (the query answer echoes it, SearchQueryAnswer.sessions, so a caller can re-check each name
+   * before it shows a hit). Absent when the sender has no metadata to report — an older sender, a
+   * session object that does not read its workspace — which is NOT the same as an empty list: a
+   * session whose metadata was never pushed matches neither a repository nor a public-only filter.
+   *
+   * At most MAX_SESSION_REPOSITORIES names, each non-empty, compared case-insensitively; a repeat is
+   * stored once. It describes the whole SESSION, not this push: the shard keeps one metadata row per
+   * session (transcript-search.ts, `app_search_session_meta`), and the newest push that carries
+   * metadata replaces it, so a name pushed now filters the parts pushed before it too.
+   *
+   * STALENESS. Nothing here is a live fact. A repository attached later reaches the shard with the
+   * next push that carries metadata — the feed signs every push with the session's current list, so
+   * that is the push which carries the text written in it — and until then the shard holds the older
+   * list. A repository made private later keeps a `public: true` pushed before it until a later
+   * metadata push says otherwise; the correction is to push the metadata again, including
+   * `public: false` (an omitted flag leaves the stored one alone). The caller's re-check of every
+   * name against the current visibility is what covers the gap in between; this list can only make
+   * the answer narrower, never prove it.
+   */
+  readonly repositories?: readonly string[];
+  /**
+   * Whether this text may be shown as public: the least public visibility of the repositories in
+   * `repositories` (its primary and each it attached), as the sender knew it. Unknown is not public,
+   * so the sender leaves this out — or sends `false` — rather than guessing, and a flag with no
+   * repository list to have been computed over is not public either (a query's `publicOnly` never
+   * matches it).
    *
    * It is a SNAPSHOT taken at push time, never a live gate: the repositories a session worked in and
    * their visibility both change after a push, and this flag keeps what the sender knew then. A
-   * caller exposing a hit to a reader must re-check the session's current visibility itself.
+   * caller exposing a hit to a reader must re-check the session's current visibility itself: a wrong
+   * `true` would show private text in a public context, and nothing in this object can prove a
+   * session is public now.
    */
   public?: boolean;
   /**
@@ -260,7 +332,16 @@ export type SearchQuery = {
   match: string;
   /** One session's parts only: a public id (session-id.ts). */
   session?: string;
-  /** Parts pushed under this repository only, compared case-insensitively. */
+  /**
+   * Only sessions whose PRIMARY repository is this one, compared case-insensitively after trimming.
+   * The primary is the row `search_sessions` filters on today; a repository a session attached does
+   * not match this filter, exactly as it does not match there (`self-query.ts`'s post-merge filter
+   * reads the session row's `repository`). Attached repositories count for `publicOnly` only.
+   *
+   * A session whose metadata was never pushed, or whose metadata lists no repositories, never
+   * matches — the filter narrows to sessions the shard was told about, and a set it does not know is
+   * not a set it can claim contains this repository.
+   */
   repository?: string;
   /** Which parts to search; every role when absent or empty (SEARCH_ROLES). */
   roles?: readonly SearchRole[];
@@ -269,11 +350,18 @@ export type SearchQuery = {
   /** Parts written at or before this epoch millisecond. */
   until?: number;
   /**
-   * Only parts whose push declared them public (`SearchPush.public`).
+   * Only sessions whose newest metadata says public (`SearchPush.public`) over a non-empty
+   * `repositories` list.
    *
    * This is a filter on a stored snapshot, NOT a visibility check: a session's repositories can
-   * become private (or public) after it pushed, and this flag still says what the sender knew.
-   * A caller that returns hits to a reader re-checks current visibility per session.
+   * become private (or public) after it pushed, and this flag still says what the sender knew. A
+   * caller that returns hits to a reader re-checks current visibility per session, against the names
+   * the answer echoes (`SearchQueryAnswer.sessions`), and never treats this filter as proof.
+   *
+   * An answer to a query that set it carries that echo, and `applied` (SearchQueryAnswer) says the
+   * filter was applied at all: a shard built before these fields ignores them and answers
+   * unfiltered, so a caller must check the echo before it believes a page is narrowed
+   * ({@link filtersApplied}).
    */
   publicOnly?: boolean;
   /** At most MAX_QUERY_HITS; a page that would pass the shard's cap comes back short. */
@@ -344,6 +432,41 @@ export type SearchHit = {
 };
 
 /**
+ * Which of a query's filters the answer actually applied.
+ *
+ * This is the answer's half of the version skew around the filters: a shard built before
+ * `repository` and `publicOnly` ignores both fields (an unknown field is ignored at the boundary)
+ * and answers every match, so a caller cannot tell a narrowed page from an unfiltered one by looking
+ * at the hits. The echo says it: a build that understands a filter names it here with the value it
+ * compared, and a build that predates it omits `applied` entirely. A caller that asked for a filter
+ * whose value is not echoed must treat the page as UNFILTERED — apply the filter itself and keep the
+ * total a floor ({@link filtersApplied}).
+ */
+export type SearchAppliedFilters = {
+  /** The repository the page was narrowed to, trimmed and lower-cased as it was compared. */
+  repository?: string;
+  /** The page was narrowed to sessions whose newest metadata declares them public. */
+  publicOnly?: true;
+};
+
+/**
+ * What the shard holds for one session, echoed with a public-only page so the caller can re-check it.
+ *
+ * The names are the `repositories` list of the session's newest metadata push — the whole list
+ * `public` was computed over, at most MAX_SESSION_REPOSITORIES. They are a SNAPSHOT, and one taken
+ * when that push happened: a repository attached after it is not here, and one listed here may have
+ * become private since. So the caller's job is to ask what each name's visibility is NOW and to
+ * treat a name it cannot check — or a session with no entry at all — as not public.
+ */
+export type SearchSessionMeta = {
+  /**
+   * The session's repositories from its newest metadata push: primary first, then those it attached.
+   * Never empty in an entry (a list that was empty is stored as unknown and matches nothing).
+   */
+  repositories: readonly string[];
+};
+
+/**
  * One ranked page. `total` counts every match the filters leave, not just this page, so a caller can
  * tell whether another page exists — but `total` can be larger than any page can reach: matching is
  * capped at MAX_QUERY_HITS (limit + offset), so beyond that depth there is no next page.
@@ -363,11 +486,77 @@ export type SearchQueryAnswer = {
    */
   quoted?: true;
   /**
+   * Which filters this answer applied (`SearchQuery`'s `repository` and `publicOnly`). Present only
+   * on a build that understands them, and only for a filter it was asked for: an older build omits
+   * the field, and a query that asked for no filter gets no echo. Absent therefore means "this page
+   * is not narrowed, or the shard cannot say that it is" — never "narrowed by nothing".
+   */
+  applied?: SearchAppliedFilters;
+  /**
+   * For a page a `publicOnly` query narrowed: the repositories the shard holds for each session its
+   * hits belong to, so the caller can re-check every name against GitHub's CURRENT visibility before
+   * it shows a hit (SearchSessionMeta). Keyed by the hit's `session`; every session named in `hits`
+   * has an entry when this build answers. Absent for a query that did not ask for `publicOnly`, and
+   * on a build that predates these fields.
+   *
+   * It is an echo of a pushed snapshot, NOT a proof: a name attached after the push is missing, and
+   * a name made private since still appears. A caller that cannot check every name — no entry for
+   * the session, `unknown` for a name, no answer from GitHub — treats the hit as not public. The
+   * field is inside MAX_QUERY_ANSWER_CHARS like everything else, and a page that could not fit it
+   * loses its lowest-ranked hits and sets `partial`.
+   */
+  sessions?: Readonly<Record<string, SearchSessionMeta>>;
+  /**
    * The index could not run the expression at all, not even with every word quoted: a clean error
    * answer, with no hits, rather than a failed call. Absent on success.
    */
   error?: string;
 };
+
+/**
+ * The repository a query filters on, as the shard compares it: case-insensitive, so trimmed and
+ * lower-cased (GitHub names are case-insensitive). Undefined when the query names none.
+ */
+export function comparedRepository(repository: string | undefined): string | undefined {
+  const trimmed = repository?.trim().toLowerCase();
+
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * Whether `answer` proves it applied every filter `query` asked for.
+ *
+ * The one direction of version skew a caller has to handle itself: a shard built before `repository`
+ * and `publicOnly` ignores those fields and answers every match — unfiltered hits, and a `total`
+ * that counts them. Such an answer has no `applied` echo, so this is false for a filtered query and
+ * a caller must fall back to today's behaviour: apply the filter to the hits itself, and keep the
+ * total a floor (with `partial`, as `search_sessions` does for its post-merge filters).
+ *
+ * True when the query asked for no filter (nothing to prove), and true only when every filter it
+ * asked for is echoed with the value compared. A `publicOnly: false` asks for no filter. A
+ * repository value that differs in case is the same filter, as the shard compares it that way.
+ *
+ * Even a narrowed answer is no authorisation: the caller still checks every hit against its own
+ * records and re-checks each of the echoed repositories against the current visibility before it
+ * shows a hit (SearchQueryAnswer.sessions).
+ */
+export function filtersApplied(
+  query: Pick<SearchQuery, "repository" | "publicOnly">,
+  answer: Pick<SearchQueryAnswer, "applied">,
+): boolean {
+  const wanted = comparedRepository(query.repository);
+  const applied = answer.applied;
+
+  if (wanted !== undefined || query.publicOnly === true) {
+    if (applied === undefined) return false;
+
+    if (wanted !== undefined && applied.repository !== wanted) return false;
+
+    if (query.publicOnly === true && applied.publicOnly !== true) return false;
+  }
+
+  return true;
+}
 
 /**
  * A read of whole parts: one session, and the exact sequences to fetch.
@@ -489,6 +678,14 @@ export const SearchPushInput = Schema.Struct({
   session: Schema.String,
   after: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   repository: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+  // The names are trimmed and de-duplicated by the shard (a repeat spends the bound for nothing);
+  // an empty name is a caller's mistake, and a list over the bound is refused rather than cut
+  // (MAX_SESSION_REPOSITORIES).
+  repositories: Schema.optional(
+    Schema.Array(Schema.String.check(Schema.isMinLength(1))).check(
+      Schema.isMaxLength(MAX_SESSION_REPOSITORIES),
+    ),
+  ),
   public: Schema.optional(Schema.Boolean),
   parts: Schema.Array(
     Schema.Struct({
@@ -558,6 +755,21 @@ export const SearchQueryAnswerSchema = Schema.Struct({
   total: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   partial: Schema.optional(Schema.Literal(true)),
   quoted: Schema.optional(Schema.Literal(true)),
+  // The filters this answer applied. Optional, and absent from an older build: a caller asks
+  // `filtersApplied` rather than reading it directly.
+  applied: Schema.optional(
+    Schema.Struct({
+      repository: Schema.optional(Schema.String),
+      publicOnly: Schema.optional(Schema.Literal(true)),
+    }),
+  ),
+  // The repositories each returned session's newest metadata push named, for a public-only page.
+  sessions: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({ repositories: Schema.Array(Schema.String.check(Schema.isMinLength(1))) }),
+    ),
+  ),
   error: Schema.optional(Schema.String),
 });
 
