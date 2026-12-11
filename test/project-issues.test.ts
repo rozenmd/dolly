@@ -1142,6 +1142,7 @@ it("hides an archived project from the list and unarchives it back", async () =>
 
   expect(restored.project.archivedAt).toBeNull();
   await expect(directory().listProjects()).resolves.toEqual({
+    enabled: false,
     projects: [restored.project],
     enabled: false,
   });
@@ -1534,6 +1535,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
   // The directory upgrades on its first call from this code: the new column and table appear, the
   // version 1 answer replays with the meaning `objectName` had then, and the new calls work.
   await expect(directory().listProjects()).resolves.toEqual({
+    enabled: false,
     projects: [
       {
         code: "ACME",
