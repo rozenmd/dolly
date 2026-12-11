@@ -105,7 +105,7 @@ export type SessionFacts = {
    * and from an object that predates the field (or of an `owner` that drops it): the waiter's own
    * re-check then completes the wait, a nap later.
    */
-  waiters?: readonly string[];
+  waiters?: readonly { id: string; token: string }[];
   /**
    * What its object's build had already seen when it pushed: its max(`attentionSeenAt`,
    * `promptedAt`) (session-list.ts), one number in the value `save` writes, so the push costs no

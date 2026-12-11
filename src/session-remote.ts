@@ -264,7 +264,10 @@ export function readStatusAnswer(answer: RemoteStatus): RemoteStatus | undefined
  * rather than a crash.
  */
 const StatusFromAnswerSchema = Schema.Union([
-  Schema.Struct({ status: RemoteStatusSchema }),
+  // `registered` rides on the answer a registration gets (`waitFrom`): whether the target's own
+  // object took the waiter. Absent from a build that predates it and ignored everywhere the answer
+  // is a plain status read, where the wait's own re-check covers an unregistered waiter either way.
+  Schema.Struct({ status: RemoteStatusSchema, registered: Schema.optional(Schema.Boolean) }),
   Schema.Struct({ error: Schema.String }),
 ]);
 

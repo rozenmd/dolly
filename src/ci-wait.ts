@@ -230,6 +230,13 @@ type SessionWaitInput = {
   deadlineAt: number;
   /** A watched remote child stopped running before the deadline (written by the facts push). */
   woke?: RemoteWake;
+  /**
+   * The registration of the homed targets this wait wrote in their own objects (`target.homed`): a
+   * stop carries it back, and only the wait holding the same token may be completed by that stop.
+   * A wait re-armed since has a token of its own, so a stop delayed past it wakes nothing — the
+   * target's own naps decide instead. Absent on a wait that watches no homed target.
+   */
+  homedToken?: string;
 };
 
 /**
@@ -285,9 +292,11 @@ export type SessionWatch = {
     claim(
       caller: ConversationId,
       id: string,
-      deadlineAt: number,
+      registration: { deadlineAt: number; token: string },
       options?: { stateOnly?: boolean },
-    ): Promise<{ homed: string; status: RemoteStatus } | { error: string } | undefined>;
+    ): Promise<
+      { homed: string; status: RemoteStatus; registered: boolean } | { error: string } | undefined
+    >;
     status(
       caller: ConversationId,
       publicId: string,
@@ -352,6 +361,8 @@ type SessionCurrentWait = {
   createdAt: number;
   deadlineAt: number;
   nextPollAt: number;
+  /** The registration the wait wrote for its homed targets: see SessionWaitInput.homedToken. */
+  homedToken?: string;
 };
 
 const isCiWait = (wait: CurrentWait): wait is CiCurrentWait => wait.target.kind !== "session_turn";
@@ -2409,6 +2420,7 @@ export class CiWaiter {
         createdAt: input.createdAt,
         deadlineAt: input.deadlineAt,
         nextPollAt: input.deadlineAt,
+        ...(current.homedToken !== undefined && { homedToken: current.homedToken }),
       };
 
       const index = await tx.doc(CiWaitIndex);
@@ -2441,48 +2453,49 @@ export class CiWaiter {
    * `owner` when it hosts the wait). The wait is replaced with the wake in one commit against the
    * waiter's own conversation, so a wait that already finished or was replaced is never resurrected.
    *
-   * `status` is the state the target's own object answered, read once for every waiter by `owner`;
-   * without it (an `owner` that relays no state) this object reads it itself, through the same
-   * decision the registration made. `cutoff` is the instant the stop was stored at: a wait
-   * registered after it is a later turn's, and a replay of the stop leaves it watching.
+   * `token` is the registration the stop names: only a wait holding it is woken, so a stop delayed
+   * past a re-armed wait completes nothing. The state the wake reports is read here, never relayed
+   * (`owner` carries the signal alone), so no caller's text can reach this session's transcript.
+   * `cutoff` is the instant the stop was stored at: a wait registered after it is a later turn's,
+   * and a replay of the stop leaves it watching.
    *
    * No index and no in-memory mirror is involved: the waiter is named by the target, not found by a
-   * lookup, so this costs one read of the waiter's own wait document and the commit that replaces it.
+   * lookup, so this costs one snapshot of the waiter's own wait document and the commit that
+   * replaces it.
    */
   async homedTurnEnded(input: {
     child: string;
     waiter: ConversationId;
-    status?: RemoteStatus;
-    readError?: string;
+    token: string;
     cutoff?: number;
   }): Promise<boolean> {
     const waits = await this.harness.snapshot(CiWaits, input.waiter, BACKGROUND_CONTEXT);
     const current = waits?.current;
 
-    // Nothing waits here, or this wait watches something else now: the wake is not owed.
+    // Nothing waits here, this wait watches something else now, or it is a later registration of
+    // the same watch (a re-armed wait): the wake is not owed, and no state of it is read.
     if (
       current === undefined ||
       isCiWait(current) ||
-      !(current.target.homed ?? []).includes(input.child)
+      !(current.target.homed ?? []).includes(input.child) ||
+      current.homedToken !== input.token
     )
       return false;
 
-    let status = input.status;
-    let readError = input.readError;
-
-    if (status === undefined && readError === undefined) {
-      const read = await readHomed(this.sessions?.(), input.waiter, input.child);
-
-      status = read.status;
-      readError = read.readError;
-    }
+    // The wake is a signal, and the state it reports is read here, through the same decision the
+    // registration made: `owner` relays no text of its own (agent.ts `waitedTurnEnded`), so nothing
+    // a caller says can reach this session's transcript. A read that fails is a wake that says the
+    // state is unknown.
+    const read = await readHomed(this.sessions?.(), input.waiter, input.child);
 
     const wake: Omit<RemoteWake, "child"> = {
-      ...(status !== undefined && { status }),
-      ...(readError !== undefined && { readError }),
+      ...(read.status !== undefined && { status: read.status }),
+      ...(read.readError !== undefined && { readError: read.readError }),
       at: this.now(),
     };
 
+    // One snapshot of the waiter's own wait document above, then the commit that replaces it: a
+    // wait that moved on between the two is refused by the commit's own check (`replaceWithWake`).
     const replaced = await this.replaceWithWake(
       input.waiter,
       input.child,
@@ -2571,8 +2584,15 @@ export class CiWaiter {
     const remotes: string[] = named.length ? [] : [...spawned.remote];
 
     const now = this.now();
-    const minutes = input.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES;
+
+    // The tool's own bound: a caller that reaches this entry point directly cannot register a
+    // waiter past the timeout `wait_for` allows (24 hours).
+    const minutes = Math.min(input.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES);
     const deadlineAt = now + minutes * MINUTE;
+
+    // One token for this wait's registrations in the targets' own objects: a stop carries it back,
+    // so a wake cannot complete a wait that has been re-armed since.
+    const homedToken = crypto.randomUUID();
 
     /**
      * The sessions named that run in an object of their own and this object did not spawn. Each is
@@ -2581,26 +2601,27 @@ export class CiWaiter {
      * costs no write, and an unauthorised one is refused in `task_status`'s words. The status the
      * registration answered is the read this needs: there is no second one.
      */
-    const homed: { id: string; status: RemoteStatus }[] = [];
+    const homed: { id: string; status: RemoteStatus; registered: boolean }[] = [];
 
     for (const id of named) {
       const reached = await sessions.reach(conversationId, id, context);
 
       if ("error" in reached) {
-        const claimed = await sessions.homed?.claim(conversationId, id, deadlineAt, {
-          stateOnly: true,
+        // The authorising read is the one `task_status` makes — `published` included, so a
+        // session `owner` has not confirmed publishing is refused, and nothing is written for it.
+        const claimed = await sessions.homed?.claim(conversationId, id, {
+          deadlineAt,
+          token: homedToken,
         });
 
-        // Nothing `owner`'s records place: `reach`'s refusal, which is what this id always got.
+        // Nothing `owner`'s records place: `reach`'s refusal, which is what this id always got
+        // (including a session naming itself, refused before any read).
         if (claimed === undefined) return { error: reached.error };
 
         if ("error" in claimed) return { error: claimed.error };
 
-        if (String(claimed.homed) === String(conversationId))
-          return { error: "A session can't wait for its own turn to end" };
-
         if (!homed.some((watched) => watched.id === claimed.homed))
-          homed.push({ id: claimed.homed, status: claimed.status });
+          homed.push({ id: claimed.homed, status: claimed.status, registered: claimed.registered });
 
         continue;
       }
@@ -2804,6 +2825,7 @@ export class CiWaiter {
           createdAt: now,
           deadlineAt: now + minutes * MINUTE,
           ...(immediate !== undefined && { woke: immediate }),
+          ...(homedBusy.length > 0 && { homedToken }),
         };
 
         const taskId = await tx.createTask(this.sessionTask, input_, {
@@ -2819,6 +2841,7 @@ export class CiWaiter {
           createdAt: input_.createdAt,
           deadlineAt: input_.deadlineAt,
           nextPollAt: input_.deadlineAt,
+          ...(input_.homedToken !== undefined && { homedToken: input_.homedToken }),
         };
 
         if (previous) delete (await tx.doc(CiWaitIndex)).waits[String(previous)];
