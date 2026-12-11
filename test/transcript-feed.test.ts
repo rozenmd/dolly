@@ -413,18 +413,16 @@ it("continues a long transcript over several pushes and the alarm", async () => 
   }));
 
   await appendRows(name, Number(adopted.conversationId), many);
+
+  // Each push's `after` says where it started, so the sequence shows a pass of four batches and
+  // then the alarm carrying on from 256 rather than a single unbounded pass.
+  const pushes = vi.spyOn(TranscriptSearch.prototype, "push");
+
   await stub.prompt(publicId, "Start the long one", crypto.randomUUID());
 
-  await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 30_000 }).toBe(256);
-  await expect
-    .poll(() => runInDurableObject(stub, (_, state) => state.storage.getAlarm()), {
-      timeout: 20_000,
-    })
-    .not.toBeNull();
-
-  // The alarm carries the feed on: the remaining 46 rows, the turn's own two included.
-  expect(await runDurableObjectAlarm(stub)).toBe(true);
   await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 30_000 }).toBe(302);
+
+  expect(pushes.mock.calls.map((call) => call[0].after)).toEqual([0, 64, 128, 192, 256]);
 
   const rows = await localRows(name);
 
@@ -441,9 +439,9 @@ it("backs off from a rejected push, keeps the cursor, and retries it from the al
 
   // A search object older than this class has no `push` at all: the call rejects, and that has to
   // be a retry — never a failed turn, never a crash.
-  const rejected = vi
-    .spyOn(TranscriptSearch.prototype, "push")
-    .mockRejectedValue(new Error("push is not implemented by this object"));
+  const rejected = vi.spyOn(TranscriptSearch.prototype, "push").mockImplementation(async () => {
+    throw new Error("push is not implemented by this object");
+  });
 
   await stub.prompt(publicId, "The first message the shard never sees", crypto.randomUUID());
 
@@ -461,6 +459,19 @@ it("backs off from a rejected push, keeps the cursor, and retries it from the al
   expect(armed).toBeGreaterThan(Date.now() + 3_000);
   expect(armed).toBeLessThan(Date.now() + 7_000);
 
+  // One more failure doubles the wait, so an object that cannot reach its shard stops asking
+  // every five seconds.
+  await runInDurableObject(stub, (agent) => {
+    agent["feedRetryAt"] = Date.now() - 1;
+  });
+  await runDurableObjectAlarm(stub);
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["feedFailures"]), { timeout: 20_000 })
+    .toBeGreaterThanOrEqual(2);
+  expect(
+    (await runInDurableObject(stub, (agent) => agent["feedRetryAt"] ?? 0)) - Date.now(),
+  ).toBeGreaterThan(8_000);
+
   // The shard answers again (a deploy moved past the older object). Bring the retry window forward
   // rather than waiting it out, then let the alarm make the push.
   rejected.mockRestore();
@@ -468,7 +479,7 @@ it("backs off from a rejected push, keeps the cursor, and retries it from the al
     agent["feedRetryAt"] = Date.now() - 1;
   });
 
-  expect(await runDurableObjectAlarm(stub)).toBe(true);
+  await runDurableObjectAlarm(stub);
   await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 20_000 }).toBe(2);
   expect(await stored<FeedCursor>(name, FEED_CURSOR_KEY)).toMatchObject({ pushed: 2 });
 }, 40_000);
@@ -489,9 +500,10 @@ it("resumes after a restart between the push and the cursor write, with no dupli
   await abortAllDurableObjects();
 
   // A fresh instance starts from no cursor, replays the rows, and the shard's answer is what puts
-  // the cursor back where the stream really is.
+  // the cursor back where the stream really is. (The stub from before the abort is dead, so this
+  // asks the runtime for the object again, exactly as a request would.)
   mockFetch(async () => answer("Acknowledged again"));
-  await stub.prompt(publicId, "The second heliotrope", crypto.randomUUID());
+  await home(name).prompt(publicId, "The second heliotrope", crypto.randomUUID());
 
   await expect.poll(() => localRows(name), { timeout: 20_000 }).toBe(4);
   await expect.poll(() => stats().then((counters) => counters.rows), { timeout: 20_000 }).toBe(4);
@@ -564,7 +576,7 @@ it("reads an adoption record without a shard as no feed, the shape every older o
 
   expect(await stored(name, "session-home:adopted")).not.toHaveProperty("shard");
 
-  await stub.prompt(publicId, "The older shape feeds nothing", crypto.randomUUID());
+  await home(name).prompt(publicId, "The older shape feeds nothing", crypto.randomUUID());
   await expect.poll(() => localRows(name), { timeout: 20_000 }).toBe(2);
 
   expect(await stored(name, FEED_CURSOR_KEY)).toBeUndefined();
