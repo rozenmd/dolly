@@ -19,7 +19,14 @@ import { resetAuthKeyCache } from "../src/auth-cookie";
  * tests read back too.
  */
 export async function resetStorage() {
-  const namespaces = [env.AGENT, env.AUTH, env.SEARCH, env.SANDBOX, env.CLAUDE_CODE];
+  const namespaces: DurableObjectNamespace[] = [
+    env.AGENT,
+    env.AUTH,
+    env.PROJECTS,
+    env.SEARCH,
+    env.SANDBOX,
+    env.CLAUDE_CODE,
+  ];
 
   resetAuthKeyCache();
 

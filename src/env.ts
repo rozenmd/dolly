@@ -1,5 +1,6 @@
 import type { Agent } from "./agent";
 import type { Auth } from "./auth";
+import type { Projects } from "./projects";
 import type { TranscriptSearch } from "./transcript-search";
 import type { Sandbox } from "./sandbox";
 import type { ClaudeCode } from "./claude-code";
@@ -20,6 +21,7 @@ export interface Env {
   DEV_SIGNED_IN?: string;
   AGENT: DurableObjectNamespace<Agent>;
   AUTH: DurableObjectNamespace<Auth>;
+  PROJECTS: DurableObjectNamespace<Projects>;
   SEARCH: DurableObjectNamespace<TranscriptSearch>;
   SANDBOX: DurableObjectNamespace<Sandbox>;
   CLAUDE_CODE: DurableObjectNamespace<ClaudeCode>;

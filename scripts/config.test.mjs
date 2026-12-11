@@ -55,6 +55,12 @@ test("typed Cloudflare config keeps SQLite namespaces and the sandbox image", ()
     exportName: "Auth",
   });
   assert.equal(worker.exports.Auth.storage, "sqlite");
+  assert.deepEqual(worker.env.PROJECTS, {
+    type: "durable-object",
+    worker: worker.name,
+    exportName: "Projects",
+  });
+  assert.equal(worker.exports.Projects.storage, "sqlite");
   assert.deepEqual(worker.env.SEARCH, {
     type: "durable-object",
     worker: worker.name,
@@ -115,6 +121,7 @@ test("the sandbox test adapter retains the typed config's container link and ima
     [
       ["AGENT", "Agent"],
       ["AUTH", "Auth"],
+      ["PROJECTS", "Projects"],
       ["SEARCH", "TranscriptSearch"],
       ["SANDBOX", "Sandbox"],
       ["CLAUDE_CODE", "ClaudeCode"],

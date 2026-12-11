@@ -249,6 +249,23 @@ const REMOTE_STATES: Record<RemoteStatus["state"], "running" | "done" | "error">
   idle: "done",
 };
 
+/**
+ * What a sender is told when its message went to the object hosting the target: that object owns the
+ * target's turn, so whether the message joined one already in progress is nothing this object sees.
+ */
+const REMOTE_DELIVERY_RECEIPT =
+  "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.";
+
+/**
+ * The refusal a sender is told when the object hosting the target did not take the message: one
+ * answer this build does not know, or a preflight that could not say. It names the target and no
+ * other object, so a reader learns nothing about which side refused, and no raw operation message
+ * ever stands in for a refusal.
+ */
+export function messageNotTaken(id: string) {
+  return `\`${id}\` did not take the message.`;
+}
+
 export const Children = defineDoc<{ children: Record<string, Child> }>({
   kind: "app.children",
   version: 1,
@@ -774,6 +791,28 @@ export type CoordinationDeps = {
   repository?: (name: string, context: Context) => Promise<string>;
   /** Whether a session may reach sessions outside its own family: those started from the web app. */
   reachesAll?: (id: ConversationId) => Promise<boolean>;
+  /**
+   * The session `id` names, when it is one `owner` created itself in an object of its own — a web
+   * start, recorded by `home:` and `session-origin:` and no `child-parent:` — as the canonical
+   * public id, or undefined. `send` asks it on a miss, so a sender that may reach every session can
+   * message one of them; nothing else asks it, and it is a reach for a message only (task_status,
+   * wait_for and cancel_task keep `reach`'s answer for such a session).
+   *
+   * `owner` answers from its own records alone, in one batched read, and without reading anything
+   * when this deployment has recorded no home at all. It is the one object that keeps those
+   * records: a session object answers nothing and touches no storage, because there `reachesAll`
+   * reads any adopted conversation as web-started (its conversation is `ownerless`), so an answer
+   * there would widen a spawned worker's reach to every session.
+   */
+  homedTarget?: (id: string) => Promise<string | undefined>;
+  /**
+   * Whether `id` could name a session in an object of its own on this deployment, answered from
+   * memory: `owner` has recorded a home at all, and `id` has the 16-character shape
+   * `mintObjectSessionId` is the only mint of. No storage read and no conversation read, and asked
+   * before the sender's own origin and workspace are read, so a deployment that hosts nothing pays
+   * nothing for a message that names nothing (and a target `owner` hosts pays nothing at all).
+   */
+  homedPossible?: (id: string) => boolean;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -1156,6 +1195,107 @@ export class Coordination {
     return {
       ok: false as const,
       error: `\`${id}\` is not a task this session spawned or its parent.`,
+    };
+  }
+
+  /**
+   * `send`'s last rung, after `reach` found nothing here: the session `id` names in an object of
+   * its own, when `caller` may reach every session. `owner` created such a session itself, so it
+   * has a home and an origin record and no parent, and it is no conversation here for `reach` to
+   * name; `owner` is asked for it (`homedTarget`), in one batched read of those three records.
+   *
+   * The in-memory gate comes first and the permission second, and the batched read last: a
+   * deployment with nothing homed, an id that cannot be one, and a sender that may not reach every
+   * session each cost no storage read. A session object's `reachesAll` reads its adopted
+   * conversation as web-started, which is why the answer has to come from `owner` and why its own
+   * `homedTarget` answers nothing: nothing inside a session object may widen a worker's reach.
+   */
+  private async homed(
+    caller: ConversationId,
+    id: string,
+    context: Context,
+  ): Promise<string | undefined> {
+    const homedTarget = this.deps.homedTarget;
+    const possible = this.deps.homedPossible;
+
+    if (homedTarget === undefined || possible === undefined) return undefined;
+
+    // In memory first: `owner` answers whether it has recorded a home and whether `id` has the shape
+    // of one, so a deployment that hosts nothing (or an id that cannot be homed) costs neither a
+    // storage read nor a read of the sender's own origin and workspace.
+    if (!possible(id)) return undefined;
+
+    if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)))
+      return undefined;
+
+    if (!(await this.deps.reachesAll?.(caller))) return undefined;
+
+    return await homedTarget(id);
+  }
+
+  /**
+   * Hand `input.message` to the object hosting the session `target` names, and answer the sender
+   * with the receipt. The one path to a session that lives in an object of its own: a remote child
+   * of `caller` (`relation` says so), or a session `owner` created itself that `caller` may reach.
+   *
+   * The message's request id is what the target dedupes one submission in its object by. A remote
+   * child's parent is the only session that message can come from, so the id is the delivery's own;
+   * any other sender is named in it, because a delivery id is the caller's and two sessions' tool
+   * task ids can be the same one. The `session-message:` prefix stays either way, so a chief's Slack
+   * thread still attributes the delivery to the session its header names.
+   *
+   * The answer crosses an object boundary, so the shape it is read as is checked here: a build that
+   * answers something this one does not know is refused in this object's words, rather than handed
+   * to the tool as an empty error beside a delivery that never happened. A rejected call is left to
+   * the caller, which decides whether it is a typed failure (a remote child, as before) or a
+   * refusal the sender is told (a session created by `owner`, which has no other way to report it).
+   */
+  private async deliverToObject(
+    caller: ConversationId,
+    input: { id: string; message: string; deliveryId: string },
+    target: string,
+    relation: "Your parent session" | "Session",
+  ): Promise<
+    { ok: true; deliveryId: string; status: "sent"; message: string } | { ok: false; error: string }
+  > {
+    const remote = this.deps.remote;
+
+    if (!remote)
+      return {
+        ok: false,
+        error: `\`${input.id}\` runs in its own session object, which this object cannot deliver to.`,
+      };
+
+    // The target sees who sent it by the address it can reply to: its parent's address, or that of
+    // a session allowed to address it.
+    const from = this.deps.address ? await this.deps.address(caller) : String(caller);
+
+    const delivered = await remote.deliver(target, {
+      requestId:
+        relation === "Your parent session"
+          ? `session-message:${input.deliveryId}`
+          : `session-message:from:${from}:${input.deliveryId}`,
+      content: sessionNoticeMessage({ from, relation, message: input.message }),
+    });
+
+    if (delivered.ok)
+      return {
+        ok: true,
+        deliveryId: input.deliveryId,
+        status: "sent",
+        message: REMOTE_DELIVERY_RECEIPT,
+      };
+
+    // SAFETY: a refusal is typed with `error`, but this answer crossed an object boundary: a build
+    // that answers a shape this one does not know is refused in this object's own words.
+    const answered = delivered as { error?: unknown };
+
+    return {
+      ok: false,
+      error:
+        Schema.is(Schema.String)(answered.error) && answered.error.length > 0
+          ? answered.error
+          : messageNotTaken(input.id),
     };
   }
 
@@ -1809,47 +1949,32 @@ export class Coordination {
 
     const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
 
-    if (!reached.ok) return { ok: false as const, error: reached.error };
+    // A session `owner` created itself in an object of its own (a web start) is no conversation
+    // here, so `reach` cannot name it; `owner`'s own records do, and a sender that may reach every
+    // session may message it as it would a session here. Asked only after `reach` found nothing, so
+    // a session here costs nothing more, and only for a message (`homed`).
+    if (!reached.ok) {
+      const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
 
-    // A child in its own session object: nothing of its transcript is visible here, so the message
-    // is handed to the object that hosts it. Only the parent's own documents are ever written from
-    // this side, and a delivery to a child writes none of them.
-    if (reached.remote !== undefined) {
-      const remote = this.deps.remote;
-      const target = reached.remote;
+      if (homed === undefined) return { ok: false as const, error: reached.error };
 
-      if (!remote)
-        return {
-          ok: false as const,
-          error: `\`${input.id}\` runs in its own session object, which this object cannot deliver to.`,
-        };
-
-      // The child sees who sent it by the address it can reply to: its parent's address.
-      const from = yield* attempt("parent.address", () =>
-        this.deps.address ? this.deps.address(caller) : Promise.resolve(String(caller)),
-      );
-
-      const delivered = yield* attempt("target.remote_deliver", () =>
-        remote.deliver(target, {
-          requestId: `session-message:${input.deliveryId}`,
-          content: sessionNoticeMessage({
-            from,
-            relation: "Your parent session",
-            message: input.message,
-          }),
-        }),
-      );
-
-      if (!delivered.ok) return { ok: false as const, error: delivered.error };
-
-      return {
-        ok: true as const,
-        deliveryId: input.deliveryId,
-        status: "sent" as const,
-        message:
-          "It runs in its own session object, so the message was handed to the object hosting it: whether it joined a turn already in progress isn't visible from here.",
-      };
+      // It is no child of the caller — `owner` created it itself — so the label says which session
+      // spoke rather than that a parent did. This sender has no task_status or wait_for to read a
+      // failed run, so a delivery call that fails is a refusal it is told, not a failed tool call.
+      return yield* attempt("session.homed_deliver", () =>
+        this.deliverToObject(caller, input, homed, "Session"),
+      ).pipe(Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })));
     }
+
+    // A remote child of this one: nothing of its transcript is visible here, so the message is
+    // handed to the object that hosts it. Only this object's own documents are ever written from
+    // this side, and a delivery to a remote child writes none of them. A call that fails stays a
+    // typed failure, exactly as it was: the tool records it as a failure, and the parent has
+    // task_status and the child's failure notice to find out what happened.
+    if (reached.remote !== undefined)
+      return yield* attempt("target.remote_deliver", () =>
+        this.deliverToObject(caller, input, reached.remote, "Your parent session"),
+      );
 
     const target = reached.target;
 

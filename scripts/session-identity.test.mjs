@@ -1,0 +1,247 @@
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { readFile } from "node:fs/promises";
+
+/**
+ * The caller identity of a call between Durable Objects, checked as source text.
+ *
+ * Durable Object RPC carries no caller identity: `owner` cannot see which object called it. The
+ * rule is that the value saying "which session is calling" comes from the calling object's own
+ * stored identity (`this.adopted.publicId`, `this.callerName()`), never from tool input or any
+ * value a model can choose. test/session-identity.test.ts proves it by running the real objects;
+ * this file is the cheap static complement CI's `node` suite runs on every push.
+ *
+ * What it proves, exactly: every `getByName("owner")` call in src/agent.ts belongs to one of the
+ * two lists below — a new one fails until someone says where its caller identity sits — and every
+ * call in the first list passes an expression that is the calling object's own adoption record
+ * (`this.callerName()`, `this.adopted.publicId`, `adopted.publicId` with `adopted` bound from
+ * `this.adopted` in the same member, or a local bound from one of those in the same member). It
+ * does not prove a call is safe, only that the argument is written from the object's own record.
+ *
+ * Limits, deliberately: it reads text, not types. It sees calls written as
+ * `getByName("owner").<method>(...)` or through the `owner()` stub helper in `remoteOwnerServices`
+ * (`owner().ownerMcp(...)`) — a stub held in another variable (`const owner = ...getByName("owner")`)
+ * is invisible to it, which is why `ownerPapercut`'s sites are not in either list. It reads the
+ * first argument only, so the calls that carry the caller in a field of their object argument
+ * (`childReport`, `pullOwned`, `selfQueryFor`, `sessionFacts`, `childRunFailed`,
+ * `createChildForSessionObject`) are classified here as "not this file's to read" and left to the
+ * runtime test. "The same member" is a text approximation: a member starts on a line indented two
+ * spaces that declares a method or property, so a binding hidden inside a nested block of the same
+ * member still counts. Each of those is a hole a reviewer has to look at, not a proof.
+ */
+const AGENT = new URL("../src/agent.ts", import.meta.url);
+
+/**
+ * The `owner`-side RPCs whose FIRST positional argument is the caller's identity, and what the
+ * argument is for. The method list is the one test/session-identity.test.ts's typed inventory
+ * marks `argument: 0`; a method added here must be added there too, and the runtime test is what
+ * catches a call site whose argument came from a tool input.
+ */
+const CALLER_FIRST_ARGUMENT = {
+  ownerAutomations: "the session the automations tool acts for",
+  ownerMcp: "the session whose MCP servers are being read",
+  ownerMcpRefresh: "the session whose MCP grant is being refreshed",
+  ownerRowOrigin: "the session whose sidebar row origin is being read",
+  ownerRowPull: "the session whose pull request claim is being checked",
+  ownsChild: "the claimed parent of a relayed child call",
+  recordsChild: "the session asking whether its parent's registry holds it",
+  remoteChildDeliver: "the claimed parent of a relayed delivery",
+  remoteChildStatus: "the claimed parent of a relayed status read",
+  remoteChildStop: "the claimed parent of a relayed stop",
+};
+
+/**
+ * Every other `owner` RPC a session object calls, and why this file does not read its first
+ * argument as a caller. The list is closed against the source: a method called from agent.ts that
+ * is in neither list fails the test, so a new RPC has to be classified before anything is green.
+ */
+const NOT_A_CALLER_ARGUMENT = {
+  // Account-wide answers: nothing in the call names a session.
+  ownerClaudeTransport: "no caller: the owner's Claude transport",
+  ownerCoauthor: "no caller: the owner's commit identity",
+  ownerConnected: "no caller: the account's connections",
+  ownerCredential: "no caller: the owner's credential for a provider",
+  ownerDefaults: "no caller: the owner's model defaults",
+  ownerGitHub: "no caller: the owner's GitHub App state",
+  ownerRefreshCredential: "no caller: the owner's credential for a provider",
+  ownerSecrets: "no caller: the owner's redaction secrets",
+  // Names a target, not the caller: `owner` decides whether that session may be published from
+  // the session's own records (`recordsChild`, `ownedOrigin`), never from who asked.
+  publishRemote: "names the session to publish, not the caller",
+  // The caller is a named field of the single object argument, which this scan does not read: the
+  // runtime test drives each of these with another session's id in the field it can choose.
+  childReport: "the `childPublicId` field",
+  childRunFailed: "the `childPublicId` field",
+  createChildForSessionObject: "the `parentPublicId` field",
+  pullOwned: "the `sessionPublicId` field",
+  selfQueryFor: "the `caller` field",
+  sessionFacts: "the `publicId` field",
+};
+
+/** The expressions that are a calling object's own identity outright, whatever else is in scope. */
+const OWN_IDENTITY = [
+  /^this\.callerName\(\)$/,
+  /^this\.adopted\.publicId$/,
+  /^this\.adopted\?\.publicId$/,
+];
+
+/**
+ * A name bound from `this.adopted` (`const adopted = this.adopted`): the only way
+ * `adopted.publicId` is accepted, and only where the binding and the call share a member.
+ */
+const ADOPTED_BINDING = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*this\.adopted\b/g;
+
+/** A name bound from the object's own identity (`const own = this.adopted?.publicId`). */
+const IDENTITY_BINDING =
+  /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*(this\.callerName\(\)|this\.adopted\.publicId|this\.adopted\?\.publicId)\b/g;
+
+/**
+ * Where each class member starts. A member is a line indented exactly two spaces that declares a
+ * method or property; statements inside one are indented four or more, so the last match at or
+ * before an index names the member that index falls in.
+ */
+const MEMBER =
+  /^ {2}(?:(?:private|protected|public|static|readonly|override|async)\s+)*(?:(?:get|set)\s+)?[*]?[A-Za-z_$][\w$]*(?:<[^>]*>)?\s*(?:\(|=|:)/gm;
+
+/**
+ * Every `getByName("owner").<method>(` call in `source`, with its first argument as written, and
+ * the same through the `owner()` stub helper `remoteOwnerServices` binds (`owner().ownerMcp(...)`)
+ * — the seam is where a caller id would be handed over, so leaving it out would miss the point.
+ */
+function ownerCalls(source) {
+  const calls = [];
+  const call = /(?:getByName\("owner"\)|owner\(\))\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
+
+  for (const match of source.matchAll(call)) {
+    const open = match.index + match[0].length - 1;
+
+    calls.push({ method: match[1], argument: firstArgument(source, open), index: open });
+  }
+
+  return calls;
+}
+
+/** The text of the argument that starts at `open`'s paren, up to the comma or paren closing it. */
+function firstArgument(source, open) {
+  let depth = 0;
+  let quote;
+
+  for (let index = open + 1; index < source.length; index += 1) {
+    const character = source[index];
+
+    if (quote !== undefined) {
+      if (character === "\\") index += 1;
+      else if (character === quote) quote = undefined;
+
+      continue;
+    }
+
+    if (character === '"' || character === "'" || character === "`") {
+      quote = character;
+
+      continue;
+    }
+
+    if (character === "(" || character === "[" || character === "{") depth += 1;
+    else if (character === ")" || character === "]" || character === "}") {
+      if (depth === 0) return source.slice(open + 1, index).trim();
+
+      depth -= 1;
+    } else if (character === "," && depth === 0) return source.slice(open + 1, index).trim();
+  }
+
+  throw new Error(`an unbalanced getByName("owner") call in src/agent.ts at ${open}`);
+}
+
+/** The index of the class member `index` falls in. */
+function memberOf(index, members) {
+  let member = -1;
+
+  for (const start of members) {
+    if (start > index) break;
+
+    member = start;
+  }
+
+  return member;
+}
+
+/** The members of `source`, ascending. */
+function membersOf(source) {
+  return [...source.matchAll(MEMBER)].map((match) => match.index);
+}
+
+/**
+ * Whether `name` is bound by `pattern` earlier in the same member as `index`: the object's own
+ * record has to be in scope where the call is written, not merely somewhere in the file.
+ */
+function boundInMember(source, name, index, pattern) {
+  const members = membersOf(source);
+  const member = memberOf(index, members);
+
+  for (const match of source.matchAll(pattern)) {
+    if (match[1] !== name) continue;
+
+    if (match.index >= index) continue;
+
+    if (memberOf(match.index, members) === member) return true;
+  }
+
+  return false;
+}
+
+/** Whether `argument`, written at `index`, is the calling object's own record and nothing else. */
+function ownIdentity(source, argument, index) {
+  if (OWN_IDENTITY.some((allowed) => allowed.test(argument))) return true;
+
+  // `adopted.publicId` only where `adopted` is bound from `this.adopted` in the same member.
+  const adopted = /^([A-Za-z_$][\w$]*)\??\.publicId$/.exec(argument);
+
+  if (adopted !== null) return boundInMember(source, adopted[1], index, ADOPTED_BINDING);
+
+  // A local bound from the object's own identity (`const own = this.adopted?.publicId`).
+  if (/^[A-Za-z_$][\w$]*$/.test(argument))
+    return boundInMember(source, argument, index, IDENTITY_BINDING);
+
+  return false;
+}
+
+test("a session object names itself to owner, never a caller", async () => {
+  const source = await readFile(AGENT, "utf8");
+  const calls = ownerCalls(source);
+
+  // The scan has to be reading the real file: an empty match list would pass every assertion below.
+  assert.ok(calls.length >= 10, `only ${calls.length} getByName("owner") calls found in agent.ts`);
+
+  // The set is closed: every call is classified as carrying the caller first or as not this
+  // file's to read, and a method that appears in neither fails here.
+  const classified = new Set([
+    ...Object.keys(CALLER_FIRST_ARGUMENT),
+    ...Object.keys(NOT_A_CALLER_ARGUMENT),
+  ]);
+
+  const seen = new Set(calls.map(({ method }) => method));
+  const unlisted = [...seen].filter((method) => !classified.has(method)).sort();
+
+  assert.deepEqual(
+    unlisted,
+    [],
+    `agent.ts calls ${JSON.stringify(unlisted)} on owner but neither list below classifies it: add it to CALLER_FIRST_ARGUMENT with the position of its caller identity, or to NOT_A_CALLER_ARGUMENT saying why it has none`,
+  );
+
+  // And the lists stay honest: a renamed or removed RPC fails rather than silently checking less.
+  assert.deepEqual(
+    [...classified].filter((method) => !seen.has(method)).sort(),
+    [],
+    "a method listed below is no longer called from agent.ts",
+  );
+
+  for (const { method, argument, index } of calls) {
+    if (!Object.hasOwn(CALLER_FIRST_ARGUMENT, method)) continue;
+
+    assert.ok(
+      ownIdentity(source, argument, index),
+      `${method} is called with ${JSON.stringify(argument)} as its caller identity, which is not the object's own record (${CALLER_FIRST_ARGUMENT[method]})`,
+    );
+  }
+});
