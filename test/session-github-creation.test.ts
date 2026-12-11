@@ -549,9 +549,19 @@ it("begins a session another delivery's marker minted, under that marker's own k
   // answer a comment that should be delivered with a failure instead.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put({
-      [markerKey(first)]: { publicId, delivery: first, model: MODEL, review: false, at: Date.now() },
+      [markerKey(first)]: {
+        publicId,
+        delivery: first,
+        model: MODEL,
+        review: false,
+        at: Date.now(),
+      },
       [homeKey(publicId)]: sessionObjectNameOf(publicId),
-      [sessionOriginKey(publicId)]: sessionOriginRecord({ kind: "github", review: false, at: Date.now() }),
+      [sessionOriginKey(publicId)]: sessionOriginRecord({
+        kind: "github",
+        review: false,
+        at: Date.now(),
+      }),
       "homes:any": true,
     });
   });
@@ -872,8 +882,9 @@ it("delivers a waiting marker written after the thread's last drain, from the re
   );
 
   const warned: string[] = [];
-  const spy = vi.spyOn(console, "warn").mockImplementation((event: unknown) => {
-    warned.push(String(event));
+
+  const spy = vi.spyOn(console, "warn").mockImplementation((event: string) => {
+    warned.push(event);
   });
 
   await repair();
@@ -881,12 +892,16 @@ it("delivers a waiting marker written after the thread's last drain, from the re
   spy.mockRestore();
 
   const record = await runInDurableObject(object, (agent) =>
-    agent["harness"].snapshot(GitHubDeliveries, BACKGROUND_CONTEXT).then((state) => state?.deliveries),
+    agent["harness"]
+      .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+      .then((state) => state?.deliveries),
   );
 
   // The creation itself does not deliver its event; the repair takes the waiting one only.
   expect(Object.keys(record ?? {})).toEqual([deliveryKey(second)]);
-  expect(await stored("owner", githubWaitingKey(githubThreadKey(first), deliveryKey(second)))).toBeUndefined();
+  expect(
+    await stored("owner", githubWaitingKey(githubThreadKey(first), deliveryKey(second))),
+  ).toBeUndefined();
 
   // A wait record is not a creation this build cannot read: the repair never says it is.
   expect(warned).not.toContain("web_creation_unreadable");
@@ -919,16 +934,21 @@ it("drops a waiting marker it cannot read, and still delivers the ones after it"
   });
 
   const warned: string[] = [];
-  const spy = vi.spyOn(console, "warn").mockImplementation((event: unknown) => {
-    warned.push(String(event));
+
+  const spy = vi.spyOn(console, "warn").mockImplementation((event: string) => {
+    warned.push(event);
   });
 
   await repair();
 
   spy.mockRestore();
 
-  const record = await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(publicId)), (agent) =>
-    agent["harness"].snapshot(GitHubDeliveries, BACKGROUND_CONTEXT).then((state) => state?.deliveries),
+  const record = await runInDurableObject(
+    env.AGENT.getByName(sessionObjectNameOf(publicId)),
+    (agent) =>
+      agent["harness"]
+        .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+        .then((state) => state?.deliveries),
   );
 
   // The two deliveries were taken, in arrival order; the marker nothing can deliver is gone, logged
