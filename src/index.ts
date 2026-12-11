@@ -61,6 +61,8 @@ export { Agent } from "./agent";
 
 export { Auth } from "./auth";
 
+export { Projects } from "./projects";
+
 export { Sandbox } from "./sandbox";
 
 export { PreviewOutbound } from "./preview";

@@ -46,6 +46,7 @@ import {
   Coordination,
   indexSession,
   isWorking,
+  messageNotTaken,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
   SessionIndex,
@@ -503,6 +504,7 @@ import {
   BorrowedMcpStore,
   NOTHING_BORROWED,
   readBorrowedMcp,
+  type BorrowedMcpState,
 } from "./mcp-borrowed";
 import { HOME_KEY_PREFIX, homeKey } from "./session-home";
 import {
@@ -516,6 +518,7 @@ import { sessionOriginKey, sessionOriginRecord, type SessionOriginRecord } from 
 import {
   canonicalSessionId,
   isLocalConversationId,
+  isObjectSessionId,
   mintObjectSessionId,
   mintPublicId,
   parsePublicId,
@@ -2450,6 +2453,14 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
       ),
     reachesAll: (id) => this.startedFromWeb(id).catch(() => false),
+    // A session `owner` created itself in an object of its own (a web start): `send` asks this on a
+    // miss, so a web-started session here can message one. Only `owner` keeps those records, and a
+    // session object answers nothing — there `reachesAll` reads any adopted conversation as
+    // web-started, and nothing in an object may widen a worker's reach.
+    // The same answer's in-memory half: asked before the sender's own state is read, so a message
+    // that cannot name a session in an object of its own costs no read at all.
+    homedPossible: (id) => this.homedPossible(id),
+    homedTarget: (id) => this.homedTarget(id),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -2558,20 +2569,16 @@ export class Agent extends DurableObject<Env> {
         ? new McpConnections(ctx.storage, undefined, undefined, () => this.redaction?.invalidate())
         : new McpConnections(
             new BorrowedMcpStore(
-              async () => {
-                const publicId = this.adopted?.publicId;
-
-                return publicId === undefined
+              // No id here to get wrong: the seam names this object's own adopted session
+              // (`this.callerName()`), so a borrowed copy is always the borrowing session's.
+              async () =>
+                this.adopted?.publicId === undefined
                   ? NOTHING_BORROWED
-                  : await this.ownerServices.mcp(publicId);
-              },
-              async (name, binding) => {
-                const publicId = this.adopted?.publicId;
-
-                return publicId === undefined
+                  : await this.ownerServices.mcp(),
+              async (name, binding) =>
+                this.adopted?.publicId === undefined
                   ? undefined
-                  : await this.ownerServices.mcpRefresh(publicId, name, binding);
-              },
+                  : await this.ownerServices.mcpRefresh(name, binding),
             ),
           );
     this.sessionsFeed = new SessionsFeed(
@@ -2934,9 +2941,12 @@ export class Agent extends DurableObject<Env> {
       secrets: () => Effect.runPromise(this.credentials.secrets),
       github: () => readGitHubAppState(this.ctx.storage),
       automations: (input) => this.automationAction(input),
-      mcp: async (publicId) =>
-        await readBorrowedMcp(this.ctx.storage, await this.workerScope(publicId)),
-      mcpRefresh: (publicId, name, binding) => this.refreshWorkerGrant(publicId, name, binding),
+      // The session these four act for is this object's own adopted id, never an argument: the
+      // seam cannot be handed a caller. In `owner`, which adopts nothing, `callerName()` refuses —
+      // and only a session object reaches these (`owner` answers its own RPC boundaries,
+      // `ownerMcp` and friends, with the id those were given and checked).
+      mcp: async () => await this.mcpFor(this.callerName()),
+      mcpRefresh: (name, binding) => this.refreshWorkerGrant(this.callerName(), name, binding),
       coauthor: () =>
         Effect.runPromise(
           Effect.flatMap(GitHubAuth, (auth) => auth.owner).pipe(
@@ -2945,8 +2955,8 @@ export class Agent extends DurableObject<Env> {
             Effect.provide(this.services),
           ),
         ),
-      rowOrigin: (publicId) => this.rowOrigin(canonicalSessionId(publicId)),
-      rowPull: (publicId, pull) => this.ownerRowPull(publicId, pull),
+      rowOrigin: () => this.rowOrigin(canonicalSessionId(this.callerName())),
+      rowPull: (pull) => this.ownerRowPull(this.callerName(), pull),
     };
   }
 
@@ -3017,11 +3027,11 @@ export class Agent extends DurableObject<Env> {
         // RPC stub's type only wraps a serializable value.
         return answer as AutomationToolResult;
       },
-      mcp: (publicId) => owner().ownerMcp(publicId),
-      mcpRefresh: (publicId, name, binding) => owner().ownerMcpRefresh(publicId, name, binding),
+      mcp: () => owner().ownerMcp(this.callerName()),
+      mcpRefresh: (name, binding) => owner().ownerMcpRefresh(this.callerName(), name, binding),
       coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
-      rowOrigin: (publicId) => owner().ownerRowOrigin(publicId),
-      rowPull: (publicId, pull) => owner().ownerRowPull(publicId, pull),
+      rowOrigin: () => owner().ownerRowOrigin(this.callerName()),
+      rowPull: (pull) => owner().ownerRowPull(this.callerName(), pull),
     };
   }
 
@@ -4068,10 +4078,12 @@ export class Agent extends DurableObject<Env> {
    * The gate is structural only, and this is its blast radius: a worker created under a claimed
    * parent is, for `owner`, that session's child — it reports there, and it inherits that session's
    * root's MCP scope (#320), so whoever claims the same id can start work that borrows the root's
-   * servers and is driven by the real parent's replies. It is reachable only from code today: the
-   * one caller passes `this.adopted.publicId`, the id the object was spawned under. Closing it
-   * properly needs a per-session token the object presents and `owner` checks, which is a boundary
-   * this PR does not build.
+   * servers and is driven by the real parent's replies. The rule that keeps that reachable only
+   * from code is the one every call between objects follows: the session a call speaks for is the
+   * calling object's own stored identity (`this.adopted.publicId`, here stated as `parentPublicId`
+   * by `createChildInSessionObject`), never tool input or any value a model can choose, and `owner`
+   * trusts its own records about that id — the home it minted, the parent a spawn recorded — rather
+   * than the caller's word for who it is.
    */
   async createChildForSessionObject(
     input: CreateChild,
@@ -4891,6 +4903,70 @@ export class Agent extends DurableObject<Env> {
     const home = await this.ctx.storage.get<string>(homeKey(publicId));
 
     return home === undefined ? undefined : this.env.AGENT.getByName(home);
+  }
+
+  /**
+   * Whether `id` could name a session `owner` created itself in an object of its own, answered from
+   * memory alone: this deployment has recorded a home (`homes:any` is written with the first one and
+   * never cleared), and `id` has the 16-character shape `mintObjectSessionId` is the only mint of, so
+   * every other id names a session in `owner`. No storage read and no conversation read, so
+   * `Coordination.send` can ask it before it reads the sender's own origin and workspace.
+   *
+   * A session object answers false: it keeps none of those records, and there `reachesAll` reads its
+   * own adopted conversation as web-started (it is `ownerless`, with no GitHub or Slack thread to say
+   * otherwise), so an answer there would let any adopted worker message every session.
+   */
+  private homedPossible(id: string) {
+    if (this.role !== "owner") return false;
+
+    if (this.homesRecorded !== true) return false;
+
+    const publicId = parsePublicId(id);
+
+    return publicId !== undefined && isObjectSessionId(publicId);
+  }
+
+  /**
+   * The session `id` names, when it is one `owner` created itself in an object of its own: the
+   * canonical public id, or undefined. `Coordination.send`'s last rung, for a sender that may reach
+   * every session, so a web-started session here can message a web session that lives in its own
+   * object (the two names `reach` knew before were a local conversation and a remote child of its
+   * own).
+   *
+   * Everything comes from `owner`'s own records, never from the caller: the home it wrote when it
+   * minted the id, the parent a spawn would have recorded, and the origin record of a session it
+   * created itself (`session-origin.ts`). One batched get, the three keys `sessionFacts` reads for
+   * the same question, and no write of any kind: this answer is remembered nowhere.
+   */
+  private async homedTarget(id: string): Promise<string | undefined> {
+    // The gate above, again: this method's answer never depends on the caller having asked it.
+    if (!this.homedPossible(id)) return undefined;
+
+    const publicId = parsePublicId(id);
+
+    if (publicId === undefined) return undefined;
+
+    const recorded = await this.ctx.storage.get<unknown>([
+      homeKey(publicId),
+      remoteParentKey(publicId),
+      sessionOriginKey(publicId),
+    ]);
+
+    const home = recorded.get(homeKey(publicId));
+    const parent = recorded.get(remoteParentKey(publicId));
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+    );
+
+    // Both legs are required, as `ownerAutomations` requires them: a web creation writes no parent
+    // record and a spawned worker writes no web origin, so either alone would refuse this; both
+    // together mean a later creation path that gains one record without the other still cannot pass.
+    // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
+    if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
+      return undefined;
+
+    return publicId;
   }
 
   /**
@@ -5931,6 +6007,28 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Why this session cannot take a message from another session now, or undefined when it can.
+   *
+   * The local message path's own preflight (`Coordination.send`'s `modelUnavailable`): the model the
+   * conversation is on, against the account's connected providers. A read that fails is not a yes —
+   * and its raw operation message is not the sender's answer either — so the sender is told the same
+   * generic refusal a delivery this object cannot take answers (`messageNotTaken`).
+   */
+  private async deliverableModel(conversation: StreamConversation, publicId: string) {
+    try {
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+
+      const agent = await conversation.agent(BACKGROUND_CONTEXT);
+
+      const model = agent.model?.modelId;
+
+      return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
+    } catch {
+      return messageNotTaken(publicId);
+    }
+  }
+
+  /**
    * Deliver a message to this session's adopted conversation from `owner` (a parent's follow-up,
    * or a report). Idempotent on `requestId`: the library admits one input per request id, so a
    * retried delivery doesn't start a second turn.
@@ -5992,6 +6090,29 @@ export class Agent extends DurableObject<Env> {
         );
 
         if (!conversation) return { ok: false as const, error: "The adopted conversation is gone" };
+
+        // A session `owner` created itself has no parent to notice a run that could not start, and
+        // the sender of this message has no task_status or wait_for to read one: it is told the same
+        // refusal the local message path gives a target whose model cannot run (`Coordination.send`'s
+        // `modelUnavailable` preflight), rather than handed a receipt for work the session cannot do.
+        // A spawned worker is unchanged: its parent can ask `task_status` and is told when its run
+        // dies. Not `messageStart`: a message from another session does not switch this session onto
+        // its fallback, exactly as `send_to_session` to a session here does not.
+        //
+        // Only a session's message (`automated` unset). A draft watch's nudge is automation, and its
+        // adapter reads this refusal as `retry`: it would keep the watch on this rung every sweep, so
+        // a stuck draft would never reach the owner's Feed. Automation keeps the path it had.
+        if (
+          adopted.kind === "web" &&
+          adopted.parentPublicId === undefined &&
+          input.automated !== true
+        ) {
+          const unavailable = yield* Effect.promise(() =>
+            this.deliverableModel(conversation, adopted.publicId),
+          );
+
+          if (unavailable) return { ok: false as const, error: unavailable };
+        }
 
         yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
@@ -7301,13 +7422,14 @@ export class Agent extends DurableObject<Env> {
    * it is built, so it never crosses the RPC.
    *
    * `publicId` is claimed by the calling object, as in `ownerMcp`: Durable Object RPC carries no
-   * caller identity, so `owner` checks the claim against its own records and nothing else — a
-   * `home:` naming this session's object, no `child-parent:` (a spawned worker wrote one), and a
-   * `session-origin:` whose kind is `web`, which only `owner`'s own web creation writes. That is
-   * what it can check; it cannot check that the caller really is that object rather than another
-   * object naming it, and it cannot see the session's transcript, so the owner-typed-turn rule
-   * stays enforced where it always was, on the sender (the tool's execute) before it asks. A
-   * per-session token would bind the first; none exists yet.
+   * caller identity, so the rule is that the claim comes from the calling object's own stored
+   * identity (`this.adopted.publicId`) and never from tool input, and `owner` checks that claim
+   * against its own records and nothing else — a `home:` naming this session's object, no
+   * `child-parent:` (a spawned worker wrote one), and a `session-origin:` whose kind is `web`,
+   * which only `owner`'s own web creation writes. That is what it can check; it cannot check that
+   * the caller really is that object rather than another object naming it, and it cannot see the
+   * session's transcript, so the owner-typed-turn rule stays enforced where it always was, on the
+   * sender (the tool's execute) before it asks.
    *
    * A claim this cannot confirm is answered with the `refused` tag — never with an ordinary tool
    * result — and the forwarding seam raises it as the tool's own refusal, so the forwarded call
@@ -7365,16 +7487,24 @@ export class Agent extends DurableObject<Env> {
    * the copy is the worker's to keep in memory for its borrow window and nowhere else.
    *
    * `publicId` is claimed by the calling object: Durable Object RPC names no caller, so `owner`
-   * verifies the scope it recorded for that id — not who asks. Every session object is this
-   * codebase's and hosts the one session it was spawned for, as `selfQueryFor` says of the `dolly`
-   * tool; a caller that names a session it does not host gets that session's scope and nothing
-   * more.
+   * verifies the scope it recorded for that id — not who asks. The rule is the seam's: on every
+   * call between objects the value that says which session is calling comes from the calling
+   * object's own stored identity (`this.adopted.publicId`), never from tool input or anything a
+   * model can choose, and `owner` trusts only its own records about that id. Every session object
+   * is this codebase's and hosts the one session it was spawned for, as `selfQueryFor` says of the
+   * `dolly` tool; a caller that names a session it does not host gets that session's scope and
+   * nothing more.
    */
   ownerMcp(publicId: string) {
     this.ownerOnly();
     this.rows.count("ownerServices.mcp");
 
-    return this.localOwnerServices().mcp(publicId);
+    return this.mcpFor(publicId);
+  }
+
+  /** The work of `OwnerServices.mcp` for one public id, in either role (see `ownerMcp`). */
+  private async mcpFor(publicId: string): Promise<BorrowedMcpState> {
+    return await readBorrowedMcp(this.ctx.storage, await this.workerScope(publicId));
   }
 
   /**
@@ -7407,7 +7537,7 @@ export class Agent extends DurableObject<Env> {
     this.rows.count("ownerServices.mcpRefresh");
 
     return MCP_NAME.test(request.value.name)
-      ? await this.localOwnerServices().mcpRefresh(
+      ? await this.refreshWorkerGrant(
           request.value.publicId,
           request.value.name,
           request.value.binding,
@@ -14505,7 +14635,7 @@ export class Agent extends DurableObject<Env> {
 
     if (facts === undefined) return undefined;
 
-    const origin = await this.ownRowOrigin(adopted.publicId);
+    const origin = await this.ownRowOrigin();
     const row = remoteRowAtOrigin(this.redactRowFacts(facts, secrets), origin);
 
     // A row with no pull request is already the whole row: no RPC, no read (`0` calls for a
@@ -14518,12 +14648,7 @@ export class Agent extends DurableObject<Env> {
 
     const live = row.pullRequest;
 
-    return rowWithPull(
-      row,
-      await this.ownerServices.rowPull(adopted.publicId, live),
-      facts.seenAt ?? 0,
-      secrets,
-    );
+    return rowWithPull(row, await this.ownerServices.rowPull(live), facts.seenAt ?? 0, secrets);
   }
 
   /**
@@ -14542,10 +14667,13 @@ export class Agent extends DurableObject<Env> {
    * moments later, and a remembered fallback would keep the route on the parent's id for the
    * instance's life while the list shows the workspace. Every other input is settled (`rowOrigin`'s
    * own comment), so those answers are kept.
+   *
+   * The session is this object's own adopted id, which the seam names itself (`OwnerServices.rowOrigin`):
+   * the route's URL is not consulted, so a request for another session's row cannot ask about it.
    */
-  private ownRowOrigin(publicId: string): Promise<RowOrigin> {
+  private ownRowOrigin(): Promise<RowOrigin> {
     if (this.rowOriginCopy === undefined) {
-      const asked = this.ownerServices.rowOrigin(publicId);
+      const asked = this.ownerServices.rowOrigin();
 
       this.rowOriginCopy = asked;
 
@@ -15899,9 +16027,11 @@ export class Agent extends DurableObject<Env> {
    * is gone, or an intake origin leaves the answer refused, as an unknown origin always does. It is
    * read only when the request needs it, and a failed read refuses.
    *
-   * `caller` is claimed by the calling object: Durable Object RPC names no caller, so `owner`
-   * verifies the origin, not the identity (no per-session token exists yet). Every session object
-   * is this codebase's and hosts the one session it was spawned for.
+   * `caller` is claimed by the calling object: Durable Object RPC names no caller, so the rule is
+   * that the claim is the calling object's own stored identity (`this.adopted.publicId`), never
+   * tool input, and `owner` verifies the origin from its own records and trusts those rather than
+   * the caller's word for who it is. Every session object is this codebase's and hosts the one
+   * session it was spawned for.
    */
   async selfQueryFor(input: { caller: string; request: SelfQueryRequest; repository?: string }) {
     this.ownerOnly();

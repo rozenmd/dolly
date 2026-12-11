@@ -75,24 +75,26 @@ export interface OwnerServices {
    */
   automations(input: AutomationToolInput): Promise<AutomationToolResult>;
   /**
-   * The MCP servers and grants `owner` holds, reduced for the session object `publicId` (mcp-borrowed.ts):
-   * only the servers that session may use, each with its static headers, and each grant with its
-   * access token but never its refresh token or OAuth registration. Kept in memory for a short
-   * window, never stored.
+   * The MCP servers and grants `owner` holds, reduced for the session object that asks
+   * (mcp-borrowed.ts): only the servers that session may use, each with its static headers, and
+   * each grant with its access token but never its refresh token or OAuth registration. Kept in
+   * memory for a short window, never stored.
+   *
+   * Which session is asking is not an argument. `remoteOwnerServices` names the id this object
+   * adopted (`this.callerName()`), and `owner` checks that claim against its own records; a caller
+   * has no way to name a session, so no tool input can reach the id `owner` is asked about.
    */
-  mcp(publicId: string): Promise<BorrowedMcpState>;
+  mcp(): Promise<BorrowedMcpState>;
   /**
-   * Refresh the grant of the very server `binding` names, for session `publicId`, close to expiry,
-   * in `owner` — the only object that holds the refresh token, where the refresh runs under its
-   * existing per-server lock — and return the fresh grant without that token. Undefined when there
-   * is nothing usable to answer with, including a server outside that session's scope and one that
-   * was removed or replaced under the same name.
+   * Refresh the grant of the very server `binding` names, for the session making the call, close
+   * to expiry, in `owner` — the only object that holds the refresh token, where the refresh runs
+   * under its existing per-server lock — and return the fresh grant without that token. Undefined
+   * when there is nothing usable to answer with, including a server outside that session's scope
+   * and one that was removed or replaced under the same name.
+   *
+   * As `mcp`, the session is the calling object's own adopted id, never an argument.
    */
-  mcpRefresh(
-    publicId: string,
-    name: string,
-    binding: McpServerBinding,
-  ): Promise<McpGrant | undefined>;
+  mcpRefresh(name: string, binding: McpServerBinding): Promise<McpGrant | undefined>;
   /**
    * The signed-in owner's public commit identity (git-identity.ts `githubNoreplyIdentity`), so a
    * session object credits the same person on its commits. Null before anyone has signed in.
@@ -104,8 +106,11 @@ export interface OwnerServices {
    * staff, and the workspace a row under any other parent joins. Read once per session-object
    * instance and kept in memory, never stored: it is not a secret, and it is `owner`'s record to
    * answer, so nothing but the answer travels.
+   *
+   * The session is the calling object's own adopted id (`this.callerName()`), passed by
+   * `remoteOwnerServices` and never by a caller: an object cannot ask about another session's row.
    */
-  rowOrigin(publicId: string): Promise<RowOrigin>;
+  rowOrigin(): Promise<RowOrigin>;
   /**
    * The pull-request half of this session's sidebar row (`pull-summary.ts`'s `RowPull`) for the ref
    * the row it just built names: the cached GitHub read `owner` holds for that ref, and the instant
@@ -118,8 +123,11 @@ export interface OwnerServices {
    * expires (`READY_FRESH_MS`), so a copy held for the instance's life would outlive the badge it
    * decides. The session object applies the answer to the row it built from its own conversation,
    * so its route shows what the list does (once the facts push naming that ref has landed).
+   *
+   * Only the ref is an argument: the session is the calling object's own adopted id
+   * (`this.callerName()`), so a row cannot ask about a pull request claimed for another session.
    */
-  rowPull(publicId: string, pull: RowPullRef): Promise<RowPull>;
+  rowPull(pull: RowPullRef): Promise<RowPull>;
 }
 
 /**

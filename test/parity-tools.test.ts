@@ -817,11 +817,12 @@ forEachHome(
       ]);
       expect(observation.received).toBe(true);
     },
-    // Recorded gap: a web session in an object of its own cannot name another one. The lookup that
-    // lets a web-app session message any other session (`send_to_session`'s reach) answers from the
-    // sender's own object, where the other session is not a child, a parent or the chief, so the
-    // target reads as unknown and the message is never delivered. The session-messaging PR owns
-    // reach for a parentless session; this records the answer this branch gives, nothing else.
+    // Recorded gap: a web session in an object of its own cannot name another one. The rung that
+    // lets a web-app session message a session `owner` created itself in another object lives in
+    // `Coordination.send` (`homedTarget`), and only `owner` answers it: the sender here is in a
+    // session object, where its adopted conversation reads as web-started, so `send` still refuses a
+    // name it cannot place. Messages FROM a session in its own object are a later step; this records
+    // the answer this branch gives, nothing else.
     expectedGap: () => ({
       reason: "a web session in its own object cannot reach another one with send_to_session",
       expect: {
