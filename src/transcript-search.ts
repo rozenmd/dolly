@@ -8,13 +8,16 @@ import {
   MAX_PUSH_UNITS,
   MAX_QUERY_ANSWER_CHARS,
   MAX_QUERY_HITS,
+  MAX_SESSION_REPOSITORIES,
   SEARCH_NAME_RULE,
   SEARCH_SCHEMA_VERSION,
   SearchForgetInput,
   SearchPartsInput,
   SearchPushInput,
   SearchQueryInput,
+  comparedRepository,
   isSearchObjectName,
+  type SearchAppliedFilters,
   type SearchForget,
   type SearchForgetAnswer,
   type SearchHit,
@@ -25,6 +28,7 @@ import {
   type SearchPushAnswer,
   type SearchQuery,
   type SearchQueryAnswer,
+  type SearchSessionMeta,
   type SearchStatsAnswer,
 } from "./search-shard";
 import { parsePublicId } from "./session-id";
@@ -55,7 +59,7 @@ import {
  * a shard and every other name is refused by every method: a misnamed object must fail loudly
  * rather than quietly hold someone's half index.
  *
- * THE THREE TABLES (`app_search_` prefix, created lazily and idempotently, versioned in
+ * THE FOUR TABLES (`app_search_` prefix, created lazily and idempotently, versioned in
  * `app_search_meta`; a later version only ever ADDS a table, a column or a key, because a shard
  * outlives every build that writes to it):
  *
@@ -63,6 +67,8 @@ import {
  *   id, the entry id it came from, the part's pushed sequence (its index in the session's stream),
  *   its role, its kind and tool, when it was written, the repository and the public flag the sender
  *   pushed with, and the text. `(session, seq)` is unique, which is what makes a push idempotent.
+ *   The repository and public columns are a per-part record kept from older builds; the filters read
+ *   the session's row below, which is the one a newer push can correct.
  * - `app_search_fts`: external-content FTS5 over that text, in the same style as `owner`'s
  *   `app_transcript_fts`, so ranking and snippets behave the same (see the DDL and the page query
  *   below, each of which names the lines it mirrors in transcript-index.ts).
@@ -70,6 +76,20 @@ import {
  *   row and byte counts, and when it last changed. The counters in `app_search_meta` (sessions,
  *   rows, text bytes) are kept current in the same transaction as every write, so `stats` and
  *   `forget` never scan.
+ * - `app_search_session_meta`: one row per session — its repositories (primary first, then those it
+ *   attached, as JSON) and the public flag computed over them, from the newest push that carried
+ *   metadata. It is what a query's `repository` and `publicOnly` filters read, so metadata can be
+ *   corrected by a later push without rewriting a single part row (a repository attached later, a
+ *   repository made private). A session with no row — metadata never pushed, or an older sender that
+ *   sends none — matches neither filter.
+ *
+ * THE FILTERS ARE A NARROWING AID, NEVER AN AUTHORISATION. This object stores what it was told, when
+ * it was told, and proves nothing about a session now: the metadata row is a snapshot, and the
+ * public flag in it was computed by the sender. A caller that shows a hit checks it against its own
+ * records, re-checks every repository name the answer echoes (`SearchQueryAnswer.sessions`) against
+ * the current visibility, and treats a session with no entry or a name it cannot check as not
+ * public. `publicOnly` is the sensitive filter: a wrong `true` would show private text in a public
+ * context, which is why the answer says which filters it applied (`applied`) and echoes the names.
  *
  * SECRETS: this object stores text that was already redacted by the sender and performs NO masking
  * itself; it holds no secret list and imports none. Read-time masking with the owner's current
@@ -87,18 +107,25 @@ import {
  * and a caller that cannot read the whole part withholds the snippet instead of guessing.
  *
  * VERSION SKEW: adding a Durable Object class means this deploy cannot be rolled back on
- * Cloudflare, and for a few minutes around it the Worker, `owner` and each object can run different
- * versions. Nothing calls this class yet, so no traffic crosses that gap today: the class, its
- * binding and its tables are inert until the feed and the query path arrive. They are still built
- * for it — every answer is plain JSON with room for optional fields, an unknown field in an answer
- * is meant to be ignored, and a later schema version only adds — so that when the callers do
- * arrive, an older writer and a newer shard keep answering each other. `push`'s contiguous-run
- * refusal is the first of those additions: it is an optional `error` on the answer rather than a new
- * answer type, so an older reader of a push answer sees the no-write answer it already handles and
- * retries from the watermark (search-shard.ts states both directions). `parts` is the one addition a
- * shard can be too old for at all: an object built before it has no such method and rejects the
- * call, which the future caller treats as "snippet withheld" — a read that failed proves nothing
- * about the text, so the text is not shown. Nothing is built for that direction here.
+ * Cloudflare, and for a few minutes around it the Worker, `owner`, a session object and each shard
+ * can run different versions. Every answer is plain JSON with room for optional fields, an unknown
+ * field in an answer is meant to be ignored, and a later schema version only adds — so an older
+ * writer and a newer shard keep answering each other. `push`'s contiguous-run refusal is one of
+ * those additions: it is an optional `error` on the answer rather than a new answer type, so an
+ * older reader of a push answer sees the no-write answer it already handles and retries from the
+ * watermark. `parts` is the one addition a shard can be too old for at all: an object built before
+ * it has no such method and rejects the call, which the caller treats as "snippet withheld" — a read
+ * that failed proves nothing about the text, so the text is not shown.
+ *
+ * The session metadata (schema version 2) is inert in both directions. An older sender pushes none:
+ * the push is accepted, no metadata row is written, and the session never matches either filter. A
+ * newer sender's metadata pushed to an older shard is an unknown field, ignored at the boundary, so
+ * it is accepted and stored exactly as an older shard stores any push. A query with the filters
+ * reaching an older shard is ignored there in the same way, and its answer has no `applied` echo —
+ * `filtersApplied` (search-shard.ts) is how a caller tells that page from a narrowed one and falls
+ * back to post-filtering. This file only ever ADDS the table and moves the recorded version up: a
+ * version-1 store keeps every part row exactly as it was, and its sessions simply have no metadata
+ * until their next push carries some.
  */
 
 /** The meta key holding the schema version the tables are at. */
@@ -138,6 +165,7 @@ type HitRow = {
 type ShardFilter = {
   match: string;
   session?: string | undefined;
+  /** The PRIMARY repository to narrow to, trimmed and lower-cased; undefined for no filter. */
   repository?: string | undefined;
   roles: readonly SearchRole[];
   since?: number | undefined;
@@ -146,6 +174,34 @@ type ShardFilter = {
   limit: number;
   offset: number;
 };
+
+/**
+ * The repository names a push declares, in the order they are stored: trimmed, empty names dropped,
+ * and a repeat dropped case-insensitively (it would spend the bound and tell a reader nothing new).
+ *
+ * `repositories` is the whole list and wins when present; the older singular `repository` describes a
+ * session with one repository. At most MAX_SESSION_REPOSITORIES are kept — the schema already refuses
+ * a longer list, so this is only the same rule, in one place, for the callers that build one.
+ */
+function sessionRepositories(push: {
+  repository?: string | undefined;
+  repositories?: readonly string[] | undefined;
+}): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const name of push.repositories ?? (push.repository ? [push.repository] : [])) {
+    const trimmed = name.trim();
+    const key = trimmed.toLowerCase();
+
+    if (!trimmed || seen.has(key) || names.length >= MAX_SESSION_REPOSITORIES) continue;
+
+    seen.add(key);
+    names.push(trimmed);
+  }
+
+  return names;
+}
 
 /** The session a push or a forget names, in its canonical form, or a refusal. */
 function publicId(value: string, what: string) {
@@ -208,6 +264,9 @@ function pushFailures(value: SearchPush) {
     Option.isNone(Schema.decodeUnknownOption(fields.parts)(value?.parts)) ? "parts" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.repository)(value?.repository))
       ? "repository"
+      : "",
+    Option.isNone(Schema.decodeUnknownOption(fields.repositories)(value?.repositories))
+      ? "repositories"
       : "",
     Option.isNone(Schema.decodeUnknownOption(fields.public)(value?.public)) ? "public" : "",
   ].filter((name) => name !== "");
@@ -308,6 +367,18 @@ export class TranscriptSearch extends DurableObject<Env> {
         byte_count INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )`);
+      // Schema version 2 (search-shard.ts's SEARCH_SCHEMA_VERSION): one row per session, the
+      // metadata its newest push carried. A NEW table, so a version-1 store gains it with nothing
+      // rewritten; `primary_repository` is the lower-cased name a repository filter compares, and
+      // `repositories` is the JSON list the public flag was computed over, echoed to a caller that
+      // has to re-check it.
+      sql.exec(`CREATE TABLE IF NOT EXISTS app_search_session_meta (
+        session TEXT PRIMARY KEY,
+        primary_repository TEXT,
+        repositories TEXT NOT NULL,
+        public INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`);
 
       const stored = sql
         .exec<{ value: string | null }>(
@@ -316,14 +387,29 @@ export class TranscriptSearch extends DurableObject<Env> {
         )
         .toArray()[0];
 
-      if (stored !== undefined) {
-        this.version = Number(stored.value) || SEARCH_SCHEMA_VERSION;
-      } else {
+      // A version-1 store is upgraded where it stands: the tables above were created, so the one
+      // key that records the shape is moved up. Nothing else is written — no part row is touched,
+      // no metadata is invented for a session whose sender never pushed any. A store whose version
+      // is NEWER than this build is left exactly as it is: a later version only adds, so everything
+      // this build reads is still there, and writing this build's older number over it would make
+      // the next deploy migrate backwards.
+      const storedVersion = stored === undefined ? undefined : Number(stored.value);
+
+      if (stored === undefined) {
         sql.exec(
           `INSERT INTO app_search_meta (key, value) VALUES (?, ?)`,
           VERSION_KEY,
           String(SEARCH_SCHEMA_VERSION),
         );
+      } else if ((storedVersion || 0) < SEARCH_SCHEMA_VERSION) {
+        sql.exec(
+          `UPDATE app_search_meta SET value = ? WHERE key = ?`,
+          String(SEARCH_SCHEMA_VERSION),
+          VERSION_KEY,
+        );
+        this.version = SEARCH_SCHEMA_VERSION;
+      } else {
+        this.version = storedVersion || SEARCH_SCHEMA_VERSION;
       }
     });
 
@@ -390,6 +476,13 @@ export class TranscriptSearch extends DurableObject<Env> {
    * The limits are refused here, naming the limit: at most MAX_PUSH_PARTS parts, at most
    * MAX_PUSH_UNITS (65,536) UTF-16 code units of text — the unit `entryParts` clips a part in, so one
    * maximum part always fits — and strictly increasing `seq`.
+   *
+   * A push may also carry the session's metadata (`repositories`, the older `repository`, and
+   * `public`), which is written to `app_search_session_meta` — one row per session, newest push
+   * wins — whenever the push is not refused. That includes a push that stores no part and one whose
+   * `after` is ahead of the watermark (`push.after`): the metadata is a fact about the session, not
+   * about these parts, so it does not wait for one, and writing it never moves the watermark or the
+   * counters. At most MAX_SESSION_REPOSITORIES names are stored; the schema refuses more.
    */
   async push(value: SearchPush): Promise<SearchPushAnswer> {
     this.shard();
@@ -438,7 +531,15 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     const fresh = push.parts.filter((part) => part.seq > watermark);
 
-    if (!fresh.length) return { watermark, stored: 0 };
+    // The session's metadata, when this push carries any: `repositories` is the whole list, the
+    // older `repository` a one-name one, and `public` is kept only over a non-empty list (a flag
+    // with no repositories to have been computed over proves nothing, so it matches no filter).
+    // It is written even when this push stores no part — that is how a repository attached later,
+    // or one made private, is corrected without rewriting a row — and never when the push is
+    // refused below.
+    const names = sessionRepositories(push);
+    const declaresMetadata =
+      push.repositories !== undefined || push.repository !== undefined || push.public !== undefined;
 
     // The parts above the watermark must be exactly the next sequences, all or nothing. A hole here
     // could never be filled: the watermark would move past it, and a later push of the missing part
@@ -447,9 +548,15 @@ export class TranscriptSearch extends DurableObject<Env> {
     // the parts' own order is checked before the transaction, the stored watermark only here. It
     // runs before the `after` answer below, so an `after` ahead of the watermark cannot pass off a
     // gapped push as a plain no-write success: the gap is the more specific problem either way.
-    const refused = pushRefusal(watermark, fresh);
+    // Nothing fresh has nothing to continue, so nothing to refuse: an empty push and one that only
+    // repeats stored parts are the no-write answers below, not a gap.
+    const refused = fresh.length ? pushRefusal(watermark, fresh) : undefined;
 
     if (refused !== undefined) return refused;
+
+    if (declaresMetadata) this.writeSessionMeta(session, names, push.public === true);
+
+    if (!fresh.length) return { watermark, stored: 0 };
 
     // The sender has acknowledged more than this shard holds: a part between the two was never
     // stored here, and this push would close the gap with a hole. Write nothing and answer the real
@@ -518,8 +625,94 @@ export class TranscriptSearch extends DurableObject<Env> {
   }
 
   /**
+   * Record what a push says about the session as a whole: its repositories and whether their least
+   * public visibility is public. One row per session, and the newest push that carries metadata
+   * REPLACES it — a repository attached later, a repository made private, are corrected here without
+   * rewriting a single part row (search-shard.ts's `SearchPush.repositories`).
+   *
+   * `public` is kept only over a non-empty list. A push that says `public: true` while naming no
+   * repository is not evidence of anything, so it stores `0`: the flag is the sender's word about a
+   * list, and with no list there is nothing the word is about. The same row is what a query's
+   * `publicOnly` and `repository` filters read, so an unknown value simply never matches.
+   *
+   * Called inside the push transaction, before any part is written and before the no-write answers,
+   * so it lands with the parts that carry it — but never when the push was refused (nothing about a
+   * refused push is stored).
+   */
+  private writeSessionMeta(session: string, repositories: readonly string[], declared: boolean) {
+    const isPublic = declared && repositories.length > 0;
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO app_search_session_meta (session, primary_repository, repositories, public, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (session) DO UPDATE SET primary_repository = excluded.primary_repository,
+         repositories = excluded.repositories, public = excluded.public,
+         updated_at = excluded.updated_at`,
+      session,
+      repositories[0]?.toLowerCase() ?? null,
+      JSON.stringify(repositories),
+      isPublic ? 1 : 0,
+      Date.now(),
+    );
+  }
+
+  /**
+   * The repositories each of these sessions' newest metadata push declared, by session, for a
+   * public-only answer's echo (`SearchQueryAnswer.sessions`). One statement over the sessions a page
+   * names — at most MAX_QUERY_HITS, and `session` is the table's primary key — so a page costs no
+   * more than its own hits. A session with no metadata row is simply absent: the caller treats a
+   * missing entry as not public, as it must for an answer from a build without the field.
+   */
+  private sessionMeta(sessions: readonly string[]): Map<string, readonly string[]> {
+    const distinct = [...new Set(sessions)];
+
+    if (!distinct.length) return new Map();
+
+    const placeholders = distinct.map(() => "?").join(", ");
+
+    const rows = this.ctx.storage.sql
+      .exec<{ session: string; repositories: string }>(
+        `SELECT session, repositories FROM app_search_session_meta
+         WHERE session IN (${placeholders})`,
+        ...distinct,
+      )
+      .toArray();
+
+    const meta = new Map<string, readonly string[]>();
+
+    for (const row of rows) {
+      let parsed: unknown;
+
+      try {
+        parsed = JSON.parse(row.repositories);
+      } catch {
+        // Storage is I/O: a value this build cannot read is treated as no list, and the caller then
+        // treats the session as not public, which is the safe direction.
+        continue;
+      }
+
+      const repositories = Option.getOrUndefined(
+        Schema.decodeUnknownOption(Schema.Array(Schema.String))(parsed),
+      );
+
+      if (repositories !== undefined && repositories.length > 0)
+        meta.set(row.session, repositories);
+    }
+
+    return meta;
+  }
+
+  /**
    * One ranked page of the shard's index, with the same filters, ranking, snippet settings and
    * total as `owner`'s index.
+   *
+   * `repository` and `publicOnly` narrow by the session's metadata (`SearchPush.repositories`), not
+   * by a part's own columns: one row per session means a repository attached later, or one made
+   * private, is corrected by the next metadata push without a rewrite. The answer says what it
+   * applied (`applied`) and, for `publicOnly`, echoes each kept hit's session repositories
+   * (`sessions`) so the caller can re-check them — the shard's flag is a snapshot and the caller's
+   * current check is what decides whether a hit may be shown. Neither field is present when it was
+   * not asked for, and an older build answers without either, which is what `filtersApplied` is for.
    *
    * A malformed FTS5 expression is searched again with every word quoted (what `search_sessions`
    * does with one today), and an expression that fails even then is answered as a clean error
@@ -565,29 +758,53 @@ export class TranscriptSearch extends DurableObject<Env> {
     const limit = Math.min(input.limit, Math.max(0, MAX_QUERY_HITS - input.offset));
     const partial = limit < input.limit ? true : undefined;
 
+    // The repository a filter compares, as both sides compare it. A blank one is no filter at all,
+    // exactly as `search_sessions` reads one (`request.repository?.trim().toLowerCase()` then
+    // `!repository`), so it is not echoed as though it had narrowed anything.
+    const repository = comparedRepository(input.repository);
+    const publicOnly = input.publicOnly === true;
+
+    // What this answer really applied, for a caller that must tell it apart from an older build's
+    // unfiltered page (search-shard.ts's `filtersApplied`). Only a filter this query asked for.
+    const applied: SearchAppliedFilters | undefined =
+      repository !== undefined || publicOnly
+        ? {
+            ...(repository !== undefined && { repository }),
+            ...(publicOnly && { publicOnly: true as const }),
+          }
+        : undefined;
+
     const filter: ShardFilter = {
       match,
       session,
-      repository: input.repository?.trim().toLowerCase(),
+      repository,
       roles: input.roles?.length ? input.roles : SEARCH_ROLES,
       since: input.since,
       until: input.until,
-      publicOnly: input.publicOnly === true,
+      publicOnly,
       limit,
       offset: input.offset,
     };
 
-    try {
-      const page = this.page(filter);
+    // A public-only page echoes the repositories of every session its hits belong to, so the caller
+    // can re-check each name against the visibility it sees now. It is an echo, never a proof.
+    const answer = (page: { hits: readonly SearchHit[]; total: number }, quoted?: true) =>
+      this.pageAnswer(
+        page.hits,
+        page.total,
+        partial,
+        applied,
+        publicOnly ? this.sessionMeta(page.hits.map((hit) => hit.session)) : undefined,
+        quoted,
+      );
 
-      return this.pageAnswer(page.hits, page.total, partial);
+    try {
+      return answer(this.page(filter));
     } catch (error) {
       if (!FTS_SYNTAX_ERROR.test(String(error))) throw error;
 
       try {
-        const page = this.page({ ...filter, match: quoteQuery(match) });
-
-        return this.pageAnswer(page.hits, page.total, partial, true);
+        return answer(this.page({ ...filter, match: quoteQuery(match) }), true);
       } catch (again) {
         return {
           hits: [],
@@ -603,11 +820,20 @@ export class TranscriptSearch extends DurableObject<Env> {
    * lowest-ranked hits from the end (as `searchSessions` trims its own answer) and setting `partial`
    * so the caller knows the page is shorter than the limit it asked for. `total` is unchanged: it
    * counts matches, not what fitted.
+   *
+   * `applied` and the per-session metadata a public-only page echoes are part of that budget, judged
+   * with the hit that needs them: a hit whose session has no entry yet pays for the entry, so a kept
+   * hit always arrives with the names the caller must re-check. When the budget cannot fit the next
+   * hit (and its entry), the hit is dropped and the answer says `partial` — never the other way
+   * round, because a hit whose names were cut could not be re-checked, and a caller must then treat
+   * it as not public.
    */
   private pageAnswer(
     hits: readonly SearchHit[],
     total: number,
     partial: true | undefined,
+    applied: SearchAppliedFilters | undefined,
+    sessions: ReadonlyMap<string, readonly string[]> | undefined,
     quoted?: true,
   ): SearchQueryAnswer {
     const answer: SearchQueryAnswer = { hits: [], total };
@@ -616,14 +842,31 @@ export class TranscriptSearch extends DurableObject<Env> {
 
     if (quoted) answer.quoted = true;
 
+    if (applied !== undefined) answer.applied = applied;
+
+    if (sessions !== undefined) answer.sessions = {};
+
     // Count what each hit costs once, so a full page is one pass, not one serialization per hit.
     let used = JSON.stringify(answer).length + 1;
     const kept: SearchHit[] = [];
+    const echoed = new Map<string, SearchSessionMeta>();
 
     for (const hit of hits) {
-      const cost = JSON.stringify(hit).length + 1;
+      const repositories = sessions?.get(hit.session);
+      const entry =
+        sessions !== undefined && repositories !== undefined && !echoed.has(hit.session)
+          ? { [hit.session]: { repositories } }
+          : undefined;
 
-      // The first hit stays whatever it costs: a hit is already bounded by its snippet.
+      // The hit's own serialization, plus (the first time its session appears) the JSON of its
+      // entry in `sessions` and the comma before it — the map's braces are already in `used`.
+      const cost =
+        JSON.stringify(hit).length +
+        1 +
+        (entry === undefined ? 0 : JSON.stringify(entry).length - 2 + (echoed.size === 0 ? 0 : 1));
+
+      // The first hit stays whatever it costs: a hit is already bounded by its snippet, and an
+      // answer with no hit at all could never show what it matched.
       if (kept.length > 0 && used + cost > MAX_QUERY_ANSWER_CHARS) {
         answer.partial = true;
         break;
@@ -631,9 +874,16 @@ export class TranscriptSearch extends DurableObject<Env> {
 
       kept.push(hit);
       used += cost;
+
+      if (entry !== undefined) echoed.set(hit.session, { repositories: repositories ?? [] });
     }
 
     answer.hits = kept;
+
+    // Only the sessions this page actually kept: an entry for a hit that did not fit would be text a
+    // caller cannot act on, and dropping it can only make the answer smaller.
+    if (sessions !== undefined)
+      answer.sessions = Object.fromEntries([...echoed].map(([session, meta]) => [session, meta]));
 
     return answer;
   }
@@ -661,8 +911,16 @@ export class TranscriptSearch extends DurableObject<Env> {
       usesText = true;
     }
 
+    // A repository is the session's PRIMARY one, read from the session's metadata row — the row a
+    // later push can correct — and compared case-insensitively on both sides, as `search_sessions`
+    // compares one. A session with no metadata row (never pushed, or pushed by an older sender that
+    // sends none) has no primary here and so never matches: the shard cannot claim a repository for
+    // a session it was never told about.
     if (filter.repository !== undefined) {
-      where.push("lower(t.repository) = ?");
+      where.push(
+        `EXISTS (SELECT 1 FROM app_search_session_meta m
+          WHERE m.session = t.session AND m.primary_repository = ?)`,
+      );
       args.push(filter.repository);
       usesText = true;
     }
@@ -679,8 +937,14 @@ export class TranscriptSearch extends DurableObject<Env> {
       usesText = true;
     }
 
+    // Public is the session's newest metadata, not a part's own column: a repository made private
+    // after the parts were pushed is corrected by one metadata push, and an unknown value (no row,
+    // no names, a flag pushed with none) never matches — unknown is not public.
     if (filter.publicOnly) {
-      where.push("t.public = 1");
+      where.push(
+        `EXISTS (SELECT 1 FROM app_search_session_meta m
+          WHERE m.session = t.session AND m.public = 1)`,
+      );
       usesText = true;
     }
 
@@ -917,7 +1181,13 @@ export class TranscriptSearch extends DurableObject<Env> {
         )
         .toArray()[0];
 
-      if (stored === undefined) return { removed: 0 };
+      // A session may hold metadata with no part at all: a push with metadata and no fresh part
+      // writes the row and leaves the watermark, and that row must go too.
+      if (stored === undefined) {
+        sql.exec(`DELETE FROM app_search_session_meta WHERE session = ?`, session);
+
+        return { removed: 0 };
+      }
 
       sql.exec(
         `INSERT INTO app_search_fts (app_search_fts, rowid, text)
@@ -926,6 +1196,10 @@ export class TranscriptSearch extends DurableObject<Env> {
       );
       sql.exec(`DELETE FROM app_search_text WHERE session = ?`, session);
       sql.exec(`DELETE FROM app_search_session WHERE session = ?`, session);
+      // The metadata row goes with the text it described: a forgotten session that kept its
+      // repositories would still match a repository or public-only filter with no part to show,
+      // and a later push without metadata would inherit a snapshot nobody can see.
+      sql.exec(`DELETE FROM app_search_session_meta WHERE session = ?`, session);
 
       const counters = this.counters();
 
