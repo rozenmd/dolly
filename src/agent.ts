@@ -448,6 +448,7 @@ import {
   searchShardNumber,
   storedSearchShard,
 } from "./search-assignment";
+import { searchHomed } from "./search-wiring";
 import type { TranscriptSearch } from "./transcript-search";
 import {
   advanceScopes,
@@ -486,6 +487,8 @@ import {
   selfQueryDescription,
   SelfQueryRequest,
   SelfQueryToolInput,
+  type HomedSearchFilter,
+  type HomedSearchSource,
   type SelfQueryDeps,
   type SessionTail,
   type TailWindow,
@@ -18209,9 +18212,25 @@ export class Agent extends DurableObject<Env> {
 
   /** Everything in the `dolly` view that does not depend on which session is asking. */
   private sharedSelfQueryDeps(): Omit<SelfQueryDeps, "callerRepository" | "canReadSessions"> {
+    // One list build per request, not two: `search_sessions` reads the rows to filter by
+    // repository and kind, and the merged search's provider reads them again to authorise a hit a
+    // search object answered. Both are the same rows of the same request, so the second read is
+    // this one, already answered.
+    let rows: Promise<SavedSession[]> | undefined;
+    const sessions = () => (rows ??= this.sessions());
+
     return {
       usage: (refresh: boolean) => this.usage(refresh),
-      sessions: () => this.sessions(),
+      sessions,
+      // The search objects, asked only once `owner` knows a session lives in its own object:
+      // `homesRecorded` is the in-memory flag the rest of this object gates its remote-fact reads
+      // on (one storage get of `homes:any` a restarted instance pays, never a search). While it is
+      // false no provider is handed over at all, so a search makes no call, runs no statement and
+      // reads no key for a deployment that has none — the numbers `main` had, exactly.
+      ...(this.homesRecorded === true && {
+        homedSearch: async (filter: HomedSearchFilter) =>
+          this.homedSearch(filter, await sessions()),
+      }),
       sessionTail: (session: string, window: TranscriptWindow) => this.sessionTail(session, window),
       // A session hosted in its own object: one home lookup, then one RPC. The object answers the
       // same window a local tail does, already bounded to it (`maxChars`/`maxTotalChars`), redacted
@@ -18288,6 +18307,52 @@ export class Agent extends DurableObject<Env> {
       markUsageRefresh: (at: number) => this.ctx.storage.put("self-query:usage-refresh", at),
       now: () => Date.now(),
     };
+  }
+
+  /**
+   * The `homedSearch` provider `search_sessions` is given (self-query.ts, search-wiring.ts): the
+   * same query asked of every numbered transcript-search object, so a session that lives in its own
+   * object is searchable too.
+   *
+   * Everything it decides, it decides from `owner`'s own records:
+   *
+   * - How many objects exist is `search-shard:current`, read FRESH once per query. The cached
+   *   `searchCurrentRead` is a creation's answer (a new object only appears when a creation takes
+   *   one), so a search does not ride on it and cannot go stale behind it.
+   * - Which sessions exist is the list this request already built (`rows`): a hit naming a session
+   *   with no row here is dropped, and a served hit's title and repository come from that row, never
+   *   from the object.
+   * - Which text may be shown is `owner`'s current secret list, applied to each hit's whole part
+   *   (search-wiring.ts's `checkedSnippets`), exactly as this object checks its own index.
+   *
+   * The caller's own right to read sessions is settled before this is ever called
+   * (`canReadSessions` in `selfQuery`): one gate, in one place, not repeated here.
+   *
+   * Cost with sessions homed: one key get, `n` query RPCs (one per numbered object, in parallel,
+   * four seconds each) and at most `PARTS_READS_PER_QUERY` parts RPCs. Nothing else: no statement,
+   * no document read, no added key.
+   */
+  private async homedSearch(
+    filter: HomedSearchFilter,
+    rows: readonly SavedSession[],
+  ): Promise<readonly HomedSearchSource[]> {
+    const stored = await this.ctx.storage.get<unknown>(SEARCH_SHARD_CURRENT_KEY);
+    const current = Option.getOrUndefined(Schema.decodeUnknownOption(SearchShardCurrent)(stored));
+
+    // The rows `owner` itself lists: its own sessions, and the row each session in its own object
+    // pushed (`remote-facts:<public id>`, which `sessions` folds in). A hit for anything else is
+    // not a session here, whatever a search object answered.
+    const listed = new Set(rows.map((row) => row.id));
+
+    return searchHomed(
+      {
+        count: current?.n ?? SEARCH_SHARD_FIRST,
+        object: (name) => this.env.SEARCH.getByName(name),
+        knows: (id) => listed.has(id),
+        secrets: () => this.transcripts.secrets(),
+      },
+      filter,
+    );
   }
 
   /**
