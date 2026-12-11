@@ -1259,7 +1259,7 @@ export class Projects extends DurableObject<Env> {
   /** Archive and unarchive differ only in the column's new value. */
   private setArchived(
     method: string,
-    archivedAt: (at: number) => number | null,
+    moment: (at: number) => number | null,
     now: number,
     value: typeof ArchiveProject.Type,
     kind: string,
@@ -1286,19 +1286,17 @@ export class Projects extends DurableObject<Env> {
 
       if (row === undefined) throw projectNotFound(code);
 
-      const wanted = archivedAt(at);
+      const wanted = moment(at);
 
       // Archiving an archived project keeps the moment it happened; unarchiving a live one keeps
-      // it live. Either way the answer is the row as it stands.
-      const project =
-        (row.archived_at === null) === (wanted === null)
-          ? projectRecord(row)
-          : projectRecord({ ...row, archived_at: wanted });
+      // it live. Either way the answer is the row as it stands, and nothing is written.
+      const changed = wanted === null ? row.archived_at !== null : row.archived_at === null;
 
-      if (project.archivedAt !== row.archived_at)
-        sql.exec("UPDATE project SET archived_at = ? WHERE code = ?", wanted, row.code);
+      if (changed) sql.exec("UPDATE project SET archived_at = ? WHERE code = ?", wanted, row.code);
 
-      const answer = { project };
+      const answer = {
+        project: changed ? projectRecord({ ...row, archived_at: wanted }) : projectRecord(row),
+      };
 
       this.record(sql, requestId, kind, answer, at);
 
