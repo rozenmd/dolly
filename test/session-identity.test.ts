@@ -101,6 +101,13 @@ const SEAM_CALLS = OWNER_CALLS.filter((call) => call.seam !== undefined);
 /** The seam's methods, sorted: what `OwnerServices` must offer in either role. */
 const SEAM_METHODS = SEAM_CALLS.map((call) => call.seam).sort();
 
+/**
+ * The RPCs the child A spawned makes for itself while it is live, so its own id is a legitimate
+ * caller there — and only there: the A-only window below requires A on every call to these too,
+ * so an A-side call made with the child's id still fails.
+ */
+const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
+
 /** The inventory's RPCs that carry a caller identity, sorted: one watcher per entry. */
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
   call.caller.at === "none" ? [] : [call.rpc],
@@ -221,6 +228,7 @@ it("names its own id, never another session's, on every call its tools make to o
     .toBe(false);
 
   const beforeAlone = observed.counts();
+  const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
 
   // `wait_for`: driven at the entry point its tool calls, with the child's id, as
   // session-parent.test.ts drives it — the tool itself ends the turn, which would cut this run's
@@ -253,6 +261,10 @@ it("names its own id, never another session's, on every call its tools make to o
     const adopted = agent["adopted"];
 
     if (adopted === undefined) throw new Error("A adopted no session");
+
+    // A's own facts push, inside the window: the one RPC every session object sends, and the only
+    // way the rule below can be asserted for it once the child is quiet.
+    agent["remoteFactsChanged"]();
 
     // `ownsChild`: A did not spawn B, so this asks `owner` about its own edge and answers false.
     const ownsB = await agent["spawnedByThis"](bId);
@@ -290,6 +302,10 @@ it("names its own id, never another session's, on every call its tools make to o
     return { ownsB };
   });
 
+  await expect
+    .poll(async () => (await owner.remoteFact(aId))?.seq ?? 0, { timeout: 10_000 })
+    .toBeGreaterThan(factsSeq);
+
   // The row routes: a URL naming B is answered without an RPC about B, and A's own row is built
   // from `owner`'s record about A.
   expect(await home(aId).sessionRow(bId)).toBeUndefined();
@@ -311,16 +327,31 @@ it("names its own id, never another session's, on every call its tools make to o
   // with A's id, so the assertion above has something to be about.
   expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
 
-  // Every call made after the child went quiet names A — no exemption by id, so an A-side call that
-  // passed the child's id (a `recordsChild(childId)`, say) fails here even though the child's own
-  // calls legitimately name it during the run above. This is also the stronger half of the rule for
-  // a method several tools share: `task_status` and `wait_for` both read `remoteChildStatus`, and
-  // one call naming A cannot answer for the other.
+  // The rule over the whole run: every call of every watched RPC names A, except the three the
+  // child makes for itself — its facts push, the MCP scope it reads, and `owner`'s own publication
+  // reads of it. No exemption by id beyond those, so a `task_status` read that sent its target as
+  // the caller fails here: the `wait_for` read that comes later cannot answer for it.
+  for (const [rpc, seen] of Object.entries(observed.byRpc()))
+    if (!CHILD_CALLS.has(rpc))
+      expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
+
+  // ... and the same over the window in which the child is quiet and only A can call, for every
+  // RPC including those three: whatever the child legitimately said while it was live, A may not
+  // say here with its id either.
   for (const [rpc, seen] of Object.entries(observed.byRpc()))
     expect({
       rpc,
       since: seen.slice(beforeAlone[rpc] ?? 0).filter((caller) => caller !== aId),
     }).toEqual({ rpc, since: [] });
+
+  // The three the child may name itself in are exercised in that window too, so the exemption above
+  // cannot hide an A-side call made with the child's id: each of them has a call after the child
+  // went quiet, and every one of those named A.
+  expect(
+    [...CHILD_CALLS]
+      .filter((rpc) => (observed.byRpc()[rpc]?.length ?? 0) > (beforeAlone[rpc] ?? 0))
+      .sort(),
+  ).toEqual([...CHILD_CALLS].sort());
 
   // A third party is impossible too: over the whole run the only sessions named as callers are A
   // and the child A spawned, whose own calls name itself as any session does while it is live.
