@@ -14,36 +14,43 @@
  * session it describes, and nothing rewrites it: a creation that dies before that put leaves no
  * session and no record, and a retried create finds its claim and writes nothing twice.
  *
- * It is written by the one creation path that makes such a session: `owner.createWebSession` →
- * `createSessionObjectNow` (agent.ts), in the same put as the home. `POST /api/sessions` reaches
- * that path through `startSession` when `owner`'s own switch for the start's kind is on — `web` for
- * a plain start, `orchestrator` for one started as an orchestrator — and a start whose kind's
- * switch is off is hosted in `owner` and writes no such record.
+ * Two creation paths write it, each behind its own switch of `settings:session-objects`, each in the
+ * same put as the home and nothing else:
  *
- * The `automation` shape is vocabulary in this change, and no path writes it yet: an automation run
- * is still a conversation in `owner`. The readers split in two, and only the first group refuses a
- * record of a kind it does not accept:
+ * - a session the owner starts: `owner.createWebSession` → `createSessionObjectNow` (agent.ts),
+ *   reached by `POST /api/sessions` through `startSession` when that start's kind's switch is on —
+ *   `web` for a plain start, `orchestrator` for one started as an orchestrator;
+ * - a run of an automation: `Agent.startAutomationRun` → `finishAutomationRun` (agent.ts), when the
+ *   `automation` switch is on. The same put also records the run's open marker
+ *   (`create-open:run:<automation id>:<run key>`), which is how a creation that dies before it
+ *   publishes is finished later instead of being started again.
  *
- * - **Permission readers**, which decide what a session may do or reach with another, accept the
- *   `web` shape alone (`StoredSessionOrigin` in agent.ts decodes it, or `originFromRecord` narrows
- *   to it) and so refuse an `automation` record exactly as they refuse a value this build cannot
- *   read: `hostedFrom` (and, through the origin it reports, `workerScope`, `originMayReadSessions`,
- *   `statusFrom`'s widest leg — `webRooted`, asked before a target outside the caller's own family is
- *   read — and the local `sessionOrigin`/`mayReadSessions` rule they mirror), `homedTarget`,
- *   `deliverFrom` and `ownerAutomations`. `sessionOrigin` itself never reads this record: it answers
- *   for a conversation in `owner`, and a session in an object of its own has none there.
- *   `statusInHomedObject` — the read `statusFrom` and `task_status` share — never reads it either: a
- *   target is placed by its `home:` and the two family edges, so the target's own kind decides
- *   nothing there.
+ * A start or a run whose switch is off is hosted in `owner` and writes no such record.
+ *
+ * The readers split in two, and only the first group refuses a record of a kind it does not accept:
+ *
+ * - **Permission readers**, which decide what a session may do or reach with another. Two of them
+ *   accept the `automation` shape, and each was decided by the change that first writes it: the MCP
+ *   scope (`workerScope`, which reads the automation's own `mcpServers` from `owner`'s
+ *   `AutomationDoc`, so a run in an object of its own gets exactly the servers an `owner`-hosted run
+ *   of the same automation gets) and the origin walk (`hostedFrom`, which reports the automation
+ *   origin). The rest accept the `web` shape alone — `StoredSessionOrigin` in agent.ts decodes it, or
+ *   `originFromRecord` narrows to it — and so refuse an `automation` record exactly as they refuse a
+ *   value this build cannot read: `originMayReadSessions` (the `dolly` tool's session reads),
+ *   `statusFrom`'s widest leg (`webRooted`), the message reach (`deliverFrom`), `homedTarget` and
+ *   `ownerAutomations`. An `owner`-hosted run is allowed some of those because its own conversation
+ *   reads as web-started; that gap for a run in its own object is required later work. `sessionOrigin`
+ *   itself never reads this record: it answers for a conversation in `owner`, and a session in an
+ *   object of its own has none there. `statusInHomedObject` — the read `statusFrom` and `task_status`
+ *   share — never reads it either: a target is placed by its `home:` and the two family edges, so the
+ *   target's own kind decides nothing there.
  * - **Presence readers**, which only need to know that `owner` created this session itself, take any
  *   record it finds, whatever the kind: `sessionFacts` (the push is accepted, and its row is marked
  *   as its own workspace), `publishRemote` (the creator's evidence for publishing it), `rowOrigin`
  *   (`RowOrigin.ownWorkspace`), `remoteOwnWorkspace` (a workspace still on its way) and
- *   `createChildForSessionObject` (a parentless session is at the top of a tree: depth 0). A record
- *   of the `automation` kind is accepted by all five today, exactly as an unknown value is, so the
- *   change that first writes one must decide each of them — whether the run's row states its own
- *   workspace, whether it may spawn, and at what depth — before it ships. Nothing is reachable
- *   meanwhile: nothing writes such a record.
+ *   `createChildForSessionObject` (a parentless session is at the top of a tree: depth 0). A run of an
+ *   automation relies on all five as they are: its row states its own workspace, its creator publishes
+ *   it, and it spawns at the top of a tree of its own.
  *
  * The checks it is read by, and nothing else:
  *
@@ -93,11 +100,11 @@ export function sessionOriginKey(publicId: PublicSessionId): string {
  * session's first push carries.
  *
  * `automation` is the second shape: a run of an automation, in an object of its own, recorded with
- * the automation's own id — the id its document in `AutomationDoc` has, never a conversation. It is
- * vocabulary in this change and nothing more: no path writes one yet (an automation run is still a
- * conversation in `owner`), and every reader of this record still treats it exactly as it treats a
- * value it does not know, so a record of this kind is refused where a `web` one is accepted. The
- * creation that writes it, behind the `automation` switch, is a later change.
+ * the automation's own id — the id its document in `AutomationDoc` has, never a conversation. Only
+ * the run's own creation writes one, and only while the `automation` switch is on; the readers that
+ * decide what such a session may reach keep refusing this kind wherever they accept `web` alone, and
+ * the ones that only ask whether `owner` created the session itself accept it as they accept any
+ * value (agent.ts's `originFromRecord` lists both groups).
  */
 export type SessionOriginRecord =
   | {
@@ -109,7 +116,7 @@ export type SessionOriginRecord =
       at: number;
     }
   | {
-      /** A run of an automation, in an object of its own: vocabulary, written by nothing yet. */
+      /** A run of an automation in an object of its own: written by that run's creation. */
       kind: "automation";
       /** The automation's id, as its run's document stores it (`AutomationProvenance.automationId`). */
       automationId: string;

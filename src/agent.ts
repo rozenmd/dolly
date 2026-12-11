@@ -4046,6 +4046,11 @@ export class Agent extends DurableObject<Env> {
    * the length a run settled here gets (`RUN_SUMMARY_CHARS`): a summary is a model's answer, and a
    * secret saved since the object's own borrow must not reach a stored run.
    *
+   * Nothing in the push says who sent it — Durable Object RPC carries no caller identity — so what
+   * bounds this is the run's own id, not the sender: only a row whose `publicId` is the pushed id and
+   * which is still `running` can be settled, and it is settled once. A push for any other session, or
+   * for a row already settled, writes nothing.
+   *
    * A failure is logged and never fails the push: the facts are already stored, and the object
    * resends a stopped push until `owner` confirms it, so the settle is retried then.
    */

@@ -755,7 +755,9 @@ function admitted(state: State, key: string) {
 
   const request = Object.hasOwn(state.requests, key) ? state.requests[key] : undefined;
 
-  const recorded = state.runs.find((entry) => entry.key === key && names(entry)) ?? (names(request) ? request : undefined);
+  const recorded =
+    state.runs.find((entry) => entry.key === key && names(entry)) ??
+    (names(request) ? request : undefined);
 
   if (recorded === undefined) return undefined;
 
@@ -1091,7 +1093,28 @@ async function admit(
   if (claim.status === "started")
     return { status: "started", conversationId: claim.conversationId };
 
-  if (claim.status !== "claimed") return claim;
+  if (claim.status !== "claimed") {
+    // A row can name a session whose creation never finished: a creator that does not get to publish
+    // leaves its open marker behind, and the row already records the id it minted. Such a duplicate
+    // finishes the creation instead of answering a session nobody ever began — the creation is
+    // idempotent, so the answer is still the id the row names.
+    if (claim.status === "duplicate" && objectRuns) {
+      const open = await runtime.objectRuns.marker(id, key);
+
+      if (open !== undefined) {
+        const resumed = await runtime.objectRuns.start({
+          automationId: id,
+          runKey: key,
+          agent,
+          ...(payload !== undefined && { payload }),
+        });
+
+        if (!("error" in resumed)) return { status: "duplicate", sessionId: resumed.publicId };
+      }
+    }
+
+    return claim;
+  }
 
   // The claim is committed: the row says this fire is running, and the session does not exist yet.
   // `owner` brings it into being, records its public id on the row, and begins it — or answers why

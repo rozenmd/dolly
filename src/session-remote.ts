@@ -124,8 +124,13 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "automation";
  * existed has none of them, so all read as off. A stored switch of any other type is off too, and
  * never affects `enabled` or `parents`.
  *
- * `automation` is read by nothing yet: this value is the vocabulary a later change creates an
- * automation run behind, and until it does, a stored `automation: true` moves no start anywhere.
+ * `automation` is read by `Automations.admit` (automations.ts) on every run, from `owner`'s cached
+ * read of this setting: on, the run is claimed in its document and created in an object of its own
+ * (agent.ts's `Agent.startAutomationRun`); off, the run is a conversation in `owner`, as it always
+ * was. A write can still land in the window a deploy overlaps: a PUT handled by this build can reach
+ * an `owner` still on the previous build, whose decode does not know the field — it stores the
+ * setting without `automation` and answers 200 with what it stored, so the switch can be absent
+ * although the PUT asked for it. Read the setting back before relying on such a write.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
@@ -135,13 +140,13 @@ export type SessionObjectsSetting = {
   /** A session started as an orchestrator. */
   orchestrator?: boolean;
   /**
-   * A run of an automation: the one switch no start reads yet.
+   * A run of an automation (automations.ts): on, it is created in an object of its own; off or absent,
+   * it is a conversation in `owner`, as it always was.
    *
    * A write of it can land in the window a deploy overlaps: a PUT handled by this build can reach an
    * `owner` still on the previous build, whose decode does not know the field — it stores the setting
    * without `automation` and answers 200 with what it stored, so the switch can be absent although the
-   * PUT asked for it. Nothing reads it yet, so no behaviour differs; the change that does read it must
-   * not rely on a write made in that window.
+   * PUT asked for it. Read the setting back before relying on such a write.
    */
   automation?: boolean;
 };
