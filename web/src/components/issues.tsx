@@ -21,7 +21,7 @@ import {
   type Section,
 } from "../lib/issues";
 import { ago } from "../lib/time";
-import { watchProjects } from "../lib/project-events";
+import { coalesceProjectEvents, watchProjects } from "../lib/project-events";
 import { Picker } from "./picker";
 
 /** One page of issues per section, and per project when "All projects" is selected. */
@@ -163,20 +163,39 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   useEffect(() => {
     if (!connected || state.enabled !== true) return;
 
-    const announce = (kind: "open" | "event", codes?: readonly string[]) => {
+    let opened = false;
+
+    const burst = coalesceProjectEvents((codes) => {
       liveSequence.current += 1;
       setLive({
         sequence: liveSequence.current,
-        kind,
+        kind: "event",
         ...(codes !== undefined && { codes }),
       });
       reloadRef.current();
-    };
+    });
 
-    return watchProjects(
-      () => announce("open"),
-      (event) => announce("event", event.codes),
+    const stop = watchProjects(
+      () => {
+        // The initial page load covers the first open; a reconnect has a gap to close.
+        if (!opened) {
+          opened = true;
+
+          return;
+        }
+
+        burst.clear();
+        liveSequence.current += 1;
+        setLive({ sequence: liveSequence.current, kind: "open" });
+        reloadRef.current();
+      },
+      (event) => burst.add(event.codes),
     );
+
+    return () => {
+      burst.clear();
+      stop();
+    };
   }, [connected, state.enabled]);
 
   return { ...state, live, reload };

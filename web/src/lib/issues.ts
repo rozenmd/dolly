@@ -404,21 +404,36 @@ export function stableRequest(
   return held?.key === key ? held : { key, id: mint() };
 }
 
+/** Comments oldest first by their own id, with a duplicate ignored. */
+function insertComment(
+  comments: readonly IssueComment[],
+  comment: IssueComment,
+): readonly IssueComment[] {
+  if (comments.some((entry) => entry.id === comment.id)) return comments;
+
+  return [...comments, comment].sort((left, right) => left.id - right.id);
+}
+
 /** Apply a status answer without dropping comments that arrived while the move was in flight. */
 export function applyStatus(thread: IssueThread, update: IssueUpdate): IssueThread {
-  const comments =
-    update.comment && !thread.comments.some((entry) => entry.id === update.comment?.id)
-      ? [...thread.comments, update.comment]
-      : thread.comments;
-
-  return { ...thread, issue: update.issue, comments };
+  return {
+    ...thread,
+    issue: update.issue,
+    comments: update.comment ? insertComment(thread.comments, update.comment) : thread.comments,
+  };
 }
 
 /** Append a comment to the thread as it is now, after any status answer that landed first. */
 export function applyComment(thread: IssueThread, comment: IssueComment): IssueThread {
-  if (thread.comments.some((entry) => entry.id === comment.id)) return thread;
+  return { ...thread, comments: insertComment(thread.comments, comment) };
+}
 
-  return { ...thread, comments: [...thread.comments, comment] };
+/** Keep a move's optimistic status over a live reread until its write answers. */
+export function withPendingStatus(
+  thread: IssueThread,
+  status: IssueStatus | undefined,
+): IssueThread {
+  return status ? { ...thread, issue: { ...thread.issue, status } } : thread;
 }
 
 /** One epic as the tracker answers it; its status is derived from its issues. */

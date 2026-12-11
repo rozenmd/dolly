@@ -67,15 +67,23 @@ function newCode(prefix: string, taken: ReadonlySet<string>) {
   }
 }
 
-/** Close the first-run model dialog, when the seeded owner has no model connected. */
+/**
+ * Close the first-run model dialog, when the seeded owner has no model connected. It can open a
+ * beat after the page's ready selector, so this waits for it to be gone rather than clicking once:
+ * a late dialog would otherwise cover the next click.
+ */
 async function dismissDialog(page: Page) {
   const close = page.locator('button[aria-label="Close dialog"]');
+  let gone = 0;
 
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
     if ((await close.count()) > 0) {
-      await close.click();
+      gone = 0;
+      await close.click().catch(() => {});
+    } else {
+      gone += 1;
 
-      return;
+      if (gone >= 5 && attempt >= 12) return;
     }
 
     await sleep(100);
@@ -216,6 +224,15 @@ test(
 
       await page.setViewportSize({ width: 1280, height: 900 });
 
+      // Record the switch's own event; the hook's reaction is exercised below.
+      await page.addInitScript(() => {
+        window.addEventListener("dolly:issue-tracker-changed", () => {
+          const root = document.documentElement;
+
+          root.dataset.trackerChanged = String(Number(root.dataset.trackerChanged ?? "0") + 1);
+        });
+      });
+
       // A projects read that started before the switch write must not overwrite the newer answer.
       // Hold the first read, turn the tracker on, announce the switch, release the newer answer,
       // then release the older one: the link must stay.
@@ -280,6 +297,9 @@ test(
       await setTracker(false);
 
       // The switch starts off, turns on through Settings, and the route answers from then on.
+      await page.evaluate(() => {
+        delete document.documentElement.dataset.trackerChanged;
+      });
       await open(page, "/settings/account", "#issue-tracker");
 
       const toggle = page.locator("#issue-tracker");
@@ -295,6 +315,7 @@ test(
       await toggle.click();
       await expect.poll(async () => (await setting()).enabled).toBe(true);
       await expect.poll(async () => await toggle.evaluate(toggleChecked)).toBe(true);
+      await expect(page.locator("html")).toHaveAttribute("data-tracker-changed", "1");
 
       // The link and its count appear only while the tracker is on.
       await open(page, "/", "#workspace-navigation");

@@ -19,6 +19,7 @@ import {
   stableRequest,
   type Issue,
   type IssueComment,
+  withPendingStatus,
   type IssuePage,
   type Project,
 } from "./issues";
@@ -369,7 +370,7 @@ describe("detail writes", () => {
     const moveAfterComment = applyStatus(commentThenMove, moved);
 
     expect(moveAfterComment.issue.status).toBe("in review");
-    expect(moveAfterComment.comments.map((entry) => entry.id)).toEqual([1, 2, 4, 3]);
+    expect(moveAfterComment.comments.map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
 
     const moveThenComment = applyComment(applyStatus(base, moved), later);
 
@@ -424,4 +425,12 @@ describe("epics", () => {
       ),
     ).toThrow();
   });
+});
+
+it("keeps a move's optimistic status over a live reread", () => {
+  const base = threadWith([comment(1, "First.")]);
+  const reread = { ...base, issue: { ...base.issue, status: "needs you" as const } };
+
+  expect(withPendingStatus(reread, "done").issue.status).toBe("done");
+  expect(withPendingStatus(reread, undefined).issue.status).toBe("needs you");
 });

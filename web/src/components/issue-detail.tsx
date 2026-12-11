@@ -12,6 +12,7 @@ import {
   readIssueThread,
   stableRequest,
   unlinkIssuePull,
+  withPendingStatus,
   type IssuePull,
   type IssueStatus,
   type IssueThread,
@@ -55,6 +56,7 @@ export function IssueDetail({
   const [pullError, setPullError] = useState("");
   const [reloadVersion, setReloadVersion] = useState(0);
   const loaded = useRef(false);
+  const pendingStatus = useRef<IssueStatus | undefined>(undefined);
   const statusRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const commentRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const linkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
@@ -72,7 +74,7 @@ export function IssueDetail({
 
         if (!signal.aborted) {
           loaded.current = true;
-          setThread(next);
+          setThread(withPendingStatus(next, pendingStatus.current));
         }
       } catch (cause) {
         if (!signal.aborted) setError(errorText(cause, "Could not read this issue."));
@@ -133,6 +135,7 @@ export function IssueDetail({
 
     setStatusBusy(status);
     setStatusError("");
+    pendingStatus.current = status;
     setThread({ ...thread, issue: { ...thread.issue, status } });
 
     const request = stableRequest(
@@ -153,11 +156,13 @@ export function IssueDetail({
       );
 
       statusRequest.current = undefined;
+      pendingStatus.current = undefined;
       setThread((held) => (held ? applyStatus(held, update) : held));
       setComment("");
       onChanged();
     } catch (cause) {
       // The exact issue before the optimistic move, keeping any comment that landed meanwhile.
+      pendingStatus.current = undefined;
       setThread((held) => (held ? { ...held, issue: before.issue } : before));
       setStatusError(errorText(cause, "Could not move this issue."));
     } finally {
