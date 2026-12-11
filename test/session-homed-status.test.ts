@@ -3,6 +3,7 @@ import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:te
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
@@ -635,6 +636,66 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
     }, BACKGROUND_CONTEXT);
   });
 
+  // The evidence block's own cutoffs, inside evidence extraction: a recorded shell command's head is
+  // 60 characters, a failure's subject 200, its error head 200, and a commit summary 80. Each call
+  // below carries the secret exactly across one of them, so masking the extracted fields would serve
+  // the fragment the clip kept (`commands run: … the-o` was the reproducible one).
+  await runInDurableObject(owner(), async (agent) => {
+    const invoked = (id: string, name: string, args: Record<string, string>): Message => ({
+      role: "assistant",
+      content: [{ type: "toolCall", id, name, arguments: args }],
+      api: "openai-responses",
+      provider: "openai",
+      model: MODEL,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse",
+      timestamp: 0,
+    });
+
+    const result = (
+      id: string,
+      name: string,
+      text: string,
+      isError: boolean,
+    ): ToolResultMessage => ({
+      role: "toolResult",
+      toolCallId: id,
+      toolName: name,
+      content: [{ type: "text", text }],
+      isError,
+      timestamp: 0,
+    });
+
+    await agent["harness"].commit(async (tx) => {
+      for (const message of [
+        // 55 characters of command before the secret: five of them fit in the 60-character head.
+        invoked("call_command", "shell", { command: `echo ${"c".repeat(50)}${SECRET}` }),
+        result("call_command", "shell", JSON.stringify({ exitCode: 0, stdout: "ok" }), false),
+        // 196 characters of subject before the secret (four survive the 200-character clip), and 195
+        // of error text (five survive its head).
+        invoked("call_failed", "shell", { command: `cat ${"d".repeat(192)}${SECRET}` }),
+        result("call_failed", "shell", `${"e".repeat(195)}${SECRET}${"f".repeat(500)}`, true),
+        // 70 characters of commit message before the secret: ten survive the 80-character summary.
+        invoked("call_commit", "workspace", {
+          action: "commit",
+          message: `${"g".repeat(70)}${SECRET}`,
+        }),
+        result("call_commit", "workspace", JSON.stringify({ ok: true }), false),
+      ])
+        await tx.appendEntry(target.conversation, {
+          kind: message.role === "assistant" ? "pi.assistant" : "pi.tool-result",
+          model: [message],
+        });
+    }, BACKGROUND_CONTEXT);
+  });
+
   // A caller in its own object, a web-started stranger to the target: main's widest leg allows it.
   const caller = await webSessionInObject();
   const conversation = await adoptedConversation(caller);
@@ -667,11 +728,17 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
 
   // The secret `owner` stores never leaves this object: title, tail and evidence are masked with the
   // list it keeps, exactly as the target's own object masks its answer. The mask lands before each
-  // clip, so not even the opening of the value — the part a clip that ran first would keep — is in
-  // the answer.
+  // clip — the answer's own and the extraction's — so not even the opening of the value, the part a
+  // clip that ran first would keep (four, five, ten or eleven characters here, depending on the
+  // limit), is in the answer.
   expect(read.text).not.toContain(SECRET);
-  expect(read.text).not.toContain(SECRET.slice(0, 8));
+  expect(read.text).not.toContain(SECRET.slice(0, 4));
   expect(read.text).toContain("[redacted]");
+
+  // The calls are still reported, with the mask where the secret was.
+  expect(read.text).toContain("commands run: echo ");
+  expect(read.text).toContain("✗ shell: cat ");
+  expect(read.text).toContain('git: commit "gg');
 
   // The lines only a caller `owner` hosts or a target's parent gets are absent (see the PR's Limits):
   // the mode, the model, the parent's id and the creation instant.

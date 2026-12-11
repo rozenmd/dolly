@@ -2518,14 +2518,18 @@ export class Coordination {
       ]),
     );
 
-    const facts = evidenceFromTranscript(entries);
+    const masked = (text: string) => redact(text, secrets);
+
+    // The mask runs before the extraction's own clips (a command head's 60 characters, a failure
+    // subject's 200, an error's head and tail, a commit summary's 80), so no fragment of a secret
+    // survives one of them and reaches the caller.
+    const facts = evidenceFromTranscript(entries, masked);
     // The status's own state, and the evidence block's wording for the same thing (`done`, as a
     // local read renders it, is `idle` to a session that runs in its own object).
     const failed = !working && facts.lastRunError !== undefined;
     const state = working ? ("running" as const) : failed ? ("error" as const) : ("idle" as const);
     const evidenceState: EvidenceState = working ? "running" : failed ? "error" : "done";
     const config = workspace?.config;
-    const masked = (text: string) => redact(text, secrets);
 
     // The same block a local read renders and a session object computes for itself, so a poll of
     // either host tells the same story. It is named by the target's PUBLIC id: a session in its own
