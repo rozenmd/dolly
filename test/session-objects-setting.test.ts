@@ -24,9 +24,12 @@ import { headers, signIn } from "./session";
  *
  * Real Durable Objects and real storage throughout: the route tests go through `SELF` into the
  * built Worker, the decode tests seed the key `owner` really reads, and the cost proof spies on
- * `owner`'s own storage instance (the style test/session-creation.test.ts uses). The one copy is
- * `previousBuildSetting`, main's whole decode (1a4012b) kept here so both compatibility directions
- * are measured against the build a rollback would run, rather than assumed.
+ * `owner`'s own storage instance (the style test/session-creation.test.ts uses). Two decoders are
+ * copied here, so both compatibility directions are measured against the builds that would run
+ * rather than assumed: `baseBuildSetting` is this branch's base (5a3340c), the build one deploy
+ * behind — the one a rollback runs, which knows `web` and `orchestrator` and not `automation` — and
+ * `previousBuildSetting` is main's worker-only decode (1a4012b), for the direction that predates
+ * the per-kind switches entirely.
  */
 
 const owner = () => env.AGENT.getByName("owner");
@@ -124,11 +127,13 @@ const PreviousBuildParentId = Schema.Trim.check(
   }),
 );
 
+const PreviousBuildParents = Schema.optional(
+  Schema.Array(PreviousBuildParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
+);
+
 const PreviousBuildStoredSetting = Schema.Struct({
   enabled: Schema.Boolean,
-  parents: Schema.optional(
-    Schema.Array(PreviousBuildParentId).check(Schema.isMaxLength(SESSION_OBJECT_PARENTS_MAX)),
-  ),
+  parents: PreviousBuildParents,
 });
 
 async function previousBuildSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
@@ -143,6 +148,42 @@ async function previousBuildSetting(stored: StoredValue): Promise<SessionObjects
   return {
     enabled: decoded.value.enabled,
     ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+  };
+}
+
+/**
+ * `storedSessionObjects` exactly as this branch's base (5a3340c, #346) has it: the decoder the build
+ * one deploy behind this one runs — the one a rollback would run, and the one an `owner` still
+ * rolling over during this deploy runs. It knows `web` and `orchestrator` (a kind switch is whatever
+ * a build wrote, read with `=== true`, so a value of the wrong type is that switch off and never the
+ * whole setting) and knows nothing of `automation`, which is the field this PR adds.
+ *
+ * `parents` is the same schema as above: the base's `Parents` is unchanged from it, so a copy that
+ * validated differently would measure a decoder nobody runs.
+ */
+const BaseBuildStoredSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Unknown),
+  orchestrator: Schema.optional(Schema.Unknown),
+});
+
+async function baseBuildSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
+  if (stored === undefined) return { enabled: false };
+
+  if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
+
+  const decoded = Schema.decodeUnknownOption(BaseBuildStoredSetting)(stored);
+
+  if (Option.isNone(decoded)) return { enabled: false };
+
+  return {
+    enabled: decoded.value.enabled,
+    ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web === true }),
+    ...(decoded.value.orchestrator !== undefined && {
+      orchestrator: decoded.value.orchestrator === true,
+    }),
   };
 }
 
@@ -336,12 +377,14 @@ describe("compatibility of the stored value", () => {
     await store(beforeTheSwitch);
 
     expect(await readSetting()).toEqual(beforeTheSwitch);
+    expect(await baseBuildSetting(beforeTheSwitch)).toEqual(beforeTheSwitch);
     expect(sessionObjectKindEnabled(await readSetting(), "automation")).toBe(false);
   });
 
-  it("is read by the previous build as the setting it knew, workers included", async () => {
-    // A value this pull request can store, read by the decoder a rollback would run: the switches
-    // are fields it does not know, and an unknown field must not turn a valid setting into "off".
+  it("is read by the base and the previous build as the setting each knew, workers included", async () => {
+    // A value this pull request can store, read by the decoder the build one deploy behind runs (the
+    // base, 5a3340c) and by the older worker-only one: `automation` is a field neither knows, and an
+    // unknown field must not turn a valid setting into "off", nor drop a switch the base does know.
     const withSwitches = {
       enabled: true,
       parents: [URL_ID],
@@ -350,6 +393,27 @@ describe("compatibility of the stored value", () => {
       automation: true,
     };
 
+    // The base keeps the two switches it has and drops only the field this PR adds. Asserting the
+    // whole value is what makes this a real check: a copy that lost `web`/`orchestrator` (as the
+    // worker-only decoder below does) would pass a shape-only comparison.
+    expect(await baseBuildSetting(withSwitches)).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: true,
+      orchestrator: true,
+    });
+    // The rolling-deploy case this change is built for: an `owner` still running the base reads a
+    // value carrying `automation` alone as the setting it knew. Nothing falls back to off, so no
+    // worker spawn changes behaviour for the minutes a deploy overlaps.
+    expect(await baseBuildSetting({ enabled: false, automation: true })).toEqual({
+      enabled: false,
+    });
+    expect(await baseBuildSetting({ enabled: true, web: true, automation: false })).toEqual({
+      enabled: true,
+      web: true,
+    });
+
+    // The older decoder, for the direction that predates the per-kind switches entirely.
     expect(await previousBuildSetting(withSwitches)).toEqual({
       enabled: true,
       parents: [URL_ID],
@@ -357,9 +421,6 @@ describe("compatibility of the stored value", () => {
     expect(await previousBuildSetting({ enabled: false, orchestrator: true })).toEqual({
       enabled: false,
     });
-    // The rolling-deploy case this change is built for: an `owner` still running a build that knows
-    // the other two switches reads a value carrying `automation` as the setting it knew. Nothing
-    // falls back to off, so no worker spawn changes behaviour for the minutes a deploy overlaps.
     expect(await previousBuildSetting({ enabled: false, automation: true })).toEqual({
       enabled: false,
     });
@@ -394,6 +455,15 @@ describe("compatibility of the stored value", () => {
       web: false,
       orchestrator: false,
       automation: false,
+    });
+    // The base reads the two switches it knows as off — a value it cannot trust is that switch off,
+    // never the whole setting — and ignores the field it does not know. Same for the older decoder
+    // above.
+    expect(await baseBuildSetting(malformed)).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: false,
+      orchestrator: false,
     });
     expect(await previousBuildSetting(malformed)).toEqual({ enabled: true, parents: [URL_ID] });
 
