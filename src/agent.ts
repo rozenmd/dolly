@@ -430,10 +430,22 @@ import {
 import {
   MAX_PUSH_PARTS,
   SearchPushAnswerSchema,
+  SearchStatsAnswerSchema,
   isSearchObjectName,
   type SearchPush,
   type SearchPushAnswer,
+  type SearchStatsAnswer,
 } from "./search-shard";
+import {
+  SEARCH_SHARD_CHECK_MS,
+  SEARCH_SHARD_CURRENT_KEY,
+  SEARCH_SHARD_FIRST,
+  SEARCH_SHARD_FULL_BYTES,
+  SearchShardCurrent,
+  searchShardName,
+  searchShardNumber,
+  storedSearchShard,
+} from "./search-assignment";
 import type { TranscriptSearch } from "./transcript-search";
 import {
   advanceScopes,
@@ -862,6 +874,15 @@ type CreateChild = {
   workspace: RemoteChildConfig;
   mode: string;
   depth: number;
+  /**
+   * The search object the parent's own object is assigned, so the child joins its tree
+   * (search-assignment.ts). It is the parent's stored adoption `shard`, never tool input — the
+   * calling object strips anything else — and `owner` still checks it before using it: a search
+   * object's name, from the numbered set, never ahead of the current number this instance knows.
+   * Absent or refused means the current object, which is what every parent built before this step
+   * and every parent `owner` hosts gets.
+   */
+  searchShard?: string;
 };
 
 /**
@@ -882,6 +903,8 @@ type CreateRemoteSession = {
   workspace: RemoteChildConfig;
   mode: string;
   depth: number;
+  /** The search object the parent's own object is assigned, as it handed it in (see `CreateChild`). */
+  searchShard?: string;
 };
 
 /**
@@ -909,7 +932,39 @@ type SessionClaim = {
    * than the fresh one a first create would have minted.
    */
   workspaceId?: string;
+  /**
+   * The search object this session's transcript feed was assigned at creation (search-assignment.ts).
+   * The claim is the ONLY record of it: no per-session key exists, so a retried or repaired creation
+   * reuses this name instead of choosing one, and a claim written before the assignment existed
+   * carries none — such a session stays unassigned rather than being given a name it was never
+   * created with. Read by this path alone.
+   */
+  searchShard?: string;
 };
+
+/**
+ * What the creator's one claim read can answer: the claim, and — beside it in the same batched get —
+ * the search object a worker's parent was assigned, which is a plain string (search-assignment.ts).
+ * The two never collide: a claim is an object and an assignment is a string.
+ */
+type ClaimRead = SessionClaim | string;
+
+/**
+ * The claim in such a read, when the value there is one: a value of any other type names no claim
+ * (nothing in this build writes one to a claim key), so a creator that finds one treats the key as
+ * unclaimed — which a creation can always do, since it is the only writer of that key.
+ */
+function claimedSession(value: ClaimRead | undefined): SessionClaim | undefined {
+  return Predicate.isString(value) ? undefined : value;
+}
+
+/**
+ * What this instance learned from `search-shard:current` (search-assignment.ts): the number it holds,
+ * or that the stored value is one this build cannot decode. The second case is not an error to fix by
+ * writing something else — a session still needs a search object, and the number stored is unknown —
+ * so creations take the first object while the alarm advances nothing.
+ */
+type SearchCurrentRead = { n: number } | { unreadable: true };
 
 /**
  * One session being created in an object of its own: the parts of that job the creator cannot
@@ -964,6 +1019,12 @@ export type SessionCreation = SessionCreationJob &
          * worker has none. Typed as the worker's own shape, so a resume can never switch kind.
          */
         resume?: (recorded: SessionClaim) => WorkerSessionCreation;
+        /**
+         * The search object the parent's own object handed in for this spawn (search-assignment.ts),
+         * checked by the creator with `parentSearchShard` before it is used and never written
+         * anywhere as it came.
+         */
+        searchShard?: string;
       }
     | {
         /** A session `owner` started itself, with no parent: a web-app session, today the only one. */
@@ -1129,6 +1190,9 @@ const CreateChildInput = Schema.Struct({
   workspace: Schema.Unknown,
   mode: Schema.String,
   depth: Schema.Number,
+  // The parent's own assignment, which `owner` checks again (`parentSearchShard`): optional in both
+  // directions of a rolling deploy, and absent from every parent built before this step.
+  searchShard: Schema.optional(Schema.String),
 });
 
 /**
@@ -1695,6 +1759,7 @@ function workerCreation(input: CreateRemoteSession): SessionCreation {
     config: input.workspace,
     ...(input.contentDigest !== undefined && { contentDigest: input.contentDigest }),
     depth: input.depth,
+    ...(input.searchShard !== undefined && { searchShard: input.searchShard }),
   };
 }
 
@@ -2421,6 +2486,12 @@ export class Agent extends DurableObject<Env> {
   /** Refusals of the same position in a row, and the give-up record once there have been enough. */
   private feedRefusals = 0;
   private feedStuck: FeedStuck | undefined;
+  /**
+   * A turn's local index pass failed, so it wrote no rows: the alarm indexes again from the index's
+   * own watermark before it pushes (see `retryFeedIndex`). In memory on purpose — the next turn's own
+   * pass resumes from the same watermark, so an eviction costs a delay, not a part.
+   */
+  private feedIndexRetry = false;
   /** Its own task-graph watch: a run starting or ending is a running-dot change. */
   private factsGraph?: AbortController | undefined;
   private factsRunning: boolean | undefined;
@@ -2467,6 +2538,17 @@ export class Agent extends DurableObject<Env> {
   private webCycleOpen = 0;
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
+  /**
+   * `search-shard:current` as this instance read it (search-assignment.ts), as one shared promise: two
+   * concurrent first creations read the key once, and every later creation takes the value it
+   * answered. Undefined until a creation asks, which is why an `owner` that assigns nothing never
+   * reads it and the alarm's fullness check does nothing at all — it never reads the key itself.
+   */
+  private searchCurrentRead: Promise<SearchCurrentRead> | undefined;
+  /** When the alarm last asked the current search object's counters (SEARCH_SHARD_CHECK_MS apart). */
+  private searchCheckedAt: number | undefined;
+  /** A search object that would not answer `stats` (one built before it), logged once. */
+  private searchStatsUnavailable = false;
 
   private draftWatch() {
     return new DraftWatch(
@@ -4282,10 +4364,19 @@ export class Agent extends DurableObject<Env> {
     if (adopted === undefined)
       return { error: "This object hosts no session, so it has no children" };
 
+    // Anything the caller's input says about a search object is dropped here: the only name this
+    // object ever hands in is its own adoption's, so no tool input and nothing a model chose can move
+    // a child onto another object.
+    const { searchShard: _ignored, ...request } = input;
+
     const created = await this.env.AGENT.getByName("owner").createChildForSessionObject({
-      ...input,
+      ...request,
       // The parent is this object's own session: `owner` verifies the claim against its directory.
       parentPublicId: adopted.publicId,
+      // The tree's search object, from this object's own adoption record: a child inherits hop by
+      // hop through the spawn call `owner` already receives, and `owner` checks the name before it
+      // uses it (search-assignment.ts).
+      ...(adopted.shard !== undefined && { searchShard: adopted.shard }),
     });
 
     if ("error" in created) return created;
@@ -4803,7 +4894,17 @@ export class Agent extends DurableObject<Env> {
   private async createSessionObjectNow(
     creation: SessionCreation,
   ): Promise<CreatedObjectSession | { error: string }> {
-    const recorded = await this.ctx.storage.get<SessionClaim>(creation.claimKey);
+    // The one read the claim costs, in the shape `main` reads it: the claim itself. No per-session
+    // record exists for the search assignment — the name lives in the claim, and a child's comes from
+    // its parent's own object (search-assignment.ts).
+    const claimed = await this.ctx.storage.get<ClaimRead>(creation.claimKey);
+
+    const recorded = claimedSession(claimed);
+
+    // A retried or repaired creation keeps the search object its claim recorded, and a claim with none
+    // (one written before the assignment existed) keeps none: this step never picks a name for a
+    // session it did not create.
+    let searchShard = storedSearchShard(recorded?.searchShard);
 
     // A retried create keeps the id it minted, whatever its length: the home and the object's name
     // are already that id. The record is this object's own write of a minted id, so a value that is
@@ -4893,6 +4994,11 @@ export class Agent extends DurableObject<Env> {
           ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
           meta: plan.meta,
         });
+
+        // Its search object, decided once, right before the put that records it
+        // (search-assignment.ts): a session with no parent takes the current one, and this is the only
+        // place in `owner` that reads the number — a first create that is about to claim.
+        searchShard = await this.currentSearchShard();
       }
 
       // The wake that finishes a web creation this one does not is scheduled **before** its claim is
@@ -4906,7 +5012,10 @@ export class Agent extends DurableObject<Env> {
       // session, so nothing here is ever rewritten.
       if (recorded === undefined)
         await this.ctx.storage.put({
-          [plan.claimKey]: plan.claim(publicId),
+          [plan.claimKey]: {
+            ...plan.claim(publicId),
+            ...(searchShard !== undefined && { searchShard }),
+          },
           [homeKey(publicId)]: sessionObjectName(publicId),
           // A workspace this creation made, remembered for the sessions that join it later: the
           // same put as the claim, so the record exists exactly when the session does — a create
@@ -4937,7 +5046,7 @@ export class Agent extends DurableObject<Env> {
       // deadline later, and it costs no storage beyond the alarm write `arm` already makes.
       await this.armWebCreationRepair();
 
-      return this.finishWebCreation(plan, publicId);
+      return this.finishWebCreation(plan, publicId, searchShard);
     }
 
     // The session's own id is only known now: the config and the first prompt carry a token where
@@ -4945,12 +5054,26 @@ export class Agent extends DurableObject<Env> {
     const config = resolvedConfig(plan, publicId);
     const prompt = resolveRemoteIds(plan.prompt, publicId);
 
+    // A worker's search object, decided on the branch that is about to claim: the name its parent's
+    // own object handed in, when it passes `parentSearchShard` (so a whole tree shares one for ever),
+    // and the current object otherwise — a parent hosted in `owner`, one built before this step, or a
+    // name this build refuses. `searchShard` above is the retry's answer, and a retry decides nothing
+    // here, so a retried spawn costs no read.
+    if (recorded === undefined)
+      searchShard =
+        (await this.parentSearchShard(
+          creation.kind === "worker" ? creation.searchShard : undefined,
+        )) ?? (await this.currentSearchShard());
+
     // A worker writes its claim again on a retry, exactly as it always has: a replanned spawn can
     // bring a new workspace and a new branch (`Coordination` re-runs with the same request id and
     // prompt, and its digest covers the prompt only), so the branches `owner` handed it — the ones
     // `pullOwned` checks a pull request against — are the ones this attempt will run on.
     await this.ctx.storage.put({
-      [plan.claimKey]: plan.claim(publicId),
+      [plan.claimKey]: {
+        ...plan.claim(publicId),
+        ...(searchShard !== undefined && { searchShard }),
+      },
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: plan.parent,
       [childBranchKey(publicId)]: branchesOf(publicId, config),
@@ -4971,6 +5094,10 @@ export class Agent extends DurableObject<Env> {
       kind: plan.kind,
       parentPublicId: plan.parent,
       parentDepth: plan.depth,
+      // The search object this tree shares: recorded with the adoption, in the same write the object
+      // makes when it adopts, and never rewritten (an object restarts with it). An older object
+      // ignores the field and is simply never fed.
+      ...(searchShard !== undefined && { searchShard }),
     });
 
     if ("error" in adopted)
@@ -5003,6 +5130,7 @@ export class Agent extends DurableObject<Env> {
   private async finishWebCreation(
     plan: WebSessionCreation,
     publicId: PublicSessionId,
+    searchShard: string | undefined,
   ): Promise<CreatedObjectSession | { error: string }> {
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
@@ -5014,6 +5142,10 @@ export class Agent extends DurableObject<Env> {
         thinkingLevel: normalizeEffort(plan.model, plan.thinkingLevel),
       }),
       kind: plan.kind,
+      // The search object this session's feed pushes to, from the claim that assigned it
+      // (search-assignment.ts): a repeat and `owner`'s repair read the same name back, and an older
+      // object ignores the field and is simply never fed.
+      ...(searchShard !== undefined && { searchShard }),
     });
 
     if ("error" in adopted) {
@@ -5055,6 +5187,216 @@ export class Agent extends DurableObject<Env> {
     await this.ctx.storage.delete(webOpenKey(publicId));
 
     return { publicId, finished: true, workspaceId: plan.meta.workspaceId };
+  }
+
+  // ── Which search object a new session is assigned (search-assignment.ts) ──
+
+  /**
+   * The search object a new parentless session takes: the current number, read from `owner`'s own
+   * small key at most once per instance.
+   *
+   * It is read only by a creation that is about to assign — `createSessionObjectNow`, on the branch
+   * that writes the claim — so a deployment that creates no session in an object of its own (the
+   * setting off, every session `owner` hosts) never reads it, and the alarm's fullness check never has
+   * a number to check. A session that inherits its parent's object never reads it either, and neither
+   * does a retry: both have their name already.
+   *
+   * Absent is SEARCH_SHARD_FIRST, and so is a stored value this build cannot decode: the key is
+   * `owner`'s own write of one number and every shape of it this build knows decodes, so an unreadable
+   * one is a fault — logged, once — and the session still gets an object, the first one, rather than
+   * failing its creation. The alarm never advances (see `advanceSearchShard`): a number it cannot read
+   * is not overwritten with a smaller one.
+   */
+  private async currentSearchShard(): Promise<string> {
+    const current = await this.searchCurrent();
+
+    return searchShardName("n" in current ? current.n : SEARCH_SHARD_FIRST);
+  }
+
+  /**
+   * The search object a spawning session's own object handed in for its child, when this build can
+   * use it: a name from the numbered set, and — when this instance knows the current number — never
+   * ahead of it. Undefined means the child takes the current object.
+   *
+   * The name comes from the calling object rather than from a record of `owner`'s, deliberately: the
+   * only place a tree's assignment is kept is the parent's own adoption record, and a per-session
+   * copy in `owner` would be a new key for every session this step must not add. It grants the caller
+   * nothing it did not already have — a session object already pushes to whichever search object it
+   * names, and a search object checks no caller (search-shard.ts) — and what the check buys is that no
+   * session can drag a new tree onto an object the numbered set has moved past, or onto a name that
+   * is not a numbered search object at all.
+   */
+  private async parentSearchShard(candidate: string | undefined): Promise<string | undefined> {
+    const name = storedSearchShard(candidate);
+
+    if (name === undefined) return undefined;
+
+    const number = searchShardNumber(name);
+
+    if (number === undefined) return undefined;
+
+    // The number is compared only when this instance has already read it: a child that inherits costs
+    // no read of `search-shard:current`, which is what keeps its creation at zero added operations.
+    const read = this.searchCurrentRead;
+
+    if (read === undefined) return name;
+
+    let current: SearchCurrentRead;
+
+    try {
+      current = await read;
+    } catch {
+      // A read that failed says nothing about the number; the name check is what is left.
+      return name;
+    }
+
+    // A number this build cannot decode cannot be compared either: the name check is all there is.
+    return "n" in current && number > current.n ? undefined : name;
+  }
+
+  /**
+   * `search-shard:current`, read at most once per instance: the promise is kept, so two creations that
+   * start together await the same read and it costs one key. A read that fails is not kept — the next
+   * creation asks again, rather than every later creation on this instance failing on a thrown read it
+   * never retried — but it does fail the creation that met it, as every other read on this path does.
+   */
+  private searchCurrent(): Promise<SearchCurrentRead> {
+    if (this.searchCurrentRead === undefined) {
+      const read = this.readSearchCurrent();
+
+      this.searchCurrentRead = read;
+      read.catch(() => {
+        if (this.searchCurrentRead === read) this.searchCurrentRead = undefined;
+      });
+    }
+
+    return this.searchCurrentRead;
+  }
+
+  /** The one read: the stored number, decoded at this boundary, or that it is not one this build knows. */
+  private async readSearchCurrent(): Promise<SearchCurrentRead> {
+    const stored = await this.ctx.storage.get<unknown>(SEARCH_SHARD_CURRENT_KEY);
+
+    if (stored === undefined) return { n: SEARCH_SHARD_FIRST };
+
+    const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(SearchShardCurrent)(stored));
+
+    if (decoded === undefined) {
+      console.warn("search-shard.current.unreadable", { key: SEARCH_SHARD_CURRENT_KEY });
+
+      return { unreadable: true };
+    }
+
+    return { n: decoded.n };
+  }
+
+  /**
+   * Whether the current search object is full, asked from `owner`'s existing alarm and never from a
+   * creation: one `stats()` call (counters, no scan), at most once per alarm pass and at most once
+   * every SEARCH_SHARD_CHECK_MS, and nothing at all until this instance knows the current number —
+   * which it only does after it assigned a session to one, so an `owner` on a deployment that assigns
+   * nothing does no call, no read and no write here. It arms no wake of its own: it rides an alarm pass
+   * that was happening anyway, so the check's own cost can never keep the object awake.
+   *
+   * Past SEARCH_SHARD_FULL_BYTES the key advances to the next number and the following parentless
+   * session takes the new object. The number never goes down, assignments already made are not touched,
+   * and the sessions assigned to the object that just filled stay there (an overshoot is accepted).
+   * Every failure is swallowed: a search object that cannot answer — one built before `stats` existed,
+   * during the deploy — leaves the number where it is and is logged once, and the alarm's other duties
+   * are untouched.
+   */
+  private async advanceSearchShard(): Promise<void> {
+    const read = this.searchCurrentRead;
+
+    // Nothing assigned by this instance, so no number was read: no read here either, and nothing to
+    // advance. That is every `owner` on a deployment where no session was created in an object of its
+    // own, and it is also how a key holding a value this build cannot read is left alone.
+    if (this.role !== "owner" || read === undefined) return;
+
+    const now = Date.now();
+
+    if (this.searchCheckedAt !== undefined && now - this.searchCheckedAt < SEARCH_SHARD_CHECK_MS)
+      return;
+
+    this.searchCheckedAt = now;
+
+    let current: SearchCurrentRead;
+
+    try {
+      current = await read;
+    } catch {
+      // The read that assigned nothing failed too: there is no number to check, and the next creation
+      // asks again.
+      return;
+    }
+
+    // A value this build cannot decode is never written over: the number it holds is unknown, and a
+    // replacement could go backwards. Creations keep taking the first object; this key stays as it is.
+    if (!("n" in current)) return;
+
+    const name = searchShardName(current.n);
+
+    let stats: SearchStatsAnswer;
+
+    try {
+      // The contract's own decoding, at the RPC boundary: an answer that does not carry the counters —
+      // an older object, a version that renamed one — advances nothing rather than being trusted.
+      const answer = await this.env.SEARCH.getByName(name).stats();
+
+      const decoded = Option.getOrUndefined(
+        Schema.decodeUnknownOption(SearchStatsAnswerSchema)(answer),
+      );
+
+      if (decoded === undefined) {
+        this.warnSearchCheck(name, "an answer this build cannot read");
+
+        return;
+      }
+
+      stats = decoded;
+    } catch (cause) {
+      this.warnSearchCheck(name, cause);
+
+      return;
+    }
+
+    // A finite count past the ceiling, and nothing else: a missing, `NaN` or infinite `textBytes` is
+    // not a full object, and `>` alone would be true for `Infinity`.
+    if (!(stats.textBytes > SEARCH_SHARD_FULL_BYTES)) return;
+
+    const next = current.n + 1;
+
+    try {
+      await this.ctx.storage.put(SEARCH_SHARD_CURRENT_KEY, { n: next });
+    } catch (cause) {
+      // The number stays where it is and the next window tries again: a lost write is not an advance.
+      this.warnSearchCheck(name, cause);
+
+      return;
+    }
+
+    this.searchCurrentRead = Promise.resolve({ n: next });
+
+    console.log("search-shard.advance", {
+      event: "search_shard_advance",
+      from: current.n,
+      to: searchShardName(next),
+      textBytes: stats.textBytes,
+      ceiling: SEARCH_SHARD_FULL_BYTES,
+    });
+  }
+
+  /** One line per instance for the fullness check's failures: a soft fault, never thrown anywhere. */
+  private warnSearchCheck(shard: string, cause: unknown) {
+    if (this.searchStatsUnavailable) return;
+
+    this.searchStatsUnavailable = true;
+
+    console.warn("search-shard.check_failed", {
+      event: "search_shard_check_failed",
+      shard,
+      ...exceptionDetails(cause),
+    });
   }
 
   /**
@@ -7731,6 +8073,46 @@ export class Agent extends DurableObject<Env> {
     return local === undefined ? undefined : { local, pushed: watermark };
   }
 
+  /**
+   * A turn's local index pass failed — a secrets read that rejected, a storage fault — so it wrote no
+   * rows at all. For a session with a search object that is not "nothing new": the feed reads an empty
+   * backlog, arms nothing, and the turn's text would wait for another turn to be indexed. The failure
+   * is kept, and the alarm indexes again from the index's own watermark before it pushes; the same
+   * back-off a rejected push uses bounds it. Nothing is stored.
+   */
+  private async retryFeedIndex(cause: unknown) {
+    this.feedIndexRetry = true;
+
+    await this.retryFeed(cause);
+  }
+
+  /**
+   * The alarm's feed pass: first, a local index pass that failed is tried again from its own
+   * watermark — a pass that succeeds now writes the rows the failed one never wrote, and the feed
+   * below pushes them. A pass with no index retry pending is the feed's own pass, unchanged. A second
+   * failure stays pending and is retried at the next deadline rather than dropped.
+   */
+  private async feedRetry(): Promise<void> {
+    if (this.feedIndexRetry) {
+      const conversation = this.adopted?.conversation;
+
+      this.feedIndexRetry = false;
+
+      if (conversation !== undefined)
+        try {
+          await this.transcripts.index(conversation);
+        } catch (cause) {
+          this.feedIndexRetry = true;
+
+          await this.retryFeed(cause);
+
+          return;
+        }
+    }
+
+    await this.feedTranscript();
+  }
+
   /** A rejected push: the cursor stays, the failure backs off, and the alarm retries it. */
   private async retryFeed(cause?: unknown) {
     this.feedFailures += 1;
@@ -9850,16 +10232,20 @@ export class Agent extends DurableObject<Env> {
             // what it did before: with no shard the check below is one comparison on the adoption
             // record already in memory, and no storage read, no statement, no call and no alarm.
 
-            const indexed = this.transcripts
-              .index(api.conversationId)
-              .catch((error) => console.warn("transcripts.index", error));
+            const assigned = this.role === "session" && this.adopted?.shard !== undefined;
+            const indexed = this.transcripts.index(api.conversationId);
 
             this.ctx.waitUntil(
-              this.role === "session" && this.adopted?.shard !== undefined
+              assigned
                 ? indexed
+                    // A local pass that failed wrote no rows at all, so the feed would read an empty
+                    // backlog and arm nothing: this session's text would wait for another turn. For a
+                    // session with a search object the alarm indexes again from the index's own
+                    // watermark, then pushes, which is why the failure is kept rather than logged.
+                    .catch((error) => this.retryFeedIndex(error))
                     .then(() => this.feedTranscript())
                     .catch((error) => console.warn("transcript-feed", error))
-                : indexed,
+                : indexed.catch((error) => console.warn("transcripts.index", error)),
             );
 
             const sandboxes = workspaceSandboxes(state, this.workspaceNameOf(api.conversationId));
@@ -11453,7 +11839,7 @@ export class Agent extends DurableObject<Env> {
           ) {
             this.feedRetryAt = undefined;
             yield* Effect.promise(() =>
-              this.rows.scope("alarm:transcript_feed", () => this.feedTranscript()),
+              this.rows.scope("alarm:transcript_feed", () => this.feedRetry()),
             );
           }
 
@@ -11511,6 +11897,13 @@ export class Agent extends DurableObject<Env> {
           }
 
           yield* this.arm(this.harness.wake());
+
+          // Whether the current search object is full, so the next parentless session moves to the
+          // next one (search-assignment.ts). It runs last, after the pass's own deadline is written and
+          // after every other duty, and outside this pass's promise: it is an RPC to another object,
+          // and nothing about it may delay the alarm or fail it. It arms nothing of its own, and an
+          // instance that assigned nothing returns from it without a read or a call.
+          if (this.role === "owner") this.ctx.waitUntil(this.advanceSearchShard());
 
           // Close the row-count window here too, on the same one-a-minute rate: the alarm runs
           // its own statements, and the meter never arms an alarm or a timer of its own.

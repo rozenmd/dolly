@@ -313,6 +313,10 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   // published, and the three reads its own publication makes (no parent's registry to check, its origin
   // record, its home). The batched settings read is the new session object borrowing `owner`'s defaults
   // when it starts (`remoteDefaults`), which is that object's own cost, not the creation's.
+  //
+  // One read is the search assignment's (search-assignment.ts): a new parentless session reads the
+  // current number once — the extra key this creation costs, and the only one. The claim is read on its
+  // own, one key, as it always was.
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
     // The claim first: a repeat answers it before anything is validated.
     `create:${requestId}`,
@@ -322,6 +326,8 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     "credential:anthropic",
     "credential:opencode-go",
     "opencode-go:models",
+    // The object this session's feed pushes to, decided before the claim records it.
+    "search-shard:current",
     [
       "settings:default-model",
       "settings:default-effort",
@@ -337,7 +343,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     sessionOriginKey(publicId),
     homeKey(publicId),
   ]);
-  expect(counted(puts)).toEqual({ get: 9, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toEqual({ get: 10, put: 1, list: 0, delete: 1 });
 
   /** Every recorded call, in the order the runtime made them: vitest numbers all spies together. */
   const sequence = () =>
@@ -368,8 +374,9 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
 
   // One put of five keys — the claim, the home, the origin record, the open marker and the routing
   // gate's flag — then the adoption, the session's own setup, the publication its creator owes it, and
-  // the marker's removal. No `child-parent:` and no `child-branch:`, because a web session has no parent
-  // and no spawn.
+  // the marker's removal. No `child-parent:` and no `child-branch:`, because a web session has no
+  // parent and no spawn; no per-session record of the search assignment either, which lives in the
+  // claim's own value.
   expect(sequence()).toEqual([
     `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
     `adopt ${publicId}`,
@@ -398,6 +405,8 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     workspaceId: expect.any(String),
     speed: "standard",
     autoFallback: true,
+    // The claim's own copy of the assignment, in the same value a retry reads: no second write.
+    searchShard: "search-1",
   });
   expect(await stored("owner", homeKey(publicId))).toBe(home);
   expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
@@ -496,7 +505,7 @@ it("claims and begins an orchestrator in one put, with the flag in both records"
 
   // One put, and the same reads and the same single put a plain web creation makes: the kind adds
   // no storage operation to the creation, and nothing is written before the acknowledgement.
-  expect(counted(puts)).toEqual({ get: 9, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toEqual({ get: 10, put: 1, list: 0, delete: 1 });
 
   // The claim a repeat or a repair rebuilds it from carries the flag, so a retried start is the
   // same orchestrator — never a plain one, and never a second session.

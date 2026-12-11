@@ -491,10 +491,12 @@ it("writes one claim put before it answers, with the workspace record in it, and
   const id = started(answered);
   const workspaceId = createdSession(answered).workspaceId;
 
-  // One put before the answer, and nothing else: the claim's own five keys, and — in the same put —
-  // the record a later session joining this workspace reads, under the workspace the claim stores.
-  // No `session:`, `session-alias:`, `session-meta:`, directory record or `workspace:` names the
-  // session or its conversation, and no later put exists.
+  // One put before the answer, and nothing else: the claim's own five keys, the search object its
+  // transcript feed pushes to (search-assignment.ts, in the claim's own value rather than a key), and —
+  // in the same put — the record a later session joining this workspace reads, under the workspace the
+  // claim stores. No `session:`,
+  // `session-alias:`, `session-meta:`, directory record or `workspace:` names the session or its
+  // conversation, and no later put exists.
   expect(writesOf(spies)).toEqual([
     [
       `create:${requestId}`,
@@ -505,6 +507,12 @@ it("writes one claim put before it answers, with the workspace record in it, and
       `workspace-source:${workspaceId}`,
     ].sort(),
   ]);
+
+  // The assignment itself: a start with no parent takes the current object, and the name is the
+  // claim's own copy — the put writes no key for it.
+  expect(await stored<{ searchShard?: string }>("owner", `create:${requestId}`)).toMatchObject({
+    searchShard: "search-1",
+  });
   expect((await keysOf("owner")).filter((key) => key.startsWith("workspace-source:"))).toEqual([
     `workspace-source:${workspaceId}`,
   ]);
