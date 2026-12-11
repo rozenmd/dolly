@@ -132,10 +132,10 @@ async function recordOrigin(publicId: PublicSessionId, orchestrator?: boolean) {
 }
 
 /**
- * The origin record a later change will write when an automation run gets an object of its own:
- * `{ kind: "automation", automationId, at }`, in the same put as the home. Nothing in this build
- * writes one — an automation run is still a conversation in `owner` — so the tests below write it
- * by hand, exactly as the web record was written before its creation path existed.
+ * The origin record `owner` writes when an automation's run gets an object of its own:
+ * `{ kind: "automation", automationId, at }`, in the same put as the home. The creation path lives
+ * in agent.ts's `startAutomationRun` (test/automation-run-object.test.ts drives it); these tests
+ * write the record by hand, so each reader of it is decided in one place.
  */
 async function recordAutomationOrigin(
   publicId: PublicSessionId,
@@ -672,33 +672,33 @@ it("gives a web session owner created in its own object every server, with no re
 }, 60_000);
 
 /**
- * The `automation` origin record (session-origin.ts): the vocabulary this change adds, and the one
- * record no path writes yet — an automation run is still a conversation in `owner`.
+ * The `automation` origin record (session-origin.ts): what a run of an automation looks like in an
+ * object of its own.
  *
  * The readers that decide a permission refuse it exactly as they refuse a record they cannot read
- * (`hostedFrom` and what it feeds, `homedTarget`, `deliverFrom`, `ownerAutomations`), and the ones
- * that read the record for its presence accept it by presence, as they accept any record `owner`
- * wrote (`rowOrigin`, `createChildForSessionObject`, `sessionFacts`, the push-kind agreement). Both
- * are pinned here, one test per reader, because the later change that creates a run in an object of
- * its own is the change that has to decide each of them and change the test to say so. None of it is
- * reachable today: nothing writes a record of this kind.
+ * (`originMayReadSessions`, `webRooted`, `homedTarget`, `deliverFrom`'s target leg,
+ * `ownerAutomations`), and the ones that read it for what a run may use or by presence accept it as
+ * any record `owner` wrote (`workerScope`, `rowOrigin`, `createChildForSessionObject`, `sessionFacts`
+ * and the push-kind agreement). Both are pinned here, one test per reader, so the change that
+ * creates a run in an object of its own moved exactly one of them (`workerScope`) and says why.
  */
-it("gives an automation origin record no origin to walk to, at no cost (hostedFrom)", async () => {
+it("answers where a run of an automation came from, at no cost (hostedFrom)", async () => {
   const id = mintObjectSessionId();
   const origin = await recordAutomationOrigin(id);
   const unknown = mintObjectSessionId();
 
-  // What is stored is the record this test wrote, of the kind this build now knows: the answers
-  // below are about that kind, not about a value that failed to decode.
+  // What is stored is the record this test wrote, of the kind this build knows.
   expect(await stored("owner", sessionOriginKey(id))).toEqual(origin);
   expect(origin).toMatchObject({ kind: "automation", automationId: expect.any(String) });
 
   const spies = await countStorage();
 
   // The walk `selfQueryFor` (the `dolly` tool) and the MCP scope make: no `child-parent:` to follow,
-  // and an origin record this build does not accept as an origin — the answer an id with nothing
-  // recorded gets, which is what a record of this kind has always answered.
-  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toBeUndefined();
+  // so the answer is `owner`'s own origin record — a run of the automation it names. The permission
+  // readers downstream still refuse it (`originMayReadSessions`), which its own test pins.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toEqual({
+    origin: { kind: "automation", automationId: origin.automationId },
+  });
 
   const counted = {
     get: spies.get.mock.calls.length,
@@ -723,7 +723,7 @@ it("gives an automation origin record no origin to walk to, at no cost (hostedFr
   expect(unknownCounted).toEqual(counted);
 });
 
-it("gives a session whose origin record is an automation no MCP server (workerScope)", async () => {
+it("gives a run of an automation no MCP server when its automation is gone (workerScope)", async () => {
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put("mcp:servers", {
       linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
@@ -734,8 +734,11 @@ it("gives a session whose origin record is an automation no MCP server (workerSc
 
   await recordAutomationOrigin(id);
 
-  // The scope is resolved from the walk above, so a record of this kind resolves to none: not a
-  // narrowed copy of the web answer, the answer an id `owner` cannot place gets.
+  // A run's servers are its automation's, read from `owner`'s own `AutomationDoc` (`workerScope` →
+  // `automationRunScope`); this record names an automation that was never stored, so the answer is
+  // the failing-closed one — and it is the same answer an id `owner` cannot place gets, which is
+  // what makes this the reader's only failing leg. A run whose automation lists servers gets exactly
+  // those (test/automation-run-object.test.ts drives it).
   const borrowed = await owner().ownerMcp(id);
   const unknown = await owner().ownerMcp(mintObjectSessionId());
 
