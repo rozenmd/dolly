@@ -827,11 +827,16 @@ export type CoordinationDeps = {
    * a session object relays it to `owner` (`statusFrom`), the only object that keeps them, so no
    * permission ever rests on a session object's own `reachesAll` — which reads every adopted
    * conversation as web-started. Undefined leaves `reach`'s refusal, and so does an `{ error }`.
+   *
+   * `readOnly` is the caller's own workspace, read where it lives: it can only narrow, and `owner`
+   * applies it as the veto `reach` has after the two family edges, never before them (`statusInHomedObject`) — a
+   * read-only worker still reads its own parent, as main lets it.
    */
   statusElsewhere?: (
     caller: ConversationId,
     id: string,
     lines: number,
+    readOnly: boolean,
   ) => Promise<RemoteStatus | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
@@ -2225,7 +2230,7 @@ export class Coordination {
     // reach.
     if (!reached.ok) {
       const elsewhere = yield* attempt("session.status_elsewhere", () =>
-        this.statusElsewhere(caller, id, lines),
+        this.statusElsewhere(caller, id, lines, context),
       );
 
       if (elsewhere === undefined) return { ok: false as const, error: reached.error };
@@ -2346,21 +2351,27 @@ export class Coordination {
    *
    * The in-memory shape gate comes first: it is the one `homed` asks for a message, so an id that
    * cannot name a session in an object of its own costs no read and no RPC — which is what a
-   * deployment that hosts nothing sees. Main's read-only rule is the rung's own business, because
-   * the caller's workspace lives in whichever object hosts it (`statusElsewhere` there). A rung that
-   * fails is a refusal in this object's words, never a failed call.
+   * deployment that hosts nothing sees. The caller's own read-only workspace goes with the question
+   * (it lives in this object, whichever role it is) so the rung that keeps the records can apply
+   * main's veto after the family edges. A rung that fails is a refusal in this object's words, never
+   * a failed call.
    */
   private async statusElsewhere(
     caller: ConversationId,
     id: string,
     lines: number,
+    context: Context,
   ): Promise<RemoteStatus | { error: string } | undefined> {
     const elsewhere = this.deps.statusElsewhere;
 
     if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
 
     try {
-      return await elsewhere(caller, id, lines);
+      const readOnly = isReadOnly(
+        await this.harness.snapshot(ConversationWorkspace, caller, context),
+      );
+
+      return await elsewhere(caller, id, lines, readOnly);
     } catch {
       return undefined;
     }

@@ -1234,6 +1234,7 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
     ...(status.title !== undefined && { title: status.title }),
     ...(status.stopped !== undefined && { stopped: status.stopped }),
     ...(status.errorMessage !== undefined && { errorMessage: status.errorMessage }),
+    ...(status.published !== undefined && { published: status.published }),
   };
 }
 
@@ -2484,7 +2485,8 @@ export class Agent extends DurableObject<Env> {
     // `task_status` for a target in an object of its own that `reach` did not place: `owner` decides
     // from its own records, and a session object relays the question to `owner` — never answering it
     // from its own `reachesAll`, which reads every adopted conversation as web-started.
-    statusElsewhere: (caller, id, lines) => this.statusElsewhere(caller, id, lines),
+    statusElsewhere: (caller, id, lines, readOnly) =>
+      this.statusElsewhere(caller, id, lines, readOnly),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
       const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
@@ -4999,6 +5001,7 @@ export class Agent extends DurableObject<Env> {
     caller: ConversationId,
     id: string,
     lines: number,
+    readOnly: boolean,
   ): Promise<RemoteStatus | { error: string } | undefined> {
     if (this.role === "owner") {
       const answer = await this.statusInHomedObject(
@@ -5010,22 +5013,18 @@ export class Agent extends DurableObject<Env> {
           mayReachAll: () => this.reachesEverySession(caller),
         },
         lines,
-        {},
+        { readOnly },
       );
 
       return "error" in answer ? answer : answer.status;
     }
 
-    // Main's read-only leg, from the caller's own workspace, before anything is asked: a read-only
-    // session stays within its own family, and this rung only ever asks about a session outside it.
-    // `owner` cannot read this workspace, so the veto is applied here — it only ever narrows, and a
-    // refusal names the target no differently from the one `reach` gives.
-    if (isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, BACKGROUND_CONTEXT)))
-      return { error: unreachableSession(id) };
-
     try {
+      // The caller's own read-only flag travels with the question, never in place of `owner`'s
+      // authorisation: `owner` applies it as main's veto — after the two family edges, before the
+      // widest one — so a read-only worker still reads its own parent, as main lets it.
       const answer = readStatusFromAnswer(
-        await this.env.AGENT.getByName("owner").statusFrom(this.callerName(), id, lines),
+        await this.env.AGENT.getByName("owner").statusFrom(this.callerName(), id, lines, readOnly),
       );
 
       if (answer === undefined) return undefined;
@@ -5195,7 +5194,7 @@ export class Agent extends DurableObject<Env> {
     fromPublicId: string,
     toId: string,
     lines: number,
-    options?: { stateOnly?: boolean },
+    readOnly?: boolean,
   ): Promise<StatusFromAnswer> {
     this.ownerOnly();
 
@@ -5209,7 +5208,7 @@ export class Agent extends DurableObject<Env> {
       toId,
       { id: from, mayReachAll: () => this.webRooted(from) },
       lines,
-      options ?? {},
+      { readOnly: readOnly === true },
     );
   }
 
@@ -5229,7 +5228,7 @@ export class Agent extends DurableObject<Env> {
     toId: string,
     actor: { id: string; mayReachAll: () => Promise<boolean> },
     lines: number,
-    options: { stateOnly?: boolean },
+    options: { stateOnly?: boolean; readOnly?: boolean },
   ): Promise<{ status: RemoteStatus } | { error: string }> {
     const to = parsePublicId(toId);
 
@@ -5247,12 +5246,14 @@ export class Agent extends DurableObject<Env> {
     if (records.get(homeKey(to)) !== sessionObjectName(to)) return { error: unknownSession(toId) };
 
     // The three edges `Coordination.reach` knows, in its order: a child it spawned, its parent, and
-    // — for a session that may reach every session, and never itself — any other session.
+    // — for a session that may reach every session, and never itself — any other session. The
+    // read-only veto sits between them, exactly as `reach` has it: a read-only session keeps its own
+    // family, and only the widest leg is refused. The caller's flag narrows and grants nothing.
     const family =
       records.get(remoteParentKey(to)) === actor.id ||
       records.get(remoteParentKey(actor.id)) === to;
 
-    if (actor.id !== to && !family && !(await actor.mayReachAll()))
+    if (actor.id !== to && !family && (options.readOnly === true || !(await actor.mayReachAll())))
       return { error: unreachableSession(toId) };
 
     try {
@@ -5260,9 +5261,22 @@ export class Agent extends DurableObject<Env> {
       // `remoteChildStatus` forwards to. `stateOnly` is passed through for a children list, and the
       // answer is read through the same guard a relayed one is: a target object one deploy behind
       // answers without a field this build knows, and one ahead may answer a shape it does not.
-      const status = readStatusAnswer(await this.remoteStatus(to, clampLines(lines), options));
+      const status = readStatusAnswer(
+        await this.remoteStatus(to, clampLines(lines), {
+          ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }),
+        }),
+      );
 
-      return status === undefined ? { error: unknownSession(toId) } : { status };
+      if (status === undefined) return { error: unknownSession(toId) };
+
+      // A session whose publication `owner` never confirmed is not one the directory holds yet: the
+      // home is written before the parent's registry commit, and a worker whose parent died in that
+      // window must not be readable as if it were listed (its object heals first, then says which
+      // it is). Absent — an object one deploy behind — reads as published, so nothing this build
+      // cannot see is taken away.
+      if (status.published === false) return { error: unknownSession(toId) };
+
+      return { status };
     } catch {
       // An object that cannot answer (a create still adopting it, a restarting object) or an
       // answer this build cannot read is main's unknown-session refusal, never a failed call.
@@ -6422,6 +6436,8 @@ export class Agent extends DurableObject<Env> {
 
         return {
           state,
+          // After `healPublication`, so a publication the repair just confirmed reads as published.
+          published: this.adopted?.begun === true,
           ...(metadata?.title !== undefined && { title: metadata.title }),
           ...(stopped !== undefined && { stopped }),
           ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),

@@ -10,6 +10,7 @@ import { mintObjectSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { GitHubThreads } from "../src/github-inbox";
+import { Children } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
 import { Agent } from "../src/agent";
 
@@ -30,6 +31,7 @@ import { Agent } from "../src/agent";
  * | web-rooted, writable            | another session's worker in its object  | reads       | refuses     |
  * | web-rooted, writable            | its own child in its object             | reads       | stops it    |
  * | web-rooted, read-only           | either stranger above                   | refuses     | refuses     |
+ * | web-rooted, read-only           | its own parent                          | reads       | refuses     |
  * | not web-rooted                  | either stranger above                   | refuses     | refuses     |
  * | a session in its own object     | a parentless web session in its object  | reads       | refuses     |
  * | a session in its own object     | another session's worker in its object  | reads       | refuses     |
@@ -38,7 +40,9 @@ import { Agent } from "../src/agent";
  * "reads" is what `task_status` shows for a session in its own object: its state, its title, its
  * evidence block when its object sends one, and its transcript tail — the fields the tool shows for
  * a local session, minus the mode, model and creation instant, which only the target's own parent
- * records here.
+ * records here. A target whose publication `owner` never confirmed is not readable at all: it is a
+ * worker whose parent died between the home write and the registry commit, and the directory does
+ * not hold it yet.
  *
  * Real Durable Objects, real storage and real RPC throughout: `createSession`, `createWebSession`
  * and `spawnChild` are the production creation paths, `Coordination.status`/`cancel` are the calls
@@ -159,10 +163,14 @@ async function webSessionInOwner(workspace?: { repository: string }) {
 }
 
 /** A web session `owner` creates in an object of its own, through the one web creation path. */
-async function webSessionInObject() {
+async function webSessionInObject(workspace?: { repository: string }) {
   await owner().setSessionObjects(false, undefined, { web: true });
 
-  const created = await owner().createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
+  const input = { model: MODEL, requestId: crypto.randomUUID() };
+
+  const created = await owner().createWebSession(
+    workspace === undefined ? input : { ...input, workspace },
+  );
 
   if ("error" in created) throw new Error(`the web creation was refused: ${created.error}`);
 
@@ -392,7 +400,7 @@ it("reads and refuses from a session in its own object, through owner's records 
   if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
 
   expect(read.text).toContain(`Task \`${target}\` — *done* (idle)`);
-  expect(asked).toHaveBeenCalledWith(sender, target, 12);
+  expect(asked).toHaveBeenCalledWith(sender, target, 12, false);
 
   // A stop needed no rung: `cancel_task` may only stop a task the caller spawned, `reach` answers
   // for those, and a target it cannot place is one this session did not spawn — main's sentence,
@@ -433,11 +441,127 @@ it("refuses a session in its own object whose root is not the web app, or which 
   const conversation = await adoptedConversation(readonly);
   const asked = vi.spyOn(Agent.prototype, "statusFrom");
 
+  // The veto travels with the question (`readOnly`), and `owner` applies it after the family edges:
+  // this stranger is refused, and the refusal names the target as main's does.
   expect(await statusIn(sessionObjectNameOf(readonly), conversation, target)).toEqual({
     ok: false,
     error: notReachable(target),
   });
-  expect(asked).not.toHaveBeenCalled();
+  expect(asked).toHaveBeenCalledWith(readonly, target, 12, true);
+}, 180_000);
+
+it("lets a read-only worker read its own parent, and refuses it every stranger", async () => {
+  // A parent in its own object, started on a repository, so a child of it has a checkout to be
+  // read-only about — and the child's parent is a session in an object of its own, which is the
+  // only way a parent read reaches this rung.
+  const parent = await webSessionInObject({ repository: "octo/app" });
+
+  const spawned = await runInDurableObject(object(parent), (agent) =>
+    agent["spawnChild"](parent, {
+      content: "Read only, please",
+      requestId: crypto.randomUUID(),
+      mode: "ask",
+    }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  const conversation = await adoptedConversation(spawned.id);
+
+  // Its own workspace is read-only, which is what main vetoes the widest leg with…
+  expect(
+    await runInDurableObject(object(spawned.id), (agent) => agent["isReadOnly"](conversation)),
+  ).toBe(true);
+
+  // …and main checks the family edges before that veto, so its own parent is readable.
+  const read = await statusIn(sessionObjectNameOf(spawned.id), conversation, parent);
+
+  if (!read.ok) throw new Error(`the parent's status was refused: ${read.error}`);
+
+  expect(read.text).toContain(`Task \`${parent}\` — *done* (idle)`);
+
+  // A session it did not spawn and cannot reach is refused, with main's words.
+  const stranger = await webSessionInObject();
+
+  expect(await statusIn(sessionObjectNameOf(spawned.id), conversation, stranger)).toEqual({
+    ok: false,
+    error: notReachable(stranger),
+  });
+}, 180_000);
+
+it("refuses a worker whose publication was never confirmed, and reads it once it is", async () => {
+  const sender = await webSessionInObject();
+
+  // The window `owner` cannot close: it recorded the worker's home, started its object, and the
+  // parent died before the registry commit. `session-parent.test.ts` covers the same state.
+  const parent = await webSessionInObject();
+
+  const spawned = await runInDurableObject(object(parent), (agent) =>
+    agent["spawnChild"](parent, { content: "Half a spawn", requestId: crypto.randomUUID() }),
+  );
+
+  if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
+
+  const worker = { id: spawned.id };
+
+  await idle(worker.id);
+
+  // Unpublish it the way that window leaves it: no confirmed publication in its own record, and no
+  // registry entry in its parent's.
+  await runInDurableObject(object(worker.id), async (agent, state) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("the worker adopted no session");
+
+    agent["adopted"] = { ...adopted, begun: false };
+    await state.storage.put("session-home:adopted", { ...adopted, begun: false });
+  });
+
+  await runInDurableObject(object(parent), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const children = await tx.doc(Children, (await agent["adopted"])!.conversation);
+
+      delete children.children[Object.keys(children.children)[0] ?? ""];
+    }, BACKGROUND_CONTEXT);
+  });
+
+  // The window really is simulated: `owner` cannot confirm the publication any more, and the
+  // worker's own object answers `published: false` for it.
+  expect(await owner().recordsChild(worker.id)).toBe(false);
+  expect(await object(worker.id).status()).toMatchObject({ published: false });
+
+  // Not a session the directory holds yet: refused as unknown, by either caller.
+  expect(
+    await statusIn(sessionObjectNameOf(sender), await adoptedConversation(sender), worker.id),
+  ).toEqual({ ok: false, error: unknownSession(worker.id) });
+
+  const hosted = await webSessionInOwner();
+
+  expect(await statusIn("owner", hosted.conversation, worker.id)).toEqual({
+    ok: false,
+    error: unknownSession(worker.id),
+  });
+
+  // Confirming the publication in the worker's own record makes it readable again — the mark is
+  // the gate, not anything about this rung.
+  await runInDurableObject(object(worker.id), async (agent, state) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("the worker adopted no session");
+
+    agent["adopted"] = { ...adopted, begun: true };
+    await state.storage.put("session-home:adopted", { ...adopted, begun: true });
+  });
+
+  const read = await statusIn(
+    sessionObjectNameOf(sender),
+    await adoptedConversation(sender),
+    worker.id,
+  );
+
+  if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+
+  expect(read.text).toContain(`Task \`${worker.id}\` — *done* (idle)`);
 }, 180_000);
 
 it("stops its own child in its own object idempotently, and nothing it did not spawn", async () => {

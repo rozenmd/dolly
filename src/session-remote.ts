@@ -205,6 +205,14 @@ const RemoteStatusSchema = Schema.Struct({
   stopped: Schema.optional(Schema.Literals(["error", "aborted"])),
   /** Its last run's error message, when it failed (the same text a local wake's `Error:` shows). */
   errorMessage: Schema.optional(Schema.String),
+  /**
+   * Whether `owner` has confirmed its publication (the object's own `begun` mark, written once
+   * `owner` says the parent's registry holds it). `false` is a worker whose spawn died in the
+   * window between `owner` recording its home and the parent's registry commit: it exists, it can
+   * report, and it is in no list, so a read of it is refused rather than served. Absent from an
+   * object built before the field existed, which is read as published.
+   */
+  published: Schema.optional(Schema.Boolean),
 });
 
 export type RemoteStatus = typeof RemoteStatusSchema.Type;
