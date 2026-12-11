@@ -1,0 +1,109 @@
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { projectEvent, watchProjects } from "./project-events";
+
+class Socket {
+  static instances: Socket[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  close = vi.fn();
+  constructor(readonly url: URL) {
+    Socket.instances.push(this);
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  Socket.instances = [];
+});
+
+function setup() {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", { location: { href: "https://dolly.example/issues" } });
+  vi.stubGlobal("WebSocket", Socket);
+  const open = vi.fn();
+  const event = vi.fn();
+  const stop = watchProjects(open, event);
+
+  return { open, event, stop };
+}
+
+it("reads a projects event with and without codes, and rejects anything else", () => {
+  expect(projectEvent(JSON.stringify({ type: "projects", version: 3, codes: ["ACME"] }))).toEqual({
+    type: "projects",
+    version: 3,
+    codes: ["ACME"],
+  });
+  expect(projectEvent(JSON.stringify({ type: "projects", version: 4 }))).toEqual({
+    type: "projects",
+    version: 4,
+  });
+  expect(projectEvent(JSON.stringify({ type: "sessions", version: 4 }))).toBeNull();
+  expect(projectEvent("not json")).toBeNull();
+});
+
+it("opens the tracker feed and rereads on every open", () => {
+  const { open, stop } = setup();
+  const socket = Socket.instances[0];
+
+  expect(socket.url.href).toBe("wss://dolly.example/api/projects/events");
+  socket.onopen!();
+  expect(open).toHaveBeenCalledTimes(1);
+  socket.onclose!();
+  vi.advanceTimersByTime(1000);
+  expect(Socket.instances).toHaveLength(2);
+  Socket.instances[1].onopen!();
+  expect(open).toHaveBeenCalledTimes(2);
+  stop();
+});
+
+it("applies a newer event and ignores versions a connection already passed", () => {
+  const { event, stop } = setup();
+  const socket = Socket.instances[0];
+
+  socket.onopen!();
+  socket.onmessage!({
+    data: JSON.stringify({ type: "projects", version: 5, codes: ["ACME"] }),
+  });
+  socket.onmessage!({
+    data: JSON.stringify({ type: "projects", version: 4, codes: ["BOLT"] }),
+  });
+  socket.onmessage!({
+    data: JSON.stringify({ type: "projects", version: 5, codes: ["BOLT"] }),
+  });
+  expect(event).toHaveBeenCalledTimes(1);
+  expect(event).toHaveBeenCalledWith({ type: "projects", version: 5, codes: ["ACME"] });
+
+  // A new connection starts a new version sequence.
+  socket.onclose!();
+  vi.advanceTimersByTime(1000);
+  Socket.instances[1].onopen!();
+  Socket.instances[1].onmessage!({
+    data: JSON.stringify({ type: "projects", version: 1 }),
+  });
+  expect(event).toHaveBeenCalledTimes(2);
+  stop();
+});
+
+it("backs off dropped sockets and stops retrying on cleanup", () => {
+  const { stop } = setup();
+
+  Socket.instances[0].onclose!();
+  vi.advanceTimersByTime(999);
+  expect(Socket.instances).toHaveLength(1);
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(2);
+
+  Socket.instances[1].onclose!();
+  vi.advanceTimersByTime(1999);
+  expect(Socket.instances).toHaveLength(2);
+  vi.advanceTimersByTime(1);
+  expect(Socket.instances).toHaveLength(3);
+
+  stop();
+  Socket.instances[2].onclose!();
+  vi.advanceTimersByTime(60_000);
+  expect(Socket.instances).toHaveLength(3);
+});

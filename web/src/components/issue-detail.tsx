@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { XMarkIcon } from "@heroicons/react/16/solid";
 import {
   ISSUE_STATUSES,
@@ -12,6 +12,7 @@ import {
 } from "../lib/issues";
 import { ago } from "../lib/time";
 import { IconButton } from "./ui";
+import type { IssueTracker } from "./issues";
 
 function errorText(cause: unknown, fallback: string) {
   return cause instanceof Error && cause.message ? cause.message : fallback;
@@ -24,16 +25,18 @@ function errorText(cause: unknown, fallback: string) {
  */
 export function IssueDetail({
   issueKey,
+  live,
   onChanged,
   onClose,
 }: {
   issueKey: string;
+  /** The tracker's live feed: reread this issue when its project changed. */
+  live?: IssueTracker["live"];
   /** A write landed: the list and the sidebar count can refetch. */
   onChanged: () => void;
   onClose: () => void;
 }) {
   const [thread, setThread] = useState<IssueThread | null>(null);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [comment, setComment] = useState("");
   const [statusBusy, setStatusBusy] = useState<IssueStatus | null>(null);
@@ -41,41 +44,65 @@ export function IssueDetail({
   const [statusError, setStatusError] = useState("");
   const [commentError, setCommentError] = useState("");
   const [reloadVersion, setReloadVersion] = useState(0);
+  const loaded = useRef(false);
   const parsed = parseIssueKey(issueKey);
 
   const load = useCallback(
     async (signal: AbortSignal) => {
       const target = parseIssueKey(issueKey);
 
-      if (!target) {
-        setLoading(false);
-
-        return;
-      }
+      if (!target) return;
 
       try {
         const next = await readIssueThread(target.code, target.number, signal);
 
-        if (!signal.aborted) setThread(next);
+        if (!signal.aborted) {
+          loaded.current = true;
+          setThread(next);
+        }
       } catch (cause) {
         if (!signal.aborted) setError(errorText(cause, "Could not read this issue."));
-      } finally {
-        if (!signal.aborted) setLoading(false);
       }
     },
     [issueKey],
   );
 
+  const loadedKey = useRef("");
+
   useEffect(() => {
     const controller = new AbortController();
 
-    setThread(null);
-    setLoading(true);
+    if (loadedKey.current !== issueKey) {
+      loadedKey.current = issueKey;
+      loaded.current = false;
+      setThread(null);
+    }
+
     setError("");
     void load(controller.signal);
 
     return () => controller.abort();
-  }, [load, reloadVersion]);
+  }, [load, reloadVersion, issueKey]);
+
+  const liveSequence = live?.sequence ?? 0;
+  const liveKind = live?.kind;
+  const liveCodes = live?.codes?.join(",") ?? "";
+
+  useEffect(() => {
+    if (liveSequence === 0) return;
+
+    // The first open is covered by the load already on its way; a later open has a gap to close.
+
+    if (liveKind === "open" && !loaded.current) return;
+
+    const target = parseIssueKey(issueKey);
+
+    if (!target) return;
+
+    if (liveCodes && !liveCodes.split(",").includes(target.code)) return;
+
+    setReloadVersion((held) => held + 1);
+  }, [liveSequence, liveKind, liveCodes, issueKey]);
 
   const move = async (status: IssueStatus) => {
     if (!thread || !parsed || thread.issue.status === status) return;
@@ -172,7 +199,7 @@ export function IssueDetail({
             Retry
           </button>
         </div>
-      ) : loading || !thread ? (
+      ) : !thread ? (
         <div className="issue-detail-skeleton" aria-label="Loading issue">
           <span />
           <span />

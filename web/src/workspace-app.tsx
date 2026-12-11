@@ -1985,6 +1985,7 @@ export function WorkspaceApp() {
                     issueOpen ? (
                       <IssueDetail
                         issueKey={issueKey}
+                        live={tracker.live}
                         onChanged={() => {
                           setIssuesRefresh((held) => held + 1);
                           tracker.reload();
