@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
 import { runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Agent } from "../src/agent";
 import { AutomationIndex } from "../src/automations";
@@ -306,6 +307,45 @@ forEachHome(
           text: expect.stringContaining(AUTOMATION_TOOL_REFUSAL),
         },
       ]);
+    },
+  },
+);
+
+forEachHome(
+  "a web-started session's tools work the same in either home",
+  async (home) => {
+    home.script(
+      scripted([
+        {
+          call: { name: "retitle_session", arguments: () => ({ title: "Parity web title" }) },
+        },
+        { say: "Renamed" },
+      ]),
+    );
+
+    // The composer's own start, then the owner's first message: no spawn, no briefing, no parent.
+    await home.startWeb("Name this session", { answer: "Renamed" });
+
+    const row = await home.row((settled) => settled.title === "Parity web title");
+
+    return {
+      // The reply's own text, so a home that answers something else cannot pass on the flags alone.
+      results: await toolFacts(home),
+      title: row.title,
+    };
+  },
+  {
+    // No gap: a web-started session in an object of its own is the same adopted session a spawned
+    // worker is, so `retitle_session` moves the row `owner` serves for it either way.
+    baseline: (observation) => {
+      expect(observation.results).toEqual([
+        {
+          tool: "retitle_session",
+          isError: false,
+          text: expect.stringContaining("Parity web title"),
+        },
+      ]);
+      expect(observation.title).toBe("Parity web title");
     },
   },
 );
@@ -682,6 +722,150 @@ async function ownerAutomationNames(home: Home): Promise<string[]> {
   )(await response.json());
 
   return parsed.automations.map((automation) => automation.name);
+}
+
+forEachHome(
+  "a worker spawned from a web-started session",
+  async (home) => {
+    home.script(
+      scripted([
+        {
+          call: {
+            name: "spawn_task",
+            arguments: () => ({ prompt: "Report what you find", mode: "ask" }),
+          },
+        },
+        { say: "Spawned" },
+      ]),
+    );
+
+    await home.startWeb("Spawn a worker", { answer: "Spawned" });
+
+    return {
+      // The reply names the child's own id, its url and its creation instant, which are per home (a
+      // conversation id and an empty url there, a public id and a link here): the observation pins
+      // what the tool said happened, not the number it names.
+      results: (await toolFacts(home)).map(({ tool, isError, text }) => ({
+        tool,
+        isError,
+        spawned: text?.startsWith("Spawned task `") === true,
+      })),
+      children: await childrenOf(home),
+    };
+  },
+  {
+    // A web-app session is a session at the root of the tree in either home: its `spawn_task`
+    // creates a child exactly as any other session's does, and the child's object is recorded under
+    // it. (A web root records no spawn depth, and the boundary accepts the `0` a session at the top
+    // of its own tree sends — agent.ts `createChildForSessionObject`.)
+    baseline: (observation) => {
+      expect(observation.results).toEqual([{ tool: "spawn_task", isError: false, spawned: true }]);
+      expect(observation.children).toBe(1);
+    },
+  },
+);
+
+forEachHome(
+  "a web-started session is messaged by another one",
+  async (home) => {
+    let target = "";
+
+    home.script(
+      scripted([
+        { say: "Hello from the first" },
+        { say: "Hello from the second" },
+        {
+          call: {
+            name: "send_to_session",
+            arguments: () => ({ id: target, message: "Parity message to the first session" }),
+          },
+        },
+        { say: "Sent" },
+      ]),
+    );
+
+    // Two sessions started the way the composer starts them: the second messages the first.
+    await home.startWeb("Say hello first", { answer: "Hello from the first" });
+
+    target = home.publicId;
+
+    await home.startWeb("Say hello second", { answer: "Hello from the second" });
+    await home.prompt("Message the first session", { answer: "Sent" });
+
+    return {
+      results: (await home.toolResults())
+        .filter(({ tool }) => tool === "send_to_session")
+        // The target is the session's own id, which is per home: the observation names what the
+        // reply said, not that id.
+        .map(({ tool, isError, text }) => ({
+          tool,
+          isError,
+          text: text.split(target).join("<target>"),
+        })),
+      received: await received(home, target),
+    };
+  },
+  {
+    // No gap in the owner home: both sessions are conversations there, so the message arrives.
+    baseline: (observation) => {
+      expect(observation.results).toEqual([
+        {
+          tool: "send_to_session",
+          isError: false,
+          text: "Delivery `tool:<task>` status=started: It was idle, so the message started a new turn.",
+        },
+      ]);
+      expect(observation.received).toBe(true);
+    },
+    // Recorded gap: a web session in an object of its own cannot name another one. The lookup that
+    // lets a web-app session message any other session (`send_to_session`'s reach) answers from the
+    // sender's own object, where the other session is not a child, a parent or the chief, so the
+    // target reads as unknown and the message is never delivered. The session-messaging PR owns
+    // reach for a parentless session; this records the answer this branch gives, nothing else.
+    expectedGap: () => ({
+      reason: "a web session in its own object cannot reach another one with send_to_session",
+      expect: {
+        results: [
+          {
+            tool: "send_to_session",
+            isError: false,
+            text: "No task/session with id `<target>`.",
+          },
+        ],
+        received: false,
+      },
+    }),
+  },
+);
+
+/** The children `owner` lists for the scenario's session. */
+async function childrenOf(home: Home) {
+  const response = await home.route("GET", `/api/sessions/${home.publicId}/children`);
+
+  if (response.status !== 200) return -1;
+
+  const parsed = Schema.decodeUnknownOption(
+    Schema.fromJsonString(
+      Schema.Struct({ children: Schema.Array(Schema.Struct({ id: Schema.String })) }),
+    ),
+  )(await response.text());
+
+  return Option.isNone(parsed) ? -1 : parsed.value.children.length;
+}
+
+/** Whether `target`'s transcript holds the message this scenario delivered to it. */
+async function received(home: Home, target: string): Promise<boolean> {
+  const response = await home.route("GET", `/api/sessions/${target}`);
+
+  if (response.status !== 200) return false;
+
+  const parsed = Schema.decodeUnknownOption(Schema.fromJsonString(Snapshot))(await response.text());
+
+  if (Option.isNone(parsed)) return false;
+
+  return parsed.value.entries
+    .flatMap((entry) => entry.model ?? [])
+    .some((message) => messageText(message).includes("Parity message to the first session"));
 }
 
 /** The tool results the model was handed, reduced to the facts a comparison is about. */

@@ -1001,7 +1001,22 @@ for (const repository of ["octocat/project", ""]) {
     await dialog.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(dialog).not.toBeVisible();
     const defaults = { thinkingLevel: "medium", speed: "standard", autoFallback: true };
-    expect(creates).toEqual([config ? { ...defaults, workspace: config } : defaults]);
+
+    // The composer names the start it posts, so a retry after a lost response is the same session;
+    // the key is read off the body so the rest of it is still compared exactly.
+    const keys = creates.map(
+      (body) =>
+        Schema.decodeUnknownSync(Schema.Struct({ requestId: Schema.String }))(body).requestId,
+    );
+
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+
+    expect(creates).toEqual([
+      config
+        ? { ...defaults, workspace: config, requestId: keys[0] }
+        : { ...defaults, requestId: keys[0] },
+    ]);
     expect(messages).toHaveLength(2);
     expect(messages[0]).toEqual(messages[1]);
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix the failing tests");
@@ -1074,11 +1089,21 @@ test("enrolls an App repository and anchors a new workspace to its default branc
   );
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).not.toBeVisible();
+  // The composer names the start it posts; the key is read off the body so the rest of it is still
+  // compared exactly.
+
+  const { requestId } = Schema.decodeUnknownSync(Schema.Struct({ requestId: Schema.String }))(
+    created,
+  );
+
+  expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+
   expect(created).toEqual({
     thinkingLevel: "medium",
     speed: "standard",
     autoFallback: true,
     workspace: { repository: "octocat/project", ref: "develop" },
+    requestId,
   });
 });
 

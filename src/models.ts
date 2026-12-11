@@ -185,6 +185,15 @@ export const NewSession = Schema.Struct({
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),
   /** Start it as an orchestrator (orchestrator.ts), listed under the chief of staff. */
   orchestrator: Schema.optional(Schema.Boolean),
+  /**
+   * An idempotency key for the start, minted by the caller (the web app's composer, per submit): a
+   * retried request that carries the same one is the same session, never a second one. A session
+   * started in its own object claims on it (`create:<requestId>`, agent.ts `webClaimKey`); a
+   * session `owner` hosts mints its own id and accepts the field without using it, exactly as
+   * `POST /api/sessions` behaved before it existed. Bounded like every other creation path's
+   * request id (1 to 256 characters), so a caller cannot name an unbounded confirmation key.
+   */
+  requestId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
 });
 
 export const ChildMessage = Schema.Struct({

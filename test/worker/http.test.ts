@@ -1,8 +1,8 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "../session";
-import { ACCESS_COOKIE } from "../../src/auth-cookie";
+import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../../src/auth-cookie";
 import { chatgptProvider } from "../../src/chatgpt-login";
 
 it("serves the rendered workspace at the Worker root and its real bundled assets", async () => {
@@ -63,6 +63,135 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
     asset.headers.getSetCookie().filter((cookie) => cookie.startsWith(`${ACCESS_COOKIE}=`)),
   ).toEqual([]);
   expect(counted.renew).toBe(1);
+});
+
+it("keeps a browser signed in that only holds the cookie a previous version gave it", async () => {
+  // Exactly what the previous version wrote for a finished sign-in: a 32-byte base64url token,
+  // recorded only as a hashed `auth:session:` record beside the write-once owner, with nothing in
+  // the `auth` object. No reset: the object instances this isolate already has are the ones a
+  // deploy leaves behind, which is the state under test.
+  // The previous version's helper, exactly: base64url of 32 random bytes, 43 characters.
+  const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
+  );
+
+  const key = btoa(String.fromCharCode(...digest))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("auth:owner", { id: 1, login: "octocat" });
+    await state.storage.put(`auth:session:${key}`, {
+      ownerId: 1,
+      expires: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+  });
+
+  // A browser: it sends the cookies it holds and keeps the ones each answer sets.
+  const jar = new Map([[RENEWAL_COOKIE, token]]);
+
+  const keep = (response: Response) => {
+    for (const header of response.headers.getSetCookie()) {
+      const [pair, ...attributes] = header.split(";").map((part) => part.trim());
+      const separator = pair.indexOf("=");
+      const name = pair.slice(0, separator);
+
+      if (attributes.some((attribute) => /^max-age=0$/i.test(attribute))) jar.delete(name);
+      else jar.set(name, pair.slice(separator + 1));
+    }
+
+    return response;
+  };
+
+  // The headers a browser attaches to its own requests: the cookie jar, plus the origin headers
+  // the Worker checks on anything that changes state.
+  const headers = () => ({
+    Cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
+    Origin: "https://worker",
+    "Sec-Fetch-Site": "same-origin",
+    "Content-Type": "application/json",
+  });
+
+  const ask = async (path: string, init: RequestInit = {}) =>
+    keep(await SELF.fetch(`https://worker${path}`, { ...init, headers: headers() }));
+
+  // A page load copies the legacy record into the `auth` object and hands the browser an access
+  // cookie of its own.
+  const navigation = keep(
+    await SELF.fetch("https://worker/", {
+      headers: { ...headers(), "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
+    }),
+  );
+
+  expect(navigation.status).toBe(200);
+  expect(await navigation.clone().text()).toContain("dolly");
+  expect(jar.has(ACCESS_COOKIE)).toBe(true);
+
+  const auth = await ask("/api/auth");
+
+  expect(auth.status).toBe(200);
+  expect(await auth.clone().json()).toMatchObject({ user: { login: "octocat" } });
+
+  const read = await ask("/api/sessions?scope=active");
+
+  expect(read.status).toBe(200);
+
+  // A non-GET request carries the browser's own origin headers, which the Worker checks. The model
+  // it writes is the one this suite already holds, so the test leaves no setting changed.
+  const write = await ask("/api/settings/model", {
+    method: "PUT",
+    body: JSON.stringify({ model: "gpt-6-luna" }),
+  });
+
+  expect(write.status).toBe(200);
+  expect(await write.json()).toMatchObject({ model: "gpt-6-luna" });
+
+  // Eleven minutes on, the ten-minute access cookie is gone: the renewal credential, now copied
+  // into the `auth` object, has to carry the browser on its own.
+  jar.delete(ACCESS_COOKIE);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(Date.now() + 11 * 60_000));
+
+  const later = await ask("/api/auth");
+
+  expect(later.status).toBe(200);
+  expect(await later.clone().json()).toMatchObject({ user: { login: "octocat" } });
+  expect(jar.has(ACCESS_COOKIE)).toBe(true);
+
+  const laterRead = await ask("/api/sessions?scope=active");
+
+  expect(laterRead.status).toBe(200);
+
+  vi.useRealTimers();
+});
+
+it("renews a navigation whose answer has no body", async () => {
+  await signIn();
+
+  // The Worker rebuilds a navigation's response to carry the renewal. A HEAD page load answers
+  // with no body, so the rebuild must not try to reuse one. (The test asset binding serves no
+  // validators, so a 304 cannot be reached here; HEAD is the null-body answer it does give.)
+  const renewal = { Cookie: `${RENEWAL_COOKIE}=test-session-token` };
+
+  const head = await SELF.fetch("https://worker/", {
+    method: "HEAD",
+    headers: { ...renewal, "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
+  });
+
+  expect(head.status).toBe(200);
+  expect(head.headers.get("cache-control")).toBe("no-store");
+  expect(head.headers.getSetCookie().some((value) => value.startsWith(`${ACCESS_COOKIE}=`))).toBe(
+    true,
+  );
+  expect(await head.text()).toBe("");
 });
 
 it("renders the workspace at session and feed URLs", async () => {

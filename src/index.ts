@@ -344,6 +344,22 @@ app.get("/api/auth/github", async (c) => {
 
   if (result.state === "expired") return c.json(result);
 
+  // A pre-`auth`-object `owner` (one that has not restarted since the deploy that added it) answers
+  // the sign-in without `ownerId`, a field this route never asks it for. Its token is a legacy
+  // record `owner` wrote after GitHub confirmed the owner, so hand it over as the renewal
+  // credential and let the next request copy it (`renew` → `adopt`, auth.ts), which re-checks the
+  // record's owner and expiry itself: a token nothing recorded signs this browser out, never in.
+  // Safe to delete once no `owner` object can still be a version behind (one deploy, say).
+  if (!Number.isSafeInteger(result.ownerId) || result.ownerId <= 0) {
+    // Event name only: a sign-in answer must never carry a token or a login into a log.
+    console.error(
+      JSON.stringify({ event: "auth_sign_in_previous_version", operation: "auth.register" }),
+    );
+    c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
+
+    return c.json({ state: "signed_in", login: result.login });
+  }
+
   // Record the sign-in before anything reaches the browser: a credential nothing stored would
   // sign the browser out again on its next request, so a failure here sets no cookie at all.
   let registered;
@@ -364,7 +380,14 @@ app.get("/api/auth/github", async (c) => {
       }),
     );
 
-    return c.json({ error: "Request failed; check Worker logs" }, 502);
+    // A final answer, not 502: the poll exchanged the device code (the `owner` record is gone and
+    // GitHub refuses a second exchange), so the client's retry cannot finish this sign-in — it
+    // would only ask again without the device cookie and be told the code "expired". 403 is the
+    // one status the sign-in screen treats as over, so it shows this instead.
+    return c.json(
+      { error: "GitHub approved the sign-in, but dolly could not record it. Sign in again." },
+      403,
+    );
   }
 
   if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);

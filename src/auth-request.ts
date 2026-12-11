@@ -78,6 +78,10 @@ export async function resolveSignIn(request: Request, env: Env): Promise<Resolut
   try {
     const renewed = await env.AUTH.getByName("auth").renew(now, renewal);
 
+    // An answer this version cannot read (an `auth` object one deploy behind on which owner record
+    // shape it knows) is an outage to retry, not a sign-out: the credential is still good.
+    if (renewed.state === "unavailable") return { state: "failed" };
+
     if (renewed.state !== "ok") return { state: unchecked ? "failed" : "signed-out" };
 
     return {
