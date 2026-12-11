@@ -663,6 +663,22 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     expect(Object.keys(answer.body), path).toEqual(["error"]);
   }
 
+  // 400: a body that is not JSON at all is a parse this route answers, never a 500.
+  const unparseable: { method: string; path: string; body: string }[] = [
+    { method: "PUT", path: "/api/settings/projects", body: "not json" },
+    { method: "POST", path: "/api/projects", body: "[1, 2]" },
+  ];
+
+  for (const one of unparseable) {
+    const response = await SELF.fetch(`https://worker${one.path}`, {
+      method: one.method,
+      headers: { ...headers, "content-type": "application/json" },
+      body: one.body,
+    });
+
+    expect(response.status, one.path).toBe(400);
+  }
+
   // 400: the rules the object owns, answered in its own words.
   expect(
     (
