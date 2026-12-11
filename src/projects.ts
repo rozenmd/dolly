@@ -96,7 +96,7 @@ const GENERAL_TITLE = "General";
  * nullable status counts and the instant they were read. Older objects are upgraded in place (see
  * `init`), and nothing an earlier Worker wrote is renamed, repurposed or dropped.
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const VERSION_KEY = "schema_version";
 
@@ -130,6 +130,7 @@ const CREATE_EPIC = "create-epic";
 const UPDATE_EPIC = "update-epic";
 const LINK_PULL = "link-pull";
 const UNLINK_PULL = "unlink-pull";
+const LINK_SESSION = "link-session";
 const SET_CODE = "set-code";
 
 const TITLE_MAX = 200;
@@ -219,6 +220,9 @@ const LINK_PULL_RULE =
   "Expected { number: positive integer, repository: `owner/repo`, pullNumber: positive integer (at most 2147483647), requestId: UUID }";
 
 const UNLINK_PULL_RULE = LINK_PULL_RULE;
+
+const LINK_SESSION_RULE =
+  "Expected { number: positive integer, session: 1 to 200 characters, requestId: UUID }, with well-formed text";
 
 const RECORD_COUNTS_RULE =
   "Expected { code: 3 to 6 letters A-Z, counts: { needsYou, inReview, done } non-negative integers, at: positive number }";
@@ -456,6 +460,12 @@ const UnlinkPull = Schema.Struct({
   requestId: RequestId,
 });
 
+const LinkSession = Schema.Struct({
+  number: IssueNumber,
+  session: SessionName,
+  requestId: RequestId,
+});
+
 /** One status count as a project object may report it: non-negative and bounded. */
 const StatusCount = Schema.Int.check(
   Schema.isGreaterThanOrEqualTo(0),
@@ -551,6 +561,8 @@ const StoredIssue = Schema.Struct({
   key: Schema.String,
   /** Absent from an answer written before epics existed, which then had no epic. */
   epicNumber: Schema.optional(Schema.NullOr(Schema.Finite)),
+  /** Absent from an answer written before a spawn could name an issue. */
+  sessionId: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   status: IssueStatus,
@@ -566,7 +578,13 @@ const StoredIssueAnswer = Schema.Struct({ issue: StoredIssue });
 
 /** An issue answer recorded by any version, read as the current record (a missing epic is null). */
 function storedIssueAnswer(stored: typeof StoredIssueAnswer.Type): IssueAnswer {
-  return { issue: { ...stored.issue, epicNumber: stored.issue.epicNumber ?? null } };
+  return {
+    issue: {
+      ...stored.issue,
+      epicNumber: stored.issue.epicNumber ?? null,
+      sessionId: stored.issue.sessionId ?? null,
+    },
+  };
 }
 
 const StoredComment = Schema.Struct({
@@ -586,7 +604,11 @@ const StoredUpdateAnswer = Schema.Struct({
 
 function storedUpdateAnswer(stored: typeof StoredUpdateAnswer.Type): IssueUpdateAnswer {
   return {
-    issue: { ...stored.issue, epicNumber: stored.issue.epicNumber ?? null },
+    issue: {
+      ...stored.issue,
+      epicNumber: stored.issue.epicNumber ?? null,
+      sessionId: stored.issue.sessionId ?? null,
+    },
     comment: stored.comment,
   };
 }
@@ -696,6 +718,8 @@ export type IssueRecord = {
   readonly code: string;
   readonly key: string;
   readonly epicNumber: number | null;
+  /** The public id of the last session spawned from this issue, or null. */
+  readonly sessionId: string | null;
   readonly title: string;
   readonly description: string | null;
   readonly status: IssueStatus;
@@ -951,6 +975,7 @@ function epicNotFound(code: string, number: number) {
 type IssueRow = {
   number: number;
   epic_number: number | null;
+  session_id: string | null;
   title: string;
   description: string | null;
   status: IssueStatus;
@@ -982,7 +1007,7 @@ type PullRow = {
 };
 
 const ISSUE_COLUMNS =
-  "number, epic_number, title, description, status, status_by, author, author_title, created_at, updated_at, done_at";
+  "number, epic_number, session_id, title, description, status, status_by, author, author_title, created_at, updated_at, done_at";
 
 const COMMENT_COLUMNS = "id, item_kind, item_number, body, author, author_title, created_at";
 
@@ -992,6 +1017,7 @@ function issueRecord(row: IssueRow, code: string): IssueRecord {
     code,
     key: `${code}-${row.number}`,
     epicNumber: row.epic_number,
+    sessionId: row.session_id,
     title: row.title,
     description: row.description,
     status: row.status,
@@ -1360,6 +1386,7 @@ export class Projects extends DurableObject<Env> {
     sql.exec(`CREATE TABLE IF NOT EXISTS issue (
       number INTEGER PRIMARY KEY,
       epic_number INTEGER,
+      session_id TEXT,
       title TEXT NOT NULL,
       description TEXT,
       status TEXT NOT NULL CHECK(status IN ('needs you','in review','done')),
@@ -1439,6 +1466,14 @@ export class Projects extends DurableObject<Env> {
     // Version 3: the directory caches each project's issue counts and the instant they describe.
     // An object from either earlier version gets the columns it lacks, all nullable, so every row
     // it already holds reads as "counts unknown" rather than as zeroes.
+    if (role.kind === "project") {
+      // Version 4: the session a spawn named from this issue. Additive and nullable, so an issue
+      // written before it reads as "no session" rather than as a missing field.
+      const columns = this.columnsOf(sql, "issue");
+
+      if (!columns.has("session_id")) sql.exec("ALTER TABLE issue ADD COLUMN session_id TEXT");
+    }
+
     if (role.kind === "directory") {
       const columns = this.columnsOf(sql, "project");
 
@@ -2449,6 +2484,7 @@ export class Projects extends DurableObject<Env> {
         code: project.code,
         key: `${project.code}-${number}`,
         epicNumber: input.epicNumber ?? null,
+        sessionId: null,
         title: input.title,
         description: input.description ?? null,
         status,
@@ -2461,11 +2497,12 @@ export class Projects extends DurableObject<Env> {
       };
 
       project.sql.exec(
-        `INSERT INTO issue (number, epic_number, title, description, status, status_by, author,
-                            author_title, created_at, updated_at, done_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issue (number, epic_number, session_id, title, description, status, status_by,
+                            author, author_title, created_at, updated_at, done_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         issue.number,
         issue.epicNumber,
+        issue.sessionId,
         issue.title,
         issue.description,
         issue.status,
@@ -2742,6 +2779,57 @@ export class Projects extends DurableObject<Env> {
     await this.pushProjectCounts(project.code, result.counts, at);
 
     return result.answer;
+  }
+
+  /**
+   * Link the session a spawn started from this issue. The spawn names a session's public id; this
+   * object does not authenticate it, exactly as it does not authenticate an author. One session is
+   * remembered per issue, so a retry of the same spawn (the same request id) is the same answer and
+   * a later spawn from the same issue replaces the link. Linking is activity: `updated_at` moves
+   * forward, never back, so the issue list shows it where a status change would.
+   */
+  async linkSession(now: number, value: typeof LinkSession.Type): Promise<IssueAnswer> {
+    const project = this.project("linkSession");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(LinkSession)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${LINK_SESSION_RULE} (failed: ${failedFields(LinkSession.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, LINK_SESSION);
+
+      if (prior !== undefined)
+        return storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId));
+
+      const row = issueRow(project.sql, input.number);
+
+      if (row === undefined) throw issueNotFound(project.code, input.number);
+
+      if (row.session_id === input.session) return { issue: issueRecord(row, project.code) };
+
+      const updatedAt = Math.max(row.updated_at, at);
+
+      project.sql.exec(
+        "UPDATE issue SET session_id = ?, updated_at = ? WHERE number = ?",
+        input.session,
+        updatedAt,
+        input.number,
+      );
+
+      const answer = {
+        issue: issueRecord(
+          { ...row, session_id: input.session, updated_at: updatedAt },
+          project.code,
+        ),
+      };
+
+      this.record(project.sql, input.requestId, LINK_SESSION, answer, at);
+
+      return answer;
+    });
   }
 
   /**

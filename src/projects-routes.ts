@@ -428,6 +428,8 @@ const AnsweredIssue = Schema.Struct({
   key: Schema.String,
   /** Absent from an object built before epics existed, and then read as null. */
   epicNumber: Schema.optional(Schema.NullOr(Schema.Finite)),
+  /** Absent from an object built before a spawn could name an issue, and then read as null. */
+  sessionId: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   status: Schema.String,
@@ -486,7 +488,13 @@ export type IssuePageView = {
  * two codes (`ZENO` in the envelope and `ACME-1` in a row).
  */
 function issueView(issue: (typeof IssuePageAnswer.Type.issues)[number], code: string) {
-  return { ...issue, epicNumber: issue.epicNumber ?? null, code, key: `${code}-${issue.number}` };
+  return {
+    ...issue,
+    epicNumber: issue.epicNumber ?? null,
+    sessionId: issue.sessionId ?? null,
+    code,
+    key: `${code}-${issue.number}`,
+  };
 }
 
 /** A page of issues as this API answers it: every id under the current code, and the cursor. */

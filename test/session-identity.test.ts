@@ -139,6 +139,8 @@ const TRACKER_CALLS: readonly TrackerCall[] = [
   { rpc: "listIssues", caller: { at: "none" } },
   { rpc: "linkPull", caller: { at: "none" } },
   { rpc: "unlinkPull", caller: { at: "none" } },
+  // A spawn link names the child it created, never the session that spawned it.
+  { rpc: "linkSession", caller: { at: "none" } },
 ];
 
 /** The tracker calls that carry a caller identity, sorted by RPC. */

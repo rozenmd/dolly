@@ -57,7 +57,7 @@ it("creates the schema once and survives a second initialisation", async () => {
     }));
 
   expect(await schema()).toEqual({
-    version: "3",
+    version: "4",
     versions: 1,
     tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 0,
@@ -74,7 +74,7 @@ it("creates the schema once and survives a second initialisation", async () => {
   });
 
   expect(await schema()).toEqual({
-    version: "3",
+    version: "4",
     versions: 1,
     tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 1,
@@ -88,7 +88,7 @@ it("decides each object's role from its name, and refuses a name it does not use
   // A project object answers project methods.
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 3,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: ZERO_COUNTS,
   });
@@ -184,7 +184,7 @@ it("refuses every method on an object with no name", async () => {
 it("describes a fresh project object with zero counts", async () => {
   await expect(projectObject("ZERO").describe()).resolves.toEqual({
     code: "ZERO",
-    schemaVersion: 3,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: ZERO_COUNTS,
   });
@@ -504,7 +504,7 @@ it("rejects an issue status the tracker does not have, and counts the three it d
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 3,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
   });
