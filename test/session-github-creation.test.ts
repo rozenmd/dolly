@@ -333,6 +333,38 @@ it("adopts one session for a duplicate delivery and writes nothing the second ti
   expect(next).not.toBe(publicId);
 }, 60_000);
 
+it("knows where it came from: a GitHub session in its own object is not web-rooted", async () => {
+  await switchGitHubOn();
+
+  const commentId = created(await create(comment(11)));
+  const reviewId = created(await create(review()));
+
+  const origin = (publicId: PublicSessionId) =>
+    runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(publicId)), async (agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("the session object adopted nothing");
+
+      // SAFETY: a session object that finished its creation has adopted its conversation.
+      const conversation = adopted.conversation as ConversationId;
+
+      return {
+        origin: await agent["sessionOrigin"](conversation),
+        web: await agent["startedFromWeb"](conversation),
+      };
+    });
+
+  // A comment thread: a GitHub session, and not web-rooted — so the scheduling gate and the CI
+  // waiter inside the object answer exactly as they do for the same thread hosted in `owner`.
+  expect(await origin(commentId)).toEqual({
+    origin: { kind: "github", review: false },
+    web: false,
+  });
+
+  // A review: the same, read-only, and allowed the reads a review has.
+  expect(await origin(reviewId)).toEqual({ origin: { kind: "github", review: true }, web: false });
+}, 60_000);
+
 it("refuses the creation with the switch off and writes nothing at all", async () => {
   const before = await keysOf("owner");
 

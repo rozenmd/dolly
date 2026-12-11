@@ -19770,6 +19770,21 @@ export class Agent extends DurableObject<Env> {
 
     if (root === undefined) return undefined;
 
+    // The session this object hosts: `owner`'s documents name such a session by its public id, and
+    // this object's own conversation has no entry among them, so the answer comes from what this
+    // object was created as and what its own begin wrote. A GitHub session hosted in `owner` answers
+    // `github` here from its thread record; without this, the same session in its own object answers
+    // `web`, and the web-only scheduling gate and CI waiter — both of which ask `startedFromWeb`
+    // inside the object — would let a `/dolly` comment schedule work this session may not do.
+    if (root === this.adopted?.conversation && this.adopted.kind === "github") {
+      const readOnly = await this.harness.commit(
+        async (tx) => (await tx.doc(ConversationWorkspace, root)).config?.readOnly === true,
+        BACKGROUND_CONTEXT,
+      );
+
+      return { kind: "github", review: readOnly };
+    }
+
     const [github, slack] = await Promise.all([
       this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT),
       this.harness.snapshot(SlackThreads, BACKGROUND_CONTEXT),
