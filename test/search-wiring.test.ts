@@ -57,7 +57,11 @@ afterEach(async () => {
 });
 
 /** A session in its own object: an id `owner` could have minted, and a row only it decides. */
-function factsFor(id: PublicSessionId, title: string, repository = "example-org/app"): SessionFacts {
+function factsFor(
+  id: PublicSessionId,
+  title: string,
+  repository = "example-org/app",
+): SessionFacts {
   const now = Date.now();
 
   return {
@@ -191,9 +195,7 @@ async function search(request: SelfQueryRequest, caller: ConversationId) {
     };
 
     const statements = () =>
-      agent["rows"]
-        .snapshot()
-        .keys.reduce((sum, key) => sum + key.statements, 0);
+      agent["rows"].snapshot().keys.reduce((sum, key) => sum + key.statements, 0);
 
     const started = {
       statements: statements(),
@@ -238,7 +240,11 @@ it("makes no call and reads no key while nothing homed exists", async () => {
   expect(counts.parts).toBe(0);
   // Nothing else moved either: these are the numbers a search has on a deployment with no search
   // object, which is what `main` serves.
-  expect(counts).toMatchObject({ get: counts.get, list: counts.list, statements: counts.statements });
+  expect(counts).toMatchObject({
+    get: counts.get,
+    list: counts.list,
+    statements: counts.statements,
+  });
 });
 
 it("adds one key read, n query RPCs and one parts RPC per session once a session is homed", async () => {
@@ -395,7 +401,9 @@ it("withholds a snippet whose text holds a secret configured after it was pushed
   // The secret is configured now: a fresh write through the credential store, which is what drops
   // owner's in-memory list.
   await runInDurableObject(owner(), (agent) =>
-    Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key: LATER_SECRET })),
+    Effect.runPromise(
+      agent["credentials"].put("anthropic", { type: "api_key", key: LATER_SECRET }),
+    ),
   );
 
   const after = await search({ action: "search_sessions", query: "needle" }, caller);
