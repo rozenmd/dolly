@@ -1183,12 +1183,13 @@ type SessionCreationJob = {
    */
   claim: (publicId: PublicSessionId) => StoredClaim;
   /**
-   * Whether the search object this creation assigned is recorded in its claim. Every creation says
-   * yes by leaving this out; the chief says no, because its claim is its record and nothing else —
-   * its search object lives in the adoption record its own object writes, exactly where a
-   * parentless session's does, and a repeat passes none there and is answered the record it has.
+   * The chief of staff's creation (chief.ts): the one completion whose claim is its own record and
+   * not a description of what an attempt derived. Its claim is written as it is, a repeat resumes
+   * the creation that attempt built (`resume`), and the search object it assigned is not in the
+   * claim — it lives in the adoption record its own object writes, exactly where a parentless
+   * session's does. Every other completion leaves this out.
    */
-  claimSearchShard?: false;
+  chief?: true;
   /** The model it runs on: configured on its conversation by the adoption. */
   model: string;
   thinkingLevel?: string;
@@ -2049,8 +2050,11 @@ type WebCreationParts = {
    * for every other web creation, whose claim stores everything a repeat needs.
    */
   resume?: (recorded: SessionClaim) => WebSessionCreation;
-  /** Whether the search object this creation assigned rides in its claim (the chief's does not). */
-  claimSearchShard?: false;
+  /**
+   * The chief of staff's creation (see `SessionCreationJob.chief`): its claim and its `resume` are
+   * its own, and its search object is not recorded in the claim.
+   */
+  chief?: true;
 };
 
 /**
@@ -2194,9 +2198,7 @@ function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
     ...(workspace !== undefined && { workspace }),
     ...(workspaceSource !== undefined && { workspaceSource }),
     ...(startedOn !== undefined && { startedOn }),
-    ...(parts.claimSearchShard !== undefined && {
-      claimSearchShard: parts.claimSearchShard,
-    }),
+    ...(parts.chief === true && { chief: true as const }),
     meta,
   };
 }
@@ -2247,8 +2249,9 @@ function chiefSessionCreation(input: {
     // Its record and its claim are one value: what a repeat, the repair and every reader of the
     // chief find under the same key.
     claim: (publicId) => chiefClaim(publicId),
-    // The one creation whose search object is not in its claim: the record stays exactly `{session}`.
-    claimSearchShard: false,
+    // The one completion whose claim is its own record: nothing this attempt derived rides in it,
+    // and the search object it takes is kept by its object's adoption record.
+    chief: true,
     resume: () => creation,
   });
 
@@ -5353,11 +5356,14 @@ export class Agent extends DurableObject<Env> {
           // written in the claim's own put below, so it has to survive this rebuild.
           ...(plan.workspaceSource !== undefined && { workspaceSource: plan.workspaceSource }),
           ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
-          // Its claim and its own resume, as this creation builds them: a chief's are its record
-          // alone and the creation that attempt derived, and neither may be replaced here.
-          claim: plan.claim,
-          resume: plan.resume,
-          ...(plan.claimSearchShard === false && { claimSearchShard: false as const }),
+          // A chief's claim is its record alone and its resume is the creation that attempt
+          // derived: neither may be replaced by a rebuild. Every other web creation's claim is
+          // rebuilt here, so the model this step settled is the one the claim records.
+          ...(plan.chief === true && {
+            claim: plan.claim,
+            resume: plan.resume,
+            chief: true as const,
+          }),
           meta: plan.meta,
         });
 
@@ -5380,10 +5386,10 @@ export class Agent extends DurableObject<Env> {
         await this.ctx.storage.put({
           [plan.claimKey]: {
             ...plan.claim(publicId),
-            // The assignment rides in the claim of every creation whose claim is a record of its
-            // own: a chief's is its record alone (chief.ts), and its object's adoption record is
-            // where the name lives.
-            ...(searchShard !== undefined && plan.claimSearchShard !== false && { searchShard }),
+            // The assignment rides in the claim of every creation whose claim is a record of what
+            // it derived: a chief's is its record alone (chief.ts), and its object's adoption
+            // record is where the name lives.
+            ...(searchShard !== undefined && plan.chief !== true && { searchShard }),
           },
           [homeKey(publicId)]: sessionObjectName(publicId),
           // A workspace this creation made, remembered for the sessions that join it later: the
