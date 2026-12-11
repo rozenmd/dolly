@@ -1118,11 +1118,6 @@ export type SessionCreation = SessionCreationJob &
          */
         contentDigest?: string;
         /**
-         * How a worker's retry finishes: it keeps its own input and compares the content digest, so a
-         * worker has none. Typed as the worker's own shape, so a resume can never switch kind.
-         */
-        resume?: (recorded: SessionClaim) => WorkerSessionCreation;
-        /**
          * The search object the parent's own object handed in for this spawn (search-assignment.ts),
          * checked by the creator with `parentSearchShard` before it is used and never written
          * anywhere as it came.
@@ -5613,14 +5608,30 @@ export class Agent extends DurableObject<Env> {
     // writes nothing (the web creation's `finished: false`).
     if (opened.claim === undefined) return { publicId: opened.publicId, finished: false };
 
+    // The thread's own record, before anything is begun: it is what a later delivery of the thread
+    // reads to find the session, and the one claim every creation of this thread agrees on. A
+    // creation that finds another session named there — one minted in the window before this record
+    // existed — adopts it and drops the keys it minted, so the thread stays on one session and only
+    // that session is ever begun.
+    const holder = await this.recordGitHubThread(plan, opened.claim);
+
+    if (holder !== opened.claim.publicId) {
+      const existing = parsePublicId(holder);
+
+      if (existing === undefined)
+        return { error: `The thread records \`${holder}\`, which is not a public session id` };
+
+      await this.dropGitHubCreation(plan, opened.claim);
+
+      return { publicId: existing, finished: false };
+    }
+
     const begun = await this.beginGitHubCreation(plan, opened.claim);
 
     if ("error" in begun) return begun;
 
-    // The thread's own record, before the marker goes: it is what a later delivery of the thread
-    // reads to find the session, and what a repeat of this creation finds once the marker is gone.
-    await this.recordGitHubThread(plan, opened.claim);
-
+    // The marker goes once the session is published: until then it is what a retry, a repair and a
+    // redelivery of this same delivery resume from.
     await this.publishGitHubCreation(plan, opened.claim);
 
     return { publicId: opened.claim.publicId, finished: true };
@@ -5630,19 +5641,37 @@ export class Agent extends DurableObject<Env> {
    * Record the thread's session in `owner`'s own `GitHubThreads` document (`threads[<thread key>]`
    * → `publicId`), which is the durable record of a thread that lives in an object of its own.
    *
-   * It is written before the marker is deleted, so between them there is always a record naming the
-   * session: a repeat of the creation, a webhook redelivery and a later delivery of the same thread
-   * all find it. `id` (the conversation a thread hosted here runs in) is untouched, and a thread
-   * that already has one is not this creation's: the creator refuses those before it gets here.
+   * It is written before the session is begun and before the marker is deleted, so from then on
+   * there is always a record naming the session: a repeat of the creation, a webhook redelivery and
+   * a later delivery of the same thread all find it, and a creation that dies after it is finished
+   * by the repair (whose `githubDeliver` waits for the session to be adopted). `id` (the
+   * conversation a thread hosted here runs in) is untouched, and a thread that already has one is
+   * not this creation's: the creator refuses those before it gets here.
+   *
+   * The write is also the thread's claim: the first creation to write it owns the thread, and every
+   * other creation of that thread — one that minted in the window before the record existed — reads
+   * the id it finds and adopts it instead of publishing its own (`createGitHubSessionNow`).
    */
-  private async recordGitHubThread(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
+  private async recordGitHubThread(
+    plan: GitHubSessionCreation,
+    claim: GitHubSessionClaim,
+  ): Promise<string> {
     const key = githubThreadKey(plan.delivery);
 
-    await this.harness.commit(async (tx) => {
+    return await this.harness.commit(async (tx) => {
       const state = await tx.doc(GitHubThreads);
       const thread = state.threads[key];
 
+      // The thread's record is the claim the marker transaction cannot read: the FIRST creation to
+      // write it owns the thread, and every other creation — one that minted in the window before
+      // this record existed, or a creation whose marker a repair picked up late — adopts the id it
+      // finds instead of publishing its own. `owner`'s commits are serialised, so this read and this
+      // write cannot interleave with another creation's.
+      if (thread?.publicId !== undefined) return thread.publicId;
+
       state.threads[key] = { ...thread, publicId: claim.publicId, events: thread?.events ?? {} };
+
+      return claim.publicId;
     }, BACKGROUND_CONTEXT);
   }
 
@@ -5694,20 +5723,6 @@ export class Agent extends DurableObject<Env> {
         error: `\`${githubThreadKey(plan.delivery)}\` is hosted in \`owner\`, so it is not a GitHub creation`,
       };
 
-    // Another delivery of the same thread may be creating its session right now (two comments can
-    // arrive together). Its marker is the thread's claim; adopting its id is what keeps one thread
-    // on one session. One list, on the switch-on path only.
-    const creating = await this.ctx.storage.list<string | GitHubSessionClaim>({
-      prefix: `${GITHUB_CLAIM_PREFIX}${githubThreadKey(plan.delivery)}:`,
-      limit: 1,
-    });
-
-    const first = [...creating.values()][0];
-
-    const other = claimedGitHubSession(first);
-
-    if (other !== undefined) return { publicId: other.publicId, claim: other };
-
     const searchShard = await this.currentSearchShard();
 
     // The wake that finishes a creation this one does not is scheduled before the marker is written:
@@ -5726,6 +5741,22 @@ export class Agent extends DurableObject<Env> {
           return {
             error: `The marker at \`${plan.claimKey}\` is not a GitHub creation this build can read`,
           };
+
+        // Another delivery of the same thread may be creating its session right now (a comment and
+        // a review can arrive together, or two comments). Its marker is the thread's claim, and this
+        // list is INSIDE the transaction: a sibling's marker is either visible here or not on disk
+        // yet, and this creation's own put cannot land between a sibling's list and its mint. The
+        // thread's `GitHubThreads` record is the other half of that claim, but it is the harness's
+        // own document storage, not readable from this transaction: `claimGitHubThread` makes that
+        // half an atomic check of its own, before anything is begun.
+        const creating = await tx.list<string | GitHubSessionClaim>({
+          prefix: `${GITHUB_CLAIM_PREFIX}${githubThreadKey(plan.delivery)}:`,
+          limit: 1,
+        });
+
+        const other = claimedGitHubSession([...creating.values()][0]);
+
+        if (other !== undefined) return other;
 
         const publicId = mintObjectSessionId();
 
@@ -5769,6 +5800,17 @@ export class Agent extends DurableObject<Env> {
     await this.armWebCreationRepair();
 
     return { publicId: answer.publicId, claim: answer };
+  }
+
+  /**
+   * Drop the records a creation minted for a session it did not get: the marker, the home and the
+   * session's origin record, in one transaction. The object itself is never begun — a creation only
+   * begins a session after it has claimed the thread — so nothing is left that could be woken.
+   */
+  private async dropGitHubCreation(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
+    await this.ctx.storage.transaction(async (tx) => {
+      await tx.delete([plan.claimKey, homeKey(claim.publicId), sessionOriginKey(claim.publicId)]);
+    });
   }
 
   /**

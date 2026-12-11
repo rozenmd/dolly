@@ -25,8 +25,7 @@
  * The `github` shape is written by `Agent.createGitHubSession` (agent.ts), the creation a thread's
  * first delivery takes behind the setting's `github` switch: its own marker transaction writes the
  * marker, the home, this record and the routing gate's flag in one `ctx.storage.transaction`, and
- * nothing else writes it. `admitGitHub` calls that creation for a thread that has no session yet,
- * when the switch is on; a thread that already has one takes today's path and writes nothing.
+ * nothing else writes it.
  *
  * The `automation` shape is vocabulary in this change, and no path writes it yet: an automation run
  * is still a conversation in `owner`. The readers split in two, and only the first group refuses a

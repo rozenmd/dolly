@@ -5,9 +5,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
+import { mintObjectSessionId } from "../src/session-id";
 import { Agent } from "../src/agent";
 import { sessionDirKey, type SessionDirRecord } from "../src/session-directory";
-import { sessionOriginKey } from "../src/session-origin";
+import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import type { PublicSessionId } from "../src/session-id";
@@ -469,6 +470,86 @@ it("answers the session a thread already has, without a marker, from the thread'
   // A later delivery of the same thread is answered the same way: the thread has its session.
   expect(await create(comment(12))).toEqual({ publicId, finished: false });
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
+}, 60_000);
+
+it("gives one thread one session when two deliveries create it at once", async () => {
+  await switchGitHubOn();
+
+  // Two comments on one pull request, arriving together: one thread, two first deliveries. Neither
+  // sees the other's marker before it mints, so the marker transaction is where they agree — the
+  // first puts its marker, the second lists the thread's prefix inside its own transaction and
+  // adopts it — and the thread's record is the claim that settles the window before either marker
+  // existed.
+  const [first, second] = await Promise.all([create(comment(11)), create(comment(12))]);
+
+  const a = created(first);
+  const b = created(second);
+
+  expect(a).toBe(b);
+
+  // One finished, the other adopted: exactly one session was begun, with one conversation, and only
+  // the winner's creation wrote a marker (which it then removed).
+  expect(
+    [first, second].filter((answered) => "finished" in answered && answered.finished),
+  ).toHaveLength(1);
+  expect(await conversationsOf(sessionObjectNameOf(a))).toHaveLength(1);
+  expect(await stored("owner", markerKey(comment(11)))).toBeUndefined();
+  expect(await stored("owner", markerKey(comment(12)))).toBeUndefined();
+
+  // Nothing minted for a session that was not published: every home record in `owner` names `a`.
+  expect((await keysOf("owner")).filter((name) => name.startsWith("home:")).sort()).toEqual([
+    `home:${a}`,
+  ]);
+}, 60_000);
+
+it("drops the keys a creation minted when the thread already names another session", async () => {
+  await switchGitHubOn();
+
+  const delivery = comment(11);
+  const winner = mintObjectSessionId();
+  const loser = mintObjectSessionId();
+
+  // The window the marker transaction cannot see: a creation that minted, and before it wrote the
+  // thread's record another delivery of the same thread published its own session. The record is
+  // the claim, so the late creation adopts it and drops what it minted — nothing is begun, so no
+  // session exists behind those keys.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [markerKey(delivery)]: {
+        publicId: loser,
+        delivery,
+        model: MODEL,
+        review: false,
+        at: Date.now(),
+      },
+      [homeKey(loser)]: sessionObjectNameOf(loser),
+      [sessionOriginKey(loser)]: sessionOriginRecord({
+        kind: "github",
+        review: false,
+        at: Date.now(),
+      }),
+      "homes:any": true,
+    });
+  });
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[githubThreadKey(delivery)] = { publicId: winner, events: {} };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // The alarm's repair finds the marker and finishes that creation: it adopts the thread's session.
+  expect(await repair()).toEqual({ unfinished: 0, more: false });
+
+  expect(await stored("owner", markerKey(delivery))).toBeUndefined();
+  expect(await removed("owner", homeKey(loser))).toBe(true);
+  expect(await removed("owner", sessionOriginKey(loser))).toBe(true);
+  expect(await conversationsOf(sessionObjectNameOf(loser))).toHaveLength(0);
+
+  // And the thread still names the session that claimed it.
+  expect(await create(delivery)).toEqual({ publicId: winner, finished: false });
 }, 60_000);
 
 it("reads a marker a build cannot decode as a creation it does not run", async () => {
