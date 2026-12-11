@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserWebSocket } from "./cdp";
-import { preview } from "vite";
+import { createBuilder, preview } from "vite";
 
 /** Report a fine pointer that can hover, as on a desktop; headless Chrome otherwise matches (hover: none). */
 export const HOVER_FLAG =
@@ -30,8 +30,52 @@ const BROKER = "browser.workspace";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 
-/** Start the built test Worker and use the port it actually bound; no probe-then-bind race. */
+/** The test Worker's local sign-in fixture (`src/dev-seed.ts`), read when the test config loads. */
+const SIGNED_IN = "DOLLY_DEV_SIGNED_IN";
+
+/** The sign-in mode this run was started with: a spec's own override is put back to this. */
+const suiteSignedIn = process.env[SIGNED_IN] === "1";
+
+/**
+ * Build the test Worker `preview` serves, in the sign-in mode `signedIn` asks for.
+ *
+ * `preview` reads `.cloudflare/output` and never builds it, so the Worker the pages and their own
+ * requests talk to is whichever build wrote that tree last — in CI that is `test:integration:worker`'s
+ * signed-out one. The test config bakes the local sign-in fixture in only while this variable is set
+ * when the config loads, so the harness builds the tree a spec asks for instead of depending on the
+ * command that ran before it.
+ */
+async function buildTestWorker(signedIn: boolean) {
+  const previous = process.env[SIGNED_IN];
+
+  if (signedIn) process.env[SIGNED_IN] = "1";
+  else delete process.env[SIGNED_IN];
+
+  try {
+    const builder = await createBuilder({
+      root,
+      configFile: join(root, "test/worker/vite.config.ts"),
+    });
+
+    await builder.buildApp();
+  } finally {
+    if (previous === undefined) delete process.env[SIGNED_IN];
+    else process.env[SIGNED_IN] = previous;
+  }
+}
+
+/**
+ * Start the built test Worker and use the port it actually bound; no probe-then-bind race.
+ *
+ * A spec that sets `DOLLY_DEV_SIGNED_IN=1` around this call gets a Worker built with the local
+ * sign-in fixture, and the tree the other specs share is built back when it stops: the seeded owner
+ * (a connected App and one session) is that spec's, not every spec's.
+ */
 export async function startTestWorker() {
+  const wanted = process.env[SIGNED_IN] === "1";
+
+  if (wanted !== suiteSignedIn) await buildTestWorker(wanted);
+
   const server = await preview({
     root,
     configFile: join(root, "test/worker/vite.config.ts"),
@@ -45,7 +89,14 @@ export async function startTestWorker() {
     throw new Error("Vite did not report a local URL for the test Worker");
   }
 
-  return { url, stop: () => server.close() };
+  return {
+    url,
+    stop: async () => {
+      await server.close();
+
+      if (wanted !== suiteSignedIn) await buildTestWorker(suiteSignedIn);
+    },
+  };
 }
 
 async function launch(executable: string) {
@@ -97,6 +148,7 @@ export default async function setup() {
   const stops: (() => Promise<void> | void)[] = [];
 
   if (!process.env.E2E_BASE_URL) {
+    await buildTestWorker(suiteSignedIn);
     const worker = await startTestWorker();
     stops.push(worker.stop);
     process.env.E2E_BASE_URL = worker.url;
