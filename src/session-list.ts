@@ -518,9 +518,9 @@ export async function buildSessionRow(
     : undefined;
 
   // The row's pull fields, from the one function the remote-row merge and the row route apply:
-  // the cached read merged over the ref, whether `pr_ready` is due, and when that read expires.
+  // the cached read's summary, whether `pr_ready` is due, and when that read expires.
   const pullFields = pullRow({
-    pull,
+    namesPull: pull !== undefined,
     cached,
     now,
     created: createdPull !== undefined,
@@ -629,7 +629,10 @@ export async function buildSessionRow(
       waits && {
         status: { text: redact(status.text, secrets), waitingOn: waits, at: status.at },
       }),
-    pullRequest: pullFields.pullRequest,
+    pullRequest:
+      pull !== undefined && pullFields.summary !== undefined
+        ? { ...pull, ...pullFields.summary }
+        : pull,
     ...(attention && { attention }),
   };
 

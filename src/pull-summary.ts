@@ -1,4 +1,5 @@
 import { sessionAttention } from "./attention";
+import { redact } from "./diagnostics";
 import type { PullRequestSummary, SavedSession } from "./session-contracts";
 
 /** What a pull summary cache entry is keyed by, and what the list needs to find it again. */
@@ -13,12 +14,6 @@ export type CachedPullSummary = {
   checked: number;
   ready?: { head: string; since: number };
 };
-
-/** What one GitHub read of a pull request adds to a session's `pullRequest` (session-contracts). */
-export type { PullRequestSummary } from "./session-contracts";
-
-/** The pull request a row names: the reference a session records when it opens one. */
-export type RowPullRequest = NonNullable<SavedSession["pullRequest"]>;
 
 /** How old a pull request's last successful read may be for the sidebar to call it ready. */
 export const READY_FRESH_MS = 5 * 60_000;
@@ -51,14 +46,13 @@ export function pullReadyDeadline(cached: CachedPullSummary | undefined, now: nu
   return deadline > now ? deadline : undefined;
 }
 
-/**
- * What a row's pull request contributes to it, from the ref and the cached GitHub read: the ref
- * with the read merged over it, the instant a `pr_ready` badge is due, and when that badge stops
- * being trusted.
- */
+/** What a row's pull request contributes to it, from the cached GitHub read. */
 export type PullRow = {
-  /** The row's `pullRequest`, or undefined when the row names none. */
-  pullRequest?: RowPullRequest | undefined;
+  /**
+   * The cached read's summary fields, to merge over the row's own reference. The reference itself
+   * is always the row's: a cached read never replaces, drops or swaps it.
+   */
+  summary?: PullRequestSummary | undefined;
   /** When a fresh read first found it ready, for the row's `pr_ready` attention. */
   readySince?: number | undefined;
   /** When that readiness expires (`pullReadyDeadline`), for the list's rebuild clock. */
@@ -66,13 +60,13 @@ export type PullRow = {
 };
 
 /**
- * The pull-request half of a sidebar row: the cached GitHub read merged over the reference the
- * session shows, whether a `pr_ready` badge is due, and when the badge's read stops being trusted.
+ * The pull-request half of a sidebar row: the cached GitHub read's summary fields, whether a
+ * `pr_ready` badge is due, and when the badge's read stops being trusted.
  *
  * One function for every path that builds a row — `buildSessionRow` for a session in `owner`, the
- * list's remote-row merge and `owner`'s row route for a session in its own object — so the three
- * cannot describe different pull states from the same cached read. It is pure: the caller reads
- * the cache (`pullSummaryKey`) and passes the one clock its build uses.
+ * list's remote-row merge and `owner`'s row route for a session in its own object — so the paths
+ * cannot describe different pull states from the same cached read. It is pure: the caller reads the
+ * cache (`pullSummaryKey`) and passes the one clock its build uses.
  *
  * The badge is only for a pull request the session itself opened (`created`), only once it no
  * longer waits on CI or another session (`waitingOn` is "owner" or "schedule"), and never while
@@ -81,8 +75,8 @@ export type PullRow = {
  * comes from the facts its object pushed.
  */
 export function pullRow(input: {
-  /** The pull request the row names (the one it opened, or one its transcript found). */
-  pull?: RowPullRequest | undefined;
+  /** Whether the row names a pull request at all: with none there is nothing to add. */
+  namesPull: boolean;
   /** The cached read `owner` stores, or undefined when none was read yet. */
   cached?: CachedPullSummary | undefined;
   /** The build's one clock: freshness is decided against it, so one build cannot disagree. */
@@ -94,7 +88,7 @@ export function pullRow(input: {
   /** A running session shows no badge: its run may still settle the pull request. */
   running: boolean;
 }): PullRow {
-  const { pull, cached } = input;
+  const { cached, namesPull } = input;
 
   const readySince =
     input.created &&
@@ -103,37 +97,77 @@ export function pullRow(input: {
       ? pullReadySince(cached, input.now)
       : undefined;
 
-  const expiresAt = pull !== undefined ? pullReadyDeadline(cached, input.now) : undefined;
-
-  const pullRequest: RowPullRequest | undefined =
-    pull === undefined ? undefined : cached === undefined ? pull : { ...pull, ...cached.summary };
+  const expiresAt = namesPull ? pullReadyDeadline(cached, input.now) : undefined;
 
   return {
-    ...(pullRequest !== undefined && { pullRequest }),
+    ...(namesPull && cached !== undefined && { summary: cached.summary }),
     ...(readySince !== undefined && { readySince }),
     ...(expiresAt !== undefined && { expiresAt }),
   };
 }
 
 /**
- * What `owner` answers a session object's `OwnerServices.rowPull` (owner-services.ts): the row's
- * pull request with the cached GitHub read merged in, and the instant a fresh read found it ready.
- * The object applies the answer to the row it built from its own conversation, so its route shows
- * the same pull state the list does; it compares `readySince` with its own `seenAt`.
+ * What a session object sends `owner` with its row request: the pull request the row it just built
+ * names. `owner` keys its own `pr-owner:` and `pull-summary:` records by the same repository and
+ * number, so a route can never be answered from a different pull request's cached read.
  */
-export type RowPull = Pick<PullRow, "pullRequest" | "readySince">;
+export type RowPullRef = { repository: string; number: number };
 
 /**
- * A row with what its pull request contributes to it: the merged `pullRequest`, and the
- * `pr_ready` badge the answer earns when the owner has not seen it. A `failed` or `question`
- * badge the row already carries outranks it and is kept (attention.ts).
+ * What `owner` answers a session object's `OwnerServices.rowPull` (owner-services.ts): the cached
+ * GitHub read's summary fields for the ref the route asked about, and the instant a fresh read
+ * found it ready. The object applies the summary over the reference it already has — it never
+ * replaces or drops that reference — and compares `readySince` with its own `seenAt`.
  */
-export function rowWithPull(row: SavedSession, pull: RowPull, seenAt: number): SavedSession {
-  const { attention: carried, pullRequest: _pullRequest, ...rest } = row;
+export type RowPull = Pick<PullRow, "summary" | "readySince">;
+
+/** The row's reference with a cached summary applied; the reference's own fields never move. */
+function withSummary(
+  live: NonNullable<SavedSession["pullRequest"]>,
+  summary: PullRequestSummary,
+): NonNullable<SavedSession["pullRequest"]> {
+  return {
+    ...live,
+    state: summary.state,
+    ...(summary.title !== undefined && { title: summary.title }),
+    ...(summary.additions !== undefined && { additions: summary.additions }),
+    ...(summary.deletions !== undefined && { deletions: summary.deletions }),
+    ...(summary.changedFiles !== undefined && { changedFiles: summary.changedFiles }),
+  };
+}
+
+/**
+ * A row with what its pull request contributes to it: the summary fields merged over the row's own
+ * reference, and the `pr_ready` badge the answer earns when the owner has not seen it. A `failed`
+ * or `question` badge the row already carries outranks it and is kept (attention.ts).
+ *
+ * The row's reference is never replaced, dropped or swapped: a row that names #42 keeps #42 even
+ * when the cached read `owner` answered is about another pull request (it then adds nothing), and
+ * a row that names none gains none. `secrets` masks the cached GitHub title the way the push that
+ * carried the row was masked, so a secret in a PR title cannot reach the browser through the merge.
+ */
+export function rowWithPull(
+  row: SavedSession,
+  pull: RowPull,
+  seenAt: number,
+  secrets: readonly string[] = [],
+): SavedSession {
+  const { attention: carried, pullRequest: live, ...rest } = row;
+
+  const pullRequest =
+    live === undefined || pull.summary === undefined
+      ? live
+      : withSummary(live, {
+          ...pull.summary,
+          ...(pull.summary.title !== undefined && {
+            title: redact(pull.summary.title, secrets),
+          }),
+        });
 
   // Only `pr_ready` is this function's to recompute: any other reason came from the session's own
-  // state and stands as it was. (A row built from facts never carries a stale `pr_ready`; a row
-  // served from a cache might, and the fresh read decides it again.)
+  // state and stands as it was. A pushed `pr_ready` is stripped at intake (`Agent.sessionFacts`);
+  // a value stored before that stripping existed may still carry one, and the fresh read decides
+  // again rather than keeping it.
   const attention = carried?.reason === "pr_ready" ? undefined : carried;
 
   const badge =
@@ -141,7 +175,7 @@ export function rowWithPull(row: SavedSession, pull: RowPull, seenAt: number): S
 
   return {
     ...rest,
-    ...(pull.pullRequest !== undefined && { pullRequest: pull.pullRequest }),
+    ...(pullRequest !== undefined && { pullRequest }),
     ...(badge !== undefined && { attention: badge }),
   };
 }

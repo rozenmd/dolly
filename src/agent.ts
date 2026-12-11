@@ -385,6 +385,7 @@ import {
   type CachedPullSummary,
   type PullRef,
   type RowPull,
+  type RowPullRef,
 } from "./pull-summary";
 import {
   restoreGeneration,
@@ -696,6 +697,22 @@ const SessionFactsInput = Schema.Struct({
    * (`SessionFacts.seenAt`). Absent from an object that predates the field.
    */
   seenAt: Schema.optional(Schema.Number),
+  /**
+   * Declared only to be dropped: `owner` sets `SessionFacts.pullClaimed` from its own `pr-owner:`
+   * record, so a push carrying it must not be able to claim ownership by itself. Decoded as
+   * `Unknown` so a value of any type costs the push nothing, and never read below.
+   */
+  pullClaimed: Schema.optional(Schema.Unknown),
+});
+
+/**
+ * The ref a session object's row request names (`OwnerServices.rowPull`): the pull request the row
+ * it just built shows. Only these two fields key `owner`'s records, so only these two are taken;
+ * a caller can neither name a ref it does not show nor ask about a whole repository.
+ */
+const RowPullRefInput = Schema.Struct({
+  repository: Schema.String.check(Schema.isMinLength(1)),
+  number: Schema.Int.check(Schema.isGreaterThan(0)),
 });
 
 /** A push collects the changes just after it; long enough to fold a burst, short enough to feel live. */
@@ -2702,7 +2719,7 @@ export class Agent extends DurableObject<Env> {
           ),
         ),
       rowOrigin: (publicId) => this.rowOrigin(canonicalSessionId(publicId)),
-      rowPull: (publicId) => this.ownerRowPull(publicId),
+      rowPull: (publicId, pull) => this.ownerRowPull(publicId, pull),
     };
   }
 
@@ -2761,7 +2778,7 @@ export class Agent extends DurableObject<Env> {
       mcpRefresh: (publicId, name, binding) => owner().ownerMcpRefresh(publicId, name, binding),
       coauthor: () => coauthor.read(() => owner().ownerCoauthor()),
       rowOrigin: (publicId) => owner().ownerRowOrigin(publicId),
-      rowPull: (publicId) => owner().ownerRowPull(publicId),
+      rowPull: (publicId, pull) => owner().ownerRowPull(publicId, pull),
     };
   }
 
@@ -3108,8 +3125,9 @@ export class Agent extends DurableObject<Env> {
     // stored, so `owner` never keeps a string an unauthenticated push chose. That is also what keeps
     // `redactFacts`' contract — every string a session object put in the push is masked — true for
     // this field without masking it: the only value that can reach the stored facts is a kind this
-    // build knows (`web` or `worker`), and no kind's name is secret text.
-    const { kind: stated, ...rest } = pushed;
+    // build knows (`web` or `worker`), and no kind's name is secret text. A pushed `pullClaimed` is
+    // dropped the same way: `owner` writes that one from its own claim record below.
+    const { kind: stated, pullClaimed: _pushedClaim, ...rest } = pushed;
 
     // The RPC boundary above decodes the push, but not what its optional `kind` holds: it is
     // `Unknown` there on purpose, so a value of any type still costs the push nothing. Parsing it as
@@ -3127,12 +3145,19 @@ export class Agent extends DurableObject<Env> {
     const agreed: SessionObjectKind = "parent" in provenance ? "worker" : provenance.origin.kind;
     const kind = statedKind === agreed ? statedKind : undefined;
 
-    // The row is everything the push said, except one field `owner` decides: a pull request is
-    // kept only when `owner`'s own `pr-owner:` record claims it for this session (`pullClaimed`).
-    // The value is stored without it otherwise, so a push can never show a pull request `owner`
-    // did not accept; the facts are otherwise byte for byte what the push said.
+    // The row is everything the push said, except the two fields `owner` decides:
+    //
+    // - a pull request is kept only when `owner`'s own `pr-owner:` record claims it for this
+    //   session (`pullClaimed`), so a push can never show one `owner` did not accept;
+    // - a pushed `attention: { reason: "pr_ready" }` is dropped: only `owner` computes that badge,
+    //   from its own cached read, and a push could otherwise set one it has no record for. Every
+    //   other attention reason is the session's own state and is kept as it was.
+    //
+    // The facts are otherwise byte for byte what the push said.
     const { pullRequest: _pushedPull, ...rowWithoutPull } = rest.row;
-    const ownedRow = pushedPull !== undefined && !pullClaimed ? rowWithoutPull : rest.row;
+    const claimedRow = pushedPull !== undefined && !pullClaimed ? rowWithoutPull : rest.row;
+    const { attention: pushedAttention, ...rowWithoutBadge } = claimedRow;
+    const ownedRow = pushedAttention?.reason === "pr_ready" ? rowWithoutBadge : claimedRow;
 
     const facts = this.redactFacts(
       {
@@ -3142,6 +3167,9 @@ export class Agent extends DurableObject<Env> {
         // What its own build had seen, kept only as a finite number: it can only hide this
         // session's own `pr_ready` badge, and a value that is not a time hides nothing sane.
         ...(rest.seenAt !== undefined && Number.isFinite(rest.seenAt) && { seenAt: rest.seenAt }),
+        // `owner`'s own record of the check above, in the value the push already writes: the merge
+        // trusts a stored row's pull request only when this stamp is here (`pullClaimed`).
+        ...(pullClaimed && { pullClaimed: true as const }),
       },
       secrets,
     );
@@ -3209,6 +3237,7 @@ export class Agent extends DurableObject<Env> {
             remoteProjection(canonical, parentId, this.cachedListCounts(), {
               now: Date.now(),
               ...(cached !== undefined && { cached }),
+              secrets,
             }),
           ],
         );
@@ -3396,16 +3425,21 @@ export class Agent extends DurableObject<Env> {
     if (facts === undefined) return undefined;
 
     const row = remoteRowAtOrigin(facts, await this.rowOrigin(publicId));
+
+    // A row stored before the ownership gate existed shows what main showed: no summary, no badge.
+    if (facts.pullClaimed !== true) return row;
+
     const pull = facts.row.pullRequest;
 
     if (pull === undefined) return row;
 
-    // The row route reads the same two fields from the same records (`ownerRowPull`): the cached
-    // read owner holds, merged by the one function both paths apply, so the reference answer and
-    // the session object's own row cannot describe different pull states.
+    // The row route reads the same two records (`ownerRowPull`): the cached read owner holds,
+    // merged by the one function both paths apply, so the reference answer and the session
+    // object's own row cannot describe different pull states. The title is masked with the same
+    // list the push's row was masked with.
     const cached = await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull));
 
-    return remotePullRow(row, facts, pull, cached, Date.now()).row;
+    return remotePullRow(row, facts, cached, Date.now(), await this.titleSecrets()).row;
   }
 
   /**
@@ -4970,9 +5004,15 @@ export class Agent extends DurableObject<Env> {
     // only what this record claims). Ask the object to push fresh facts, once per accepted claim,
     // so the sidebar converges now instead of at its next unrelated change. Best effort: a failed
     // ask is not a failed claim, and the object's own next push reads this record too.
-    await this.env.AGENT.getByName(sessionObjectName(publicId))
-      .refreshSidebarFacts()
-      .catch(() => undefined);
+    //
+    // Not awaited: the claim's answer and the draft-watch write below must not wait on another
+    // object's round trip. `waitUntil` keeps this object alive until the ask settles, so the call
+    // is still made before the RPC returns.
+    this.ctx.waitUntil(
+      this.env.AGENT.getByName(sessionObjectName(publicId))
+        .refreshSidebarFacts()
+        .catch(() => undefined),
+    );
 
     // The same arm the local path does: the sweep evaluates it on its next pass.
     this.draftWatchAt = Math.min(this.draftWatchAt, Date.now() + DRAFT_WATCH_INTERVAL);
@@ -6620,37 +6660,63 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * `OwnerServices.rowPull` for a session object: the pull-request half of its row, from the facts
-   * its own pushes stored here and the cached GitHub read this object holds (`pull-summary.ts`'s
-   * `pullRow`). Asked per row request and only when the row names a pull request; a row with none
-   * answers nothing and costs no read. Never kept: readiness expires, so the next request asks
-   * again rather than serving a badge past its window.
+   * `OwnerServices.rowPull` for a session object: the pull-request half of the row it just built,
+   * for the reference that row names, from `owner`'s own claim record and cached GitHub read for
+   * that exact reference (`pull-summary.ts`'s `pullRow`). Asked per row request and only when the
+   * row names a pull request; a row with none answers nothing and costs no read. Never kept:
+   * readiness expires, so the next request asks again rather than serving a badge past its window.
    *
-   * The ref is the one the push intake kept — it is here only because `owner`'s own `pr-owner:`
-   * record claims it for this session (`sessionFacts`) — and `created: true` follows from that: a
-   * kept ref is a pull request the session opened, which is the only one that can be `pr_ready`.
+   * The reference is the caller's, never the one its last push stored: a push may lag the row it
+   * shows, and answering from the stored facts would swap in a different pull request (or drop the
+   * one the row names). Only `owner`'s `pr-owner:` record for that exact reference can vouch for
+   * it — any object that knows an id can ask — and `created: true` follows from that record: a
+   * claimed ref is a pull request the session opened, the only one that can be `pr_ready`.
    */
-  async ownerRowPull(publicId: string): Promise<RowPull> {
+  async ownerRowPull(publicId: string, pull: RowPullRef): Promise<RowPull> {
     this.ownerOnly();
     this.rows.count("ownerServices.rowPull");
 
-    const id = canonicalSessionId(publicId);
-    const facts = await this.remoteFacts.one(id, this.homesRecorded === true);
-    const pull = facts?.row.pullRequest;
+    // The ref the caller's live row names, not the one its stored facts still hold: the route must
+    // answer about the row it sends, and its facts push may not have landed yet. Decoded at the
+    // boundary because it crosses an RPC.
+    const ref = Option.getOrUndefined(Schema.decodeUnknownOption(RowPullRefInput)(pull));
 
-    if (facts === undefined || pull === undefined) return {};
+    if (ref === undefined) return {};
+
+    const id = canonicalSessionId(publicId);
+    const claimKey = pullOwnerKey(ref.repository, ref.number);
+
+    // One batched get for the exact ref asked about: `owner`'s claim record and its cached GitHub
+    // read. No other ref's values can be merged, so the route can neither swap nor drop the ref.
+    const recorded = await this.ctx.storage.get<PullOwner | CachedPullSummary>([
+      claimKey,
+      pullSummaryKey(ref),
+    ]);
+
+    const claimed = recorded.get(claimKey);
+
+    // Only `owner`'s own record can vouch for the pairing: any object that knows an id can ask, so
+    // an unclaimed ref answers nothing and the route keeps its row without a summary or a badge.
+    if (claimed === undefined || canonicalSessionId(String(claimed)) !== id) return {};
+
+    // SAFETY: the second key is a `pull-summary:` value `owner` itself stores (pull-summary.ts).
+    const cached = recorded.get(pullSummaryKey(ref)) as CachedPullSummary | undefined;
+
+    // Readiness also needs what the session waits on and whether it runs; the pushed facts hold
+    // those (in memory after the first load), and the list merges from the same values.
+    const facts = await this.remoteFacts.one(id, this.homesRecorded === true);
 
     const fields = pullRow({
-      pull,
-      cached: await this.ctx.storage.get<CachedPullSummary>(pullSummaryKey(pull)),
+      namesPull: true,
+      cached,
       now: Date.now(),
       created: true,
-      waitingOn: facts.row.status?.waitingOn,
-      running: facts.running,
+      waitingOn: facts?.row.status?.waitingOn,
+      running: facts?.running ?? false,
     });
 
     return {
-      ...(fields.pullRequest !== undefined && { pullRequest: fields.pullRequest }),
+      ...(fields.summary !== undefined && { summary: fields.summary }),
       ...(fields.readySince !== undefined && { readySince: fields.readySince }),
     };
   }
@@ -13700,7 +13766,14 @@ export class Agent extends DurableObject<Env> {
     // the instance's life would outlive it, and the object has no `pull-summary:` of its own.
     if (row.pullRequest === undefined) return row;
 
-    return rowWithPull(row, await this.ownerServices.rowPull(adopted.publicId), facts.seenAt ?? 0);
+    const live = row.pullRequest;
+
+    return rowWithPull(
+      row,
+      await this.ownerServices.rowPull(adopted.publicId, live),
+      facts.seenAt ?? 0,
+      secrets,
+    );
   }
 
   /**
@@ -13992,7 +14065,7 @@ export class Agent extends DurableObject<Env> {
 
     await this.refreshPullsFrom(listed.sessions, now, cached, remotePullKeys(remote));
 
-    const pulled = remotePullRows(listed.sessions, remote, cached, now);
+    const pulled = remotePullRows(listed.sessions, remote, cached, now, globals.secrets);
 
     const expiresAt = listed.built.reduce(
       (soonest, row) => Math.min(soonest, row.readyExpires ?? Infinity),
@@ -14097,7 +14170,7 @@ export class Agent extends DurableObject<Env> {
 
     await this.refreshPullsFrom(sessions, now, cached, remotePullKeys(remote));
 
-    const pulled = remotePullRows(sessions, remote, cached, now);
+    const pulled = remotePullRows(sessions, remote, cached, now, globals.secrets);
 
     return {
       sessions: pulled.rows,
@@ -14256,7 +14329,7 @@ export class Agent extends DurableObject<Env> {
 
     await this.refreshPullsFrom(rows, now, cached, remotePullKeys(remote));
 
-    return remotePullRows(rows, remote, cached, now).rows;
+    return remotePullRows(rows, remote, cached, now, globals.secrets).rows;
   }
 
   /**

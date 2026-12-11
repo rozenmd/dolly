@@ -12,7 +12,11 @@ import { branchFor } from "../src/workspace";
 import { AUTOMATIC_REVIEW_MARKER } from "../src/github-review";
 import type { GitHubRequest } from "../src/github-contracts";
 import { pullSummaryKey, READY_FRESH_MS } from "../src/pull-summary";
-import type { SavedSession } from "../src/session-contracts";
+import { remoteProjection, remoteRow, type SessionFacts } from "../src/session-facts";
+import { advanceScopes, type ListBaselines } from "../src/session-list-updates";
+import { mintObjectSessionId } from "../src/session-id";
+import type { PullRequestSummary, SavedSession } from "../src/session-contracts";
+import type { SessionListCounts } from "../src/session-list";
 
 /**
  * A session that runs in its own Durable Object, its pull request's cached GitHub read, and the
@@ -402,6 +406,39 @@ const prOwnerKey = (number = pull.number) => `pr-owner:${repository}#${number}`;
 /** The `pull-summary:` key of the pull request these tests open. */
 const summaryKey = pullSummaryKey({ repository, number: pull.number });
 
+/**
+ * Write the cached GitHub read for one ref, as a refresh would, and — when given — `owner`'s claim
+ * record naming the session the ref belongs to. A fresh `checked` keeps the refresh queue off it.
+ */
+async function seedPull(
+  ref: { repository: string; number: number },
+  title: string,
+  claimed?: string,
+) {
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put(pullSummaryKey(ref), {
+      summary: { state: "open", title, additions: 1, deletions: 0, changedFiles: 1 },
+      checked: Date.now(),
+      ready: { head: HEAD, since: Date.now() - 1000 },
+    });
+
+    if (claimed !== undefined)
+      await state.storage.put(`pr-owner:${ref.repository}#${ref.number}`, claimed);
+  });
+}
+
+/** The conversation a session object adopted, from its own storage. */
+async function adoptedConversation(home: string) {
+  // SAFETY: a session object's adoption record is that object's own `AdoptedSession` (agent.ts).
+  const adopted = (await stored(home, "session-home:adopted")) as
+    | { conversation: ConversationId }
+    | undefined;
+
+  if (adopted === undefined) throw new Error("the session object adopted no conversation");
+
+  return adopted.conversation;
+}
+
 /** A minimal saved row, for the storage-cost test's `refreshPullsFrom` call. */
 const rowOf = (id: string): SavedSession => ({
   id,
@@ -547,6 +584,9 @@ afterEach(async () => {
 });
 
 it("lists a session object's pull request with its state, title and ready badge", async () => {
+  // The test-only drift check compares the stored list with a live build; the merged remote row
+  // must not read as a difference (its badge is merged on both sides).
+  const warnings = vi.spyOn(console, "warn");
   const { publicId, home } = await remoteChild();
 
   await checksSettled(publicId, home);
@@ -585,6 +625,24 @@ it("lists a session object's pull request with its state, title and ready badge"
   // And the badge `owner` alone can decide: the pull request is open, not a draft, every check on
   // its head passed, it merges cleanly and nothing is unresolved.
   expect(row.attention).toMatchObject({ reason: "pr_ready", at: expect.any(Number) });
+
+  // The cached read's freshness is the badge's expiry, and it reaches the list's own clock: the
+  // stored list is rebuilt when the read stops being trusted, not served past the badge's window.
+  await refreshed();
+
+  const cached = await ownerStored(summaryKey);
+
+  if (cached === undefined) throw new Error("the pull summary was never cached");
+
+  // SAFETY: the entry was just read from the key `refreshPullsFrom` writes (`CachedPullSummary`).
+  const checked = (cached as { checked: number }).checked;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["nextListExpiry"])).toBe(
+    checked + READY_FRESH_MS,
+  );
+
+  // No live-vs-stored difference for a remote row that names a pull request.
+  expect(warnings.mock.calls.filter(([event]) => event === "session_list_drift")).toEqual([]);
 }, 60_000);
 
 it("answers the row route with the row the list serves, pull fields included", async () => {
@@ -737,6 +795,338 @@ it("serves no pull request a push cannot claim, and keeps the one it can", async
     repository,
     number: pull.number,
   });
+}, 60_000);
+
+it("shows a stored pull request only once owner's record claims it", async () => {
+  const id = mintObjectSessionId();
+  const ref = { repository, number: 77, url: `https://github.com/${repository}/pull/77` };
+
+  const seeded: SessionFacts = {
+    publicId: id,
+    seq: 1,
+    running: false,
+    at: 1,
+    row: { ...rowOf(id), title: "Pre-gate", pullRequest: ref },
+  };
+
+  // A row stored by an older build, before the push intake checked the claim: it carries a
+  // `pullRequest` with no `pr-owner:` record behind it. `owner` serves what main served for it.
+  await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      "homes:any": true,
+      [`remote-facts:${id}`]: seeded,
+      [`home:${id}`]: sessionObjectNameOf(id),
+      [`child-parent:${id}`]: "parent",
+      [pullSummaryKey(ref)]: {
+        summary: { state: "open", title: summary.title },
+        checked: Date.now(),
+        ready: { head: HEAD, since: Date.now() - 1000 },
+      },
+    });
+  });
+
+  // The list merges remote facts once a home is recorded; `hasHomes` is what a restarted owner
+  // reads at startup, and here the seed wrote the flag after this instance was constructed.
+  expect(await owner().hasHomes()).toBe(true);
+
+  const before = await listRow(id);
+
+  // The reference exactly as it was stored: no summary, no badge, nothing merged after the fact.
+  expect(before?.pullRequest).toEqual(ref);
+  expect(before?.attention).toBeUndefined();
+
+  // The same row pushed now is checked and stamped, and the next build merges over it.
+  await runInDurableObject(owner(), (_, state) => state.storage.put(prOwnerKey(77), id));
+
+  expect(
+    await owner().sessionFacts({
+      ...seeded,
+      seq: 2,
+      row: { ...seeded.row, status: { text: "Ready", waitingOn: "owner", at: 1 } },
+    }),
+  ).toMatchObject({ stored: true });
+
+  const after = await listRow(id);
+
+  expect(after?.pullRequest).toMatchObject({
+    repository,
+    number: 77,
+    state: "open",
+    title: summary.title,
+  });
+  expect(after?.attention).toMatchObject({ reason: "pr_ready" });
+}, 60_000);
+
+it("strips a pushed pr_ready badge and keeps every other attention reason", async () => {
+  opensPull = false;
+
+  const { publicId } = await remoteChild("Investigate");
+
+  await expect.poll(async () => (await factsOf(publicId))?.seq, { timeout: 30_000 }).toBeDefined();
+
+  const facts = await factsOf(publicId);
+
+  if (facts === undefined) throw new Error("no facts pushed yet");
+
+  // Only `owner` computes `pr_ready`, from its own cached read: a push cannot set one.
+  expect(
+    await owner().sessionFacts({
+      ...facts,
+      seq: facts.seq + 100,
+      row: { ...facts.row, attention: { reason: "pr_ready", at: Date.now() } },
+    }),
+  ).toMatchObject({ stored: true });
+  expect((await factsOf(publicId))?.row.attention).toBeUndefined();
+
+  // Every other reason is the session's own state, and is kept as it was.
+  expect(
+    await owner().sessionFacts({
+      ...facts,
+      seq: facts.seq + 200,
+      row: { ...facts.row, attention: { reason: "failed", at: Date.now(), detail: "boom" } },
+    }),
+  ).toMatchObject({ stored: true });
+  expect((await factsOf(publicId))?.row.attention).toMatchObject({
+    reason: "failed",
+    detail: "boom",
+  });
+}, 60_000);
+
+it("answers the row route for the ref the live row names, never another one", async () => {
+  opensPull = false;
+
+  const { publicId, home } = await remoteChild("Investigate");
+
+  await expect.poll(async () => (await factsOf(publicId))?.seq, { timeout: 30_000 }).toBeDefined();
+
+  const facts = await factsOf(publicId);
+
+  if (facts === undefined) throw new Error("no facts pushed yet");
+
+  const earlier = { repository, number: 41, url: `https://github.com/${repository}/pull/41` };
+  const live = { repository, number: 42, url: `https://github.com/${repository}/pull/42` };
+
+  // The push that landed names #41, and `owner`'s record claims it: the list serves #41.
+  await seedPull(earlier, "Earlier", publicId);
+  expect(
+    await owner().sessionFacts({
+      ...facts,
+      seq: facts.seq + 10,
+      row: { ...facts.row, pullRequest: earlier },
+    }),
+  ).toMatchObject({ stored: true });
+  await expect
+    .poll(async () => (await listRow(publicId))?.pullRequest?.number, { timeout: 10_000 })
+    .toBe(41);
+
+  // The object's own live row names #42 — the pull request it just opened — before any push
+  // naming #42 landed. The route must answer #42: not swap in #41's cached read, not drop the ref.
+  const conversation = await adoptedConversation(home);
+
+  await runInDurableObject(env.AGENT.getByName(home), (_, state) =>
+    state.storage.put(`session-created-pr:${conversation}`, live),
+  );
+
+  const before = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+  expect(before.status).toBe(200);
+
+  const row = JSON.parse(await before.text());
+
+  expect(row.pullRequest).toEqual(live);
+  expect(row.attention).toBeUndefined();
+
+  // Once the claim and a push naming #42 land, route and list agree. The push is the one the
+  // object would send (its row, with the ref it now shows), at a sequence past the first push's:
+  // this test's own pushes must stay the newest ones `owner` holds.
+  await seedPull(live, "Later", publicId);
+
+  expect(
+    await owner().sessionFacts({
+      ...facts,
+      seq: facts.seq + 20,
+      row: { ...facts.row, pullRequest: live },
+    }),
+  ).toMatchObject({ stored: true });
+
+  const listed = await listedWithPull(
+    publicId,
+    (settled) => settled.pullRequest?.title === "Later",
+  );
+
+  const after = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+  expect(after.status).toBe(200);
+  expect(JSON.parse(await after.text())).toEqual(JSON.parse(JSON.stringify(listed)));
+  expect(listed.pullRequest).toMatchObject({ repository, number: 42, state: "open" });
+}, 60_000);
+
+it("masks a cached title with the secrets the push was masked with", async () => {
+  const { publicId, home } = await remoteChild();
+
+  await checksSettled(publicId, home);
+  await listedWithPull(publicId, (settled) => settled.attention?.reason === "pr_ready");
+  await refreshed();
+
+  const secret = "zzz-title-secret-value";
+  const cached = await ownerStored(summaryKey);
+
+  if (cached === undefined) throw new Error("the pull summary was never cached");
+
+  // SAFETY: the entry was just read from the key `refreshPullsFrom` writes (`CachedPullSummary`).
+  const held = cached as { summary: PullRequestSummary; checked: number; ready?: unknown };
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    await state.storage.put(summaryKey, {
+      ...held,
+      summary: { ...held.summary, title: `Investigate ${secret}` },
+    });
+    // A value saved as an api-key credential is one `owner`'s list masks; writing storage directly
+    // has to invalidate the list itself (redaction-secrets.ts).
+    await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+    agent["redaction"]?.invalidate();
+  });
+
+  // The list masks the merged GitHub title exactly as it masked the row the push carried.
+  const row = await listedWithPull(
+    publicId,
+    (settled) => settled.pullRequest?.title === "Investigate [redacted]",
+  );
+
+  expect(row.pullRequest?.title).toBe("Investigate [redacted]");
+
+  // And so does the route, which proves the answer `owner` gives it is masked on this side.
+  const response = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
+
+  expect(response.status).toBe(200);
+
+  const body = await response.text();
+
+  expect(body).not.toContain(secret);
+  expect(JSON.parse(body).pullRequest.title).toBe("Investigate [redacted]");
+}, 60_000);
+
+it("publishes the merged pull read and its badge expiry in the feed projection", () => {
+  const id = mintObjectSessionId();
+
+  const ref = {
+    repository,
+    number: pull.number,
+    url: `https://github.com/${repository}/pull/${pull.number}`,
+  };
+
+  const checked = Date.now();
+  const counts: SessionListCounts = { active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 };
+
+  const facts: SessionFacts = {
+    publicId: id,
+    seq: 1,
+    running: false,
+    at: 1,
+    pullClaimed: true,
+    row: {
+      ...rowOf(id),
+      title: "Remote",
+      status: { text: "Ready", waitingOn: "owner", at: 1 },
+      pullRequest: ref,
+    },
+  };
+
+  const baselines: ListBaselines = new Map([
+    [
+      "active",
+      { version: 7, rows: [remoteRow(facts, undefined)], counts, builtAt: 1, expiresAt: Infinity },
+    ],
+  ]);
+
+  const projected = remoteProjection(facts, undefined, counts, {
+    cached: {
+      summary: { state: "open", title: summary.title, additions: 1, deletions: 0, changedFiles: 1 },
+      checked,
+      ready: { head: HEAD, since: checked - 1000 },
+    },
+    now: checked,
+    secrets: [],
+  });
+
+  // The delta carries the merged fields a rebuild would serve...
+  expect(projected.row.pullRequest).toEqual({
+    ...ref,
+    state: "open",
+    title: summary.title,
+    additions: 1,
+    deletions: 0,
+    changedFiles: 1,
+  });
+  expect(projected.row.attention).toMatchObject({ reason: "pr_ready" });
+  // ...and the badge's finite expiry, so a warm sidebar rebuilds when the read lapses.
+  expect(projected.expiresAt).toBe(checked + READY_FRESH_MS);
+
+  expect(advanceScopes(baselines, 7, 8, [], [projected])).toBe("advanced");
+
+  const cachedRow = baselines.get("active")?.rows[0];
+
+  expect(cachedRow?.pullRequest).toMatchObject({
+    repository,
+    number: pull.number,
+    title: "Change",
+  });
+  expect(cachedRow?.attention).toMatchObject({ reason: "pr_ready" });
+  expect(baselines.get("active")?.expiresAt).toBe(checked + READY_FRESH_MS);
+});
+
+it("converges when the claim lands after the push that named its pull request", async () => {
+  opensPull = false;
+
+  const { publicId, home } = await remoteChild("Investigate");
+
+  await expect.poll(async () => (await factsOf(publicId))?.seq, { timeout: 30_000 }).toBeDefined();
+
+  const ref = {
+    repository,
+    number: pull.number,
+    url: `https://github.com/${repository}/pull/${pull.number}`,
+  };
+
+  // The object built this row before `owner`'s claim existed: the push is stored without the ref,
+  // exactly as a push racing the claim is.
+  const conversation = await adoptedConversation(home);
+
+  await runInDurableObject(env.AGENT.getByName(home), (_, state) =>
+    state.storage.put(`session-created-pr:${conversation}`, ref),
+  );
+  await env.AGENT.getByName(home).refreshSidebarFacts();
+
+  await expect
+    .poll(async () => (await factsOf(publicId))?.row.pullRequest, {
+      timeout: 30_000,
+      interval: 100,
+    })
+    .toBeUndefined();
+
+  // GitHub confirms the pull request on the branch this session was given, so the claim is
+  // accepted; its ask makes the object push again, and the stored row converges now.
+  refs.set(pull.number, branchFor(publicId));
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number: pull.number,
+      branch: branchFor(publicId),
+      attempts: 0,
+    }),
+  ).toMatchObject({ ok: true });
+
+  await expect
+    .poll(async () => (await factsOf(publicId))?.row.pullRequest?.number, {
+      timeout: 30_000,
+      interval: 100,
+    })
+    .toBe(pull.number);
+
+  expect((await factsOf(publicId))?.pullClaimed).toBe(true);
+  expect((await listRow(publicId))?.pullRequest).toMatchObject({ repository, number: pull.number });
 }, 60_000);
 
 it("reads no batched pull cache inside a refresh window when nothing is in its own object", async () => {
