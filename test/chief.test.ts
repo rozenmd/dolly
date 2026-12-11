@@ -771,7 +771,7 @@ it("offers the chief, an orchestrator and an ordinary session a spawn_task with 
 
     // The only arguments the model is offered: nothing names a worker's model, effort or speed.
     expect(spawnTaskProperties(bodies[index] ?? "")).toEqual([
-      ["branch", "isolatedWorktree", "mode", "prompt", "repo"],
+      ["branch", "isolatedWorktree", "issue", "mode", "prompt", "repo"],
     ]);
   }
 });
