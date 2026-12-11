@@ -151,9 +151,11 @@ async function mainSetting(stored: StoredValue): Promise<SessionObjectsSetting> 
 }
 
 /**
- * Main's `setSessionObjects`: the whole value, built from the switches it knows. A kind switch main
- * does not know is never written, so a value stored while an `owner` on the previous build served
- * the request has no `chief` in it at all.
+ * Main's `setSessionObjects`, shape only: the whole value as main builds it from the switches it
+ * knows, so a kind switch main does not know is never written and a value stored by an `owner` on
+ * the previous build has no `chief` in it. It does not copy main's `sessionObjectParents`
+ * canonicalisation or its refusal of a bad list — the callers below pass the list the route already
+ * canonicalised, which is all this test asks the writer about.
  */
 function mainWrite(
   enabled: boolean,

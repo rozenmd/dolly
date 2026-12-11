@@ -752,13 +752,10 @@ it("decides a chief's child from the record it already read, in one read and no 
   const parent = await createSession();
   const parentConversation = await conversationOf(parent);
 
-  await runInDurableObject(owner(), (_, state) =>
-    state.storage.put(CHIEF_KEY, {
-      session: parent,
-      // SAFETY: `conversationOf` answers the conversation id `owner` stored, a number as text.
-      conversation: Number(parentConversation) as ConversationId,
-    } satisfies ChiefRecord),
-  );
+  const chiefRecord = (conversation?: ConversationId): ChiefRecord => ({
+    session: parent,
+    ...(conversation !== undefined && { conversation }),
+  });
 
   const push = (publicId: string): SessionFacts => ({
     publicId,
@@ -802,6 +799,8 @@ it("decides a chief's child from the record it already read, in one read and no 
   const chiefReads = () => spy.get.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
   const chiefWrites = () => spy.put.mock.calls.filter((call) => names(call).includes(CHIEF_KEY));
 
+  // The first delegation pushes before the record names a chief at all, so its stored row keeps the
+  // marker a read-only worker sets: that is the value the serving path below must drop.
   expect(
     await runInDurableObject(owner(), (agent) => agent.sessionFacts(push(first))),
   ).toMatchObject({ stored: true });
@@ -810,12 +809,15 @@ it("decides a chief's child from the record it already read, in one read and no 
   expect(chiefReads()).toHaveLength(1);
   expect(Array.isArray(chiefReads()[0]?.[0])).toBe(true);
   expect(chiefWrites()).toHaveLength(0);
-  // Its delegation is not an automatic review: the marker a read-only worker sets is dropped.
-  expect((await factsOf(first)).row.automation).toBeUndefined();
+  expect((await factsOf(first)).row.automation).toBe("review");
 
-  // A record with no conversation is still the chief of its children: same one read, same row.
+  // Now the record names the chief, with the conversation `owner` gives it today.
   await runInDurableObject(owner(), (_, state) =>
-    state.storage.put(CHIEF_KEY, { session: parent } satisfies ChiefRecord),
+    state.storage.put(
+      CHIEF_KEY,
+      // SAFETY: `conversationOf` answers the conversation id `owner` stored, a number as text.
+      chiefRecord(Number(parentConversation) as ConversationId),
+    ),
   );
 
   spy.get.mockClear();
@@ -827,16 +829,25 @@ it("decides a chief's child from the record it already read, in one read and no 
 
   expect(chiefReads()).toHaveLength(1);
   expect(chiefWrites()).toHaveLength(0);
+  // Its delegation is not an automatic review: the marker a read-only worker sets is dropped.
   expect((await factsOf(second)).row.automation).toBeUndefined();
 
-  // The row `owner` serves for either delegation goes through `rowOrigin`, which asks the record's
-  // session: a chief recorded with a conversation and one recorded without answer the same, so the
-  // child is parented to the chief and its review marker stays dropped in both rows.
+  // Both rows are served after the record lost its conversation, and both go through `rowOrigin`,
+  // which asks the record's session. A non-chief answer would add the parent's workspace to the row
+  // and keep the first row's stored marker, so the row that answer builds — parented to the chief,
+  // no workspace it would inherit, no marker — is the only one these assertions accept.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(CHIEF_KEY, chiefRecord() satisfies ChiefRecord),
+  );
+
   const served = (publicId: string) =>
     runInDurableObject(owner(), (agent) => agent.remoteSessionRow(publicId));
 
-  expect(await served(first)).toMatchObject({ id: first, parentId: parent });
-  expect((await served(first))?.automation).toBeUndefined();
-  expect(await served(second)).toMatchObject({ id: second, parentId: parent });
-  expect((await served(second))?.automation).toBeUndefined();
+  for (const publicId of [first, second]) {
+    const row = await served(publicId);
+
+    expect(row).toMatchObject({ id: publicId, parentId: parent });
+    expect(row).not.toHaveProperty("automation");
+    expect(row).not.toHaveProperty("workspaceId");
+  }
 }, 30_000);
