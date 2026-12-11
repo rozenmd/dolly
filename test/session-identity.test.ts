@@ -87,6 +87,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "deliverFrom", caller: { at: "argument", index: 0 } },
   { rpc: "remoteChildStatus", caller: { at: "argument", index: 0 } },
   { rpc: "remoteChildStop", caller: { at: "argument", index: 0 } },
+  // The general form of the read above: any target `owner`'s records say the caller may read, not
+  // only a child of its own (statusFrom in agent.ts).
+  { rpc: "statusFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
@@ -409,6 +412,11 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
     }),
     ({ childId }) => ({ name: "task_status", arguments: { taskId: childId } }),
     ({ childId }) => ({ name: "cancel_task", arguments: { taskId: childId } }),
+    // A stranger in an object of its own. A's root is the web app, so a status read of it is
+    // allowed ("if every session were hosted in owner") and reaches `owner`'s general rung, made
+    // with A's own id and never with the target's; a stop of it is main's refusal, as it always was.
+    () => ({ name: "task_status", arguments: { taskId: bId } }),
+    () => ({ name: "cancel_task", arguments: { taskId: bId } }),
     () => ({
       name: "send_to_session",
       arguments: { id: parentAddress, message: "Report to my parent" },
@@ -470,6 +478,7 @@ function watch() {
     remoteChildDeliver: vi.spyOn(Agent.prototype, "remoteChildDeliver"),
     remoteChildStatus: vi.spyOn(Agent.prototype, "remoteChildStatus"),
     remoteChildStop: vi.spyOn(Agent.prototype, "remoteChildStop"),
+    statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
   };
 
   const childReport = vi.spyOn(Agent.prototype, "childReport");

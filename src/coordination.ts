@@ -859,6 +859,33 @@ export type CoordinationDeps = {
     whenBusy?: "steer" | "followUp";
     automated?: true;
   }) => Promise<{ ok: true; status?: DeliveryStatus } | { ok: false; error: string }>;
+  /**
+   * Whether `id` has the 16-character shape a public id `owner` creates in an object of its own has
+   * (`mintObjectSessionId`), answered from memory in either role. `statusElsewhere` asks it before it
+   * asks `owner` anything, so an id that cannot name such a session costs no RPC and no read —
+   * including inside a session object, where `homedPossible` answers false by design.
+   */
+  homedId?: (id: string) => boolean;
+  /**
+   * `task_status` for a target that lives in an object of its own, when `reach` did not place it:
+   * the "if every session were hosted in `owner`" rule, decided by the object that keeps the
+   * records. `owner` answers it here from its own `home:`/`child-parent:`/`session-origin:` rows;
+   * a session object relays it to `owner` (`statusFrom`), the only object that keeps them, so no
+   * permission ever rests on a session object's own `reachesAll` — which reads every adopted
+   * conversation as web-started. Undefined leaves `reach`'s refusal, and so does an `{ error }`.
+   *
+   * `readOnly` is the caller's own workspace, as a thunk: it lives in this object, so only this
+   * object can read it, and it is asked only where main's veto would be — after the two family
+   * edges, never before them. `owner` reads no workspace of its own: its widest leg
+   * (`reachesEverySession`) already answers the same question from the same document, so it asks
+   * the thunk not at all and a miss under a deployment that hosts nothing costs the reads it did.
+   */
+  statusElsewhere?: (
+    caller: ConversationId,
+    id: string,
+    lines: number,
+    readOnly: () => Promise<boolean>,
+  ) => Promise<RemoteStatus | { error: string } | undefined>;
   /** A session's run is being stopped on purpose (cancel_task), so what it cuts off isn't a failure. */
   stopped?: (id: ConversationId) => Promise<void>;
   /** A session's link in the web app. */
@@ -2293,7 +2320,21 @@ export class Coordination {
   ) {
     const reached = yield* attempt("session.reach", () => this.reach(caller, id, context));
 
-    if (!reached.ok) return { ok: false as const, error: reached.error };
+    // A target in an object of its own that this object's records do not place: `owner`'s records
+    // decide, as they would if every session were hosted here (see `statusElsewhere`). The refusal
+    // when they do not is this object's own — main's — whether the target is unknown or out of
+    // reach.
+    if (!reached.ok) {
+      const elsewhere = yield* attempt("session.status_elsewhere", () =>
+        this.statusElsewhere(caller, id, lines, context),
+      );
+
+      if (elsewhere === undefined) return { ok: false as const, error: reached.error };
+
+      if ("error" in elsewhere) return { ok: false as const, error: elsewhere.error };
+
+      return this.remoteStatusText(id, elsewhere);
+    }
 
     // A child in its own session object: its transcript, its workspace and its runs are there, so
     // the object hosting it is the only one that can say what it is doing. The state and the tail
@@ -2309,32 +2350,8 @@ export class Coordination {
         };
 
       const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
-      const child = reached.child;
-      const state = REMOTE_STATES[status.state];
-      const named = titleOf(child);
 
-      const meta = [
-        status.state,
-        ...(child?.mode ? [child.mode] : []),
-        ...(child ? [child.model] : []),
-        ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
-      ];
-
-      const parts = [
-        `Task \`${target}\` — *${state}* (${status.state})`,
-        `${status.state === "running" ? "🟢" : "⚪"} *${named || "(untitled)"}*  \`${target}\`\n   ${meta.join(" · ")}`,
-      ];
-
-      if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
-
-      // Its own object formats the facts; no evidence (or an empty one) leaves the block out.
-      if (status.evidence) parts.push(status.evidence);
-
-      parts.push(
-        `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
-      );
-
-      return { ok: true as const, text: parts.join("\n"), state, title: named };
+      return this.remoteStatusText(target, status, reached.child);
     }
 
     const target = reached.target;
@@ -2385,6 +2402,74 @@ export class Coordination {
 
     return { ok: true as const, text: parts.join("\n"), state, title: named ?? "" };
   });
+
+  /**
+   * `task_status`'s text for a target in an object of its own, from that object's own answer.
+   *
+   * `child` is this object's own record of the target, when it has one (a child it spawned): the
+   * mode, the model and the creation instant are the parent's facts, and only a child has them. A
+   * target this object knows by id alone (`statusElsewhere`) shows what its own object answered —
+   * state, title, evidence and transcript tail — and nothing the answer never carried, so a status
+   * read of a session hosted elsewhere is a clearly labelled subset of the local one.
+   */
+  private remoteStatusText(id: string, status: RemoteStatus, child?: Child) {
+    const state = REMOTE_STATES[status.state];
+    const named = child === undefined ? (status.title ?? "") : titleOf(child);
+
+    const meta = [
+      status.state,
+      ...(child?.mode ? [child.mode] : []),
+      ...(child ? [child.model] : []),
+      ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
+    ];
+
+    const parts = [
+      `Task \`${id}\` — *${state}* (${status.state})`,
+      `${status.state === "running" ? "🟢" : "⚪"} *${named || "(untitled)"}*  \`${id}\`\n   ${meta.join(" · ")}`,
+    ];
+
+    if (state === "error" && status.lastAssistant) parts.push(`*Error:* ${status.lastAssistant}`);
+
+    // Its own object formats the facts; no evidence (or an empty one) leaves the block out.
+    if (status.evidence) parts.push(status.evidence);
+
+    parts.push(
+      `*Recent transcript:*\n${status.tail.length ? status.tail.join("\n") : "_(no transcript yet)_"}`,
+    );
+
+    return { ok: true as const, text: parts.join("\n"), state, title: named };
+  }
+
+  /**
+   * The target in an object of its own that `reach` did not place, read through the rung that keeps
+   * the records (`CoordinationDeps.statusElsewhere`): `owner`'s own in `owner`, and `owner` asked
+   * from a session object, where nothing but `owner` has them.
+   *
+   * The in-memory shape gate comes first: it is the one `homed` asks for a message, so an id that
+   * cannot name a session in an object of its own costs no read and no RPC — which is what a
+   * deployment that hosts nothing sees. The caller's read-only workspace travels as a thunk, so it
+   * is read only where the rung that keeps the records would use it: a `reach`-shaped miss asks
+   * nothing of it, and the deployed path is the bytes it always was. A rung that fails is a refusal
+   * in this object's words, never a failed call.
+   */
+  private async statusElsewhere(
+    caller: ConversationId,
+    id: string,
+    lines: number,
+    context: Context,
+  ): Promise<RemoteStatus | { error: string } | undefined> {
+    const elsewhere = this.deps.statusElsewhere;
+
+    if (elsewhere === undefined || this.deps.homedId?.(id) !== true) return undefined;
+
+    try {
+      return await elsewhere(caller, id, lines, async () =>
+        isReadOnly(await this.harness.snapshot(ConversationWorkspace, caller, context)),
+      );
+    } catch {
+      return undefined;
+    }
+  }
 
   cancel = Effect.fn("Coordination.cancel")(function* (
     this: Coordination,
