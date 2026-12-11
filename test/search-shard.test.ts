@@ -449,6 +449,175 @@ it("stores a repeated push once, and ignores parts at or below the watermark", a
   await integrityCheck();
 });
 
+it("starts a session's sequence at 1, refusing a first push that begins later", async () => {
+  // 1 is the contract's first sequence (SearchPart.seq is greater than 0 and a push continues the
+  // watermark), so a session's first push starting at 2 would leave sequence 1 with nothing that
+  // could ever store it: the watermark would move to 2, and a later push of 1 would be a repeat.
+  expect(await push({ session: alpha, after: 0, parts: [part(2, "albatross two")] })).toEqual({
+    watermark: 0,
+    stored: 0,
+    error: expect.stringContaining("it is 0, so the next part is 1, and this push starts at 2"),
+  });
+
+  // Nothing was written: no row, no session row, no counter — so the corrected push fills it.
+  expect(await storedRows()).toEqual([]);
+  expect(await sessionRows()).toEqual([]);
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 0,
+    rows: 0,
+    textBytes: 0,
+  });
+
+  expect(await store(alpha, [part(1, "albatross one"), part(2, "albatross two")])).toEqual({
+    watermark: 2,
+    stored: 2,
+  });
+});
+
+it("refuses a jump, a hole or a step back above the watermark, writing nothing", async () => {
+  await store(alpha, [part(1, "albatross one"), part(2, "albatross two")]);
+
+  const settled = await stats();
+
+  // A jump over a sequence: 4 arrives while 3 is unstored, so storing it would put 3 out of reach.
+  expect(await push({ session: alpha, after: 2, parts: [part(4, "albatross four")] })).toEqual({
+    watermark: 2,
+    stored: 0,
+    error: expect.stringContaining("it is 2, so the next part is 3, and this push starts at 4"),
+  });
+
+  // A hole inside one push: it starts where the shard expects, then skips a sequence.
+  expect(
+    await push({
+      session: alpha,
+      after: 0,
+      parts: [part(3, "albatross three"), part(5, "albatross five")],
+    }),
+  ).toEqual({
+    watermark: 2,
+    stored: 0,
+    error: expect.stringContaining("this push has 3 then 5"),
+  });
+
+  // Repeating stored parts does not excuse a jump after them: the fresh run is what is checked.
+  expect(
+    await push({
+      session: alpha,
+      after: 0,
+      parts: [part(1, "albatross one"), part(2, "albatross two"), part(4, "albatross four")],
+    }),
+  ).toEqual({
+    watermark: 2,
+    stored: 0,
+    error: expect.stringContaining("this push starts at 4"),
+  });
+
+  // Duplicate or descending seqs are refused before the shard reads its watermark, by the
+  // contract's own strictly increasing rule — including a part a fresh one would repeat the seq of
+  // (2 is stored, so a fresh 3 may not be followed by it), which the watermark check alone allows.
+  await expect(
+    push({ session: alpha, after: 2, parts: [part(3, "albatross three"), part(3, "again")] }),
+  ).rejects.toThrow(/strictly increasing/);
+  await expect(
+    push({ session: alpha, after: 2, parts: [part(3, "albatross three"), part(2, "two")] }),
+  ).rejects.toThrow(/strictly increasing/);
+
+  // None of the five refusals wrote anything: the rows, the watermark and the counters are as they
+  // were, so the sequence is still there to continue.
+  expect(await stats()).toEqual(settled);
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 1,
+    rows: 2,
+    textBytes: bytes("albatross one", "albatross two"),
+  });
+  expect((await storedRows()).map((row) => row.seq)).toEqual([1, 2]);
+  expect((await sessionRows()).map((row) => row.watermark)).toEqual([2]);
+
+  // The part the refusals were missing lands as soon as it is offered in order.
+  expect(await push({ session: alpha, after: 2, parts: [part(3, "albatross three")] })).toEqual({
+    watermark: 3,
+    stored: 1,
+  });
+  expect(await push({ session: alpha, after: 3, parts: [part(4, "albatross four")] })).toEqual({
+    watermark: 4,
+    stored: 1,
+  });
+  expect((await search("albatross")).total).toBe(4);
+
+  // Nothing was stored twice on the way, so the index still agrees with its table.
+  await integrityCheck();
+});
+
+it("accepts a replay of stored parts with fresh contiguous ones, storing only the fresh ones", async () => {
+  await store(alpha, [part(1, "albatross one"), part(2, "albatross two")]);
+
+  // A retry that repeats what is stored and continues the sequence: the repeats store nothing, and
+  // the fresh run — 3, 4 — is exactly the next sequences, so the whole push lands.
+  expect(
+    await push({
+      session: alpha,
+      after: 1,
+      parts: [
+        part(1, "albatross one"),
+        part(2, "albatross two"),
+        part(3, "albatross three"),
+        part(4, "albatross four"),
+      ],
+    }),
+  ).toEqual({ watermark: 4, stored: 2 });
+
+  expect((await storedRows()).map((row) => row.text)).toEqual([
+    "albatross one",
+    "albatross two",
+    "albatross three",
+    "albatross four",
+  ]);
+  expect(await stats()).toMatchObject({
+    sessions: 1,
+    rows: 4,
+    textBytes: bytes("albatross one", "albatross two", "albatross three", "albatross four"),
+  });
+
+  // A replay with nothing fresh stays a no-write success answering the watermark, as before.
+  expect(
+    await push({
+      session: alpha,
+      after: 0,
+      parts: [part(1, "albatross one"), part(2, "albatross two")],
+    }),
+  ).toEqual({ watermark: 4, stored: 0 });
+
+  await integrityCheck();
+});
+
+it("answers an empty push as a no-write probe of the watermark", async () => {
+  // Nothing stored yet: the probe answers 0 and writes nothing — not even a session row, so a
+  // session that only ever probed is not counted.
+  expect(await push({ session: alpha, after: 0, parts: [] })).toEqual({ watermark: 0, stored: 0 });
+  expect(await sessionRows()).toEqual([]);
+  expect(await stats()).toEqual({
+    schemaVersion: SEARCH_SCHEMA_VERSION,
+    sessions: 0,
+    rows: 0,
+    textBytes: 0,
+  });
+
+  await store(alpha, [part(1, "albatross one"), part(2, "albatross two")]);
+
+  // The probe answers the real watermark whatever `after` claims, including ahead of it, and is
+  // never a refusal: it carries no parts, so nothing about the sequence is out of order.
+  expect(await push({ session: alpha, after: 0, parts: [] })).toEqual({ watermark: 2, stored: 0 });
+  expect(await push({ session: alpha, after: 9, parts: [] })).toEqual({ watermark: 2, stored: 0 });
+  expect((await storedRows()).map((row) => row.seq)).toEqual([1, 2]);
+  expect(await stats()).toMatchObject({
+    sessions: 1,
+    rows: 2,
+    textBytes: bytes("albatross one", "albatross two"),
+  });
+});
+
 it("refuses more parts or more text than one push may carry", async () => {
   const full = Array.from({ length: MAX_PUSH_PARTS }, (_, index) =>
     part(index + 1, `part ${index + 1}`),

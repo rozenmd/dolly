@@ -86,7 +86,10 @@ import {
  * class, its binding and its tables are inert until the feed and the query path arrive. They are
  * still built for it — every answer is plain JSON with room for optional fields, an unknown field
  * in an answer is meant to be ignored, and a later schema version only adds — so that when the
- * callers do arrive, an older writer and a newer shard keep answering each other.
+ * callers do arrive, an older writer and a newer shard keep answering each other. `push`'s
+ * contiguous-run refusal is the first of those additions: it is an optional `error` on the answer
+ * rather than a new answer type, so an older reader of a push answer sees the no-write answer it
+ * already handles and retries from the watermark (search-shard.ts states both directions).
  */
 
 /** The meta key holding the schema version the tables are at. */
@@ -150,6 +153,39 @@ function publicId(value: string, what: string) {
  * units instead (search-shard.ts's MAX_PUSH_UNITS), so a maximum part of multibyte text still fits.
  */
 const textBytes = (text: string) => new TextEncoder().encode(text).length;
+
+/**
+ * The refusal a push earns when the parts above the stored `watermark` do not continue it exactly,
+ * or undefined when they do. The run must be `watermark + 1`, `watermark + 2`, … with no hole, no
+ * repeat and no step back: anything else would move the watermark past a part that was never stored,
+ * and a later genuine push of that part would be dropped as a repeat (search-shard.ts's
+ * `SearchPush.parts`). Nothing has been written when this answers, so the answer carries the
+ * watermark the sender replays from.
+ */
+function pushRefusal(watermark: number, fresh: SearchPush["parts"]): SearchPushAnswer | undefined {
+  const first = fresh[0]!.seq;
+
+  if (first !== watermark + 1)
+    return {
+      watermark,
+      stored: 0,
+      error: `A push's parts must continue the stored watermark: it is ${watermark}, so the next part is ${watermark + 1}, and this push starts at ${first}. Nothing was written, so replay from the watermark this answer carries.`,
+    };
+
+  for (let index = 1; index < fresh.length; index += 1) {
+    const previous = fresh[index - 1]!.seq;
+    const seq = fresh[index]!.seq;
+
+    if (seq !== previous + 1)
+      return {
+        watermark,
+        stored: 0,
+        error: `A push's parts must carry every sequence after the stored watermark ${watermark}, in order; this push has ${previous} then ${seq}. Nothing was written, so replay from the watermark this answer carries.`,
+      };
+  }
+
+  return undefined;
+}
 
 /** Which fields of a push fail their own schema: names only, never transcript text. */
 function pushFailures(value: SearchPush) {
@@ -317,6 +353,15 @@ export class TranscriptSearch extends DurableObject<Env> {
    * the sender believes it has already sent them and a replay of them would land below the new
    * watermark.
    *
+   * The parts ABOVE the watermark must continue it exactly — `watermark + 1`, `watermark + 2`, …,
+   * contiguous and ascending, no repeat and no step back. Anything else refuses the whole push and
+   * writes nothing: the answer carries the watermark and an `error` naming the sequence this shard
+   * expected, and the sender replays from there. A push that only repeats stored parts, or carries
+   * none at all, stays a no-write success answering the watermark. Accepting a hole is what this
+   * refuses: the watermark would move past a part that was never stored, and every later genuine
+   * push of that part would be dropped as a repeat. This object cannot tell which caller is pushing,
+   * so this rule is what protects a session's sequence from a wrong or misbehaving sender.
+   *
    * The limits are refused here, naming the limit: at most MAX_PUSH_PARTS parts, at most
    * MAX_PUSH_UNITS (65,536) UTF-16 code units of text — the unit `entryParts` clips a part in, so one
    * maximum part always fits — and strictly increasing `seq`.
@@ -374,6 +419,15 @@ export class TranscriptSearch extends DurableObject<Env> {
     const fresh = push.parts.filter((part) => part.seq > watermark);
 
     if (!fresh.length) return { watermark, stored: 0 };
+
+    // The parts above the watermark must be exactly the next sequences, all or nothing. A hole here
+    // could never be filled: the watermark would move past it, and a later push of the missing part
+    // would arrive at or below the watermark and be dropped for good. This is the one check that
+    // stands between a wrong or misbehaving caller and every later genuine push for the session —
+    // the parts' own order is checked before the transaction, the stored watermark only here.
+    const refused = pushRefusal(watermark, fresh);
+
+    if (refused !== undefined) return refused;
 
     let written = 0;
     let writtenBytes = 0;
