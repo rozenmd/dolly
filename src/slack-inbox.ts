@@ -809,12 +809,15 @@ export const slackThreadKey = (channel: string, threadTs: string) => `${channel}
 
 /**
  * How many files one event may carry into the chief's object. Slack documents no limit on the files
- * a message event carries, so a message with more is possible — not unreachable — and the delivery
- * keeps the first `MAX_SLACK_FILES` of them rather than dropping the message (main's intake names
- * every file; this boundary bounds what one call can put in front of `owner`, and names the rest
- * `prepare` was given).
+ * a message event carries, so this is not a policy boundary: it is a number an ADMITTED event can
+ * never reach, derived from the body `owner`'s ingress already accepts (`MAX_SLACK_BYTES`, 1 MiB).
+ * The smallest file entry the delivery's schema accepts —
+ * `{"id":"a","name":"a","mimetype":"a","size":0,"url":"a"}` — is 55 bytes, 56 with the comma before
+ * it, so 20,000 entries need at least 1,120,000 bytes: a body over the 1 MiB limit. Every file of
+ * every event `owner` admits is therefore carried and named, exactly as main's intake names them;
+ * the slice in `slackDeliver` only bounds an object that hands itself a made-up event.
  */
-export const MAX_SLACK_FILES = 20;
+export const MAX_SLACK_FILES = 20_000;
 
 /** The longest text one event may carry, the slice `owner`'s own intake takes (`handleSlackEvent`). */
 export const MAX_SLACK_TEXT = 16_384;

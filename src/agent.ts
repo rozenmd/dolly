@@ -931,10 +931,11 @@ const OwnerSlackWorkingInput = Schema.Struct({
 });
 
 /**
- * One Slack event for `ownerSlackPrepare`: main's own event fields, with the file entries bounded
- * the way a Slack request body is (a name, a mime type and a URL of the sizes a real event carries,
- * at most `MAX_SLACK_FILES` of them). The URL's host is checked where the token is used
- * (`downloadSlackFile`), never here.
+ * One Slack event for `ownerSlackPrepare`: main's own event fields. The file entries are bounded only
+ * by what a 1 MiB event body can carry (`MAX_SLACK_FILES`, unreachable for an admitted event) and by
+ * the sizes of a real entry's strings; how many are FETCHED is then main's own rule — at most
+ * `MAX_SLACK_IMAGES` (six) images, each at most 4 MiB, while every other file is named only. The
+ * URL's host is checked where the token is used (`downloadSlackFile`), never here.
  */
 const OwnerSlackPrepareInput = Schema.Struct({
   kind: Schema.Literals(["direct_message", "mention"]),
@@ -14347,10 +14348,11 @@ export class Agent extends DurableObject<Env> {
       return { status: "unavailable", reason: "not_chief" };
 
     // The intake's own bounds, at the boundary: the text is cut to the slice `owner`'s intake takes
-    // (a caller that skipped that cut cannot make this object hold more), and a message is delivered
-    // with the first `MAX_SLACK_FILES` of its files rather than dropped for naming too many. Slack
-    // documents no per-message file cap, so a message carrying more than that is possible — this cuts
-    // it to 20 names, where main's intake names every file (stated as the one difference on the PR).
+    // (main's own cut — a caller that skipped it cannot make this object hold more), and the files are
+    // passed on exactly as the event carried them. `MAX_SLACK_FILES` is no narrowing: it is derived
+    // from the 1 MiB body `owner` accepts and cannot be reached by an admitted event (slack-inbox.ts),
+    // so every file main names for this message is named here too; the slice only bounds an object
+    // that hands itself an event no ingress would have accepted.
     const delivery: SlackDelivery = {
       ...parsed.event,
       text: parsed.event.text.slice(0, MAX_SLACK_TEXT),

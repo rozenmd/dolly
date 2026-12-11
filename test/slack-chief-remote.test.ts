@@ -894,13 +894,14 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
     ],
     // A reaction is main's one reaction, on a message that exists.
     ["reaction", () => owner.ownerSlackWorking(id, { channel: "D0DM", ts: "nope", on: true })],
-    // A message's files are the entries a Slack event carries, at most twenty of them.
+    // A message's files are the entries a Slack event carries: bounded only by what a 1 MiB body can
+    // hold, so a count an admitted event could never reach is refused.
     [
       "files",
       () =>
         owner.ownerSlackPrepare(id, {
           ...message,
-          files: Array.from({ length: 21 }, (_, index) => ({
+          files: Array.from({ length: 20_001 }, (_, index) => ({
             id: `F${index}`,
             name: "cat.png",
             mimetype: "image/png",
@@ -968,7 +969,7 @@ it("answers 503 when the object is too old to know slackDeliver", async () => {
   expect(bodies.length).toBe(1);
 }, 90_000);
 
-it("delivers an event past the intake's bounds once, cut to the text slice and the first files", async () => {
+it("delivers an event past the intake's bounds once, cut to the text slice and naming every file", async () => {
   await switchChiefOn();
 
   const { bodies } = fake([text("Cut.")]);
@@ -976,8 +977,8 @@ it("delivers an event past the intake's bounds once, cut to the text slice and t
 
   const { id, home } = await chief();
 
-  // More than `owner`'s own slice and more files than the boundary keeps: a caller that skipped the
-  // intake's cut still cannot make the object hold more.
+  // More than `owner`'s own slice and more files than a client uploads at once: a caller that skipped
+  // the intake's cut still cannot make the object hold more text, and every file is named.
   const answer = await env.AGENT.getByName(home).slackDeliver({
     event: {
       kind: "direct_message",
@@ -1008,10 +1009,11 @@ it("delivers an event past the intake's bounds once, cut to the text slice and t
   expect(bodies[0]).toContain("a".repeat(16_384));
   expect(bodies[0]).not.toContain("a".repeat(16_385));
 
-  // The first 20 files are named for the chief; the 21st is not. Slack documents no per-message
-  // file cap, so a message with this many is possible and is cut here rather than dropped.
+  // Every file is named, as main's intake names every file of a message: the count bound the
+  // delivery carries cannot be reached by an admitted event (1 MiB cannot hold 20,000 entries), so
+  // this message with 21 files is delivered whole.
   expect(bodies[0]).toContain("file-19.txt");
-  expect(bodies[0]).not.toContain("file-20.txt");
+  expect(bodies[0]).toContain("file-20.txt");
 
   // The receipt is the one the event made, so Slack's retry of the same message is the duplicate.
   expect(Object.keys((await threadState(home))?.events ?? {})).toEqual(["D0DM:16.1"]);
