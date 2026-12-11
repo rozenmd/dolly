@@ -107,9 +107,8 @@ async function newProject(code: string, title = `${code} work`) {
 }
 
 async function newIssue(code: string, title: string, at = NOW) {
-  return (
-    await projectObject(code).createIssue(at, { title, author: "owner", requestId: uuid() })
-  ).issue;
+  return (await projectObject(code).createIssue(at, { title, author: "owner", requestId: uuid() }))
+    .issue;
 }
 
 beforeEach(signIn);
@@ -202,7 +201,10 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
   expect((await read("?archived=0")).body.projects?.map((project) => project.code)).toEqual([
     "ACME",
   ]);
-  expect(await read("?archived=yes")).toEqual({ status: 400, body: { error: "Expected archived=1" } });
+  expect(await read("?archived=yes")).toEqual({
+    status: 400,
+    body: { error: "Expected archived=1" },
+  });
 
   // The project's own page starts empty, and its header counts are the project object's answer.
   expect(await read("/ACME/issues")).toEqual({

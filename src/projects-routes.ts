@@ -314,15 +314,12 @@ export type IssuePageView = {
  * reaches that object its own answer still spells the retired code, and one answer must never mix
  * two codes (`ZENO` in the envelope and `ACME-1` in a row).
  */
-function issueView(issue: typeof IssuePageAnswer.Type.issues[number], code: string) {
+function issueView(issue: (typeof IssuePageAnswer.Type.issues)[number], code: string) {
   return { ...issue, code, key: `${code}-${issue.number}` };
 }
 
 /** A page of issues as this API answers it: every id under the current code, and the cursor. */
-export function issuePageViews(
-  answer: typeof IssuePageAnswer.Type,
-  code: string,
-): IssuePageView {
+export function issuePageViews(answer: typeof IssuePageAnswer.Type, code: string): IssuePageView {
   const { counts, nextAfter } = answer;
 
   return {
@@ -353,10 +350,7 @@ export type IssueThreadView = {
 };
 
 /** One issue and its thread as this API answers it, with the issue's id under the current code. */
-export function issueThreadViews(
-  answer: typeof ThreadAnswer.Type,
-  code: string,
-): IssueThreadView {
+export function issueThreadViews(answer: typeof ThreadAnswer.Type, code: string): IssueThreadView {
   return {
     issue: issueView(answer.issue, code),
     comments: answer.comments,

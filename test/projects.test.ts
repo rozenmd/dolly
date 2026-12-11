@@ -223,7 +223,10 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
     }),
   ).resolves.toEqual(first);
 
-  await expect(directory().listProjects()).resolves.toEqual({ projects: [first.project], enabled: false });
+  await expect(directory().listProjects()).resolves.toEqual({
+    projects: [first.project],
+    enabled: false,
+  });
 
   expect(
     await inObject("projects", (sql) => ({
