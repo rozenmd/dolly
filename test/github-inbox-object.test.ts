@@ -372,6 +372,40 @@ it("answers 202 only once the inbox holds the pending delivery and its for-ever 
   accept.mockRestore();
 }, 60_000);
 
+it("rolls back the delivery claim and its alarm together", async () => {
+  const key = threadKey();
+  const inbox = inboxOf(key);
+
+  await runInDurableObject(inbox, async (object, state) => {
+    const storage = state.storage;
+    const transaction = storage.transaction;
+    const runTransaction = transaction.bind(storage);
+
+    storage.transaction = async function <T>(
+      closure: (tx: DurableObjectTransaction) => Promise<T>,
+    ): Promise<T> {
+      return runTransaction(async (tx) => {
+        await closure(tx);
+        expect(await tx.getAlarm()).not.toBeNull();
+
+        throw new Error("simulated crash after scheduling the inbox alarm");
+      });
+    };
+
+    try {
+      await expect(object.accept(key, comment(11))).rejects.toThrow(
+        "simulated crash after scheduling the inbox alarm",
+      );
+    } finally {
+      storage.transaction = transaction;
+    }
+
+    expect(await storage.list()).toEqual(new Map());
+    expect(await storage.getAlarm()).toBeNull();
+  });
+  expect(await runDurableObjectAlarm(inbox)).toBe(false);
+}, 60_000);
+
 it("answers a redelivery whose 202 was lost as a duplicate and runs it exactly once", async () => {
   await switchGitHubOn();
 
