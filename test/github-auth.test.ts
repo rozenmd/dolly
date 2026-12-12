@@ -71,7 +71,6 @@ async function due() {
   });
 }
 
-/** Start a device sign-in and approve it on "GitHub" as the given user. */
 async function signInAs(user: { id: number; login: string }, beforeResult?: () => void) {
   let fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://github.com/login/device/code");
@@ -262,8 +261,6 @@ describe("GitHub sign-in", () => {
     expect(signedOut.status).toBe(200);
     expect((await SELF.fetch("https://worker/api/sessions/missing", { headers })).status).toBe(401);
 
-    // The stated limit: an access cookie copied before sign-out keeps working until it expires,
-    // and the browser that signed out had both cookies cleared on this response.
     const access = cookie(result, ACCESS_COOKIE) ?? "";
 
     const replay = await SELF.fetch("https://worker/api/sessions/missing", {
@@ -289,14 +286,11 @@ describe("GitHub sign-in", () => {
       });
     });
 
-    // 403 is what the sign-in screen treats as over, so the person reads this instead of a retry
-    // that can only answer "the code expired": the poll already exchanged the device code.
     expect(failed.status).toBe(403);
     expect(await failed.clone().json()).toEqual({
       error: "GitHub approved the sign-in, but dolly could not record it. Sign in again.",
     });
-    // No credential reaches the browser, and the consumed device flow is cleared: the next attempt
-    // starts a new sign-in rather than polling a code that is gone.
+
     expect(
       failed.headers
         .getSetCookie()
@@ -376,8 +370,7 @@ describe("GitHub sign-in", () => {
     ).toMatchObject({
       ingress: "https://new-ingress.example/hooks/github",
       settingsUrl: "https://github.com/settings/apps/dolly-test",
-      // GitHub now signs deliveries with the App's secret, so dolly accepts them: no /dolly
-      // commands yet, but pull requests Dolly sessions open can be reviewed.
+
       senders: [],
     });
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -392,8 +385,6 @@ describe("GitHub sign-in", () => {
 it("does not misreport an owner lookup error as a signed-out session", async () => {
   await signIn();
 
-  // With no auth record, the renewal falls back to the legacy record in `owner`, where storage
-  // can't supply a usable owner record. That is an outage, not a sign-out.
   await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
     for (const key of (await state.storage.list({ prefix: "auth:renewal:" })).keys())
       await state.storage.delete(key);
@@ -417,7 +408,6 @@ it("does not misreport an owner lookup error as a signed-out session", async () 
   expect((await SELF.fetch(url)).status).toBe(401);
 });
 
-/** The record `owner` wrote for a sign-in before the `auth` object existed. */
 async function legacySession(token: string, ownerId = 7, expires = Date.now() + 86_400_000) {
   const digest = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
@@ -434,11 +424,6 @@ async function legacySession(token: string, ownerId = 7, expires = Date.now() + 
   });
 }
 
-/**
- * The answers the previous version gave, which the current types no longer describe: a sign-in
- * without the owner id, and a session without the owner id or the expiry. The fields the types
- * declare but the values lack are exactly what this test is about.
- */
 type PreviousPollAnswer = {
   state: "signed_in";
   login: string;
@@ -468,8 +453,7 @@ it("names the field a sign-in payload is missing, and no value with it", async (
 });
 
 describe("a sign-in across a deploy, while `owner` still runs the previous version", () => {
-  // What the previous `poll` answered: the login and the session token, with no owner id. It also
-  // stored the token as the legacy record `legacySession` writes.
+
   const previousAnswer = (token: string) => {
     // SAFETY: the previous version's answer, deliberately missing the owner id this type declares.
     const answer = { state: "signed_in", login: "octocat", session: token } as PreviousPollAnswer;
@@ -511,7 +495,6 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
 
     vi.restoreAllMocks();
 
-    // The browser's next request copies the legacy record into the auth object and signs in.
     const adopted = await SELF.fetch("https://worker/api/auth", {
       headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
     });
@@ -540,7 +523,6 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
 
     vi.restoreAllMocks();
 
-    // No record behind it, so the browser is signed out — the sign-in screen, not an error.
     const refused = await SELF.fetch("https://worker/api/auth", {
       headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
     });
@@ -565,7 +547,6 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
       headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
     });
 
-    // Not a sign-out: `owner` could not be read in the shape this version understands.
     expect(duringDeploy.status).toBe(502);
     expect(duringDeploy.headers.getSetCookie()).toEqual([]);
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -578,7 +559,6 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
 
     vi.restoreAllMocks();
 
-    // The same cookie signs in once `owner` runs this version: nothing was lost in between.
     const afterDeploy = await SELF.fetch("https://worker/api/auth", {
       headers: { Cookie: `${RENEWAL_COOKIE}=${token}` },
     });

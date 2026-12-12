@@ -69,7 +69,6 @@ async function post<A>(path: string, body: A) {
   });
 }
 
-/** The setup callback redirects back to the app; this returns where it sent the browser. */
 async function callback(query: string) {
   const response = await SELF.fetch(`https://worker/api/setup/github/callback?${query}`, {
     redirect: "manual",
@@ -198,7 +197,6 @@ it("persists session PR creation without a transcript and retains it after failu
       ?.pullRequest;
   };
 
-  // A cold list returns the durable link without waiting for the GitHub lookup.
   expect(await pull()).toEqual({ repository, number: 8, url: expected.url });
   await expect.poll(pull).toEqual(expected);
   await abortAllDurableObjects();
@@ -224,8 +222,6 @@ const readPublic = async (target = "tellahq/opensession") =>
     })
   ).json();
 
-// Fake GitHub for public reads through the App. `visibility` maps repositories to
-// their privacy; `contents` overrides the contents response status.
 function publicGitHub(options: {
   visibility?: Record<string, boolean>;
   contents?: number;
@@ -303,7 +299,6 @@ it.each(["unapproved owner", "empty policy"])(
 
     expect(new Headers(contents?.[1]?.headers).get("Authorization")).toBe("Bearer public-token");
 
-    // Token and visibility are cached: a second read is a single request.
     fetch.mockClear();
     expect(await readPublic()).toMatchObject({ ok: true });
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -342,7 +337,6 @@ it("reads a renamed public repository anonymously when the App token meets its r
       return Response.json({ token: "public-token", expires_at: "2099-01-01T00:00:00Z" });
     requests.push({ path: url.pathname, auth });
 
-    // The old slug redirects to the repository's id, as GitHub does after a rename.
     if (url.pathname.startsWith("/repos/tellahq/opensession"))
       return Response.json(
         { message: "Moved Permanently" },
@@ -426,7 +420,6 @@ it("reads large public files a window at a time", async () => {
   });
 });
 
-/** A body served in 64 KiB chunks, counting how many were pulled. */
 function streamed(text: string) {
   const bytes = new TextEncoder().encode(text);
   const served = { chunks: 0, total: Math.ceil(bytes.byteLength / 65_536) };
@@ -445,7 +438,7 @@ function streamed(text: string) {
 }
 
 it("reads files GitHub will not inline from their blob's raw bytes, a window at a time", async () => {
-  // 5 MB: GitHub's contents JSON says encoding "none" and inlines nothing.
+                                                                           
   const text = Array.from(
     { length: 250_000 },
     (_, index) => `line ${index + 1} ${"x".repeat(12)}\n`,
@@ -507,7 +500,7 @@ it("reads files GitHub will not inline from their blob's raw bytes, a window at 
     { path: `/repos/${repository}/contents/data/huge.txt`, accept: "application/vnd.github+json" },
     { path: `/repos/${repository}/git/blobs/${sha}`, accept: "application/vnd.github.raw+json" },
   ]);
-  // Only the chunks up to the window were read, not the whole 5 MB.
+                                                                    
   expect(streams[0]!.chunks).toBeLessThan(streams[0]!.total / 10);
 
   const last = await read({ offset: 249_999 });
@@ -526,7 +519,7 @@ it("reads files GitHub will not inline from their blob's raw bytes, a window at 
 });
 
 it("reads a file whose contents JSON outgrows the 1 MiB response bound through its blob", async () => {
-  // 900 KB: GitHub inlines it, but as base64 the JSON is about 1.2 MB.
+                                                                       
   const text = Array.from(
     { length: 30_000 },
     (_, index) => `row ${index + 1} ${"y".repeat(20)}\n`,
@@ -589,7 +582,6 @@ it("reads a file whose contents JSON outgrows the 1 MiB response bound through i
     `/repos/${repository}/git/blobs/${blob}`,
   ]);
 
-  // Other reads keep the bound: a list over 1 MiB still fails instead of being buffered.
   mockFetch(async () => Response.json([{ path: "x".repeat(2_000_000), type: "file" }]));
   expect(
     await (await execute({ action: "list_files", repository, ref: "main" })).json(),
@@ -814,7 +806,6 @@ it("attaches a repository by full name, short name or other casing while another
       { ...entry, fullName: "example/unique" },
     ]);
 
-    // The container is the only simulated boundary: it records which sandbox was prepared.
     const prepared: string[] = [];
     // SAFETY: runWorkspace calls only prepareSettled() on the sandbox stub for checkout and attach.
     vi.spyOn(agent["env"].SANDBOX, "getByName").mockImplementation(
@@ -845,7 +836,6 @@ it("attaches a repository by full name, short name or other casing while another
 
     const attached = { repository: "example/unique", sandboxId: `${id}:repo:example/unique` };
 
-    // The first attach of a session used to fall back to the primary checkout.
     for (const name of [
       "example/unique",
       "other/primary",
@@ -903,23 +893,20 @@ it("keeps every checkout of a running turn alive until the turn ends", async () 
 
     await running(true);
 
-    // Both checkouts, not just the active one a long command may be running in.
     const both = [String(id), `${id}:repo:example/unique`];
     agent["keepTurnAlive"](id);
-    // It touches them at once, then every minute.
+                                                  
     await vi.waitFor(() => expect(new Set(touched)).toEqual(new Set(both)));
     touched.length = 0;
     await agent["touchTurnWorkspaces"](id);
     expect(new Set(touched)).toEqual(new Set(both));
     expect(agent["turnKeepAlives"].has(String(id))).toBe(true);
 
-    // The run ending stops it.
     agent["stopTurnKeepAlive"](id);
     touched.length = 0;
     await agent["touchTurnWorkspaces"](id);
     expect(touched).toEqual([]);
 
-    // A run that never reached afterRun stops on its own once nothing renews it.
     agent["keepTurnAlive"](id);
     await vi.waitFor(() => expect(touched).toHaveLength(2));
     const entry = agent["turnKeepAlives"].get(String(id));
@@ -930,7 +917,6 @@ it("keeps every checkout of a running turn alive until the turn ends", async () 
     expect(touched).toEqual([]);
     expect(agent["turnKeepAlives"].has(String(id))).toBe(false);
 
-    // A stopped run clears LiveDoc.run without reaching afterRun: the next tick stops it.
     agent["keepTurnAlive"](id);
     await vi.waitFor(() => expect(touched).toHaveLength(2));
     await running(false);
@@ -1124,8 +1110,7 @@ it("mints repository-scoped tokens with a valid App signature and reads UTF-8 fi
   expect(await (await execute({ ...operation, repository: "other/project" })).text()).toContain(
     "HTTP 404",
   );
-  // The last 404 is the App installation's, not the file's: a provider error, never not_found,
-  // and no repository check is spent on it.
+
   expect(fetch).toHaveBeenCalledTimes(9);
 });
 
@@ -1457,8 +1442,6 @@ it("enables ingress in the manifest and configures allowed senders without repla
   expect(await callback(`state=${started.state}&code=manifest-code`)).toBe("/");
   vi.restoreAllMocks();
 
-  // The App's webhook is live at the ingress URL from the start, so dolly accepts its deliveries
-  // (and can review pull requests Dolly sessions open) before any sender is listed.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     expect(await state.storage.get("github:webhook")).toEqual({
       secret: app.webhook_secret,
@@ -1536,8 +1519,6 @@ it("enables ingress in the manifest and configures allowed senders without repla
   ).toBe(200);
   expect((await configure()).status).toBe(200);
 
-  // Without Issue comments events, saving fails closed. Pull request events are checked when the
-  // review automation is turned on instead (Agent.automationCreate).
   subscribed = false;
   expect((await configure()).status).toBe(409);
   expect(
@@ -1607,22 +1588,11 @@ it("discovers repositories across App installations and paginates GitHub's repos
   expect(result.result.repositories).toContain("third-owner/newly-granted");
 });
 
-/** One guard RPC the sandbox made to an Agent object: which guard, and which object answered. */
 type GuardCall = { guard: "token" | "facts" | "policy"; host: string };
 
-/** The token RPCs alone: the one thing a git operation reuses (Sandbox.gitGrant). */
 const tokenCalls = (calls: readonly GuardCall[]) =>
   calls.flatMap((call) => (call.guard === "token" ? [call.host] : []));
 
-/**
- * A Sandbox object holding `config` as its checkout, as `prepare` leaves one, with no container: the
- * Worker test runtime has none, so a push scan answers as the refused kind (exit code -1).
- *
- * `calls` records every guard RPC this sandbox makes to an Agent object — the only way the git path
- * reaches the control plane — with which guard asked: the installation token, the default branch
- * (`facts`) or the publication policy. Counting all three keeps the stated budget honest, since
- * only the token is reused and both guard facts are read where their guard uses them.
- */
 async function gitSandbox(config: WorkspaceConfig, agent: string | null = "owner") {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   const calls: GuardCall[] = [];
@@ -1630,7 +1600,6 @@ async function gitSandbox(config: WorkspaceConfig, agent: string | null = "owner
   await runInDurableObject(sandbox, async (instance, state) => {
     await state.storage.put("workspace", config);
 
-    // `null` is a checkout made before git grants existed: it recorded no host object at all.
     if (agent !== null) await state.storage.put("workspace:agent", agent);
 
     const mint = instance["mintGrant"].bind(instance);
@@ -1659,10 +1628,6 @@ async function gitSandbox(config: WorkspaceConfig, agent: string | null = "owner
   return { sandbox, calls };
 }
 
-/**
- * One git HTTP request exactly as a container's git client makes it: the outbound entrypoint the
- * sandbox mints reads it, asks the sandbox for a grant, and talks to github.com itself.
- */
 async function gitRequest(
   sandbox: DurableObjectStub<Sandbox>,
   config: WorkspaceConfig,
@@ -1740,7 +1705,7 @@ it("brokers Git requests through the sandbox's outbound without exposing credent
   }
 
   expect(upstream).toBe(3);
-  // The fetch and the three pushes cost the control plane one grant each, not one a request.
+                                                                                             
   expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
 });
 
@@ -1847,13 +1812,11 @@ it("lets a shallow checkout push a new branch, and shows git why other pushes ar
     return { status: response.status, type: response.contentType, text: response.text };
   };
 
-  // The probe git sends before a pack larger than http.postBuffer, then the push itself.
   const push = shallow + create("refs/heads/dolly/session-42") + "0000PACK" + "x".repeat(70_000);
   expect(await send("0000")).toMatchObject({ status: 200, text: "Git response" });
   expect(await send(push)).toMatchObject({ status: 200, text: "Git response" });
   expect(forwarded).toEqual(["0000", push]);
 
-  // git prints sideband channel 3 as `remote: <reason>`, instead of a bare RPC failure.
   const reason =
     "Pushes may update any branch except the default branch (main), and may not delete branches or push tags";
 
@@ -1907,7 +1870,6 @@ it("keeps a read-only session from changing repositories", async () => {
   const agent = env.AGENT.getByName("owner");
   const { sandbox, calls } = await gitSandbox(config);
 
-  // Fetching still works; every push request is refused before it reaches GitHub.
   const fetched = await gitRequest(
     sandbox,
     config,
@@ -1935,7 +1897,6 @@ it("keeps a read-only session from changing repositories", async () => {
     expect(response.text).toContain("This session is read-only");
   }
 
-  // A refused push never asks for a grant at all: the only grant is the fetch's.
   expect(tokenCalls(calls)).toEqual(["owner"]);
 
   expect(upstream).toEqual(["/another-owner/project.git/info/refs?service=git-upload-pack"]);
@@ -1992,7 +1953,6 @@ it("keeps a read-only session from changing repositories", async () => {
 
     expect(api).toEqual([]);
 
-    // Reading pull requests is still allowed: it reaches GitHub.
     expect(
       await instance["githubForSession"](conversation.id, {
         operation: { action: "read_pull_request", repository: "another-owner/project", number: 8 },
@@ -2000,7 +1960,6 @@ it("keeps a read-only session from changing repositories", async () => {
     ).not.toMatchObject(refused);
     expect(api).toContain("/repos/another-owner/project/pulls/8");
 
-    // A reviewer may also look at a pull request's images.
     expect(
       await instance["githubForSession"](conversation.id, {
         operation: {
@@ -2084,7 +2043,6 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
   const fetch = mockFetch(async (input, init) => {
     const path = new URL(String(input)).pathname;
 
-    // A private repository: anonymous reads of it, and of its contents, are 404s.
     if (
       (path.includes("/contents/") || path === `/repos/${repository}`) &&
       !new Headers(init?.headers).has("Authorization")
@@ -2118,8 +2076,7 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
     ok: false,
     message: "Provider returned HTTP 404: Not Found",
   });
-  // The read and the check that the repository is readable, both anonymous: a private
-  // repository's 404 is never mistaken for a missing file.
+
   expect(fetch).toHaveBeenCalledTimes(2);
 
   for (const [, init] of fetch.mock.calls)
@@ -2164,7 +2121,7 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
 
   expect(response.status).toBe(502);
   expect(fetch).not.toHaveBeenCalled();
-  // The grant is what refused, before any request left for GitHub.
+                                                                   
   expect(tokenCalls(calls)).toEqual(["owner"]);
 });
 
@@ -2323,7 +2280,7 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
         next_page: null,
         pages: 1,
         counts: { discussion: 1, reviews: 1, threads: 1, unresolved_threads: null },
-        // Anonymous reads can't see resolution state; the items still come newest first.
+                                                                                         
         items: [
           {
             type: "thread",
@@ -2349,7 +2306,7 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
         head_sha: head,
         combined_state: "success",
         check_runs: [
-          // Failed checks other Apps report come first, then failed Actions jobs.
+                                                                                  
           {
             id: 2,
             name: "Workers Builds: secret-app",
@@ -2380,24 +2337,20 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
 
   const [workers, actions, deploy] = checks.result.data.check_runs;
 
-  // Actions failures are read with read_job_log, and passing checks need no hint.
   expect(actions).not.toHaveProperty("hint");
   expect(deploy).not.toHaveProperty("hint");
   expect(workers.hint).toContain("Cloudflare Workers and Pages");
   expect(workers.hint).toContain("connected MCP server");
 
-  // The summary is cut to its first 1,500 characters.
   expect(
     workers.output.summary?.startsWith(`Build failed\n${"x".repeat(1_487)}\n…[truncated`),
   ).toBe(true);
   expect(fetch).toHaveBeenCalledTimes(11);
 
-  // A pull request the readable repository doesn't have is an answer (guidance.ts)…
   expect(
     await (await execute({ action: "read_pull_request_checks", repository, number: 50 })).json(),
   ).toEqual({ ok: false, code: "not_found", message: "example/project has no pull request #50" });
 
-  // …but a 404 from a later request of an existing pull request is not.
   checksGone = true;
   expect(
     await (await execute({ action: "read_pull_request_checks", repository, number })).json(),
@@ -2446,7 +2399,6 @@ it("keeps failed checks and the whole inventory in a checks reply with many long
     await execute({ action: "read_pull_request_checks", repository, number: 49 })
   ).text();
 
-  // Well inside the 51,200 bytes the agent keeps of one tool reply.
   expect(new TextEncoder().encode(reply).length).toBeLessThan(30_000);
 
   const checks = JSON.parse(reply).result.data.check_runs;
@@ -2458,7 +2410,7 @@ it("keeps failed checks and the whole inventory in a checks reply with many long
     hint: expect.stringContaining("read_job_log reads only GitHub Actions jobs"),
   });
   expect(checks[0].output.title).toMatch(/^t{200}\n…\[truncated/);
-  // The summaries share one budget, so the last passing checks keep their metadata only.
+                                                                                         
   expect(checks.at(-1)).toMatchObject({
     id: 134,
     output: { title: "Deployed", summary: null, summary_omitted: true },
@@ -2471,13 +2423,12 @@ type Conversation = {
   discussion?: unknown[];
   inline?: Array<{ id: number; in_reply_to_id?: number }>;
   reviews?: unknown[];
-  /** Thread root id → resolved; a root left out has no GraphQL state. */
+                                                                         
   resolved?: Map<number, boolean>;
-  /** A REST list path that answers HTTP 500 on its second page. */
+                                                                   
   failing?: string;
 };
 
-/** A connected App and a mocked GitHub serving one pull request's conversation. */
 async function serveConversation(conversation: Conversation) {
   await connect();
   const calls = { rest: 0, graphql: 0 };
@@ -2580,14 +2531,12 @@ async function readComments(
 
   const text = await response.text();
 
-  // Every page fits Pi's 51,200-byte tool output with the agent's own envelope to spare.
   expect(new TextEncoder().encode(text).length).toBeLessThan(48_000);
 
   // SAFETY: the tool's reply for this action has this shape; the assertions check it.
   return JSON.parse(text) as CommentsPage;
 }
 
-/** Every item of one read, following next_page with its cursor. */
 async function readAllComments(filter?: "unresolved") {
   const first = await readComments({ filter });
   const items = [...first.result.data.items];
@@ -2606,7 +2555,7 @@ async function readAllComments(filter?: "unresolved") {
 }
 
 it("reads a long PR conversation once, then pages it newest first by cursor", async () => {
-  // 120 one-comment threads span two REST pages and several tool pages.
+                                                                        
   const inline = Array.from({ length: 120 }, (_, index) => ({
     id: index + 1,
     user: { login: "reviewer[bot]" },
@@ -2632,7 +2581,7 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
       },
     ],
     reviews: [
-      // Only wraps the inline comments, so it is left out.
+                                                           
       {
         id: 900,
         user: { login: "reviewer[bot]" },
@@ -2661,14 +2610,12 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
     images: 0,
   });
 
-  // Newest activity first: the latest review, then threads newest to oldest, then the deploy note.
   expect(items.map((item) => `${item.type}:${item.id}`)).toEqual([
     "review:901",
     ...inline.map((comment) => `thread:${comment.id}`).reverse(),
     "comment:1000",
   ]);
 
-  // Later pages came from the first read: GitHub was read once (two inline pages, one of each other list).
   expect(calls).toEqual({ rest: 4, graphql: 1 });
 
   const unresolved = await readComments({ filter: "unresolved" });
@@ -2678,7 +2625,6 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
     { type: "thread", id: 3, resolved: false },
   ]);
 
-  // A cursor serves only its own pull request and filter.
   for (const options of [
     { cursor: first.cursor, number: 51 },
     { cursor: first.cursor, filter: "unresolved" as const },
@@ -2689,8 +2635,6 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
       message: expect.stringContaining("Call list_pull_request_comments again without cursor"),
     });
 
-  // Changing the accounts dolly can work in drops held reads: a cursor never outlives the access
-  // that made its read.
   expect((await readComments({ page: 2, cursor: first.cursor })).ok).toBe(true);
   await setAccounts(["another-owner"]);
   expect(await readComments({ page: 2, cursor: first.cursor })).toMatchObject({
@@ -2700,8 +2644,7 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
 });
 
 it("splits a thread and a comment too big for one page into parts without dropping any text", async () => {
-  // A 61-comment thread of 1,100 characters each, and one comment far past a page that mixes
-  // multi-byte characters, so splitting must count bytes and keep code points whole.
+
   const thread = Array.from({ length: 61 }, (_, index) => ({
     id: index + 1,
     ...(index && { in_reply_to_id: 1 }),
@@ -2738,8 +2681,7 @@ it("splits a thread and a comment too big for one page into parts without droppi
 });
 
 it("serves pages past 100 of one read, re-reading GitHub batches over the response bound", async () => {
-  // Each comment fills most of a page, so 150 of them need 150 pages. A batch of 100 is over
-  // the 1 MiB response bound, so GitHub is read again in batches of 10.
+
   await serveConversation({
     discussion: Array.from({ length: 150 }, (_, index) => ({
       id: index + 1,
@@ -2771,7 +2713,6 @@ it("counts a thread with no resolution state as unresolved and says so", async (
     created_at: minute(id),
   });
 
-  // GraphQL was read before thread 3 was started: it knows 1 (resolved) and 2 (open) only.
   await serveConversation({
     inline: [root(1), root(2), root(3)],
     resolved: new Map([
@@ -2930,7 +2871,6 @@ it("posts inline reviews only against the current head and diff, and never appro
     expect(
       (await post("/api/integrations/github/execute", { operation: { ...review, event } })).ok,
     ).toBe(false);
-  // Models fill a single-line comment's optional range with nulls: those mean "omitted".
 
   const nulls = await post("/api/integrations/github/execute", {
     operation: {
@@ -3008,7 +2948,6 @@ it("resolves the review thread holding a comment, from any session but a review'
   const resolve = (comment_id: number) =>
     execute({ action: "resolve_review_thread", repository, number: 49, comment_id });
 
-  // A person's thread, found by a reply on the second page: an ordinary session may resolve it.
   expect(await (await resolve(31)).json()).toMatchObject({
     ok: true,
     result: { kind: "review_thread", data: { comment_id: 31, already_resolved: false } },
@@ -3029,7 +2968,6 @@ it("edits only pull request titles and descriptions through the App, never state
     title: "Clearer title",
   };
 
-  // Edits are writes: they need a connected App even for public repositories.
   const fetch = vi.spyOn(globalThis, "fetch");
   expect(await (await execute(update)).json()).toEqual({
     ok: false,
@@ -3088,7 +3026,7 @@ it("edits only pull request titles and descriptions through the App, never state
       await execute({ action: "update_pull_request", repository, number: 49, body: "" })
     ).json(),
   ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 49 } });
-  // Fields outside the contract are dropped before GitHub sees the request.
+                                                                            
   expect(
     (
       await post("/api/integrations/github/execute", {
@@ -3133,10 +3071,8 @@ it("edits only pull request titles and descriptions through the App, never state
   expect(writes).toEqual([]);
 });
 
-/** The head commit the draft-state fake serves checks for. */
 const draftHead = "d".repeat(40);
 
-/** The commit a race test moves the head to while the ready gate is reading. */
 const movedHead = "e".repeat(40);
 
 type DraftGitHubOptions = {
@@ -3149,26 +3085,20 @@ type DraftGitHubOptions = {
     author: { login: string; __typename: string };
     isResolved?: boolean;
     isOutdated?: boolean;
-    /** Whether the thread read stopped before this one, as more than 100 threads do. */
+                                                                                        
   }[];
-  /** As private repositories on some plans answer a create with a draft. */
+                                                                            
   draftUnsupported?: boolean;
-  /** Whether a push lands between the gate's reads of the head and its mutation. */
+                                                                                    
   moveHeadWhileChecking?: boolean;
-  /** As GitHub answers a create it refuses for another reason than a draft. */
+                                                                               
   createError?: { message: string; errors?: string[] };
-  /** As GitHub answers a mutation that fails, with its own message. */
+                                                                       
   mutationError?: string;
-  /** Whether GitHub reports the draft state unchanged after a mark-ready mutation. */
+                                                                                      
   mutationKeepsDraft?: boolean;
 };
 
-/**
- * Fake GitHub for opening pull requests as drafts and changing their draft state: one pull
- * request (#8), its head's check runs and commit statuses, its review threads, and the two
- * draft-state mutations. It records every create body and mutation, and holds the draft state
- * the create and the mutations set.
- */
 function draftGitHub(options: DraftGitHubOptions = {}) {
   const state = {
     draft: options.draft ?? true,
@@ -3180,7 +3110,6 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     threads: options.threads ?? [],
   };
 
-  /** The check-runs pages asked for, so a paging test sees what the gate read. */
   const checkPages: number[] = [];
 
   const creates: Array<{
@@ -3193,7 +3122,6 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
 
   const mutations: Array<{ operation: string; pull: unknown }> = [];
 
-  // GraphQL's MergeableState for the mergeability the REST read reports.
   const graphqlMergeable = new Map<boolean | null, string>([
     [true, "MERGEABLE"],
     [false, "CONFLICTING"],
@@ -3242,7 +3170,7 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     }
 
     if (pathname === `/repos/${repository}/pulls/8`) {
-      // GitHub sends no node id when the caller's token may not change it.
+                                                                           
       const node = options.mutationError === "no node" ? {} : { node_id: "PR_node_8" };
 
       return Response.json({
@@ -3266,7 +3194,6 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
       });
     }
 
-    // Any head's checks: a race test moves the head, and its reads still answer.
     if (/\/commits\/[a-f0-9]{40}\/check-runs$/.test(pathname)) {
       const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
 
@@ -3283,7 +3210,7 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
 
     if (pathname === "/graphql") {
       const query = String(body?.query ?? "");
-      // The ready gate pages its review threads; the summary reads only the first page.
+                                                                                        
       const paged = query.includes("reviewThreads(first: 100, after: $after)");
       const offset = paged ? Number(body.variables?.after ?? "0") : 0;
       const page = state.threads.slice(offset, offset + 100);
@@ -3310,10 +3237,8 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
         return Response.json({ data: { [operation]: { pullRequest: { isDraft: state.draft } } } });
       }
 
-      // The push lands after the gate read the pull request and its checks, before its mutation.
       if (options.moveHeadWhileChecking) state.head = movedHead;
 
-      // The summary a ready gate reads: mergeability, check counts and review threads.
       return Response.json({
         data: {
           repository: {
@@ -3361,7 +3286,6 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
   return { fetch, creates, mutations, state, checkPages };
 }
 
-/** The trusted and untrusted review-thread authors the gate is tested with. */
 const dollyBot = { login: "dolly-test", __typename: "Bot" };
 const outsider = { login: "outsider", __typename: "User" };
 
@@ -3395,7 +3319,6 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
         await agent["githubForSession"](conversation.id, { operation: openDraft }),
       ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 8, draft: true } });
 
-      // The container is the only simulated boundary: the push succeeds, GitHub is the fake.
       // SAFETY: open_pull_request calls only prepareSettled() and run() on the sandbox stub.
       vi.spyOn(agent["env"].SANDBOX, "getByName").mockImplementation(
         () =>
@@ -3414,8 +3337,6 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
         );
       }, BACKGROUND_CONTEXT);
 
-      // The github-tool open above already recorded the link; drop it, so only the workspace
-      // path can put it back and a workspace open that recorded nothing fails the assertion.
       await state.storage.delete(`pr-owner:${repository}#8`);
 
       expect(
@@ -3439,8 +3360,6 @@ it("opens pull requests as drafts from both the github and workspace tools", asy
     { head: workspaceBranch, base: "main", title: "Fix", body: "Details", draft: true },
   ]);
 
-  // Whichever tool opened it, the session that opened the pull request is recorded: that link is
-  // what lets it (and its parent, and the chief) change the draft state afterwards.
   expect(owner).toBe(session);
 });
 
@@ -3469,7 +3388,6 @@ it("opens a normal pull request, with a note, where GitHub has no drafts", async
     },
   });
 
-  // The draft is tried first, so a repository that does have drafts never takes the fallback.
   expect(fake.creates).toEqual([
     { head: "dolly/fix", base: "main", title: "Fix", body: "Details", draft: true },
     { head: "dolly/fix", base: "main", title: "Fix", body: "Details" },
@@ -3529,18 +3447,16 @@ it("marks a pull request ready only when its head is verified", async () => {
     });
     expect(answer).toMatchObject({ message: expect.stringContaining(reason) });
 
-    // Nothing changed on GitHub: no mutation ran.
     expect(fake.mutations).toEqual([]);
     expect(fake.state.draft).toBe(true);
   }
 
-  // Everything holds: one mutation against the node id, and reads show it is not a draft.
   const fake = draftGitHub({
     draft: true,
     checks: [
       { name: "verify", status: "completed", conclusion: "success" },
       { name: "build", status: "completed", conclusion: "success" },
-      // As pullReady treats a rollup: neither of these blocks marking ready.
+                                                                             
       { name: "docs", status: "completed", conclusion: "skipped" },
       { name: "bench", status: "completed", conclusion: "neutral" },
     ],
@@ -3582,10 +3498,8 @@ it("marks a pull request ready only when its head is verified", async () => {
     },
   });
 
-  // read_pull_request's draft follows the change, so a session reads the real state back.
   expect(outcome.details).toMatchObject({ ok: true, result: { data: { draft: false } } });
 
-  // Marking ready again is a no-op rather than a second mutation.
   expect(outcome.again).toMatchObject({
     ok: true,
     result: { draft: false, note: "It was already ready for review, so nothing changed." },
@@ -3599,7 +3513,6 @@ it("marks a pull request ready only when its head is verified", async () => {
 it("reads every page of a head's check runs, and refuses when there are more than it reads", async () => {
   await connect();
 
-  // More than one page, all passing: the gate pages until GitHub has no more and marks ready.
   const paged = draftGitHub({
     draft: true,
     checks: Array.from({ length: 150 }, (_, index) => ({
@@ -3621,12 +3534,10 @@ it("reads every page of a head's check runs, and refuses when there are more tha
   });
 
   expect(ready).toMatchObject({ ok: true, result: { draft: false } });
-  // Opening the pull request subscribes the session to its checks, which reads them too; the
-  // gate's own read went past the first page and stopped at the end of the list.
+
   expect(paged.checkPages).toContain(2);
   expect(Math.max(...paged.checkPages)).toBe(2);
 
-  // Past the page cap the list is incomplete, so the gate refuses on the limit rather than pass.
   const capped = draftGitHub({
     draft: true,
     checks: Array.from({ length: 1_001 }, (_, index) => ({
@@ -3660,10 +3571,8 @@ it("reads every page of a head's check runs, and refuses when there are more tha
 it("pages a long review-thread list, and past the cap leaves it to a person", async () => {
   await connect();
 
-  /** A thread a trusted author started, unresolved and current. */
   const thread = { author: dollyBot };
 
-  // 150 unresolved threads from trusted authors: two pages, and the refusal names the count.
   const long = draftGitHub({ draft: true, threads: Array.from({ length: 150 }, () => thread) });
 
   const answered = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -3684,7 +3593,6 @@ it("pages a long review-thread list, and past the cap leaves it to a person", as
   });
   expect(long.mutations).toEqual([]);
 
-  // Past 20 pages of threads nothing can be ruled out, so a person has to mark it ready.
   const capped = draftGitHub({
     draft: true,
     threads: Array.from({ length: 2_001 }, () => thread),
@@ -3737,7 +3645,7 @@ it("keeps a 422 that only mentions a draft an error, not the draft fallback", as
   expect(opened).toMatchObject({
     message: expect.stringContaining("No commits between main and draft-x"),
   });
-  // One attempt: the draft was not silently dropped and retried.
+                                                                 
   expect(fake.creates).toHaveLength(1);
 });
 
@@ -3882,7 +3790,6 @@ it("lets only the session that opened a pull request, its parent and the chief c
       BACKGROUND_CONTEXT,
     );
 
-    // Owned through an anchor task, as spawn_task creates its workers.
     const child = await harness.commit(async (tx) => {
       const anchor = await tx.createTask(Anchor, null, {
         ownership: { kind: "conversation" },
@@ -3905,7 +3812,6 @@ it("lets only the session that opened a pull request, its parent and the chief c
 
     await state.storage.put("chief:session", { session: "chief", conversation: chief.id });
 
-    // The child session opens the pull request, which records it as the opener.
     expect(await agent["githubForSession"](child.id, { operation: openDraft })).toMatchObject({
       ok: true,
       result: { draft: true },
@@ -3921,16 +3827,12 @@ it("lets only the session that opened a pull request, its parent and the chief c
     const byChief = await call(chief.id, markReady);
     const byUnrelated = await call(unrelated.id, backToDraft);
 
-    // A chief recorded without a conversation (chief.ts) is no session's chief: the draft authority
-    // the record gave the chief is gone, and the call is refused cleanly instead of throwing.
     await state.storage.put("chief:session", { session: "chief" });
 
     const byConversationlessChief = await call(chief.id, backToDraft);
 
-    // The HTTP route runs no session's tool, so it may not change a session's pull request.
     const noSession = await (await execute(markReady)).json();
 
-    // A pull request nobody recorded a session for belongs to a person.
     await state.storage.delete(`pr-owner:${repository}#8`);
 
     return {
@@ -3972,7 +3874,6 @@ it("lets only the session that opened a pull request, its parent and the chief c
     message: expect.stringContaining("This request didn't come from a session."),
   });
 
-  // The opener's, the parent's and the chief's mutations; the refusals changed nothing.
   expect(fake.mutations).toHaveLength(3);
 });
 
@@ -4015,8 +3916,7 @@ it("publishes selected screenshots to public R2 and returns markdown without com
   });
 
   expect(response.status).toBe(200);
-  // Only the published image comes back; the PR itself is left untouched, so the
-  // agent can place the image in the description.
+
   const url = String.raw`https://public-test\.r2\.dev/[a-f0-9-]+\.png`;
   expect(await response.json()).toEqual({
     ok: true,
@@ -4199,7 +4099,6 @@ it("reports first-run setup: installations, allowed accounts, enrollment and App
   await connect();
   await setAccounts(["Example"]);
 
-  // Earlier tests in this file may have enrolled repositories; the count must match the list.
   const { repositories } = await (
     await SELF.fetch("https://worker/api/integrations/github/repositories", { headers })
   ).json<{ repositories: unknown[] }>();
@@ -4219,7 +4118,6 @@ it("reports first-run setup: installations, allowed accounts, enrollment and App
   const fetch = mockFetch(async (input) => {
     const url = new URL(String(input));
 
-    // An older App: no CI events, and checks only readable.
     if (url.pathname === "/app")
       return Response.json({
         permissions: { ...granted, checks: "read" },
@@ -4235,7 +4133,7 @@ it("reports first-run setup: installations, allowed accounts, enrollment and App
           html_url: "https://github.com/organizations/Example/settings/installations/7",
         },
         {
-          // Has not approved the App's newer issues permission.
+                                                                
           account: { login: "stranger" },
           permissions: { ...granted, checks: "read", issues: "read" },
           events: ["pull_request"],
@@ -4352,7 +4250,6 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
     if (path === "/repos/example/project/actions/jobs/125/logs")
       return new Response(null, { status: 410 });
 
-    // Check runs other Apps report are not Actions jobs; 127 is a missing check run altogether.
     if (path === "/repos/example/project/actions/jobs/126" || path.endsWith("/jobs/127"))
       return Response.json({ message: "Not Found" }, { status: 404 });
 
@@ -4429,7 +4326,6 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
     },
   });
 
-  // The signed log URL never receives the installation token.
   expect(blobs).toEqual(["", ""]);
 
   expect(
@@ -4466,10 +4362,6 @@ it("reads Actions job logs through a redirect without forwarding the token", asy
   });
 });
 
-/**
- * The repositories the App can reach: the target, a private one with a distinctive name, a private
- * one named with a common word, and a name both a public and a private repository use.
- */
 function privacyGitHub(target: { private: boolean }, posted: string[]) {
   mockFetch(async (input, init) => {
     const url = new URL(String(input));
@@ -4538,13 +4430,13 @@ it("refuses writes to a public repository that name a private one the App can re
 
   const leaks = [
     "Benchmarked example/secret-app: 41,000 commits, 2.1 GB .git, checkout in 94s.",
-    // Short names, other casing and URLs are caught too.
+                                                         
     "Cloning Secret-App took twice as long.",
     "Seen in https://github.com/Example/Secret-App/pull/3.",
-    // A common-word name is caught by its full name, an internal repository like a private one.
+                                                                                                
     "Mirrors the config of example/website.",
     "Copied from another-owner/handbook.",
-    // A private repository sharing a public one's short name is caught by its full name.
+                                                                                         
     "Fails in another-owner/zephyr too.",
   ];
 
@@ -4556,7 +4448,6 @@ it("refuses writes to a public repository that name a private one the App can re
     expect(result.message).toContain("a larger private repository");
   }
 
-  // Titles, reviews, replies, description edits and file writes are held to the same rule.
   const writes = [
     openPull("Faster checkouts.", "Port the secret-app cache"),
     {
@@ -4661,7 +4552,6 @@ it("keeps a revoked account's private names in the public-write guard", async ()
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
 
-    // Each installation lists only its own account's repositories, as GitHub does.
     if (path === "/installation/repositories")
       return Response.json({
         repositories: token?.includes("another-token")
@@ -4684,7 +4574,6 @@ it("keeps a revoked account's private names in the public-write guard", async ()
     throw new Error(`Unexpected GitHub request ${init?.method ?? "GET"} ${path}`);
   });
 
-  // Warm the visibility list while another-owner is still allowed.
   expect((await execute(openPull("Faster checkouts."))).status).toBe(200);
   expect(posted).toEqual(["/repos/example/project/pulls"]);
 
@@ -4694,7 +4583,6 @@ it("keeps a revoked account's private names in the public-write guard", async ()
     body: JSON.stringify({ accounts: ["example"] }),
   });
 
-  // Revoking the account must not make its internal repository safe to name in a public PR.
   const result = await (
     await execute(openPull("Copied from another-owner/handbook."))
   ).json<{ code: string }>();
@@ -4732,8 +4620,6 @@ it("refuses a workspace commit to a public repository whose message names a priv
       code: "names_private_repository",
     });
 
-    // A private target takes the same message; the commit then needs the sandbox, which this
-    // test has no container for, so it fails there instead.
     target.private = true;
     await expect(instance["runWorkspace"](conversation.id, commit)).rejects.toThrow(
       /Container|container/,
@@ -4780,9 +4666,6 @@ it("refuses a push to a public repository that it can't check for private reposi
 
   const { sandbox } = await gitSandbox(config);
 
-  // The pushed commits are scanned in the sandbox that pushes them; a push whose scan fails or
-  // times out — the Worker test runtime has no container — is refused rather than published
-  // unchecked.
   const response = await gitRequest(
     sandbox,
     config,
@@ -4827,14 +4710,11 @@ it("asks the control plane for one git grant per operation, not one per request"
     body: "0000PACK",
   });
 
-  // A clone: the ref advertisement and the pack, two HTTP requests.
   expect((await gitRequest(sandbox, config, info)).status).toBe(200);
   expect((await gitRequest(sandbox, config, pack)).status).toBe(200);
 
-  // One token served both requests: a clone costs the control plane exactly one call.
   expect(calls).toEqual([{ guard: "token", host: "owner" }]);
 
-  // The reuse is bounded by the operation's idle window: with none, the next request asks again.
   await runInDurableObject(sandbox, (instance) => {
     instance["gitGrantIdleMs"] = -1;
   });
@@ -4877,7 +4757,6 @@ it("keeps one token per git operation, and reads each guard fact where its guard
       body: (command.length + 4).toString(16).padStart(4, "0") + command + "0000PACK",
     });
 
-  // A push the way git makes it: discovery, the `0000` probe, then the ref updates.
   for (const request of [
     new Request(
       "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
@@ -4890,9 +4769,6 @@ it("keeps one token per git operation, and reads each guard fact where its guard
   ])
     expect((await gitRequest(sandbox, config, request)).status).toBe(200);
 
-  // Three requests, one token: the receive-pack POSTs read the default branch and only the one
-  // carrying ref updates reads the publication policy — four control-plane calls in total, which
-  // is one more than the three this push cost when every request went through `owner`.
   expect(calls).toEqual([
     { guard: "token", host: "owner" },
     { guard: "facts", host: "owner" },
@@ -4901,7 +4777,6 @@ it("keeps one token per git operation, and reads each guard fact where its guard
   ]);
   expect(upstream).toBe(3);
 
-  // A push without the probe: three requests become discovery and the ref updates, three calls.
   const plain = await gitSandbox(config);
 
   for (const request of [
@@ -4918,7 +4793,6 @@ it("keeps one token per git operation, and reads each guard fact where its guard
     { guard: "policy", host: "owner" },
   ]);
 
-  // A second push inside the token's window reuses it, and pays only its own guard facts.
   calls.length = 0;
   expect((await gitRequest(sandbox, config, push())).status).toBe(200);
   expect(calls).toEqual([
@@ -4959,8 +4833,6 @@ it("stops a revoked account within one git grant window, not at the token's expi
 
   expect((await read()).status).toBe(200);
 
-  // Revoking the account is seen on the next grant, not on the next byte: inside the window the
-  // sandbox answers from the grant it already holds, which is the whole bound this change states.
   await setAccounts([]);
   expect((await read()).status).toBe(200);
 
@@ -4968,7 +4840,6 @@ it("stops a revoked account within one git grant window, not at the token's expi
     instance["gitGrantIdleMs"] = -1;
   });
 
-  // With the window closed the grant is asked again and the account policy refuses it.
   expect((await read()).status).toBe(502);
   expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
 });
@@ -5025,7 +4896,6 @@ it("scopes a git grant to the one repository, read for a fetch and code for a pu
   ])
     expect((await gitRequest(sandbox, config, request)).status).toBe(200);
 
-  // A fetch reads; a push writes contents and nothing wider. Both name only this repository.
   expect(minted).toEqual([
     { scope: "read", repositories: ["project"] },
     { scope: "write", repositories: ["project"] },
@@ -5069,7 +4939,6 @@ it("keeps the git token in memory: the sandbox stores a name, never a credential
 
   const stored = await runInDurableObject(sandbox, async (_, state) => state.storage.list());
 
-  // Only the checkout and the host object's name: the token the request used is in memory alone.
   expect([...stored.keys()].sort()).toEqual(["workspace", "workspace:agent"]);
   expect(stored.get("workspace:agent")).toBe("owner");
   expect(JSON.stringify([...stored.values()])).not.toContain("private-installation-token");
@@ -5139,8 +5008,7 @@ it("takes a git grant from the session object that hosts the checkout", async ()
   );
 
   expect(response.status).toBe(200);
-  // The session object answered from the App state it borrows from owner: owner was never asked
-  // for the token, and the one it minted went straight to the request.
+
   expect(tokenCalls(calls)).toEqual([host]);
 });
 
@@ -5175,8 +5043,7 @@ it("falls back to owner for a grant an object holds no GitHub App state to answe
   );
 
   expect(response.status).toBe(200);
-  // The object asked holds no App, so the sandbox asked the one that does. Only the token is
-  // asked of it: no byte and no request of this git client reaches owner.
+
   expect(tokenCalls(calls)).toEqual([host, "owner"]);
 });
 
@@ -5220,8 +5087,6 @@ it("reads the destination's visibility at the ref-update POST, not from discover
     return Response.json({ default_branch: "main", private: isPrivate });
   });
 
-  // Discovery while the destination is private, then the ref-update POST once it is public: the
-  // scan must run (here it can't, so the push is refused rather than published unchecked).
   const discovery = await gitRequest(
     sandbox,
     config,
@@ -5253,7 +5118,6 @@ it("reads the destination's visibility at the ref-update POST, not from discover
   expect(refused.text).toContain("couldn't check this push's commits");
   expect(upstream).toBe(forwarded);
 
-  // While it stays private the same push is forwarded, as before.
   isPrivate = true;
   expect((await push()).status).toBe(200);
   expect(upstream).toBe(forwarded + 1);
@@ -5332,7 +5196,6 @@ it("publishes nothing and loads no inventory for discovery or git's probe", asyn
       return new Response("Git response");
     }
 
-    // The App's installation listing fails: the privacy inventory cannot be read at all.
     if (url.pathname === "/app/installations")
       return Response.json({ message: "boom" }, { status: 500 });
 
@@ -5347,7 +5210,6 @@ it("publishes nothing and loads no inventory for discovery or git's probe", asyn
     return Response.json({ default_branch: "main", private: false });
   });
 
-  // Discovery and the probe carry no commands, so they need no inventory and must still work.
   for (const request of [
     new Request(
       "http://github.workspace/another-owner/project.git/info/refs?service=git-receive-pack",
@@ -5361,7 +5223,6 @@ it("publishes nothing and loads no inventory for discovery or git's probe", asyn
 
   expect(upstream).toBe(2);
 
-  // A POST that does carry ref updates cannot be checked, so it fails closed.
   const command = `${"a".repeat(40)} ${"b".repeat(40)} refs/heads/${config.branch}\0report-status\n`;
 
   const push = await gitRequest(
@@ -5406,7 +5267,7 @@ it("refuses a git guard asked for another checkout's repository", async () => {
   expect(answers.grant).toEqual({ ok: false, code: "failed" });
   expect(answers.facts).toEqual({ ok: false, code: "failed" });
   expect(answers.policy).toEqual({ ok: false, code: "failed" });
-  // The checkout's own repository, in any case, is the one it answers for.
+                                                                           
   expect(answers.own).toEqual({ ok: true, facts: { defaultBranch: "main" } });
   expect(fetch).toHaveBeenCalled();
 });
@@ -5474,7 +5335,6 @@ it("stops reusing a token at the grant's maximum age, however busy git is", asyn
   expect(await grant()).toMatchObject({ ok: true });
   expect(tokenCalls(calls)).toEqual(["owner"]);
 
-  // Inside the idle window but past the maximum age: the token is fetched again.
   await runInDurableObject(sandbox, (instance) => {
     instance["gitGrantMaxMs"] = -1;
   });
@@ -5489,7 +5349,6 @@ it("keeps the host name the first object recorded, so a sharing child cannot ans
 
   mockFetch(async () => Response.json({ id: 7, default_branch: "main", private: true }));
 
-  // A checkout a parent recorded, then prepared again by a child that shares it.
   const { sandbox } = await gitSandbox(config, "owner");
 
   expect(
@@ -5500,7 +5359,6 @@ it("keeps the host name the first object recorded, so a sharing child cannot ans
     }),
   ).toBe("owner");
 
-  // A checkout that recorded none is named once, by the first object to prepare it.
   const unnamed = await gitSandbox(config, null);
 
   expect(
@@ -5518,8 +5376,6 @@ it("falls back to owner when the hosting object cannot answer, not only when it 
   const config = workspaceConfig({ repository: "another-owner/project" }, "63");
   const { sandbox } = await gitSandbox(config, "session-host");
 
-  // The host's own answer, whether it has no App or its borrow failed, is a refusal: `owner` asks
-  // again, and an owner answer is never retried.
   const asked = await runInDurableObject(sandbox, async (instance) => {
     const hosts: string[] = [];
 
@@ -5541,7 +5397,7 @@ it("falls back to owner when the hosting object cannot answer, not only when it 
   });
 
   expect(asked.answer).toEqual({ ok: true, facts: { defaultBranch: "main" } });
-  // The failed host asked, then owner; owner's own answer is final (one call).
+                                                                               
   expect(asked.hosts).toEqual(["session-host", "owner", "owner"]);
 });
 
@@ -5569,16 +5425,11 @@ it("reads the borrowed App state again when a session object answers a git guard
     grant: { token: "private-installation-token" },
   });
 
-  // Revoking the account is seen on the next grant even though the borrowed snapshot the session
-  // object holds is still well inside its two-minute window.
   await setAccounts([]);
 
   expect(await session.gitGrant(input)).toEqual({ ok: false, code: "failed" });
 });
 
-// ── Pull request images ─────────────────────────────────────────────────────
-
-/** Magic-byte prefixes: what a real PNG, JPEG or WebP starts with. */
 const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2]);
 const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a]);
 const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
@@ -5612,7 +5463,6 @@ type ImagesReply = {
   };
 };
 
-/** Every page of one pull request's images, in order. */
 async function readImages(number: number) {
   const pages: ImagesReply["result"]["data"][] = [];
   let page: number | undefined;
@@ -5662,7 +5512,6 @@ it("shows a pull request's description and conversation images as pictures the m
     body: description,
   };
 
-  // The description's Dolly screenshot stays in the public bucket: the Worker reads it by key.
   await env.PR_SCREENSHOTS.put("abc123.png", pngBytes, {
     httpMetadata: { contentType: "image/png" },
   });
@@ -5674,7 +5523,6 @@ it("shows a pull request's description and conversation images as pictures the m
     const headers = new Headers(init?.headers);
     requested.push(url.href);
 
-    // The installation token goes only to api.github.com: an image URL is untrusted input.
     if (headers.has("Authorization")) expect(url.hostname).toBe("api.github.com");
 
     if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
@@ -5698,7 +5546,6 @@ it("shows a pull request's description and conversation images as pictures the m
           })
         : Response.json(pull);
 
-    // GitHub's own rendering of the comment: the signed URLs it gives a signed-in reader.
     if (url.pathname === `/repos/${repository}/issues/comments/501`)
       return Response.json({
         body_html:
@@ -5797,14 +5644,11 @@ it("shows a pull request's description and conversation images as pictures the m
   expect(more).toMatchObject({ trusted: false });
   expect(first.images.every((image) => !image.skipped)).toBe(true);
 
-  // The screenshot came from the private bucket, and never over the network.
   const stored = await env.SCREENSHOTS.get(before.image!.slice(5));
 
   expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(pngBytes);
   expect(requested.some((url) => url.startsWith("https://public-test.r2.dev/"))).toBe(false);
 
-  // A GitHub-hosted image is read at the URL GitHub's own rendering gives, without the
-  // installation token, so the URL as written is never requested.
   expect(requested.some((url) => url.includes("github.com/user-attachments"))).toBe(false);
   expect(
     requested.some((url) =>
@@ -5836,7 +5680,6 @@ it("shows a pull request's description and conversation images as pictures the m
     mime_type: "image/webp",
   });
 
-  // The cheap counts tell a session there is something to look at, in both reads.
   expect(
     await (await execute({ action: "read_pull_request", repository, number })).json(),
   ).toMatchObject({ result: { data: { images: 2 } } });
@@ -5844,7 +5687,6 @@ it("shows a pull request's description and conversation images as pictures the m
     await (await execute({ action: "list_pull_request_comments", repository, number })).json(),
   ).toMatchObject({ result: { data: { counts: { images: 4 } } } });
 
-  // Images are read through the comments snapshot, not by reading the conversation again.
   const reads = requested.filter((url) => url.includes(`/issues/${number}/comments`)).length;
 
   await execute({ action: "list_pull_request_images", repository, number });
@@ -5961,12 +5803,12 @@ it("skips an image that is too large, not an image, or not a public https URL, s
       "https://public-test.r2.dev/gone.png",
       "no longer stored (a published screenshot is kept for 30 days)",
     ],
-    // A key is one segment: a dot segment, an escape, a path or a query never walks the bucket.
+                                                                                                
     ["https://public-test.r2.dev/../secret.png", "not a Dolly screenshot key"],
     ["https://public-test.r2.dev/%2e%2e/secret.png", "not a Dolly screenshot key"],
     ["https://public-test.r2.dev/sub/dir.png", "not a Dolly screenshot key"],
     ["https://public-test.r2.dev/abc123.png?x=1", "not a Dolly screenshot key"],
-    // A look-alike host is not the bucket: it is fetched like any other public URL.
+                                                                                    
     ["https://public-test.r2.dev.evil.example/abc123.png", "HTTP 404"],
   ]);
   expect(images[8]).toMatchObject({
@@ -5974,7 +5816,6 @@ it("skips an image that is too large, not an image, or not a public https URL, s
     image: expect.stringMatching(/^r2:\/\/screenshots\/png\/[a-f0-9]{64}$/),
   });
 
-  // No request ever went to a private address, and the http URL was never fetched.
   for (const [input] of fetch.mock.calls) {
     const url = new URL(String(input));
 
@@ -6061,7 +5902,7 @@ it("lists a pull request's images without attaching them to a model that cannot 
 
   expect(images[0]).not.toHaveProperty("image");
   expect(images[0]).not.toHaveProperty("mime_type");
-  // Nothing is fetched or stored for a model that cannot look at the picture.
+                                                                              
   expect(requested).not.toContain("https://assets.example.com/shot.png");
   expect((await env.SCREENSHOTS.list()).objects).toHaveLength(0);
 });
@@ -6078,7 +5919,6 @@ it("returns a pull request's images to a session as image blocks it can see", as
     });
   });
 
-  // A stored secret: a URL that carries one is refused, and never printed either.
   const secret = "sk-test-secret-0123456789";
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -6195,7 +6035,6 @@ it("returns a pull request's images to a session as image blocks it can see", as
 
     const decoded = JSON.parse(transcript);
 
-    // The text block lists the image; the block after it is the picture itself.
     expect(decoded.entries).toContainEqual(
       expect.objectContaining({
         model: [
@@ -6221,11 +6060,9 @@ it("returns a pull request's images to a session as image blocks it can see", as
       }),
     );
 
-    // The picture itself follows the text block, and the secret is nowhere in the transcript.
     expect(transcript).toContain("https://assets.example.com/shot.png");
     expect(transcript).not.toContain(secret);
 
-    // The stored copy is the picture, in the private bucket, never base64 in the transcript.
     const reference = /r2:\/\/screenshots\/png\/[a-f0-9]{64}/.exec(transcript)?.[0];
 
     expect(reference).toBeDefined();
@@ -6241,8 +6078,6 @@ it("finds a pull request's images in linear time on a hostile body", async () =>
   await connect();
 
   const number = 63;
-  // Unterminated markdown images and img tags: input a backtracking regex takes seconds over,
-  // and every read_pull_request and conversation read used to run it.
 
   const pull = {
     ...pullDetails,
@@ -6274,8 +6109,6 @@ it("finds a pull request's images in linear time on a hostile body", async () =>
   const reply = await (await execute({ action: "read_pull_request", repository, number })).json();
   const elapsed = performance.now() - started;
 
-  // No image survives the caps, and the read finishes in milliseconds rather than seconds
-  // (the regexes this replaced took 2.4 s on the same body, measured on the commit before).
   expect(reply).toMatchObject({ ok: true, result: { data: { images: 0 } } });
   expect(elapsed).toBeLessThan(1_000);
 });
@@ -6324,7 +6157,7 @@ it("skips images inside code and uses GitHub's rendered URL only when it renders
     if (target.pathname === `/repos/${repository}/pulls/${number}`)
       return headers.get("accept") === "application/vnd.github.full+json"
         ? Response.json({
-            // As if GitHub rendered the code images too: four <img> for the two it may serve.
+                                                                                              
             body_html:
               '<p><img src="https://private-user-images.githubusercontent.com/3/fenced.png?jwt=a"></p>' +
               '<p><img src="https://private-user-images.githubusercontent.com/3/span.png?jwt=b"></p>' +
@@ -6349,14 +6182,13 @@ it("skips images inside code and uses GitHub's rendered URL only when it renders
 
   const [page] = await readImages(number);
 
-  // The fenced image and the one in a code span are text GitHub never renders as a picture.
   expect(page.total).toBe(2);
   expect(page.images.map((image) => image.url)).toEqual([
     "https://public-test.r2.dev/real.png",
     "https://github.com/user-attachments/assets/attached-c",
   ]);
   expect(page.images[0]).toMatchObject({ mime_type: "image/png" });
-  // Rendered count (4) is not the body's (2), so the URL as written is used, and it 404s.
+                                                                                          
   expect(page.images[1].skipped).toBe("HTTP 404");
   expect(requested.some((url) => url.includes("jwt="))).toBe(false);
 });
@@ -6399,7 +6231,7 @@ it("skips an image that streams past the image cap without a content-length", as
     if (target.pathname === "/graphql") return Response.json({ data: null });
 
     if (target.pathname === "/stream.png") {
-      // A chunked body with no Content-Length: only the streaming cap can stop it.
+                                                                                   
       const chunk = new Uint8Array(64 * 1024);
       const total = 5 * 1024 * 1024 + 512 * 1024;
 
@@ -6506,7 +6338,6 @@ it("drops expired conversation reads and keeps the cache bounded", () => {
 
   pruneSnapshots(snapshots, now, 2);
 
-  // The expired read went first, then the oldest of the rest.
   expect([...snapshots.values()].map((snapshot) => snapshot.name)).toEqual(["middle", "new"]);
 });
 
@@ -6552,7 +6383,6 @@ it("shows a capped URL in the text block and fetches the whole one", async () =>
 
   const [page] = await readImages(number);
 
-  // The text block stays readable; the fetch still used the whole URL, which is what came back.
   expect(page.images[0].url).toBe(`${long.slice(0, 512)}…`);
   expect(page.images[0].url).toHaveLength(513);
   expect(page.images[0].image).toMatch(/^r2:\/\/screenshots\/png\//);
@@ -6561,8 +6391,6 @@ it("shows a capped URL in the text block and fetches the whole one", async () =>
 
 it("finds images in a 1 MiB body without scanning to its end per candidate", () => {
   const closed = "![x](https://assets.example.com/x.png)";
-  // Unclosed candidates, then thousands of images on one line: each used to scan to the end (or
-  // the start) of the body for every candidate, which is quadratic, and one body is a megabyte.
 
   const bodies = [
     "![a](".repeat(Math.ceil((1024 * 1024) / 5)),
@@ -6574,7 +6402,6 @@ it("finds images in a 1 MiB body without scanning to its end per candidate", () 
   expect(extractImages(bodies[0]!)).toEqual([]);
   expect(performance.now() - unclosed).toBeLessThan(1_000);
 
-  // One long line of images: the caption lookup must not walk back to the body's start each time.
   const oneLine = performance.now();
   const found = extractImages(bodies[1]!);
 
@@ -6619,8 +6446,7 @@ it("skips an image inside an HTML comment, so GitHub's rendered count cannot lin
     if (target.pathname === `/repos/${repository}/pulls/${number}`)
       return headers.get("accept") === "application/vnd.github.full+json"
         ? Response.json({
-            // Two rendered pictures: counting the hidden one would line the counts up and attach
-            // the wrong screenshot at its position.
+
             body_html:
               '<p><img src="https://private-user-images.githubusercontent.com/5/hidden.png?jwt=a"></p>' +
               '<p><img src="https://private-user-images.githubusercontent.com/5/real.png?jwt=b"></p>',
@@ -6644,8 +6470,6 @@ it("skips an image inside an HTML comment, so GitHub's rendered count cannot lin
 
   const [page] = await readImages(number);
 
-  // Only the real image is listed, and it came from R2 at the URL as written, not from a signed
-  // URL chosen by position.
   expect(page.total).toBe(1);
   expect(page.images[0]).toMatchObject({
     url: "https://public-test.r2.dev/real.png",
@@ -6707,7 +6531,6 @@ it("redacts a stored secret that a refused image URL put in the skip reason", as
 
   const listed = JSON.stringify(images);
 
-  // The fetch refused the URL and its message is quoted in the result: the secret is not.
   expect(images[0]?.skipped).toBe("Refusing to fetch the single-label host [redacted]");
   expect(listed).not.toContain(secret);
 });
@@ -6763,8 +6586,6 @@ it("drops the oldest read when the cursor cache is full, and keeps a conversatio
       message?: string;
     }>();
 
-  // Filling the cursor cache past its limit drops the oldest read, saying so rather than pretending
-  // the cursor belonged somewhere else.
   const first = await read(80);
 
   for (let number = 81; number <= 80 + cursorLimit; number++)
@@ -6775,8 +6596,6 @@ it("drops the oldest read when the cursor cache is full, and keeps a conversatio
     message: expect.stringContaining(`dropped when more than ${cursorLimit} reads`),
   });
 
-  // A conversation read again while its read is still held moves to the newest slot, so the next
-  // eviction spares it: its images are read without asking GitHub for the conversation again.
   expect((await read(300)).ok).toBe(true);
 
   for (let number = 301; number <= 300 + lastLimit - 1; number++)

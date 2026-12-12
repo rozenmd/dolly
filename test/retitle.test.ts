@@ -16,7 +16,6 @@ const token = `sk-ant-oat01-${"b".repeat(64)}`;
 
 const openaiAccess = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** A Codex Responses SSE stream answering `text`, in the shape test/titles.ts uses. */
 function codex(text: string) {
   const item = {
     type: "message",
@@ -52,7 +51,6 @@ type ClaudeRequest = {
   messages: unknown[];
 };
 
-/** A Claude SSE response with one text or tool_use block. */
 function claude(block: { text: string } | { tool: string; input?: typeof RetitleToolInput.Type }) {
   const content =
     "text" in block
@@ -107,7 +105,6 @@ function claude(block: { text: string } | { tool: string; input?: typeof Retitle
   );
 }
 
-/** Every message as JSON, enough to find the prompt text in it. */
 const text = (request: ClaudeRequest) => JSON.stringify(request.messages);
 
 beforeEach(async () => {
@@ -141,9 +138,8 @@ it("retitles a session on the cheapest model of the default provider", async () 
 
     const body = await request.json<ClaudeRequest>();
 
-    // The one-shot carries no tools; the session's own turns carry every tool.
     if (!body.tools?.length) {
-      // Saving the token also probes Claude without tools.
+                                                           
       if (text(body).includes("short title")) titleRequests.push(body);
 
       return claude({ text: '"Add onboarding flow."' });
@@ -188,11 +184,10 @@ it("retitles a session on the cheapest model of the default provider", async () 
     .toBe("Add onboarding flow");
 
   expect(titleRequests).toHaveLength(1);
-  // Claude is the only connected provider, so its cheapest model names the session.
+                                                                                    
   expect(titleRequests[0]?.model).toBe("claude-haiku-5-5");
   expect(text(titleRequests[0]!)).toContain("Build the onboarding flow for new users");
 
-  // The session keeps running on its own model.
   expect((await sessions()).find((session) => session.id === id)?.model).toBe("claude-sonnet-5-5");
 });
 
@@ -226,7 +221,6 @@ it("titles a session on a connected provider when the saved default's subscripti
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
   });
 
-  // The saved default is Claude with a GPT fallback; both subscriptions are connected now.
   const saved = await SELF.fetch("https://worker/api/settings/model", {
     method: "PUT",
     headers,
@@ -235,7 +229,6 @@ it("titles a session on a connected provider when the saved default's subscripti
 
   expect(saved.status).toBe(200);
 
-  // Claude goes away: a new session starts on the fallback, and its title must still be generated.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -257,16 +250,13 @@ it("titles a session on a connected provider when the saved default's subscripti
     })
     .toBe("Titled on the connected provider");
 
-  // Claude is disconnected, so the fixed one-shot uses the connected provider's cheapest model.
   expect(titleRequests).toHaveLength(1);
   expect(titleRequests[0]?.url).toContain("api.openai.com");
   expect(titleRequests[0]?.model).toBe("gpt-6-luna");
 
-  // Naming the session never moves it: it is still on the fallback its run started on.
   expect((await sessions()).find((session) => session.id === id)?.model).toBe("gpt-6.2-sol");
 }, 30_000);
 
-/** Claude answers each turn with `reply`; title requests are counted and get `title`. */
 function titledModel(title: () => Response) {
   const titleRequests: ClaudeRequest[] = [];
 
@@ -309,10 +299,6 @@ async function newSession() {
   return (await created.json<{ id: string }>()).id;
 }
 
-/**
- * Send a prompt and wait for its run to end: the status line (session-status.ts) is saved in the
- * same afterRun hook that starts the automatic title, so a new `status.at` marks the hook ran.
- */
 async function runOnce(id: string, content: string) {
   const before = (await sessions()).find((session) => session.id === id)?.status?.at;
 
@@ -335,7 +321,6 @@ async function runOnce(id: string, content: string) {
     .toBe(true);
 }
 
-/** Let the afterRun hook's background title attempt make its request, if it is going to. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 500));
 
 async function conversationOf(id: string, storage: DurableObjectStorage) {
@@ -385,7 +370,6 @@ it("tries the automatic title once, keeping the first line when generation fails
     "Fix the flaky checkout test",
   );
 
-  // The failure isn't retried on later runs: one cheap call per session, at most.
   await runOnce(id, "Try again");
   await settle();
 
@@ -408,13 +392,11 @@ it("leaves titled sessions, automatic reviews and automation runs to their own t
     const reviewId = await conversationOf(review, state.storage);
     const nightlyId = await conversationOf(nightly, state.storage);
 
-    // Named already, as retitle_session does.
     await state.storage.put(sessionMetadataKey(titledId), {
       ...(await state.storage.get<SessionMetadata>(sessionMetadataKey(titledId))),
       title: "Named by hand",
     });
 
-    // As github-inbox.ts admits an automatic review and automations.ts starts a run.
     await agent["harness"].commit(async (tx) => {
       (await tx.doc(ConversationWorkspace, reviewId)).config = workspaceConfig(
         { repository: "octo/app", ref: "refs/pull/12/head" },
@@ -445,7 +427,6 @@ it("leaves titled sessions, automatic reviews and automation runs to their own t
 it("keeps an explicit retitle made while the automatic title was still generating", async () => {
   let released = false;
 
-  /** Answers the automatic title once released, built in the Agent's own I/O context. */
   const automatic = async () => {
     while (!released) await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -465,7 +446,6 @@ it("keeps an explicit retitle made while the automatic title was still generatin
     if (text(body).includes("short title")) {
       titleRequests++;
 
-      // The first run's automatic title is slow; the follow-up's retitle_session answers at once.
       return titleRequests === 1 ? automatic() : claude({ text: "Write the rollback plan" });
     }
 
@@ -495,7 +475,6 @@ it("keeps an explicit retitle made while the automatic title was still generatin
   );
 });
 
-/** Give a session a title, as retitle_session does, so its automatic title leaves it alone. */
 async function nameByHand(id: string, title: string) {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const key = sessionMetadataKey(await conversationOf(id, state.storage));
@@ -504,10 +483,6 @@ async function nameByHand(id: string, title: string) {
   });
 }
 
-/**
- * Claude calls retitle_session with `input` on each prompt, then answers its result; the tool
- * results and any title requests are recorded.
- */
 function retitleCall(input: typeof RetitleToolInput.Type) {
   const titleRequests: ClaudeRequest[] = [];
   const results: string[] = [];
@@ -527,7 +502,6 @@ function retitleCall(input: typeof RetitleToolInput.Type) {
 
     const messages = text(body);
 
-    // The tool's result continues the turn (without the tools again): record it and answer.
     if (messages.includes("tool_result")) {
       results.push(messages);
 
@@ -599,7 +573,6 @@ it("rejects an exact title with a line break or over the length cap", async () =
   }
 });
 
-/** A plain MCP header secret no generic token pattern matches, stored over HTTP. */
 const MCP_SECRET = "plainsecret123456";
 
 async function storeMcpSecret(secret = MCP_SECRET) {
@@ -607,8 +580,7 @@ async function storeMcpSecret(secret = MCP_SECRET) {
     method: "POST",
     headers,
     body: JSON.stringify({
-      // A fixed name: test/setup.ts clears stored servers before each test, so a rerun never
-      // finds one already there. If it did, adding it would fail with "already exists".
+
       name: "keyed",
       url: "https://keyed.example/mcp",
       headers: { "X-Secret-Key": secret },
@@ -691,7 +663,6 @@ it("redacts a stored MCP header value from a regenerated title", async () => {
   await storeMcpSecret();
   const id = await newSession();
 
-  // Untitled, so the automatic title after the first run takes the regenerate path.
   await runOnce(id, "Rotate the key");
   await expect.poll(() => titleRequests.length, { timeout: 10_000 }).toBe(1);
   await expect
@@ -706,7 +677,6 @@ it("redacts a stored MCP header value from a regenerated title", async () => {
 it("redacts a long MCP header value the title would clip", async () => {
   const secret = "q".repeat(16) + "Z".repeat(16);
 
-  // 30 characters before the key, so the 60-character cap would keep its first 30.
   const titleRequests = titledModel(() =>
     claude({ text: `Rotate the production MCP key ${secret}` }),
   );
@@ -725,7 +695,7 @@ it("redacts a long MCP header value the title would clip", async () => {
 });
 
 it("lists stored and first-line titles with MCP secrets redacted", async () => {
-  // Title calls fail, so the untitled session keeps its first line.
+                                                                    
   titledModel(() =>
     Response.json(
       { type: "error", error: { type: "invalid_request_error", message: "No titles today" } },
@@ -738,7 +708,6 @@ it("lists stored and first-line titles with MCP secrets redacted", async () => {
   const stored = await newSession();
   const untitled = await newSession();
 
-  // A title saved before titles were redacted against MCP secrets.
   await nameByHand(stored, `Rotate ${MCP_SECRET} now`);
   await runOnce(untitled, `Use ${MCP_SECRET} for the deploy\nThen report`);
 
@@ -750,7 +719,6 @@ it("lists stored and first-line titles with MCP secrets redacted", async () => {
   );
 });
 
-/** Spawn a child of `parent` over HTTP, as the web app and spawn_task do. */
 async function spawnChild(parent: string, content: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
     method: "POST",
@@ -766,7 +734,6 @@ async function spawnChild(parent: string, content: string) {
 const SPAWN_PROMPT =
   "Repository: octo/app (PUBLIC). Goal: make chat links open in a new browser tab instead of replacing the app.\nKeep the change focused and add tests.";
 
-/** Whether a title request is the spawned-task one (session-title.ts spawnTitlePrompt). */
 const spawnTitle = (request: ClaudeRequest) => text(request).includes("narrow sidebar");
 
 it("names a spawned session from its task at once, without its boilerplate, while its first run works", async () => {
@@ -789,7 +756,6 @@ it("names a spawned session from its task at once, without its boilerplate, whil
 
     if (!body.tools?.length) return claude({ text: "ok" });
 
-    // The child's own first run holds until the title has landed: titling never waits for it.
     turns++;
 
     while (!released) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -813,7 +779,7 @@ it("names a spawned session from its task at once, without its boilerplate, whil
   const [request] = titleRequests;
   expect(spawnTitle(request!)).toBe(true);
   expect(request?.model).toBe("claude-haiku-5-5");
-  // The task without its lead-ins or the worker briefing appended to the child's prompt.
+                                                                                         
   const task = text(request!).split("Task:").at(-1) ?? "";
   expect(task).toContain('\\"\\"\\"\\nmake chat links open in a new browser tab');
   expect(task).not.toContain("octo/app");
@@ -828,7 +794,6 @@ it("names a spawned session from its task at once, without its boilerplate, whil
     .toBe(false);
   await settle();
 
-  // Titled already, so the automatic title after the first run makes no second call.
   expect(titleRequests).toHaveLength(1);
   expect((await sessions()).find((session) => session.id === child)?.title).toBe(
     "Open chat links in new tabs",
@@ -848,7 +813,6 @@ it("falls back quietly to the first-run title when the spawned title is unusable
     if (text(body).includes("short title")) {
       titleRequests.push(body);
 
-      // The spawn-time answer is prose, not a title; the after-first-run one is usable.
       return claude({
         text: spawnTitle(body)
           ? "I think this task is about links. It needs a title."
@@ -903,13 +867,12 @@ it("keeps a spawned session's first line when every title call fails", async () 
   const parent = await newSession();
   const child = await spawnChild(parent, SPAWN_PROMPT);
 
-  // The spawn-time title and the automatic one after the first run, each tried once.
   await expect.poll(() => titleRequests.length, { timeout: 10_000 }).toBe(2);
   await settle();
 
   const listed = (await sessions()).find((session) => session.id === child);
   expect(listed?.running).toBe(false);
-  // The first line, as session-list.ts shows an untitled session.
+                                                                  
   expect(listed?.title).toBe(SPAWN_PROMPT.split("\n")[0]?.slice(0, 80));
 });
 
@@ -927,7 +890,6 @@ it("waits for a slow spawn title instead of calling the model again after a quic
     if (text(body).includes("short title")) {
       titleRequests.push(body);
 
-      // The spawn-time title answers only after the child's first run has ended.
       while (!released) await new Promise((resolve) => setTimeout(resolve, 20));
 
       return claude({ text: "Open chat links in new tabs" });

@@ -26,8 +26,6 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
 
   const counted = { renew: 0 };
 
-  // The bundle's own class is not importable here, so count on the live object's prototype — the
-  // same seam the RPC layer calls through.
   await runInDurableObject(env.AUTH.getByName("auth"), async (auth) => {
     // SAFETY: the prototype of the bundle's Auth class, which declares `renew`.
     const prototype = Object.getPrototypeOf(auth) as { renew: typeof auth.renew };
@@ -55,7 +53,6 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
   ).toBe(true);
   expect(counted.renew).toBe(1);
 
-  // An asset changes nothing, so it renews nothing and addresses no object.
   const asset = await SELF.fetch("https://worker/assets/missing.js", { headers: renewal });
 
   expect(asset.status).toBe(404);
@@ -66,11 +63,7 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
 });
 
 it("keeps a browser signed in that only holds the cookie a previous version gave it", async () => {
-  // Exactly what the previous version wrote for a finished sign-in: a 32-byte base64url token,
-  // recorded only as a hashed `auth:session:` record beside the write-once owner, with nothing in
-  // the `auth` object. No reset: the object instances this isolate already has are the ones a
-  // deploy leaves behind, which is the state under test.
-  // The previous version's helper, exactly: base64url of 32 random bytes, 43 characters.
+
   const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
@@ -95,7 +88,6 @@ it("keeps a browser signed in that only holds the cookie a previous version gave
     });
   });
 
-  // A browser: it sends the cookies it holds and keeps the ones each answer sets.
   const jar = new Map([[RENEWAL_COOKIE, token]]);
 
   const keep = (response: Response) => {
@@ -111,8 +103,6 @@ it("keeps a browser signed in that only holds the cookie a previous version gave
     return response;
   };
 
-  // The headers a browser attaches to its own requests: the cookie jar, plus the origin headers
-  // the Worker checks on anything that changes state.
   const headers = () => ({
     Cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
     Origin: "https://worker",
@@ -123,8 +113,6 @@ it("keeps a browser signed in that only holds the cookie a previous version gave
   const ask = async (path: string, init: RequestInit = {}) =>
     keep(await SELF.fetch(`https://worker${path}`, { ...init, headers: headers() }));
 
-  // A page load copies the legacy record into the `auth` object and hands the browser an access
-  // cookie of its own.
   const navigation = keep(
     await SELF.fetch("https://worker/", {
       headers: { ...headers(), "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
@@ -144,8 +132,6 @@ it("keeps a browser signed in that only holds the cookie a previous version gave
 
   expect(read.status).toBe(200);
 
-  // A non-GET request carries the browser's own origin headers, which the Worker checks. The model
-  // it writes is the one this suite already holds, so the test leaves no setting changed.
   const write = await ask("/api/settings/model", {
     method: "PUT",
     body: JSON.stringify({ model: "gpt-6-luna" }),
@@ -154,8 +140,6 @@ it("keeps a browser signed in that only holds the cookie a previous version gave
   expect(write.status).toBe(200);
   expect(await write.json()).toMatchObject({ model: "gpt-6-luna" });
 
-  // Eleven minutes on, the ten-minute access cookie is gone: the renewal credential, now copied
-  // into the `auth` object, has to carry the browser on its own.
   jar.delete(ACCESS_COOKIE);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(Date.now() + 11 * 60_000));
@@ -176,9 +160,6 @@ it("keeps a browser signed in that only holds the cookie a previous version gave
 it("renews a navigation whose answer has no body", async () => {
   await signIn();
 
-  // The Worker rebuilds a navigation's response to carry the renewal. A HEAD page load answers
-  // with no body, so the rebuild must not try to reuse one. (The test asset binding serves no
-  // validators, so a 304 cannot be reached here; HEAD is the null-body answer it does give.)
   const renewal = { Cookie: `${RENEWAL_COOKIE}=test-session-token` };
 
   const head = await SELF.fetch("https://worker/", {
@@ -275,7 +256,6 @@ it("preserves the public health endpoint and missing asset status", async () => 
 it("routes GitHub App setup links and callbacks through Hono without a bearer token", async () => {
   await reset();
 
-  // Before anyone owns this dolly, Cloudflare Access alone may start GitHub App setup.
   const started = await SELF.fetch("https://worker/api/integrations/github/setup", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

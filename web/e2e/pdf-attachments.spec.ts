@@ -90,7 +90,6 @@ test("sends attached PDFs themselves from both composers, turns away unreadable 
 
   await page.goto("/", { waitUntil: "networkidle" });
 
-  // New session: the PDF itself goes with the task, with the page count pdf.js read.
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task", { exact: true }).fill("Summarize the report");
   await dialog.locator('input[type="file"]').setInputFiles({
@@ -107,14 +106,12 @@ test("sends attached PDFs themselves from both composers, turns away unreadable 
     { name: "report.pdf", mimeType: "application/pdf", pages: 2, data: report.toString("base64") },
   ]);
 
-  // The transcript shows a sent PDF as a chip, never its block.
   const bubble = page.locator(".prompt-bubble");
   await expect(bubble).toContainText("What changed this quarter?");
   await expect(bubble.getByText("board-deck.pdf")).toBeVisible();
   await expect(bubble.getByText("PDF · 12 pages")).toBeVisible();
   await expect(page.getByText("r2://documents", { exact: false })).toHaveCount(0);
 
-  // A file pdf.js can't open, and one past the page limit, are turned away with the reason.
   const composer = page.locator("form.composer");
   const picker = composer.locator('input[type="file"]');
 
@@ -132,13 +129,11 @@ test("sends attached PDFs themselves from both composers, turns away unreadable 
   await expect(page.getByText("long.pdf has 101 pages", { exact: false })).toBeVisible();
   await expect(composer.locator(".document-chip")).toHaveCount(0);
 
-  // A scanned PDF, with no text at all, is fine: the model reads the pages themselves.
   const scan = pdf([""]);
 
   await picker.setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: scan });
   await expect(composer.getByText("PDF · 1 page")).toBeVisible();
 
-  // A dropped PDF whose type the platform left empty is still read; with no words, they are the message.
   await composer.evaluate((element, data) => {
     const dataTransfer = new DataTransfer();
     dataTransfer.items.add(

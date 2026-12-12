@@ -16,10 +16,8 @@ const signedIn = {
 
 const start = Date.now() - 60 * 60_000;
 
-/** Enough lines that the 40th tool result scrolls inside its own box once opened. */
 const LONG_OUTPUT = Array.from({ length: 60 }, (_, line) => `line ${line}`).join("\n");
 
-/** A running turn: its prompt, then `rounds` narrated tool calls with their results. */
 function snapshot(rounds: number) {
   const entries: object[] = [
     {
@@ -99,7 +97,6 @@ async function open(page: Page, rounds: number) {
   };
 }
 
-/** How far the reader is above the bottom of the conversation. */
 const distance = (page: Page) =>
   page.evaluate(() => {
     const scroll = document.querySelector(".conversation-scroll")!;
@@ -110,7 +107,6 @@ const distance = (page: Page) =>
 const scrollTop = (page: Page, selector = ".conversation-scroll") =>
   page.evaluate((selector) => Math.round(document.querySelector(selector)!.scrollTop), selector);
 
-/** Turn the wheel over the conversation and wait for the scroll to come to rest. */
 async function wheel(page: Page, deltaY: number, over = ".conversation-scroll") {
   const { x, y } = await page.evaluate((selector) => {
     const box = document.querySelector(selector)!.getBoundingClientRect();
@@ -136,7 +132,6 @@ async function wheel(page: Page, deltaY: number, over = ".conversation-scroll") 
     .toBe(true);
 }
 
-/** Past the window in which a scroll still counts as the reader's own. */
 const pause = () => new Promise((resolve) => setTimeout(resolve, 1200));
 
 test("reading just above the bottom is not pulled down by new output", async ({ page }) => {
@@ -157,8 +152,6 @@ test("content shrinking under the reader does not start following again", async 
 
   await wheel(page, -150);
 
-  // Output below the reader gets shorter while their wheel turn is still fresh: the browser moves
-  // them up to the new bottom on its own.
   await stream(36);
   await expect.poll(async () => (await distance(page)) <= 3).toBe(true);
   const held = await scrollTop(page);
@@ -185,7 +178,6 @@ test("scrolling inside a tool result's output keeps following the conversation",
 }) => {
   const stream = await open(page, 40);
 
-  // Open the newest tool result, with its own output scrolled to the end, at the bottom of the page.
   await page.evaluate(() => {
     const steps = document.querySelectorAll<HTMLDetailsElement>("details.step");
     const step = steps[steps.length - 1]!;
@@ -205,7 +197,6 @@ test("scrolling inside a tool result's output keeps following the conversation",
   });
   await expect.poll(async () => (await distance(page)) <= 3).toBe(true);
 
-  // Reading back through the output moves only the output.
   await wheel(page, -40, "[data-reading]");
   expect(await distance(page)).toBeLessThanOrEqual(3);
   await pause();

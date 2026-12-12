@@ -12,17 +12,8 @@ import {
 } from "../src/session-id";
 import { asPublicId } from "./session-id";
 
-/**
- * The identifier boundary itself: a public session id is a 12-character lower-case NanoID (never
- * all digits) for a session hosted in `owner`, a 16-character one of the same alphabet for a session
- * hosted in its own object, or a legacy lower-case UUID, a session object is `session-<public id>`,
- * and a conversation id is a canonical decimal integer. `test/session-home.test.ts` and
- * `test/session-object.test.ts` prove the rules through real objects and the Worker's routes.
- */
-
 const UUID = "3f0c9a52-6b1e-4d7a-9c2f-8a1b2c3d4e5f";
 
-/** A token of `length` lower-case letters, which is a NanoID shape at 12 and 16 only. */
 const letters = (length: number) => "abcdefghijklmnopqrstuvwxyz".repeat(2).slice(0, length);
 
 afterEach(() => vi.restoreAllMocks());
@@ -37,7 +28,7 @@ describe("mintPublicId", () => {
     expect(second).not.toBe(first);
     expect(parsePublicId(first)).toBe(first);
     expect(isLegacyUuid(first)).toBe(false);
-    // The shape of a session in `owner`, never the object-hosted one.
+                                                                      
     expect(isObjectSessionId(first)).toBe(false);
   });
 
@@ -56,8 +47,6 @@ describe("mintPublicId", () => {
     vi.spyOn(crypto, "getRandomValues").mockImplementation(((bytes: Uint8Array) => {
       calls += 1;
 
-      // 252..255 are the four byte values that would bias `% 36`; a whole draw of them is
-      // rejected and the next draw is used instead.
       bytes.fill(calls === 1 ? 255 : 10);
 
       return bytes;
@@ -74,7 +63,6 @@ describe("mintPublicId", () => {
     vi.spyOn(crypto, "getRandomValues").mockImplementation(((bytes: Uint8Array) => {
       calls += 1;
 
-      // The first draw is all zeros: twelve `0`s, an all-digit id. The second is all `a`s.
       bytes.fill(calls === 1 ? 0 : 10);
 
       return bytes;
@@ -95,7 +83,7 @@ describe("mintObjectSessionId", () => {
     expect(second).not.toBe(first);
     expect(parsePublicId(first)).toBe(first);
     expect(isLegacyUuid(first)).toBe(false);
-    // Its length is the one mark that says the session lives in its own object.
+                                                                                
     expect(isObjectSessionId(first)).toBe(true);
   });
 
@@ -119,7 +107,6 @@ describe("mintObjectSessionId", () => {
     vi.spyOn(crypto, "getRandomValues").mockImplementation(((bytes: Uint8Array) => {
       calls += 1;
 
-      // A rejected draw, then sixteen zeros (an all-digit id, thrown away), then sixteen `a`s.
       if (calls === 1) bytes.fill(255);
       else bytes.fill(calls === 2 ? 0 : 10);
 
@@ -173,7 +160,7 @@ describe("parsePublicId", () => {
     expect(parsePublicId("007")).toBeUndefined();
     expect(parsePublicId("123456789012")).toBeUndefined();
     expect(parsePublicId("000000000000")).toBeUndefined();
-    // The 16-character form is never all digits either: such a string is a conversation id.
+                                                                                            
     expect(parsePublicId("1234567890123456")).toBeUndefined();
     expect(parsePublicId("0000000000000000")).toBeUndefined();
   });
@@ -196,20 +183,17 @@ describe("parsePublicId", () => {
     expect(parsePublicId("abc-12345678")).toBeUndefined();
     expect(parsePublicId("ABC123def456")).toBe("abc123def456");
 
-    // Only the two minted lengths are NanoIDs: nothing between them and nothing around them.
     for (const length of [1, 11, 13, 14, 15, 17, 18, 20, 24, 32, 36]) {
       expect(parsePublicId(letters(length))).toBeUndefined();
-      // One letter in a long run of digits is not enough to make one a NanoID either.
+                                                                                      
       expect(parsePublicId(`${letters(length - 1)}1`)).toBeUndefined();
     }
 
     expect(parsePublicId(letters(12))).toBe(letters(12));
     expect(parsePublicId(letters(16))).toBe(letters(16));
 
-    // Upper-case letters are not part of the alphabet until the id is folded.
     expect(parsePublicId(letters(16).toUpperCase())).toBe(letters(16));
 
-    // A legacy UUID that is not 8-4-4-4-12 hex.
     expect(parsePublicId("3f0c9a52-6b1e-4d7a-9c2f-8a1b2c3d4e5")).toBeUndefined();
     expect(parsePublicId(`{${UUID}}`)).toBeUndefined();
     expect(parsePublicId(`urn:uuid:${UUID}`)).toBeUndefined();
@@ -222,18 +206,16 @@ describe("isObjectSessionId", () => {
     expect(isObjectSessionId("abcdefghij123456")).toBe(true);
     expect(isObjectSessionId("abcdefghijklmnop")).toBe(true);
 
-    // A session in `owner`, a conversation id, a legacy UUID.
     expect(isObjectSessionId(mintPublicId())).toBe(false);
     expect(isObjectSessionId("1234567890123456")).toBe(false);
     expect(isObjectSessionId(UUID)).toBe(false);
 
-    // Nothing else is the shape, including the lengths either side.
     expect(isObjectSessionId("")).toBe(false);
     expect(isObjectSessionId(letters(15))).toBe(false);
     expect(isObjectSessionId(letters(17))).toBe(false);
     expect(isObjectSessionId(`session-${mintObjectSessionId()}`)).toBe(false);
     expect(isObjectSessionId("abcdefghij12345-")).toBe(false);
-    // The canonical form is lower case: a caller folds a URL's id first (canonicalSessionId).
+                                                                                              
     expect(isObjectSessionId("ABCDEFGHIJ123456")).toBe(false);
   });
 });

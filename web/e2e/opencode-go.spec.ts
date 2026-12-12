@@ -14,7 +14,6 @@ const github = {
 const KeyChange = Schema.Struct({ key: Schema.String });
 const goodKey = `oc_sk_${"g".repeat(40)}`;
 
-/** A Go model as the Worker's status describes it. */
 const goModel = (id: string, name: string, tier: number, output: number) => ({
   id: `opencode-go/${id}`,
   name,
@@ -35,7 +34,7 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   page,
 }) => {
   let connected = false;
-  // The account's list can't be read until Refresh models: DeepSeek alone until then.
+                                                                                      
   let listed = false;
   const saved: string[] = [];
   let deleted = 0;
@@ -78,7 +77,6 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
       const { key } = Schema.decodeUnknownSync(KeyChange)(route.request().postDataJSON());
       saved.push(key);
 
-      // The Worker checks the key with Go first: a wrong one comes back as an error.
       if (key !== goodKey)
         return route.fulfill({
           status: 400,
@@ -173,7 +171,6 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   await expect(page.getByLabel("OpenCode API key")).toHaveCount(0);
   expect(saved).toEqual(["oc_sk_wrong-key-for-this-test", goodKey]);
 
-  // Its limits join the usage list. Its model list couldn't be read: DeepSeek alone, and why.
   await expect(page.getByText("Monthly")).toBeVisible();
   const models = page.getByLabel("OpenCode Go models");
   await expect(models).toContainText(
@@ -188,7 +185,6 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   await expect(page.getByRole("option", { name: "Kimi K3.1 Pro" })).toHaveCount(0);
   await page.keyboard.press("Escape");
 
-  // Refresh models reads the account's own list, which replaces DeepSeek in the pickers.
   await models.getByRole("button", { name: "Refresh models" }).click();
   await expect(models).toContainText("Your models: Kimi K3.1 Pro, GLM-5.3");
   await expect(models).toContainText(

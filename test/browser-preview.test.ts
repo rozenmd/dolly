@@ -14,15 +14,15 @@ import { resolveAttachments } from "../src/images";
 
 class BrowserSocket extends EventTarget {
   commands: { id: number; method: string; params: CdpParams; sessionId?: string }[] = [];
-  /** CDP events dispatched after Page.navigate answers, as Chrome sends them while loading. */
+                                                                                               
   navigationEvents: { method: string; params: object }[] = [];
   fail?: string;
-  /** Runtime.evaluate results, in order; the last one repeats. */
+                                                                  
   evaluations: CdpResult[] = [{ result: { value: { ready: true } } }];
   navigation: CdpResult = {};
-  /** CDP command errors for Runtime.evaluate, used before evaluations. */
+                                                                          
   evaluateErrors: string[] = [];
-  /** Answers Runtime.evaluate by expression before evaluations, when it returns a result. */
+                                                                                             
   evaluate?: (expression: string) => CdpResult | undefined;
   accept = vi.fn();
   close = vi.fn();
@@ -162,7 +162,6 @@ it("reports a mouse for desktop screenshots, and nothing for a phone-width one",
   const [desktop] = pointer(socket.commands);
   expect(desktop?.params.source).toBe(DESKTOP_POINTER_SHIM);
 
-  // It runs before the page does, or a stylesheet would load with the touch answer.
   const shimAt = socket.commands.findIndex(
     (command) => command.method === "Page.addScriptToEvaluateOnNewDocument",
   );
@@ -178,7 +177,7 @@ it("reports a mouse for desktop screenshots, and nothing for a phone-width one",
     scale: 2,
     height: 844,
   });
-  // Browser Run already answers a phone the way a touch device does.
+                                                                     
   expect(pointer(phone.socket.commands)).toHaveLength(0);
 });
 
@@ -248,7 +247,7 @@ it("says when the page loaded but the waitFor selector never appeared", async ()
 });
 
 it("marks a missing or invalid selector as guidance, and a page that never loaded as a failure", async () => {
-  // Guidance becomes an { ok: false, code } reply the papercut log skips (guidance.ts).
+                                                                                        
   type Readiness = {
     ready: false;
     readyState: string;
@@ -393,7 +392,6 @@ it("retries when Chrome rejects the readiness check because the page navigated",
   );
 });
 
-/** Element lookups answer with state(selector); readiness and settling answer ready. */
 function elements(state: (selector: string, mode: string) => object) {
   return (expression: string) => {
     const lookup = /const selector = ("(?:[^"\\]|\\.)*");\s*const mode = "(\w+)"/.exec(expression);
@@ -482,7 +480,7 @@ it("runs click, type, press, waitFor and wait actions through CDP before a retin
       { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65 },
     ],
   ]);
-  // Every action precedes the capture.
+                                       
   const methods = socket.commands.map((command) => command.method);
   expect(methods.lastIndexOf("Input.dispatchKeyEvent")).toBeLessThan(
     methods.indexOf("Page.captureScreenshot"),
@@ -523,7 +521,6 @@ it("embeds action selectors in page scripts as data", () => {
   expect(expression).toContain(JSON.stringify('a"); alert(1); ("'));
 });
 
-/** What Chrome sends while a page loads: a paused worker and frame, and two shim reports. */
 const SOCKET_EVENTS = [
   {
     method: "Target.attachedToTarget",
@@ -557,7 +554,6 @@ it("routes the page's WebSockets: the shim runs before page and worker scripts, 
     { key: "key-1", hostname: "dolly-ingress.example.workers.dev" },
   );
 
-  // Guardrails cover WebSockets too, so the ingress host joins the workspace's hosts.
   expect(browser.acquire).toHaveBeenCalledWith(
     expect.objectContaining({
       guardrails: { allowedDomains: ["api.example.com", "dolly-ingress.example.workers.dev"] },
@@ -566,7 +562,6 @@ it("routes the page's WebSockets: the shim runs before page and worker scripts, 
   const shim = previewSocketShim("one.test", "key-1");
   const methods = socket.commands.map((command) => command.method);
 
-  // Installed for every new document before the page navigates, with auto-attach pausing workers.
   expect(methods.indexOf("Page.addScriptToEvaluateOnNewDocument")).toBeLessThan(
     methods.indexOf("Page.navigate"),
   );
@@ -582,7 +577,6 @@ it("routes the page's WebSockets: the shim runs before page and worker scripts, 
     )?.params,
   ).toEqual({ autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
 
-  // The worker gets the shim (and its own auto-attach) before it resumes; the frame just resumes.
   const worker = socket.commands
     .filter((command) => command.sessionId === "worker-1")
     .map((command) => command.method);
@@ -603,7 +597,6 @@ it("routes the page's WebSockets: the shim runs before page and worker scripts, 
       .map((command) => command.method),
   ).toEqual(["Runtime.runIfWaitingForDebugger"]);
 
-  // Only the shim's own reports are surfaced.
   const text = result.output.find((block) => block.type === "text");
   expect(JSON.parse(text?.text ?? "{}").webSocketErrors).toEqual([
     "Dolly preview: ws://one.test:5173/ cannot reach the dev server",

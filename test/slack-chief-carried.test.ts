@@ -23,7 +23,6 @@ import { mockFetch } from "./titles";
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
-/** A Slack event's or a tool call's fields. */
 type Fields = Record<string, Json>;
 
 const signingSecret = "0123456789abcdef0123456789abcdef";
@@ -64,7 +63,6 @@ async function sign(body: string, timestamp: number) {
   return `v0=${Array.from(new Uint8Array(signed), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/** Deliver one Slack event through the real ingress Worker and its signature check. */
 async function slack(event: Fields, envelope: Fields = {}) {
   const body = JSON.stringify({ type: "event_callback", team_id: "THOME", ...envelope, event });
   const timestamp = Math.floor(Date.now() / 1000);
@@ -108,7 +106,6 @@ const mention = (ts: string, text: string, extra: Fields = {}) =>
     ...extra,
   });
 
-/** A Claude Messages stream: text, or one tool call. */
 function claude(content: { text: string } | { tool: string; input: Fields }) {
   const block =
     "text" in content
@@ -162,10 +159,6 @@ type Reply = (body: string) => Response | Promise<Response>;
 
 type Posted = { method: string; body: Record<string, string> };
 
-/**
- * Fake Slack and Claude: the chief's model requests take `chief` in order, a worker's take
- * `worker`; either falls back to a plain answer.
- */
 function fake() {
   const posted: Posted[] = [];
   const chiefBodies: string[] = [];
@@ -197,7 +190,6 @@ function fake() {
 
       const previous = /"previous_message_id":"([^"]+)"/.exec(body)?.[1];
 
-      // A continued thread sends only the new messages: whose it is follows from its last id.
       const isWorker =
         body.includes("You are a worker session delegated") ||
         (previous !== undefined && workerIds.has(previous));
@@ -261,7 +253,6 @@ async function chiefRecord() {
   );
 }
 
-/** The chief's session snapshot, as the web app reads it. */
 async function chiefSnapshot() {
   const record = await chiefRecord();
   const response = await SELF.fetch(`https://worker/api/sessions/${record?.session}`, { headers });
@@ -269,10 +260,6 @@ async function chiefSnapshot() {
   return Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(await response.text());
 }
 
-/**
- * Wait until the chief's run has ended with `answer` in its transcript. Its background tasks, such
- * as a spawned worker still working, may run on: only the run and its answer are waited for.
- */
 async function chiefRunEnded(answer: string) {
   await expect
     .poll(
@@ -296,16 +283,9 @@ async function chiefRunEnded(answer: string) {
     .toBe(true);
 }
 
-/**
- * As `chiefRunEnded`, and then every task the run left in its background context has finished: the
- * run-end relay and the Slack reply it starts post after the run. A test asserting that nothing was
- * posted must not race the run it is about.
- */
 async function chiefAnswered(answer: string) {
   await chiefRunEnded(answer);
 
-  // The run-end relay and the reply it starts run after the run itself: wait until the chief's
-  // background context has no live task left, so a post that is still coming has happened.
   await expect
     .poll(
       () =>
@@ -318,14 +298,12 @@ async function chiefAnswered(answer: string) {
     .toBe(true);
 }
 
-/** The chief's Slack state, read from the live harness. */
 async function chiefThreads() {
   return runInDurableObject(env.AGENT.getByName("owner"), async () =>
     harnesses.at(-1)!.snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
   );
 }
 
-/** Send the chief a message in the web app, as the owner. */
 async function webPrompt(content: string) {
   const record = await chiefRecord();
 
@@ -338,7 +316,6 @@ async function webPrompt(content: string) {
   expect(response.status).toBeLessThan(300);
 }
 
-/** Move the clock `ms` past real time and fire the Agent's alarm. */
 async function advance(ms: number) {
   const now = realNow();
   vi.spyOn(Date, "now").mockImplementation(() => now + ms);
@@ -352,11 +329,9 @@ const gate = () => {
   return { open, opened };
 };
 
-/** Every id a spawn result names, in the order the request's transcript carries them. */
 const spawnedIds = (body: string) =>
   [...body.matchAll(/Spawned task `([^`]+)`/g)].flatMap((match) => match[1] ?? []);
 
-/** A thread whose run ended with nothing to say, still owed an answer and its :eyes:. */
 async function carry(channel: string, threadTs: string, ts = threadTs) {
   await runInDurableObject(env.AGENT.getByName("owner"), async () =>
     harnesses.at(-1)!.commit(async (tx) => {
@@ -378,15 +353,12 @@ it("never posts a web-chat answer to a carried thread", async () => {
   await dm("1600.1", "hello");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
 
-  // A run that ended without text leaves its thread owed an answer to the next run that
-  // answers a message in it, not to whatever run happens next.
   await carry("C0OLD", "1.1");
 
   chief.push(text("A private answer"));
   await webPrompt("a private question");
   await chiefAnswered("A private answer");
 
-  // A web turn answers no Slack message, so nothing goes to the thread and the carry stays owed.
   expect(posted.some((call) => call.body.channel === "C0OLD")).toBe(false);
   expect(replies()).toHaveLength(1);
   expect((await chiefThreads())?.carried["C0OLD:1.1"]).toMatchObject({
@@ -405,7 +377,6 @@ it("never posts a scheduled check-back's answer to a carried thread", async () =
   await mention("1700.1", "check the deploy in 5 minutes");
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
 
-  // Seeded after the Slack turn, so only the check-back's run can post to it.
   await carry("C0OLD", "1.1");
 
   await abortAllDurableObjects();
@@ -422,7 +393,6 @@ it("answers a message a web prompt cut short with one fixed line, and posts no p
   const first = gate();
   const second = gate();
 
-  // The first request is still thinking when a web prompt steers it short.
   chief.push(async () => {
     await first.opened;
 
@@ -439,8 +409,6 @@ it("answers a message a web prompt cut short with one fixed line, and posts no p
   await webPrompt("a private steer");
   first.open();
 
-  // Nothing was routed from the message, so nothing is coming: it gets one line of Dolly's own,
-  // and no carry is left to go quiet with its :eyes: still on.
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
   expect(replies()[0]?.body).toMatchObject({
     channel: "D0DM",
@@ -458,7 +426,6 @@ it("answers a message a web prompt cut short with one fixed line, and posts no p
     .toEqual(["1800.1"]);
   expect((await chiefThreads())?.carried).toEqual({});
 
-  // The web prompt's answer stays in the web app.
   second.open();
   await chiefAnswered("A private answer");
   expect(replies()).toHaveLength(1);
@@ -467,8 +434,6 @@ it("answers a message a web prompt cut short with one fixed line, and posts no p
 it("answers a message whose run ended with an empty model answer with the same one line", async () => {
   const { replies, chief, posted } = fake();
 
-  // No steer here: the model's own answer has no text and no tool call, so there is nothing to
-  // post and nothing was routed. The line stays neutral about why the turn ended that way.
   chief.push(text(""));
 
   await dm("1850.1", "status?");
@@ -495,7 +460,6 @@ it("carries the thread when the cut-short turn routed work, and the report answe
   const hold = gate();
   const report = gate();
 
-  // The turn hands work on, then a web prompt cuts its next response short.
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   chief.push(async () => {
     await hold.opened;
@@ -507,7 +471,6 @@ it("carries the thread when the cut-short turn routed work, and the report answe
 
   let parent = "";
 
-  // The worker reports once the chief has answered the web prompt.
   worker.push(async () => {
     await report.opened;
 
@@ -524,19 +487,15 @@ it("carries the thread when the cut-short turn routed work, and the report answe
   await webPrompt("a private steer");
   hold.open();
 
-  // Work was routed from the message, so its thread is owed that report, not a line saying the
-  // turn was cut short: the thread is carried, and keeps its :eyes:.
   await expect
     .poll(async () => (await chiefThreads())?.carried["D0DM:1900.1"]?.messages, {
       timeout: 15_000,
     })
     .toEqual(["1900.1"]);
 
-  // The web prompt's answer stays in the web app: no Slack message was in that run.
   await chiefRunEnded("A private answer");
   expect(replies()).toHaveLength(0);
 
-  // The report is the thread's one answer: it closes the carry and takes the :eyes: off with it.
   report.open();
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
   expect(replies()[0]?.body).toMatchObject({
@@ -555,7 +514,6 @@ it("carries the thread when the cut-short turn routed work, and the report answe
     )
     .toEqual(["1900.1"]);
 
-  // A later message in the thread gets its own answer, and only that.
   chief.push(text("One answer for the thread"));
   await dm("1900.2", "second question", { thread_ts: "1900.1" });
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
@@ -580,9 +538,6 @@ it("joins a message a silent run answered to the carry its thread already has", 
   const hold = gate();
   const report = gate();
 
-  // A thread's first message routes work and its run is cut short, so the thread waits for the
-  // report. A later message in it is then answered by a silent run that routes nothing: it must
-  // join that carry, not be told no answer is coming while the report is still on its way.
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   chief.push(async () => {
     await hold.opened;
@@ -617,7 +572,6 @@ it("joins a message a silent run answered to the carry its thread already has", 
     })
     .toEqual(["1970.1"]);
 
-  // The next message in the thread is answered by a run with nothing to post, and no work routed.
   await chiefRunEnded("A private answer");
   await dm("1970.2", "second question", { thread_ts: "1970.1" });
 
@@ -628,7 +582,6 @@ it("joins a message a silent run answered to the carry its thread already has", 
     .toEqual(["1970.1", "1970.2"]);
   expect(replies()).toHaveLength(0);
 
-  // The report is the thread's one answer, and takes both :eyes: off with it.
   report.open();
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
   expect(replies()[0]?.body).toMatchObject({
@@ -655,21 +608,19 @@ it("carries a thread one silent run answered two of its messages, since it route
   const cut = gate();
   const report = gate();
 
-  // A web prompt starts a run, held while two messages in one thread arrive: the next run answers
-  // both of them, and the routing it does is recorded against the newest of them only.
   chief.push(async () => {
     await hold.opened;
 
     return claude({ tool: "dolly", input: { action: "usage" } });
   });
-  // That run hands work on, then another input steers it short before it answers.
+                                                                                  
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   chief.push(async () => {
     await cut.opened;
 
     return claude({ tool: "dolly", input: { action: "usage" } });
   });
-  // The steer's own run answers in the web app, then the worker's report starts the last one.
+                                                                                              
   chief.push(text("A private answer"));
   chief.push(text("The worker found the cause."));
 
@@ -685,7 +636,6 @@ it("carries a thread one silent run answered two of its messages, since it route
   });
   worker.push(text("Reported."));
 
-  // Listing sessions creates the chief, as the web app does on first use.
   expect((await SELF.fetch("https://worker/api/sessions", { headers })).status).toBeLessThan(300);
 
   await webPrompt("start");
@@ -699,8 +649,6 @@ it("carries a thread one silent run answered two of its messages, since it route
   await webPrompt("a private steer");
   cut.open();
 
-  // Both messages of the thread are carried to the report the turn routed: neither gets the line
-  // saying no answer is coming, and both keep their :eyes:.
   await expect
     .poll(async () => (await chiefThreads())?.carried["D0DM:1950.1"]?.messages, {
       timeout: 15_000,
@@ -708,7 +656,6 @@ it("carries a thread one silent run answered two of its messages, since it route
     .toEqual(["1950.1", "1950.2"]);
   expect(replies()).toHaveLength(0);
 
-  // The report is the thread's one answer, and takes both :eyes: off with it.
   report.open();
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
   expect(replies()[0]?.body).toMatchObject({
@@ -732,10 +679,6 @@ it("carries a thread one silent run answered two of its messages, since it route
 it("carries a thread whose one turn routes its message twice, and answers it once", async () => {
   const { replies, chief, worker, chiefBodies, posted } = fake();
 
-  // One turn hands the same Slack message to one session twice (a spawn, then a message to it),
-  // and to a second session too. The second link to the first session is a no-op, so the message
-  // is queued for it once; the turn then ends with no text at all, so the thread is owed the
-  // report of the work it routed rather than Dolly's own line.
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   chief.push((body) =>
     claude({
@@ -771,8 +714,6 @@ it("carries a thread whose one turn routes its message twice, and answers it onc
 
   if (!x || !y) throw new Error("The chief's turn did not spawn two tasks");
 
-  // The duplicate routing left one link per session, and the silent turn is still judged to have
-  // routed work for its thread: it is carried, and nothing says no answer is coming.
   const link = {
     channel: "D0DM",
     threadTs: "1990.1",
@@ -794,8 +735,6 @@ it("carries a thread whose one turn routes its message twice, and answers it onc
       body: JSON.stringify({ content: "report the result", requestId: crypto.randomUUID() }),
     });
 
-  // The second session reports first: that report is the thread's one answer, and it uses up the
-  // message's link in the first session's queue too, wherever it waits there.
   expect((await ask(y)).status).toBeLessThan(300);
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
   expect(replies()[0]?.body).toMatchObject({
@@ -808,7 +747,6 @@ it("carries a thread whose one turn routes its message twice, and answers it onc
     .poll(async () => Object.values((await chiefThreads())?.origins ?? {}), { timeout: 5_000 })
     .toEqual([]);
 
-  // The first session's report has no link left to use, so the thread is not answered twice.
   expect((await ask(x)).status).toBeLessThan(300);
   await chiefAnswered("X found something too.");
   expect(replies()).toHaveLength(1);

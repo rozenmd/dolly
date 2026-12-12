@@ -88,7 +88,7 @@ test("loads server sessions while provider discovery waits and coalesces focus r
   const provider = Promise.withResolvers<void>();
   let lists = 0;
   await page.addInitScript(() => {
-    // Count at fetch dispatch, before a request reaches the fixture.
+                                                                     
     const original = window.fetch;
     window.fetch = (input, init) => {
       if (String(input).startsWith("/api/sessions?scope=")) {
@@ -151,7 +151,6 @@ const fresh = [newest, older];
 const heading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true });
 const retry = (page: Page) => page.getByRole("button", { name: "Retry now", exact: true });
 
-// Hold the successful response until assertions against the pending or failed UI are complete.
 async function holdList(page: Page, rows: typeof fresh, firstFailure?: number) {
   const gate = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
@@ -178,7 +177,6 @@ async function remember(page: Page, cache: typeof fresh, sessionId = older.id) {
   );
 }
 
-// Record even a placeholder that vanishes before the next CDP assertion.
 function recordEmptyStates() {
   new MutationObserver(() => {
     const early = document.querySelector(
@@ -208,8 +206,7 @@ for (const [width, height] of [
     });
 
     test("Retry now requests the list immediately", async ({ page }) => {
-      // Click on the first error render, before a remote CDP round trip could miss the backoff.
-      // Only a fetch dispatched by that click succeeds; a later timer cannot make the test pass.
+
       await page.addInitScript(() => {
         const observer = new MutationObserver(() => {
           const button = [...document.querySelectorAll("button")].find(
@@ -407,7 +404,6 @@ for (const [width, height] of [
         const url = dest === "Feed" ? /\/feed$/ : /\/settings\/account$/;
         await expect(page).toHaveURL(url);
 
-        // The router may publish the address before Settings has mounted.
         if (dest === "Settings") await expect(heading(page, "Account")).toBeVisible();
         list.release();
         await list.delivered;

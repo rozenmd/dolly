@@ -1,8 +1,4 @@
-/**
- * Browser tests over the Chrome DevTools Protocol, without Playwright. The browser can be a
- * container, Cloudflare Browser Run or a local Chrome; see setup.ts. The API mirrors the
- * subset of @playwright/test these suites use.
- */
+
 import { join } from "node:path";
 import {
   afterAll,
@@ -37,7 +33,6 @@ const slug = (name: string) =>
 const outputPath = (name: string) =>
   join(outputRoot, slug(vitestExpect.getState().currentTestName ?? "test"), name);
 
-// Registered on import, so the page exists before any test.beforeEach in a spec runs.
 beforeEach(async () => {
   const endpoint = process.env.BROWSER_WS_ENDPOINT;
   const baseURL = process.env.E2E_BASE_URL;
@@ -46,10 +41,9 @@ beforeEach(async () => {
 
   if (!connection || connection.closed)
     connection = await CdpConnection.connect(endpoint, process.env.BROWSER_CDP_TOKEN);
-  // Pages may load from a different origin than the server (see setup.ts); requests to it
-  // are served from the server.
+
   current = await Page.create(connection, process.env.E2E_PAGE_URL ?? baseURL, baseURL);
-  // The sidebar's change feed stays open and quiet unless a spec routes it itself.
+                                                                                   
   await current.routeWebSocket("**/api/events", () => {});
 });
 

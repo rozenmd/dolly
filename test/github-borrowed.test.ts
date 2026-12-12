@@ -1,7 +1,6 @@
 import { expect, it } from "vite-plus/test";
 import { BORROWED_GITHUB_TTL_MS, BorrowedGitHubState } from "../src/github-borrowed";
 
-/** A loader that answers a numbered snapshot and counts its calls. */
 function loader() {
   let calls = 0;
 
@@ -30,7 +29,6 @@ it("refetches a borrowed snapshot after its lifetime, and on refresh before it",
   expect(await borrowed.read()).toEqual({ "github:accounts": ["load-2"] });
   expect(loads.calls()).toBe(2);
 
-  // A policy read can ask for a fresh answer inside the window.
   const refreshed = await borrowed.refresh();
 
   expect(refreshed).toEqual({ "github:accounts": ["load-3"] });
@@ -83,8 +81,6 @@ it("does not cache a failed load or serve a stale copy after it", async () => {
 
   expect(await borrowed.read()).toEqual({ "github:accounts": ["example"] });
 
-  // Past the lifetime, a failing `owner` fails the read instead of serving the old copy, and the
-  // failure is not cached: the next read asks again.
   now += BORROWED_GITHUB_TTL_MS;
   fail = true;
 

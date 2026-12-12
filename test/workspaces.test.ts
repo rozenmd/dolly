@@ -20,7 +20,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     });
   });
-  // No model call in these tests should succeed; spawned children just fail their turn.
+                                                                                        
   vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
   );
@@ -42,7 +42,6 @@ async function list() {
   return response.json<SavedSession[]>();
 }
 
-/** The repository selection Pi holds for a session. */
 function selection(id: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const conversationId = await state.storage.get<ConversationId>(`session:${id}`);
@@ -66,7 +65,6 @@ it("starts each new session in a new workspace and lets later sessions join it",
   expect(a.workspaceId).toMatch(/^[0-9a-f-]{36}$/);
   expect(a.workspaceId).not.toBe(a.id);
 
-  // Joining inherits the workspace's repository, on a branch of its own.
   const second = await create({ workspaceId: a.workspaceId });
   expect(second.status).toBe(201);
   const b = await second.json<{ id: string; workspaceId: string }>();
@@ -78,7 +76,6 @@ it("starts each new session in a new workspace and lets later sessions join it",
     branch: `dolly/session-${joined.conversationId}`,
   });
 
-  // A session started on its own gets a workspace of its own.
   const other = await (await create({})).json<{ id: string; workspaceId: string }>();
   expect(other.workspaceId).not.toBe(a.workspaceId);
 
@@ -89,7 +86,6 @@ it("starts each new session in a new workspace and lets later sessions join it",
   expect(byId.get(other.id)?.workspaceId).toBe(other.workspaceId);
   expect(byId.get(a.id)?.createdAt).toEqual(expect.any(Number));
 
-  // Spawned sessions belong to their parent's workspace.
   const spawned = await SELF.fetch(`https://worker/api/sessions/${a.id}/children`, {
     method: "POST",
     headers,
@@ -101,7 +97,6 @@ it("starts each new session in a new workspace and lets later sessions join it",
   const listed = (await list()).find((session) => session.id === child.id);
   expect(listed).toMatchObject({ parentId: a.id, workspaceId: a.workspaceId });
 
-  // Spawned sessions do not name workspaces, and unknown workspaces are refused.
   for (const workspaceId of [child.id, "missing"]) {
     const refused = await create({ workspaceId });
     expect(refused.status).toBe(409);

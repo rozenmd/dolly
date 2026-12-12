@@ -20,7 +20,6 @@ import { useDropTarget } from "../lib/drop-target";
 import { ImagePreview } from "./image-preview";
 import type { PreviewImage } from "../lib/image-preview";
 
-/** Create the conversation only on submit; retries reuse both its ID and prompt receipt. */
 export function NewSessionComposer({
   initial,
   orchestrator: startAsOrchestrator = false,
@@ -31,9 +30,9 @@ export function NewSessionComposer({
   onCreated,
 }: {
   initial: ApiBody;
-  /** Open with the Orchestrator toggle on, as the sidebar's Orchestrators section does. */
+                                                                                           
   orchestrator?: boolean;
-  /** The workspace the session joins; without one it starts a new workspace. */
+                                                                                
   workspace?: { id: string; title: string } | undefined;
   onClose: () => void;
   onImport: () => void;
@@ -45,16 +44,15 @@ export function NewSessionComposer({
   const [ref, setRef] = useState(initial.workspace?.ref ?? "");
   const [model, setModel] = useState(initial.model ?? "");
   const [defaults, setDefaults] = useState<DefaultModel | null>(null);
-  // `null` follows the owner's defaults until a choice is made here.
+                                                                     
   const [chosenEffort, setEffort] = useState<string | null>(initial.thinkingLevel ?? null);
   const [chosenSpeed, setSpeed] = useState<Speed | null>(null);
   const [chosenFallback, setAutoFallback] = useState<boolean | null>(null);
-  // An orchestrator owns an area and delegates it (src/orchestrator.ts); it starts its own workspace.
+                                                                                                      
   const [orchestrator, setOrchestrator] = useState(startAsOrchestrator);
-  // The model an orchestrator's new workers run on; "" inherits its own model.
+                                                                               
   const [worker, setWorker] = useState<WorkerSettings>({});
 
-  // Shown and sent as the model accepts it: an unsupported level becomes High.
   const effort = normalizeEffort(
     model || defaults?.effective || "",
     chosenEffort ?? defaults?.thinkingLevel ?? DEFAULT_EFFORT,
@@ -73,7 +71,7 @@ export function NewSessionComposer({
   const [error, setError] = useState("");
   const [created, setCreated] = useState<SavedSession | null>(null);
   const requestId = useRef<string | null>(null);
-  /** The create's own idempotency key: one per composed request (create-key.ts). */
+                                                                                    
   const startKey = useRef<SessionStartKey | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -87,7 +85,6 @@ export function NewSessionComposer({
     pending || Boolean(created),
   );
 
-  // An open dialog takes window drops while its composer can take attachments.
   useDropTarget(
     !pending && !created && !input.reading && !attachmentsFull(attachments),
     field,
@@ -126,7 +123,6 @@ export function NewSessionComposer({
         else if (orchestrator) {
           body.orchestrator = true;
 
-          // Only what the owner chose: unset fields leave its workers as before.
           for (const [field, value] of Object.entries(worker))
             if (value !== undefined) Object.assign(body, { [field]: value });
         }
@@ -145,10 +141,6 @@ export function NewSessionComposer({
             body.workspace.networkHosts = initial.workspace.networkHosts;
         }
 
-        // One key per composed request, kept across a retry: a POST that has to be sent again (the
-        // browser lost the response) is the same session, never a second one, and a changed request
-        // mints a new key. A session the Worker hosts itself mints its own id and ignores it; one
-        // started in an object of its own claims on it (`create:<requestId>`).
         const keys = (startKey.current ??= new SessionStartKey());
 
         const result = Schema.decodeUnknownSync(Schema.fromJsonString(Session))(
@@ -167,7 +159,7 @@ export function NewSessionComposer({
           ...(body.orchestrator && { orchestrator: true }),
         };
         setCreated(session);
-        // Keep a recoverable link even if prompt admission fails or the dialog is closed.
+                                                                                          
         onSaved(session);
       }
 
@@ -205,8 +197,7 @@ export function NewSessionComposer({
         onSubmit={(event) => void submit(event)}
       >
         <fieldset
-          // Reading attachments must not disable the field the drop focuses afterwards; the
-          // Create button and submit already wait for the read.
+
           disabled={pending || Boolean(created)}
           className="new-session-fields"
         >
@@ -309,7 +300,7 @@ export function NewSessionComposer({
             onSpeed={setSpeed}
             ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
             onAutoFallback={setAutoFallback}
-            // A new orchestrator also chooses what its workers start on; only what is chosen is sent.
+                                                                                                      
             {...(orchestrator &&
               !workspace && {
                 workers: {
@@ -330,7 +321,7 @@ export function NewSessionComposer({
               })}
             onSetDefault={() =>
               void defaultModel({
-                // "Default" keeps following the saved default model.
+                                                                     
                 ...(model && { model }),
                 thinkingLevel: effort,
                 speed,

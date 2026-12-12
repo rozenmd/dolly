@@ -1,4 +1,4 @@
-/** Compact elapsed time: 45s, 2m, 3h, 4d. */
+                                             
 export function ago(at: number, now = Date.now()) {
   return duration(Math.max(0, now - at));
 }

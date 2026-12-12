@@ -38,11 +38,6 @@ function errorText(cause: unknown, fallback: string) {
   return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
-/**
- * One issue beside the list (or as the whole page on a phone): its thread, a status move and the
- * comment that move to `needs you` needs. Writes are optimistic and roll back to the exact thread
- * the panel showed before, so a failed request never leaves a status the server did not take.
- */
 export function IssueDetail({
   issueKey,
   live,
@@ -50,9 +45,9 @@ export function IssueDetail({
   onClose,
 }: {
   issueKey: string;
-  /** The tracker's live feed: reread this issue when its project changed. */
+                                                                             
   live?: IssueTracker["live"];
-  /** A write landed: the list and the sidebar count can refetch. */
+                                                                    
   onChanged: () => void;
   onClose: () => void;
 }) {
@@ -171,8 +166,6 @@ export function IssueDetail({
   useEffect(() => {
     if (liveSequence === 0) return;
 
-    // The first open is covered by the load already on its way; a later open has a gap to close.
-
     if (liveKind === "open" && !loaded.current) return;
 
     const target = parseIssueKey(issueKey);
@@ -225,7 +218,7 @@ export function IssueDetail({
       setComment("");
       onChanged();
     } catch (cause) {
-      // The exact issue before the optimistic move, keeping any comment that landed meanwhile.
+                                                                                               
       pendingStatus.current = undefined;
       setThread((held) => (held ? { ...held, issue: before.issue } : before));
       setStatusError(errorText(cause, "Could not move this issue."));

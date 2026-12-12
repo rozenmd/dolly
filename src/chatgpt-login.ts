@@ -19,33 +19,21 @@ import { observeUsage } from "./usage";
 
 type ResponsesStream = typeof streamSimple;
 
-/**
- * Sign in with ChatGPT for third-party agents ("token sharing"). Each sign-in registers a
- * user-owned OAuth client named Dolly, which the ChatGPT account lists under Connected App
- * Limits. The resulting token calls the public Responses API at api.openai.com/v1 and is billed
- * to the ChatGPT plan, within the per-app limit the owner sets there.
- */
 export const PROVIDER = "openai";
 export const AGENT_NAME = "Dolly";
 const AUTH = "https://auth.openai.com";
 const TOKEN_URL = `${AUTH}/api/accounts/oauth/token`;
 
-// Asking for this client ID makes OpenAI register a new client and return its ID on the callback.
 const REGISTRATION_CLIENT_ID = "dynamic_agent_client";
 export const RESOURCE = "https://api.openai.com/v1";
 const DIRECT_SCOPE = "chatgpt.tokens.use.direct";
 const SCOPE = `openid profile email offline_access resource.invoke ${DIRECT_SCOPE}`;
 
-/**
- * The loopback redirect other agents register. Dolly runs in a Worker, so nothing listens here:
- * the browser shows a failed page and the owner pastes its address back into Dolly.
- */
 export const REDIRECT_URI = "http://127.0.0.1:1455/auth/callback";
 const LOGIN_KEY = "login";
 const HOST_KEY = "chatgpt:host-id";
 const LOGIN_TTL_MS = 10 * 60 * 1000;
 
-// Refresh before the real expiry so no request starts with a token about to lapse.
 const EXPIRY_MARGIN_MS = 3 * 60 * 1000;
 
 const PendingLogin = Schema.Struct({
@@ -191,7 +179,7 @@ export class ChatGPTProtocol extends Context.Service<
     }),
   ).pipe(
     Layer.provide(FetchHttpClient.layer),
-    // A Reference's default is cached. Resolve the host fetch at call time instead.
+                                                                                    
     Layer.provide(
       Layer.succeed(FetchHttpClient.Fetch, (input, init) => globalThis.fetch(input, init)),
     ),
@@ -207,7 +195,6 @@ const base64url = (bytes: Uint8Array) =>
 
 const randomValue = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 
-/** Credential from a token response; a grant without token sharing cannot call the API. */
 export const toCredential = (tokens: Tokens, clientId: string, now: number) =>
   Effect.gen(function* () {
     const scopes = (tokens.scope ?? "").split(/\s+/).filter(Boolean);
@@ -247,7 +234,6 @@ const awaiting = (pending: PendingLogin): LoginStatus => ({
   expiresAt: pending.expiresAt,
 });
 
-/** OpenAI identifies each installation by a stable URI; keep one per Dolly owner. */
 const hostId = Effect.fn("ChatGPTLogin.hostId")(function* (storage: DurableObjectStorage) {
   const stored = yield* attempt("login.host", () => storage.get<string>(HOST_KEY));
 
@@ -330,7 +316,6 @@ export const loginStatus = Effect.gen(function* () {
   );
 });
 
-/** Parse the pasted redirect. Failures are owner-correctable, so they return a status, not an error. */
 function parseCallback(
   input: string,
   expectedState: string,
@@ -399,7 +384,7 @@ export const completeLogin = (input: typeof LoginCallback.Type) =>
                 toCredential(tokens, parsed.clientId, now),
               ),
             ),
-            // Token endpoint messages carry only status codes and scopes, never token values.
+                                                                                              
             Effect.map((credential) => ({ credential }) as const),
             Effect.catchIf(
               (error) => error.operation === "chatgpt.token",
@@ -408,13 +393,12 @@ export const completeLogin = (input: typeof LoginCallback.Type) =>
           );
 
         if ("error" in exchanged) {
-          // An authorization code works once; the owner must start a fresh sign-in.
+                                                                                    
           yield* attempt("login.delete", () => account.storage.delete(LOGIN_KEY));
 
           return { state: "error", error: `${exchanged.error}. Start again.` };
         }
 
-        // Do not interrupt between a rotating-token exchange and its local persistence.
         yield* account.put(PROVIDER, exchanged.credential);
         yield* attempt("login.delete", () => account.storage.delete(LOGIN_KEY));
 
@@ -423,13 +407,11 @@ export const completeLogin = (input: typeof LoginCallback.Type) =>
     );
   });
 
-/** The registration a stored credential carries alongside Pi's token fields. */
 const StoredGrant = Schema.Struct({
   clientId: Schema.NonEmptyString,
   scopes: Schema.optional(Schema.Array(Schema.String)),
 });
 
-/** Pi's refresh hook. Pi already holds the credential store's lock while this runs. */
 export const refreshCredential = (credential: OAuthCredential) =>
   Effect.gen(function* () {
     const protocol = yield* ChatGPTProtocol;
@@ -445,7 +427,7 @@ export const refreshCredential = (credential: OAuthCredential) =>
     const tokens = yield* protocol.refresh({ refresh: credential.refresh, clientId });
 
     return yield* toCredential(
-      // A refresh response may omit scope; the grant keeps the scopes it was issued with.
+                                                                                          
       { ...tokens, scope: tokens.scope ?? (scopes ?? []).join(" ") },
       clientId,
       yield* Clock.currentTimeMillis,
@@ -465,10 +447,6 @@ export const logout = Effect.gen(function* () {
   );
 });
 
-/**
- * Pi's OpenAI Responses adapter, authenticated by the ChatGPT connection. Eager HTTP adapter:
- * never load Pi's Node-only loopback-server login in the Worker.
- */
 export function chatgptProvider(
   onHeaders?: (headers: Record<string, string>) => void,
   wrapStream: (fn: ResponsesStream) => ResponsesStream = (fn) => fn,
@@ -494,8 +472,7 @@ export function chatgptProvider(
     baseUrl: RESOURCE,
     models: [
       ...Object.values(OPENAI_MODELS).filter((model) => openaiIds.includes(model.id)),
-      // Until Pi's catalog includes 6.2 and 6.3, inherit the previous generation's transport and
-      // capabilities. Prefer Pi's own definitions as soon as they become available.
+
       ...(
         [
           ["gpt-6.3-astra", "gpt-6-astra", "GPT-6.3 Astra"],
@@ -519,7 +496,7 @@ export function chatgptProvider(
         name: "OpenAI (ChatGPT subscription)",
         isSubscription: true,
         loginLabel: "Sign in with ChatGPT",
-        // Sign-in runs through Dolly's settings, never Pi's loopback-server flow.
+                                                                                  
         login: () => Promise.reject(new Error("Sign in with ChatGPT from Dolly's settings")),
         toAuth: async (credential) => ({ apiKey: credential.access }),
         refresh,

@@ -20,10 +20,6 @@ export const ScreenshotReference = Schema.String.check(
 
 const MAX_BASE64_LENGTH = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
 
-/**
- * A prompt's attachments together (screenshots and PDFs) as base64, plus text and JSON overhead,
- * only on the prompt route.
- */
 export const MAX_PROMPT_BYTES = 4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3) + 256 * 1024;
 
 export const PromptImage = Schema.Struct({
@@ -32,16 +28,14 @@ export const PromptImage = Schema.Struct({
     Schema.isMaxLength(MAX_BASE64_LENGTH),
     Schema.makeFilter((data) => decodeBase64(data, MAX_IMAGE_BYTES) !== undefined),
   ),
-  /** The file's name, for display. Older clients and older stored images omit it. */
+                                                                                     
   name: Schema.optional(Schema.String.check(Schema.isMaxLength(255))),
 });
 
 export type PromptImage = typeof PromptImage.Type;
 
-/** A stored image block: the transcript's reference plus the owner's file name, when known. */
 export type StoredImage = ImageContent & { name?: string };
 
-/** Content-addressed keys make retries immutable and deduplicate identical uploads. */
 export async function storeImages(bucket: R2Bucket, images: readonly PromptImage[]) {
   const blocks: StoredImage[] = [];
 
@@ -61,18 +55,9 @@ export async function storeImages(bucket: R2Bucket, images: readonly PromptImage
   return blocks;
 }
 
-/**
- * What one model request hydrates from R2, newest images first: every screenshot a session ever
- * took stays in its history as an `r2://` reference, and hydrating them all on every request grew
- * with the session until the base64 copies and the request body built from them reset the Durable
- * Object's isolate for exceeding its memory limit (128 MB), on every retry. The budget holds one
- * maximum-sized image; the count stays within the 20 images per request providers accept at full
- * resolution.
- */
 export const MAX_HYDRATED_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_HYDRATED_IMAGES = 20;
 
-/** Stands in, for one request, for an older image past the hydration budget. */
 export const omittedImage = (reference: string) =>
   `[Earlier image omitted from this request to keep it within the size limit: ${reference}]`;
 
@@ -85,26 +70,13 @@ const DEFAULT_BUDGET = {
   pages: MAX_DOCUMENT_PAGES,
 };
 
-/**
- * Request-only hydration: never write base64 back into Pi entries, submissions or task state.
- * The newest user prompt's own attachments are always included: prompt admission already bounds
- * them (`MAX_IMAGES` of `MAX_IMAGE_BYTES`, `MAX_DOCUMENT_PAGES` pages, `MAX_ATTACHMENT_BYTES` in
- * all), and the model must see what the owner just sent. They are debited from the budget first;
- * other attachments follow newest first within what is left, one at a time, and older ones become a
- * text note, which the history keeps.
- *
- * Images are hydrated here, within `MAX_HYDRATED_IMAGE_BYTES` and `MAX_HYDRATED_IMAGES`. PDFs stay
- * document blocks for `attachDocuments` to swap in once the provider payload exists (Pi messages
- * can't hold a PDF); they only spend the budget. Everything together stays within
- * `MAX_ATTACHMENT_BYTES` and `MAX_DOCUMENT_PAGES`, so the request fits the providers' limits.
- */
 export async function resolveAttachments(
   bucket: R2Bucket,
   messages: readonly Message[],
   budget: Partial<typeof DEFAULT_BUDGET> = {},
 ): Promise<Message[]> {
   let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...budget };
-  // Once one attachment is left out, every older one is too, so a request never skips back in time.
+                                                                                                    
   let full = false;
 
   const document = async (block: TextContent, required: boolean): Promise<Block> => {
@@ -114,7 +86,6 @@ export async function resolveAttachments(
 
     if (!required && full) return { type: "text", text: omittedDocument(attached.name) };
 
-    // The size only: attachDocuments reads the PDF once the provider payload is built.
     const head = await bucket.head(attached.reference.slice(5));
 
     if (!head) return { type: "text", text: missingDocument(attached.name) };
@@ -146,7 +117,7 @@ export async function resolveAttachments(
     }
 
     const key = block.data.slice(5);
-    // The size first, so an image past the budget is never read.
+                                                                 
     const head = await bucket.head(key);
 
     if (!head) throw new Error("Screenshot is missing from R2");
@@ -185,11 +156,9 @@ export async function resolveAttachments(
     for (let block = message.content.length - 1; block >= 0; block -= 1)
       content.unshift(await hydrate(message.content[block], required, message.role === "user"));
 
-    // Per role, so each keeps its own message type without an assertion.
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
   };
 
-  // The prompt's attachments are debited first, so later tool screenshots only get what is left.
   if (prompt >= 0) await resolve(prompt, true);
 
   for (let index = resolved.length - 1; index >= 0; index -= 1)

@@ -23,7 +23,6 @@ const matcher = (text: TextMatch, exact?: boolean): Matcher =>
 
 const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
 
-/** Playwright's matching: substrings ignore case unless exact; regular expressions test as written. */
 export function matches(value: string, match: Matcher) {
   const text = normalize(value);
 
@@ -33,7 +32,6 @@ export function matches(value: string, match: Matcher) {
   return match.exact ? text === expected : text.toLowerCase().includes(expected.toLowerCase());
 }
 
-/** In-page counterpart of matches(). */
 const pageMatches = `(value, match) => {
   const normalize = (text) => text.replace(/\\s+/g, " ").trim();
   const text = normalize(value);
@@ -46,12 +44,12 @@ const documentOrder = `(nodes) => [...new Set(nodes)].sort((a, b) =>
   a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)`;
 
 const IN_PAGE = {
-  // A selector starting with a combinator (e.g. "> summary") is relative to the scope, as in Playwright.
+                                                                                                         
   css: `function (selector, ...scopes) {
     const relative = /^\\s*[>+~]/.test(selector) ? ":scope " + selector : selector;
     return (${documentOrder})(scopes.flatMap((scope) => [...scope.querySelectorAll(relative)]));
   }`,
-  // The deepest elements whose text matches, as Playwright's getByText.
+                                                                        
   text: `function (match, ...scopes) {
     const matches = ${pageMatches};
     const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD"]);
@@ -81,7 +79,6 @@ const IN_PAGE = {
 
 export const VISIBLE = IN_PAGE.visible;
 
-/** Chrome's accessibility role names; it reports ARIA img as "image". */
 const chromeRoles = (role: string) => (role === "img" ? ["image", "img"] : [role]);
 
 type AXNode = {
@@ -92,10 +89,6 @@ type AXNode = {
   properties?: { name: string; value: { value?: unknown } }[];
 };
 
-/**
- * A lazily evaluated query, re-resolved on every action and assertion attempt. Roles and
- * accessible names come from Chrome's own accessibility tree rather than an approximation.
- */
 export class Locator {
   constructor(
     readonly page: Page,
@@ -153,7 +146,6 @@ export class Locator {
       .join(".");
   }
 
-  /** Resolve to element object IDs in one object group, released by the caller. */
   async resolve(group: string) {
     const session = this.page.session;
 
@@ -274,7 +266,6 @@ export class Locator {
     return atRoot ? [] : nodes;
   }
 
-  /** Retry attempt() against freshly resolved elements until it succeeds or the timeout passes. */
   async poll<T>(
     attempt: (elements: string[]) => Promise<Attempt<T>>,
     timeout: number,
@@ -308,7 +299,6 @@ export class Locator {
     }
   }
 
-  /** Act on exactly one element, auto-waiting for it to exist. */
   private single<T>(
     description: string,
     act: (objectId: string) => Promise<Attempt<T>>,
@@ -328,7 +318,6 @@ export class Locator {
     );
   }
 
-  /** @internal */
   async callOn<T>(objectId: string, declaration: string, args: Json[] = []): Promise<T> {
     const result = await this.page.session.send("Runtime.callFunctionOn", {
       functionDeclaration: declaration,
@@ -344,13 +333,11 @@ export class Locator {
         result.exceptionDetails.exception?.description ?? result.exceptionDetails.text,
       );
 
-    // returnByValue: the in-page function's JSON result, typed by its caller.
     const value: T = result.result.value;
 
     return value;
   }
 
-  /** Wait until the element is visible, stable, enabled and (optionally) the hit target, then return its centre. */
   private async actionPoint(
     objectId: string,
     requireHit: boolean,
@@ -425,7 +412,6 @@ export class Locator {
     });
   }
 
-  /** Replace the field's value with real input events, as typing would. */
   async fill(value: string) {
     await this.single("fill", async (id) => {
       const point = await this.actionPoint(id, false);
@@ -463,7 +449,6 @@ export class Locator {
     await this.page.keyboard.press(key);
   }
 
-  /** Build the files in the page, so a remote browser needs no access to local paths. */
   async setInputFiles(
     files:
       | { name: string; mimeType: string; buffer: Buffer }

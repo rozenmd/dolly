@@ -53,7 +53,7 @@ test("maps approved GitHub users and new teammates to Slack member IDs", async (
   await page.goto("/settings/slack", { waitUntil: "networkidle" });
 
   const teammates = page.getByRole("region", { name: "Teammates" });
-  // Everyone approved for /dolly commands is listed, with or without a Slack member ID.
+                                                                                        
   await expect(teammates.getByRole("listitem")).toHaveCount(2);
   await expect(teammates.getByText("Slack U012ABCDEF")).toBeVisible();
   await expect(teammates.getByText("No Slack member ID")).toBeVisible();
@@ -72,7 +72,6 @@ test("maps approved GitHub users and new teammates to Slack member IDs", async (
     ],
   });
 
-  // A teammate who cannot run /dolly commands can still be added for Slack.
   await teammates.getByRole("button", { name: "Add teammate" }).click();
   const add = page.getByRole("dialog", { name: "Add teammate" });
   await add.getByLabel("GitHub login").fill("@hubot");
@@ -87,7 +86,6 @@ test("maps approved GitHub users and new teammates to Slack member IDs", async (
     ],
   });
 
-  // Removing an approved user's Slack ID keeps them listed without one.
   await teammates.getByRole("button", { name: "Remove octocat from Slack" }).click();
   await expect(teammates.getByText("Slack U012ABCDEF")).toHaveCount(0);
   await expect(teammates.getByRole("listitem")).toHaveCount(3);

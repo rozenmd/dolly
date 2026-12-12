@@ -1,11 +1,4 @@
-/**
- * The bridge's HTTP server inside Dolly's Claude Code container. It listens on PORT for the
- * Worker's ClaudeBridge Durable Object, the only caller that can reach the container.
- *
- * Claude Code never holds the owner's token. It authenticates with a placeholder, and the Worker's
- * outbound handler for this container replaces it with the real token on requests to Anthropic and
- * refuses every other destination.
- */
+
 import { mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
@@ -14,35 +7,29 @@ import { createBridge, type ClaudeEnv } from "./bridge.ts";
 declare global {
   namespace NodeJS {
     interface ProcessReport {
-      /** Node 22.13+ and 23.3+: leave the network section out of reports. Missing from @types/node. */
+                                                                                                       
       excludeNetwork: boolean;
     }
   }
 }
 
-/** What Claude Code sends as its subscription token; the Worker swaps it for the real one. */
 export const PLACEHOLDER_TOKEN = "sk-ant-oat01-dolly-claude-code-bridge-placeholder-token";
 
-/** Claude Code's credential and traffic switches, the same for every process. */
 const CLAUDE_CODE_SWITCHES = {
   CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN,
-  // Only Anthropic's API is reachable: keep Claude Code off telemetry, error reporting, the
-  // auto-updater and claude.ai's MCP connectors.
+
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   DISABLE_AUTOUPDATER: "1",
   DISABLE_TELEMETRY: "1",
   DISABLE_ERROR_REPORTING: "1",
   ENABLE_CLAUDEAI_MCP_SERVERS: "false",
-  // Send every client tool with each request. Tool search would defer them behind a ToolSearch
-  // call the bridge can't run, and add a placeholder tool the client never declared.
+
   ENABLE_TOOL_SEARCH: "false",
 };
 
-/** Environment for every Claude Code process the bridge starts. */
 export function claudeEnv(source: NodeJS.ProcessEnv) {
   const env: ClaudeEnv = { ...CLAUDE_CODE_SWITCHES };
 
-  // The container's CA for intercepted HTTPS, and a test upstream.
   for (const name of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "ANTHROPIC_BASE_URL"]) {
     const value = source[name];
 
@@ -52,7 +39,6 @@ export function claudeEnv(source: NodeJS.ProcessEnv) {
   return env;
 }
 
-/** Adapt a Node request to a fetch Request whose signal aborts when the client disconnects. */
 function toRequest(incoming: IncomingMessage, outgoing: ServerResponse) {
   const controller = new AbortController();
 
@@ -82,7 +68,7 @@ function toRequest(incoming: IncomingMessage, outgoing: ServerResponse) {
 
 async function respond(response: Response, outgoing: ServerResponse) {
   outgoing.writeHead(response.status, Object.fromEntries(response.headers));
-  // A streamed reply opens at once, before Claude Code has written anything.
+                                                                             
   outgoing.flushHeaders();
 
   if (!response.body) {
@@ -105,8 +91,7 @@ async function respond(response: Response, outgoing: ServerResponse) {
 }
 
 export function startServer(port: number, source: NodeJS.ProcessEnv) {
-  // The SDK reads a process report to pick its platform binary for every query. With open sockets
-  // the report's network section resolves each one and stalls a request for about 30 seconds.
+
   process.report.excludeNetwork = true;
 
   const cwd = source.BRIDGE_CWD ?? `${source.HOME ?? "/tmp"}/bridge-cwd`;
@@ -130,7 +115,6 @@ export function startServer(port: number, source: NodeJS.ProcessEnv) {
 
   server.on("close", () => bridge.close());
 
-  // Claude Code turns can run for many minutes.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
   server.listen(port, "0.0.0.0");

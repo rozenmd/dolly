@@ -1,32 +1,24 @@
 import { REVIEW_INSTRUCTIONS } from "../../../src/review-instructions";
 
-/**
- * Starting points for Settings > Automations, after OpenSession's automation templates. Picking
- * one fills the new-automation form; every field stays editable before saving. Prompts are
- * self-contained, because each run is a fresh session that remembers nothing of earlier runs.
- * Adding a recipe is data only. A recipe may only rely on what a run can actually reach: its
- * checkout (git history included), package registries, and the MCP servers it lists. The GitHub
- * tool can't list open pull requests, issues or CI runs, so no recipe may need those lists.
- */
 export type AutomationRecipe = {
   id: string;
   name: string;
-  /** One line for the picker. */
+                                 
   description: string;
-  /** Five-field cron, read in the owner's time zone. */
+                                                        
   schedule?: string;
-  /** Runs for each pull request instead of on a schedule (src/automations.ts). */
+                                                                                  
   event?: "pull_request";
-  /** Runs only read and report; needs a repository (an event's pipeline picks its own). */
+                                                                                           
   readOnly: boolean;
-  /** MCP servers the prompt uses, ticked only when connected. */
+                                                                 
   mcpServers: readonly string[];
   prompt: string;
 };
 
 export const AUTOMATION_RECIPES: readonly AutomationRecipe[] = [
   {
-    // After OpenSession's `github-pr-review` recipe, the one most workflows hang off.
+                                                                                      
     id: "pull-request-review",
     name: "Review pull requests",
     description: "Reviews each pull request when it opens and on every push, with inline comments.",

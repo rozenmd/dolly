@@ -15,16 +15,6 @@ import type { WorkspaceRequest } from "./workspace";
 function makeAgentApi(env: Env) {
   const agent = env.AGENT.getByName("owner");
 
-  // Only what a session object can serve from its own storage is routed to the object that serves
-  // that session (session-home.ts): its transcript, history, prompts, a new message and abort; the
-  // sidebar choices it owns (archive, "keep in sidebar", pin, seen, a title, its model settings),
-  // which it writes to its own metadata and pushes back as fresh facts; its child registry, which is
-  // the parent's own document; its sidebar row; and the queue and its order, the scheduler, the CI
-  // wait and the workspace. The reads retry once on the home when a stale cached "no homes" made
-  // `owner` answer not-found. A message, an abort, those setters and every queue, schedule, wait,
-  // workspace and child change are writes: they must reach the object that hosts the session, so
-  // they never trust the per-session "no home". Nothing per-session is left on `owner` for a homed
-  // session to be refused from: `index.ts`'s `refusedRoutes` and `factsRoutes` are both empty.
   return {
     startLogin: rpc("agent.login.start", async () => await agent.startLogin()),
     loginStatus: rpc("agent.login.status", async () => await agent.loginStatus()),
@@ -35,10 +25,7 @@ function makeAgentApi(env: Env) {
     createSession: Effect.fn("AgentApi.createSession")((input: typeof NewSession.Type) =>
       rpc("agent.session.create", async () => await agent.createSession(input)),
     ),
-    // The sidebar's per-session choices (archive, "keep in sidebar", pin, seen) and a rename are
-    // the session's own metadata: the object that hosts it writes them and pushes fresh facts, so a
-    // homed session's choice is applied where its row is built, never in a second copy here. Each is
-    // a setter, so a retry after a stale "no homes" is safe (session-home.ts `routedWrite`).
+
     updateSession: Effect.fn("AgentApi.updateSession")(
       (id: string, input: typeof SessionUpdate.Type) =>
         rpc(
@@ -59,10 +46,7 @@ function makeAgentApi(env: Env) {
           async () => await routedWrite(env, id, (agent) => agent.configureSession(id, settings)),
         ),
     ),
-    // The child registry is the parent's own document: it lives in the object that hosts the
-    // parent, so a session with a home answers these from its own object instead of `owner` (which
-    // would describe a different, colliding local conversation). A spawn and a follow-up are
-    // writes: they must reach the object that hosts the parent, never a cached "no homes".
+
     children: Effect.fn("AgentApi.children")((id: string) =>
       rpc("agent.children", async () => await routedRead(env, id, (agent) => agent.children(id))),
     ),
@@ -93,10 +77,7 @@ function makeAgentApi(env: Env) {
       ),
     ),
     sessionRow: Effect.fn("AgentApi.sessionRow")((id: string) =>
-      // Served where the session lives: an object that hosts a session answers its own row
-      // (`sessionRow` in agent.ts builds it as `owner` builds a pushed one), and `owner` keeps
-      // answering for every session it hosts, exactly as before. The read retries once on the home
-      // when a stale cached "no homes" made `owner` answer not-found (`routedRead`).
+
       rpc(
         "agent.session.row",
         async () => await routedRead(env, id, (agent) => agent.sessionRow(id)),

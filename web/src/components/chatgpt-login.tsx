@@ -4,11 +4,6 @@ import { chatgptLogin, completeChatGPTLogin, type ChatGPTStatus } from "../lib/a
 import { duration } from "../lib/time";
 import { Input } from "./ui";
 
-/**
- * Sign in with ChatGPT. Approving registers Dolly as a connected app on the ChatGPT account.
- * ChatGPT then redirects to a local address that does not load, because Dolly runs in the
- * cloud; the owner pastes that address here to finish. Reopening resumes a pending attempt.
- */
 export function ChatGPTLogin({
   onConnected,
   onCancel,
@@ -21,7 +16,7 @@ export function ChatGPTLogin({
   const [pending, setPending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [callbackUrl, setCallbackUrl] = useState("");
-  // Set synchronously on Cancel so a response already in flight cannot report a sign-in.
+                                                                                         
   const cancelled = useRef(false);
   const connected = useRef(onConnected);
   connected.current = onConnected;
@@ -58,7 +53,7 @@ export function ChatGPTLogin({
     } catch (cause) {
       if (cancelled.current) return;
       setError(cause instanceof Error ? cause.message : "Could not finish ChatGPT sign-in.");
-      // A rejected code ends the attempt on the Worker; reflect whether it is still pending.
+                                                                                             
       chatgptLogin().then(
         (next) => !cancelled.current && setStatus(next),
         () => {},
@@ -75,7 +70,7 @@ export function ChatGPTLogin({
     try {
       await chatgptLogin("DELETE");
     } catch {
-      // The pending attempt expires on its own; closing the dialog is what matters here.
+                                                                                         
     } finally {
       setCancelling(false);
       onCancel();

@@ -16,13 +16,11 @@ beforeEach(async () => {
 
 afterEach(() => vi.restoreAllMocks());
 
-/** A conversation with one prompt, as history discovery sees it. */
 async function seed(parent?: ConversationId) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const conversation = await agent["harness"].commit(async (tx) => {
       if (parent === undefined) return tx.createConversation({ ownership: { kind: "ownerless" } });
 
-      // Owned through an anchor task, as spawn_task creates its workers.
       const anchor = await tx.createTask(Anchor, null, {
         ownership: { kind: "conversation" },
         conversationId: parent,
@@ -57,7 +55,6 @@ it("fills a second scope without publishing a list change", async () => {
     await agent.updateSession(archived.id, { archived: true });
   });
 
-  // Let the full build finish the one-time index/backfill migrations, then verify scope fills.
   await list("all");
 
   const active = await list("active");
@@ -108,7 +105,6 @@ it("splits the list into active, archived and review scopes with counts", async 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent.updateSession(archived.id, { archived: true });
 
-    // As github-inbox.ts admits an automatic review.
     await agent["harness"].commit(async (tx) => {
       (await tx.doc(ConversationWorkspace, review.cid)).config = workspaceConfig(
         { repository: "octo/app", ref: "refs/pull/7/head" },
@@ -145,7 +141,7 @@ it("splits the list into active, archived and review scopes with counts", async 
   const counts = JSON.parse(active.headers.get("X-Dolly-Counts")!);
 
   expect(counts).toEqual({ active: 1, archived: 1, reviews: 1, all: 3 });
-  // Every scope has its own ETag: a valid active token cannot 304 a different body.
+                                                                                    
   expect(active.headers.get("ETag")).toMatch(/:active"$/);
   expect(archivedPage.headers.get("ETag")).toMatch(/:archived"$/);
 
@@ -179,7 +175,6 @@ it("partitions a mixed list exactly into active, archived and reviews", async ()
       );
       threads["review:octo/app#11@abcdef1"] = { id: archivedReview.cid, events: {} };
 
-      // A session that was ordinary work, then became an automatic review after creation.
       (await tx.doc(ConversationWorkspace, laterReview.cid)).config = workspaceConfig(
         { repository: "octo/app", ref: "refs/pull/12/head" },
         String(laterReview.cid),
@@ -256,7 +251,6 @@ it("keeps a scoped grandchild under its workspace when its parent is archived", 
   });
   expect(byId.has(middle.id)).toBe(false);
 
-  // The full list still has the real parent, so it needs no sidebar shortcut.
   const all = await SELF.fetch("https://worker/api/sessions", { headers });
   const allRows = await all.json<{ id: string; parentId?: string; sidebarParentId?: string }[]>();
   const grandchildAll = allRows.find((row) => row.id === grandchild.id);
@@ -271,7 +265,7 @@ it("does not let a 304 carry stale scope counts", async () => {
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     await state.storage.put(`session-meta:${archived.cid}`, { archived: true });
-    // Keep the active row's cache warm with a build the app has seen.
+                                                                      
     await agent.sessions();
   });
 
@@ -279,8 +273,6 @@ it("does not let a 304 carry stale scope counts", async () => {
   const etag = first.headers.get("ETag")!;
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-  // The archived row becomes a review: active's body is unchanged (both are excluded), but the
-  // counts move. A writer that forgot sessionsChanged must not let the cached counts 304.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       (await tx.doc(GitHubThreads)).threads["review:octo/app#9@abcdef1"] = {

@@ -3,7 +3,6 @@ import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { EntryId, EntryRecord } from "@earendil-works/pi-durable";
 import { unanswered } from "../src/automation-tool";
 
-/** A transcript, oldest first, as `unanswered` pages it (newest first, one page). */
 function transcript(...entries: [kind: string, message: Message][]) {
   const records: EntryRecord[] = entries.map(([kind, message], index) => ({
     // SAFETY: entry IDs are opaque to unanswered(), which only collects them; the fixture's
@@ -41,8 +40,7 @@ function assistant(text: string, stopReason: AssistantMessage["stopReason"]): Me
 }
 
 it("keeps a handoff unanswered when its reply was stopped mid-stream", async () => {
-  // The handoff (1) started a reply the owner stopped after text streamed (2); the owner then
-  // asks for something else (3). The handoff is still what the model may act on.
+
   expect(
     await transcript(
       ["pi.user", user("[Review handoff] Add a nightly automation.")],
@@ -51,7 +49,6 @@ it("keeps a handoff unanswered when its reply was stopped mid-stream", async () 
     ),
   ).toEqual([3, 1]);
 
-  // A finished answer closes it: only the owner's later message is unanswered.
   expect(
     await transcript(
       ["pi.user", user("[Review handoff] Add a nightly automation.")],
@@ -62,8 +59,7 @@ it("keeps a handoff unanswered when its reply was stopped mid-stream", async () 
 });
 
 it("doesn't count a compaction summary as an input", async () => {
-  // Compaction ran after the owner's message, before the reply: its user-role summary was
-  // submitted by no one, and the owner's message is still the only input.
+
   expect(
     await transcript(
       ["pi.user", user("Earlier request")],
@@ -73,7 +69,6 @@ it("doesn't count a compaction summary as an input", async () => {
     ),
   ).toEqual([3]);
 
-  // An application's own input kinds still count, so an unknown input fails closed.
   expect(
     await transcript(
       ["pi.assistant", assistant("Earlier answer", "stop")],

@@ -1,61 +1,28 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./env";
 
-/**
- * Preview WebSockets.
- *
- * Browser Run routes a preview page's requests into the sandbox with `outboundByHost`, which
- * carries HTTP only: a page's `ws://` upgrade to its own origin never reaches the Worker, and CDP
- * cannot intercept or redirect a WebSocket handshake either (the Fetch domain never pauses one).
- * So the preview injects {@link previewSocketShim} into the page and its dedicated workers. For a
- * WebSocket aimed at the preview's own origin it asks the preview origin, over HTTP and so
- * through `outboundByHost` with the page's own cookies, for a single-use ticket, then opens a real
- * browser WebSocket to the public ingress Worker with that ticket. Ingress hands the upgrade to
- * {@link PreviewSocketIngress}, which redeems the ticket in the Sandbox Durable Object; only a live
- * preview's ticket, used once within {@link PREVIEW_TICKET_MS}, reaches that preview's port.
- */
-
-/** The ingress Worker's path for preview WebSockets; the ticket is its `ticket` query parameter. */
 export const PREVIEW_SOCKET_PATH = "/preview/socket";
 
-/** Carries a ticket from ingress to the Sandbox, with the query (which logs may keep) removed. */
 export const PREVIEW_TICKET_HEADER = "X-Dolly-Preview-Ticket";
 
-/** How long a ticket waits to be used; the shim uses it at once. */
 export const PREVIEW_TICKET_MS = 30_000;
 
-/** Most unused tickets a preview holds; the oldest is dropped beyond it. */
 export const MAX_PREVIEW_TICKETS = 64;
 
-/** The page function the shim calls to report a WebSocket it could not route. */
 export const PREVIEW_SOCKET_ERROR_BINDING = "__dollyPreviewSocketError";
 
-/** Most WebSocket problems a screenshot reports. */
 export const MAX_PREVIEW_SOCKET_ERRORS = 5;
 
-/**
- * The query parameter that marks the shim's ticket request. The shim asks at the socket's own
- * path, so the browser sends exactly the cookies it would send with the WebSocket (a cookie
- * scoped to Path=/settings goes with /settings/events); the value is a per-screenshot key.
- */
 export const PREVIEW_TICKET_PARAM = "__dolly_preview_socket";
 
-/**
- * The query (on `/`) that marks the shim's question after a routed WebSocket failed before it
- * opened: did the dev server refuse it? Its body is the ticket; the value is the screenshot's key.
- */
 export const PREVIEW_FAILURE_PARAM = "__dolly_preview_socket_failure";
 
-/** The longest path and query a page may ask a ticket for. */
 export const MAX_PREVIEW_SOCKET_PATH = 4096;
 
-/** A Sandbox Durable Object id, then the ticket's secret. */
 const TICKET = /^([0-9a-f]{64})\.([A-Za-z0-9_-]{43})$/;
 
-/** Headers never taken from the public: the application's credentials and Dolly's capabilities. */
 const PRIVATE_HEADERS = /^(authorization|cookie|cf-access-.*|x-dolly-.*)$/i;
 
-/** Where a preview page's WebSockets connect: the ingress Worker named by the GitHub ingress URL. */
 export function previewSocketOrigin(ingress: string | undefined) {
   if (ingress === undefined) return;
   let url: URL;
@@ -74,7 +41,6 @@ export function previewSocketOrigin(ingress: string | undefined) {
   };
 }
 
-/** A new ticket's secret: 32 random bytes, base64url without padding. */
 export function ticketSecret() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
 
@@ -84,7 +50,6 @@ export function ticketSecret() {
     .replace(/=+$/, "");
 }
 
-/** The path and query a page asked a ticket for, or undefined when it is not a plain path. */
 export function ticketPath(body: string) {
   if (body.length > MAX_PREVIEW_SOCKET_PATH || !body.startsWith("/") || body.startsWith("//"))
     return;
@@ -94,10 +59,6 @@ export function ticketPath(body: string) {
   return new URL(body, "http://preview.test").origin === "http://preview.test" ? body : undefined;
 }
 
-/**
- * The socket's path and query when url is the shim's ticket request for this screenshot's key
- * (the marker appended last), or undefined for any other request.
- */
 export function ticketRequestPath(url: URL, key: string) {
   const marker = `${PREVIEW_TICKET_PARAM}=${key}`;
 
@@ -106,26 +67,16 @@ export function ticketRequestPath(url: URL, key: string) {
       return url.pathname + url.search.slice(0, -(separator + marker).length);
 }
 
-/** Whether url is the shim's question about a failed WebSocket, for this screenshot's key. */
 export function isFailureRequest(url: URL, key: string) {
   return url.pathname === "/" && url.search === `?${PREVIEW_FAILURE_PARAM}=${key}`;
 }
 
-/** Split `<sandbox id>.<secret>` from the public URL; anything else is refused. */
 export function parseTicket(value: string | null) {
   const match = value === null ? null : TICKET.exec(value);
 
   return match ? { sandbox: match[1], secret: match[2] } : undefined;
 }
 
-/**
- * Runs in the page (and each dedicated worker) before any of its own scripts: wrap WebSocket so
- * one aimed at the preview origin gets a ticket and opens a real WebSocket to `wss://ingress`.
- * The object returned is the browser's own WebSocket, so events, binary data, subprotocols and
- * close codes behave natively; only its url reports the address the page asked for. A URL the
- * sandbox cannot serve (another port, wss: on the preview host) or a refused ticket is reported
- * through the console and the error binding, then left to the browser, which fails it as before.
- */
 export function previewSocketShim(hostname: string, key: string) {
   return `(() => {
   const scope = globalThis;
@@ -201,11 +152,6 @@ export function previewSocketShim(hostname: string, key: string) {
 })();`;
 }
 
-/**
- * The public end of a preview WebSocket, bound only to the ingress Worker. It takes nothing from
- * the request but its WebSocket headers and the ticket: never cookies (a preview's come from its
- * ticket) or a capability header, so the public can only reach a live preview's own port.
- */
 export class PreviewSocketIngress extends WorkerEntrypoint<Env> {
   override async fetch(request: Request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
@@ -216,7 +162,7 @@ export class PreviewSocketIngress extends WorkerEntrypoint<Env> {
     let id: DurableObjectId;
 
     try {
-      // Only ids this namespace issued parse, so a forged id wakes no Durable Object.
+                                                                                      
       id = this.env.SANDBOX.idFromString(ticket.sandbox);
     } catch {
       return new Response("Not found", { status: 404 });

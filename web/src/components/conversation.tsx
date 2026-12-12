@@ -69,7 +69,6 @@ import { spawnedThreadId } from "../lib/session-threads";
 import { ThreadCards, type ThreadSession } from "./threads";
 import type { Sending } from "../lib/pending-sends";
 
-/** How long the first Escape of a run stays armed waiting for the second. */
 const ESC_STOP_WINDOW_MS = 1500;
 
 type ThreadLookup = {
@@ -77,12 +76,6 @@ type ThreadLookup = {
   onOpenThread?: (id: string) => void;
 };
 
-/**
- * Every link in a transcript message, markdown or autolinked by GFM, opens in a new tab,
- * same-origin session links included, so following one never navigates the chat away.
- * Fragment-only links (GFM footnote references and backlinks) stay in the current document:
- * their target is on this page, which a new tab would not show (a thread preview lives in state).
- */
 const proseComponents: Components = {
   a: ({ node: _node, ...props }) =>
     props.href?.startsWith("#") ? (
@@ -102,19 +95,17 @@ function Prose({ text }: { text: string }) {
   );
 }
 
-/** Transcript entries older than those shown, loaded as the reader scrolls back. */
 export type OlderHistory = {
-  /** The entry just before the oldest one shown; absent once the conversation's start is shown. */
+                                                                                                   
   before?: number;
   loading: boolean;
   error: string;
-  /** Loads the next page back, or every page back to `until` (an entry ID) when given. */
+                                                                                          
   load: (until?: number) => void;
-  /** Rail marks for the prompts not loaded yet, oldest first, when the server has indexed them. */
+                                                                                                   
   index?: readonly RailMark[];
 };
 
-/** How close to the top, in pixels, scrolling back starts loading earlier messages. */
 const OLDER_MARGIN = 600;
 
 export function Conversation({
@@ -133,13 +124,13 @@ export function Conversation({
   sessionId: string;
   loading: boolean;
   older?: OlderHistory;
-  /** Messages sent into the running turn that its next step boundary hasn't delivered yet. */
+                                                                                              
   steering?: readonly QueuedMessage[];
-  /** Prompts just sent, shown until the conversation has them: quiet, and never a second copy. */
+                                                                                                  
   sending?: readonly Sending[];
-  /** Stop the running turn and send this steer now, rather than after the current step. */
+                                                                                           
   onInterrupt?: (id: number) => void;
-  /** An interrupt or another queue change is in flight. */
+                                                           
   interrupting?: boolean;
 } & ThreadLookup) {
   const scroll = useRef<HTMLDivElement>(null);
@@ -147,7 +138,7 @@ export function Conversation({
   const pinned = useRef(true);
   const reader = useRef(readerInput());
   const lastTop = useRef(0);
-  // Scroll height before earlier messages are prepended, to keep the reader's place once they arrive.
+                                                                                                      
   const anchor = useRef<{ before: number; height: number }>(undefined);
   const load = useRef(older?.load);
   const before = older?.before;
@@ -168,7 +159,6 @@ export function Conversation({
     [index, turns, before],
   );
 
-  /** A rail mark whose turn isn't loaded yet: earlier messages load until it is, then the rail jumps there. */
   const [seeking, setSeeking] = useState<string>();
 
   const running = turns.some((turn) => turn.running);
@@ -190,14 +180,13 @@ export function Conversation({
     setSeeking(undefined);
   }, [sessionId]);
 
-  // Fetch back to the turn the rail is reaching for, one request at a time; a failure waits for Retry.
   useEffect(() => {
     if (seeking === undefined) return;
 
     const entry = markEntry(seeking);
 
     if (entry === undefined || before === undefined || entry > before) {
-      // Loaded (the rail has jumped), or nothing more to load.
+                                                               
       setSeeking(undefined);
 
       return;
@@ -216,22 +205,19 @@ export function Conversation({
     if (pinned.current) {
       if (!selecting(element)) element.scrollTop = element.scrollHeight;
     } else if (anchor.current && anchor.current.before !== before) {
-      // Earlier messages went in above the reader: move down by what they added.
+                                                                                 
       element.scrollTop += element.scrollHeight - anchor.current.height;
       anchor.current = undefined;
     } else if (anchor.current) {
-      // Live updates append below the reader without moving them; measure from here.
+                                                                                     
       anchor.current.height = element.scrollHeight;
     }
   }, [turns, before, steering.length]);
 
-  // Load earlier messages once the top of the conversation comes near, and again after each page while it
-  // stays near (a short page, or a tall window).
   useEffect(() => {
     const root = scroll.current;
     const target = top.current;
 
-    // After a failure, only the Retry button asks again.
     if (before === undefined || olderLoading || olderError || !root || !target) return;
 
     const observer = new IntersectionObserver(
@@ -257,27 +243,22 @@ export function Conversation({
 
           lastTop.current = element.scrollTop;
 
-          // Leaving the bottom, by any means, stops following. Only the reader scrolling down to it starts
-          // again: when content below shrinks the browser moves the view up to the new bottom itself, and
-          // that must not re-pin them, even moments after they turned the wheel.
           if (!atBottom(element)) pinned.current = false;
           else if (movedDown && reader.current.scrolling()) pinned.current = true;
         }}
-        // Scrolling up stops following at once, from the input itself: a live update can land before the
-        // browser delivers the scroll event, and would snap the reader straight back down. Input that
-        // scrolls a tool result's own output instead leaves the conversation where it is.
+
         onWheel={(event) => {
           reader.current.mark();
 
           if (event.deltaY < 0) {
             if (!innerScroller(event.target, event.currentTarget)) pinned.current = false;
           }
-          // Already at the bottom, scrolling down moves nothing and fires no scroll event.
+                                                                                           
           else if (event.deltaY > 0 && atBottom(event.currentTarget)) pinned.current = true;
         }}
         onTouchStart={(event) => reader.current.touch(event.touches[0]?.clientY)}
         onTouchMove={(event) => {
-          // A finger moving down the screen drags the conversation toward earlier messages.
+                                                                                            
           if (
             reader.current.touch(event.touches[0]?.clientY) > 0 &&
             !innerScroller(event.target, event.currentTarget)
@@ -374,7 +355,6 @@ export function Conversation({
 
 type PromptImage = { src: string; name: string };
 
-/** The browser knows a local attachment's size before its authenticated transcript URL loads. */
 function PromptImageButton({ image }: { image: PromptImage }) {
   const size = localImageSize(image.src);
 
@@ -406,7 +386,6 @@ function PromptImageButton({ image }: { image: PromptImage }) {
   );
 }
 
-/** Explicit pairs, rather than flex wrapping: even three small portraits need a second row. */
 function PromptImages({ images }: { images: readonly PromptImage[] }) {
   const rows: PromptImage[][] = [];
 
@@ -429,11 +408,6 @@ function PromptImages({ images }: { images: readonly PromptImage[] }) {
   );
 }
 
-/**
- * A prompt just sent, before the conversation has its entry: the owner's own bubble at the end of
- * the transcript, quieter than a delivered one, so a send reads as done at once. The server's own
- * entry replaces it (pending-sends.ts), so it never shows twice.
- */
 function SendingPrompt({ sending }: { sending: Sending }) {
   const images = sending.attachments.filter(
     (item): item is ImageAttachment => item.kind === "image",
@@ -485,13 +459,10 @@ function SendingPrompt({ sending }: { sending: Sending }) {
   );
 }
 
-/** How close to the bottom counts as at it: room for fractional scroll positions, not for a line of text. */
 const BOTTOM_SLACK = 3;
 
-/** How long after the reader's last wheel, key or pointer release a scroll is still theirs. */
 const READER_WINDOW = 1000;
 
-/** A fling keeps scrolling for seconds after the finger lifts, and iOS sends nothing meanwhile. */
 const TOUCH_WINDOW = 6000;
 const SCROLL_UP_KEYS = new Set(["ArrowUp", "PageUp", "Home"]);
 const SCROLL_DOWN_KEYS = new Set(["ArrowDown", "PageDown", "End", " "]);
@@ -500,7 +471,6 @@ function atBottom(element: HTMLElement) {
   return element.scrollHeight - element.clientHeight - element.scrollTop <= BOTTOM_SLACK;
 }
 
-/** Tells the reader's own scrolling apart from the browser's: a held pointer or finger, or recent input. */
 function readerInput() {
   let last = -Infinity;
   let lastTouch = -Infinity;
@@ -518,13 +488,13 @@ function readerInput() {
     mark() {
       last = performance.now();
     },
-    // Released anywhere: a scrollbar drag often ends outside the conversation.
+                                                                               
     hold() {
       held = true;
       window.addEventListener("pointerup", release);
       window.addEventListener("pointercancel", release);
     },
-    /** Records a finger at `y`; returns how far it moved down since the last one. */
+                                                                                     
     touch(y: number | undefined) {
       lastTouch = performance.now();
       const moved = y === undefined || touchY === undefined ? 0 : y - touchY;
@@ -540,7 +510,6 @@ function readerInput() {
   };
 }
 
-/** A box between `target` and `root`, such as a tool result's output, that scrolls up itself. */
 function innerScroller(target: EventTarget, root: HTMLElement) {
   for (let node = target instanceof Element ? target : null; node && node !== root;) {
     if (
@@ -556,7 +525,6 @@ function innerScroller(target: EventTarget, root: HTMLElement) {
   return false;
 }
 
-/** Selecting text is working with it: following would drag the selection away. */
 function selecting(element: HTMLElement) {
   const selection = window.getSelection();
 
@@ -574,7 +542,6 @@ function seekingEntry(seeking: string | undefined) {
 function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number } & ThreadLookup) {
   const started = turn.prompt?.at ?? turn.startedAt;
 
-  // Threads this turn started stay visible as cards even when the work log is folded.
   const spawned = turn.items.flatMap((item) =>
     item.kind === "steps"
       ? item.steps.flatMap((step) => {
@@ -720,10 +687,6 @@ function TurnView({ turn, now, thread, onOpenThread }: { turn: Turn; now: number
   );
 }
 
-/**
- * A prompt a schedule delivered, the agent's own check-back or the owner's "send later": a
- * notice rather than a bubble, since nobody typed it at this moment. Its text stays one click away.
- */
 function ScheduledNotice({
   id,
   text,
@@ -754,11 +717,6 @@ function ScheduledNotice({
   );
 }
 
-/**
- * A compaction summary: the earlier conversation folded into a summary the agent carries forward.
- * A notice rather than the owner's bubble, since nobody typed it, and folded shut because it is
- * long: its text stays one click away, as a delivered schedule's or another session's message does.
- */
 function CompactionNotice({
   id,
   text,
@@ -795,10 +753,6 @@ const CI_WAIT_ICONS = {
   finished: CheckBadgeIcon,
 };
 
-/**
- * A CI wait woke the agent: what happened to the checks, as a notice rather than a bubble, since
- * the owner didn't type it. What GitHub reported and the agent's own follow-up are one click away.
- */
 function CiWaitNotice({
   id,
   wake,
@@ -844,11 +798,6 @@ const WAKE_LABELS = {
   shell_job: "Background command result",
 } as const;
 
-/**
- * Another session's send_to_session: a worker reporting back, the server's notice that a worker's
- * run died, or a session's message. A notice rather than a bubble, since the owner didn't type it;
- * its words and the facts the server computed from the worker's transcript are one click away.
- */
 function SessionMessageNotice({
   id,
   message,
@@ -912,7 +861,6 @@ function SessionMessageNotice({
   );
 }
 
-/** The evidence block without its header line, which the label above already says. */
 const evidenceBody = (evidence: string) => evidence.split("\n").slice(1).join("\n");
 
 function failureReason(reason: string) {
@@ -932,14 +880,8 @@ function failureReason(reason: string) {
   }
 }
 
-/**
- * Open/closed choices the user made in this conversation, keyed by disclosure
- * id. Kept above the turn tree so a choice survives a remount (for example
- * when a live message is saved and its turn is rebuilt).
- */
 const DisclosureChoices = createContext<Map<string, boolean>>(new Map());
 
-/** Each turn of a transcript, without the scroller, rail or history loading around it. */
 export function TurnList({
   turns,
   choices,
@@ -948,7 +890,7 @@ export function TurnList({
   onOpenThread,
 }: {
   turns: readonly Turn[];
-  /** Open/closed choices made in this conversation, kept by the caller across remounts. */
+                                                                                           
   choices: Map<string, boolean>;
   now: number;
 } & ThreadLookup) {
@@ -961,11 +903,6 @@ export function TurnList({
   );
 }
 
-/**
- * Disclosure state for a step <details>. It starts in its default state and
- * only the user opens or closes it afterwards: run status never toggles it, so
- * it can't flash while the agent works.
- */
 function useDisclosure(id: string, initial: boolean) {
   const choices = useContext(DisclosureChoices);
   const [open, setOpen] = useState(() => choices.get(id) ?? initial);
@@ -983,8 +920,7 @@ function useDisclosure(id: string, initial: boolean) {
 }
 
 function WorkLog({ turn, now }: { turn: Turn; now: number }) {
-  // The work log is opened once when it appears (if running, failed, or with no answer yet, so
-  // nothing the agent wrote is hidden) and is otherwise left entirely to the user.
+
   const [open, setOpen] = useState(() => turn.running || Boolean(turn.failure) || !turn.answer);
 
   const disclosure = {
@@ -1073,7 +1009,6 @@ function StepGroup({ id, steps, now }: { id: string; steps: readonly Step[]; now
   );
 }
 
-/** One row per tool call, collapsed to a single line until the user opens it. */
 function StepDetails({ step, now }: { step: Step; now: number }) {
   const disclosure = useDisclosure(`step-${step.id}`, false);
   const output = useMemo(() => formatToolOutput(step.output), [step.output]);
@@ -1133,7 +1068,6 @@ function stepElapsed(step: Step, now: number) {
   return ms < 1000 ? "<1s" : duration(ms);
 }
 
-/** Lines added and removed, as `+12 -3`; zero counts are left out. */
 function DiffStat({ diff }: { diff: DiffStats }) {
   if (diff.added === 0 && diff.removed === 0) return null;
 
@@ -1173,7 +1107,6 @@ const toolIcons = new Map(
   }),
 );
 
-/** The tool's icon, tinted by status: amber while running, red on failure. */
 function StepIcon({
   name,
   status,
@@ -1191,7 +1124,6 @@ function StepIcon({
   return <Icon className={`step-status step-${state}`} aria-label={label} />;
 }
 
-/** A file path as a type badge, a dimmed directory and the file name. */
 function FileLabel({ prefix, path }: { prefix: string; path: string }) {
   const slash = path.lastIndexOf("/");
   const directory = path.slice(0, slash + 1);
@@ -1238,10 +1170,6 @@ function stepPlaceholder(status: Step["status"]) {
   }
 }
 
-/**
- * A turn's reply, and also the question an answerless turn put to the owner: the same text and
- * actions, labelled so the owner knows the turn is waiting on them rather than finished.
- */
 function Answer({
   id,
   text,
@@ -1305,10 +1233,7 @@ export function Composer({
   onReorderQueue,
   activity,
 }: {
-  /**
-   * Sends now; while a run works, the message joins it at its next step (it never queues).
-   * Resolves false when the message never reached the session, so the composer puts it back.
-   */
+
   onSend: (
     content: string,
     requestId: string,
@@ -1317,21 +1242,17 @@ export function Composer({
   onStop: () => void;
   pending: boolean;
   running: boolean;
-  /** The session's model pill (`ModelControl`), owned by the workspace. */
+                                                                           
   modelControl: ReactNode;
   draftKey: string;
-  /** Messages waiting for the next turn; steers already show in the conversation. */
+                                                                                     
   queued: readonly QueuedMessage[];
   onSteerQueued: (id: number) => void;
-  /**
-   * Withdraws a queued message for editing and resolves with its original text, or "refused"
-   * when the server answered that it can't (it
-   * was already delivered, or isn't the owner's text), "unknown" when no answer came back.
-   */
+
   onEditQueued: (id: number) => Promise<{ content: string } | "refused" | "unknown">;
   onDeleteQueued: (id: number) => void;
   onReorderQueue: (order: readonly number[]) => Promise<boolean>;
-  /** Changes as the conversation moves, so "send later" picks up schedules the agent makes. */
+                                                                                               
   activity: number;
 }) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -1354,19 +1275,16 @@ export function Composer({
   const setAttachments = (next: Attachment[]) =>
     setImages((values) => ({ ...values, [draftKey]: next }));
 
-  // Switching sessions leaves the previous session's preview behind.
   useEffect(() => {
     closeImagePreview();
   }, [draftKey]);
 
   const input = useAttachmentInput(attachments, setAttachments, setAttachError, pending);
 
-  // The whole window can drop files here while this composer can take them.
   useDropTarget(!pending && !input.reading && !attachmentsFull(attachments), field, input.add, () =>
     field.current?.focus(),
   );
 
-  // Escape twice while a run works stops it: the first press arms, a second within the window stops.
   const escArmed = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   useEffect(() => {
@@ -1397,8 +1315,6 @@ export function Composer({
 
     if (!item) return;
 
-    // The text goes into the draft before the server withdraws it, so a lost response never
-    // loses the message. Only a definite refusal takes it back out.
     const before = drafts[draftKey] ?? "";
     const after = before.trim() ? `${before}\n\n${item.text}` : item.text;
 
@@ -1409,7 +1325,6 @@ export function Composer({
 
     if (result === "unknown") return;
 
-    // The preview is redacted like the transcript; the server returns the original text.
     const restored =
       result === "refused"
         ? before
@@ -1425,9 +1340,6 @@ export function Composer({
   async function submit() {
     if ((!content.trim() && !attachments.length) || pending || input.reading) return;
 
-    // Only a draft that came back from a failed send reuses its request ID: the server then takes
-    // it once however many times it is retried. Every new send gets a fresh one, even the same
-    // words again, or the server would admit the second send as the first.
     const requestId =
       retry?.content === content &&
       retry.session === draftKey &&
@@ -1438,18 +1350,14 @@ export function Composer({
 
     setRetry(null);
 
-    // The composer clears now, not when the server answers: the message shows in the conversation
-    // as it goes, and the owner can type the next one. `send` puts it back if it never lands.
     setDrafts((values) => ({ ...values, [draftKey]: "" }));
     setImages((values) => ({ ...values, [draftKey]: [] }));
     setAttachError("");
-    // The conversation scrolls to the just-sent message; its image preview would be in the way.
+                                                                                                
     closeImagePreview();
 
     if (await onSend(content, requestId, attachments)) return;
 
-    // Nothing the owner typed since is ever replaced: their words stay, and the failed message
-    // goes back below them, with its attachments. What went back is a retry from here on.
     setRetry({ content, requestId, session: draftKey, attachments });
     setDrafts((values) => {
       const typed = values[draftKey] ?? "";

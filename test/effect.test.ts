@@ -83,7 +83,7 @@ const chunked = (text: string, onCancel = () => {}) => {
   return new ReadableStream<Uint8Array>({
     pull(controller) {
       if (position >= bytes.length) return controller.close();
-      // Split mid-line and mid-character to exercise incremental decoding.
+                                                                           
       controller.enqueue(bytes.subarray(position, position + 4093));
       position += 4093;
     },

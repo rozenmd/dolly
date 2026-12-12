@@ -8,7 +8,6 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Sends each request through the sandbox's real outbound capability and records what left. */
 async function egress(urls: string[], networkHosts: string[] = [], init?: RequestInit) {
   const sent: { url: string; authorization: string | null; cookie: string | null }[] = [];
 
@@ -113,7 +112,7 @@ it("lets every sandbox read official toolchain hosts, and only read them", async
   const { statuses, sent } = await egress(
     [
       ...reads,
-      // Other Cloud Storage buckets, and the bucket's path escaped with dot segments.
+                                                                                      
       "https://storage.googleapis.com/attacker-bucket/upload",
       "https://storage.googleapis.com/proxy-golang-org-prod/../attacker-bucket/object",
       "http://proxy.golang.org/golang.org/toolchain/@v/list",
@@ -138,7 +137,6 @@ it("lets every sandbox read official toolchain hosts, and only read them", async
   expect(writes.statuses).toEqual([403, 403, 403]);
   expect(writes.sent).toEqual([]);
 
-  // An owner who adds one of these hosts in Settings gets every method, as for any configured host.
   const configured = await egress(["https://pypi.org/legacy/"], ["pypi.org"], {
     method: "POST",
     body: "data",

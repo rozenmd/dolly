@@ -101,7 +101,7 @@ for (const width of [1280, 320]) {
       generation: { message: { role: "assistant", content: "All passed" } },
     });
     await expect(status).toContainText("Responding");
-    // Streaming text is held back so the reply appears in one piece, without layout shift.
+                                                                                           
     await expect(page.getByText("All passed", { exact: true })).toHaveCount(0);
     push({}, true);
     await expect(status).toHaveCount(0);
@@ -111,8 +111,6 @@ for (const width of [1280, 320]) {
   });
 }
 
-// Main now streams transcripts over WebSockets. Reuse each test's HTTP snapshot fixture
-// for the initial socket snapshot and push another only after a message/abort mutation.
 test.beforeEach(async ({ page }) => {
   const updates = new Set<() => Promise<void>>();
   page.on("requestfinished", (request) => {
@@ -150,7 +148,7 @@ test.beforeEach(async ({ page }) => {
 test("sends at once while running, even before preferences load, and promotes a queued message with Send now", async ({
   page,
 }) => {
-  // Queued before owner sends stopped queueing (or by a schedule): it stays until sent or deleted.
+                                                                                                   
   const items: { id: number; mode: string; content: string }[] = [
     { id: 42, mode: "followUp", content: "Use pnpm instead" },
   ];
@@ -159,9 +157,9 @@ test("sends at once while running, even before preferences load, and promotes a 
   let submissions = 0;
   let promotions = 0;
   let interrupts = 0;
-  // Once interrupted, the steer is delivered as the next turn, carrying the model's delivery note.
+                                                                                                   
   let delivered = false;
-  // The owner once saved Queue, a choice that no longer exists; the server's answer is held.
+                                                                                             
   let releasePreferences = () => {};
 
   const preferencesHeld = new Promise<void>((resolve) => {
@@ -206,7 +204,6 @@ test("sends at once while running, even before preferences load, and promotes a 
         ).sort(),
       );
 
-      // The server cuts the message into the running turn at once: it never queues.
       return route.fulfill({ status: 202, json: { submissionId: 50 } });
     }
 
@@ -256,14 +253,14 @@ test("sends at once while running, even before preferences load, and promotes a 
   await page.goto("/");
   const field = page.getByLabel("Message your agent");
   await field.fill("Also check the logs");
-  // Nothing waits for the saved preference: Enter sends at once, interrupting the turn.
+                                                                                        
   await expect(
     page.getByRole("button", { name: "Steer into the running turn", exact: true }),
   ).not.toBeDisabled();
   await field.press("Enter");
   await expect.poll(() => submissions).toBe(1);
   await expect(field).toHaveValue("");
-  // No queue or steer choice travels with it.
+                                              
   expect(sent).toEqual([["content", "requestId"]]);
   const queue = page.getByRole("region", { name: "Queued messages" });
   await expect(queue).not.toContainText("Also check the logs");
@@ -273,14 +270,14 @@ test("sends at once while running, even before preferences load, and promotes a 
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("Try again");
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
-  // A steer leaves the queue and waits in the conversation for the turn's next step.
+                                                                                     
   await expect(queue).toHaveCount(0);
   const steering = page.getByRole("article", { name: "steering message" });
   await expect(steering).toContainText("Use pnpm instead");
   await expect(steering).toContainText("Sending after the current step");
   expect(submissions).toBe(1);
   expect(promotions).toBe(2);
-  // Interrupt and send now: the steer is delivered as the next turn, without its delivery note.
+                                                                                                
   await steering.getByRole("button", { name: "Interrupt and send now" }).click();
   await expect.poll(() => interrupts).toBe(1);
   await page.reload();
@@ -288,7 +285,7 @@ test("sends at once while running, even before preferences load, and promotes a 
   const prompts = page.getByRole("article", { name: "user message" });
   await expect(prompts.last()).toContainText("Use pnpm instead");
   await expect(prompts.last()).not.toContainText("Delivery note");
-  // The turn it cut short reads as interrupted, not as a failure.
+                                                                  
   await expect(page.getByText("Interrupted to send your next message.")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
@@ -300,7 +297,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
 
   let items: Item[] = [
     { id: 41, mode: "followUp", content: "Run the tests" },
-    // Snapshots are redacted; Edit returns the text as typed.
+                                                              
     { id: 42, mode: "followUp", content: "Update the README with Bearer [redacted]" },
     { id: 43, mode: "followUp", content: "Review feedback" },
     { id: 44, mode: "followUp", content: "Check CI" },
@@ -355,7 +352,6 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
         Schema.Struct({ content: Schema.String, steer: Schema.optional(Schema.Boolean) }),
       )(route.request().postDataJSON());
 
-      // Cut into the running turn at once: the server never queues the owner's message.
       sent.push({ content: body.content, steer: body.steer });
 
       return route.fulfill({ status: 202, json: { submissionId: next++ } });
@@ -426,13 +422,11 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   const field = page.getByLabel("Message your agent");
   await expect(queue).toContainText("4 messages queued");
 
-  // Only text the owner typed offers Edit; every message can be deleted or sent now.
   const rows = queue.getByRole("listitem");
   await expect(rows.nth(0).getByRole("button", { name: "Edit in composer" })).toHaveCount(1);
   await expect(rows.nth(2).getByRole("button", { name: "Edit in composer" })).toHaveCount(0);
   await expect(rows.nth(2).getByRole("button", { name: "Delete queued message" })).toHaveCount(1);
 
-  // Edit puts the text in the draft first; a refusal takes it back out.
   await field.fill("Draft");
   refuseEdit = true;
   await rows.nth(0).getByRole("button", { name: "Edit in composer" }).click();
@@ -441,13 +435,11 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await expect(queue).toContainText("Run the tests");
   refuseEdit = false;
 
-  // Edit moves the text back into the composer and out of the queue.
   await rows.nth(1).getByRole("button", { name: "Edit in composer" }).click();
   await expect(field).toHaveValue("Draft\n\nUpdate the README with Bearer abc");
   await expect(queue).toContainText("3 messages queued");
   await expect(queue).not.toContainText("Update the README");
 
-  // Delete withdraws it.
   await field.fill("");
   await queue
     .getByRole("listitem")
@@ -457,7 +449,6 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await expect(queue).toContainText("2 messages queued");
   expect(deleted).toEqual([43]);
 
-  // Enter and Ctrl+Enter both send at once, into the running turn; neither queues.
   await field.fill("Then lint");
   await field.press("Control+Enter");
   await expect(field).toHaveValue("");
@@ -468,12 +459,10 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await expect(queue).not.toContainText("Use pnpm");
   expect(sent).toEqual([{ content: "Then lint" }, { content: "Use pnpm" }]);
 
-  // The handle reorders from the keyboard.
   await queue.getByRole("button", { name: "Reorder: 2 of 2" }).press("ArrowUp");
   await expect.poll(() => orders).toEqual([[44, 41]]);
   await expect(queue.getByRole("listitem").nth(0)).toContainText("Check CI");
 
-  // Dragging a handle down past the next row, then releasing off the handles, still saves.
   await queue.getByRole("button", { name: "Reorder: 1 of 2" }).evaluate((handle) => {
     const rect = handle.getBoundingClientRect();
     const below = handle.closest("li")!.nextElementSibling!.getBoundingClientRect();
@@ -490,7 +479,6 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
     ]);
   await expect(queue.getByRole("listitem").nth(1)).toContainText("Check CI");
 
-  // The send button has no queue option any more: no menu opens and nothing is saved.
   await field.fill("Swap");
   const send = page.getByRole("button", { name: "Steer into the running turn", exact: true });
   await send.dispatchEvent("contextmenu");
@@ -498,7 +486,6 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
   await field.fill("");
   expect(preferenceWrites).toEqual([]);
 
-  // Escape twice stops the run; once does not.
   await field.press("Escape");
   expect(aborts).toBe(0);
   await field.press("Escape");
@@ -596,7 +583,6 @@ test("one composer pill switches the session's model, effort, speed and fallback
   await expect(page.getByRole("alert")).toContainText("Connect your Claude subscription first");
   await expect(pill).toHaveText("GPT-6.2 SolExtra high");
 
-  // Speed and auto-fallback live in the same menu; auto-fallback toggles in place.
   await pill.click();
   await menu.getByRole("menuitem", { name: /^Speed/ }).click();
   await page.getByRole("option", { name: /^Fast/ }).click();
@@ -607,7 +593,6 @@ test("one composer pill switches the session's model, effort, speed and fallback
   await fallback.click();
   await expect(fallback).toHaveAttribute("aria-checked", "false");
 
-  // Set as default saves every setting; the menu then shows it as the default.
   await menu.getByRole("menuitem", { name: "Set as default" }).click();
   await expect.poll(() => saved.length).toBe(1);
   await pill.click();
@@ -620,7 +605,6 @@ test("one composer pill switches the session's model, effort, speed and fallback
     "true",
   );
 
-  // Changing a setting enables Reset, which restores the saved defaults in one request.
   await menu.getByRole("menuitem", { name: /^Effort/ }).click();
   await page.getByRole("option", { name: "Low" }).click();
   await expect(pill).toHaveText("GPT-6.2 SolLow");
@@ -764,7 +748,7 @@ test("connects Claude without ChatGPT, explicitly tests Worker inference, and st
   await page.screenshot({ path: test.info().outputPath("claude-connection-mobile.png") });
   await connect.getByRole("button", { name: "Continue with Claude" }).click();
   const composer = page.getByRole("dialog", { name: "New session" });
-  // The server resolves the default, so a Claude-only owner gets Claude without a client override.
+                                                                                                   
   const pill = composer.getByRole("button", { name: /^Model:/ });
   await expect(pill).toHaveAttribute("data-model", "");
   await expect(pill).toHaveText("Sonnet 5.5Medium");
@@ -988,7 +972,7 @@ for (const repository of ["octocat/project", ""]) {
       "data-value",
       repository,
     );
-    // Model settings start from the owner's defaults, not the open session.
+                                                                            
     await expect(dialog.getByRole("button", { name: /^Model:/ })).toHaveAttribute("data-model", "");
     await expect(dialog.getByLabel("Workspace name")).toHaveCount(0);
     await expect(dialog.getByRole("button", { name: "Create", exact: true })).toBeDisabled();
@@ -1002,8 +986,6 @@ for (const repository of ["octocat/project", ""]) {
     await expect(dialog).not.toBeVisible();
     const defaults = { thinkingLevel: "medium", speed: "standard", autoFallback: true };
 
-    // The composer names the start it posts, so a retry after a lost response is the same session;
-    // the key is read off the body so the rest of it is still compared exactly.
     const keys = creates.map(
       (body) =>
         Schema.decodeUnknownSync(Schema.Struct({ requestId: Schema.String }))(body).requestId,
@@ -1089,8 +1071,6 @@ test("enrolls an App repository and anchors a new workspace to its default branc
   );
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).not.toBeVisible();
-  // The composer names the start it posts; the key is read off the body so the rest of it is still
-  // compared exactly.
 
   const { requestId } = Schema.decodeUnknownSync(Schema.Struct({ requestId: Schema.String }))(
     created,
@@ -1107,7 +1087,6 @@ test("enrolls an App repository and anchors a new workspace to its default branc
   });
 });
 
-/** A browser that is already signed in with GitHub and ChatGPT, with no saved workspaces. */
 async function signedInWorkspace(page: Page) {
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -1138,7 +1117,7 @@ test("first run creates the GitHub App from dolly with the ingress URL filled in
       setup = route.request().postDataJSON();
 
       return route.fulfill({
-        // Same-origin: Browser Run blocks navigation to local addresses.
+                                                                         
         json: { connected: false, setupUrl: "/api/setup/github/test-state" },
       });
     }
@@ -1324,7 +1303,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await page.getByRole("dialog", { name: "New session" }).press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Settings" }).click();
-  // Settings is a page, and each section has its own URL.
+                                                          
   await expect(page).toHaveURL(/\/settings\/account$/);
   const nav = page.getByRole("navigation", { name: "Settings" });
   const main = page.locator("main");
@@ -1349,7 +1328,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await expect(main.getByText("Saved.", { exact: true })).toBeVisible();
   expect(accounts).toEqual({ accounts: ["octocat", "acme"] });
   expect(senders).toEqual({ senders: ["octocat", "hubot"] });
-  // Leaving and returning keeps what was saved, and clearing the list saves an empty list.
+                                                                                           
   await nav.getByRole("link", { name: "Account" }).click();
   await nav.getByRole("link", { name: "GitHub" }).click();
   await expect(main.getByLabel("Who can run /dolly commands")).toHaveValue("octocat, hubot");
@@ -1357,12 +1336,12 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await main.getByRole("button", { name: "Save", exact: true }).last().click();
   await expect(main.getByText("Saved.", { exact: true })).toBeVisible();
   expect(senders).toEqual({ senders: [] });
-  // Automatic reviews are an automation now; the GitHub settings point there.
+                                                                              
   await expect(main.getByRole("link", { name: "Automations" })).toHaveAttribute(
     "href",
     "/settings/automations",
   );
-  // Loading /settings directly opens the first section.
+                                                        
   await page.goto("/settings", { waitUntil: "networkidle" });
   await expect(page).toHaveURL(/\/settings\/account$/);
   await main.getByRole("button", { name: "Sign out" }).click();
@@ -1578,7 +1557,7 @@ test("a new session dialog opened while sessions load stays open when they arriv
   const task = dialog.getByLabel("Task", { exact: true });
   await task.fill("Half-typed task");
   release();
-  // The loaded session is selected behind the dialog, which keeps the draft.
+                                                                             
   await expect(page.locator(".workspace-header h1")).toHaveText("Background session");
   await expect(dialog).toBeVisible();
   await expect(task).toHaveValue("Half-typed task");
@@ -1602,7 +1581,7 @@ test("cancelling ChatGPT sign-in ignores a connection that was already in flight
 
     if (method === "DELETE") {
       deleted = true;
-      // The Worker serialises DELETE behind the exchange already holding the account lock.
+                                                                                           
       await held;
       await new Promise((resolve) => setTimeout(resolve, 300));
 
@@ -1671,7 +1650,7 @@ test("starts steps collapsed and respects what the user opens or closes", async 
   await page.routeWebSocket("**/api/sessions/steps/events", (socket) => {
     push = (entries, live) =>
       socket.send(JSON.stringify({ entries: [prompt, ...entries], docs: { "pi.live": live } }));
-    // The first tool call is still streaming, so it only exists in the live message.
+                                                                                     
     push([], {
       run: {},
       generation: { message: { role: "assistant", content: [call("call-1", "pnpm lint")] } },
@@ -1683,20 +1662,17 @@ test("starts steps collapsed and respects what the user opens or closes", async 
   const group = page.locator("details.step-group");
   const steps = page.locator("details.step");
   await expect(group.locator("> summary")).toContainText("1 step");
-  // Step groups start collapsed, even while their first step is running.
+                                                                         
   await expect(group).toHaveJSProperty("open", false);
   await group.locator("> summary").click();
   await expect(group).toHaveJSProperty("open", true);
   await expect(steps.first().locator("> summary")).toContainText("pnpm lint");
-  // Steps are one-line rows until the user opens one.
+                                                      
   await expect(steps.first()).toHaveJSProperty("open", false);
   await steps.first().locator("> summary").click();
   await expect(steps.first()).toHaveJSProperty("open", true);
   await expect(page.getByText("Linting")).toBeVisible();
 
-  // A flash is a close (then a reopen), or a remount that replaces the element.
-  // Record every close from here on so one can't slip between assertions, and
-  // tag the group's element so a replacement shows up.
   await page.evaluate(() => {
     document.body.dataset.closed = "";
     document.addEventListener(
@@ -1719,11 +1695,9 @@ test("starts steps collapsed and respects what the user opens or closes", async 
     ],
   };
 
-  // The live message is saved and the tool finishes; the model is thinking
-  // about the next call, so nothing is running for a moment.
   push([first], { run: {}, generation: { message: { role: "assistant", content: [] } } });
   await expect(page.getByText("Lint clean")).toBeVisible();
-  // The next tool joins the same group.
+                                        
   push([first], {
     run: {},
     generation: { message: { role: "assistant", content: [call("call-2", "pnpm test")] } },
@@ -1733,16 +1707,14 @@ test("starts steps collapsed and respects what the user opens or closes", async 
   await expect(group).toHaveCount(1);
   await expect(group).toHaveJSProperty("open", true);
   await expect(steps).toHaveCount(2);
-  // The step the user opened stays open; the new one starts collapsed.
+                                                                       
   await expect(steps.nth(0)).toHaveJSProperty("open", true);
   await expect(steps.nth(1)).toHaveJSProperty("open", false);
 
-  // Nothing opened or closed on its own while the agent worked.
   const body = page.locator("body");
   await expect(body).toHaveAttribute("data-closed", "");
   await expect(group).toHaveAttribute("data-original", "");
 
-  // Closing the group is the user's choice and survives further progress.
   await group.locator("> summary").click();
   await expect(group).toHaveJSProperty("open", false);
 
@@ -1833,7 +1805,6 @@ for (const width of [1440, 390]) {
 
     await expect(prompt).toContainText("AnalyticsSQLAPIError");
 
-    // The bubble must not grow past the transcript column: long code lines scroll inside it.
     const overflow = await prompt.evaluate((element) => {
       const column = element.closest(".conversation-content")!.getBoundingClientRect();
       const bubble = element.querySelector(".prompt-bubble")!.getBoundingClientRect();

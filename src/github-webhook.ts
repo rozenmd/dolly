@@ -13,7 +13,7 @@ export const WebhookUrl = Schema.String.check(
 );
 
 export const WebhookSetup = Schema.Struct({
-  /** Who may run /dolly commands. An empty list stops every command. */
+                                                                        
   senders: Schema.Array(Login),
   secret: Schema.optional(Schema.String.check(Schema.isMinLength(32), Schema.isMaxLength(256))),
 });
@@ -21,10 +21,7 @@ export const WebhookSetup = Schema.Struct({
 export const WebhookProfile = Schema.Struct({
   secret: Schema.String.check(Schema.isMinLength(32), Schema.isMaxLength(256)),
   senders: Schema.Array(Login),
-  /**
-   * The Settings > GitHub switch automatic reviews had before they became an automation. Only
-   * read once, to create the review automation for an owner who had it on (Agent.migrateReviews).
-   */
+
   reviews: Schema.optional(Schema.Boolean),
 });
 
@@ -39,10 +36,8 @@ const CommentEvent = Schema.Struct({
 
 const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 
-/** A GitHub user, or a GitHub App's bot account (`slug[bot]`). */
 const Actor = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}(?:\[bot\])?$/));
 
-/** A pull request becoming ready for review (opened, reopened or taken out of draft), or a push to one. */
 const ReviewEvent = Schema.Struct({
   action: Schema.Literals(["opened", "reopened", "ready_for_review", "synchronize"]),
   installation: Schema.Struct({ id: Id }),
@@ -51,7 +46,7 @@ const ReviewEvent = Schema.Struct({
   number: Id,
   pull_request: Schema.Struct({
     draft: Schema.optional(Schema.Boolean),
-    /** Who opened the pull request: this App's bot for a Dolly session's. */
+                                                                             
     user: Schema.optional(Schema.Struct({ login: Actor })),
     head: Schema.Struct({
       sha: Sha,
@@ -69,7 +64,6 @@ const CiBase = {
 
 const FAILED = ["failure", "timed_out", "startup_failure"];
 
-/** The CI events that can move a wait forward; anything else about CI is noise. */
 const CiEvents = {
   check_run: Schema.Struct({
     ...CiBase,
@@ -114,20 +108,16 @@ const CiEvents = {
   }),
 };
 
-/**
- * A CI change a wait may care about. It only pulls a matching wait's next poll forward; the wait
- * still reads GitHub itself, so a forged or stale event can cost a poll but never a wrong result.
- */
 export type CiEvent = {
   installationId: number;
   repository: string;
   shas: string[];
   pulls: number[];
   runId?: number;
-  /** Workflow file path and branch or tag, for a run named by workflow and ref. */
+                                                                                   
   workflowPath?: string;
   ref?: string;
-  /** A review was just posted on the PR (agent.ts, after Dolly publishes its automatic review). */
+                                                                                                   
   review?: boolean;
 };
 
@@ -147,7 +137,6 @@ function ciEvent(event: string, text: string): CiEvent | undefined {
   if (event === "check_run") {
     const value = Option.getOrUndefined(Schema.decodeUnknownOption(CiEvents.check_run)(json));
 
-    // A passing check alone rarely settles anything; check_suite covers that.
     if (!value || !FAILED.includes(value.check_run.conclusion ?? "")) return undefined;
 
     return {
@@ -227,12 +216,6 @@ const PullRequestEvent = Schema.Struct({
   pull_request: Schema.Struct({}),
 });
 
-/**
- * The pull requests a verified event may have changed for the sidebar: the one any
- * `pull_request` event (merged, closed, reopened, drafted, edited...) is about, and those a
- * completed check suite ran for, whose checks decide whether they are ready to merge
- * (attention.ts). Call it only on a body whose signature has been verified.
- */
 export function pullRequestChanges(
   event: string,
   text: string,
@@ -268,28 +251,22 @@ export const GitHubEvent = Schema.Struct({
   content: Schema.String,
 });
 
-/** An automatic review of a pull request's head commit. */
 export const GitHubReview = Schema.Struct({
   kind: Schema.Literal("review"),
   installationId: Id,
   repository: Repository,
   number: Id,
   sha: Sha,
-  /** Who opened or pushed to the PR: an allowed sender, or this App's own bot for Dolly sessions. */
+                                                                                                     
   sender: Actor,
-  /** New commits on a PR that may have been reviewed before, rather than a PR becoming ready. */
+                                                                                                 
   pushed: Schema.optional(Schema.Boolean),
-  /**
-   * The review automation this review was admitted for (automations.ts): only it may run the
-   * review, so one deleted and replaced while the review waits can't lend it the new prompt.
-   */
+
   automation: Schema.optional(Schema.String),
 });
 
-/** What a GitHub thread delivers: a /dolly command or an automatic review. */
 export type GitHubDelivery = typeof GitHubEvent.Type | typeof GitHubReview.Type;
 
-/** The key a delivery is deduplicated by within its thread. */
 export function deliveryKey(delivery: GitHubDelivery) {
   return "kind" in delivery ? `review:${delivery.sha}` : String(delivery.commentId);
 }
@@ -299,9 +276,9 @@ export const verifyWebhook = Effect.fn("GitHub.verifyWebhook")(function* (
   body: ArrayBuffer,
   signature: string,
   event: string,
-  /** This App's bot login (`slug[bot]`), whose own pull requests are reviewed too. */
+                                                                                      
   bot?: string,
-  /** Whether the pull request review automation is enabled (automations.ts). */
+                                                                                
   reviews = false,
 ) {
   if (body.byteLength > MAX_WEBHOOK_BYTES) return { status: 413 as const };
@@ -373,15 +350,6 @@ export const verifyWebhook = Effect.fn("GitHub.verifyWebhook")(function* (
   };
 });
 
-/**
- * A pull request an allowed sender, or this App itself, opened (or made ready, or pushed to) on a
- * branch of the same repository. Every push is reviewed, so a fix gets its own review (the review
- * loop, see review-handoff.ts). The App opens the PRs Dolly sessions create, and those sessions were already
- * admitted, so its own PRs are reviewed like an allowed sender's. Other bots never are.
- * A draft is reviewed while it is one when this App opened it: a session's pull request opens as a
- * draft, and its workers need the findings before it is marked ready. A draft someone else opened
- * waits for ready_for_review. Forks are never reviewed automatically.
- */
 function reviewEvent(
   profile: typeof WebhookProfile.Type,
   text: string,
@@ -405,8 +373,6 @@ function reviewEvent(
 
   if (!allowed) return undefined;
 
-  // A session's pull request opens as a draft and is reviewed while it is one; another author's
-  // draft is left alone until they mark it ready.
   const session =
     bot !== undefined && value.pull_request.user?.login.toLowerCase() === bot.toLowerCase();
 

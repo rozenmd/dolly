@@ -274,7 +274,6 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
 
     if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
-    // The repository is private, so answers posted to it aren't redacted.
     if (parsed.pathname === "/repos/example/project")
       return Response.json({ default_branch: "main", private: true });
 
@@ -292,7 +291,6 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
       expect(init?.method).toBe("POST");
       reactions.push(`${reaction[1]}:${JSON.parse(String(init?.body)).content}`);
 
-      // GitHub fails one rocket; the posted answer must still count as delivered.
       if (reactions.at(-1) === "124:rocket") return Response.json({}, { status: 500 });
 
       return Response.json({ id: reactions.length }, { status: 201 });
@@ -321,7 +319,7 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
   }
 
   expect((await hook(payload)).status).toBe(202);
-  // Eyes as soon as the command is admitted, before any work.
+                                                              
   expect(reactions).toEqual(["123:eyes"]);
   expect((await hook(payload)).status).toBe(202);
   expect(reactions).toEqual(["123:eyes"]);
@@ -331,7 +329,7 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
   expect(posted).toHaveLength(0);
   await expect.poll(() => codexRequests).toBe(1);
   stall = false;
-  // The test runner shares an isolate: stop the old scheduler before simulating eviction.
+                                                                                          
   expect(harnesses).toHaveLength(1);
   await runInDurableObject(env.AGENT.getByName("owner"), async () => {
     await harnesses[0].close(BACKGROUND_CONTEXT);
@@ -417,7 +415,7 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
       app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
       repositories: ["example/project"],
     });
-    // Both subscriptions connected: the saved Claude default must win over the ChatGPT one.
+                                                                                            
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
@@ -481,7 +479,6 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
 
     if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
-    // The repository is private, so answers posted to it aren't redacted.
     if (parsed.pathname === "/repos/example/project")
       return Response.json({ default_branch: "main", private: true });
 
@@ -511,7 +508,6 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
 
   expect(saved.status).toBe(200);
 
-  // A PR and comment of its own: storage outlives earlier tests' threads.
   const command = {
     ...payload,
     issue: { ...payload.issue, number: 5 },
@@ -531,7 +527,7 @@ it("runs a /dolly command with only Claude connected", async () => {
       key: `sk-ant-oat01-${"a".repeat(64)}`,
     });
   });
-  // Admission no longer needs ChatGPT; the reply itself is covered above.
+                                                                          
   expect(
     (
       await hook({
@@ -559,8 +555,6 @@ it("refuses a /dolly command at intake when its model can't run and auto-fallbac
     return Response.json({ error: { message: "Should not run" } }, { status: 500 });
   });
 
-  // The saved default is ChatGPT's and ChatGPT is disconnected. The fallback is Claude, which is
-  // connected, but auto-fallback is off: the command is refused at intake, never moved onto it.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
@@ -585,8 +579,6 @@ it("refuses a /dolly command at intake when its model can't run and auto-fallbac
     ).status,
   ).toBe(503);
 
-  // No session was started for it, and no model provider was asked: the ingress's own GitHub
-  // lookups are the only requests.
   expect(
     await (await SELF.fetch("https://worker/api/sessions", { headers })).json<{ id: string }[]>(),
   ).toEqual([]);
@@ -611,7 +603,6 @@ it("records a command's session starting on the owner's fallback, and returns it
   mockFetch(async (url, init) => {
     const parsed = new URL(String(url));
 
-    // GitHub's own lookups keep the fake the rest of this file uses.
     if (parsed.hostname === "api.github.com") return github(url, init);
 
     hosts.push(parsed.hostname);
@@ -651,8 +642,6 @@ it("records a command's session starting on the owner's fallback, and returns it
     );
   });
 
-  // The saved default is ChatGPT's and ChatGPT is disconnected; Claude is connected and is the
-  // owner's fallback, saved at Low effort.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
@@ -677,7 +666,6 @@ it("records a command's session starting on the owner's fallback, and returns it
     ).status,
   ).toBe(202);
 
-  // The delivery's run is queued behind the webhook: the alarm is what starts it in production.
   await runDurableObjectAlarm(env.AGENT.getByName("owner"));
 
   const row = async () =>
@@ -697,13 +685,11 @@ it("records a command's session starting on the owner's fallback, and returns it
   const text = async () =>
     (await SELF.fetch(`https://worker/api/sessions/${session.id}`, { headers })).text();
 
-  // A start on the fallback is recorded like a switch: the state it returns from, and the entry.
   await expect
     .poll(text, { timeout: 15_000 })
     .toContain("Switched from gpt-6-sol to claude-opus-5-5");
   expect(await text()).toContain("at low effort");
 
-  // ChatGPT comes back: after the wait, the command's session returns to the saved default.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
@@ -783,7 +769,6 @@ it("writes no fallback record when a later command reaches a pull request that a
     );
   });
 
-  // ChatGPT is connected and is the saved default when the pull request's session is created.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
@@ -815,8 +800,6 @@ it("writes no fallback record when a later command reaches a pull request that a
 
   expect(session.model).toBe("gpt-6-sol");
 
-  // The session is given its own model, Claude, and ChatGPT goes away: the owner's default can no
-  // longer run, but this session can, so nothing about it has to switch.
   expect(
     (
       await SELF.fetch(`https://worker/api/sessions/${session.id}/settings`, {
@@ -831,8 +814,6 @@ it("writes no fallback record when a later command reaches a pull request that a
     await state.storage.delete("credential:openai");
   });
 
-  // A second command on the same pull request: its delivery joins the session that is already
-  // there, which never started on the fallback, so it records no switch and no return.
   expect(
     (
       await hook({
@@ -879,7 +860,6 @@ const pullRequest = {
   },
 };
 
-/** Delete every automation mid-test (each test starts with none: see test/setup.ts). */
 async function clearAutomations() {
   const listed = await SELF.fetch("https://worker/api/automations", { headers });
 
@@ -887,7 +867,6 @@ async function clearAutomations() {
     await SELF.fetch(`https://worker/api/automations/${id}`, { method: "DELETE", headers });
 }
 
-/** A JSON request body. */
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
 const automationApi = (path: string, method: string, body?: Json) =>
@@ -914,7 +893,7 @@ const listAutomations = async () =>
 it("reviews a new pull request in an enrolled repository once, posting the answer only if the agent did not", async () => {
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    // This review runs on the ChatGPT mock, even if Claude was connected.
+                                                                          
     await state.storage.delete("credential:anthropic");
     await state.storage.put("github:connected", {
       app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
@@ -940,7 +919,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   const reviews: { number: number; body: unknown }[] = [];
   const heads: Record<string, string> = {};
 
-  // PR 9 already has the agent's own review on its head, so nothing more is posted there.
   const ownReview = [
     {
       commit_id: sha,
@@ -994,7 +972,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
 
     if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
-    // The repository is private, so answers posted to it aren't redacted.
     if (parsed.pathname === "/repos/example/project")
       return Response.json({ default_branch: "main", private: true });
 
@@ -1012,11 +989,9 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
       return Response.json({ id: 1 }, { status: 201 });
     }
 
-    // The App sends pull request events, so the review automation may be enabled.
     if (parsed.pathname === "/app")
       return Response.json({ events: ["issue_comment", "pull_request"] });
 
-    // Before a review starts, its head is checked against the pull request's current one.
     const head = parsed.pathname.match(/^\/repos\/example\/project\/pulls\/(\d+)$/);
 
     if (head)
@@ -1029,8 +1004,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
         },
       });
 
-    // What the posting code reads before a review goes up: a ready pull request, so the reviewer's
-    // own verdict stands.
     if (parsed.pathname === "/graphql" && String(init?.body).includes("isDraft"))
       return Response.json({
         data: {
@@ -1065,7 +1038,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
         },
       });
 
-    // What a review reads besides the diff: the PR's description, conversation and threads.
     if (parsed.pathname === "/graphql")
       return Response.json({
         data: {
@@ -1095,11 +1067,8 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     throw new Error(`Unexpected request to ${String(url)}`);
   });
 
-  // Without a pull request automation, nothing is reviewed.
   expect((await hook(pullRequest, "pull_request")).status).toBe(204);
 
-  // The review automation, edited: its prompt leads every review and its model runs it, not the
-  // default for new sessions.
   const created = await automationApi("", "POST", {
     name: "Review pull requests",
     prompt: `Also flag every TODO left in the diff.\n\n${REVIEW_INSTRUCTIONS}`,
@@ -1111,8 +1080,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   const automation = await created.json<ListedAutomation>();
   expect(automation).toMatchObject({ event: "pull_request", enabled: true, readOnly: true });
 
-  // Not eligible: a person's draft (it waits for ready_for_review), forks, senders who may not run
-  // commands, other events and actions.
   for (const ignored of [
     { ...pullRequest, pull_request: { ...pullRequest.pull_request, draft: true } },
     {
@@ -1122,13 +1089,13 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     { ...pullRequest, pull_request: { draft: false, head: { sha, repo: null } } },
     { ...pullRequest, sender: { login: "outsider", type: "User" } },
     { ...pullRequest, sender: { login: "trusted", type: "Bot" } },
-    // Other Apps' bots are not trusted, only this App's own.
+                                                             
     { ...pullRequest, sender: { login: "other-app[bot]", type: "Bot" } },
     { ...pullRequest, sender: { login: "dolly-test[bot]", type: "User" } },
     { ...pullRequest, action: "edited" },
   ])
     expect((await hook(ignored, "pull_request")).status).toBe(204);
-  // Repositories nobody enrolled are not reviewed.
+                                                   
   expect(
     (
       await hook(
@@ -1147,7 +1114,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(reactions).toEqual([]);
 
   expect((await hook(pullRequest, "pull_request")).status).toBe(202);
-  // The same head again (a redelivery, or reopening) is the same review.
+                                                                         
   expect((await hook({ ...pullRequest, action: "reopened" }, "pull_request")).status).toBe(202);
   expect(reactions.filter((reaction) => reaction === "8:eyes")).toHaveLength(1);
   await expect.poll(() => reviews, { timeout: 15_000 }).toHaveLength(1);
@@ -1162,7 +1129,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   });
   expect(reviews[0]?.body).toMatchObject({ body: expect.stringContaining("Looks good to me") });
   expect(prompts).toHaveLength(1);
-  // The automation's prompt, then what the review is about and how to publish it.
+                                                                                  
   expect(prompts[0]).toContain("Also flag every TODO left in the diff.");
   expect(prompts[0]).toContain("Review PR example/project#8");
   expect(prompts[0]).toContain(`(opened by @trusted, head ${sha})`);
@@ -1171,11 +1138,10 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts[0]).toContain("VERDICT: verdict=");
   expect(prompts[0]).toContain(`commit_id ${sha}`);
   expect(prompts[0]).toContain("This session is read-only");
-  // The prompt is JSON-encoded in the request, so check a part of the rule without quotes.
+                                                                                           
   expect(prompts[0]).toContain(PUBLIC_WRITE_RULE.split(": no names")[0]);
   expect(prompts[0]).toContain("MCP servers are not available in this session");
 
-  // A review session is only offered read-only tools.
   // SAFETY: the mock above only records Responses API request bodies, whose input is an item array.
   const offered = (JSON.parse(prompts[0]).input as { type: string; tools?: { name: string }[] }[])
     .flatMap((item) => (item.type === "additional_tools" ? (item.tools ?? []) : []))
@@ -1206,7 +1172,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     threads.find((thread) => thread.thread === `review:example/project#8@${sha}`)?.deliveries,
   ).toEqual([expect.objectContaining({ commentId: `review:${sha}`, outcome: "completed" })]);
 
-  // The review session is read-only; a /dolly command on the same PR starts a writable session.
   const sessions = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const state = await agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const reviewed = state?.threads[`review:example/project#8@${sha}`];
@@ -1221,7 +1186,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
 
   expect(sessions).toEqual({ review: true, commands: undefined });
 
-  // The review is a run of the automation, linked to its session, settled when its task is.
   const reviewSession = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const state = await agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT);
 
@@ -1240,7 +1204,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
       },
     ]);
 
-  // The session list marks the automatic review, so the sidebar can leave it out.
   const listed = await (
     await SELF.fetch("https://worker/api/sessions", { headers })
   ).json<SavedSession[]>();
@@ -1255,14 +1218,12 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     reviewId,
   ]);
 
-  // A draft made ready is reviewed; the agent already published its review, so nothing is added.
   expect(
     (await hook({ ...pullRequest, action: "ready_for_review", number: 9 }, "pull_request")).status,
   ).toBe(202);
   await expect.poll(() => reactions, { timeout: 15_000 }).toContain("9:rocket");
   expect(reviews).toHaveLength(1);
 
-  // Pull requests a Dolly session opened come from this App's own bot, and are reviewed too.
   expect(
     (
       await hook(
@@ -1276,8 +1237,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts.at(-1)).toContain("Review PR example/project#11");
   expect(prompts.at(-1)).toContain("(opened by @dolly-test[bot]");
 
-  // A push to a pull request is reviewed again, in a fresh session of its own that starts from
-  // a digest of the previous review.
   const pushed = "b".repeat(40);
   heads["8"] = pushed;
 
@@ -1297,7 +1256,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts.at(-1)).toContain("New commits have been pushed (by @trusted");
   expect(prompts.at(-1)).toContain(`You reviewed \`${sha.slice(0, 7)}\``);
   expect(prompts.at(-1)).toContain(`You last reviewed \`${sha.slice(0, 12)}\``);
-  // A fresh session carries none of the earlier review's conversation.
+                                                                       
   expect(prompts.at(-1)).not.toContain("Looks good to me");
 
   const sessionsByHead = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -1310,7 +1269,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(sessionsByHead[1]).toBeDefined();
   expect(sessionsByHead[0]).not.toBe(sessionsByHead[1]);
 
-  // A push whose head has already moved on by the time its review would start is skipped.
   const promptCount = prompts.length;
   heads["8"] = "c".repeat(40);
   expect(
@@ -1346,7 +1304,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts).toHaveLength(promptCount);
   expect(reviews).toHaveLength(3);
 
-  // Every review is in the automation's run history, newest first.
   expect(
     (await listAutomations())
       .find((item) => item.id === automation.id)
@@ -1359,11 +1316,9 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     `example/project#8 at ${sha.slice(0, 7)}`,
   ]);
 
-  // Paused, pull requests are ignored again.
   expect((await automationApi(`/${automation.id}`, "PUT", { enabled: false })).status).toBe(200);
   expect((await hook({ ...pullRequest, number: 10 }, "pull_request")).status).toBe(204);
 
-  // Given another trigger, it keeps its reviews as finished runs, and can be run by hand.
   expect(
     (await automationApi(`/${automation.id}`, "PUT", { event: null, readOnly: false })).status,
   ).toBe(200);
@@ -1393,7 +1348,6 @@ it("keeps one pull request automation, and makes the old Settings > GitHub switc
 
   const error = async (response: Response) => (await response.json<{ error: string }>()).error;
 
-  // Nor before the webhook is configured: every delivery would be refused.
   events = ["issue_comment", "pull_request"];
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("github:webhook");
@@ -1407,7 +1361,6 @@ it("keeps one pull request automation, and makes the old Settings > GitHub switc
   });
   events = ["issue_comment"];
 
-  // Reviews can't be turned on while GitHub doesn't send this dolly pull request events.
   const refused = await automationApi("", "POST", review);
   expect(refused.status).toBe(400);
   expect(await error(refused)).toContain("Enable Pull request events");
@@ -1416,7 +1369,7 @@ it("keeps one pull request automation, and makes the old Settings > GitHub switc
   expect(paused.status).toBe(201);
   const { id } = await paused.json<ListedAutomation>();
   expect((await automationApi(`/${id}`, "PUT", { enabled: true })).status).toBe(400);
-  // Editing the prompt of a paused one needs no GitHub check.
+                                                              
   expect((await automationApi(`/${id}`, "PUT", { prompt: "Only look for bugs." })).status).toBe(
     200,
   );
@@ -1424,8 +1377,6 @@ it("keeps one pull request automation, and makes the old Settings > GitHub switc
   events = ["issue_comment", "pull_request"];
   expect((await automationApi(`/${id}`, "PUT", { enabled: true })).status).toBe(200);
 
-  // Only one automation answers pull requests, and it has no schedule, repository, MCP servers or
-  // runs by hand: the review pipeline decides where and when it runs.
   const second = await automationApi("", "POST", { ...review, name: "Second", enabled: false });
   expect(second.status).toBe(400);
   expect(await error(second)).toContain(`"Review pull requests" already runs when`);
@@ -1443,8 +1394,6 @@ it("keeps one pull request automation, and makes the old Settings > GitHub switc
   expect(run.status).toBe(409);
   expect(await error(run)).toContain("can't be run by hand");
 
-  // An owner who had reviews switched on in Settings > GitHub gets the automation, enabled, on the
-  // review model they had chosen, once, even at the automation limit.
   await clearAutomations();
 
   for (let index = 0; index < 50; index++)

@@ -1,15 +1,9 @@
-/**
- * How a tool call reads to a person, shared by the transcript (web/src/lib/api.ts), thread cards
- * and the session list's `activity` (session-activity.ts), so they all word a step the same way.
- */
 
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-/** A tool call as a transcript block carries it. */
 export type ToolCall = { name?: string | undefined; arguments?: unknown };
 
-/** A step's recognisable arguments, and the file it reads or writes, if any. */
 export type StepDetail = { detail: string; file?: { prefix: string; path: string } };
 
 const ToolArguments = Schema.Struct({
@@ -30,7 +24,6 @@ const ScheduleArguments = Schema.Struct({
   id: Schema.optional(Schema.String),
 });
 
-/** When a schedule_prompt call fires, then what it says: `in 2h · Start the migration…`. */
 function scheduleDetail(block: ToolCall) {
   const args = Option.getOrUndefined(
     Schema.decodeUnknownOption(ScheduleArguments)(block.arguments),
@@ -60,7 +53,6 @@ const WaitArguments = Schema.Struct({
   ref: Schema.optional(Schema.String),
 });
 
-/** What a wait_for call watches: `owner/repo#12` or `owner/repo release.yml @ v1.2.0`. */
 function waitDetail(block: ToolCall) {
   const args = Option.getOrUndefined(Schema.decodeUnknownOption(WaitArguments)(block.arguments));
 
@@ -75,10 +67,6 @@ function waitDetail(block: ToolCall) {
 
 const OperationArguments = Schema.Struct({ operation: Schema.Unknown });
 
-/**
- * The most recognisable arguments of a tool call, such as its command or file
- * path, prefixed by the action for multi-action tools (`checkout owner/repo`).
- */
 function stepArguments(block: ToolCall) {
   const nested = Option.getOrUndefined(
     Schema.decodeUnknownOption(OperationArguments)(block.arguments),
@@ -108,7 +96,6 @@ export function stepDetail(block: ToolCall): StepDetail {
   const detail = [prefix, target].filter(Boolean).join(" ");
   const path = args.file_path ?? args.path;
 
-  // Preview's `path` is a URL path, not a file.
   return args.command === undefined && path && block.name !== "preview"
     ? { detail, file: { prefix, path } }
     : { detail };
@@ -121,7 +108,6 @@ const basename = (path: string) => path.split("/").filter(Boolean).at(-1) ?? pat
 export const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max - 1)}…` : text;
 
-/** One tool call as a step a person would name: "Editing checkout.tsx", "Running pnpm test". */
 export function stepSummary(step: StepLike): string {
   const file = step.file && basename(step.file.path);
   const detail = clip(step.detail.split("\n")[0]?.trim() ?? "", 80);

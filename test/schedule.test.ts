@@ -57,7 +57,6 @@ const answer = (text: string) =>
     content: [{ type: "output_text", text, annotations: [] }],
   });
 
-/** Arguments of a schedule tool call the fake model makes. */
 type ToolArguments = { prompt?: string; in_minutes?: number; at?: string; id?: string };
 
 const call = (name: string, input: ToolArguments) =>
@@ -74,7 +73,6 @@ const ToolOutput = Schema.Struct({
   output: Schema.String,
 });
 
-/** The model's request: its serialized input and the latest tool output, if any. */
 async function modelRequest(init: RequestInit | undefined) {
   const request = Schema.decodeUnknownSync(
     Schema.fromJsonString(Schema.Struct({ input: Schema.Array(Schema.Unknown) })),
@@ -121,7 +119,6 @@ const userEntries = async (id: string) =>
 
 const realNow = Date.now.bind(Date);
 
-/** Move the shared isolate's clock `ms` past real time and fire the Agent's alarm. */
 async function advance(ms: number) {
   const now = realNow();
   vi.spyOn(Date, "now").mockImplementation(() => now + ms);
@@ -137,7 +134,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the advanced test clock, so no OAuth refresh is attempted.
+                                                                            
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -173,7 +170,6 @@ it("delivers a scheduled prompt into the same session after the delay, across ev
   expect(before).toMatch(/\\"id\\":\\"[^"\\]+\\",\\"at\\":/);
   expect(before).not.toContain("Ran the scheduled work");
 
-  // Nothing is delivered before the time, even when the alarm fires early.
   await abortAllDurableObjects();
   await advance(60 * 60_000);
   await new Promise((resolve) => setTimeout(resolve, 200));
@@ -296,7 +292,6 @@ it("refuses to schedule from a Slack intake thread, whose text is not only the o
 
   const id = await root();
 
-  // Mark this conversation as a Slack intake thread, as slack-inbox.ts does on creation.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const conversationId = await state.storage.get<ConversationId>(`session:${id}`);
 
@@ -357,7 +352,6 @@ it("lets the owner send a message later from the web app, retry safely and cance
     await created.json(),
   );
 
-  // A retried request returns the same schedule; reusing its ID for other text is refused.
   expect(await (await sendLater(id, body)).json()).toMatchObject({ id: first.id });
   expect((await sendLater(id, { ...body, content: "Something else" })).status).toBe(409);
 
@@ -394,7 +388,6 @@ it("lets the owner send a message later from the web app, retry safely and cance
     ).status,
   ).toBe(404);
 
-  // Bad input never schedules.
   expect(
     (await sendLater(id, { content: "x", at: "tomorrow", requestId: crypto.randomUUID() })).status,
   ).toBe(409);
@@ -441,7 +434,6 @@ it("lists a session as waiting on the owner once its scheduled follow-up fails",
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    // The scheduled follow-up's run fails terminally, so Pi's afterRun never runs for it.
     if (serialized.includes("[Scheduled prompt "))
       return Response.json(
         {
@@ -477,7 +469,6 @@ it("lists a session as waiting on the owner once its scheduled follow-up fails",
   await expect.poll(() => userEntries(id), { timeout: 4000 }).toBe(2);
   await expect.poll(() => transcript(id), { timeout: 4000 }).toContain("model_not_found");
 
-  // Nothing will wake it now: the next move is the owner's, though the text is the last answer's.
   await expect
     .poll(status, { timeout: 4000 })
     .toMatchObject({ text: "Scheduled the migration for later.", waitingOn: "owner" });

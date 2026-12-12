@@ -88,7 +88,7 @@ it("promotes the original queued input atomically without duplication or crossin
   try {
     const first = await send("Work on this");
     await expect.poll(() => model.mock.calls.length).toBeGreaterThan(0);
-    // Queued as an older web app queued the owner's messages: the owner's sends no longer queue.
+                                                                                                 
     const queued = await queueInput(id, "Actually, use pnpm", "followUp", true);
     const later = await queueInput(id, "Then run tests", "followUp", true);
 
@@ -106,8 +106,6 @@ it("promotes the original queued input atomically without duplication or crossin
       ]);
     });
 
-    // Complete a tool-calling response. The promoted input must join this run
-    // at its tool boundary, while the ordinary follow-up stays queued.
     const call = {
       type: "function_call",
       id: "fc_test",
@@ -225,14 +223,12 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     const first = await send("Work on this");
     await expect.poll(() => requests.length).toBe(1);
 
-    // Queued as an older web app queued the owner's messages: the owner's sends no longer queue.
     const a = await queueInput(id, "A: first queued", "followUp", true);
     const b = await queueInput(id, "B: second queued", "followUp", true);
     const dropped = await queueInput(id, "Never mind this one", "followUp", true);
     const edited = await queueInput(id, "Fix the typo", "followUp", true);
     const steered = await queueInput(id, "Use pnpm", "steer", true);
 
-    // Another sender's message (a handoff, a schedule) is queued but not the owner's to edit.
     const foreign = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
       const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
       const conversation = await agent["harness"].conversation(conversationId, BACKGROUND_CONTEXT);
@@ -254,7 +250,6 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
       { id: foreign, mode: "followUp" },
     ]);
 
-    // The browser's snapshot names the owner's own messages while some are queued.
     const snapshot = await (
       await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })
     ).json<{
@@ -266,14 +261,12 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     );
     expect(snapshot.docs["app.owner-inputs"]?.submissions).not.toContain(foreign);
 
-    // Withdrawing: the running input, another session's view and a repeat are refused.
     expect((await queue(id, `/${first}`, "DELETE")).status).toBe(409);
     expect((await queue(other, `/${dropped}`, "DELETE")).status).toBe(409);
     expect((await queue(id, "/0", "DELETE")).status).toBe(400);
     expect((await queue(id, `/${dropped}`, "DELETE")).status).toBe(200);
     expect((await queue(id, `/${dropped}`, "DELETE")).status).toBe(409);
 
-    // Editing takes the owner's text back out of the queue; text they didn't type stays.
     const refused = await queue(id, `/${foreign}/edit`, "POST");
     expect(refused.status).toBe(409);
     const taken = await queue(id, `/${edited}/edit`, "POST");
@@ -281,7 +274,6 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     expect(await taken.json()).toEqual({ content: "Fix the typo" });
     expect((await queue(id, `/${edited}/edit`, "POST")).status).toBe(409);
 
-    // A message with an attached PDF can't go back into a draft: refused, and still queued.
     const pdf = await queueInput(
       id,
       [
@@ -298,7 +290,6 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
     expect((await queue(id, `/${pdf}/edit`, "POST")).status).toBe(409);
     expect((await queue(id, `/${pdf}`, "DELETE")).status).toBe(200);
 
-    // Reordering must name exactly the queued follow-ups; steers keep their place.
     expect((await reorder([b, a])).status).toBe(409);
     expect((await reorder([b, a, foreign, steered])).status).toBe(409);
     expect((await reorder([b, b, a])).status).toBe(409);
@@ -312,7 +303,6 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
       { id: a, mode: "followUp" },
     ]);
 
-    // Answer the first turn: the steer joins, and the head of the reordered queue runs next.
     const message = {
       type: "message",
       id: "msg_test",
@@ -344,7 +334,6 @@ it("steers, withdraws, edits and reorders queued messages, then delivers the que
 
     await expect.poll(() => requests.length).toBe(2);
 
-    // One queued message per turn: the rest wait, in the order the owner chose.
     await expect.poll(inbox).toEqual([
       { id: b, mode: "followUp" },
       { id: a, mode: "followUp" },
@@ -582,8 +571,6 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
       ...extra,
     });
 
-    // Rejected before reaching the model: wrong type, not a PDF, broken base64, too many PDFs,
-    // too many pages in all, and attachments past 20 MB together.
     for (const body of [
       { documents: [pdf({ mimeType: "text/plain" })] },
       { documents: [pdf({ data: btoa("not a PDF") })] },
@@ -606,8 +593,6 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
     ).toBe(202);
     await expect.poll(() => requests.length).toBe(1);
 
-    // The provider's own PDF block, after the owner's words; the name can't break out of JSON or
-    // the stored block's attribute.
     const native =
       model === "gpt-6-luna"
         ? /"type":\s*"input_file",\s*"filename":\s*"Q3 _report_.pdf",\s*"file_data":\s*"data:application\/pdf;base64,/
@@ -630,7 +615,6 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
     expect(await read()).toContain(`ref=\\"r2://${stored.objects[0].key}\\"`);
     expect(await read()).not.toContain(data);
 
-    // The rail's index shows the owner's words and counts the PDF.
     const index = await (
       await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
     ).json<{ prompts: { text: string; documents?: number }[] }>();
@@ -639,7 +623,6 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
       expect.objectContaining({ text: "Summarize the revenue section", documents: 1 }),
     ]);
 
-    // A later turn, after a restart, still carries the PDF: it is read back from R2.
     await expect.poll(read).toContain("model_error");
     await abortAllDurableObjects();
 
@@ -653,7 +636,6 @@ it.each(["gpt-6-luna", "claude-haiku-5-5"])(
     await expect.poll(() => requests.length).toBe(2);
     expectNative(requests[1]);
 
-    // A PDF alone is a whole prompt, with no empty text block for the provider to reject.
     expect((await send({ content: "  ", documents: [pdf({ name: "only.pdf" })] })).status).toBe(
       202,
     );
@@ -751,7 +733,6 @@ it("streams over a hibernatable WebSocket that resumes its watch after a wake", 
   });
   socket.accept();
 
-  // A sidebar feed socket hibernates in the same object; resuming streams must leave it open.
   const feedResponse = await SELF.fetch("https://worker/api/events", {
     headers: { ...headers, Upgrade: "websocket", Origin: "https://worker" },
   });
@@ -769,14 +750,12 @@ it("streams over a hibernatable WebSocket that resumes its watch after a wake", 
   try {
     await expect.poll(() => snapshots.length).toBe(1);
 
-    // Accepted through the hibernation API, tagged with its session for a woken instance.
     await runInDurableObject(agent, async (instance, state) => {
       const sockets = state.getWebSockets("stream");
       expect(sockets).toHaveLength(1);
       expect(sockets[0]!.deserializeAttachment()).toEqual({ session: id });
       expect(state.getWebSockets("sessions")).toHaveLength(1);
 
-      // Simulate hibernation: drop the in-memory watch, then wake as a new instance would.
       for (const stop of instance.streams.values()) stop();
 
       expect(instance.streams.size).toBe(0);
@@ -958,7 +937,7 @@ it.each([
     const other = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
     expect(other.status).toBe(201);
     expect(await other.json()).toMatchObject({ model: "gpt-6-luna" });
-    // Creating another session and recovering the object must not change this model.
+                                                                                     
     await abortAllDurableObjects();
 
     const body = JSON.stringify({
@@ -990,7 +969,7 @@ it.each([
     expect(transcript.status).toBe(200);
     expect(transcript.headers.get("Content-Type")).toContain("application/json");
     const snapshot = await transcript.json();
-    // Decode a real Pi transcript with the browser contract, not a hand-written wire fixture.
+                                                                                              
     const browserSnapshot = Schema.decodeUnknownSync(Snapshot)(snapshot);
     expect(browserSnapshot.entries.length).toBeGreaterThan(0);
     expect(
@@ -1070,7 +1049,7 @@ it("switches an existing session's model, refusing providers that aren't connect
 
   const switched = await settings({ model: "gpt-6-sol" });
   expect(switched.status).toBe(200);
-  // The response carries the effort the new model runs at (here unchanged).
+                                                                            
   expect(await switched.json()).toEqual({ model: "gpt-6-sol", thinkingLevel: "high" });
   expect(await current()).toEqual({ model: "gpt-6-sol", thinkingLevel: "high" });
 
@@ -1093,7 +1072,7 @@ it("switches an existing session's model, refusing providers that aren't connect
 });
 
 it("keeps a compaction summary out of the rail's prompt index", async () => {
-  // No provider: every run fails at the model, which is enough to commit each prompt's entry.
+                                                                                              
   mockFetch(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
   );
@@ -1119,7 +1098,6 @@ it("keeps a compaction summary out of the rail's prompt index", async () => {
   await send("First task");
   await expect.poll(async () => (await prompts()).prompts.length).toBe(1);
 
-  // A compaction summary is Pi's user-role message nobody typed: it must not become a prompt.
   await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
     const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
 
@@ -1163,9 +1141,6 @@ it("ends a prompt's turn at a compaction summary, as the transcript does", async
   const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
   const { id } = await created.json<{ id: string }>();
 
-  // A compaction can land between a prompt and its reply (the threshold case in
-  // test/long-turn.test.ts). The browser starts a promptless turn at it, so the reply belongs to no
-  // rail card; the indexed card must agree, or loading the history would strip its reply.
   await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
     const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
 
@@ -1219,7 +1194,6 @@ it("ends a prompt's turn at a compaction summary, as the transcript does", async
     await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
   ).text();
 
-  // The summary is no prompt, and the prompt before it claims no reply.
   expect(
     JSON.parse(body).prompts.map(({ text, reply }: { text: string; reply?: string }) => ({
       text,
@@ -1240,8 +1214,6 @@ it("keeps an odd-shaped compaction entry as ordinary prompts, as the transcript 
   await runInDurableObject(env.AGENT.getByName("owner"), async (instance, state) => {
     const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
 
-    // Not the shape the transcript shows as a notice (exactly one user message carrying a summary),
-    // so both sides keep it as the owner's messages rather than a notice here and a prompt there.
     await instance["harness"].commit(async (tx) => {
       await tx.appendEntry(conversationId, {
         kind: CompactionEntry.kind,

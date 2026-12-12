@@ -2,9 +2,6 @@ import * as Schema from "effect/Schema";
 import { expect, test } from "./browser";
 import type { SavedSession } from "../src/lib/api";
 
-// The needs-attention dot (src/attention.ts) on workspace, worker and orchestrator rows, against
-// fixture sessions: the server decides attention; the sidebar rolls it up and clears it on open.
-
 const Update = Schema.Struct({ seen: Schema.optional(Schema.Number) });
 
 const now = Date.now();
@@ -30,7 +27,7 @@ const fixtures = (): SavedSession[] => [
     attention: { reason: "question", at: now - 10_000, detail: "Redirect the old page?" },
   },
   { ...base, id: "plain", title: "Recent work", updatedAt: now - 3_600_000 },
-  // Running, with a worker whose pull request is ready: attention wins on the rolled-up row.
+                                                                                             
   {
     ...base,
     id: "api",
@@ -54,7 +51,7 @@ const fixtures = (): SavedSession[] => [
     },
     attention: { reason: "pr_ready", at: now - 20_000 },
   },
-  // Idle, needing the owner itself and through a failed worker.
+                                                                
   {
     ...base,
     id: "billing",
@@ -92,7 +89,6 @@ test.beforeEach(async ({ page }) => {
       const id = path.split("/").at(-1) ?? "";
       const { seen } = Schema.decodeUnknownSync(Update)(request.postDataJSON());
 
-      // As the server does: seen clears that session's attention only, not its workers'.
       if (seen !== undefined) {
         seenRequests.push(id);
         seenAt.set(id, seen);
@@ -147,17 +143,14 @@ test("shows the needs-attention dot on workspace, worker and orchestrator rows, 
   const billing = orchestrators.locator(".workspace-row").filter({ hasText: "Own billing" });
   const ledger = orchestrators.locator(".workspace-child").filter({ hasText: "invoice rounding" });
 
-  // Orchestrators start collapsed: open both to see the dots on their workers.
   await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
   await orchestrators.getByRole("button", { name: "Show workers of Own billing" }).click();
 
-  // A workspace row: its question, with the question as the tooltip. Others show no dot.
   const question = docs.getByLabel("Needs you: question", { exact: true });
   await expect(question).toHaveCount(1);
   await expect(question).toHaveAttribute("title", "Needs you: question. Redirect the old page?");
   await expect(plain.getByLabel(/^Needs you/)).toHaveCount(0);
 
-  // An orchestrator that is working still shows its worker's ready pull request: attention wins.
   await expect(
     api.getByLabel("Needs you: pull request ready to merge", { exact: true }),
   ).toHaveCount(1);
@@ -166,33 +159,28 @@ test("shows the needs-attention dot on workspace, worker and orchestrator rows, 
     rate.getByLabel("Needs you: pull request ready to merge", { exact: true }),
   ).toHaveCount(1);
 
-  // An idle orchestrator rolls up its own question and its worker's failure: the newest shows.
   await expect(billing.getByLabel("Needs you: question", { exact: true })).toHaveCount(1);
   await expect(ledger.getByLabel("Needs you: run failed", { exact: true })).toHaveCount(1);
 
   if (shots) await page.screenshot({ path: `${shots}/attention.png` });
 
-  // Opening the worker sees it; its orchestrator, still running, goes back to working.
   await rate.click();
   await expect(rate.getByLabel(/^Needs you/)).toHaveCount(0);
   await expect(api.getByLabel("Agent working", { exact: true })).toHaveCount(1);
   expect(seenRequests).toEqual(["rate"]);
-  // It acknowledges the attention it showed, so a newer one the list hadn't fetched would stay.
+                                                                                                
   expect(seenAt.get("rate")).toBe(now - 20_000);
 
-  // Opening an orchestrator sees only its own: its failed worker still needs the owner.
   await billing.click();
   await expect(billing.getByLabel("Needs you: run failed", { exact: true })).toHaveCount(1);
   await expect(ledger.getByLabel("Needs you: run failed", { exact: true })).toHaveCount(1);
   expect(seenRequests).toEqual(["rate", "billing"]);
 
-  // And a workspace's tab.
   await docs.click();
   await expect(docs.getByLabel(/^Needs you/)).toHaveCount(0);
   await expect(docs.getByLabel(/Pull request|No pull request|No repository/)).toHaveCount(1);
   expect(seenRequests).toEqual(["rate", "billing", "docs"]);
 
-  // The server agrees, so a refetch keeps them cleared.
   await page.reload();
   await expect(rate.getByLabel(/^Needs you/)).toHaveCount(0);
   await expect(docs.getByLabel(/^Needs you/)).toHaveCount(0);

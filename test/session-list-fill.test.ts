@@ -61,7 +61,6 @@ it.each(["stable", "unseen failure", "attention cleared"] as const)(
           expect(agent["sessionsVersion"]).toBe(before);
           expect(await state.storage.get("sessions-version-bump")).toEqual(beforeRecord);
 
-          // With a complete table and no dirty rows, the next two passes claim distinct guards.
           for (const guard of ["sweep", "presence"] as const) {
             expect(agent["sessionList"].taskLastRun(guard)).toBe(0);
             await agent["sessionListMaintenance"](globals.redaction, globals);
@@ -107,8 +106,6 @@ it.each(["sweep_heal", "drain"] as const)(
         live.runFailure = { taskId: 1 as never, inputs: [], reason: "model_error" };
       }, BACKGROUND_CONTEXT);
 
-      // Without a mark the sweep both stores the first sighting and heals the attention field.
-      // With a backlog the oldest mark must be rebuilt in the first bounded drain instead.
       if (cause === "drain") {
         agent["sessionList"].markDirty([String(id)]);
         agent["sessionList"].markDirty(ids.slice(1).map(String));

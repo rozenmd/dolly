@@ -68,10 +68,8 @@ const callTool = (name: string, args: () => Record<string, Argument>) => () =>
     arguments: JSON.stringify(args()),
   });
 
-/** A `dolly` call; its arguments are read when the model asks, so they can use earlier results. */
 const dolly = (args: () => Record<string, Argument>) => callTool("dolly", args);
 
-/** Model responses in order; title requests get an unusable answer, so titles stay first lines. */
 function model(responses: Array<() => Response>) {
   mockFetch(async (input) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -102,7 +100,6 @@ async function conversationOf(id: string) {
   );
 }
 
-/** Every indexed row's entry, role and text for one session. */
 async function indexedRows(id: string) {
   const conversationId = await conversationOf(id);
 
@@ -116,7 +113,6 @@ async function indexedRows(id: string) {
   );
 }
 
-/** Send a prompt and wait until the turn has ended and been indexed through `final`. */
 async function run(id: string, content: string, final: string) {
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
@@ -137,7 +133,6 @@ const Reply = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
 
 type Result = Record<string, Schema.Json>;
 
-/** The `dolly` tool results of a session, in order, with their serialized length. */
 async function dollyResults(id: string) {
   const snapshot = decode(
     await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text(),
@@ -198,7 +193,6 @@ const hitsOf = (result: Result | undefined) =>
 const messagesOf = (result: Result | undefined) =>
   Schema.decodeUnknownSync(Schema.Array(Message))(result?.messages ?? []);
 
-/** Stand in for GitHub's answer about repository visibility (the App's repository list). */
 async function visibilities(known: Record<string, "public" | "private">) {
   await runInDurableObject(agent(), (instance) => {
     instance["repositoryVisibilities"] = async (names: readonly string[]) =>
@@ -253,7 +247,6 @@ it("searches every session's transcript, ranked and paged, with labelled hits", 
   await run(reader, "What do we know about albatrosses?", "Done");
   const [first, second, third, tools, scoped, quoted, dated, everything] = await results(reader);
 
-  // Paging walks every hit once; the best match (three mentions) ranks first.
   const paged = [...hitsOf(first), ...hitsOf(second), ...hitsOf(third)];
 
   expect(first).toMatchObject({ ok: true, nextOffset: 2, backfillComplete: true });
@@ -281,14 +274,13 @@ it("searches every session's transcript, ranked and paged, with labelled hits", 
       expect.objectContaining({ session: sighting, role: "user", repository: null }),
     ]),
   );
-  // The reader's own search calls are never indexed, so they don't find themselves.
+                                                                                    
   expect(paged.some((hit) => hit.session === reader)).toBe(false);
 
   expect(hitsOf(tools).length).toBeGreaterThan(0);
   expect(hitsOf(tools).every((hit) => ["toolCall", "toolResult"].includes(hit.role))).toBe(true);
   expect(hitsOf(scoped).map((hit) => hit.session)).toEqual([sighting]);
 
-  // Unbalanced quotes aren't valid FTS5: searched again as literal words.
   expect(quoted).toMatchObject({ ok: true, quotedQuery: expect.stringContaining("literal") });
   expect(hitsOf(quoted)[0]).toMatchObject({ session: survey });
 
@@ -317,7 +309,6 @@ it("answers a narrowed query from a search object through the Worker's own bindi
     text: `albatross notes for ${session}`,
   });
 
-  // A session whose object told the shard where its text comes from, and one that told it nothing.
   await shard.push({
     session: open,
     after: 0,
@@ -327,14 +318,12 @@ it("answers a narrowed query from a search object through the Worker's own bindi
   });
   await shard.push({ session: closed, after: 0, parts: [part(closed)] });
 
-  // The unfiltered page is both, with no echo at all.
   const all = await search();
 
   expect(all.total).toBe(2);
   expect(all).not.toHaveProperty("applied");
   expect(all).not.toHaveProperty("sessions");
 
-  // A narrowed page is one, and says which filters it applied and which names to re-check.
   const narrowed = await search({ publicOnly: true, repository: "EXAMPLE-ORG/Bird-Survey" });
 
   expect(narrowed.total).toBe(1);
@@ -347,8 +336,6 @@ it("answers a narrowed query from a search object through the Worker's own bindi
     filtersApplied({ repository: "example-org/bird-survey", publicOnly: true }, narrowed),
   ).toBe(true);
 
-  // The session that never sent metadata matches neither filter, and the one that attached a
-  // second repository does not match it: the filter is the primary one.
   expect((await search({ publicOnly: true })).hits.map((hit) => hit.session)).toEqual([open]);
   expect((await search({ repository: "example-org/notes" })).total).toBe(0);
   expect((await search({ repository: "example-org/bird-survey" })).total).toBe(1);
@@ -375,7 +362,6 @@ it("labels private hits and restates the public-write rule in a public repositor
   const open = await session("example-org/open-site");
   await run(open, "Publish the pangolin docs", "Pangolin docs published");
 
-  // Primary checkout public, but it attached a private repository: its text may come from either.
   const mixed = await session("example-org/open-site");
 
   await runInDurableObject(agent(), async (instance, state) => {
@@ -414,7 +400,6 @@ it("labels private hits and restates the public-write rule in a public repositor
   );
   expect(hitsOf(publicOnly).some((hit) => hit.session === mixed)).toBe(false);
 
-  // Reading a private session from a public one carries the same note; reading a public one doesn't.
   expect(readHidden).toMatchObject({
     ok: true,
     privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
@@ -435,7 +420,6 @@ it("labels private hits and restates the public-write rule in a public repositor
   expect(hitsOf(publicOnly).every((hit) => hit.visibility === "public")).toBe(true);
   expect(publicOnly).not.toHaveProperty("privateHits");
 
-  // A session outside a public repository gets the labels but not the note.
   const privateReader = await session();
   await run(privateReader, "And pangolin?", "Searched too");
   const [plain] = await results(privateReader);
@@ -526,7 +510,6 @@ it("reads windows of a transcript around, before and after an entry", async () =
   await run(work, "Schedule a heron check", "Step two: scheduled a heron check");
   await run(work, "Restart the workers", "Step three: restarted the workers");
 
-  // The entry the search index has for the heron tool call, as a search hit would give it.
   const rows = await indexedRows(work);
   const heron = rows.find((row) => row.kind === "toolCall")!.entry_id;
   const middle = () => heron;
@@ -537,7 +520,6 @@ it("reads windows of a transcript around, before and after an entry", async () =
 
   const entries = messagesOf(whole).map((message) => message.entry);
 
-  // Without window arguments: the newest messages, oldest first, each with its entry id.
   expect(entries.length).toBeGreaterThan(6);
   expect([...entries].sort((a, b) => a - b)).toEqual(entries);
   expect(whole).not.toHaveProperty("nextAfter");
@@ -552,10 +534,8 @@ it("reads windows of a transcript around, before and after an entry", async () =
   expect(messagesOf(after).every((message) => message.entry > heron)).toBe(true);
   expect(after).toMatchObject({ nextBefore: messagesOf(after)[0]?.entry });
 
-  // Cursors chain: what comes before `after`'s window ends where `around` started reading.
   expect(messagesOf(before).at(-1)!.entry).toBeLessThan(messagesOf(after)[0]!.entry);
 
-  // Without full, tool calls by name only; with it, arguments and the result's redacted text.
   const call = messagesOf(around).find((message) => message.entry === heron);
 
   expect(call).toMatchObject({ tools: ["schedule_prompt"] });
@@ -575,7 +555,6 @@ it("reads windows of a transcript around, before and after an entry", async () =
     ]),
   );
 
-  // Arguments and output are redacted value by value: JSON escaping hides no quoted password.
   expect(JSON.stringify(full)).toContain("DB_PASSWORD=[redacted]");
   expect(JSON.stringify([whole, around, before, after, full])).not.toContain("dollar test");
 
@@ -610,7 +589,6 @@ it("keeps read_session within 40 KB, dropping whole older entries with a cursor"
   await run(reader, "Read the big session", "Read");
   const [read, searched, around] = await dollyResults(reader);
 
-  // Trimming around an entry keeps that entry, dropping the farther edges first.
   expect(around?.size).toBeLessThanOrEqual(40_000);
   expect(messagesOf(around?.result).map((message) => message.entry)).toContain(firstEntry);
 
@@ -636,8 +614,6 @@ it("withholds a snippet whose text holds a secret configured after it was indexe
   const notes = await session();
   await run(notes, "The passphrase is violet meadow seven", "Stored the passphrase");
 
-  // Now that value becomes a known secret (an API key the owner connects, through the writer
-  // that drops owner's in-memory redaction list).
   await runInDurableObject(agent(), (instance) =>
     Effect.runPromise(
       instance["credentials"].put("anthropic", { type: "api_key", key: "violet meadow seven" }),

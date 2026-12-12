@@ -20,7 +20,7 @@ export default defineConfig(async () => ({
     sequence: { sequencer: TimingSequencer },
     include: ["test/container/*.test.ts"],
     testTimeout: 300_000,
-    // Avoid oversized warm-module WebSocket frames (workers-sdk#16349).
+                                                                        
     fsModuleCache: false,
   },
 }));

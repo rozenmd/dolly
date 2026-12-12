@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } fr
 import { ArrowUpIcon, Bars2Icon, PencilIcon, TrashIcon } from "@heroicons/react/16/solid";
 import type { QueuedMessage } from "../lib/api";
 
-/** Move `id` to `index`, keeping the others in order. */
 function moved(items: readonly QueuedMessage[], id: number, index: number) {
   const item = items.find((candidate) => candidate.id === id);
 
@@ -16,12 +15,6 @@ function moved(items: readonly QueuedMessage[], id: number, index: number) {
 const sameOrder = (a: readonly QueuedMessage[], b: readonly QueuedMessage[]) =>
   a.length === b.length && a.every((item, index) => item.id === b[index]?.id);
 
-/**
- * Messages waiting for the running turn to finish. They go to the agent one turn each, in this
- * order. Each can be edited back into the composer (text the owner typed), deleted,
- * or sent now: folded into the running turn at its next step. Drag a row's handle to reorder, or
- * focus the handle and use the arrow keys.
- */
 export function MessageQueue({
   queued,
   disabled,
@@ -35,16 +28,15 @@ export function MessageQueue({
   onSteer: (id: number) => void;
   onEdit: (id: number) => void;
   onDelete: (id: number) => void;
-  /** Resolves false when the server refused the order, which puts the shown order back. */
+                                                                                           
   onReorder: (order: readonly number[]) => Promise<boolean>;
 }) {
-  // The order shown: the server's, or the one being dragged until the server catches up.
+                                                                                         
   const [local, setLocal] = useState<readonly QueuedMessage[] | null>(null);
   const [dragging, setDragging] = useState<number>();
   const rows = useRef(new Map<number, HTMLLIElement>());
   const shown = local ?? queued;
 
-  // A new queue from the server is its word: drop the local order unless a drag is still going.
   const serverOrder = queued.map((item) => item.id).join();
 
   const draggingNow = useRef(dragging);
@@ -54,12 +46,10 @@ export function MessageQueue({
     if (draggingNow.current === undefined) setLocal(null);
   }, [serverOrder]);
 
-  // A drag in progress when the queue goes away stops listening.
   const stopDrag = useRef<() => void>(undefined);
 
   useEffect(() => () => stopDrag.current?.(), []);
 
-  // The drag's window listeners outlive the render that started them; they commit through this.
   const latest = useRef({ commit });
   latest.current = { commit };
 
@@ -85,12 +75,10 @@ export function MessageQueue({
     event.preventDefault();
     stopDrag.current?.();
 
-    // Followed on the window, not by capturing the pointer on the handle: moving the row in the
-    // DOM drops pointer capture, so the release would never reach the handle and never save.
     let order = shown;
 
     const onMove = (move: globalThis.PointerEvent) => {
-      // The row whose middle the pointer has passed sets the dragged row's new place.
+                                                                                      
       const index = order.filter((item) => {
         if (item.id === id) return false;
         const rect = rows.current.get(item.id)?.getBoundingClientRect();

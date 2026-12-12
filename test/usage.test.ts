@@ -42,7 +42,6 @@ function claudeReply(extra: Record<string, string>) {
   );
 }
 
-/** Request bodies these tests send to the Worker API. */
 type RequestBody = { token?: string; model?: string; content?: string; requestId?: string };
 
 const call = (path: string, method = "GET", body?: RequestBody) =>
@@ -164,7 +163,7 @@ it("reads live Claude usage including model-scoped weekly limits", async () => {
     ],
   });
   expect(fetch).toHaveBeenCalledTimes(1);
-  // Without refresh the stored snapshot is served with no upstream request.
+                                                                            
   expect((await usage())["anthropic"]?.usage?.source).toBe("live");
   expect(fetch).toHaveBeenCalledTimes(1);
 });
@@ -192,7 +191,6 @@ it("reports ChatGPT as connected without contacting OpenAI, since connected apps
   expect((await usage())["openai"]).toMatchObject({ connected: false, usage: null });
 });
 
-/** A connected-app Responses SSE stream answering `text`. */
 function chatgptReply(text: string) {
   const message = {
     type: "message",
@@ -235,8 +233,6 @@ const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot));
 it("uses the connected-app credential for ChatGPT when a leftover Codex credential and choice are stored", async () => {
   const codexAccess = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-codex" }, exp: 9_999_999_999 }))}.signature`;
 
-  // What a reverted Codex sign-in leaves behind: its own OAuth token and the saved choice, next to
-  // the connected app's credential. Nothing reads either key now, so both stay in storage.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
@@ -255,7 +251,7 @@ it("uses the connected-app credential for ChatGPT when a leftover Codex credenti
     });
     await state.storage.put("chatgpt:sign-in", "codex");
   });
-  // A fresh instance reads storage as it would after a restart.
+                                                                
   await abortAllDurableObjects();
 
   const model = mockFetch(async () => chatgptReply("Hello from the connected app"));
@@ -280,7 +276,6 @@ it("uses the connected-app credential for ChatGPT when a leftover Codex credenti
   expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${access}`);
   expect(JSON.stringify(model.mock.calls)).not.toContain(codexAccess);
 
-  // The answer lands: the connected-app request runs to a normal end, not an error.
   await expect
     .poll(
       async () => {
@@ -313,14 +308,11 @@ it("uses the connected-app credential for ChatGPT when a leftover Codex credenti
     expect.objectContaining({ stopReason: "error" }),
   );
 
-  // One ChatGPT row, reported from the connected app's credential; no Codex row and no error.
   const reports = await usage();
   expect(reports["openai"]).toEqual({ providerId: "openai", connected: true, usage: null });
   expect(reports).not.toHaveProperty("openai-codex");
   expect(Object.values(reports).filter((report) => report.error !== undefined)).toEqual([]);
 
-  // Only the Codex credential left: ChatGPT is simply not connected, and the leftover keys stay in
-  // storage unread rather than being cleaned up.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
   });

@@ -57,7 +57,7 @@ it("gives the model authoritative primary/active repository context without inve
   expect(prompt).toContain('"ref":"develop"');
   expect(prompt).toContain('"branch":"dolly/session-42"');
   expect(prompt).toContain("empty repository discovery");
-  // Visibility the host doesn't know yet is unknown, which the rule treats as private.
+                                                                                       
   expect(prompt).toContain('"primaryVisibility":"unknown"');
   expect(prompt).toContain(PUBLIC_WRITE_RULE);
 
@@ -99,7 +99,7 @@ it("keeps the primary repo anchored while attaching and switching isolated check
   expect(() =>
     selectRepository(state, { action: "checkout", repository: "org/secondary", ref: "main" }, "42"),
   ).toThrow("preserve its changes");
-  // Durable JSON round-trips preserve selection and sandbox identity.
+                                                                      
   const restored: WorkspaceState = JSON.parse(JSON.stringify(state));
   expect(activeWorkspace(restored, "42")).toEqual(secondary);
   expect(activeWorkspace(restored, "other-session")?.sandboxId).not.toBe(secondary?.sandboxId);
@@ -148,7 +148,6 @@ it("permits only the selected repository's Git smart HTTP routes", () => {
   ).toBeNull();
 });
 
-/** The forwarded body, or null when the push is refused; the request arrives in `size` chunks. */
 async function forwarded(text: string, size = Number.POSITIVE_INFINITY) {
   const checked = await checkedPush(fragmented(text, size), defaultBranch);
 
@@ -180,10 +179,7 @@ it("accepts shallow boundary announcements without relaxing the default branch r
 });
 
 it("lets a shallow checkout push a new branch whose pack needs git's probe request", async () => {
-  // What git 2.47 sends to push a new branch from a --depth=1 checkout once the default branch
-  // has moved on: no commit is shared, so the pack holds the whole tree, and above
-  // http.postBuffer git first probes the endpoint with a lone flush packet, then streams the
-  // shallow boundary, the creation of the branch and the pack.
+
   expect(await forwarded("0000")).toBe("0000");
   expect(await forwarded("0000", 1)).toBe("0000");
 
@@ -211,7 +207,7 @@ it("refuses a probe-shaped body that carries anything besides the flush", async 
 });
 
 it("accepts updates, including force pushes, to any branches but the default", async () => {
-  // A force push is an update whose old commit is not an ancestor; the request looks the same.
+                                                                                               
   const text =
     update("refs/heads/investigate-audit-headers-null") +
     update("refs/heads/feature/x", "c".repeat(40)) +
@@ -228,7 +224,7 @@ it("refuses the default branch, tags, deletes and malformed pushes, cancelling r
     update("refs/tags/v1") + "0000PACK",
     update(`refs/heads/${branch}`, "0".repeat(40)) + "0000PACK",
     update(`refs/heads/${branch}`) + update("refs/heads/main") + "0000PACK",
-    // A shallow push gets no exemption from the branch rules.
+                                                              
     shallow + update("refs/heads/main") + "0000PACK",
     shallow + update("refs/tags/v1") + "0000PACK",
     shallow + update(`refs/heads/${branch}`, "0".repeat(40)) + "0000PACK",
@@ -262,7 +258,6 @@ it("refuses the default branch, tags, deletes and malformed pushes, cancelling r
 it("refuses a push so that git prints the reason", async () => {
   const reason = "Pushes may update any branch except the default branch (main)";
 
-  // A client that asked for a sideband prints channel 3 as `remote: <reason>` and fails.
   expect(
     await checkedPush(new Blob([update("refs/heads/main") + "0000PACK"]).stream(), defaultBranch),
   ).toEqual({
@@ -274,7 +269,6 @@ it("refuses a push so that git prints the reason", async () => {
   expect(sideband.headers.get("Content-Type")).toBe("application/x-git-receive-pack-result");
   expect(await sideband.text()).toBe(packet(`\x03${reason}\n`));
 
-  // Without one there is no channel for it, so the refusal stays a plain 403.
   const plain = packet(`${"a".repeat(40)} ${"b".repeat(40)} refs/heads/main\0report-status\n`);
   expect(await checkedPush(new Blob([plain + "0000PACK"]).stream(), defaultBranch)).toEqual({
     accepted: false,

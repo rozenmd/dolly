@@ -36,12 +36,8 @@ const OPENCODE_GO = "OpenCode Go";
 const word = (part: string) =>
   /^(gpt|o\d)$/i.test(part) ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1);
 
-/**
- * Human name for an API model ID: "gpt-6.1-sol" → "GPT-6.1 Sol",
- * "claude-opus-5-5" → "Claude Opus 5.5". Unknown IDs are prettified, never hidden.
- */
 export function modelName(id: string) {
-  // OpenCode Go ids carry an `opencode-go/` prefix because Go also serves Claude and GPT ids.
+                                                                                              
   const go = goModelInfo(id)?.name;
 
   if (go) return go;
@@ -59,14 +55,8 @@ export function modelName(id: string) {
   return /^[a-z0-9.-]+$/i.test(id) && id.includes("-") ? id.split("-").map(word).join(" ") : id;
 }
 
-/** The compact name a pill has room for: "Claude Opus 5.5" → "Opus 5.5". */
 export const shortModelName = (id: string) => modelName(id).replace(/^Claude /, "");
 
-/**
- * The subscription models a picker offers, in menu order: the one list every menu, Settings' model
- * rows and an automation's model picker read. Newest first; a released model is added ahead of the
- * generation it replaces, never in place of one.
- */
 export const SUBSCRIPTION_MODELS: PickerOption[] = [
   { value: "", label: "Default" },
   ...["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map(
@@ -81,10 +71,6 @@ export const SUBSCRIPTION_MODELS: PickerOption[] = [
   ),
 ];
 
-/**
- * Every model a picker offers: ChatGPT's and Claude's, then the OpenCode Go models the account's
- * own list allows (lib/opencode-go-models.ts), named as Pi's catalog names them.
- */
 export function useModels(): PickerOption[] {
   const go = useGoModels();
 
@@ -94,7 +80,6 @@ export function useModels(): PickerOption[] {
   ];
 }
 
-/** Pi thinking levels. Providers clamp levels a model doesn't support to the nearest one. */
 export const EFFORTS: PickerOption[] = [
   { value: "off", label: "None" },
   { value: "minimal", label: "Minimal" },
@@ -110,7 +95,6 @@ export const DEFAULT_EFFORT = "medium";
 export const effortName = (level: string) =>
   EFFORTS.find((option) => option.value === level)?.label ?? level;
 
-/** A single-choice model picker, for settings where only the model is chosen. */
 export function ModelPicker({
   id,
   value,
@@ -123,11 +107,11 @@ export function ModelPicker({
   id?: string;
   value: string;
   disabled?: boolean;
-  /** Label for the empty value, e.g. "Default (GPT-6 Luna)". */
+                                                                
   defaultLabel?: string;
-  /** The picker's accessible name. */
+                                      
   label?: string;
-  /** What the closed pill reads, when not the chosen option's label. */
+                                                                        
   triggerLabel?: string;
   onChange: (model: string) => void;
 }) {
@@ -167,17 +151,13 @@ const SPEED_NAMES: Record<Speed, string> = {
 
 export const speedName = (speed: Speed) => SPEED_NAMES[speed];
 
-/** The efforts a model accepts, as picker options; every level for an unknown model. */
 export const effortsFor = (model: string) =>
   EFFORTS.filter((option) => modelEfforts(model).some((level) => level === option.value));
 
 type List = "model" | "effort" | "speed";
 
-/** The worker lists: the same choices as the session's, for its new workers. */
 type WorkerList = `workers-${List}`;
 
-/** The root menu, the Workers view, or one list open in place. */
-/** The Workers menu's fallback lists: what new workers run on when their worker model can't run. */
 type WorkerFallbackList =
   | "workers-fallback-model"
   | "workers-fallback-effort"
@@ -191,7 +171,7 @@ type Row =
       kind: "list";
       label: string;
       value: string;
-      /** The view it opens: a list of choices, or the Workers menu. */
+                                                                       
       target: View;
       popup: "listbox" | "menu";
       separated?: boolean;
@@ -213,25 +193,23 @@ type Row =
       run: () => void;
     };
 
-/** One list's choices, where its back row returns to, and what choosing does. */
 type ListView = {
   options: (PickerOption & { disabled?: boolean })[];
   selected: string;
-  /** The back row's text and the listbox's name. */
+                                                    
   label: string;
   name: string;
   choose: (value: string) => void;
 };
 
-/** The worker settings an orchestrator's (or the chief of staff's) control also offers. */
 export type WorkersControl = {
   settings: WorkerSettings;
-  /** The model "Inherit" resolves to now: the session's own; "" when not known yet. */
+                                                                                       
   inherited: string;
-  /** The owner's default effort for new sessions, which workers get when none is set. */
+                                                                                         
   defaultEffort?: string;
   defaultAutoFallback?: boolean;
-  /** Which subscriptions are connected, to tell whether the worker model is usable now. */
+                                                                                           
   connected?: Connected;
   onChange: (change: WorkerChange) => void;
 };
@@ -241,22 +219,6 @@ const FALLBACK_HINT = "Move onto the fallback when a model runs out of usage";
 const parentOf = (view: View): View | null =>
   view === "root" ? null : view.startsWith("workers-") ? "workers" : "root";
 
-/**
- * One control for everything about the model a session runs on. The pill reads
- * "Opus 5.5 Medium"; its menu lists Model, Effort and Speed with their current
- * values, each opening its choices in place (a back row returns), an
- * Auto-fallback switch, and Set as default / Reset to default. It works the same with a
- * pointer, a keyboard or a thumb.
- *
- * `model` may be "" when `defaultModel` names what the empty choice resolves to,
- * as in the new-session composer. Speed, auto-fallback and the default actions
- * appear only when their handlers are given.
- *
- * With `workers` (orchestrators and the chief of staff), the menu also has a Workers row
- * opening the same choices for the new workers the session spawns, with Inherit and Reset to
- * inherit; once any is saved, the pill adds a muted "· Workers: Sonnet 5.5 High" segment, a
- * users icon on narrow screens.
- */
 export function ModelControl({
   id,
   model,
@@ -282,15 +244,15 @@ export function ModelControl({
   effort: string;
   speed?: Speed;
   autoFallback?: boolean;
-  /** What "" resolves to; offering it adds a "Default" choice. Omit to hide that choice. */
+                                                                                            
   defaultModel?: string | null;
   disabled?: boolean;
   placement?: "above" | "below";
-  /** The current choices are already the defaults for new sessions. */
+                                                                       
   isDefault?: boolean;
-  /** Every setting already matches the defaults, so there is nothing to reset. */
+                                                                                  
   atDefault?: boolean;
-  /** The ChatGPT login is on a plan that serves Ultrafast (Pro). */
+                                                                    
   ultrafastAvailable?: boolean;
   onModel: (model: string) => void;
   onEffort: (level: string) => void;
@@ -298,7 +260,7 @@ export function ModelControl({
   onAutoFallback?: (enabled: boolean) => void;
   onSetDefault?: () => void;
   onReset?: () => void;
-  /** The session's worker settings, for orchestrators and the chief of staff. */
+                                                                                 
   workers?: WorkersControl;
 }) {
   const [view, setView] = useState<View | null>(null);
@@ -327,7 +289,6 @@ export function ModelControl({
       )
     : all.filter((option) => option.value !== "");
 
-  // Like opensession, a speed the model or plan can't use isn't offered.
   const speedsFor = (target: string): PickerOption[] => {
     const hints: Record<Speed, string | undefined> = {
       standard: fastSupported(target) ? undefined : "The only speed for this model",
@@ -348,7 +309,6 @@ export function ModelControl({
     }));
   };
 
-  // What new workers get now, as at spawn (lib/worker-settings.ts).
   const connected = workers?.connected ?? { openai: null, anthropic: true };
 
   const worker = workers && {
@@ -365,7 +325,6 @@ export function ModelControl({
   const workerSpeed =
     worker && speedOn(workers?.settings.workerSpeed, worker.resolved, ultrafastAvailable);
 
-  // "Sonnet 5.5 High", or "Inherit High" when only effort, speed or auto-fallback is saved.
   const workerSummary =
     worker &&
     `${worker.model ? shortModelName(worker.model) : "Inherit"} ${effortName(worker.effort)}`;
@@ -563,7 +522,7 @@ export function ModelControl({
 
     if (list === "workers-model")
       return {
-        // The empty choice is Inherit: the session's own model.
+                                                                
         options: all.map((option) =>
           option.value === ""
             ? {
@@ -590,7 +549,6 @@ export function ModelControl({
         choose: (value) => change({ workerThinkingLevel: value }),
       };
 
-    // The worker fallback: the model its workers run on when theirs can't run, and its effort and speed.
     const fallback = workers?.settings.workerFallbackModel ?? "";
     const fallbackTarget = fallback || target;
 
@@ -632,8 +590,6 @@ export function ModelControl({
 
   const list = view && view !== "root" && view !== "workers" ? listFor(view) : undefined;
 
-  // The rows of the open menu: the root's from index 0; in the Workers view index 0 is its back
-  // row, as it is in a list, whose choices aren't rows.
   const menuRows = { root: rootRows, workers: workerRows }[view === "workers" ? view : "root"];
   const offset = view === "root" ? 0 : 1;
   const count = (list ? list.options.length : menuRows.length) + offset;
@@ -655,7 +611,6 @@ export function ModelControl({
     if (open) panel.current?.focus();
   }, [open, view]);
 
-  /** Open `next`; coming back from `from`, the row that opened it is active again. */
   function show(next: View, from?: View) {
     if (next === "root")
       setActive(Math.max(0, from ? rootRows.findIndex((row) => row.key === from) : 0));
@@ -734,12 +689,12 @@ export function ModelControl({
       event.preventDefault();
       activate(active);
     } else if ((event.key === "ArrowLeft" || event.key === "Escape") && view && view !== "root") {
-      // One level back: a worker list to the Workers view, either to the root.
+                                                                               
       event.preventDefault();
       event.stopPropagation();
       back();
     } else if (event.key === "Escape") {
-      // Don't let the surrounding dialog close too.
+                                                    
       event.preventDefault();
       event.stopPropagation();
       close();

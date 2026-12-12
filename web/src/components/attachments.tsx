@@ -5,7 +5,6 @@ import {
 import { useRef, useState, type ClipboardEvent } from "react";
 import { attachmentsFull, formatSize, readAttachments, type Attachment } from "../lib/images";
 
-/** Paste and file-picker handlers that append files of any kind to a composer. */
 export function useAttachmentInput(
   attachments: readonly Attachment[],
   onChange: (next: Attachment[]) => void,
@@ -44,7 +43,7 @@ export function useAttachmentInput(
     add,
     reading,
     onPaste(event: ClipboardEvent) {
-      // Pasted text stays text; only pasted files are attached.
+                                                                
       const files = Array.from(event.clipboardData.files);
 
       if (!files.length) return;
@@ -109,7 +108,7 @@ export function AttachmentTray({
   attachments: readonly Attachment[];
   disabled?: boolean;
   onRemove: (id: string) => void;
-  /** Opens an image's preview; the thumbnail is a button, the remove control stays separate. */
+                                                                                                
   onPreview: (item: Attachment & { kind: "image" }, opener: HTMLElement) => void;
 }) {
   if (!attachments.length) return null;
@@ -137,7 +136,6 @@ export function AttachmentTray({
   );
 }
 
-/** A composer attachment: a previewable image thumbnail, a PDF chip, or a file chip. */
 function AttachmentPreview({
   item,
   onPreview,
@@ -165,7 +163,6 @@ function AttachmentPreview({
   }
 }
 
-/** An attached PDF: its name and length. */
 export function DocumentChip({ name, pages }: { name: string; pages: number }) {
   return (
     <span className="document-chip" title={name}>
@@ -180,7 +177,6 @@ export function DocumentChip({ name, pages }: { name: string; pages: number }) {
   );
 }
 
-/** What kind of file a name says it is, for a chip: its extension, or "File". */
 function fileKind(name: string) {
   const dot = name.lastIndexOf(".");
   const extension = dot > 0 ? name.slice(dot + 1) : "";
@@ -188,7 +184,6 @@ function fileKind(name: string) {
   return /^[\p{L}\p{N}]{1,8}$/u.test(extension) ? extension.toUpperCase() : "File";
 }
 
-/** An attached file the agent reads from the sandbox: its name, kind and size. */
 export function FileChip({ name, size, path }: { name: string; size: number; path?: string }) {
   return (
     <span className="document-chip file-chip" title={path ? `${name}\n${path}` : name}>

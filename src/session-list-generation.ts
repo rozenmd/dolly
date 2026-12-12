@@ -1,6 +1,5 @@
 import * as Schema from "effect/Schema";
 
-// Fixed labels at the publication sites; never accept an ID, header or user-supplied cause.
 const Cause = Schema.Literals([
   "initial",
   "legacy",
@@ -49,8 +48,6 @@ export type ListGeneration = typeof Generation.Type;
 const VERSION = "sessions-version";
 const BUMP = "sessions-version-bump";
 
-/** Keep the scalar readable by older Workers. A single atomic put pairs it with the latest
- * cause and wall clock; no event history, per-request writes, or writes on restore. */
 export function saveGeneration(storage: DurableObjectStorage, generation: ListGeneration) {
   return storage.put({ [VERSION]: generation.version, [BUMP]: generation });
 }
@@ -64,8 +61,6 @@ export async function restoreGeneration(storage: DurableObjectStorage): Promise<
 
     if (Schema.is(Generation)(bump) && bump.version === version) return bump;
 
-    // An older writer only persisted the scalar; don't invent its cause. Its logical clock
-    // approximates publication time when many updates land in the same millisecond.
     return { version, at: version, cause: "legacy" };
   }
 

@@ -6,12 +6,6 @@ import { Sandbox } from "../src/sandbox";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
-/**
- * The repository-skills section reads the active checkout without waking its sandbox, so it must
- * say in words why it has no inventory, and list the inventory on the next request once the
- * sandbox reports one.
- */
-
 const token = `sk-ant-oat01-${"a".repeat(64)}`;
 
 const inventory = JSON.stringify({
@@ -141,11 +135,6 @@ function toolCall(name: string, args: Record<string, string>) {
 
 type Command = { stdout: string; stderr: string; exitCode: number };
 
-/**
- * A sandbox with no container: its commands answer from `commands`, and it reports a container
- * running so the real `skills()` gate has one to check. `started` counts calls to the method that
- * would start a container.
- */
 async function stubSandbox(id: string, commands: () => Command) {
   const executed: string[] = [];
   const started = { count: 0 };
@@ -171,7 +160,6 @@ async function stubSandbox(id: string, commands: () => Command) {
   return { executed, started };
 }
 
-/** Answer the model with one shell call and then a reply; `called` runs as the call is returned. */
 function mockTurn(called: () => void) {
   const bodies: string[] = [];
 
@@ -248,13 +236,13 @@ it("says in words that an unread inventory is not proof of absence", async () =>
   await expect.poll(() => system, { timeout: 4000 }).toContain("repository-skills");
 
   expect(system).toContain("Skill inventory unavailable");
-  // True whether no checkout is running or the read failed, with no promise about later requests.
+                                                                                                  
   expect(system).toContain("no running, prepared checkout in this session, or the inventory");
   expect(system).toContain("neither is evidence the repository has no skills");
   expect(system).toContain("If you need it, run workspace checkout for rozenmd/dolly");
   expect(system).toContain(".agents/skills");
   expect(system).not.toContain("the next request lists them");
-  // In words, not only the bare status field the section used to render.
+                                                                         
   expect(system).not.toContain('\\"status\\":\\"unavailable\\"');
 });
 
@@ -265,7 +253,7 @@ it("reads the inventory only from a prepared, running checkout and never starts 
 
   await runInDurableObject(env.SANDBOX.getByName(id), async (instance, state) => {
     expect(await instance.skills()).toEqual({ status: "unavailable" });
-    // Never started: a prompt read must not wake a sandbox.
+                                                            
     expect(sandbox.started.count).toBe(0);
 
     Object.assign(instance, { prepared: true });
@@ -273,15 +261,12 @@ it("reads the inventory only from a prepared, running checkout and never starts 
     expect(await instance.skills()).toEqual({ status: "ready", inventory });
     expect(sandbox.executed.at(-1)).toContain("python3 -I -c");
 
-    // A read that had a prepared checkout failed: still unavailable, still nothing started.
     command = { stdout: "", stderr: "boom", exitCode: 1 };
     expect(await instance.skills()).toEqual({ status: "unavailable" });
 
-    // The other half of the gate: prepared, but its container is not running.
     Object.defineProperty(state, "container", { value: undefined, configurable: true });
     expect(await instance.skills()).toEqual({ status: "unavailable" });
 
-    // A container restart clears the checkout, as src/sandbox.ts does before the next checkout.
     Object.assign(instance, { prepared: false });
     expect(await instance.skills()).toEqual({ status: "unavailable" });
   });
@@ -292,8 +277,6 @@ it("reads the inventory only from a prepared, running checkout and never starts 
 it("lists the skills on the next request once the sandbox reports them", async () => {
   let ready = false;
 
-  // The section's boundary is this read; what makes it ready is the test above. This environment
-  // has no container binding, so a ready read cannot be produced for real here.
   vi.spyOn(Sandbox.prototype, "skills").mockImplementation(async () =>
     ready ? { status: "ready" as const, inventory } : { status: "unavailable" as const },
   );
@@ -307,11 +290,9 @@ it("lists the skills on the next request once the sandbox reports them", async (
   await send(created.id);
   await expect.poll(() => bodies.length, { timeout: 10_000 }).toBe(2);
 
-  // The first request came before the checkout held the inventory, and says so in words.
   expect(bodies[0]).toContain("Skill inventory unavailable");
   expect(bodies[0]).not.toContain(".agents/skills/verify/SKILL.md");
 
-  // The next request carries the inventory, with no other prompt built by hand.
   expect(bodies[1]).toContain('\\"status\\":\\"ready\\"');
   expect(bodies[1]).toContain(".agents/skills/verify/SKILL.md");
 });

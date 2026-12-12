@@ -5,10 +5,8 @@ import { githubSignIn, request, RequestError, type GitHubSignIn as SignInStatus 
 import { duration } from "../lib/time";
 import { DeviceCode, Input } from "./ui";
 
-/** Consecutive failed status checks before polling stops and asks the person to retry. */
 const maxPollFailures = 5;
 
-/** The ingress Worker's webhook URL from whatever the person pasted: a base URL or the full hook. */
 export function ingressHook(value: string) {
   const base = value
     .trim()
@@ -18,17 +16,12 @@ export function ingressHook(value: string) {
   return base ? `${base}/hooks/github` : "";
 }
 
-/**
- * The ingress Worker's likely address when this dolly runs on workers.dev: both Workers deploy to
- * the same account subdomain, as `dolly` and `dolly-ingress`. Empty when there is nothing to guess.
- */
 export function guessIngress(hostname: string) {
   const match = /^dolly\.([a-z0-9-]+\.workers\.dev)$/i.exec(hostname);
 
   return match ? `https://dolly-ingress.${match[1]}` : "";
 }
 
-/** Creates the GitHub App from a manifest. GitHub fills in every setting, including the webhook. */
 export function GitHubSetup({ initialError }: { initialError: string }) {
   const [ownerType, setOwnerType] = useState<"personal" | "organization">("personal");
   const [owner, setOwner] = useState("");
@@ -129,7 +122,6 @@ export function GitHubSetup({ initialError }: { initialError: string }) {
   );
 }
 
-/** GitHub device sign-in: show the one-time code, then poll until GitHub approves it. */
 export function GitHubSignIn({
   settingsUrl,
   firstRun,
@@ -145,7 +137,7 @@ export function GitHubSignIn({
   const [paused, setPaused] = useState(false);
   const [deviceFlowOff, setDeviceFlowOff] = useState(false);
   const failures = useRef(0);
-  // Bumped on Cancel and on each new start, so answers to an abandoned attempt are ignored.
+                                                                                            
   const attempt = useRef(0);
   const signedIn = useRef(onSignedIn);
   signedIn.current = onSignedIn;
@@ -202,7 +194,6 @@ export function GitHubSignIn({
 
           failures.current += 1;
 
-          // A refused account or a cancelled approval ends this attempt; anything else is retried.
           if (cause instanceof RequestError && cause.status === 403) {
             setStatus(null);
             setError(cause.message);

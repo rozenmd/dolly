@@ -17,7 +17,6 @@ const AccessClaims = Schema.Struct({
   aud: Schema.Union([Schema.String, Schema.Array(Schema.String)]),
 });
 
-/** The public JWK fields Web Crypto reads when verifying RS256; unknown extras are not needed. */
 const AccessKey = Schema.Struct({
   kty: Schema.String,
   use: Schema.optional(Schema.String),
@@ -52,7 +51,6 @@ const AccessKey = Schema.Struct({
 
 const AccessCertificates = Schema.Struct({ keys: Schema.Array(AccessKey) });
 
-/** Schema output is deeply readonly; Hono and Web Crypto type JWK arrays as mutable. */
 function signingKey(key: typeof AccessKey.Type): AccessSigningKey {
   return {
     ...key,
@@ -68,17 +66,8 @@ const AccessTokenHeader = Schema.Struct({
   crit: Schema.optional(Schema.Unknown),
 });
 
-/**
- * How long a fetched Access certificate set is trusted. Hono's `verifyWithJwks` fetches the team's
- * certs on every call, and a Worker `fetch` has no implicit cache, so without this every API request
- * makes an outbound request. Signing keys are public, rotate rarely and are not per-request state.
- */
 const ACCESS_KEY_TTL_MS = 10 * 60_000;
 
-/**
- * An unknown `kid` may mean the team rotated keys, so one immediate refetch is worth it — but at
- * most one recovery attempt per window if the original fails or stalls.
- */
 const ACCESS_KEY_REFETCH_FLOOR_MS = 30_000;
 const ACCESS_KEY_RECOVERY_DELAY_MS = 500;
 
@@ -92,31 +81,21 @@ type Rotation = {
 
 type AccessKeySet = {
   keys: AccessSigningKey[];
-  /** The key set is only used to verify while `Date.now() < expiresAt`. */
+                                                                           
   expiresAt: number;
-  /** When an unknown `kid` last forced a refetch, successful or not. */
+                                                                        
   rotation?: Rotation | undefined;
   generation: number;
 };
 
-/** Keyed by the certs URL: the same isolate may in principle serve more than one Access team. */
 const accessKeySets = new Map<string, AccessKeySet>();
 
-// Cache data, never a promise or signal owned by another Worker request.
 let generation = 0;
 
-/**
- * Tests start from a cold isolate cache so each scenario counts its own fetches. Production never
- * clears the cache: a Worker isolate's lifetime is the cache's lifetime.
- */
 export const resetAccessKeyCache = () => {
   accessKeySets.clear();
 };
 
-/**
- * A response's `max-age` may shorten the default TTL (for example while keys rotate); it can never
- * extend it, and a missing or unparsable directive leaves the default.
- */
 function keySetLifetimeMs(response: Response) {
   const maxAge = response.headers
     .get("cache-control")
@@ -147,8 +126,6 @@ async function accessSigningKeys(certsUrl: string, kid: string, signal: AbortSig
       if (rotation.state === "failed" && rotation.recovery)
         throw new Error("Access signing-key refresh unavailable");
 
-      // Observe only settled cache data, using a timer and deadline owned by this request.
-      // Allow one independent recovery fetch if the leader failed or disappeared mid-I/O.
       if (
         rotation.state === "pending" &&
         (rotation.recovery || now - rotation.at < ACCESS_KEY_RECOVERY_DELAY_MS)
@@ -192,7 +169,6 @@ async function loadKeys(
   const keys = certificates.value.keys.map(signingKey);
   const latest = accessKeySets.get(certsUrl);
 
-  // A slower, older fetch must not undo a rotation seen by a later request.
   if (!latest || latest.generation < started) {
     accessKeySets.set(certsUrl, {
       keys,
@@ -203,8 +179,6 @@ async function loadKeys(
   } else {
     if (latest.expiresAt > Date.now()) return latest.keys;
 
-    // Neither an old generation nor an expired newer entry establishes current trust.
-    // Fetch again on our own signal, once, without extending either entry's lifetime.
     if (!retried) return loadKeys(certsUrl, signal, latest.rotation, true);
     throw new Error("Superseding Access signing keys have expired");
   }
@@ -212,11 +186,6 @@ async function loadKeys(
   return keys;
 }
 
-/**
- * The `kid` only decides whether cached keys should be refreshed; Hono still validates the header,
- * allowed algorithm, key, signature, issuer, audience and times. Its pre-fetch header checks are
- * mirrored here so a malformed or symmetric-algorithm assertion cannot force a certificate fetch.
- */
 function assertionKeyId(assertion: string) {
   try {
     const { header: raw, payload } = decode(assertion);
@@ -237,7 +206,6 @@ function assertionKeyId(assertion: string) {
   }
 }
 
-/** A session cookie alone never grants deployed access. Missing Access configuration fails closed. */
 export const authorizeAccess = Effect.fn("Access.authorize")(function* (
   request: Request,
   env: Env,
@@ -274,7 +242,7 @@ export const authorizeAccess = Effect.fn("Access.authorize")(function* (
 
       return "allowed" as const;
     } catch (cause) {
-      // Hono's Jwt* errors reject the assertion. A verifier/runtime failure is not a sign-out.
+                                                                                               
       if (cause instanceof Error && cause.name.startsWith("Jwt")) return "denied" as const;
       throw cause;
     }
@@ -290,7 +258,6 @@ export const authorizeAccess = Effect.fn("Access.authorize")(function* (
   );
 });
 
-/** All three HTTP gates distinguish an invalid identity from an unavailable verifier. */
 export function accessFailure(result: "unconfigured" | "unavailable" | "denied", target = "API") {
   if (result === "unconfigured")
     return {

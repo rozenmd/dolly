@@ -7,7 +7,6 @@ import type { CdpConnection, Json } from "./cdp";
 import { CdpSession } from "./cdp";
 import { Locator, type RoleOptions, type TextMatch } from "./locator";
 
-/** Page-side support: routed WebSockets and a no-op for transpiler helpers in serialized functions. */
 const bootstrap = `(() => {
   if (window.__dolly) return;
   globalThis.__name ??= (value) => value;
@@ -81,7 +80,6 @@ const bootstrap = `(() => {
 
 type Glob = string | RegExp;
 
-/** Playwright-style URL globs: ** spans slashes, * does not. */
 export function globMatcher(pattern: Glob) {
   if (pattern instanceof RegExp) return (url: string) => pattern.test(url);
   let source = "";
@@ -240,12 +238,10 @@ export class WebSocketRoute {
     this.closeHandlers.push(handler);
   }
 
-  /** @internal */
   received(message: string) {
     for (const handler of this.messageHandlers) handler(message);
   }
 
-  /** @internal */
   ended(code?: number, reason?: string) {
     this.closed = true;
 
@@ -302,9 +298,9 @@ export class Page {
   private address = "about:blank";
   private readonly finishedListeners: ((request: Request) => void)[] = [];
   private readonly errorListeners: ((error: Error) => void)[] = [];
-  /** The desktop pointer shim's init script, so a test can drop it for a touch page. */
+                                                                                        
   private pointerScript?: string;
-  /** Errors thrown by route handlers; they fail the test, as in Playwright. */
+                                                                               
   readonly handlerErrors: unknown[] = [];
   readonly keyboard = {
     press: (key: string) => this.press(key),
@@ -312,7 +308,7 @@ export class Page {
   readonly mouse = {
     move: (x: number, y: number) =>
       this.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
-    /** A real wheel turn at (x, y), so the page sees the reader scroll rather than a script. */
+                                                                                                
     wheel: (x: number, y: number, deltaY: number) =>
       this.session.send("Input.dispatchMouseEvent", {
         type: "mouseWheel",
@@ -333,7 +329,6 @@ export class Page {
     this.session = new CdpSession(connection, sessionId);
   }
 
-  /** Open a page in a fresh browser context, so storage never leaks between tests. */
   static async create(connection: CdpConnection, baseURL: string, origin: string) {
     const { browserContextId } = await connection.send("Target.createBrowserContext", {
       disposeOnDetach: true,
@@ -420,10 +415,6 @@ export class Page {
     this.pointerScript = pointer.identifier;
   }
 
-  /**
-   * Report a coarse pointer that cannot hover, as a phone does, so `(hover: none)` styles apply.
-   * Drops the desktop pointer shim and emulates touch; call before navigating.
-   */
   async emulateTouch() {
     if (this.pointerScript) {
       await this.session.send("Page.removeScriptToEvaluateOnNewDocument", {
@@ -461,12 +452,10 @@ export class Page {
     else this.errorListeners.push(listener);
   }
 
-  /** Later routes take precedence, as in Playwright. */
   async route(pattern: Glob, handler: RouteHandler) {
     this.routes.push({ pattern, match: globMatcher(pattern), handler });
   }
 
-  /** Remove every route installed with `route`, so a later request cannot keep waiting on one. */
   async unroute(pattern: Glob) {
     for (let index = this.routes.length - 1; index >= 0; index -= 1)
       if (this.routes[index]!.pattern === pattern) this.routes.splice(index, 1);
@@ -536,7 +525,6 @@ export class Page {
     }
   }
 
-  /** The main frame's URL, including same-document history changes. */
   url() {
     return this.address;
   }
@@ -556,7 +544,6 @@ export class Page {
         result.exceptionDetails.exception?.description ?? result.exceptionDetails.text,
       );
 
-    // returnByValue: the page function's JSON result, typed by its caller.
     const value: Awaited<R> = result.result.value;
 
     return value;
@@ -618,7 +605,6 @@ export class Page {
     return new Locator(this, [{ kind: "css", selector }]);
   }
 
-  /** @internal */
   async callInContext(contextId: number, method: string, args: unknown[]) {
     await this.session
       .send("Runtime.evaluate", {
@@ -628,7 +614,6 @@ export class Page {
       .catch(() => {});
   }
 
-  /** @internal */
   async fulfill(
     requestId: string,
     status: number,
@@ -684,7 +669,6 @@ export class Page {
     await this.proxy(params, body);
   }
 
-  /** Serve unrouted requests from Node, so a remote browser (container or Browser Run) reaches the local app. */
   private async proxy(params: PausedRequest, body?: Buffer) {
     const target = new URL(params.request.url);
     const requestHeaders = new Headers(params.request.headers);
@@ -694,9 +678,6 @@ export class Page {
       target.protocol = origin.protocol;
       target.host = origin.host;
 
-      // The page loads from its own origin and this proxy serves the test Worker. Where the Worker
-      // is concerned the request is same-origin, so its CSRF check must see it that way; without
-      // this, every real (unintercepted) write is refused as cross-site.
       requestHeaders.set("origin", target.origin);
       requestHeaders.set("sec-fetch-site", "same-origin");
     }
@@ -715,7 +696,7 @@ export class Page {
       const headers: { name: string; value: string }[] = [];
 
       response.headers.forEach((value, name) => {
-        // fetch() has already decoded the body; set-cookie is listed separately below.
+                                                                                       
         if (
           !["content-encoding", "content-length", "transfer-encoding", "set-cookie"].includes(name)
         )
@@ -778,12 +759,9 @@ export class Page {
     }
   }
 
-  /** Connect an unrouted page socket to the real server through Node. */
   private bridge(socket: WebSocketRoute) {
     const target = new URL(socket.url());
 
-    // Sockets to the page's origin go to the server, whose scheme may differ (an
-    // https://sandbox.workspace page talks to an http:// test server).
     const secure = (url: URL) => url.protocol === "https:" || url.protocol === "wss:";
 
     if (target.host === new URL(this.baseURL).host) {

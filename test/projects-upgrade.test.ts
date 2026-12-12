@@ -4,19 +4,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { projectObjectName } from "../src/projects";
 import { headers, signIn } from "./session";
 
-/**
- * The upgrade path of the tracker's two kinds of storage, through the real routes and objects.
- *
- * The deployed `projects` directory already exists, so the code that ships must bring its storage
- * forward on the first request: the counts columns stage 2 added are nullable and an old row reads
- * them as unknown, never as zero. A project object has never changed its tables, but the same first
- * request must leave an older one readable, writable and linkable.
- *
- * Each test seeds storage the way the previous build created it — real rows, the version that build
- * wrote — and then only calls the new code, through `GET /api/projects`, the settings route and the
- * real object methods.
- */
-
 const NOW = 1_700_000_000_000;
 
 const uuid = () => crypto.randomUUID();
@@ -25,15 +12,12 @@ const directory = () => env.PROJECTS.getByName("projects");
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
-/** The directory's tables as the build before counts (schema 2) created them, with its rows. */
 function seedDirectory(version: "1" | "2" | "none") {
   return runInDurableObject(directory(), (_instance, state) => {
     const sql = state.storage.sql;
 
     sql.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
 
-    // These fixtures are deployments that had explicitly turned the tracker off; the default-on
-    // deploy (no row) is covered in test/projects-default-on.test.ts.
     sql.exec("INSERT INTO meta (key, value) VALUES ('enabled', 'false')");
 
     if (version !== "none")
@@ -90,15 +74,12 @@ function seedDirectory(version: "1" | "2" | "none") {
   });
 }
 
-/** One project's tables as the first tracker build created them, with an issue and its comment. */
 function seedProject(code: string) {
   return runInDurableObject(projectObject(code), (_instance, state) => {
     const sql = state.storage.sql;
 
     sql.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
 
-    // These fixtures are deployments that had explicitly turned the tracker off; the default-on
-    // deploy (no row) is covered in test/projects-default-on.test.ts.
     sql.exec("INSERT INTO meta (key, value) VALUES ('enabled', 'false')");
     sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', '1')");
     sql.exec(`CREATE TABLE seq (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
@@ -156,7 +137,6 @@ for (const version of ["2", "1", "none"] as const)
   it(`answers every read and write over a directory seeded at version ${version}`, async () => {
     await seedDirectory(version);
 
-    // The settings read is the first request a deployment makes: it must not throw on old storage.
     const settings = await SELF.fetch("https://worker/api/settings/projects", { headers });
 
     expect(settings.status).toBe(200);
@@ -164,9 +144,6 @@ for (const version of ["2", "1", "none"] as const)
 
     await directory().setSettings({ enabled: true });
 
-    // Every old row reads, and its counts are unknown (the property is absent), not zero. The
-    // directory's own answer is where "unknown" is visible: the route below repairs up to ten of
-    // them on the way out, which is the next assertion.
     const direct = await directory().listProjects({ includeArchived: true });
 
     expect(direct.projects.every((project) => project.counts === undefined)).toBe(true);
@@ -188,7 +165,6 @@ for (const version of ["2", "1", "none"] as const)
     ]);
     expect(body.projects).toHaveLength(3);
 
-    // Writes that touch the counts-bearing table: create, rename and archive.
     await expect(
       directory().createProject(NOW, { code: "WORK", title: "New work", requestId: uuid() }),
     ).resolves.toMatchObject({ project: { code: "WORK" } });
@@ -205,8 +181,6 @@ for (const version of ["2", "1", "none"] as const)
       directory().archiveProject(NOW, { code: "OLD", requestId: uuid() }),
     ).resolves.toMatchObject({ project: { code: "OLD" } });
 
-    // The counts repair a list request does: a project object describes itself and the directory
-    // records the numbers. It must not fail on a row whose counts columns were just added.
     const repaired = await SELF.fetch("https://worker/api/projects", { headers });
 
     expect(repaired.status).toBe(200);
@@ -222,24 +196,22 @@ for (const version of ["2", "1", "none"] as const)
       done: 0,
     });
 
-    // The live feed's upgrade path initialises the same storage before it reads the switch.
     const feed = await SELF.fetch("https://worker/api/projects/events", { headers });
 
     expect(feed.status).toBe(426);
   });
 
 it("reads, patches, comments and links an issue in a project object seeded at version 1", async () => {
-  // The directory row a project object's counts push names, so the write path's push has a target.
+                                                                                                   
   await directory().createProject(NOW, { code: "ACME", title: "Acme work", requestId: uuid() });
   await seedProject("ACME");
 
   const object = projectObject("ACME");
 
-  // A read: the seeded issue and comment are visible, and the schema is unchanged.
   await expect(object.listIssues({})).resolves.toMatchObject({
     issues: [{ number: 1, title: "Older issue", status: "needs you" }],
   });
-  // A patch, a comment, a link and an epic: every table the new code touches.
+                                                                              
   await expect(
     object.updateIssue(NOW + 1, { number: 1, status: "in review", by: "owner", requestId: uuid() }),
   ).resolves.toMatchObject({ issue: { number: 1, status: "in review" } });
@@ -267,7 +239,6 @@ it("reads, patches, comments and links an issue in a project object seeded at ve
     object.createEpic(NOW + 4, { title: "An epic", author: "owner", requestId: uuid() }),
   ).resolves.toMatchObject({ epic: { title: "An epic" } });
 
-  // The patch and the link are readable back, so the writes landed in the seeded rows.
   await expect(object.getIssue({ number: 1 })).resolves.toMatchObject({
     issue: { status: "in review" },
     comments: [{ body: "Older comment" }, { body: "Newer comment" }],

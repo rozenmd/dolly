@@ -89,7 +89,6 @@ function toolCall(name: string, args: Record<string, string>, id = name) {
   });
 }
 
-/** A model request that never answers until its request is aborted. */
 function blocked(init: RequestInit | undefined, onAbort?: () => void) {
   return new Promise<Response>((_, reject) => {
     init?.signal?.addEventListener(
@@ -119,7 +118,6 @@ const ToolOutput = Schema.Struct({
   output: Schema.String,
 });
 
-/** The model request a mocked fetch received: its model, its first user message and tool outputs. */
 async function modelRequest(init: RequestInit | undefined) {
   const request = Schema.decodeUnknownSync(ModelRequest)(
     new TextDecoder().decode(new Uint8Array(await new Response(init?.body).arrayBuffer())),
@@ -135,7 +133,6 @@ async function modelRequest(init: RequestInit | undefined) {
     Option.toArray(Schema.decodeUnknownOption(ToolOutput)(item)).map((output) => output.output),
   );
 
-  // The newest user message and the tool outputs of the turn it started.
   const at = request.input.findLastIndex((item) => JSON.stringify(item).includes('"role":"user"'));
   const last = JSON.stringify(request.input[at] ?? "");
 
@@ -145,7 +142,6 @@ async function modelRequest(init: RequestInit | undefined) {
       Option.toArray(Schema.decodeUnknownOption(ToolOutput)(item)).map((output) => output.output),
     );
 
-  // The thinking effort and service tier the request asks for, when it asks for any.
   const effort = Option.getOrUndefined(
     Schema.decodeUnknownOption(Schema.Struct({ effort: Schema.String }))(request.reasoning),
   )?.effort;
@@ -203,7 +199,6 @@ async function status(parent: string, child: string) {
   return Schema.decodeUnknownSync(Status)(await response.json());
 }
 
-/** Whether a parent's child is running, from the children list. */
 async function childState(parent: string, child: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers });
   const { children } = await response.json<{ children: { id: string; state: string }[] }>();
@@ -214,7 +209,6 @@ async function childState(parent: string, child: string) {
 const idle = (parent: string, child: string) =>
   expect.poll(() => childState(parent, child), { timeout: 4000 }).toBe("idle");
 
-/** The session messages (worker reports, notices) that arrived in a session, oldest first. */
 async function sessionMessages(id: string) {
   return (await userMessages(id)).flatMap((text) => {
     const message = parseSessionMessage(text);
@@ -223,7 +217,6 @@ async function sessionMessages(id: string) {
   });
 }
 
-/** The session_turn wake-ups that arrived in a session, oldest first. */
 async function sessionWakes(id: string) {
   return (await userMessages(id)).flatMap((text) => {
     const wake = parseCiWaitMessage(text);
@@ -232,14 +225,12 @@ async function sessionWakes(id: string) {
   });
 }
 
-/** The conversation id a public session id names. */
 function conversationOf(id: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
     String((await state.storage.get<ConversationId>(`session:${id}`)) ?? id),
   );
 }
 
-/** A session's workspace document; child ids are conversation ids in the session index. */
 function workspaceOf(id: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const harness = agent["harness"];
@@ -296,14 +287,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** The tool outputs each side's model saw, captured as the conversation goes. */
 type ToolOutputs = { parent?: readonly string[]; child?: readonly string[] };
 
-/** The id spawn_task's result names. */
 const spawned = (outputs: readonly string[]) =>
   outputs.flatMap((output) => /Spawned task `([^`]+)`/.exec(output)?.[1] ?? [])[0];
 
-/** The parent id a child's briefing names. */
 const parentIn = (first: string) =>
   /report back to the parent\/orchestrator session `([^`]+)`/.exec(first)?.[1];
 
@@ -324,7 +312,6 @@ it("creates children atomically, deduplicates requests, briefs them as workers a
   expect(child.url).toBe(`/session/${child.id}`);
   await idle(parent, child.id);
 
-  // The task comes first, then the worker briefing naming the parent to report back to.
   const [first] = await userMessages(child.id);
   expect(
     first?.startsWith(
@@ -335,7 +322,6 @@ it("creates children atomically, deduplicates requests, briefs them as workers a
   expect(first).toContain("with the send_to_session tool");
   expect(first).toContain("You have no repository checkout.");
 
-  // Without a report, nothing arrives in the parent: the child is told to report itself.
   expect(await sessionMessages(parent)).toEqual([]);
 
   const shown = await status(parent, child.id);
@@ -372,7 +358,6 @@ it("creates children atomically, deduplicates requests, briefs them as workers a
     ).status,
   ).toBe(409);
 
-  // The owner's follow-up arrives in the child as a message from its parent session, once.
   const followUp = { content: "More", requestId: crypto.randomUUID() };
   const sent = await post(`${parent}/children/${child.id}/messages`, followUp);
   expect(sent.status).toBe(202);
@@ -388,17 +373,13 @@ it("creates children atomically, deduplicates requests, briefs them as workers a
   expect(await sessionMessages(child.id)).toHaveLength(1);
 });
 
-/** A secret with no recognisable shape: only the owner's credentials know it is one. */
 const opaqueSecret = () => `Zq${crypto.randomUUID().replace(/-/g, "")}`;
 
-/** A task whose first line carries `secret` across the 80 characters a title is cut to. */
 const straddling = (secret: string) => `${"a".repeat(70)}${secret} and the rest of the task`;
 
 it("redacts a child's title before it cuts it, so no fragment of a secret is stored or served", async () => {
   mockFetch(async () => answer());
 
-  // A secret only the credentials list knows: the generic patterns cannot recognise a piece of
-  // it, so a title cut through it would be stored — and served — as a secret no one redacts.
   const secret = opaqueSecret();
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -410,8 +391,6 @@ it("redacts a child's title before it cuts it, so no fragment of a secret is sto
   const parent = await root();
   const child = await spawn(parent, prompt);
 
-  // The stored record, which the child list and the child's status are built from: redacted
-  // before it is cut, so it holds the marker, not the first ten characters of the secret.
   const stored = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { harness, conversation } = await conversationIn(agent, parent);
     const state = await harness.snapshot(Children, conversation, BACKGROUND_CONTEXT);
@@ -423,7 +402,6 @@ it("redacts a child's title before it cuts it, so no fragment of a secret is sto
   expect(stored).toContain("[redacted]");
   expect(stored).not.toContain(fragment);
 
-  // What the parent is served: its child list, and the one child's status.
   const listed = await (
     await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers })
   ).json<{ children: { id: string; title: string }[] }>();
@@ -432,7 +410,6 @@ it("redacts a child's title before it cuts it, so no fragment of a secret is sto
   expect(listed.children.find((entry) => entry.id === child.id)?.title).not.toContain(fragment);
   expect((await status(parent, child.id)).title).not.toContain(fragment);
 
-  // The sidebar row, and the two `dolly` reads that serve it: list_sessions and read_session.
   const served = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { conversation } = await conversationIn(agent, parent);
     const deps = agent["selfQueryDeps"](conversation);
@@ -460,9 +437,6 @@ it("stores no task line when the secrets to redact it against cannot be read", a
   const fragment = secret.slice(0, 10);
   const parent = await root();
 
-  // The one read a title is redacted against fails, as a rejected MCP auth-record read does: the
-  // credentials loaded before it fail with the whole list, so a first-line title here would keep
-  // a fragment of one. The spawn itself still runs, under a title naming nothing of the task.
   const spawned = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { harness, conversation } = await conversationIn(agent, parent);
 
@@ -502,7 +476,7 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
     const request = await modelRequest(init);
 
     if (request.first.includes("Child job")) {
-      // The child works only once its parent has ended its turn waiting for it.
+                                                                                
       await expect.poll(() => waiting, { timeout: 6000 }).toBe(true);
 
       if (!request.outputs.length)
@@ -559,7 +533,6 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
   expect(waitOutput).toContain(`"waiting_on":"session ${child}'s turn"`);
   expect(outputs.child?.[0]).toMatch(/^Delivery `tool:[^`]+` status=(started|steered): /);
 
-  // The report: the worker's words, then the server's facts.
   const [report] = await sessionMessages(parent);
   expect(report).toMatchObject({
     kind: "report",
@@ -574,14 +547,13 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
     ].join("\n"),
   );
 
-  // The wait woke once the child's turn ended, carrying its last message.
   const [wake] = await sessionWakes(parent);
   expect(wake).toMatchObject({ outcome: "finished" });
-  // Named from its task as it was spawned (agent.ts titleSpawned), so the wake says so.
+                                                                                        
   expect(wake?.headline).toBe(`Session \`${child}\` ("${TEST_TITLE}") is idle (turn finished).`);
   expect(wake?.trigger).toContain("Last assistant message (tail):\nChild finished");
   expect(wake?.trigger).toContain(`Use task_status with id \`${child}\``);
-  // The wake carries the server's facts too, so waiting alone is enough.
+                                                                         
   expect(wake?.trigger).toContain(
     `— evidence for \`${child}\` (computed by the server, not written by the worker) —\nstate: done · no repository checkout · 1 turn(s)`,
   );
@@ -589,7 +561,7 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
 }, 20000);
 
 it("wakes a session_turn wait at once for an idle session and refuses unreachable ones", async () => {
-  // Every tool output the parent's model has seen, as of its newest request.
+                                                                             
   let seen: readonly string[] = [];
 
   mockFetch(async (_, init) => {
@@ -677,7 +649,6 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   await expect.poll(() => seen.length, { timeout: 4000 }).toBe(1);
   expect(seen[0]).toContain('"now":"when the first of 2 sessions finishes its turn');
 
-  // The fast child finishing wakes the parent, which hears the slow one is still at work.
   go.fast = true;
   await expect.poll(async () => (await sessionWakes(parent)).length, { timeout: 8000 }).toBe(1);
   const [first] = await sessionWakes(parent);
@@ -685,7 +656,6 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   expect(first?.trigger).toContain("Fast result");
   expect(first?.trigger).toContain(`The same wait also watched: \`${slow.id}\` still working.`);
 
-  // Registered again, it skips the idle child and wakes for the slow one.
   await expect.poll(async () => (await userMessages(parent)).length).toBe(2);
   await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
   await expect.poll(() => seen.length, { timeout: 4000 }).toBe(2);
@@ -698,7 +668,6 @@ it("wakes a session_turn wait with no session_id when the first working child fi
     `Session \`${slow.id}\` ("${TEST_TITLE}") is idle (turn finished).`,
   );
 
-  // With every child idle, registering again sets up nothing rather than replaying a result.
   await expect.poll(async () => (await userMessages(parent)).length).toBe(4);
   await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
   await expect.poll(() => seen.length, { timeout: 4000 }).toBe(3);
@@ -707,7 +676,6 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   await expect.poll(async () => (await userMessages(parent)).length).toBe(5);
   expect(await sessionWakes(parent)).toHaveLength(2);
 
-  // A list of one idle session is still a list: nothing to wait for, not an immediate wake.
   await post(`${parent}/messages`, {
     content: `WAIT_LIST=${slow.id}`,
     requestId: crypto.randomUUID(),
@@ -748,7 +716,6 @@ it("tells the parent once when a worker's run dies without reporting back", asyn
   expect(notice?.kind === "report" && notice.evidence).toContain("state: error");
   expect((await status(parent, child.id)).state).toBe("error");
 
-  // A second failure within the throttle window doesn't repeat the notice.
   await post(`${parent}/children/${child.id}/messages`, {
     content: "Again",
     requestId: crypto.randomUUID(),
@@ -796,7 +763,7 @@ it("lets a parent look in on and cancel a running child with task_status and can
     `Nothing to cancel on \`${child.id}\` (idle, done, or an external run this server doesn't own).`,
   );
   expect(after).toContain(`Task \`${child.id}\` — *done* (idle)`);
-  // Stopping it is the parent's own doing: no failure notice follows.
+                                                                      
   expect(await sessionMessages(parent)).toEqual([]);
 });
 
@@ -809,7 +776,6 @@ it("enforces the spawn depth on the server, and lets a follow-up start an idle c
   const grandchild = await spawn(child.id);
   await idle(child.id, grandchild.id);
 
-  // A spawned child may delegate one further level; the grandchild is the floor.
   const deep = await post(`${grandchild.id}/children`, {
     content: "Too deep",
     requestId: crypto.randomUUID(),
@@ -821,7 +787,6 @@ it("enforces the spawn depth on the server, and lets a follow-up start an idle c
       "spawn_task refused: this session is already 2 spawn hops from a human-created session (max 2). Do the work here, or report back to your parent instead of delegating further.",
   });
 
-  // Many children working never stop a follow-up from starting an idle one.
   const wide = await root();
   const done = await spawn(wide, "Done already");
   await idle(wide, done.id);
@@ -838,7 +803,6 @@ it("enforces the spawn depth on the server, and lets a follow-up start an idle c
   expect(await restart.json()).toEqual({ id: done.id, status: "started" });
   await expect.poll(() => childState(wide, done.id)).toBe("running");
 
-  // The depth guard holds after recovery too.
   await abortAllDurableObjects();
   expect(
     (
@@ -852,7 +816,7 @@ it("enforces the spawn depth on the server, and lets a follow-up start an idle c
 
 it("keeps a child working while its own child runs, so waits, status and cancel_task see the subtree", async () => {
   const deepAborted: string[] = [];
-  // Every tool output the root's model has seen, as of its newest request.
+                                                                           
   let seen: readonly string[] = [];
 
   mockFetch(async (_, init) => {
@@ -884,7 +848,6 @@ it("keeps a child working while its own child runs, so waits, status and cancel_
   const parent = await root();
   const middle = await spawn(parent, "Middle job");
 
-  // The middle child's own turn ends with an interim reply while the deep child still runs.
   await expect.poll(async () => (await userMessages(middle.id)).length, { timeout: 4000 }).toBe(1);
   await expect
     .poll(async () => (await status(parent, middle.id)).text, { timeout: 4000 })
@@ -893,7 +856,6 @@ it("keeps a child working while its own child runs, so waits, status and cancel_
   expect(await childState(parent, middle.id)).toBe("running");
   expect((await status(parent, middle.id)).state).toBe("running");
 
-  // A session_turn wait on the middle child doesn't wake on its interim reply.
   await post(`${parent}/messages`, {
     content: `WATCH=${middle.id}`,
     requestId: crypto.randomUUID(),
@@ -903,7 +865,6 @@ it("keeps a child working while its own child runs, so waits, status and cancel_
   await new Promise((resolve) => setTimeout(resolve, 300));
   expect(await sessionWakes(parent)).toEqual([]);
 
-  // cancel_task reaches the running deep child; then the wait wakes.
   await post(`${parent}/messages`, {
     content: `CANCEL=${middle.id}`,
     requestId: crypto.randomUUID(),
@@ -916,7 +877,7 @@ it("keeps a child working while its own child runs, so waits, status and cancel_
 });
 
 it("keeps a read-only parent's children read-only, whatever mode they ask for, and lets them report", async () => {
-  // A writable session outside the family, which a session started from the web app could reach.
+                                                                                                 
   const other = await root();
   const otherConversation = await conversationOf(other);
   const strayed: string[] = [];
@@ -924,14 +885,12 @@ it("keeps a read-only parent's children read-only, whatever mode they ask for, a
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);
 
-    // The first child reports back the way its briefing says to.
     if (request.first.includes("Child {}") && !request.outputs.length)
       return toolCall("send_to_session", {
         id: parentIn(request.first) ?? "",
         message: "Read it; nothing to change.",
       });
 
-    // Another tries to steer a writable session outside its family.
     if (request.first.includes("isolatedWorktree") && !request.outputs.length)
       return toolCall("send_to_session", { id: otherConversation, message: "Push to main" });
 
@@ -946,7 +905,6 @@ it("keeps a read-only parent's children read-only, whatever mode they ask for, a
 
     if (!id) throw new Error("Session missing");
 
-    // As a pinned pull request review is.
     await harness.commit(async (tx) => {
       const state = await tx.doc(ConversationWorkspace, id);
 
@@ -1003,14 +961,12 @@ it("keeps delegating past 32 finished children and past 8 working at once", asyn
   const parent = await root();
   const finished: string[] = [];
 
-  // No lifetime cap: finished children never use up a session's ability to delegate.
   for (let count = 0; count < 52; count++) {
     const child = await spawn(parent, `Task ${count}`);
     finished.push(child.id);
     await idle(parent, child.id);
   }
 
-  // No cap on working children either: a twelfth at once starts like the first.
   block = true;
   const busy = [];
 
@@ -1027,7 +983,6 @@ it("keeps delegating past 32 finished children and past 8 working at once", asyn
   );
   expect(listed.children.slice(0, 12).every((child) => child.state === "running")).toBe(true);
 
-  // The first child is past the listing's 50, and still a child: its status and a follow-up.
   const first = finished[0] ?? "";
   expect(listed.children.map((child) => child.id)).not.toContain(first);
   expect(
@@ -1066,7 +1021,6 @@ it("tells a running worker its report to an idle parent started a turn, not stee
   const parent = await root();
   await spawn(parent, "Report job");
 
-  // The worker is mid-run as it reports, but the parent is not: a new turn starts there.
   await expect.poll(() => output, { timeout: 8000 }).toBeDefined();
   expect(output).toMatch(/^Delivery `tool:[^`]+` status=started: It was idle/);
 });
@@ -1105,8 +1059,7 @@ it("bounds a no-id session_turn wait on 25 working children, and wakes on the fi
   await post(`${parent}/messages`, { content: "WAIT_ANY", requestId: crypto.randomUUID() });
   await expect.poll(() => seen.length, { timeout: 8000 }).toBe(1);
   expect(seen[0]).toContain('"now":"when the first of 25 sessions finishes its turn');
-  // Assert the list, not the whole reply: an ISO timeout like ...:33.252Z can contain an id, which
-  // made the "not" below fail whenever a 3-digit id matched the milliseconds.
+
   const waitingOn = /"waiting_on":"([^"]*)"/.exec(seen[0] ?? "")?.[1] ?? "";
   expect(waitingOn).toContain(`${busy.slice(0, 20).join(", ")} and 5 more`);
   expect(waitingOn).not.toContain(busy[20]);
@@ -1120,7 +1073,6 @@ it("bounds a no-id session_turn wait on 25 working children, and wakes on the fi
   expect(wake?.trigger).not.toContain(busy[24]);
 }, 60_000);
 
-/** The conversation behind a session id, inside the owner object. */
 async function conversationIn(agent: Agent, id: string) {
   const harness = agent["harness"];
   const alias = await agent["ctx"].storage.get<ConversationId>(`session:${id}`);
@@ -1132,7 +1084,6 @@ async function conversationIn(agent: Agent, id: string) {
   return { harness, conversation };
 }
 
-/** Record `count` finished children under `parent` directly, as many earlier spawns would have. */
 async function seedChildren(parent: string, count: number) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { harness, conversation } = await conversationIn(agent, parent);
@@ -1178,7 +1129,6 @@ it("bounds list_children and a no-id session_turn wait for a session with 100 ch
   const parent = await root();
   const seeded = await seedChildren(parent, 100);
 
-  // HTTP: newest first, at most 50, with the total.
   const listed = await (
     await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers })
   ).json<{ children: { id: string; state: string }[]; total: number; notShown: number }>();
@@ -1197,10 +1147,9 @@ it("bounds list_children and a no-id session_turn wait for a session with 100 ch
   expect(list).toContain('"notShown":50');
   expect(list?.match(/"id":/g)).toHaveLength(50);
 
-  // Nothing is working, so nothing is registered, and the idle ones are counted, not all listed.
   expect(wait).toContain('"waiting_on":"nothing"');
   expect(wait).toContain('"idleCount":100');
-  // The newest 20 by id, oldest of them first.
+                                               
   expect(wait).toContain(`"idle":${JSON.stringify(seeded.slice(80))}`);
 }, 30_000);
 
@@ -1255,18 +1204,17 @@ it("shares the parent's checkout by default and isolates it on request", async (
     .poll(() => briefing(asked.id))
     .toContain("You have a read-only checkout of octocat/project at main");
 
-  // Workers that can open pull requests own them through CI and review; the others aren't told.
   const ownership = "If you open a pull request, you own it until it is ready to merge";
   expect(await briefing(shared.id)).toContain(ownership);
   expect(await briefing(isolated.id)).toContain(ownership);
-  // It opens as a draft, is marked ready only when it qualifies, and back to a draft when it isn't.
+                                                                                                    
   const draft = await briefing(isolated.id);
   expect(draft).toContain("opens as a draft");
   expect(draft).toContain("not ready for a person to review or merge");
   expect(draft).toContain("github mark_pull_request_ready only when its checks have passed");
   expect(draft).toContain("no review thread from a trusted author is unresolved");
   expect(draft).toContain("convert_pull_request_to_draft when it stops being ready");
-  // And it reports "ready" only once it has marked it ready.
+                                                             
   expect(draft).toContain("only when it is ready as above and marked ready");
   expect(await briefing(isolated.id)).toContain(
     "github list_pull_request_comments with filter unresolved",
@@ -1337,7 +1285,7 @@ it("starts root and child generations after repeated object eviction", async () 
 
 it.each([
   { rounds: 21, reply: "Finished after 21 tool turns" },
-  // Runs are unbounded (agent.ts clears stored turn limits), so long tool loops still answer.
+                                                                                              
   { rounds: 100, reply: "Finished after 100 tool turns" },
 ])(
   "computes a child's evidence correctly after $rounds tool turns",
@@ -1348,12 +1296,11 @@ it.each([
       if (turns === rounds) return answer(reply);
       turns++;
 
-      // A call that fails argument validation every time.
       return toolCall("task_status", { taskId: "missing", extra: "x" }, `status_${turns}`);
     });
     const parent = await root();
     const child = await spawn(parent);
-    // A hundred real durable tool/generation turns need headroom under parallel CI load.
+                                                                                         
     await expect.poll(() => childState(parent, child.id), { timeout: 10000 }).toBe("idle");
     expect(turns).toBe(rounds);
     const shown = await status(parent, child.id);
@@ -1385,7 +1332,7 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
   expect(sessions.get(parent)).not.toHaveProperty("parentId");
   expect(sessions.get(child.id)).toMatchObject({
     parentId: parent,
-    // Named after its first run (agent.ts autoTitle), not after its first line.
+                                                                                
     title: TEST_TITLE,
   });
   expect(sessions.get(child.id)).not.toHaveProperty("kept");
@@ -1409,7 +1356,7 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
   expect(await archive.json()).toEqual({ archived: true });
   await abortAllDurableObjects();
   sessions = await list();
-  // Archiving does not forget the keep choice, and both survive eviction.
+                                                                          
   expect(sessions.get(child.id)).toMatchObject({ parentId: parent, kept: true, archived: true });
 
   const invalid = await SELF.fetch(`https://worker/api/sessions/${child.id}`, {
@@ -1421,7 +1368,6 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
   expect(invalid.status).toBe(400);
 });
 
-/** Change a session's settings, as the composer does. */
 function configure(
   id: string,
   body: {
@@ -1441,7 +1387,6 @@ function configure(
   });
 }
 
-/** A session's model and worker model, as the session list reports them. */
 async function listed(id: string) {
   const sessions = await (
     await SELF.fetch("https://worker/api/sessions", { headers })
@@ -1452,7 +1397,6 @@ async function listed(id: string) {
   return { model: session?.model, workerModel: session?.workerModel };
 }
 
-/** A session's model and own settings, as the session list reports them. */
 async function listedSettings(id: string) {
   const sessions = await (
     await SELF.fetch("https://worker/api/sessions", { headers })
@@ -1482,7 +1426,6 @@ it("spawns children on the session's worker model unless the owner's request nam
   const own = (await listed(parent)).model;
   expect(own).toBe("gpt-6-luna");
 
-  // Unset: a child inherits its parent's model, as before.
   expect((await listed(parent)).workerModel).toBeUndefined();
   const inherited = await spawn(parent, "Inherits");
   expect(inherited.model).toBe(own);
@@ -1496,11 +1439,9 @@ it("spawns children on the session's worker model unless the owner's request nam
   expect(worker.model).toBe("gpt-6-sol");
   expect((await listed(worker.id)).model).toBe("gpt-6-sol");
 
-  // An explicit model wins over the setting.
   const explicit = await spawn(parent, "Explicit", "gpt-5.5");
   expect(explicit.model).toBe("gpt-5.5");
 
-  // Changing the setting leaves running and idle workers, and follow-ups to them, on their model.
   expect((await configure(parent, { workerModel: "gpt-6.2-astra" })).status).toBe(200);
   await idle(parent, worker.id);
 
@@ -1515,11 +1456,9 @@ it("spawns children on the session's worker model unless the owner's request nam
   expect((await listed(inherited.id)).model).toBe(own);
   expect((await spawn(parent, "Next")).model).toBe("gpt-6.2-astra");
 
-  // The orchestrator's own model is still its own to switch.
   expect((await configure(parent, { model: "gpt-6.1-terra" })).status).toBe(200);
   expect(await listed(parent)).toEqual({ model: "gpt-6.1-terra", workerModel: "gpt-6.2-astra" });
 
-  // null clears it: children inherit the parent's model again.
   const cleared = await configure(parent, { workerModel: null });
   expect(await cleared.json()).toEqual({ workerModel: null });
   expect((await listed(parent)).workerModel).toBeUndefined();
@@ -1553,12 +1492,11 @@ it("gives spawn_task's children the worker model when the model passes none", as
 
   expect(sent.status).toBe(202);
 
-  // The child's own model requests run on the worker model, not the parent's.
   await expect.poll(() => models, { timeout: 8000 }).toEqual(["gpt-6-sol"]);
 }, 20000);
 
 it("refuses a spawn_task that names a worker's model, effort or speed, and creates no child", async () => {
-  // Every guarded field, from the tool's own list: each is refused, not just a sample of them.
+                                                                                               
   const values: Record<(typeof WORKER_CHOICE_FIELDS)[number], string> = {
     model: "gpt-6.2-sol",
     workerModel: "gpt-6.2-sol",
@@ -1581,12 +1519,10 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
   mockFetch(async (_, init) => {
     const request = await modelRequest(init);
 
-    // Only the parent's requests are counted: a child that an accepted call created answers here.
     if (request.first.includes("Worker job")) return answer("Worker done");
 
     const done = request.recent.length;
 
-    // Each attempt is refused in turn; the model's next request carries that refusal.
     if (done < attempts.length) {
       const attempt = attempts[done] ?? { field: "unknown", arguments: {} };
 
@@ -1608,9 +1544,6 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
   expect(sent.status).toBe(202);
   await expect.poll(() => outputs.length, { timeout: 8000 }).toBe(attempts.length);
 
-  // Each refusal names that field, where the owner sets it, and tells the model to spawn again
-  // without that exact field; nothing was spawned. (The message always says "model", so matching
-  // the field's own sentence is what tells the attempts apart.)
   for (const [index, attempt] of attempts.entries()) {
     const output = outputs[index] ?? "";
 
@@ -1629,8 +1562,7 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
 }, 20000);
 
 it("refuses to build spawn_task from a schema that offers a worker setting, by rule rather than list", () => {
-  // The fields known today, and names a later setting could take: the rule catches all of them,
-  // including a model spelled with a suffix or a prefix.
+
   const offered = [
     ...WORKER_CHOICE_FIELDS,
     "modelId",
@@ -1648,14 +1580,12 @@ it("refuses to build spawn_task from a schema that offers a worker setting, by r
       /must not offer a worker's model, thinking effort or speed: it offers .*\b\w/,
     );
 
-  // spawn_task's own fields, `mode` included, name no worker setting: the rule leaves them be.
   for (const field of ["prompt", "repo", "branch", "isolatedWorktree", "mode"])
     expect(isWorkerChoiceField(field)).toBe(false);
 });
 
 it("builds spawn_task from the real schema, which offers no worker setting", () => {
-  // The guard runs inside tools(): a guarded field in the real schema would fail registration for
-  // every session, so building the tool from it must not throw.
+
   const tools = new Coordination(() => {
     throw new Error("building tools needs no harness");
   }).tools();
@@ -1666,7 +1596,6 @@ it("builds spawn_task from the real schema, which offers no worker setting", () 
 it("spawns on the owner's model, effort and speed, not what a replayed spawn_task call still carries", async () => {
   mockFetch(async () => answer());
 
-  // The owner's default effort: what a child would keep if the worker effort were unset.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
@@ -1680,8 +1609,6 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
   const parent = await root();
   const own = (await listed(parent)).model;
 
-  // The owner's choice for this session's workers: a model, an effort and a speed, none of them
-  // the defaults. The checkpointed arguments below name different ones.
   expect(
     (
       await configure(parent, {
@@ -1692,10 +1619,6 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
     ).status,
   ).toBe(200);
 
-  /**
-   * spawn_task's execute as recovery reaches it: the arguments a build before this change
-   * checkpointed, validated then, replayed without prepareArguments and without validation.
-   */
   const replay = (taskId: string, saved: Record<string, string>) =>
     runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
       const { conversation } = await conversationIn(agent, parent);
@@ -1709,19 +1632,11 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
       // SAFETY: recovery supplies the real api, and this tool reads only these two fields of it.
       const api = { conversationId: conversation, taskId } as never;
 
-      // The saved arguments still name fields this build's schema no longer has: exactly what a
-      // checkpoint from before the change holds, and what execute() must not act on.
       const result = await tool.execute(saved, api, BACKGROUND_CONTEXT);
 
       return (result.output ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
     });
 
-  /**
-   * What is at stake: a child's model, effort and speed are the owner's (its worker settings), never
-   * the call's. These saved values differ from the owner's on purpose, so the assertions below can
-   * fail: if execute() forwarded them, or spawn read them from its input, the child would start on
-   * these instead. Auto-fallback is a string here, as a call from before the change could hold it.
-   */
   const saved = {
     prompt: "Worker job",
     model: "gpt-6.2-sol",
@@ -1740,11 +1655,9 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
     autoFallback: undefined,
   });
 
-  // The tool reports the child it made, on the owner's model, not on the saved one.
   expect(first.join("\n")).toContain("model=gpt-6-sol");
   expect(first.join("\n")).not.toContain("gpt-6.2-sol");
 
-  // With no worker model, the parent's own model: never the one the saved call names.
   expect((await configure(parent, { workerModel: null })).status).toBe(200);
 
   const second = await replay("replayed-spawn-too", saved);
@@ -1783,7 +1696,6 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and o
       : answer("Hi");
   });
 
-  // The owner's default effort for new sessions: what a worker gets when none is set.
   const defaults = await SELF.fetch("https://worker/api/settings/model", {
     method: "PUT",
     headers,
@@ -1809,13 +1721,10 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and o
       body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
     });
 
-  // No worker settings: the parent's own model, at the owner's default effort rather than the
-  // parent's own "high", and at standard speed.
   expect((await send("Delegate A")).status).toBe(202);
   await expect.poll(() => runs.length, { timeout: 8000 }).toBe(1);
   expect(runs[0]).toEqual({ task: "Worker job A", model: "gpt-6-luna", effort: "low" });
 
-  // Once the parent's turn has ended, the owner sets the workers' model, effort and speed.
   await expect
     .poll(
       async () =>
@@ -1841,7 +1750,6 @@ it("runs spawn_task workers on the owner's worker model, effort and speed, and o
   expect((await send("Delegate B")).status).toBe(202);
   await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
 
-  // With them set, the worker runs on exactly those, whatever the parent runs on.
   expect(runs[1]).toEqual({
     task: "Worker job B",
     model: "gpt-6.2-sol",
@@ -1866,8 +1774,6 @@ it("starts a spawned worker's own children on its current model, effort and spee
       return answer("Grandchild done");
     }
 
-    // A spawned worker delegates on each turn the owner starts on it; the owner's session delegates
-    // it once. The worker's first turn starts from its briefing, the second from the owner's message.
     if (request.first.includes("Worker job")) {
       if (request.recent.length > 0) return answer("Worker done");
 
@@ -1881,9 +1787,6 @@ it("starts a spawned worker's own children on its current model, effort and spee
     return toolCall("spawn_task", { prompt: "Worker job" }, "spawn_worker");
   });
 
-  // The owner's default effort: what a session with no worker effort gets, and what the worker's
-  // own child must not fall back to. It differs from every effort the worker is given below, so a
-  // child that did not inherit the worker's own effort would show it.
   expect(
     (
       await SELF.fetch("https://worker/api/settings/model", {
@@ -1897,7 +1800,6 @@ it("starts a spawned worker's own children on its current model, effort and spee
   const parent = await root();
   expect((await configure(parent, { workerModel: "gpt-6.2-sol" })).status).toBe(200);
 
-  // Give the parent a worker effort and speed, so the worker it spawns starts at "high", fast.
   const settings = await SELF.fetch(`https://worker/api/sessions/${parent}/settings`, {
     method: "PUT",
     headers,
@@ -1913,8 +1815,6 @@ it("starts a spawned worker's own children on its current model, effort and spee
 
   expect(sent.status).toBe(202);
 
-  // The worker runs on the parent's worker model, effort and speed, and its own child starts where
-  // it starts: nothing was copied into the worker's settings, it hands down its current ones.
   await expect.poll(() => runs.length, { timeout: 8000 }).toBe(1);
   expect(runs[0]).toEqual({
     task: "Grandchild job 1",
@@ -1931,8 +1831,6 @@ it("starts a spawned worker's own children on its current model, effort and spee
 
   expect(worker).not.toBe("");
 
-  // The owner changes the worker's own model and effort, as its model menu does. The model accepts
-  // the worker's fast speed, so the speed it keeps is visible in the child's request too.
   expect((await configure(worker, { model: "gpt-6.1-terra", thinkingLevel: "low" })).status).toBe(
     200,
   );
@@ -1946,8 +1844,6 @@ it("starts a spawned worker's own children on its current model, effort and spee
   expect(followUp.status).toBe(202);
   await expect.poll(() => runs.length, { timeout: 8000 }).toBe(2);
 
-  // The next child follows the change: the worker's current model and effort (not the owner's
-  // default "medium" it would keep without inheriting), and still at the worker's own speed.
   expect(runs[1]).toEqual({
     task: "Grandchild job 2",
     model: "gpt-6.1-terra",
@@ -1960,11 +1856,9 @@ it("validates the worker model and refuses children when its subscription is gon
   mockFetch(async () => answer());
   const parent = await root();
 
-  // Not a catalog model, or the wrong type: refused as invalid input.
   expect((await configure(parent, { workerModel: "unknown" })).status).toBe(400);
   expect((await configure(parent, { workerModel: 5 })).status).toBe(400);
 
-  // A model whose subscription isn't connected is refused, like the session's own model.
   const disconnected = await configure(parent, { workerModel: "claude-opus-5-5" });
   expect(disconnected.status).toBe(409);
   expect(await disconnected.json()).toEqual({ error: "Connect your Claude subscription first" });
@@ -1982,7 +1876,6 @@ it("validates the worker model and refuses children when its subscription is gon
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
   });
 
-  // A new orchestrator can start with a worker model.
   const created = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
@@ -1996,9 +1889,6 @@ it("validates the worker model and refuses children when its subscription is gon
 
   expect((await configure(parent, { workerModel: "claude-opus-5-5" })).status).toBe(200);
 
-  // The subscription is disconnected later: with no worker fallback the spawn is refused with the
-  // reason. A child never takes the parent's model in place of its worker model, and the choice
-  // stays saved for when the subscription is back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -2016,7 +1906,6 @@ it("validates the worker model and refuses children when its subscription is gon
     expect(await blocked.text()).toContain(`${model} can't run`);
   }
 
-  // The worker fallback takes its place: children start on it, not on either parent's model.
   for (const id of [parent, orchestrator])
     expect((await configure(id, { workerFallbackModel: "gpt-6-sol" })).status).toBe(200);
 
@@ -2040,7 +1929,6 @@ it("checks the subscription of the model a child will actually get, and keeps re
   const parent = (await created.json<{ id: string }>()).id;
   roots.push(parent);
 
-  // Claude goes away; the children are on GPT, so spawning still works.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -2051,17 +1939,14 @@ it("checks the subscription of the model a child will actually get, and keeps re
   const child = Schema.decodeUnknownSync(Created)(await first.json());
   expect(child.model).toBe("gpt-6-sol");
 
-  // The setting changes before a lost response is retried: the retry still gets that child.
   expect((await configure(parent, { workerModel: "gpt-6.2-astra" })).status).toBe(200);
   const retried = await post(`${parent}/children`, body);
   expect(retried.status).toBe(202);
   expect(await retried.json()).toEqual(child);
 
-  // Naming a different model for the same request is still a conflict.
   expect((await post(`${parent}/children`, { ...body, model: "gpt-5.5" })).status).toBe(409);
 }, 20000);
 
-/** The parent's Children document: its children and its size as stored. */
 async function childrenDoc(parent: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { harness, conversation } = await conversationIn(agent, parent);
@@ -2074,7 +1959,6 @@ async function childrenDoc(parent: string) {
   });
 }
 
-/** Write `count` settled records under `parent` straight into Children, each `size` bytes. */
 async function seedRecords(parent: string, count: number, legacy: boolean) {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { harness, conversation } = await conversationIn(agent, parent);
@@ -2087,7 +1971,7 @@ async function seedRecords(parent: string, count: number, legacy: boolean) {
         state.children[`old-${index}`] = {
           id: settled.id,
           model: "gpt-6-sol",
-          // The shape before this change kept the whole prompt; the current one a title and digest.
+                                                                                                    
           ...(legacy
             ? { content: `Old task ${index}\n${"x".repeat(30_000)}` }
             : { title: `Old task ${index} `.padEnd(80, "x"), digest: "f".repeat(64) }),
@@ -2107,14 +1991,11 @@ it("keeps the Children document bounded near a stored value's 2 MB, never forget
     return block && request.first.includes("Held") ? blocked(init) : answer();
   });
 
-  // About 1.8 MB of current-shape records, the size about 7,700 spawns leave: unbounded, a few
-  // hundred more spawns would pass the 2 MB a stored value may hold.
   const parent = await root();
   const held = await spawn(parent, "Held");
   await seedRecords(parent, 7_700, false);
   expect((await childrenDoc(parent)).bytes).toBeGreaterThan(1_800_000);
 
-  // The held child is the oldest by far, but working, so it stays.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const { harness, conversation } = await conversationIn(agent, parent);
 
@@ -2138,7 +2019,6 @@ it("keeps the Children document bounded near a stored value's 2 MB, never forget
       .status,
   ).toBe(200);
 
-  // Records from before this change hold whole prompts: the byte bound prunes those too.
   const legacy = await root();
   await seedRecords(legacy, 60, true);
   expect((await childrenDoc(legacy)).bytes).toBeGreaterThan(1_800_000);
@@ -2191,8 +2071,6 @@ it("keeps a no-id wait on a child whose own run ended while its grandchild works
   await expect.poll(() => seen.length, { timeout: 8000 }).toBe(1);
   expect(seen[0]).toContain(`"waiting_on":"session ${child.id}'s turn"`);
 
-  // The child's own run ends, which settles a task the wait watched, but its grandchild works on:
-  // the wait reads the live tasks again and keeps waiting.
   go.child = true;
   await expect.poll(() => childDone, { timeout: 8000 }).toBe(true);
   await new Promise((resolve) => setTimeout(resolve, 1500));

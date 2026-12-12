@@ -19,20 +19,16 @@ type Saved = {
 
 const now = Date.now();
 
-/** The server's saved worker settings by session; a PUT changes them, as the Agent does. */
 let saved: Record<string, Saved> = {};
 let settings: { id: string; body: unknown }[] = [];
 let created: unknown[] = [];
 let feeds: Feed[] = [];
 
-// While set, a worker model change to Claude waits for it, then fails as a disconnected one does.
 let holdClaude: Promise<void> | undefined;
 
-// Whether the Claude subscription is connected, and the owner's defaults for new sessions.
 let claude = false;
 let defaultEffort = "medium";
 
-// Whether the open session's agent is mid-run, so its composer shows Stop beside Send.
 let working = false;
 
 const sessions = () => [
@@ -160,7 +156,6 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-/** Open the model control `selector`, its Workers view, one of its lists, and choose `option`. */
 async function choose(page: Page, selector: string, list: RegExp, option: string | RegExp) {
   await page.locator(selector).click();
   await page.locator("[data-row='workers']").click();
@@ -173,7 +168,6 @@ async function choose(page: Page, selector: string, list: RegExp, option: string
     .click();
 }
 
-/** The open menu's active row, by the id aria-activedescendant names. */
 const activeRow = (page: Page) =>
   page.evaluate(() => {
     const panel = document.activeElement;
@@ -181,7 +175,7 @@ const activeRow = (page: Page) =>
 
     return {
       menu: panel?.getAttribute("aria-label") ?? "",
-      // The row's label: "Workers", "Effort", or a list's back row.
+                                                                    
       row: (id && document.getElementById(id)?.querySelector(".picker-label")?.textContent) || "",
     };
   });
@@ -192,7 +186,7 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await page.goto("/session/orch");
 
   const pill = page.locator("#session-model");
-  // Unset: the pill is the session's own, with no Workers segment.
+                                                                   
   await expect(pill).toHaveText(/^GPT-6 Sol\s*High$/);
   await expect(pill).toHaveAttribute("aria-label", /Workers: inherit$/);
   await expect(page.locator("#worker-model")).toHaveCount(0);
@@ -202,7 +196,7 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await page.locator("[data-row='workers']").click();
   const view = page.getByRole("menu", { name: "Workers model settings" });
   await expect(view).toContainText("New workers start on these. Running workers keep theirs.");
-  // Unset: the orchestrator's own model, and the effort new sessions start with (not its High).
+                                                                                                
   await expect(view.locator("[data-row='workers-model']")).toHaveText(/Inherit · GPT-6 Sol/);
   await expect(view.locator("[data-row='workers-effort']")).toHaveText(/Medium/);
   await expect(view.locator("[data-row='workers-reset']")).toHaveAttribute("aria-disabled", "true");
@@ -221,15 +215,12 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
     "Model: GPT-6 Sol, effort: High. Workers: Claude Opus 5.5, effort: Extra high",
   );
 
-  // The orchestrator's own model and effort are untouched.
   await expect(pill).toHaveAttribute("data-model", "gpt-6-sol");
   await expect(pill).toHaveAttribute("data-effort", "high");
 
-  // Saved on the server: a fresh load shows them.
   await page.reload();
   await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.5 Extra high/);
 
-  // Reset to inherit clears every worker setting, and the segment goes.
   await page.locator("#session-model").click();
   await expect(page.locator("[data-row='workers']")).toHaveText(/Opus 5\.5 Extra high/);
   await page.locator("[data-row='workers']").click();
@@ -267,7 +258,6 @@ test("normalises the worker effort for a worker model that doesn't accept it", a
   const pill = page.locator("#session-model");
   await expect(pill).toHaveText(/· Workers: Inherit None/);
 
-  // GPT-6.2 has no None: the effort moves to High with the model, as the session control does.
   await choose(page, "#session-model", /^Model/, "GPT-6.2 Astra");
   await expect(pill).toHaveText(/· Workers: GPT-6\.2 Astra High/);
   expect(settings.at(-1)).toEqual({
@@ -275,7 +265,6 @@ test("normalises the worker effort for a worker model that doesn't accept it", a
     body: { workerModel: "gpt-6.2-astra", workerThinkingLevel: "high" },
   });
 
-  // Its Effort list offers only what that model accepts.
   await pill.click();
   await page.locator("[data-row='workers']").click();
   await page.getByRole("menuitem", { name: /^Effort/ }).click();
@@ -291,7 +280,6 @@ test("sets the worker speed and auto-fallback", async ({ page }) => {
   expect(settings.at(-1)).toEqual({ id: "orch", body: { workerSpeed: "fast" } });
   await expect(page.locator("#session-model")).toHaveAttribute("data-workers-speed", "fast");
 
-  // The toggle keeps the Workers view open.
   await page.locator("#session-model").click();
   await page.locator("[data-row='workers']").click();
   await page.locator("[data-row='workers-fallback']").click();
@@ -308,7 +296,6 @@ test("walks root → Workers → Effort and back by keyboard", async ({ page }) 
   await pill.click();
   await expect.poll(() => activeRow(page)).toEqual({ menu: "Model settings", row: "Model" });
 
-  // To the Workers row, then in with ArrowRight.
   await page.keyboard.press("End");
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
@@ -318,14 +305,12 @@ test("walks root → Workers → Effort and back by keyboard", async ({ page }) 
     .poll(() => activeRow(page))
     .toEqual({ menu: "Workers model settings", row: "Model" });
 
-  // Effort, then its list.
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await expect
     .poll(() => activeRow(page))
     .toEqual({ menu: "Workers thinking effort", row: "Medium" });
 
-  // Back one level at a time, onto the row each came from.
   await page.keyboard.press("ArrowLeft");
   await expect
     .poll(() => activeRow(page))
@@ -333,7 +318,6 @@ test("walks root → Workers → Effort and back by keyboard", async ({ page }) 
   await page.keyboard.press("Escape");
   await expect.poll(() => activeRow(page)).toEqual({ menu: "Model settings", row: "Workers" });
 
-  // Escape at the root closes the menu and returns focus to the pill.
   await page.keyboard.press("Escape");
   await expect(page.getByRole("menu")).toHaveCount(0);
   await expect
@@ -378,7 +362,6 @@ test("starts a new orchestrator with worker settings from its one model control"
   await choose(page, "#new-session-model", /^Effort/, "Low");
   await expect(pill).toHaveText(/· Workers: GPT-6 Luna Low/);
 
-  // Not an orchestrator: no Workers row.
   await dialog.getByRole("button", { name: "Orchestrator", exact: true }).click();
   await pill.click();
   await expect(page.locator("[data-row='workers']")).toHaveCount(0);
@@ -408,7 +391,6 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
   await expect.poll(() => settings.length).toBe(2);
   await expect(pill).toHaveText(/· Workers: GPT-6\.1 Terra/);
 
-  // The Claude change fails after the GPT one was saved: the newer choice stays.
   release();
   await expect(page.getByText("Connect your Claude subscription first")).toBeVisible();
   await expect(pill).toHaveText(/· Workers: GPT-6\.1 Terra/);
@@ -418,7 +400,7 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
 test("offers the efforts of the model workers get now when the saved one can't run", async ({
   page,
 }) => {
-  // Opus is saved, but Claude isn't connected: workers spawn on the orchestrator's GPT-6 Sol.
+                                                                                              
   saved.orch = { workerModel: "claude-opus-5-5" };
   await page.goto("/session/orch");
 
@@ -442,8 +424,6 @@ test("shows an unset worker effort as the owner's default a worker really starts
   saved.orch = { workerModel: "claude-opus-5-5" };
   await page.goto("/session/orch");
 
-  // A new conversation starts at the owner's default, None, whatever its model accepts, and
-  // spawning without a worker effort leaves it there: the segment says so instead of High.
   await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.5 None/);
 });
 
@@ -455,7 +435,6 @@ test("fits every view of the menu on a 320px phone beside Stop and Send", async 
   await expect(page.getByRole("button", { name: "Stop agent" })).toBeVisible();
   await page.getByLabel("Message your agent").fill("Next, the changelog");
 
-  // The open menu's box, horizontally.
   const box = () =>
     page.evaluate(() => {
       const rect = document.querySelector(".model-control-menu")?.getBoundingClientRect();
@@ -477,7 +456,6 @@ test("closes the menu when history moves to another session", async ({ page }) =
   await page.goto("/session/plain");
   await expect(page.locator("#session-model")).toBeVisible();
 
-  // Into the orchestrator without a reload, so the composer stays mounted.
   await page.evaluate(() => {
     history.pushState(null, "", "/session/orch");
     dispatchEvent(new PopStateEvent("popstate"));
@@ -486,7 +464,6 @@ test("closes the menu when history moves to another session", async ({ page }) =
   await page.locator("[data-row='workers']").click();
   await expect(page.getByRole("menu", { name: "Workers model settings" })).toBeVisible();
 
-  // Back to the plain session: no Workers view left over from the orchestrator.
   await page.evaluate(() => history.back());
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix the flaky test");
   await expect(page.getByRole("menu")).toHaveCount(0);

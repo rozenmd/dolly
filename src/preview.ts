@@ -23,16 +23,13 @@ export const PreviewPath = Schema.String.check(
 
 const Dimension = Schema.Int.check(Schema.isBetween({ minimum: 200, maximum: 2560 }));
 
-/** Device pixels per CSS pixel; width and height stay in CSS pixels. */
 const Scale = Schema.Finite.check(Schema.isBetween({ minimum: 1, maximum: 3 }));
 
 const Selector = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500));
 
-/** Most actions a screenshot may run, and the longest single wait action. */
 export const MAX_PREVIEW_ACTIONS = 10;
 export const MAX_PREVIEW_WAIT_MS = 5_000;
 
-/** Keys press accepts: named keys, or one printable character. */
 export const PREVIEW_KEYS = [
   "Enter",
   "Escape",
@@ -105,15 +102,12 @@ export const PreviewToolInput = Schema.Struct({
   actions: Schema.optional(Actions),
 });
 
-/** How long start waits before returning a still-starting server. */
 export const PREVIEW_START_WAIT_MS = 30_000;
 
-/** How long screenshot waits for a still-starting server to answer. */
 export const PREVIEW_SCREENSHOT_WAIT_MS = 60_000;
 
 export type PreviewEnd = "stopped" | "exited" | "failed" | "restarted";
 
-/** The last preview this sandbox started, kept in storage so a restarted DO can explain it. */
 export type PreviewRecord = {
   port: number;
   startedAt: number;
@@ -122,7 +116,6 @@ export type PreviewRecord = {
   ended?: PreviewEnd;
 };
 
-/** What preview status reports; message explains a missing preview, hints a silent one. */
 export type PreviewStatus = {
   running: boolean;
   ready: boolean;
@@ -139,7 +132,6 @@ export const PREVIEW_RECORD_KEY = "preview:last";
 
 const iso = (time: number) => new Date(time).toISOString();
 
-/** Why there is no live preview, phrased as what to do next. */
 export function previewUnavailable(record: PreviewRecord | undefined, now = Date.now()) {
   if (!record) return "No preview has been started in this sandbox; use preview start first";
   const started = `the preview on port ${record.port} started at ${iso(record.startedAt)}`;
@@ -161,14 +153,12 @@ export function previewUnavailable(record: PreviewRecord | undefined, now = Date
   return `The sandbox restarted since ${started}, so it is no longer running; use preview start again`;
 }
 
-/** The last lines of a dev-server log, for errors that would otherwise say only "check logs". */
 export function logTail(logs: string, lines = 20, chars = 2000) {
   const tail = logs.trimEnd().split("\n").slice(-lines).join("\n");
 
   return tail.length > chars ? tail.slice(-chars) : tail;
 }
 
-/** Hints for a server that runs but never answers on the requested port. */
 export function readinessHints(logs: string, port: number) {
   const hints: string[] = [];
   const ports = new Set<number>();
@@ -199,39 +189,23 @@ export type PreviewRoute = {
   sandboxId: string;
   token: string;
   hostname: string;
-  /** The per-screenshot key that marks the WebSocket shim's ticket requests. */
+                                                                                
   socketKey?: string;
-  /** The ingress Worker's ws(s) origin, where ticketed WebSockets connect; unset without one. */
+                                                                                                 
   socketOrigin?: string;
 };
 
 export const isWebSocketUpgrade = (request: Request) =>
   request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
-/**
- * Workers RPC cannot return a WebSocket, so upgrades reach the sandbox through its fetch
- * handler instead, carrying the same capability as the RPC call in one of these headers.
- */
 export const PREVIEW_TOKEN_HEADER = "X-Dolly-Preview-Token";
 export const BROWSER_PORT_HEADER = "X-Dolly-Browser-Port";
 
 const INTERNAL_HEADERS = /^(authorization|cf-access-.*|x-dolly-.*)$/i;
 
-/**
- * What a proxy or CDN adds on the way in: Cloudflare's own (`cf-ray`, `cf-visitor`,
- * `cf-connecting-ip`, ...) and the forwarding headers (`X-Forwarded-*`, `Forwarded`,
- * `X-Real-IP`, ...). A preview's WebSocket reaches the sandbox from `wss://<ingress>` through
- * Cloudflare's edge, so it carries `X-Forwarded-Proto: https`; dev servers that trust it (the
- * Cloudflare Vite plugin builds the request URL from it) then see `https://localhost` and refuse
- * the page's `Origin: http://localhost`.
- */
 const EDGE_HEADERS =
   /^(cf-.*|x-forwarded-.*|forwarded|via|x-real-ip|x-client-ip|x-cluster-client-ip|true-client-ip|fastly-client-ip|cdn-loop|x-original-(url|host|proto)|x-amzn-trace-id)$/i;
 
-/**
- * Drop every header a proxy or CDN added, so a request reaches the dev server as if the
- * browser had connected to `http://localhost` itself.
- */
 export function withoutEdgeHeaders(headers: Headers) {
   for (const name of Array.from(headers.keys()).filter((name) => EDGE_HEADERS.test(name)))
     headers.delete(name);
@@ -239,16 +213,11 @@ export function withoutEdgeHeaders(headers: Headers) {
   return headers;
 }
 
-/**
- * Cookie name prefixes a browser accepts only from a secure origin, and the names the plain-http
- * preview origin stores them under instead. The proxy renames them back on the way in.
- */
 const COOKIE_PREFIXES = [
   ["__Host-", "dolly-host--"],
   ["__Secure-", "dolly-secure--"],
 ] as const;
 
-/** Restore cookie names the preview renamed, so the dev server sees the names it set. */
 export function previewCookie(header: string) {
   return header
     .split(";")
@@ -264,11 +233,6 @@ export function previewCookie(header: string) {
     .join("; ");
 }
 
-/**
- * Make a dev server's Set-Cookie stick on the plain-http, single-host preview origin: drop
- * Secure, Partitioned and Domain (so the cookie stays host-only), relax SameSite=None (which
- * requires Secure) to Lax, and store __Host-/__Secure- names under names http may set.
- */
 export function previewSetCookie(cookie: string) {
   const [pair = "", ...attributes] = cookie.split(";");
   const equals = pair.indexOf("=");
@@ -295,7 +259,6 @@ export function previewSetCookie(cookie: string) {
   return [equals < 0 ? value : `${name}=${value}`, ...kept].join("; ");
 }
 
-/** Rewrite a dev server's response cookies for the preview origin; upgrades pass unchanged. */
 export function previewResponse(response: Response) {
   const cookies = response.headers.getSetCookie();
 
@@ -308,11 +271,6 @@ export function previewResponse(response: Response) {
   return rewritten;
 }
 
-/**
- * Pin a browser request to one hostname, without the application's credentials or forged
- * capabilities. Cookies pass: each preview is a fresh Browser Run session on its own host, so
- * the only cookies it can hold for that host are ones the dev server (or its page) set.
- */
 export function previewRequest(request: Request, hostname: string) {
   const url = new URL(request.url);
   const upgrade = isWebSocketUpgrade(request);
@@ -321,7 +279,6 @@ export function previewRequest(request: Request, hostname: string) {
 
   if (url.hostname !== hostname || url.port || url.username || url.password) return null;
 
-  // Never give repository code the application's credentials, nor let a page forge a capability.
   const headers = new Headers(request.headers);
 
   for (const name of Array.from(headers.keys()).filter((name) => INTERNAL_HEADERS.test(name)))
@@ -336,10 +293,6 @@ export function previewRequest(request: Request, hostname: string) {
   return new Request(url, { method: request.method, headers, redirect: "manual" });
 }
 
-/**
- * A page's own Origin and Referer, rewritten from the preview origin to the origin the dev
- * server sees, so its same-origin checks (WebSocket Origin guards, CSRF) pass. Others are kept.
- */
 export function localOrigin(headers: Headers, from: string, to: string) {
   if (headers.get("Origin") === from) headers.set("Origin", to);
   const referer = headers.get("Referer");
@@ -348,7 +301,6 @@ export function localOrigin(headers: Headers, from: string, to: string) {
     headers.set("Referer", to + referer.slice(from.length));
 }
 
-/** Add a sandbox capability header to an upgrade bound for the sandbox's fetch handler. */
 export function sandboxUpgrade(request: Request, header: string, value: string) {
   const headers = new Headers(request.headers);
   headers.set(header, value);
@@ -356,7 +308,6 @@ export function sandboxUpgrade(request: Request, header: string, value: string) 
   return new Request(request, { headers });
 }
 
-/** A scoped capability passed to Browser Run, never mounted on a public route. */
 export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
   async fetch(request: Request) {
     const forwarded = previewRequest(request, this.ctx.props.hostname);
@@ -371,19 +322,12 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
 
     if (asked !== undefined) return this.socketTicket(forwarded, asked);
 
-    // Browser Run never sends an upgrade here (outboundByHost carries HTTP only), but a caller
-    // holding this Fetcher may.
     if (isWebSocketUpgrade(forwarded))
       return sandbox.fetch(sandboxUpgrade(forwarded, PREVIEW_TOKEN_HEADER, this.ctx.props.token));
 
     return previewResponse(await sandbox.previewFetch(forwarded, this.ctx.props.token));
   }
 
-  /**
-   * Tell the WebSocket shim why a routed socket failed before it opened, when the dev server
-   * refused it: the body is the used ticket, and only this preview's own tickets are looked up.
-   * An empty 404 means the ticket never reached the Sandbox.
-   */
   private async socketFailure(request: Request) {
     const text = (body: string, status = 200) =>
       new Response(body, {
@@ -406,11 +350,6 @@ export class PreviewOutbound extends WorkerEntrypoint<Env, PreviewRoute> {
     return message ? text(message) : text("", 404);
   }
 
-  /**
-   * Answer the WebSocket shim (preview-socket.ts) with a single-use URL for the socket's path.
-   * The shim asks at that path through Browser Run, like the page's other HTTP requests, so its
-   * cookies are the ones the page would have sent with the WebSocket.
-   */
   private async socketTicket(request: Request, asked: string) {
     const text = (body: string, status = 200) =>
       new Response(body, {

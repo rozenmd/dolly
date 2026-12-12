@@ -20,61 +20,24 @@ import { SlackThreads } from "../src/slack-inbox";
 import { Agent, type AdoptInput } from "../src/agent";
 import type { SelfQueryRequest } from "../src/self-query";
 
-/**
- * What a run of an automation in an object of its own may do, against what a run `owner` hosts may
- * do on main.
- *
- * On main a run `owner` hosts is an ownerless conversation with no GitHub or Slack thread, so
- * `sessionOrigin` answers `{kind:"web"}` for it, and that one fact decides all four permissions:
- *
- * | action                                      | writable run | read-only run                   |
- * | ------------------------------------------- | ------------ | ------------------------------- |
- * | `dolly` reads (`list/read/search_sessions`) | allowed      | allowed (`dolly` is read-only)  |
- * | `send_to_session` outside its family        | allowed      | refused (family only)           |
- * | being messaged by a non-family session      | allowed      | allowed (the target's own flag) |
- * | `task_status` / `wait_for` outside family   | allowed      | refused (family only)           |
- *
- * This file drives each of the four twice: from a run `owner` hosts, through the path a hosted run
- * really uses (`answerSelfQuery`, `Coordination.send`, `Coordination.status`, `ciWaiter.waitFor`),
- * and from a run in an object of its own, through the path its object really uses (`selfQueryFor`,
- * `deliverFrom`, `statusFrom`, `waitFrom`, `homedTarget`). Every test asserts the positive outcome —
- * the listed session, the delivered message, the status text — so a refusal on either side fails it,
- * and the two answers' text is compared rather than two refusals.
- *
- * The start kind (by hand, schedule, webhook) is not a permission input: every trigger records the
- * same run and leaves the readers the same records. One test starts one of each and asserts the same
- * answer, so that stays true.
- *
- * Real Durable Objects, real storage and real RPC throughout; the model is the fake provider, and
- * nothing here contacts a provider, a container or GitHub.
- */
-
-/** What every seeded credential carries: a JWT with an account id and a far-future expiry. */
 const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** The refresh token the seeded credential carries; no test here needs a refresh. */
 const REFRESH = "test-refresh";
 
-/** An OpenAI catalogue model, so a run's own model calls go through the fake provider. */
 const MODEL = "gpt-6-luna";
 
-/** The repository a read-only automation reads: a made-up name, never resolved by a run here. */
 const REPOSITORY = "example/parity";
 
-/** A distinctive line a delivered message carries into the target's transcript. */
 const TARGET_LINE = "A line only this parity test delivers";
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** The object that hosts a session: its home, named by the public id `owner` minted. */
 const object = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
 
-/** One value in one object's key-value storage. */
 function stored<T>(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
 }
 
-/** The conversation a session object adopted: the id its own transcripts are keyed by. */
 function adoptedConversation(publicId: string) {
   return runInDurableObject(object(publicId), (agent) => {
     const adopted = agent["adopted"];
@@ -85,17 +48,14 @@ function adoptedConversation(publicId: string) {
   });
 }
 
-/** One session's transcript as the object hosting it serves it, or the empty string for none. */
 async function transcriptOf(name: string, id: string) {
   return (await env.AGENT.getByName(name).transcript(id)) ?? "";
 }
 
-/** How many times `needle` appears in `id`'s transcript, read through a fresh stub each time. */
 async function occurrences(name: string, id: string, needle: string) {
   return (await transcriptOf(name, id)).split(needle).length - 1;
 }
 
-/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
 function answer(text: string) {
   const item = {
     type: "message",
@@ -128,7 +88,6 @@ function answer(text: string) {
   );
 }
 
-/** The model: every request is answered by `reply`, and the requests are recorded. */
 function model(reply: () => Response = () => answer("Done")) {
   const requests: string[] = [];
 
@@ -156,7 +115,6 @@ const api = (path: string, method = "GET", body?: Json) =>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-/** Sign in and connect ChatGPT, valid for a month from the (possibly simulated) clock. */
 async function connect() {
   await signIn();
   await runInDurableObject(owner(), async (_, state) => {
@@ -169,7 +127,6 @@ async function connect() {
   });
 }
 
-/** Create an automation through the API, as Settings > Automations does. */
 async function create(body: { [key: string]: Json }) {
   const response = await api("/automations", "POST", body);
 
@@ -178,7 +135,6 @@ async function create(body: { [key: string]: Json }) {
   return await response.json<{ id: string; name: string; webhookPath?: string }>();
 }
 
-/** Run an automation by hand, as Settings > Automations does. */
 async function runByHand(id: string) {
   const response = await api(`/automations/${id}/run`, "POST", {
     requestId: crypto.randomUUID(),
@@ -189,7 +145,6 @@ async function runByHand(id: string) {
   return { status: response.status, body };
 }
 
-/** The run history one automation reports, as the API shapes it. */
 async function runsOf(id: string) {
   const response = await api(`/automations/${id}`);
 
@@ -202,7 +157,6 @@ async function runsOf(id: string) {
   return view.runs;
 }
 
-/** The secret of an automation's webhook URL, as the ingress Worker calls it. */
 function secretOf(webhookPath: string | undefined) {
   const secret = new URL(`https://ingress${webhookPath ?? ""}`).searchParams.get("secret");
 
@@ -211,21 +165,16 @@ function secretOf(webhookPath: string | undefined) {
   return secret;
 }
 
-/** One run of an automation, started through the path its kind of run uses in production. */
 type StartedRun = {
   automationId: string;
-  /** The run's public id: the 16-character one in its own object, the conversation's here. */
+                                                                                              
   id: string;
-  /** The conversation its object hosts, or `owner` hosts for a run on main. */
+                                                                               
   conversation: ConversationId;
-  /** The object that hosts it: `owner` or `session-<id>`. */
+                                                             
   host: string;
 };
 
-/**
- * Start one run: `owner`-hosted (the switches off, main's own path) or in an object of its own (the
- * `automation` switch on), and wait for its first turn to end, so it reads idle.
- */
 async function startRun(
   kind: "hosted" | "own",
   options: { name?: string; readOnly?: boolean } = {},
@@ -258,7 +207,6 @@ async function startRun(
       host: sessionObjectNameOf(body.sessionId),
     };
 
-  // A run `owner` hosts is a conversation here: its public id is that conversation's id.
   // SAFETY: `runByHand` answered a run `owner` hosts, whose session id is the conversation id the
   // document was created with (automations.ts's hosted creation); the API shapes it as a decimal.
   return {
@@ -269,7 +217,6 @@ async function startRun(
   };
 }
 
-/** A session the web app starts while the `web` switch is off: `owner` hosts it, as on main. */
 async function hostedWebSession(workspace?: { repository: string }) {
   await owner().setSessionObjects(false);
 
@@ -284,7 +231,6 @@ async function hostedWebSession(workspace?: { repository: string }) {
   return { publicId: created.id, conversation };
 }
 
-/** A web session `owner` creates in an object of its own, through the one web creation path. */
 async function webSessionInObject() {
   await owner().setSessionObjects(false, undefined, { web: true });
 
@@ -295,7 +241,6 @@ async function webSessionInObject() {
   return created.publicId;
 }
 
-/** A worker `owner` spawned into its own object from `parentPublicId`, behind the setting. */
 async function workerInObject(parentPublicId: string) {
   await owner().setSessionObjects(true);
 
@@ -309,7 +254,6 @@ async function workerInObject(parentPublicId: string) {
   return spawned.id;
 }
 
-/** The exact call `send_to_session`'s execute makes, inside the object hosting `caller`. */
 function sendIn(
   name: string,
   caller: ConversationId,
@@ -320,14 +264,12 @@ function sendIn(
   );
 }
 
-/** `Coordination.status`, the call `task_status`'s execute makes, in the object hosting `caller`. */
 function statusIn(name: string, caller: ConversationId, id: string) {
   return runInDurableObject(env.AGENT.getByName(name), (agent) =>
     Effect.runPromise(agent["coordination"].status(caller, id)),
   );
 }
 
-/** `ciWaiter.waitFor`, the call `wait_for`'s execute makes, in the object hosting `waiter`. */
 function waitIn(name: string, waiter: ConversationId, id: string) {
   return runInDurableObject(env.AGENT.getByName(name), (agent) =>
     agent["ciWaiter"].waitFor(
@@ -338,20 +280,16 @@ function waitIn(name: string, waiter: ConversationId, id: string) {
   );
 }
 
-/** The `dolly` tool's answer for `caller`, through the path a session in `name` really uses. */
 function readIn(name: string, caller: ConversationId, request: SelfQueryRequest) {
   return runInDurableObject(env.AGENT.getByName(name), (agent) =>
     agent["answerSelfQuery"](request, caller),
   );
 }
 
-/** Main's refusal for a session that exists but this caller may not read. */
 const notReachable = (id: string) => `\`${id}\` is not a task this session spawned or its parent.`;
 
-/** Main's refusal for a name nothing places. */
 const unknownSession = (id: string) => `No task/session with id \`${id}\`.`;
 
-/** The `dolly` tool's refusal to a session whose origin may not read history (self-query.ts). */
 const SESSIONS_DENIED =
   "Session history is only available to sessions started from the Dolly web app (and automatic pull request reviews), not to GitHub or Slack conversations, because their threads can be read by people other than the owner.";
 
@@ -371,7 +309,6 @@ it("lets a run in its own object read sessions with the dolly tool, as a run own
   const hosted = await startRun("hosted", { name: "Reader" });
   const own = await startRun("own", { name: "Reader" });
 
-  // A session to read, with a transcript that arrived through the real delivery path.
   const target = await hostedWebSession();
   const objectSender = await webSessionInObject();
 
@@ -397,16 +334,12 @@ it("lets a run in its own object read sessions with the dolly tool, as a run own
     const fromHosted = await readIn(hosted.host, hosted.conversation, request);
     const fromOwn = await readIn(own.host, own.conversation, request);
 
-    // The positive outcome first: a refusal on either side fails here, whatever the other answers.
     expect(fromHosted).toMatchObject({ ok: true });
     expect(fromOwn).toMatchObject({ ok: true });
 
-    // And the same answer, text and all: both are runs, and on main both read as web-started.
     expect(fromOwn).toEqual(fromHosted);
   }
 
-  // The same for a read-only run: main's `mayReadSessions` has no read-only leg and `dolly` is one
-  // of READ_ONLY_TOOLS, so a read-only run reads too.
   const hostedReadOnly = await startRun("hosted", { name: "Reviewer", readOnly: true });
   const ownReadOnly = await startRun("own", { name: "Reviewer", readOnly: true });
 
@@ -425,7 +358,6 @@ it("lets a run in its own object message outside its family, as a run owner host
   const hosted = await startRun("hosted");
   const own = await startRun("own");
 
-  // One target each, both idle, so the two receipts carry the same status and words.
   const hostedTarget = await hostedWebSession();
   const ownTarget = await hostedWebSession();
 
@@ -444,7 +376,6 @@ it("lets a run in its own object message outside its family, as a run owner host
   expect(hostedReceipt).toMatchObject({ ok: true, status: "started" });
   expect(ownReceipt).toEqual(hostedReceipt);
 
-  // The messages arrived: the outcome, not only the receipt.
   await expect
     .poll(async () =>
       occurrences("owner", String(hostedTarget.conversation), "Hosted run says hello"),
@@ -456,9 +387,6 @@ it("lets a run in its own object message outside its family, as a run owner host
     )
     .toBe(1);
 
-  // A read-only run keeps main's reach: its family only, refused outside it in the target's words,
-  // and nothing delivered. Both targets are sessions in their own objects — the shape whose refusal
-  // text is the same from either side.
   const hostedReadOnly = await startRun("hosted", { readOnly: true });
   const ownReadOnly = await startRun("own", { readOnly: true });
   const stranger = await webSessionInObject();
@@ -487,8 +415,6 @@ it("lets a session outside its family message a run in its own object, as it mes
   const hosted = await startRun("hosted");
   const own = await startRun("own");
 
-  // 1. A session `owner` hosts: `reach` finds the hosted run as a conversation, and `homedTarget`
-  //    decides the one in its own object. Both are names a web-started session may message on main.
   const hostedSender = await hostedWebSession();
 
   const toHosted = await sendIn("owner", hostedSender.conversation, {
@@ -506,14 +432,11 @@ it("lets a session outside its family message a run in its own object, as it mes
   expect(toHosted).toMatchObject({ ok: true });
   expect(toOwn).toMatchObject({ ok: true });
 
-  // The notice that arrives is the same text, named by the same sender's address.
   const notice = `[Message from session ${String(hostedSender.conversation)}]`;
 
   await expect.poll(async () => occurrences("owner", String(hosted.conversation), notice)).toBe(1);
   await expect.poll(async () => occurrences(own.host, own.id, notice)).toBe(1);
 
-  // 2. A session in its own object: `deliverFrom`'s target leg decides both, and both receipts are
-  //    the delivery's own status in the target's words — the same text.
   const objectSender = await webSessionInObject();
   const senderConversation = await adoptedConversation(objectSender);
 
@@ -532,8 +455,6 @@ it("lets a session outside its family message a run in its own object, as it mes
   expect(fromObjectToHosted).toMatchObject({ ok: true, status: "started" });
   expect(fromObjectToOwn).toEqual(fromObjectToHosted);
 
-  // 3. A read-only run is a target like any other: main reads the SENDER's workspace, never the
-  //    target's, so the same message reaches it.
   const hostedReadOnly = await startRun("hosted", { readOnly: true });
   const ownReadOnly = await startRun("own", { readOnly: true });
 
@@ -563,13 +484,11 @@ it("lets a run in its own object read a status and wait outside its family, as a
   const fromHosted = await statusIn(hosted.host, hosted.conversation, target);
   const fromOwn = await statusIn(own.host, own.conversation, target);
 
-  // The positive outcome: the target's state, title and transcript, never a refusal.
   if (!fromHosted.ok) throw new Error(`the hosted run's status was refused: ${fromHosted.error}`);
 
   expect(fromHosted.text).toContain(`Task \`${target}\` — *done* (idle)`);
   expect(fromOwn).toEqual(fromHosted);
 
-  // `wait_for` makes the same decision; an idle target wakes the wait at once on both sides.
   const hostedWait = await waitIn(hosted.host, hosted.conversation, target);
   const ownWait = await waitIn(own.host, own.conversation, target);
 
@@ -578,15 +497,12 @@ it("lets a run in its own object read a status and wait outside its family, as a
 
   if (!("id" in ownWait)) throw new Error(`the own wait was refused: ${JSON.stringify(ownWait)}`);
 
-  // The wait's own task id and deadline differ by construction; the decision and its words do not.
   const alike = (answer: Awaited<ReturnType<typeof waitIn>>) =>
     JSON.stringify({ ...answer, id: "<wait>", timeout: "<timeout>" });
 
   expect(alike(ownWait)).toEqual(alike(hostedWait));
   expect(hostedWait.waiting_on).toBe(`session ${target}'s turn`);
 
-  // A read-only run keeps main's rule: family only, refused in the target's words, for a read and a
-  // wait alike.
   const hostedReadOnly = await startRun("hosted", { readOnly: true });
   const ownReadOnly = await startRun("own", { readOnly: true });
 
@@ -607,13 +523,6 @@ it("lets a run in its own object read a status and wait outside its family, as a
   });
 }, 300_000);
 
-/**
- * The origins the widening must leave alone. A session in its own object whose root is a GitHub
- * thread, a Slack thread, or a spawned worker keeps exactly the answer it had before: GitHub and
- * Slack roots may not read, message outside the family, be messaged by a stranger, or read a status
- * outside the family; a web-rooted worker keeps the web answer. (A worker under a run of an
- * automation reads as its run, exactly as a worker under a run `owner` hosts does on main.)
- */
 async function rootedSessions() {
   model();
 
@@ -647,7 +556,6 @@ async function rootedSessions() {
   return { githubWorker, slackWorker, webWorker };
 }
 
-/** The exact call `send_to_session`'s execute makes from the worker `sender`'s own object. */
 async function sendAsWorker(sender: string, id: string) {
   return await sendIn(sessionObjectNameOf(sender), await adoptedConversation(sender), {
     id,
@@ -670,7 +578,6 @@ it("keeps GitHub-, Slack- and worker-origin sessions unchanged for the dolly rea
     error: SESSIONS_DENIED,
   });
 
-  // A spawned worker whose root is the web app is web-rooted, exactly as before this change.
   expect(await owner().selfQueryFor({ caller: webWorker, request })).toMatchObject({ ok: true });
 }, 240_000);
 
@@ -688,7 +595,6 @@ it("keeps GitHub-, Slack- and worker-origin sessions unchanged as message sender
     error: unknownSession(stranger),
   });
 
-  // A worker under the web app keeps the reach it had: it may message a stranger.
   expect(await sendAsWorker(webWorker, stranger)).toMatchObject({ ok: true });
 }, 240_000);
 
@@ -697,9 +603,6 @@ it("keeps GitHub-, Slack- and worker-origin sessions unchanged as message target
 
   const sender = await hostedWebSession();
 
-  // Main reaches any conversation from a web-rooted sender, but a session another session spawned
-  // is reached through its family in this build, and this change does not move that: only a session
-  // `owner` created itself (web or automation) is a home a stranger's message reaches.
   const deliver = (target: string) =>
     sendIn("owner", sender.conversation, {
       id: target,
@@ -735,15 +638,10 @@ it("keeps GitHub-, Slack- and worker-origin sessions unchanged for a status and 
 it("starts a run of every kind the same way for permissions: the trigger changes nothing", async () => {
   const requests = model();
 
-  // The target first: creating it rewrites the switches with only `web` on.
   const target = await webSessionInObject();
 
-  // `webSessionInObject` writes the setting the web kind needs, so the automation switch it
-  // replaced is turned back on before any run is created: otherwise the scheduled and webhook runs
-  // start in `owner`, and this test compares a conversation against an object.
   await owner().setSessionObjects(false, undefined, { automation: true });
 
-  // Signed in at the simulated time, so the browser session and the login outlive the schedule.
   const start = Date.UTC(2031, 6, 1, 6, 0);
 
   vi.spyOn(Date, "now").mockImplementation(() => start);
@@ -783,11 +681,8 @@ it("starts a run of every kind the same way for permissions: the trigger changes
     (await runsOf(manual.automationId))[0],
   ];
 
-  // Every trigger started its own session and its own turn.
   expect(requests).toHaveLength(3);
 
-  // Every trigger's run is the same session to the readers: it reads and it reads a status, with the
-  // same positive answer a run started by hand gets.
   for (const run of runs) {
     expect(run?.sessionId).toHaveLength(16);
 
@@ -801,7 +696,6 @@ it("starts a run of every kind the same way for permissions: the trigger changes
     });
   }
 
-  // The trigger is recorded on the row, and only there: nothing a reader sees names it.
   expect(runs[0]?.trigger).toBe("schedule");
   expect(runs[1]?.trigger).toBe("webhook");
   expect(runs[2]?.trigger).toBe("manual");
@@ -855,7 +749,6 @@ it("a fall-back hosted webhook run is a main-hosted run: settle, history, permis
 
   const fallbackRun = (await runsOf(own.id))[0];
 
-  // Same row shape, trigger and settle as a run main hosts: a conversation id, not a public id.
   expect(fallbackRun).toMatchObject({
     status: "succeeded",
     trigger: "webhook",
@@ -863,18 +756,11 @@ it("a fall-back hosted webhook run is a main-hosted run: settle, history, permis
   });
   expect(fallbackRun?.sessionId).toMatch(/^\d+$/);
 
-  // One run each: the fall-back did not leave a second row or a second body.
   expect(await runsOf(hosted.id)).toHaveLength(1);
   expect(await runsOf(own.id)).toHaveLength(1);
   expect(requests).toHaveLength(2);
 }, 300_000);
 
-/**
- * `owner`'s storage operations, counted from here on: key-value calls and SQL statements. Everything
- * a commit reads or writes is one of these — the durable documents are SQLite — so an equal total
- * for a web session and a run on one path is what shows the widening costs a non-run session
- * nothing, and that it reads only the record the path always read.
- */
 function countStorage() {
   return runInDurableObject(owner(), (agent, state) => {
     const prototype = Object.getPrototypeOf(state.storage);
@@ -888,8 +774,7 @@ function countStorage() {
       list: vi.spyOn(prototype, "list"),
       transaction: vi.spyOn(prototype, "transaction"),
       exec: vi.spyOn(sql, "exec"),
-      // The durable documents: a read is a `snapshot`, a read-modify-write is a `commit`, and both
-      // are what a widening would add if it read one more record.
+
       snapshot: vi.spyOn(harness, "snapshot"),
       commit: vi.spyOn(harness, "commit"),
     };
@@ -902,18 +787,12 @@ function countStorage() {
 
 type StorageSpies = Awaited<ReturnType<typeof countStorage>>;
 
-/** Start the spies from zero, so one call's cost is what is measured. */
 function resetCounts(spies: StorageSpies) {
   for (const spy of Object.values(spies)) spy.mockClear();
 }
 
-/** A list's own options, whose prefix is the key prefix the call reads. */
 const ListOptions = Schema.Struct({ prefix: Schema.String });
 
-/**
- * The keys one storage call names, from its first argument: a key, a list of keys, a list's prefix,
- * or a record written in one put (whose own keys are the storage keys).
- */
 const KeysArgument = Schema.Union([
   Schema.String,
   Schema.Array(Schema.String),
@@ -921,7 +800,6 @@ const KeysArgument = Schema.Union([
   Schema.Record(Schema.String, Schema.Unknown),
 ]);
 
-/** The record a key names, with the session's own id put aside, so two sessions' reads compare. */
 function recordName(key: string): string {
   const split = key.indexOf(":");
 
@@ -940,7 +818,6 @@ function keysOfCall(args: readonly unknown[]): string[] {
   return Array.isArray(first) ? first : Object.keys(first);
 }
 
-/** What those spies recorded since they were last reset: the numbers, and the records `get` named. */
 function counted(spies: StorageSpies) {
   return {
     get: spies.get.mock.calls.length,
@@ -955,23 +832,14 @@ function counted(spies: StorageSpies) {
   };
 }
 
-/**
- * The numeric cost alone. Key literals end in the fixture's own session ids — two sessions' records
- * of one kind cost the same get with different keys — so parity compares these numbers.
- */
 function counters(counts: ReturnType<typeof counted>) {
   const { get, put, delete: deleted, list, transaction, exec, snapshot, commit } = counts;
 
   return { get, put, delete: deleted, list, transaction, exec, snapshot, commit };
 }
 
-/**
- * What one measured call answered, as the assertions below read it: the checks that matter here are
- * equality of two answers and their fields, so the value is compared, not parsed here.
- */
 type MeasuredAnswer = string | number | boolean | null | undefined | object;
 
-/** One call's owner-side cost, measured on freshly installed spies. */
 async function measure<T>(spies: StorageSpies, action: () => Promise<T>) {
   resetCounts(spies);
 
@@ -990,7 +858,6 @@ it("adds no storage operation and no call between objects to a non-run session o
   const otherTarget = await webSessionInObject();
   const hostedTarget = await hostedWebSession();
 
-  // The calls between objects: a widening must not add one either.
   const calls = {
     selfQueryFor: vi.spyOn(Agent.prototype, "selfQueryFor"),
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
@@ -1008,17 +875,11 @@ it("adds no storage operation and no call between objects to a non-run session o
     for (const spy of Object.values(calls)) spy.mockClear();
   };
 
-  /**
-   * One path, measured for a web session and for a run of an automation: the same storage counters
-   * and the same calls between objects, whichever record says `owner` created the session. The web
-   * session is the non-run one, so its numbers are the numbers main pays on the path: the widenings
-   * are pinned against them below.
-   */
   const both = async (
     web: () => Promise<MeasuredAnswer>,
     automation: () => Promise<MeasuredAnswer>,
   ) => {
-    // Warm both once: a first-ever call may load an in-memory cache the second one finds warm.
+                                                                                               
     await web();
     await automation();
     resetCalls();
@@ -1033,14 +894,11 @@ it("adds no storage operation and no call between objects to a non-run session o
     return { fromWeb, fromAutomation, webCalls, automationCalls };
   };
 
-  /** The path's cost for a non-run session and for a run alike: numerics equal, calls equal. */
   const parity = (pair: Awaited<ReturnType<typeof both>>) => {
     expect(counters(pair.fromAutomation.counts)).toEqual(counters(pair.fromWeb.counts));
     expect(pair.webCalls).toEqual(pair.automationCalls);
   };
 
-  // 1. The target leg of a message: `homedTarget` reads one batched get — the home, the parent and
-  //    the origin — whichever kind of record says `owner` created the session.
   const homes = await both(
     () => runInDurableObject(owner(), (agent) => agent["homedTarget"](target)),
     () => runInDurableObject(owner(), (agent) => agent["homedTarget"](runObject.id)),
@@ -1050,12 +908,8 @@ it("adds no storage operation and no call between objects to a non-run session o
   expect(homes.fromAutomation.result).toBe(runObject.id);
   parity(homes);
 
-  // What main's `homedTarget` reads for a non-run session: exactly these three keys, in one get, and
-  // nothing else — no put, no delete, no list, no document statement.
   expect(homes.fromWeb.counts.keys).toEqual(["home:*", "child-parent:*", "session-origin:*"]);
 
-  // What main's `homedTarget` reads for a non-run session: one get and nothing else — no put, no
-  // delete, no list, no document read or write.
   expect(counters(homes.fromWeb.counts)).toEqual({
     get: 1,
     put: 0,
@@ -1067,7 +921,6 @@ it("adds no storage operation and no call between objects to a non-run session o
     commit: 0,
   });
 
-  // 2. A status read: the same records and the same answer, so the same cost.
   const statuses = await both(
     async () => await owner().statusFrom(webObject, target, 5),
     async () => await owner().statusFrom(runObject.id, target, 5),
@@ -1077,8 +930,6 @@ it("adds no storage operation and no call between objects to a non-run session o
   expect(statuses.fromAutomation.result).toEqual(statuses.fromWeb.result);
   parity(statuses);
 
-  // A non-run session's status read, as main pays it: the target's records, the walk to the
-  // caller's origin, the target's own object, and the meter's one document read and commit.
   expect(counters(statuses.fromWeb.counts)).toEqual({
     get: 5,
     put: 0,
@@ -1090,10 +941,6 @@ it("adds no storage operation and no call between objects to a non-run session o
     commit: 1,
   });
 
-  // 3. A message's target leg through `deliverFrom`: the target's own record is read in the same one
-  //    batched get, and delivered to in the same one call. The target object's `deliver` is stubbed:
-  //    a real one starts the target's turn, and that turn's own reads of `owner` (credentials,
-  //    defaults) would be counted as if they were the permission path's.
   const deliver = vi
     .spyOn(Agent.prototype, "deliver")
     .mockImplementation(async () => ({ ok: true, status: "started" }));
@@ -1126,8 +973,6 @@ it("adds no storage operation and no call between objects to a non-run session o
     commit: 0,
   });
 
-  // 4. A message's sender leg through `deliverFrom`: the sender's own origin record is the one the
-  //    walk already read, so a run's send costs a web session's exactly.
   const senders = await both(
     async () =>
       await owner().deliverFrom(webObject, otherTarget, {
@@ -1158,7 +1003,6 @@ it("adds no storage operation and no call between objects to a non-run session o
 
   deliver.mockRestore();
 
-  // 5. The `dolly` reads, from a session in an object of its own and from one `owner` hosts.
   const reads = await both(
     async () =>
       await owner().selfQueryFor({ caller: webObject, request: { action: "list_sessions" } }),
@@ -1207,8 +1051,6 @@ it("adds no storage operation and no call between objects to a non-run session o
     commit: 6,
   });
 
-  // 6. The switch plays no part in any of it: the same web session, on the same path, with the
-  //    session-objects switch turned off after the records were written, pays the same counters.
   await owner().setSessionObjects(false);
 
   const deliverOff = vi
@@ -1238,8 +1080,6 @@ it("adds no storage operation and no call between objects to a non-run session o
   expect(counters(off.deliverFrom.counts)).toEqual(counters(targets.fromWeb.counts));
   expect(counters(off.selfQueryFor.counts)).toEqual(counters(reads.fromWeb.counts));
 
-  // 7. And a session of another origin is not made to pay for any of it: a GitHub-rooted worker is
-  //    refused after reading its own records, writes nothing, and reads no more than the web caller.
   const github = await hostedWebSession({ repository: REPOSITORY });
 
   await runInDurableObject(owner(), async (agent) => {

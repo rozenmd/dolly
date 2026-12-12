@@ -12,86 +12,49 @@ import * as Schema from "effect/Schema";
 import { REVIEW_WAIT_MS } from "./ci-wait";
 import { PullOwner } from "./github";
 
-/**
- * A durable watch on a draft pull request a session opened, independent of any session's single
- * wait slot (ci-wait.ts). A draft may sit unfinished, its session's wait may have been replaced or
- * already delivered, and the automatic review has its own loop: this watch keeps someone acting on
- * it until it is marked ready, and when nobody will, it stops acting and records the pull request
- * as stuck so the owner is shown it. It never marks a pull request ready itself: that stays the
- * session's (or its parent's) act, with github mark_pull_request_ready's own gate.
- *
- * One record per pull request, in one session-scoped document. A record is created when a session
- * opens a pull request (agent.ts), or adopted by the periodic sweep for an existing `pr-owner`
- * entry whose pull request is still an open draft. It is deleted as soon as the pull request is no
- * longer an open draft: merged, closed, or marked ready by whoever got there first.
- *
- * The watch acts once per (stage, signature), where the signature is the head sha plus the gate's
- * sorted problems ("" when the gate passes). The ladder is `session` -> `parent` -> `owner`: at
- * each rung the session is asked once; when its run ends with the same signature and nothing in
- * flight, the watch moves up. A changed signature (a new head, or different problems) resets it to
- * the session. A session with an open ask_owner question has raised it to the owner already, so
- * the watch stays quiet at its rung until that question is answered.
- */
-
-/** The rung a draft pull request's watch has reached. */
 export type PullWatchStage = "session" | "parent" | "owner";
 
-/** One draft pull request's watch, as the owner view reads it. */
 export type PullWatchState = {
   repository: string;
   number: number;
-  /** The session that opened the pull request. */
+                                                  
   opener: string;
   stage: PullWatchStage;
-  /** The head the last evaluation read. */
+                                           
   head?: string;
-  /** The gate's problems on that head; empty when the gate passes. */
+                                                                      
   problems: readonly string[];
-  /** Set when stage is "owner": when nobody could be found to mark it ready. */
+                                                                                
   stuckSince?: number;
 };
 
-/** What the watch remembers beyond what the owner view shows. */
 export type PullWatchRecord = {
   repository: string;
   number: number;
   opener: string;
   stage: PullWatchStage;
   head?: string;
-  /** Mutable in the document: the public PullWatchState exposes it as readonly. */
+                                                                                   
   problems: string[];
   stuckSince?: number;
-  /** When the current head was first seen, for the automatic review's grace period. */
+                                                                                       
   headSince?: number;
-  /** When the watch last read the pull request, for the sweep's oldest-first order. */
+                                                                                       
   evaluatedAt?: number;
-  /** Consecutive evaluations that could not read or deliver this watch. */
+                                                                           
   failures?: number;
-  /** The current recipient is waiting on the owner, possibly about a different PR. */
+                                                                                      
   pausedForQuestion?: boolean;
-  /** The message already delivered at a rung, and whether its run has ended since. */
+                                                                                      
   submission?: SubmissionId;
-  /**
-   * The message this watch delivered to a session hosted in its own object, and the rung it was
-   * sent for: that object's conversation is not readable here, so its `submission` receipt is not
-   * either, and what the rung waits for is the session's own state (see `askRemote`).
-   */
+
   nudged?: { stage: PullWatchStage; head?: string; at: number };
-  /**
-   * The opener runs in its own object, so `opener` is its public id: the same discriminator the
-   * `pr-owner:` keys carry (a conversation id there is a number, a public id is a string), kept
-   * here because this record's `opener` is always text.
-   */
+
   remote?: true;
-  /**
-   * How many times this watch has been reset to the session rung: a new head, or different problems
-   * on the same head. A rung's message carries it, so a reset asks again with a request id of its
-   * own while a retry of one rung still dedupes.
-   */
+
   epoch?: number;
 };
 
-/** Live watches and the resume point for the bounded scan of existing ownership keys. */
 export type PullWatchDocState = {
   watches: Record<string, PullWatchRecord>;
   cursor?: string;
@@ -106,7 +69,6 @@ export const PullWatches = defineDoc<PullWatchDocState>({
   checkpointWhen: () => false,
 });
 
-/** A pull request's key in the watch document: lowercased repository and its number. */
 export const pullWatchKey = (repository: string, number: number) =>
   `${repository.toLowerCase()}#${number}`;
 
@@ -114,44 +76,27 @@ type Pull = Pick<PullWatchRecord, "repository" | "number" | "opener" | "remote">
 
 type Read = { head: string; problems: string[]; awaitingReview: boolean };
 
-/**
- * A session that lives in its own object: no conversation of this object's to submit to, read a
- * receipt from or check for a question, so a rung is one message (idempotent on its request id)
- * and then the session's own state, asked of the object hosting it.
- */
 export type RemoteWatch = {
-  /**
-   * The opener's parent, resolved from `owner`'s own `child-parent:` and `home:` records: a
-   * conversation of this object when it is hosted here, a public id when it lives in an object of
-   * its own, undefined when those records name no parent this object can reach (the rung is then
-   * skipped, as it is for a missing local parent).
-   */
+
   parent(publicId: string): Promise<RemoteParent | undefined>;
-  /** Whether the session `publicId` names can take the message now, read from its own object. */
+                                                                                                 
   available(publicId: string): Promise<"available" | "busy" | "unavailable">;
-  /**
-   * Deliver the rung's message there: "refused" when the object says it will never take it (a
-   * read-only session and automation), which is the rung moving on rather than retrying.
-   */
+
   deliver(
     publicId: string,
     message: { requestId: string; content: string },
   ): Promise<"delivered" | "retry" | "refused">;
 };
 
-/** Where a remote opener's parent lives: a conversation here, or a session in its own object. */
 export type RemoteParent =
   | { kind: "local"; id: ConversationId }
   | { kind: "remote"; publicId: string };
 
 export const DRAFT_WATCH_INTERVAL = 120_000;
 
-/** What the watch asks the session at `stage`, in the words it has always used. */
 const rungMessage = (key: string, stage: PullWatchStage) =>
   `[Draft pull request watch] ${key} is still a draft. ${stage === "parent" ? "The session that opened it could not finish; you are its parent." : "This session opened it."} Read the current PR, checks and trusted review findings. Finish the requested change and verify it before marking it ready with github mark_pull_request_ready. If blocked on an owner decision, raise the specific blocker.`;
 
-/** GitHub reads happen outside Pi transactions. Admission of an input and the receipt for
- * that rung commit together, so a restart never loses or duplicates a delivery. */
 export class DraftWatch {
   constructor(
     private readonly harness: Harness,
@@ -161,7 +106,7 @@ export class DraftWatch {
       id: ConversationId,
       pull: Pull,
     ) => Promise<"available" | "busy" | "question" | "unavailable">,
-    /** Absent in an object that hosts no sessions of its own (a session object never sweeps). */
+                                                                                                 
     private readonly remote?: RemoteWatch,
   ) {}
 
@@ -183,8 +128,6 @@ export class DraftWatch {
       .sort((a, b) => (a.evaluatedAt ?? 0) - (b.evaluatedAt ?? 0))
       .slice(0, 3);
 
-    // Reserve one slot per pass for old ownership keys, even when live watches are busy.
-    // After a complete scan, give closed PRs six hours before checking for reopened drafts.
     if ((state?.nextScan ?? 0) <= now) {
       const entries = await this.storage.list<unknown>({
         prefix: "pr-owner:",
@@ -208,13 +151,10 @@ export class DraftWatch {
             opener: String(opener),
             stage: "session",
             problems: [],
-            // The same discriminator the key carries: a conversation id is a number, a session
-            // object's public id is a string.
+
             ...(Schema.is(Schema.String)(opener) && { remote: true as const }),
           };
 
-          // Persist before moving the cursor. A failed first read or eviction must retry
-          // on the regular watch interval, not after the next full ownership scan.
           await this.opened(candidate);
           candidates.push(candidate);
         }
@@ -239,7 +179,7 @@ export class DraftWatch {
         await this.evaluate(key, pull, read, now);
       } catch (error) {
         console.warn("draft_watch_evaluate_failed", { key, error: String(error) });
-        // A failed read is not proof of closure or readiness. Rotate past it, retry later.
+                                                                                           
         await this.harness.commit(async (tx) => {
           const watch = (await tx.doc(PullWatches)).watches[key];
 
@@ -276,8 +216,7 @@ export class DraftWatch {
       }
 
       doc.watches[key] ??= { ...pull, stage: "session", problems: [] };
-      // Re-read through the document proxy: on adoption the assignment returns its plain
-      // initializer, whose subsequent mutations would not be recorded by the transaction.
+
       const watch = doc.watches[key];
       const newHead = watch.head !== read.head;
 
@@ -313,10 +252,6 @@ export class DraftWatch {
 
     if (!stage || stage === "owner") return;
 
-    // A session hosted in its own object is asked through that object, on either rung: its own
-    // object when it opened the pull request, and its parent's object when the parent is itself
-    // hosted, resolved from `owner`'s `child-parent:` and `home:` records. A parent those records
-    // do not name is skipped, exactly as a missing local parent is.
     if (this.remote && pull.remote === true) {
       if (stage === "session") return this.askRemote(key, now, "session", pull.opener);
 
@@ -347,11 +282,6 @@ export class DraftWatch {
     return this.askLocal(key, pull, stage, target, now);
   }
 
-  /**
-   * One rung for a session of this object: the message is admitted in the transaction that records
-   * its receipt, so a restart neither loses nor duplicates it, and the rung moves up once that run
-   * has ended with the same signature.
-   */
   private async askLocal(
     key: string,
     pull: Pull,
@@ -404,14 +334,6 @@ export class DraftWatch {
     }, BACKGROUND_CONTEXT);
   }
 
-  /**
-   * One rung for a session hosted in its own object: its conversation, its live run and its receipt
-   * are not readable here, so the rung is one message (deduped by its request id there) and then the
-   * session's own state. A run that ended — or an object that is gone — moves the rung up, exactly
-   * as a receipt that is no longer queued does for a session of this object. `stage` is the rung the
-   * message is for, and `publicId` the session it goes to: the opener at the session rung, and the
-   * parent at the parent rung, whether that parent is this session's or another object's.
-   */
   private async askRemote(key: string, now: number, stage: "session" | "parent", publicId: string) {
     const remote = this.remote;
 
@@ -424,7 +346,6 @@ export class DraftWatch {
 
     const available = await remote.available(publicId);
 
-    // Asked once inside one run of the rung: wait for what it does with it.
     if (available === "busy") return;
 
     if (available === "available" && watch.nudged === undefined) {
@@ -433,10 +354,8 @@ export class DraftWatch {
         content: rungMessage(key, stage),
       });
 
-      // Its object could not take it: leave the watch unasked, so the next pass tries again.
       if (delivered === "retry") return;
 
-      // It never will (a read-only session and automation): escalate rather than ask forever.
       if (delivered === "refused") return this.advance(key, stage, now);
 
       await this.harness.commit(async (tx) => {
@@ -457,7 +376,6 @@ export class DraftWatch {
     await this.advance(key, stage, now);
   }
 
-  /** Move a watch up one rung, unless a newer evaluation or another rung got there first. */
   private advance(key: string, stage: PullWatchStage, now: number) {
     return this.harness.commit(async (tx) => {
       const watch = (await tx.doc(PullWatches)).watches[key];
@@ -474,17 +392,12 @@ export class DraftWatch {
   }
 }
 
-/** The one line the owner is shown for a watch that reached the terminal rung. */
 export function stuckReason(state: PullWatchState) {
   return state.problems.length === 0
     ? "nothing blocks it but nobody marked it ready"
     : state.problems.join("; ");
 }
 
-/**
- * The watches at stage "owner": the pull requests that must be shown to the owner as stuck.
- * The owner Feed renders these even if the opening session has been archived.
- */
 export async function stuckPulls(
   harness: Harness,
   context: Context = BACKGROUND_CONTEXT,

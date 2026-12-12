@@ -14,10 +14,8 @@ import { scheduledMessage } from "./schedule-message";
 
 export const MAX_SCHEDULED = 20;
 
-/** A week: longer than any sensible check-back, short enough to catch a seconds-for-minutes mistake. */
 export const MAX_DELAY_MINUTES = 7 * 24 * 60;
 
-/** Who scheduled it: the agent with schedule_prompt, or the owner from the web composer. */
 export type ScheduleSource = "agent" | "owner";
 
 type Scheduled = {
@@ -33,7 +31,6 @@ type ScheduleInput = { prompt: string; at: number; createdAt: number };
 
 type ScheduleResult = { status: "delivered" };
 
-/** Pending scheduled prompts of one conversation; delivery and abort remove their own entry. */
 const ScheduledPrompts = defineDoc<{ pending: Record<string, Scheduled> }>({
   kind: "app.scheduled-prompts",
   version: 1,
@@ -46,11 +43,6 @@ const ScheduledPrompts = defineDoc<{ pending: Record<string, Scheduled> }>({
 
 const iso = (at: number) => new Date(at).toISOString();
 
-/**
- * Sleeps in Pi's durable task store until `at`, so it survives restarts and Durable Object eviction:
- * the Agent's `onWake` alarm wakes the harness at the earliest sleep. Then it submits the prompt to
- * its own conversation as a follow-up, in the same commit that ends the task.
- */
 const ScheduledPrompt = defineTask<
   ScheduleInput,
   { phase: "wait" } | { phase: "deliver" },
@@ -101,7 +93,6 @@ export const SCHEDULE_TOOL_NAMES = [
   "cancel_scheduled_prompt",
 ] as const;
 
-/** Parse an absolute time; an explicit offset (or Z) is required so the zone is never guessed. */
 function parseAt(at: string) {
   if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(at.trim())) return undefined;
   const time = Date.parse(at);
@@ -112,13 +103,10 @@ function parseAt(at: string) {
 export class Scheduler {
   constructor(
     private readonly getHarness: () => Harness,
-    /**
-     * Whether this conversation may author its own future turns. GitHub and Slack threads take
-     * text from people other than the owner, and their replies are tied to inbound events.
-     */
+
     private readonly allowed: (conversationId: ConversationId) => Promise<boolean>,
     private readonly now: () => number = Date.now,
-    /** Called after a schedule is added or removed, for the list's waitingOn. */
+                                                                                 
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
   ) {}
 
@@ -132,7 +120,7 @@ export class Scheduler {
     context: Context = BACKGROUND_CONTEXT,
     options: { source: ScheduleSource; requestId?: string } = { source: "agent" },
   ) {
-    // The owner's own words may be scheduled anywhere, as they may be typed anywhere.
+                                                                                      
     if (options.source === "agent" && !(await this.allowed(conversationId)))
       return { error: "Scheduled prompts are only available in sessions started from the web app" };
 
@@ -167,7 +155,6 @@ export class Scheduler {
     const result = await conversation.commit(async (tx) => {
       const state = await tx.doc(ScheduledPrompts, conversationId);
 
-      // A retried request returns its pending schedule instead of scheduling twice.
       const retried =
         options.requestId === undefined
           ? undefined

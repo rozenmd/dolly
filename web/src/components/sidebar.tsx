@@ -33,31 +33,31 @@ export type WorkspaceRow = {
   title: string;
   repository: string;
   updatedAt: number;
-  /** When the owner last prompted one of its tabs: Workspaces are ordered by it. */
+                                                                                    
   promptedAt?: number;
   running: boolean;
   archived?: boolean;
-  /** When the workspace was pinned to the top of the sidebar; absent if it isn't. */
+                                                                                     
   pinnedAt?: number;
   pullRequest?: SavedSession["pullRequest"];
-  /** Why the owner must act on a session in it, rolled up (lib/workspaces attentionOf). */
+                                                                                           
   attention?: RowAttention | undefined;
-  /** The automation whose run started this workspace. */
+                                                         
   automationRun?: string;
-  /** The name of the chief of staff, when it spawned the session that started this workspace. */
+                                                                                                 
   from?: string;
-  /** The chief of staff: listed first on its own, and never archived or pinned. */
+                                                                                   
   chief?: boolean;
-  /** Started as an orchestrator: listed in the Orchestrators section while not archived. */
+                                                                                            
   orchestrator?: boolean;
   createdAt?: number;
-  /** Spawned sessions that aren't tabs, listed under the row (lib/workspaces). */
+                                                                                  
   children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
-  /** Those archived on their own, listed among archived workspaces instead. */
+                                                                               
   archivedChildren?: readonly (WorkspaceChild<SavedSession["pullRequest"]> & {
     repository: string;
   })[];
-  /** An archived spawned session listed in Archived: it opens on its own, not as a workspace. */
+                                                                                                 
   worker?: boolean;
 };
 
@@ -74,7 +74,6 @@ const ATTENTION_LABELS = {
   failed: "Needs you: run failed",
 } as const;
 
-/** The needs-attention dot: what the owner must act on, with the question or error as its tooltip. */
 function AttentionDot({ attention }: { attention: RowAttention }) {
   const label = ATTENTION_LABELS[attention.reason];
 
@@ -89,14 +88,6 @@ function AttentionDot({ attention }: { attention: RowAttention }) {
   );
 }
 
-/**
- * One status glyph per row: needing the owner wins, then activity, then pull request state, then
- * plain branch. Attention is rolled up from the row's sessions that aren't running, so a worker's
- * ready pull request shows on its workspace or orchestrator even while another session works. An
- * orchestrator is only working or idle: the pull requests it handles (its workers', or ones it
- * read or linked) show on its workers' rows, not its own. Like any workspace row, it is working
- * while any session in it is, so an orchestrator waiting on a running worker reads as working.
- */
 function RowStatus({ row }: { row: WorkspaceRow }) {
   if (row.attention) return <AttentionDot attention={row.attention} />;
 
@@ -140,7 +131,6 @@ function BranchIcon(props: SVGProps<SVGSVGElement>) {
   );
 }
 
-/** A pushpin, in the 24px outline style of the Heroicons beside it; `off` strikes it through. */
 export function PinIcon({ off = false, ...props }: SVGProps<SVGSVGElement> & { off?: boolean }) {
   return (
     <svg
@@ -159,14 +149,9 @@ export function PinIcon({ off = false, ...props }: SVGProps<SVGSVGElement> & { o
   );
 }
 
-/** Whether `session` is lit as a child under `row`: archived rows show no children. */
 const childShown = (row: WorkspaceRow, session: string) =>
   !row.archived && Boolean(row.children?.some((child) => child.id === session));
 
-/**
- * A spawned session under its workspace's row: indented by depth, opened on its own, and
- * archived on its own (it then waits in Archived). It keeps its place, so it has no pin.
- */
 function ChildRow({
   child,
   active,
@@ -230,12 +215,12 @@ function SidebarRow({
 }: {
   row: WorkspaceRow;
   active: boolean;
-  /** The open session, to light a child row. */
+                                                
   session: string;
   now: number;
-  /** Whether an orchestrator's workers show. Rows that aren't orchestrators always show theirs. */
+                                                                                                   
   workersShown: boolean;
-  /** A search looks through every worker row, so its toggle stays open while it runs. */
+                                                                                         
   workersLocked: boolean;
   onToggleWorkers: (id: string) => void;
   onSelect: (id: string) => void;
@@ -247,11 +232,10 @@ function SidebarRow({
 }) {
   const pinned = Boolean(row.pinnedAt);
   const allChildren = row.archived ? [] : (row.children ?? []);
-  // Only live orchestrators collapse: Archived lists them flat, and other rows keep their workers.
+                                                                                                   
   const collapsible = Boolean(row.orchestrator) && !row.archived;
   const collapsed = collapsible && !workersShown;
 
-  // While collapsed, a worker the owner has open stays in view; nothing else does.
   const children = collapsed
     ? visibleWorkers(allChildren, { expanded: false, open: session })
     : allChildren;
@@ -264,7 +248,7 @@ function SidebarRow({
   const rename = useTitleEdit((title) => onRename(row.id, title), rowButton);
 
   const toggleWorkers = () => {
-    // Collapsing removes the rows (except the open worker): don't drop the owner's focus.
+                                                                                          
     const active = document.activeElement;
     const focused = active instanceof Element ? active.closest("[data-child-id]") : null;
     const kept = visibleWorkers(allChildren, { expanded: false, open: session })[0];
@@ -323,7 +307,7 @@ function SidebarRow({
             <RowStatus row={row} />
             <RepoBadge repository={row.repository} />
             <span className="workspace-title">{row.title}</span>
-            {/* Collapsed, the count says how much is hidden; expanding shows the rows instead. */}
+            {                                                                                     }
             {collapsed && workerCount > 0 && (
               <span className="workspace-worker-count">
                 {workerCount}
@@ -350,7 +334,7 @@ function SidebarRow({
                 <SparklesIcon />
               </span>
             )}
-            {/* The time it is ordered by: the owner's last prompt, or for Archived, its activity. */}
+            {                                                                                        }
             <span className="workspace-time">
               {ago(row.archived ? row.updatedAt : ownerPromptAt(row), now)}
             </span>
@@ -367,7 +351,7 @@ function SidebarRow({
             >
               <PencilSquareIcon />
             </IconButton>
-            {/* Orchestrators keep their place under the chief of staff, so they can't be pinned. */}
+            {                                                                                       }
             {!row.orchestrator && (
               <IconButton
                 label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
@@ -378,7 +362,7 @@ function SidebarRow({
                 <PinIcon off={pinned} />
               </IconButton>
             )}
-            {/* An orchestrator archives from its session's header, not from a row's hover actions. */}
+            {                                                                                         }
             {!row.orchestrator && (
               <IconButton
                 label={`Archive workspace: ${row.title}`}
@@ -400,7 +384,7 @@ function SidebarRow({
           hidden={children.length === 0}
         >
           {children.flatMap((child, index) => [
-            // Workers of another tab follow a label naming it, so they don't read as the row's.
+                                                                                                
             ...(!collapsed && child.tab && child.tab.id !== children[index - 1]?.tab?.id
               ? [
                   <li key={`tab-${child.tab.id}`} className="workspace-children-tab">
@@ -423,13 +407,8 @@ function SidebarRow({
   );
 }
 
-/**
- * Rename the session a workspace row is named after; resolves to the server's refusal, if any.
- * The chief of staff has no Rename: its name is set in Settings > Account.
- */
 export type SidebarRename = (id: string, title: string) => Promise<string | undefined>;
 
-/** The chief of staff, above every workspace: no repository, pin, archive or rename control. */
 function ChiefRow({
   row,
   active,
@@ -488,21 +467,21 @@ export function Sidebar({
 }: {
   rows: readonly WorkspaceRow[];
   selected: string;
-  /** The open session, which may be a spawned one listed under its workspace. */
+                                                                                 
   session: string;
   connected: boolean;
-  /** The list has not arrived yet: placeholder rows instead of "No workspaces yet". */
+                                                                                       
   loading: boolean;
   open: boolean;
   feed: boolean;
-  /** The Issues page is open, so no workspace row is. */
+                                                         
   issuesOpen: boolean;
-  /** The tracker is on: the Issues link and its `needs you` count. */
+                                                                      
   issues?: { readonly count: number };
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
-  /** Archive one spawned session listed under its workspace's row. */
+                                                                      
   onArchiveSession: (id: string) => void;
   onPin: (id: string) => void;
   onRename: SidebarRename;
@@ -512,9 +491,9 @@ export function Sidebar({
   onClose: () => void;
   onFeed: () => void;
   onIssues: () => void;
-  /** Load archived or review rows when a section or search first needs them. */
+                                                                                
   onScope?: (scope: "active" | "archived" | "search") => void;
-  /** The server's archived count, available before those rows are loaded. */
+                                                                             
   archivedCount?: number;
 }) {
   const [searching, setSearching] = useState(false);
@@ -522,17 +501,16 @@ export function Sidebar({
   const [archived, setArchived] = useState(false);
   const [showOlder, setShowOlder] = useState(false);
   const [chiefOpen, toggleChief] = useChiefSectionOpen();
-  // Which orchestrators show their workers: collapsed by default, remembered in this browser.
+                                                                                              
   const [expandedOrchestrators, setExpandedOrchestrators] = useState(readExpandedOrchestrators);
   const now = Date.now();
   const chief = rows.find((row) => row.chief);
-  // Live orchestrators get their own section, oldest first, so the roster stays put.
+                                                                                     
   const leads = rows.filter((row) => row.orchestrator && !row.chief && !row.archived);
 
   const workspaces = rows.filter((row) => row !== chief && !leads.includes(row));
   const lists = sessionList(workspaces, selected, now);
 
-  // Workers archived on their own wait in Archived beside the workspaces, opened on their own.
   const archivedWorkers = rows.flatMap((row) =>
     (row.archivedChildren ?? []).map((child): WorkspaceRow => ({
       ...child,
@@ -543,7 +521,6 @@ export function Sidebar({
 
   const archivedList = [...lists.archived, ...archivedWorkers].sort(SECTION_ORDER.archived);
 
-  // Unpinned workspaces the chief of staff started get a section of their own, above Recent.
   const split = (fromChief: boolean) =>
     sessionList(
       workspaces.filter((row) => Boolean(row.from) === fromChief),
@@ -567,10 +544,9 @@ export function Sidebar({
   const orchestrators = archived ? [] : leads.filter(matches).sort(SECTION_ORDER.orchestrators);
 
   const pinned = archived ? [] : lists.pinned.filter(matches);
-  // A search looks through the section even when it is closed, without changing the preference.
+                                                                                                
   const chiefExpanded = chiefOpen || searched;
 
-  // A closed section counts all its workspaces, and "Show older" counts only rows it can reveal.
   const fromChief = archived
     ? []
     : (chiefExpanded ? unfold(delegated) : delegated.unpinned).filter(matches);
@@ -578,7 +554,7 @@ export function Sidebar({
   const older = owned.older + (chiefExpanded ? delegated.older : 0);
 
   const toggleWorkers = (id: string) => {
-    // Merge into the latest stored map: another tab may have saved its own choice since mount.
+                                                                                               
     const live = rows.map((row) => row.id);
 
     setExpandedOrchestrators(toggleExpandedOrchestrator(id, expandedOrchestrators, live));
@@ -680,7 +656,7 @@ export function Sidebar({
             />
           </nav>
         )}
-        {/* Orchestrators have a section of their own, with a way to start one; a search hides it when none match. */}
+        {                                                                                                            }
         {connected && !archived && (orchestrators.length > 0 || !searched) && (
           <>
             <div className="sidebar-heading">
@@ -725,7 +701,7 @@ export function Sidebar({
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
-              // A structural change invalidates loaded scopes; searching again reloads them.
+                                                                                             
               onScope?.("search");
             }}
             onKeyDown={(event) => {

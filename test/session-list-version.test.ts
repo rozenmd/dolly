@@ -60,10 +60,9 @@ it("answers an unchanged conditional list with 304 and does not rebuild it", asy
   const second = await list(etag!);
   expect(second.status).toBe(304);
   expect(await second.text()).toBe("");
-  // The test environment verifies every 304 with one full build.
+                                                                 
   expect(builds).toBe(1);
 
-  // A write moves the version; the old ETag must build a fresh body.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent.updateSession(id, { archived: true });
   });
@@ -79,7 +78,6 @@ it("publishes a fresh version when a full build replaces a different served body
   const first = await list();
   const etag = first.headers.get("ETag")!;
 
-  // A time-dependent or unannounced change: no sessionsChanged, so the version still says 100.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const key = `session-meta:${id}`;
     const metadata = (await state.storage.get<SessionMetadata>(key)) ?? {};
@@ -93,7 +91,6 @@ it("publishes a fresh version when a full build replaces a different served body
   expect(next).not.toBe(etag);
   expect((await full.json<{ title: string }[]>())[0]?.title).toBe("Unannounced");
 
-  // The old ETag must not be answered from the new baseline.
   const old = await list(etag);
   expect(old.status).toBe(200);
   expect((await old.json<{ title: string }[]>())[0]?.title).toBe("Unannounced");
@@ -105,7 +102,7 @@ it("does not reuse an ETag after eviction when the scope has no saved proof", as
   const etag = first.headers.get("ETag")!;
 
   await runInDurableObject(env.AGENT.getByName("owner"), (_, state) => {
-    // As on an upgrade from a release that never recorded a body/count witness.
+                                                                                
     state.storage.kv.delete("session-list-proof:all");
   });
   await abortAllDurableObjects();
@@ -163,7 +160,6 @@ it("does not cache a pre-write body when a writer moves the version mid-build", 
   const first = await list();
   const etag = first.headers.get("ETag")!;
 
-  // The first body was read before the archive; its validator must not describe the cached state.
   const retry = await list(etag);
   expect(retry.status).toBe(200);
   expect(
@@ -226,7 +222,7 @@ it("keeps the version moving across eviction and versions every list-row writer"
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent.updateSession(id, { seen: Date.now() });
   });
-  // No visible attention was cleared.
+                                      
   expect((await list(etag)).status).toBe(304);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -252,7 +248,7 @@ it("keeps the version moving across eviction and versions every list-row writer"
         createdAt: Date.now(),
         updatedAt: Date.now(),
       },
-      // A run that starts on its own model: nothing to record as a fallback.
+                                                                             
       { model: { provider: "openai", modelId: "gpt-6-sol" }, thinkingLevel: "medium" },
     );
   });
@@ -281,7 +277,6 @@ it("fails loudly in tests when a writer skips sessionsChanged", async () => {
     const key = `session-meta:${id}`;
     const metadata = (await state.storage.get<SessionMetadata>(key)) ?? {};
 
-    // Bypassing the app's writer is exactly the mistake the test check must catch.
     await state.storage.put(key, { ...metadata, archived: true });
   });
 
@@ -360,7 +355,7 @@ it("does not let activity after a structural change hide the refetch", async () 
   });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    // Establish the leading-edge timestamp, then structure + activity inside one trailing window.
+                                                                                                  
     agent["sessionsChanged"]("writer:activity", [id], [{ id, activity: "One" }]);
   });
   await expect.poll(() => messages.length).toBe(1);
@@ -373,8 +368,6 @@ it("does not let activity after a structural change hide the refetch", async () 
   await expect.poll(() => messages.length, { timeout: 3_000 }).toBeGreaterThan(1);
   const structural = messages.findIndex((message) => message.sessions === undefined);
 
-  // The structural change must have a version-only message, and no activity delta may follow it
-  // in the same window: the tab would otherwise advance past the structural change unseen.
   expect(structural).toBeGreaterThanOrEqual(0);
   expect(messages.slice(structural).every((message) => message.sessions === undefined)).toBe(true);
   socket.close();

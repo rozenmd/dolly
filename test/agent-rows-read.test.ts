@@ -10,28 +10,16 @@ import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { signIn } from "./session";
 
-/**
- * Rows read per operation, inside the repository's real Agent Durable Object.
- *
- * Every SQL statement the object runs goes through `ctx.storage.sql.exec`, whose cursor reports
- * `rowsRead`, the billed rows read. The prototype is patched once, so the statements an object
- * start runs before the test's callback are counted too.
- *
- * Key-value `get`/`list` are billed as rows as well, and this test does not count them: the
- * runtime exposes no counter for them. The SQL numbers below are therefore a lower bound.
- */
-
 type Meter = {
-  /** SQL rows read, as the cursor reports them. */
+                                                   
   rowsRead: number;
-  /** SQL rows written, as the cursor reports them (index rows included). */
+                                                                            
   rowsWritten: number;
   statements: number;
 };
 
 const meter = (): Meter => ({ rowsRead: 0, rowsWritten: 0, statements: 0 });
 
-/** The meter the hooks below add to; `undefined` counts nothing. */
 let sink: Meter | undefined;
 
 type SqlCursor = ReturnType<DurableObjectStorage["sql"]["exec"]>;
@@ -42,17 +30,15 @@ type SqlRow = Record<string, SqlStorageValue>;
 
 let patched = false;
 
-/** A cursor that adds the rows it stepped to the meter. */
 class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
-  /** Rows this cursor already added to `target`. */
+                                                    
   private readonly counted = { read: 0, written: 0 };
 
   constructor(
     private readonly inner: SqlStorageCursor<Row>,
     private readonly target: Meter,
   ) {
-    // A statement that returns no rows (`INSERT … SELECT`) has already read its rows when `exec`
-    // returns: settle once here, then every step and every count read below adds the difference.
+
     this.settle();
   }
 
@@ -104,7 +90,6 @@ class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
     return this.counting(this.inner[Symbol.iterator]());
   }
 
-  /** Steps one iterator, adding each row it reads: the storage adapter reads through all three. */
   private *counting<Value>(iterator: Iterator<Value>): IterableIterator<Value> {
     for (;;) {
       const step = iterator.next();
@@ -117,7 +102,6 @@ class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
     }
   }
 
-  /** Add the rows stepped since the last call; the cursor's counts only grow. */
   private settle() {
     const read = this.inner.rowsRead - this.counted.read;
     const written = this.inner.rowsWritten - this.counted.written;
@@ -134,10 +118,6 @@ class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
   }
 }
 
-/**
- * Patch `SqlStorage.prototype.exec`: one patch serves every statement of every object instance,
- * including the ones an object start runs before this test can reach its storage.
- */
 function instrument(sql: SqlStorage) {
   if (patched) return;
 
@@ -166,7 +146,6 @@ function instrument(sql: SqlStorage) {
 
 type Measured = Meter & { ms: number };
 
-/** One operation's rows read. The meter is off outside it, so background work is not mixed in. */
 async function measure<T>(run: () => Promise<T>): Promise<Measured> {
   const before = meter();
   const started = performance.now();
@@ -188,20 +167,18 @@ const SESSIONS = 130;
 const TRANSCRIPT = 300;
 const RUNNING = 25;
 
-/** IDs for the stored task rows, above every ID the harness mints in this test. */
 let LIVE_TASK_IDS = 900_000;
 
 const TERMINAL_TASK_IDS = 1_000_000;
 
 type Seed = {
   parent: ConversationId;
-  /** Every session's conversation ID, parent first. */
+                                                       
   conversations: ConversationId[];
-  /** The conversational sessions with a live generation and a running task. */
+                                                                               
   running: ConversationId[];
 };
 
-/** Entries a realistic session holds: one prompt, then its turns' answers. */
 function entryValue(index: number, session: number) {
   const timestamp = 1_700_000_000_000 + session * 1_000 + index;
 
@@ -225,15 +202,6 @@ function entryValue(index: number, session: number) {
   };
 }
 
-/**
- * A production-shaped object: a parent with `CHILDREN` children, `RUNNING` of them streaming,
- * each session with `TRANSCRIPT` entries, a workspace, and the aliases, metadata and transcript
- * summaries a served sideboard has already written.
- *
- * The live tasks are written as rows directly: what the list reads is the stored task graph, and
- * starting a real run for each of 25 sessions would make this suite's timing, not storage, the
- * thing under test. One streaming generation is measured through the real harness below.
- */
 async function seed(agent: Agent, sessions = SESSIONS, transcript = TRANSCRIPT): Promise<Seed> {
   const harness = agent["harness"];
   const storage = agent["ctx"].storage;
@@ -280,7 +248,6 @@ async function seed(agent: Agent, sessions = SESSIONS, transcript = TRANSCRIPT):
     conversations.push(created.id);
   }
 
-  // One parent listing its children, as spawn_task would have written it.
   await harness.commit(async (tx) => {
     const children = await tx.doc(Children, parent.id);
     const index = await tx.doc(SessionIndex);
@@ -297,7 +264,6 @@ async function seed(agent: Agent, sessions = SESSIONS, transcript = TRANSCRIPT):
     }
   }, BACKGROUND_CONTEXT);
 
-  // The state a first served list leaves behind: one alias, metadata and transcript summary each.
   for (const [index, conversation] of conversations.entries()) {
     await storage.put(
       `session:00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
@@ -332,7 +298,6 @@ function table(report: Report) {
     .join("\n");
 }
 
-/** Start the object with the meter armed, so its start-up reads are counted. */
 async function measureStart(): Promise<Measured> {
   const before = meter();
   const started = performance.now();
@@ -349,7 +314,6 @@ async function measureStart(): Promise<Measured> {
   return { ...before, ms: Math.round(performance.now() - started) };
 }
 
-/** Start the object with the meter armed, so its start-up reads are counted. */
 async function restart() {
   await abortAllDurableObjects();
 
@@ -360,17 +324,12 @@ async function restart() {
   });
 }
 
-/**
- * The stored state of a live run: a foreground task in `running` (or the status given) and the
- * conversation's live doc holding a generation. Written as rows, as a run in flight leaves them.
- */
 async function markRunning(
   agent: Agent,
   conversations: readonly ConversationId[],
   status = "running",
 ) {
   const storage = agent["ctx"].storage;
-  // Above every ID the harness mints in this test: these rows are stored state, not new records.
 
   for (const conversation of conversations) {
     const id = LIVE_TASK_IDS++;
@@ -409,10 +368,6 @@ async function markRunning(
   }
 }
 
-/**
- * Terminal task rows in one conversation: every phase change of a session's history leaves one
- * behind, and a long-lived session keeps every one of them.
- */
 async function seedTaskHistory(
   storage: DurableObjectStorage,
   count: number,
@@ -420,7 +375,6 @@ async function seedTaskHistory(
 ) {
   const first = TERMINAL_TASK_IDS;
 
-  // One statement: thousands of separate execs would make the seed, not the read, the slow part.
   storage.sql.exec(
     `INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)
      WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n + 1 < ?)
@@ -437,7 +391,6 @@ async function seedTaskHistory(
   );
 }
 
-/** Every operation the owner named, measured once on a warm object. */
 async function operations(agent: Agent, seeded: Seed): Promise<Report> {
   const report: Report = {};
 
@@ -521,7 +474,6 @@ async function operations(agent: Agent, seeded: Seed): Promise<Report> {
 
   report["alarm tick"] = await measure(() => run((held) => held.alarm()));
 
-  // Last: a start stops the object, so every operation above is measured warm.
   report["object start (initialize)"] = await measureStart();
 
   await runInDurableObject(OWNER(), (held) => markRunning(held, seeded.running));
@@ -545,7 +497,6 @@ it("measures rows read per operation on a seeded object", async () => {
 
   const agent = await runInDurableObject(OWNER(), (held) => held);
 
-  // The first served list stores every row, as the first request after a deploy does.
   await runInDurableObject(OWNER(), (held) => held.sessionsPage("all"));
 
   const report = await operations(agent, seeded);
@@ -593,8 +544,6 @@ it("keeps every operation within 1.5x of its no-history cost at 20,000 finished 
 
   console.log(lines.join("\n"));
 
-  // The bound that fails on the unindexed scans: with 20,000 finished tasks they read 60,000 to
-  // 123,000 rows, where the no-history object reads a few hundred to a few thousand.
   const base = reports["baseline"]!;
   const history = reports["20k finished tasks"]!;
 
@@ -615,8 +564,6 @@ it("reads only the live rows for every live-task scan, whatever the conversation
 
     await markRunning(held, seeded.running.slice(0, 2));
 
-    // A real conversation with a long finished history: the parent, which `isWorking` and
-    // `pendingDelivery` are asked about, keeps 5,000 tasks it finished.
     await seedTaskHistory(state.storage, 5_000, seeded.parent);
 
     await held.sessionsPage("all");
@@ -628,7 +575,6 @@ it("reads only the live rows for every live-task scan, whatever the conversation
         const { scanLive, anyLive } = await import("../src/task-scans");
         const found: Record<string, number> = {};
 
-        // `runningSessions`, per status: every live task, not the object's history.
         for (const status of ["running", "waiting", "sleeping"] as const)
           found[`scanLive {status: ${status}, background: false}`] = (
             await scanLive(tx, { status, background: false })
@@ -638,8 +584,6 @@ it("reads only the live rows for every live-task scan, whatever the conversation
           await scanLive(tx, { status: "waiting", kind: "app.first-message" })
         ).items.length;
 
-        // The conversation with 5,000 finished tasks: the scans behind `isWorking` and
-        // `pendingDelivery`, which run per id over a subtree.
         found["isWorking"] = (await isWorking(tx, seeded.parent)) ? 1 : 0;
         found["isWorking (running worker)"] = (await isWorking(tx, live)) ? 1 : 0;
         found["pendingDelivery"] = (await pendingDelivery(tx, seeded.parent)) ? 1 : 0;
@@ -663,8 +607,6 @@ it("reads only the live rows for every live-task scan, whatever the conversation
       `live-task scans (rows read in total): ${result.scans.rowsRead} for ${result.scans.statements} statements`,
   );
 
-  // Bounded by the object's live tasks, not by the conversation's 5,000 finished ones: five
-  // status-only scans plus four conversation-scoped ones cannot read the history.
   expect(result.scans.rowsRead).toBeLessThan(200);
 }, 120_000);
 
@@ -681,8 +623,6 @@ it("measures the document delta chains and the cold context read", async () => {
 
       await markRunning(held, [seeded.conversations[0]!]);
 
-      // `Children` is one of the app's `checkpointWhen: () => false` documents: every write is a
-      // delta and no base ever replaces the chain.
       for (let index = 0; index < writes; index++)
         await held["harness"].commit(async (tx) => {
           const children = await tx.doc(Children, seeded.parent);
@@ -698,7 +638,6 @@ it("measures the document delta chains and the cold context read", async () => {
       return seeded;
     });
 
-    // One more commit that touches the document: the delta is computed in memory.
     const commit = await measure(() =>
       runInDurableObject(OWNER(), (held) =>
         held["harness"].commit(async (tx) => {
@@ -714,7 +653,6 @@ it("measures the document delta chains and the cold context read", async () => {
       ),
     );
 
-    // Cold: a fresh instance has no document cache, so the next read replays base + the chain.
     await abortAllDurableObjects();
     await runInDurableObject(OWNER(), async (_, state) => instrument(state.storage.sql));
 
@@ -732,7 +670,6 @@ it("measures the document delta chains and the cold context read", async () => {
         .one(),
     );
 
-    // Cold context: the first step after a start re-reads the conversation's visible transcript.
     const coldContext = await measure(() =>
       runInDurableObject(OWNER(), (held) =>
         held["harness"].commit(async (tx) => {
@@ -780,8 +717,6 @@ it("measures the stored writes of one model step and one tool call", async () =>
 
   const conversation = seeded.conversations[0]!;
 
-  // One completed model step: the assistant entry, the live doc's generation cleared, the task's
-  // state settled.
   const step = await measure(() =>
     runInDurableObject(OWNER(), (held) =>
       held["harness"].commit(async (tx) => {
@@ -813,7 +748,6 @@ it("measures the stored writes of one model step and one tool call", async () =>
     ),
   );
 
-  // One tool call: its result entry and the slot it settles.
   const tool = await measure(() =>
     runInDurableObject(OWNER(), (held) =>
       held["harness"].commit(async (tx) => {

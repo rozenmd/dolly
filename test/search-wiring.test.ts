@@ -14,44 +14,20 @@ import { selfQuery, type SelfQueryRequest } from "../src/self-query";
 import { mockFetch } from "./titles";
 import { headers, signIn } from "./session";
 
-/**
- * The `owner` half of session search: supplying `search_sessions`'s `homedSearch` provider
- * (self-query.ts) so a session that lives in its own object is searchable too (search-wiring.ts).
- *
- * Real Durable Objects, real storage and real RPC throughout: `owner` is the real object, the
- * search objects are real `TranscriptSearch` instances with real SQLite and FTS, the session rows
- * are real `remote-facts:` records, and the secrets are written through the real credential store.
- * What is fake is only what a test must fake: the model (nothing here runs a turn), and the search
- * objects' own methods in the tests that make one fail, time out or answer an older shape.
- *
- * The counting tests are the point of the first and last of them: a deployment with no session in
- * its own object must pay exactly what it paid on main — no key read, no statement, no RPC — and a
- * deployment with `n` search objects must pay exactly one key read, `n` query RPCs and at most
- * `PARTS_READS_PER_QUERY` parts RPCs, and nothing else.
- */
-
 const owner = () => env.AGENT.getByName("owner");
 
-/** The repository-read cap a public-only query is bounded by (agent.ts's constant). */
 const LIVE_VISIBILITY_LOOKUPS = 20;
 
-/**
- * The two methods a merged query makes an RPC to. They are patched on the class's prototype, not on
- * an instance: one patch serves every search object, and it is the same method the stub calls.
- */
 const spyOnQuery = () => vi.spyOn(TranscriptSearch.prototype, "query");
 const spyOnParts = () => vi.spyOn(TranscriptSearch.prototype, "parts");
 
 let queries: ReturnType<typeof spyOnQuery>;
 let reads: ReturnType<typeof spyOnParts>;
 
-/** A secret the tests push text with before it is configured: the "configured since" case. */
 const LATER_SECRET = `later-configured-${"b".repeat(24)}`;
 
-/** A credential the caller's searches are redacted against from the start. */
 const EARLIER_SECRET = `earlier-configured-${"c".repeat(24)}`;
 
-/** A connected ChatGPT account, so `owner` can create the web session that does the searching. */
 const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 beforeEach(async () => {
@@ -65,7 +41,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     }),
   );
-  // Any model request fails the test: nothing here runs a turn, so a request is a bug in it.
+                                                                                             
   mockFetch(() => {
     throw new Error("no model request expected");
   });
@@ -78,7 +54,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** A session in its own object: an id `owner` could have minted, and a row only it decides. */
 function factsFor(
   id: PublicSessionId,
   title: string,
@@ -95,11 +70,6 @@ function factsFor(
   };
 }
 
-/**
- * What a real creation of a session in its own object leaves in `owner`: the home, the flag the
- * gate reads, and the row its object pushed. The flag is also set in memory, which is exactly what
- * a creation does (`homesRecorded`), so the next request sees a deployment with a session homed.
- */
 async function home(id: PublicSessionId, facts = factsFor(id, "A session in its own object")) {
   await runInDurableObject(owner(), async (agent, state) => {
     agent["homesRecorded"] = true;
@@ -111,14 +81,12 @@ async function home(id: PublicSessionId, facts = factsFor(id, "A session in its 
   });
 }
 
-/** How many numbered search objects exist: `search-shard:current`, as a creation writes it. */
 async function objects(n: number) {
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put(SEARCH_SHARD_CURRENT_KEY, { n }),
   );
 }
 
-/** One session's parts, pushed to a search object as its own object's feed would. */
 async function push(
   name: string,
   session: PublicSessionId,
@@ -139,7 +107,6 @@ async function push(
   });
 }
 
-/** A session started from the web app, as `owner` holds one: the only caller that may read others. */
 async function webCaller(): Promise<ConversationId> {
   const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
 
@@ -159,14 +126,12 @@ async function webCaller(): Promise<ConversationId> {
   return conversation as ConversationId;
 }
 
-/** The keys one `get` call read: the batched array of keys, or the single key. */
 function getKeys(call: readonly unknown[]): string[] {
   const [first] = call;
 
   return Array.isArray(first) ? first.map(String) : [String(first)];
 }
 
-/** A `search_sessions` answer, as these tests read it. */
 const Answer = Schema.Struct({
   ok: Schema.Boolean,
   error: Schema.optional(Schema.String),
@@ -189,25 +154,19 @@ const Answer = Schema.Struct({
 
 type Answer = typeof Answer.Type;
 
-/** What one search cost `owner` and its search objects, counted rather than assumed. */
 type Counts = {
   get: number;
   list: number;
   statements: number;
-  /** Reads of `search-shard:current`, the one key a merged query adds. */
+                                                                          
   shardKey: number;
   query: number;
   parts: number;
-  /** The harness reads and commits the answer's row lookups make (`snapshot`/`commit`). */
+                                                                                           
   snapshot: number;
   commit: number;
 };
 
-/**
- * Run one `dolly` search through `owner`'s real deps, counting everything it costs. `merged: false`
- * hands `selfQuery` the same deps with the provider removed, which is exactly the object `main`
- * served: the baseline a merged query is measured against.
- */
 async function search(request: SelfQueryRequest, caller: ConversationId, merged = true) {
   return runInDurableObject(owner(), async (agent, state) => {
     const spies = {
@@ -255,10 +214,6 @@ async function search(request: SelfQueryRequest, caller: ConversationId, merged 
 
 const hitsOf = (answer: Answer) => answer.hits ?? [];
 
-/**
- * What one `search_sessions` costs `owner` on a deployment with nothing homed: measured once by
- * printing the counters, then pinned so that any work added to the path changes a number.
- */
 const MEASURED_NOTHING_HOMED: Counts = {
   get: 28,
   list: 3,
@@ -270,7 +225,6 @@ const MEASURED_NOTHING_HOMED: Counts = {
   commit: 11,
 };
 
-/** One hit as a search object answers it: the fields a page carries, and its part's key. */
 function hit(session: string, seq: number, snippet: string) {
   return {
     session,
@@ -286,7 +240,6 @@ function hit(session: string, seq: number, snippet: string) {
 it("makes no call and reads no key while nothing homed exists", async () => {
   const caller = await webCaller();
 
-  // The gate itself: no session lives in its own object, so no provider is handed over at all.
   await runInDurableObject(owner(), (agent) => {
     expect("homedSearch" in agent["selfQueryDeps"](caller)).toBe(false);
   });
@@ -294,9 +247,7 @@ it("makes no call and reads no key while nothing homed exists", async () => {
   const { reply, counts } = await search({ action: "search_sessions", query: "needle" }, caller);
 
   expect(reply.ok).toBe(true);
-  // The numbers a search costs on a deployment with no session in its own object: no read of the
-  // shard key, no call to one, and nothing about the provider anywhere in it. They are asserted
-  // exactly, so any work added to this path shows up as a changed number rather than as a shape.
+
   expect(counts).toEqual({
     get: MEASURED_NOTHING_HOMED.get,
     list: MEASURED_NOTHING_HOMED.list,
@@ -321,9 +272,6 @@ it("adds one key read, n query RPCs and one parts RPC per session, and nothing e
   await push("search-1", first, [{ entry: 7, text: "a needle in the first object" }]);
   await push("search-2", second, [{ entry: 9, text: "a needle in the second object" }]);
 
-  // Warm: the first search of a fresh object creates the local index's tables, which is not a cost
-  // of a merged query either way. Both runs below then answer the same fixture, so their difference
-  // is exactly what supplying the provider costs.
   await search({ action: "search_sessions", query: "needle" }, caller);
 
   const withoutProvider = await search(
@@ -336,8 +284,7 @@ it("adds one key read, n query RPCs and one parts RPC per session, and nothing e
 
   expect(withProvider.reply.ok).toBe(true);
   expect(hitsOf(withProvider.reply)).toHaveLength(2);
-  // The provider's whole cost: one read of `search-shard:current`, one query per object, one parts
-  // read per session with a hit. No added statement, no list, no other key of `owner`'s.
+
   expect(withProvider.counts.shardKey - withoutProvider.counts.shardKey).toBe(1);
   expect(withProvider.counts.get - withoutProvider.counts.get).toBe(1);
   expect(withProvider.counts.list - withoutProvider.counts.list).toBe(0);
@@ -383,9 +330,6 @@ it("drops a hit for a session owner lists no row for, silently", async () => {
 
   expect(sessions).toEqual([known]);
 
-  // The dropped hit is still inside the total the object counted, so the source cannot claim that
-  // total: it reports `partial` and says nothing else about the drop — no count, which would answer
-  // a question about a session `owner` does not list.
   const [source] = await sources({ query: "needle" });
 
   expect(source?.hits.map((hit) => hit.session)).toEqual([known]);
@@ -401,8 +345,6 @@ it("returns nothing and asks nothing for a caller that may not read sessions", a
   await home(id);
   await push("search-1", id, [{ entry: 3, text: "a needle" }]);
 
-  // A conversation this object does not host: `canReadSessions` refuses it, before any RPC. The
-  // number is the type's own (a conversation id is a decimal integer), and no conversation has it.
   // SAFETY: `ConversationId` is a decimal integer, which this literal is.
   const stranger = 987_654 as ConversationId;
 
@@ -425,7 +367,6 @@ it("serves every hit of a session whose row owner has, and withholds one it cann
     { entry: 2, text: "the second needle" },
   ]);
 
-  // The second part never answers: a `parts` read that carries one of two, cut short.
   reads.mockResolvedValueOnce({ parts: [{ seq: 1, text: "the first needle" }], partial: true });
 
   const { reply } = await search({ action: "search_sessions", query: "needle" }, caller);
@@ -446,7 +387,6 @@ it("withholds a snippet when the object has no parts method (an older search obj
   await home(id);
   await push("search-1", id, [{ entry: 4, text: "a needle" }]);
 
-  // What a search object built before `parts` does to the call: the RPC is not answered at all.
   reads.mockImplementationOnce(() => {
     throw new Error("The Durable Object does not implement the method 'parts'");
   });
@@ -454,7 +394,6 @@ it("withholds a snippet when the object has no parts method (an older search obj
   const { reply } = await search({ action: "search_sessions", query: "needle" }, caller);
   const [hit] = hitsOf(reply);
 
-  // The match is real, so the hit is kept: only its text may not be shown.
   expect(hit?.session).toBe(id);
   expect(hit?.snippet).toBe(SNIPPET_WITHHELD);
 });
@@ -486,12 +425,9 @@ it("withholds a snippet whose text holds a secret configured after it was pushed
     (await search({ action: "search_sessions", query: "needle" }, caller)).reply,
   );
 
-  // Nothing is configured yet, so nothing is hidden: the pushed text was clean when it was pushed.
   expect(before(1)).not.toBe(SNIPPET_WITHHELD);
   expect(before(2)).not.toBe(SNIPPET_WITHHELD);
 
-  // The secret is configured now: a fresh write through the credential store, which is what drops
-  // owner's in-memory list.
   await runInDurableObject(owner(), (agent) =>
     Effect.runPromise(
       agent["credentials"].put("anthropic", { type: "api_key", key: LATER_SECRET }),
@@ -502,10 +438,9 @@ it("withholds a snippet whose text holds a secret configured after it was pushed
     (await search({ action: "search_sessions", query: "needle" }, caller)).reply,
   );
 
-  // The part whose text holds the newly configured secret is withheld; the clean one is still shown.
   expect(after(1)).not.toBe(SNIPPET_WITHHELD);
   expect(after(2)).toBe(SNIPPET_WITHHELD);
-  // Nothing the search object was sent carries a secret.
+                                                         
   expect(JSON.stringify(queries.mock.calls)).not.toContain(LATER_SECRET);
   expect(JSON.stringify(reads.mock.calls)).not.toContain(LATER_SECRET);
 });
@@ -521,8 +456,6 @@ it("contributes nothing from an object that fails, times out or answers a malfor
   await push("search-1", id, [{ entry: 3, text: "a needle here" }]);
   await push("search-2", other, [{ entry: 4, text: "a needle there" }]);
 
-  // `search-1` is asked first, so each of these replaces exactly its answer: a malformed value, a
-  // clean error, and a call that never settles. The other object answers for real every time.
   // SAFETY: a page whose `hits` is not an array is exactly the malformed answer this test is about,
   // and the wire schema is what refuses it.
   const malformedAnswer = { hits: "not a page", total: 0 } as never;
@@ -532,7 +465,7 @@ it("contributes nothing from an object that fails, times out or answers a malfor
   const malformed = await search({ action: "search_sessions", query: "needle" }, caller);
 
   expect(malformed.reply.ok).toBe(true);
-  // The object that could answer still does, and the answer says it is short.
+                                                                              
   expect(hitsOf(malformed.reply).map((hit) => hit.session)).toEqual([other]);
   expect(malformed.reply.partial).toBe(true);
 
@@ -565,9 +498,8 @@ it("asks every object for a public-only request, and serves only what it can pro
   await push("search-1", proved, [{ entry: 3, text: "a public needle" }]);
   await push("search-1", privateRow, [{ entry: 5, text: "a private needle" }]);
 
-  // The objects are asked with `publicOnly`, and each answer says which filter it applied.
   queries
-    // `search-1` applied it, and echoes the session's names as a public-only page must.
+                                                                                        
     .mockResolvedValueOnce({
       hits: [hit(proved, 3, "a public needle"), hit(privateRow, 5, "a private needle")],
       total: 2,
@@ -577,15 +509,13 @@ it("asks every object for a public-only request, and serves only what it can pro
         [privateRow]: { repositories: ["example-org/public"] },
       },
     })
-    // `search-2` is an older object: it ignored the filter, so none of its hits may be served.
+                                                                                               
     .mockResolvedValueOnce({
       hits: [hit(unproven, 7, "an unproven needle")],
       total: 1,
     });
   reads.mockResolvedValue({ parts: [] });
 
-  // GitHub's live answer now: the public repository is public, the private one is not. The cached
-  // list says every one is public, which must not be enough to certify anything.
   await runInDurableObject(owner(), (agent) => {
     agent["repositoryVisibilities"] = async (names: readonly string[]) =>
       Object.fromEntries(names.map((name) => [name, "public"]));
@@ -601,11 +531,10 @@ it("asks every object for a public-only request, and serves only what it can pro
   );
 
   expect(reply.ok).toBe(true);
-  // Both objects were asked, with the filter named.
+                                                    
   expect(counts.query).toBe(2);
   expect(JSON.stringify(queries.mock.calls)).toContain('"publicOnly":true');
-  // One hit is proved public; the row whose repository is private now is dropped even though its
-  // object echoed the filter, and the older object's unfiltered page contributes nothing.
+
   expect(hitsOf(reply).map((hit) => hit.session)).toEqual([proved]);
   expect(reply.partial).toBe(true);
 });
@@ -622,7 +551,7 @@ it("drops a hit when a repository name the answer lists is private now", async (
     hits: [hit(id, 3, "a public needle")],
     total: 1,
     applied: { publicOnly: true },
-    // The primary is public; a repository attached since the row was pushed is not.
+                                                                                    
     sessions: { [id]: { repositories: ["example-org/public", "example-org/secret"] } },
   });
   reads.mockResolvedValue({ parts: [] });
@@ -653,7 +582,6 @@ it("serves a repository-filtered hit only when owner's own row agrees", async ()
   await push("search-1", inside, [{ entry: 3, text: "a wanted needle" }]);
   await push("search-1", outside, [{ entry: 5, text: "another wanted needle" }]);
 
-  // An older object: it applied neither the repository filter nor anything else.
   queries.mockResolvedValueOnce({
     hits: [hit(inside, 3, "a wanted needle"), hit(outside, 5, "another wanted needle")],
     total: 2,
@@ -677,8 +605,6 @@ it("serves an older object's page in today's shape, and ignores a field it does 
   await objects(1);
   await home(id);
 
-  // An object built before today's fields: the answer today's shape asks for, plus one this build
-  // has never heard of, which must be ignored rather than refused.
   // SAFETY: the extra fields are what an answer this build cannot fully know looks like; the wire
   // schema ignores them, which is the property under test.
   const older = {
@@ -708,16 +634,6 @@ it("serves an older object's page in today's shape, and ignores a field it does 
   expect(hit?.snippet).toBe("…a needle…");
 });
 
-/**
- * The metadata a batch carries beside its parts (`feedMetadata`, agent.ts): every repository the
- * session's text can come from, primary first, and `public` only when GitHub says all of them are
- * public now. The workspace document and GitHub's answer are stubbed because this reads two things
- * only a live checkout and a live GitHub connection provide; nothing else about the helper is.
- */
-/**
- * The workspace document `feedMetadata` reads: the repository names of each of its checkouts, which
- * is all of a real one it touches. A live checkout's other fields are not part of this.
- */
 function workspaceDocument(repositories: readonly string[]) {
   // SAFETY: `feedMetadata` reads `config.repository` and `attached[].repository` and nothing else of
   // a workspace state, so these fields are the whole document as far as it is concerned.
@@ -729,10 +645,6 @@ function workspaceDocument(repositories: readonly string[]) {
   } as never;
 }
 
-/**
- * One session object's `feedMetadata` calls, in order, with the visibility read counted: the point
- * of the cache is that many passes inside the window cost one read.
- */
 async function feedMetadataPasses(
   names: readonly (readonly string[])[],
   visibility: Readonly<Record<string, string>> | undefined,
@@ -804,7 +716,6 @@ it("calls a batch public only when every repository it names is public now", asy
     public: true,
   });
 
-  // The primary is public; a repository it attached is not.
   expect(
     await feedMetadata(["example-org/public", "example-org/secret"], {
       "example-org/public": "public",
@@ -815,11 +726,11 @@ it("calls a batch public only when every repository it names is public now", asy
 
 it("never calls a batch public when the primary is private, unknown or unreadable", async () => {
   const cases = [
-    // A private primary checkout.
+                                  
     { visibility: { "example-org/app": "private" } },
-    // GitHub does not answer for it, which is not public.
+                                                          
     { visibility: { "example-org/app": "unknown" } },
-    // The visibility read failed: `repositoryVisibility` answers an empty map.
+                                                                               
     { visibility: undefined },
   ];
 
@@ -829,15 +740,10 @@ it("never calls a batch public when the primary is private, unknown or unreadabl
       public: false,
     });
 
-  // No checkout at all names nothing and is never public.
   expect(await feedMetadata([], {})).toEqual({ repositories: [], public: false });
   expect(await feedMetadata(undefined, {})).toEqual({ repositories: [], public: false });
 });
 
-/**
- * The dep's own contract with `search_sessions`: what each source says it applied, and a total that
- * is never overstated. Called directly, because that is the boundary the merge trusts.
- */
 async function sources(
   filter: { query: string; repository?: string; publicOnly?: true },
   depth = 10,
@@ -860,7 +766,6 @@ it("never asks an object for a repository filter, and decides it from owner's ro
   await home(inside, factsFor(inside, "Inside", "example-org/wanted"));
   await home(outside, factsFor(outside, "Outside", "example-org/other"));
 
-  // The page carries a hit whose row is elsewhere, and one the row agrees with.
   queries.mockResolvedValueOnce({
     hits: [hit(inside, 1, "inside"), hit(outside, 2, "outside")],
     total: 2,
@@ -870,10 +775,8 @@ it("never asks an object for a repository filter, and decides it from owner's ro
 
   const [source] = await sources({ query: "needle", repository: "example-org/wanted" });
 
-  // The request never named the repository: a shard narrowing on its own metadata would hide a
-  // session the row says is in it, which no answer could even report.
   expect(JSON.stringify(queries.mock.calls)).not.toContain('"repository"');
-  // The row that disagreed is gone, and nothing claims the filter was applied: `total` is a floor.
+                                                                                                   
   expect(source?.hits.map((hit) => hit.session)).toEqual([inside]);
   expect(source?.applied).toBeUndefined();
 });
@@ -884,8 +787,6 @@ it("checks every hit of a session-scoped query on one object, however deep the p
   await objects(1);
   await home(id);
 
-  // 250 parts (the deepest page a search object answers) in ONE session, pushed as its feed would:
-  // 64 parts a push, each continuing the last.
   for (let start = 0; start < 250; start += 64) {
     const size = Math.min(64, 250 - start);
 
@@ -906,7 +807,6 @@ it("checks every hit of a session-scoped query on one object, however deep the p
 
   const [source] = await sources({ query: "needle" }, 250);
 
-  // Everything the object answered was checked: 250 parts is four `parts` calls of 64.
   expect(source?.hits.length).toBeGreaterThan(64);
   expect(source?.hits.every((hit) => hit.snippet !== SNIPPET_WITHHELD)).toBe(true);
   expect(reads.mock.calls.length).toBeLessThanOrEqual(4);
@@ -923,7 +823,6 @@ it("withholds every snippet past the bound, and shows none it did not read", asy
     await push("search-1", id, [{ entry: index + 1, text: "a needle in this session" }]);
   }
 
-  // Ten sessions in one object's page: the bound is eight calls, one session each.
   const [source] = await sources({ query: "needle" });
   const withheld = (source?.hits ?? []).filter((hit) => hit.snippet === SNIPPET_WITHHELD);
   const shown = (source?.hits ?? []).filter((hit) => hit.snippet !== SNIPPET_WITHHELD);
@@ -933,7 +832,6 @@ it("withholds every snippet past the bound, and shows none it did not read", asy
   expect(shown).toHaveLength(8);
   expect(withheld).toHaveLength(2);
 
-  // The parts each call asked for, by session and sequence: what was really read back.
   const read = new Set(
     reads.mock.calls.flatMap((call) => {
       const [value] = call;
@@ -949,7 +847,6 @@ it("withholds every snippet past the bound, and shows none it did not read", asy
   const wasRead = (hit: { session: string; seq?: number }) =>
     hit.seq !== undefined && read.has(`${hit.session}:${hit.seq}`);
 
-  // Every shown snippet is one whose part was read back, and the two the bound left out are not.
   expect(shown.every(wasRead)).toBe(true);
   expect(withheld.every((hit) => !wasRead(hit))).toBe(true);
 }, 20_000);
@@ -957,7 +854,6 @@ it("withholds every snippet past the bound, and shows none it did not read", asy
 it("asks for visibility once inside the window, and again when the names or the window move", async () => {
   const visibility = { "example-org/one": "public", "example-org/two": "public" };
 
-  // Three passes with rows inside thirty minutes: one lookup, and the same answer three times.
   const steady = await feedMetadataPasses(
     [["example-org/one"], ["example-org/one"], ["example-org/one"]],
     visibility,
@@ -970,8 +866,6 @@ it("asks for visibility once inside the window, and again when the names or the 
     { repositories: ["example-org/one"], public: true },
   ]);
 
-  // A repository attached since the last read recomputes BEFORE that push: its text must never be
-  // pushed as public once, so the pass that first sees the private name already answers false.
   const attached = await feedMetadataPasses(
     [["example-org/one"], ["example-org/one", "example-org/two"]],
     { "example-org/one": "public", "example-org/two": "private" },
@@ -1002,7 +896,6 @@ it("recomputes a kept answer once its window has passed, and never before", asyn
 
     const answers = [await agent["feedMetadata"]()];
 
-    // The kept answer moves back past its window: the next pass reads again.
     // SAFETY: a pass above has just stored the kept answer.
     const kept = agent["feedMetadataSeen"]!;
 
@@ -1032,7 +925,6 @@ it("drops a public-only hit when the fresh visibility read fails, or the cap lea
   });
   reads.mockResolvedValue({ parts: [] });
 
-  // The cached list answers public; the live read throws, so nothing can be proven.
   await runInDurableObject(owner(), (agent) => {
     agent["repositoryVisibilities"] = async (names: readonly string[]) =>
       Object.fromEntries(names.map((name) => [name, "public"]));
@@ -1048,7 +940,6 @@ it("drops a public-only hit when the fresh visibility read fails, or the cap lea
 
   expect(hitsOf(unread.reply)).toEqual([]);
 
-  // More names than the cap: the session whose name falls past it is never certified.
   const many = Array.from({ length: LIVE_VISIBILITY_LOOKUPS + 1 }, () => mintObjectSessionId());
 
   const lookups: string[] = [];
@@ -1080,7 +971,6 @@ it("drops a public-only hit when the fresh visibility read fails, or the cap lea
 
   const [source] = await sources({ query: "needle", publicOnly: true }, 250);
 
-  // At most the cap in live reads, and no more hits than it could prove.
   expect(lookups.length).toBeLessThanOrEqual(LIVE_VISIBILITY_LOOKUPS);
   expect(source?.hits.length).toBeLessThan(many.length);
   expect(source?.partial).toBe(true);
@@ -1093,7 +983,6 @@ it("finds a session indexed before metadata existed through a repository filter"
   await objects(1);
   await home(old, factsFor(old, "Old notes", "example-org/wanted"));
 
-  // Pushed the way the feed on main pushed: parts only, no repositories and no public flag.
   await env.SEARCH.getByName("search-1").push({
     session: old,
     after: 0,
@@ -1114,10 +1003,8 @@ it("finds a session indexed before metadata existed through a repository filter"
     caller,
   );
 
-  // The object was never asked to narrow, so the session it indexed without metadata is still found
-  // and `owner`'s row is what decides the filter.
   expect(JSON.stringify(queries.mock.calls)).not.toContain('"repository"');
   expect(hitsOf(reply).map((hit) => hit.session)).toEqual([old]);
-  // Nothing claims the filter was applied, so the total is a floor and the answer says so.
+                                                                                           
   expect(reply.partial).toBe(true);
 });

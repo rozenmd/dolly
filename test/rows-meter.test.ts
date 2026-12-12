@@ -6,10 +6,6 @@ import { HOUR_KEY_PREFIX, RowsMeter, type RowsReport } from "../src/rows-meter";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
-/**
- * The meter on a real Durable Object SQLite storage. A fresh object keeps the Agent instance's own
- * accounting out of the counts: each test's meter sees only its own statements.
- */
 async function withMeter<T>(
   run: (meter: RowsMeter, storage: DurableObjectStorage) => Promise<T> | T,
 ): Promise<T> {
@@ -22,7 +18,6 @@ async function withMeter<T>(
 const sortedByKey = <T extends { key: string }>(keys: readonly T[]) =>
   [...keys].sort((a, b) => a.key.localeCompare(b.key));
 
-/** What the engine itself reports for a statement, as the oracle the meter must match. */
 function oracle(sql: SqlStorage) {
   const total = { statements: 0, rowsRead: 0, rowsWritten: 0 };
 
@@ -52,8 +47,6 @@ it("counts the engine's own rowsRead/rowsWritten and executes no SQL of its own"
       { sql: `SELECT x FROM ${table}`, bindings: [] },
     ];
 
-    // The same statements on two identical tables: one through the meter, one straight at the
-    // engine, whose cursor counters are the oracle the meter must reproduce exactly.
     for (const { sql, bindings } of statements("meter_probe"))
       meter.sql.exec(sql, ...bindings).toArray();
 
@@ -70,7 +63,6 @@ it("counts the engine's own rowsRead/rowsWritten and executes no SQL of its own"
       { statements: 0, rowsRead: 0, rowsWritten: 0 },
     );
 
-    // Seven statements, one per call: the meter runs none of its own.
     expect(totals).toEqual(expected.total);
     expect(totals.statements).toBe(7);
     expect(keys.map((key) => key.statement).sort()).toEqual([
@@ -87,7 +79,6 @@ it("settles rows as a cursor is consumed, and counts what an abandoned cursor wr
     meter.sql.exec("CREATE TABLE meter_cursor (x INTEGER)");
     meter.sql.exec("INSERT INTO meter_cursor (x) VALUES (1), (2), (3), (4)");
 
-    // A cursor only partly consumed: `next()` then `toArray()` read the rest.
     const cursor = meter.sql.exec<{ x: number }>("SELECT x FROM meter_cursor");
 
     expect(cursor.next().done).toBe(false);
@@ -99,7 +90,6 @@ it("settles rows as a cursor is consumed, and counts what an abandoned cursor wr
     engine.toArray();
     expect(read).toMatchObject({ statements: 1, rowsRead: engine.rowsRead, rowsWritten: 0 });
 
-    // Never consumed: the write it already did still counts, exactly as the engine reports it.
     meter.sql.exec("CREATE TABLE meter_writes (x INTEGER)");
     meter.sql.exec("INSERT INTO meter_writes (x) VALUES (1), (2), (3), (4)");
     storage.sql.exec("CREATE TABLE engine_writes (x INTEGER)");
@@ -155,7 +145,6 @@ it("flushes one key-value entry for the hour, logs one line, and writes nothing 
       "insert meter_flush",
     ]);
 
-    // ONE key-value entry for the hour, holding the same window.
     const stored = [
       ...(
         await storage.list<{ total: { statements: number } }>({ prefix: HOUR_KEY_PREFIX })
@@ -165,7 +154,6 @@ it("flushes one key-value entry for the hour, logs one line, and writes nothing 
     expect(stored).toHaveLength(1);
     expect(stored[0].total.statements).toBe(statements);
 
-    // Nothing counted since the last flush: no second write, no second line.
     await meter.flush();
     expect((await storage.list({ prefix: HOUR_KEY_PREFIX })).size).toBe(1);
   });
@@ -258,7 +246,6 @@ it("serves the aggregate from the owner-only debug route", async () => {
     hour?.keys.some((key) => key.statement === "select meter_route" && key.rowsRead === 1),
   ).toBe(true);
 
-  // Sorted by rowsRead, most rows first.
   const rowsRead = (hour?.keys ?? []).map((key) => key.rowsRead);
 
   expect(rowsRead).toEqual([...rowsRead].sort((a, b) => b - a));
@@ -266,26 +253,19 @@ it("serves the aggregate from the owner-only debug route", async () => {
 
 it("carries the object's database size from one property read, not a statement", async () => {
   await withMeter(async (meter, storage) => {
-    // The handle the meter wraps: a spy here sees every statement, including one the wrapper
-    // might hide from its own counters.
+
     const exec = vi.spyOn(storage.sql, "exec");
 
     try {
       const empty = await meter.report(1);
 
-      // The platform's own number for this object's used pages, exactly as `sql.databaseSize`
-      // answers it.
       expect(Number.isInteger(empty.databaseSize)).toBe(true);
       expect(empty.databaseSize).toBeGreaterThan(0);
       expect(empty.databaseSize).toBe(storage.sql.databaseSize);
 
-      // No statement at all: the size is a property the platform already keeps, not a query for it.
-      // (PRAGMA page_count is refused in Durable Object SQLite and dbstat is not built in, both
-      // checked by test, so a statement could not have answered this cheaply anyway.)
       expect(exec).not.toHaveBeenCalled();
       expect(meter.snapshot().keys).toHaveLength(0);
 
-      // Text the object stores moves the number: the same one-read figure follows it.
       meter.sql.exec("CREATE TABLE meter_size (x TEXT)");
       meter.sql.exec("INSERT INTO meter_size (x) VALUES (?)", "x".repeat(200_000));
 
@@ -294,18 +274,14 @@ it("carries the object's database size from one property read, not a statement",
       expect(grown.databaseSize).toBe(storage.sql.databaseSize);
       expect(grown.databaseSize).toBeGreaterThan(empty.databaseSize);
 
-      // Deleting it again drops the number even though the file still holds the freed pages: what
-      // the platform reports is the used pages (page_count − freelist_count) × page_size, so a fall
-      // here is not disk space returned.
       meter.sql.exec("DELETE FROM meter_size");
 
       const freed = await meter.report(1);
 
       expect(freed.databaseSize).toBeLessThan(grown.databaseSize);
 
-      // The spy does see statements through this handle, so the negative above is not vacuous.
       expect(exec).toHaveBeenCalledTimes(3);
-      // And the meter counted only those three: reading a report ran none.
+                                                                           
       expect(
         meter
           .snapshot()
@@ -331,7 +307,6 @@ it("buckets rows by the UTC hour they were counted in, not the hour they flushed
         meter.sql.exec("CREATE TABLE meter_hour (x INTEGER)");
         meter.sql.exec("INSERT INTO meter_hour (x) VALUES (1)");
 
-        // The next statement is in the next UTC hour: the window closes where it was counted.
         vi.setSystemTime(new Date("2026-01-05T11:00:01.000Z"));
         meter.sql.exec("SELECT x FROM meter_hour").toArray();
         await meter.flush();
@@ -369,7 +344,6 @@ it("flushes from the alarm only once a minute", async () => {
 
         meter.sql.exec("CREATE TABLE meter_due (x INTEGER)");
 
-        // A window less than a minute old is not due: the alarm must not log or write for it.
         await meter.flushIfDue();
         expect((await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size).toBe(0);
         expect(meter.snapshot().keys).toHaveLength(1);
@@ -397,8 +371,6 @@ it("writes the hour entry after the storage transaction settles, so a rollback k
 
         meter.sql.exec("CREATE TABLE meter_tx (x INTEGER)");
 
-        // The statement after the minute boundary runs inside the commit the library opens: its
-        // flush must wait for that transaction, or a rollback would take the hour entry with it.
         vi.setSystemTime(new Date("2026-01-07T08:01:01.000Z"));
 
         await meter.storage
@@ -418,7 +390,7 @@ it("writes the hour entry after the storage transaction settles, so a rollback k
         ];
 
         expect(hours).toHaveLength(1);
-        // Both statements still count: the flush happened, and the rollback did not take it.
+                                                                                             
         expect(hours[0]?.total.statements).toBe(2);
       } finally {
         vi.useRealTimers();
@@ -458,7 +430,7 @@ it("attributes statements run inside an Effect to the scope", async () => {
 
 it("caps the keys one stored hour keeps and sums the rest into other", async () => {
   await withMeter(async (meter, storage) => {
-    // 205 distinct statement descriptions: 205 distinct tables, so 205 distinct keys.
+                                                                                      
     for (let index = 0; index < 205; index++)
       meter.sql.exec(`CREATE TABLE meter_cap_${index} (x INTEGER)`);
 
@@ -480,7 +452,7 @@ it("caps the keys one stored hour keeps and sums the rest into other", async () 
 
     expect(report.hours[0]?.keys).toHaveLength(200);
     expect(report.hours[0]?.other.statements).toBe(5);
-    // The hour's totals stay exact: the visible keys plus the overflow.
+                                                                        
     expect(
       (report.hours[0]?.keys.reduce((sum, key) => sum + key.statements, 0) ?? 0) +
         (report.hours[0]?.other.statements ?? 0),
@@ -490,7 +462,6 @@ it("caps the keys one stored hour keeps and sums the rest into other", async () 
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** A completed Codex response with one assistant message, as the faked provider returns it. */
 const codexAnswer = (text: string) =>
   new Response(
     [
@@ -546,7 +517,6 @@ it("labels a real model run's statements with run", async () => {
     });
   });
 
-  // The real Worker, Agent object and Pi harness; only the model's HTTP responses are faked.
   mockFetch(async () => codexAnswer("Done: the row meter ran."));
 
   const created = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
@@ -599,8 +569,6 @@ it("starts a fresh window in the new hour after an empty window was flushed at t
         await meter.flush();
         expect(meter.snapshot().keys).toHaveLength(0);
 
-        // The window is empty at the rollover: the first statement after it must still start the
-        // new hour, not merge into the previous one.
         vi.setSystemTime(new Date("2026-01-08T11:00:01.000Z"));
         meter.sql.exec("INSERT INTO meter_roll (x) VALUES (1)");
         await meter.flush();

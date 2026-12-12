@@ -4,11 +4,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
-/**
- * An orchestrator is briefed to split one request into the pieces that can run at once and start
- * them together, rather than handing the whole request to one worker or working in sequence.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 type CodexOutput =
@@ -51,7 +46,6 @@ const answer = (text = "Done") =>
     content: [{ type: "output_text", text, annotations: [] }],
   });
 
-/** Capture every model request body and answer with the given responses, then plain answers. */
 function mockModel(responses: (() => Response)[] = []) {
   const bodies: string[] = [];
 
@@ -116,31 +110,30 @@ it("briefs an orchestrator to split a request and start the pieces that can star
   const briefing = bodies[0] ?? "";
 
   expect(briefing).toContain("You are an orchestrator");
-  // Split one request into the pieces that can run at the same time: those that can start now
-  // start together, and each later piece starts the moment its input exists.
+
   expect(briefing).toContain("A request is rarely one job");
   expect(briefing).toContain(
     "split it into every piece that can run at the same time, start together all that can start now, each on its own fresh worker, and start each remaining piece the moment its input exists rather than when the others finish",
   );
   expect(briefing).toContain("the moment its input exists");
-  // The three shapes a request usually takes.
+                                              
   expect(briefing).toContain(
     "For a change, that is the build, its evidence where there is any to gather (screenshots, measurements) and, from the first push, an independent read",
   );
   expect(briefing).toContain("for a diagnosis, one worker per plausible cause");
   expect(briefing).toContain("for research, one worker per source or question");
-  // A single worker only when the job can't be split.
+                                                      
   expect(briefing).toContain("Use a single worker only when the job can't be split");
-  // The existing rule still stands: never queue behind a busy worker or hand over a list of jobs.
+                                                                                                  
   expect(briefing).toContain(
     "Never queue a new job behind a busy worker or hand one a list of jobs",
   );
-  // A finding no live worker owns gets its own worker, not a re-run of the evidence sentence.
+                                                                                              
   expect(briefing).toContain(
     "a failing check or review finding that no live worker owns gets its own worker as soon as it is known",
   );
   expect(briefing).not.toContain("screenshots and an independent read each get their own worker");
-  // The instruction is wired into the Delegate bullet, ahead of the queue rule.
+                                                                                
   expect(briefing).toContain(
     "when the job can't be split. Start them with spawn_task. Never queue a new job behind a busy worker or hand one a list of jobs",
   );

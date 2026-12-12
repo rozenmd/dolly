@@ -27,17 +27,8 @@ import { sessionOriginKey, sessionOriginRecord } from "../src/session-origin";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 import { mockFetch } from "./titles";
 
-/**
- * Slack for a chief in an object of its own: `owner` keeps the token and the Slack settings, the
- * object keeps its receipts and threads, and one RPC carries each admitted event into it.
- *
- * Real Durable Objects, the real ingress Worker and its signature check, and the same signed-event
- * helper test/slack-chief.test.ts uses. Slack and the model are faked at `fetch`.
- */
-
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
-/** A Slack event's fields. */
 type Fields = Record<string, Json>;
 
 const signingSecret = "0123456789abcdef0123456789abcdef";
@@ -78,7 +69,6 @@ async function sign(body: string, timestamp: number) {
   return `v0=${Array.from(new Uint8Array(signed), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/** One signed Slack event through the real ingress: `status` is what Slack is answered. */
 async function slack(event: Fields, status = 200) {
   const body = JSON.stringify({ type: "event_callback", team_id: "THOME", event });
   const timestamp = Math.floor(Date.now() / 1000);
@@ -114,7 +104,6 @@ const dm = (ts: string, text: string, extra: Fields = {}, status = 200) =>
     status,
   );
 
-/** A Claude Messages stream: one text answer. */
 function claude(text: string) {
   const events = [
     {
@@ -157,7 +146,6 @@ function claude(text: string) {
 
 type Posted = { method: string; body: Record<string, string> };
 
-/** A Claude Messages stream carrying one tool call. */
 function claudeWith(content: { tool: string; input: object }) {
   const events = [
     {
@@ -203,7 +191,6 @@ function claudeWith(content: { tool: string; input: object }) {
   );
 }
 
-/** The chief's id, for the worker's report: set once the chief exists. */
 let parentId = "";
 
 type Reply = () => Response | Promise<Response>;
@@ -223,10 +210,6 @@ const spawnTool =
   () =>
     claudeWith({ tool: "spawn_task", input });
 
-/**
- * Fake Slack and Claude, and every URL either was asked for. The chief's model requests take
- * `answers` in order, and a worker's take `worker`; either falls back to a plain answer.
- */
 function fake(answers: Reply[] = [], worker: Reply[] = []) {
   const posted: Posted[] = [];
   const urls: string[] = [];
@@ -258,7 +241,6 @@ function fake(answers: Reply[] = [], worker: Reply[] = []) {
       const body = String(init?.body);
       const previous = /"previous_message_id":"([^"]+)"/.exec(body)?.[1];
 
-      // A continued thread sends only the new messages: whose it is follows from its last id.
       const isWorker =
         body.includes("You are a worker session delegated") ||
         (previous !== undefined && workerIds.has(previous));
@@ -317,12 +299,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** The switch this file is behind: a new chief in an object of its own. */
 async function switchChiefOn(also: { web?: boolean } = {}) {
   await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { chief: true, ...also });
 }
 
-/** The chief's record, and the object that hosts it. */
 async function chief() {
   const record = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
     state.storage.get<ChiefRecord>(CHIEF_KEY),
@@ -361,18 +341,12 @@ async function webPrompt(id: string, content: string) {
   expect(response.status).toBe(202);
 }
 
-/** The chief's session snapshot, as the web app reads it. */
 async function chiefSnapshot(id: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
 
   return Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(await response.text());
 }
 
-/**
- * Wait until the chief's run has ended with `answer` in its transcript, and every task it left in
- * its object's background context has finished: the run-end relay and the reply it starts post
- * after the run, so a test asserting what was posted must not race them.
- */
 async function chiefAnswered(id: string, home: string, answer: string) {
   await expect
     .poll(
@@ -547,7 +521,6 @@ it("keeps a worker spawned by the Slack-created chief out of another project", a
   expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
 }, 90_000);
 
-/** Run `owner`'s repair pass now, as the deadline a create armed would (`chief.test.ts`). */
 async function repairNow() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     agent["webRepairAt"] = Date.now() - 1;
@@ -556,28 +529,21 @@ async function repairNow() {
   });
 }
 
-/** The chief's own thread state, in its own object. */
 function threadState(home: string) {
   return runInDurableObject(env.AGENT.getByName(home), async (agent) =>
     agent["harness"].snapshot(SlackChiefThreads, BACKGROUND_CONTEXT),
   );
 }
 
-/** Every value the chief's object stores, as text, for the secret scan. */
 async function storedValues(home: string) {
   return runInDurableObject(env.AGENT.getByName(home), async (_, state) => [
     ...(await state.storage.list()).entries(),
   ]);
 }
 
-/**
- * Every value the chief's object stores in its SQLite rows — the tasks and the documents — as text,
- * for the same scan: the key-value list above cannot see them.
- */
 async function sqliteValues(home: string) {
   return runInDurableObject(env.AGENT.getByName(home), async (_, state) => {
-    // The runtime's own metadata tables refuse reads (SQLITE_AUTH): this is about what the object's
-    // tasks and documents store, which is every table the runtime did not make.
+
     const tables = [
       ...state.storage.sql.exec<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'",
@@ -607,7 +573,6 @@ it("delivers a Slack DM to a chief in its own object, and posts its answer there
 
   const { urls, posted, replies, bodies } = fake([text("On it.")]);
 
-  // The list creates the chief, as it does for the sidebar.
   const listed = await SELF.fetch("https://worker/api/sessions", { headers });
   expect(listed.status).toBe(200);
 
@@ -619,11 +584,8 @@ it("delivers a Slack DM to a chief in its own object, and posts its answer there
 
   await chiefAnswered(id, home, "On it.");
 
-  // One turn, in the object.
   expect(turnCount(bodies)).toBe(1);
 
-  // :eyes: on the message and off again, and the answer in its thread: the same Slack calls main's
-  // chief makes, made by `owner` on the object's behalf.
   const reactions = posted
     .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
     .map((call) => `${call.method}:${call.body.name}`);
@@ -635,8 +597,6 @@ it("delivers a Slack DM to a chief in its own object, and posts its answer there
   expect(posts).toHaveLength(1);
   expect(posts[0]?.body).toMatchObject({ channel: "D0DM", thread_ts: "1.1", text: "On it." });
 
-  // The receipt and the thread are the chief's own object's: `owner` holds the settings and nothing
-  // of the delivery.
   expect(await threadState(home)).toMatchObject({
     events: { "D0DM:1.1": expect.any(Number) },
     threads: { "D0DM:1.1": { channel: "D0DM", threadTs: "1.1" } },
@@ -647,8 +607,6 @@ it("delivers a Slack DM to a chief in its own object, and posts its answer there
     ]),
   ).toEqual(["slack:profile"]);
 
-  // No token in the object: not in its key-value records, not in its SQLite rows (the tasks and the
-  // documents — where a stored delivery task would carry it), not in a URL it asked for.
   const stored = JSON.stringify(await storedValues(home));
   const rows = JSON.stringify(await sqliteValues(home));
 
@@ -670,7 +628,6 @@ it("answers a Slack retry, and a second identical delivery, with one turn", asyn
   await dm("2.2", "hello");
   await chiefAnswered(id, home, "Once.");
 
-  // Slack retries the same event: the receipt the object wrote with the task answers it.
   await dm("2.2", "hello");
 
   const delivery = {
@@ -687,8 +644,6 @@ it("answers a Slack retry, and a second identical delivery, with one turn", asyn
     sender: { listed: true, noMembers: false, sharedChannel: false },
   };
 
-  // Two deliveries straight at the object, at once: the commit is the guard, so one is accepted
-  // and the other is the duplicate the first wrote.
   const answers = await Promise.all([
     env.AGENT.getByName(home).slackDeliver(delivery),
     env.AGENT.getByName(home).slackDeliver(delivery),
@@ -698,8 +653,6 @@ it("answers a Slack retry, and a second identical delivery, with one turn", asyn
 
   await chiefAnswered(id, home, "Once.");
 
-  // One turn for the first message: the retry and the duplicate started nothing. (The direct
-  // delivery's own turn is the second.)
   expect(turnCount(bodies)).toBe(2);
 }, 90_000);
 
@@ -710,7 +663,6 @@ it("refuses a sender the rule refuses, and posts nothing", async () => {
   await env.AGENT.getByName("owner").sessions();
   const { home } = await chief();
 
-  // A stranger, whose message starts a new thread: the workspace rule refuses them.
   await slack({
     type: "message",
     channel_type: "im",
@@ -725,9 +677,6 @@ it("refuses a sender the rule refuses, and posts nothing", async () => {
   expect(replies()).toEqual([]);
   expect(await threadState(home)).toBeUndefined();
 
-  // What a refused sender costs `owner`: the profile read (the rule's own facts) and the thread
-  // snapshot it decides with — no record of the chief, no home, no call to its object. MEASURED: the
-  // sender is refused before anything about the chief is read.
   const ops = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
     vi.spyOn(state.storage, "get"),
   );
@@ -746,8 +695,7 @@ it("refuses a sender the rule refuses, and posts nothing", async () => {
 }, 60_000);
 
 it("refuses every Slack call from a session that is not the chief, without a request", async () => {
-  // A web session in an object of its own, beside the chief: a caller that knows an id but is not
-  // the chief.
+
   await switchChiefOn({ web: true });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -786,11 +734,9 @@ it("refuses every Slack call from a session that is not the chief, without a req
 
   for (const answer of answers) expect(answer).toEqual({ error: expect.any(String) });
 
-  // Nothing was posted, no reaction was set and no Slack request was made at all.
   expect(posted).toEqual([]);
   expect(urls).toEqual([]);
 
-  // The chief itself is granted: the same calls answer with a result for its id.
   const enabled = await owner.ownerSlackEnabled(id);
 
   expect(enabled).toEqual({ enabled: true });
@@ -800,15 +746,13 @@ it("refuses every Slack call from a session that is not the chief, without a req
 it("answers 503 while the chief's object has not begun, and delivers exactly once after the repair", async () => {
   await switchChiefOn();
 
-  // The state a create leaves when it dies between its claim and its publish: the record, the home
-  // and the open marker, and an object that has never adopted anything.
   const id = mintObjectSessionId();
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put({
       [CHIEF_KEY]: { session: id } satisfies ChiefRecord,
       [homeKey(id)]: sessionObjectNameOf(id),
-      // The origin record the creation's one put writes: publication reads it to accept the session.
+                                                                                                     
       [sessionOriginKey(id)]: sessionOriginRecord({ kind: "web", at: Date.now() }),
       [`create-open:${id}`]: CHIEF_KEY,
     });
@@ -816,7 +760,6 @@ it("answers 503 while the chief's object has not begun, and delivers exactly onc
 
   const { bodies } = fake([text("Repaired.")]);
 
-  // Slack is told to retry: the message is not consumed by an object that cannot hold it yet.
   await dm("13.1", "hello", {}, 503);
 
   const home = sessionObjectNameOf(id);
@@ -824,7 +767,7 @@ it("answers 503 while the chief's object has not begun, and delivers exactly onc
   expect(await threadState(home)).toBeUndefined();
 
   await repairNow();
-  // The same event, retried: now it is delivered, and exactly one turn answers it.
+                                                                                   
   await dm("13.1", "hello");
 
   const { id: repaired, home: repairedHome } = await chief();
@@ -842,9 +785,6 @@ it("answers 503 while the chief's object has not begun, and delivers exactly onc
 it("answers the DM that triggered a failed chief creation with 503, and delivers it once repaired", async () => {
   await switchChiefOn();
 
-  // The DM itself triggers the creation, and the session object refuses to record the flag this
-  // build needs (the first minutes after a deploy): the claim is written, the creation refuses, and
-  // `owner`'s repair finishes it later.
   const older = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async function (
     this: Agent,
   ) {
@@ -859,7 +799,6 @@ it("answers the DM that triggered a failed chief creation with 503, and delivers
 
   older.mockRestore();
 
-  // The record exists and is open, and the message was not admitted.
   const { id, home } = await chief();
 
   expect(await threadState(home)).toBeUndefined();
@@ -867,7 +806,6 @@ it("answers the DM that triggered a failed chief creation with 503, and delivers
 
   await repairNow();
 
-  // Slack's retry of the same message now delivers it, exactly once.
   await dm("17.1", "hello");
 
   await chiefAnswered(id, home, "Repaired after the DM.");
@@ -884,8 +822,6 @@ it("never sends the Slack token to a host a message names", async () => {
   const { id } = await chief();
   const owner = env.AGENT.getByName("owner");
 
-  // A file the object names, on a host that is not Slack: the check main applies refuses it before
-  // a request is made, so nothing is fetched and the token never leaves `owner`.
   const prepared = await owner.ownerSlackPrepare(id, {
     kind: "direct_message",
     channel: "D0DM",
@@ -910,8 +846,6 @@ it("answers Slack 503 when the object cannot be reached, and the retry is a dupl
   await env.AGENT.getByName("owner").sessions();
   const { id, home } = await chief();
 
-  // The object commits the delivery and the answer never reaches `owner`: the state a call cut off
-  // between the two leaves.
   const lost = vi.spyOn(Agent.prototype, "slackDeliver").mockImplementationOnce(async function (
     this: Agent,
     input,
@@ -925,7 +859,6 @@ it("answers Slack 503 when the object cannot be reached, and the retry is a dupl
 
   lost.mockRestore();
 
-  // Slack retries: the object finds the receipt it wrote and answers duplicate, so one turn ran.
   await dm("7.7", "hello");
 
   await chiefAnswered(id, home, "Late.");
@@ -947,8 +880,6 @@ it("posts a failed model request in the thread, and clears :eyes:, as the chief 
 
   await dm("10.1", "hello");
 
-  // The one line a thread gets when the turn failed to answer: the same words main's chief posts
-  // (test/slack-chief.test.ts asserts them for the chief in `owner`).
   await expect
     .poll(() => posted.filter((call) => call.method === "chat.postMessage"), { timeout: 20_000 })
     .toHaveLength(1);
@@ -958,23 +889,19 @@ it("posts a failed model request in the thread, and clears :eyes:, as the chief 
   expect(post?.body).toMatchObject({ channel: "D0DM", thread_ts: "10.1" });
   expect(String(post?.body.text)).toContain("Run failed");
 
-  // :eyes: came off, exactly as after an answer.
   expect(
     posted
       .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
       .map((call) => `${call.method}:${call.body.name}`),
   ).toEqual(["reactions.add:eyes", "reactions.remove:eyes"]);
 
-  // The receipt stays: a Slack retry of the same message is the duplicate, not a second turn.
   expect(await threadState(home)).toMatchObject({ events: { "D0DM:10.1": expect.any(Number) } });
 
   expect(bodies.length).toBe(1);
 }, 90_000);
 
 it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", async () => {
-  // MEASURED on the chief `owner` hosts (test/slack-chief.test.ts pins the same two things there):
-  // stopping a Slack-started turn from the web posts nothing and leaves the :eyes: on. This asserts
-  // the object does exactly that — no reply the other home does not send, and none missed either.
+
   await switchChiefOn();
 
   let open = () => {};
@@ -992,14 +919,11 @@ it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", 
 
   const { record, id } = await chief();
 
-  // The chief this test stops is the one in its own object, never the one `owner` hosts.
   expect(record.conversation).toBeUndefined();
 
   await dm("11.1", "hello");
   await expect.poll(() => bodies.length, { timeout: 20_000 }).toBe(1);
 
-  // The stop request goes out while the model's answer is still held (a stop waits for the turn it
-  // stops), and the answer is released as it goes.
   const stopping = SELF.fetch(`https://worker/api/sessions/${id}/abort`, {
     method: "POST",
     headers,
@@ -1018,15 +942,11 @@ it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", 
       .map((call) => `${call.method}:${call.body.name}`),
   ).toEqual(["reactions.add:eyes"]);
 
-  // The receipt (admission's own, asserted by the round-trip and duplicate tests) is what makes
-  // Slack's retry of a stopped message a duplicate rather than a second turn.
 }, 90_000);
 
 it("posts the chief's answer to a spawned task's report in the thread that asked", async () => {
   await switchChiefOn();
 
-  // A turn that hands work to a worker, then answers; the worker's report is answered later, and
-  // that answer is what must reach the thread (the run-end relay, decided in the object).
   let open = () => {};
   const opened = new Promise<void>((resolve) => (open = resolve));
 
@@ -1095,7 +1015,7 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
   };
 
   const cases: [string, () => Promise<{ error: string } | object>][] = [
-    // A reply must address a channel and a thread as Slack writes them, and carry one message.
+                                                                                               
     [
       "channel",
       () => owner.ownerSlackReply(id, { channel: "not a channel!", threadTs: "14.1", text: "hi" }),
@@ -1106,10 +1026,9 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
       () =>
         owner.ownerSlackReply(id, { channel: "D0DM", threadTs: "14.1", text: "x".repeat(3_901) }),
     ],
-    // A reaction is main's one reaction, on a message that exists.
+                                                                   
     ["reaction", () => owner.ownerSlackWorking(id, { channel: "D0DM", ts: "nope", on: true })],
-    // A message's files are the entries a Slack event carries: bounded only by what a 1 MiB body can
-    // hold, so a count an admitted event could never reach is refused.
+
     [
       "files",
       () =>
@@ -1146,7 +1065,6 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
   for (const [name, call] of cases)
     expect(await call(), name).toEqual({ error: expect.any(String) });
 
-  // Not one of them reached Slack, and none of them wrote anything in `owner`.
   expect(urls).toEqual([]);
 }, 90_000);
 
@@ -1158,7 +1076,6 @@ it("answers 503 when the object is too old to know slackDeliver", async () => {
 
   const { id, home } = await chief();
 
-  // An object deployed before this call existed: the method is not there, so the RPC rejects.
   const older = vi.spyOn(Agent.prototype, "slackDeliver").mockImplementation(async () => {
     throw new TypeError("slackDeliver is not a function");
   });
@@ -1167,7 +1084,6 @@ it("answers 503 when the object is too old to know slackDeliver", async () => {
 
   older.mockRestore();
 
-  // Nothing was written for the event, and no turn ran: the retry is the first delivery.
   expect(await threadState(home)).toBeUndefined();
   expect(
     await runInDurableObject(
@@ -1177,7 +1093,6 @@ it("answers 503 when the object is too old to know slackDeliver", async () => {
   ).toBe(0);
   expect(bodies).toEqual([]);
 
-  // The same event after the deploy is delivered once.
   await dm("15.1", "hello");
   await chiefAnswered(id, home, "Done");
   expect(bodies.length).toBe(1);
@@ -1191,8 +1106,6 @@ it("delivers an event past the intake's bounds once, cut to the text slice and n
 
   const { id, home } = await chief();
 
-  // More than `owner`'s own slice and more files than a client uploads at once: a caller that skipped
-  // the intake's cut still cannot make the object hold more text, and every file is named.
   const answer = await env.AGENT.getByName(home).slackDeliver({
     event: {
       kind: "direct_message",
@@ -1217,19 +1130,13 @@ it("delivers an event past the intake's bounds once, cut to the text slice and n
 
   await chiefAnswered(id, home, "Cut.");
 
-  // One turn, and the text it read is exactly the slice `owner` takes: 16,384 characters, never one
-  // more.
   expect(bodies).toHaveLength(1);
   expect(bodies[0]).toContain("a".repeat(16_384));
   expect(bodies[0]).not.toContain("a".repeat(16_385));
 
-  // Every file is named, as main's intake names every file of a message: the count bound the
-  // delivery carries cannot be reached by an admitted event (1 MiB cannot hold 20,000 entries), so
-  // this message with 21 files is delivered whole.
   expect(bodies[0]).toContain("file-19.txt");
   expect(bodies[0]).toContain("file-20.txt");
 
-  // The receipt is the one the event made, so Slack's retry of the same message is the duplicate.
   expect(Object.keys((await threadState(home))?.events ?? {})).toEqual(["D0DM:16.1"]);
 }, 90_000);
 
@@ -1241,8 +1148,6 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
 
   const { id, home } = await chief();
 
-  // A first event, so everything an instance reads once (the switch, the model defaults) is read
-  // before this measurement.
   await dm("8.8", "warm up");
   await chiefAnswered(id, home, "Costed.");
 
@@ -1262,18 +1167,12 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
   await dm("9.9", "hello again");
   await chiefAnswered(id, home, "Costed.");
 
-  // Nothing of the delivery is written in `owner`: the receipt and the task are the object's. What
-  // `owner` writes is the chief's own facts push after its run, and the list version that follows it
-  // — the two writes any session in an object of its own makes for a run, Slack or not.
   // SAFETY: every `put` a Durable Object storage spy records is called with a value object.
   const written = ops.put.mock.calls.flatMap((call) => Object.keys(call[0] as object));
 
   expect(written.filter((key) => key.startsWith("slack") || key.startsWith("home:"))).toEqual([]);
   expect(ops.delete.mock.calls).toEqual([]);
 
-  // Reads, pinned: what the event itself needs is fixed, and the only reads that vary are the ones
-  // `owner` caches per instance (the account's credentials and models) or only makes when the chief's
-  // row changed (the object's facts push).
   const identity = JSON.stringify([homeKey(id), CHIEF_KEY]);
 
   // SAFETY: a storage `get` spy records either one key or the array of keys it batched.
@@ -1283,17 +1182,12 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
 
   const count = (key: string) => keys.filter((one) => one === key).length;
 
-  // Five profile reads: main's intake reads it once, and each Slack call the object makes reads it
-  // for the token (`makeSlackHost` reads it per call on main too: prepare, :eyes: on, the post,
-  // :eyes: off).
   expect(count("slack:profile")).toBe(5);
-  // One home read for the delivery, one chief-record read for `ensureChief`, and one batched
-  // `home:` + `chief:session` read per Slack call (the identity check, four of them).
+
   expect(count(homeKey(id))).toBe(1);
   expect(count(CHIEF_KEY)).toBe(1);
   expect(count(identity)).toBe(4);
-  // Everything else is the account's credentials and models, cached for the instance, and the
-  // object's own facts push. Nothing about the message's size.
+
   expect(keys.length - 11).toBeGreaterThanOrEqual(0);
   expect(keys.length - 11).toBeLessThanOrEqual(6);
 

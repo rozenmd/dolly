@@ -1,11 +1,6 @@
-/**
- * A minimal Chrome DevTools Protocol client over one browser-level WebSocket, with
- * flattened target sessions. It works with any CDP endpoint: a local Chrome, a
- * container such as chromedp/headless-shell, or Cloudflare Browser Run.
- */
+
 import * as Schema from "effect/Schema";
 
-/** A JSON value, as CDP sends and receives. */
 export type Json =
   | string
   | number
@@ -72,8 +67,7 @@ export class CdpConnection {
   }
 
   static async connect(url: string, token?: string) {
-    // Node's WebSocket (undici) takes an init object with headers, which Browser Run needs
-    // for its API token; the DOM constructor signature only admits protocols.
+
     const socket: WebSocket = Reflect.construct(WebSocket, [
       url,
       { headers: token ? { Authorization: `Bearer ${token}` } : {} },
@@ -115,7 +109,6 @@ export class CdpConnection {
   }
 }
 
-/** Commands and events scoped to one attached target. */
 export class CdpSession {
   private readonly disposers: (() => void)[] = [];
 
@@ -143,7 +136,6 @@ export class CdpSession {
   }
 }
 
-/** Resolve an http(s) DevTools address to its browser WebSocket; pass ws(s) URLs through. */
 export async function browserWebSocket(endpoint: string) {
   if (/^wss?:/.test(endpoint)) return endpoint;
   const response = await fetch(new URL("/json/version", endpoint));
@@ -154,7 +146,6 @@ export async function browserWebSocket(endpoint: string) {
     Schema.Struct({ webSocketDebuggerUrl: Schema.String }),
   )(await response.json());
 
-  // Containers report their internal address; keep the host the caller reached.
   const reported = new URL(webSocketDebuggerUrl);
   reported.host = new URL(endpoint).host;
 

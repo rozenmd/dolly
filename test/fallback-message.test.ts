@@ -8,13 +8,6 @@ import { mockFetch } from "./titles";
 import { Snapshot } from "../src/transcript";
 import { FALLBACK_ENTRY, type SessionMetadata } from "../src/model-defaults";
 
-/**
- * The path a message takes into a session whose current model can't run (Agent.messageStart): a
- * session whose fallback has come due or whose fallback can't run, a start with both models
- * unusable, and the owner's follow-up to a worker. These run through the Worker's routes and Pi's
- * harness; only the providers' HTTP answers are mocked.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 type Body = Record<string, string | boolean | number | null>;
@@ -42,13 +35,11 @@ const Note = Schema.Struct({
   text: Schema.optional(Schema.String),
 });
 
-/** The entries of one kind a session's transcript holds. */
 const entriesOf = async (id: string, kind: string) =>
   (await read(id)).entries
     .filter((entry) => entry.kind === kind)
     .map((entry) => Schema.decodeUnknownSync(Note)(entry.data));
 
-/** The session's stored model record: the fallback it is on, and when it returns. */
 const metadataOf = (id: string) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const conversation = await state.storage.get<string>(`session:${id}`);
@@ -56,7 +47,6 @@ const metadataOf = (id: string) =>
     return state.storage.get<SessionMetadata>(`session-meta:${conversation}`);
   });
 
-/** Puts a provider's credential in place, or removes it when no value is given. */
 const credentials = (provider: "openai" | "anthropic", value?: Record<string, string | number>) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     if (value === undefined) await state.storage.delete(`credential:${provider}`);
@@ -65,7 +55,6 @@ const credentials = (provider: "openai" | "anthropic", value?: Record<string, st
 
 const connectClaude = () => credentials("anthropic", { type: "api_key", key: "test-claude-key" });
 
-/** Moves a session's stored return time, as if the provider's reset time had passed. */
 const setReturnAt = (id: string, returnAt: number) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const conversation = await state.storage.get<string>(`session:${id}`);
@@ -77,7 +66,6 @@ const setReturnAt = (id: string, returnAt: number) =>
       await state.storage.put(key, { ...metadata, fallback: { ...fallback, returnAt } });
   });
 
-/** A one-line Claude answer over SSE. */
 function claudeReply(text: string) {
   const events = [
     {
@@ -110,7 +98,6 @@ function claudeReply(text: string) {
   );
 }
 
-/** What ChatGPT answers once the subscription's usage limit is reached. */
 const usageLimit = () =>
   Response.json(
     {
@@ -131,7 +118,6 @@ type CodexItem = {
   content: { type: "output_text"; text: string; annotations: never[] }[];
 };
 
-/** A one-line Codex answer over SSE. */
 function codexReply(text: string) {
   const item: CodexItem = {
     type: "message",
@@ -167,7 +153,6 @@ const send = (id: string, content = "hi") =>
 const answered = (id: string, text: string) =>
   expect.poll(async () => JSON.stringify(await read(id)), { timeout: 20_000 }).toContain(text);
 
-/** The child's state as its parent lists it, once its runs have ended. */
 const idle = (parent: string, child: string) =>
   expect
     .poll(
@@ -208,10 +193,6 @@ async function spawn(parent: string) {
   return (await response.json<{ id: string }>()).id;
 }
 
-/**
- * A session on gpt-6-sol that has moved onto its Claude fallback through ChatGPT's usage limit.
- * Its fallback's return time is still in the future.
- */
 async function fallBackToClaude() {
   await connectClaude();
   expect((await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" })).status).toBe(
@@ -260,8 +241,6 @@ it("returns to the configured model when the fallback's provider goes away befor
   const { id, hosts } = await fallBackToClaude();
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
 
-  // The return wait passes and Claude goes away: the return configures gpt-6-sol, and the message
-  // must run on that fresh model, not on the Claude model read before the return.
   await setReturnAt(id, Date.now() - 1_000);
   await credentials("anthropic");
   hosts.length = 0;
@@ -279,8 +258,6 @@ it("returns to the configured model when the fallback's provider goes away befor
 it("goes back to the configured model at once when the fallback it is on can't run", async () => {
   const { id, hosts } = await fallBackToClaude();
 
-  // The return time has not passed, but Claude is gone. The message must not be refused as if
-  // Claude were both the model it is on and its own fallback: it returns to gpt-6-sol and runs.
   await credentials("anthropic");
   hosts.length = 0;
 
@@ -312,7 +289,6 @@ it("stops on its fallback when neither it nor the configured model can run, nami
   expect(text).toContain("gpt-6-sol can't run either: Connect ChatGPT first");
   expect(text).not.toContain("Its fallback, claude-opus-5-5");
 
-  // The run says when the configured model is next tried: the return wait it just re-armed.
   const metadata = await metadataOf(id);
   expect(metadata?.fallback?.returnAt).toBeDefined();
   expect(text).toContain(new Date(metadata?.fallback?.returnAt ?? 0).toISOString());
@@ -325,8 +301,6 @@ it("doesn't claim the configured model can't run when the return failed for anot
   const { id } = await fallBackToClaude();
   await credentials("anthropic");
 
-  // The return can fail for a reason that isn't a model: here the session's transcript can't be
-  // read back. gpt-6-sol is connected and fine, so the refusal must not say it can't run.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const conversation = await state.storage.get<string>(`session:${id}`);
     const metadata = await state.storage.get<SessionMetadata>(`session-meta:${conversation}`);
@@ -355,8 +329,6 @@ it("refuses a start when the configured model and its fallback can't run, naming
     await call("/sessions", "POST", { model: "gpt-6-sol" })
   ).json<{ id: string }>();
 
-  // Neither subscription is connected any more: the session's model and its saved fallback can't
-  // run, so the message is refused with both named, not with a model presented as its own fallback.
   await credentials("openai");
 
   const hosts: string[] = [];
@@ -407,7 +379,6 @@ it("starts an owner's follow-up on the worker fallback when the worker's model c
   await idle(parent, child);
   expect(await listed(child)).toMatchObject({ model: "claude-opus-5-5" });
 
-  // Claude goes away: the same worker spawned fresh now starts on its worker fallback.
   await credentials("anthropic");
   hosts.length = 0;
 
@@ -496,10 +467,8 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
   await answered(child, "Worker done");
   await idle(parent, child);
 
-  // A child from before a worker was marked as spawned: the follow-up still reaches it, but its
-  // settings are its own, so the refusal must not send the owner to a parent's Workers menu.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    // A child's id is its conversation id; only a session's own id has an alias.
+                                                                                 
     const conversation = (await state.storage.get<string>(`session:${child}`)) ?? child;
     const key = `session-meta:${conversation}`;
     const metadata = await state.storage.get<SessionMetadata>(key);
@@ -529,8 +498,6 @@ it("serialises returns that find the same fallback, writing one entry", async ()
 
     const now = Date.now();
 
-    // The alarm's return finds the wait still running, and two callers whose fallback can't run
-    // join it: they must queue behind one another rather than both start a run when it ends.
     return await Promise.all([
       agent["returnFromFallback"](conversation, now),
       agent["returnFromFallback"](conversation, now, "its provider is gone"),
@@ -548,7 +515,7 @@ it("serialises returns that find the same fallback, writing one entry", async ()
 }, 40_000);
 
 it("never names a model as its own fallback", async () => {
-  // The owner saves the same model as both the default and its fallback, then ChatGPT goes away.
+                                                                                                 
   expect(
     (
       await call("/settings/model", "PUT", {

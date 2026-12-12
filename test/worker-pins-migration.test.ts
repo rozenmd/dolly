@@ -7,13 +7,6 @@ import { resetStorage } from "./storage";
 import { mockFetch } from "./titles";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 
-/**
- * #276 copied a spawned worker's resolved worker settings onto the child, where the owner could
- * not see or change them (the Workers control is only on orchestrators and the chief). The
- * migration clears those pins from spawned children only, so their next children follow the
- * worker's own current settings again.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 const Pins = {
@@ -44,7 +37,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     });
   });
-  // Ends each run without an answer: these tests look at how sessions start, not what they say.
+                                                                                                
   mockFetch(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
   );
@@ -85,10 +78,6 @@ async function spawn(parent: string, content: string) {
   return (await response.json<{ id: string }>()).id;
 }
 
-/**
- * A session's conversation, by the ID the API uses: an owner-created session has a UUID alias,
- * while a spawned child's ID is its conversation ID.
- */
 async function conversationOf(state: DurableObjectState, id: string) {
   const conversation = await state.storage.get<ConversationId>(`session:${id}`);
 
@@ -99,14 +88,12 @@ async function conversationOf(state: DurableObjectState, id: string) {
   return Number(id) as ConversationId;
 }
 
-/** A session's stored metadata, by the ID the API uses. */
 function metadataOf(id: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
     state.storage.get<SessionMetadata>(sessionMetadataKey(await conversationOf(state, id))),
   );
 }
 
-/** Add worker settings to a session's metadata, as #276's recordChildStart wrote them. */
 function pin(id: string, pins: SessionMetadata) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const key = sessionMetadataKey(await conversationOf(state, id));
@@ -116,7 +103,6 @@ function pin(id: string, pins: SessionMetadata) {
   });
 }
 
-/** Forget the migration marker, evict the object and let the next request run initialize again. */
 async function migrate() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("migration:worker-pins");
@@ -175,14 +161,12 @@ it("clears the worker settings pinned on spawned children, keeping the owner's o
   expect(cleared).not.toHaveProperty("workerSpeed");
   expect(cleared).not.toHaveProperty("workerAutoFallback");
 
-  // A top-level session and an orchestrator keep what the owner chose for their workers.
   expect(await metadataOf(top)).toMatchObject(Own);
   expect(await metadataOf(orchestrator)).toMatchObject(Own);
   expect(await listed(top)).toMatchObject({ workerModel: "gpt-6.2-sol" });
   expect(await listed(orchestrator)).toMatchObject({ workerModel: "gpt-6.2-sol" });
   expect(await listed(child)).not.toHaveProperty("workerModel");
 
-  // A second pass over the same sessions changes nothing and leaves the owner's choices alone.
   await migrate();
 
   expect(
@@ -201,7 +185,6 @@ it("lets a migrated worker's next child follow the worker's own current model, e
 
   await pin(worker, Pins);
 
-  // With the pins still there, they decide what the worker's child starts with.
   const before = await spawn(worker, "Before the migration");
 
   expect(await listed(before)).toMatchObject({
@@ -213,7 +196,6 @@ it("lets a migrated worker's next child follow the worker's own current model, e
 
   await migrate();
 
-  // Only the pins went: the worker's own model, effort, speed and auto-fallback are still there.
   expect(await metadataOf(worker)).not.toHaveProperty("workerModel");
   expect(await listed(worker)).toMatchObject({
     model: "gpt-6.2-sol",

@@ -110,8 +110,7 @@ it("discards all trailing deltas around a structural change", async () => {
 });
 
 it("publishes and clears a live activity over the socket, then drops the settled watch", async () => {
-  // Hold the provider request open, without streaming anything; the test drives the real live
-  // document while its real foreground task remains running. No upstream request is made.
+
   const release = Promise.withResolvers<void>();
 
   const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
@@ -175,8 +174,7 @@ it("publishes and clears a live activity over the socket, then drops the settled
     await expect
       .poll(changes, { timeout: 5000 })
       .toContainEqual({ id, activity: "Editing a file" });
-    // Hold only the check timer across two real document edits. A pin's full row publishes the
-    // intermediate step. Returning to the original one must correct that row, not be deduplicated.
+
     let resumeChecks = () => {};
 
     await runInDurableObject(owner, async (agent) => {
@@ -205,8 +203,7 @@ it("publishes and clears a live activity over the socket, then drops the settled
         { timeout: 5000 },
       )
       .toBe(2);
-    // A read error is not a clear. Wait for the injected failure to be consumed before
-    // making the next change, then check there was exactly one successful removal.
+
     let failed = false;
     await runInDurableObject(owner, async (agent) => {
       vi.spyOn(agent["harness"], "snapshot").mockImplementationOnce(async () => {

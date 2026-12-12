@@ -1,4 +1,4 @@
-// Also runnable directly: import this string and pass it to sh with SETUP pointing at setup.py.
+                                                                                                
 export const pnpmFallbackFixture = `set -eu
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT

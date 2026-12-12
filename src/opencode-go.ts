@@ -32,28 +32,12 @@ import {
 
 export const OPENCODE_GO = "opencode-go";
 
-/** The catalog id Go knows a Dolly model id by: `opencode-go/glm-5.3` → `glm-5.3`. */
 export const wireModelId = (id: string) =>
   id.startsWith(OPENCODE_GO_PREFIX) ? id.slice(OPENCODE_GO_PREFIX.length) : id;
 
-/**
- * Every Go model Dolly can run (opencode-go-catalog.ts), with Dolly's prefixed ids, from Pi's
- * `opencode-go` catalog. Each keeps its catalog API, base URL (under opencode.ai/inference/go),
- * inputs and costs: Pi turns images into a placeholder for a text-only model, and attached PDFs
- * go out as files only on the Anthropic Messages and Responses APIs (documents.ts), so models
- * on Chat Completions see only the PDF's one-line reference. Which of them a session may use is
- * the account's list (`goModelList`), checked before a model is chosen or run.
- */
 export const opencodeGoModels = (): Model<Api>[] =>
   [...GO_CATALOG].map(([id, model]) => ({ ...model, id: `${OPENCODE_GO_PREFIX}${id}` }));
 
-/**
- * Every Go request names Dolly in its User-Agent and Go attribution header, and sends the bare
- * catalog id: Dolly's ids are prefixed, Go's aren't. The prefix is swapped in the request body
- * after every other payload hook ran, so the transcript and usage keep Dolly's id. Pi's own
- * wrapper (opencode-headers.js) adds `x-opencode-session` from the conversation's stable
- * provider session id.
- */
 function forGo<TApi extends Api, TOptions extends StreamOptions>(
   fn: StreamFunction<TApi, TOptions>,
 ): StreamFunction<TApi, TOptions> {
@@ -84,12 +68,6 @@ function forGo<TApi extends Api, TOptions extends StreamOptions>(
 
 type GoStream = StreamFunction<Api, SimpleStreamOptions>;
 
-/**
- * The OpenCode Go provider, authenticated by the Console API key saved in Settings
- * (`credential:opencode-go`) rather than `OPENCODE_API_KEY`. Like Pi's own `opencodeGoProvider`,
- * each API is wrapped by Pi's `withOpenCodeSessionHeader`; Gemini's isn't loaded (see
- * opencode-go-catalog.ts).
- */
 export function opencodeGoProvider(
   onHeaders?: (headers: Record<string, string>) => void,
   wrapStream: (fn: GoStream) => GoStream = (fn) => fn,
@@ -131,7 +109,6 @@ export function opencodeGoProvider(
   });
 }
 
-/** What the probe's request got back: enough to tell an edge block from a model answer. */
 type ProbeObservation = { value: { status: number; contentType: string } | null };
 
 export const OpenCodeGoSetup = Schema.Struct({
@@ -140,14 +117,8 @@ export const OpenCodeGoSetup = Schema.Struct({
 
 export const OpenCodeGoProbe = Schema.Struct({ model: Schema.optional(OpenCodeGoModel) });
 
-/** Where the account's model list is kept, beside the key it was read with. */
 export const OPENCODE_GO_MODELS_KEY = "opencode-go:models";
 
-/**
- * The account's last model list: Go's ids from the last read that worked (`ids`, `fetchedAt`),
- * and the last read's failure if the read after it failed (`error`, `failedAt`). Absent `ids`
- * means no read has worked for the key saved now.
- */
 export const StoredGoModels = Schema.Struct({
   ids: Schema.optional(Schema.Array(Schema.String)),
   fetchedAt: Schema.optional(Schema.Number),
@@ -157,18 +128,10 @@ export const StoredGoModels = Schema.Struct({
 
 export type StoredGoModels = typeof StoredGoModels.Type;
 
-/** A list older than this is read again in the background when it's next used. */
 export const GO_MODELS_STALE_MS = 24 * 60 * 60 * 1000;
 
-/** Without a list, a failed read is retried this long after it failed. */
 export const GO_MODELS_RETRY_MS = 60 * 60 * 1000;
 
-/**
- * The Go models a session may use, as Dolly's prefixed ids. With a list the account's ids that
- * Dolly can run (Pi's catalog, opencode-go-catalog.ts) in Go's order; an id Pi doesn't know is
- * hidden, since its API, inputs and limits would be a guess. Without one (never read, or every
- * id unknown), DeepSeek only.
- */
 export function goModelList(stored: StoredGoModels | undefined) {
   const live = (stored?.ids ?? [])
     .filter((id) => GO_CATALOG.has(id))
@@ -185,7 +148,6 @@ export function goModelList(stored: StoredGoModels | undefined) {
   };
 }
 
-/** Whether the stored list should be read again: stale, or never read and the retry is due. */
 export const goModelsDue = (stored: StoredGoModels | undefined, now = Date.now()) =>
   stored?.fetchedAt === undefined
     ? now - (stored?.failedAt ?? 0) >= GO_MODELS_RETRY_MS
@@ -196,19 +158,13 @@ export const readGoModels = (storage: DurableObjectStorage) =>
     Effect.map((value) => Option.getOrUndefined(Schema.decodeUnknownOption(StoredGoModels)(value))),
   );
 
-/** The account's Go models (`goModelList`) as stored now, without reading Go. */
 export const opencodeGoAllowed = (storage: DurableObjectStorage) =>
   readGoModels(storage).pipe(Effect.map(goModelList));
 
-/** GET /inference/go/v1/models: the OpenAI list shape, `{ data: [{ id }] }`. */
 const GoModelsResponse = Schema.Struct({
   data: Schema.Array(Schema.Struct({ id: Schema.String })),
 });
 
-/**
- * Read the models `key`'s Go workspace may use (opencode.ai/docs/console/api/models: "with
- * [a key], the models its workspace can use"). Free: not an inference request.
- */
 export async function fetchOpenCodeGoModels(key: string, signal?: AbortSignal) {
   const response = await fetch(`${OPENCODE_GO_BASE_URL}/v1/models`, {
     headers: { authorization: `Bearer ${key}`, "user-agent": OPENCODE_GO_USER_AGENT },
@@ -228,11 +184,6 @@ export async function fetchOpenCodeGoModels(key: string, signal?: AbortSignal) {
   return [...new Set(body.value.data.map((model) => model.id))];
 }
 
-/**
- * Read the account's model list with the saved key and store it. A failed read keeps the last
- * list that worked and records why; a read that finishes after the key changed is dropped, so
- * one account's list never lands on another's key.
- */
 export const refreshOpenCodeGoModels = (credentials: Credentials) =>
   Effect.gen(function* () {
     const credential = Option.getOrUndefined(yield* credentials.get(OPENCODE_GO));
@@ -274,12 +225,6 @@ export const refreshOpenCodeGoModels = (credentials: Credentials) =>
     );
   });
 
-/**
- * What Settings and the model pickers read: whether a key is saved and, if so, the Go models it
- * may use with what Dolly knows about each (model-capabilities.ts `GoModelInfo`), whether that
- * list is the account's (`live`) or DeepSeek alone (`fallback`), when it was read, the last
- * read's error, and ids the account allows that Dolly hides because Pi doesn't know them.
- */
 export const opencodeGoStatus = (credentials: Credentials) =>
   Effect.gen(function* () {
     const connected = Option.isSome(yield* credentials.get(OPENCODE_GO));
@@ -299,11 +244,6 @@ export const opencodeGoStatus = (credentials: Credentials) =>
     };
   });
 
-/**
- * Save a Console API key once Go accepts it. The check reads Go's usage meters, which costs no
- * inference: 401 means the key is wrong, 403 that Go doesn't cover it (no active subscription).
- * The meters it returns become the first usage report.
- */
 export const saveOpenCodeGo = (
   credentials: Credentials,
   input: typeof OpenCodeGoSetup.Type,
@@ -318,7 +258,7 @@ export const saveOpenCodeGo = (
     const checked = yield* Effect.tryPromise({
       try: (signal) =>
         fetchOpenCodeGoUsage(key, AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
-      // Keep Go's status: it says whether the key or the subscription is the problem.
+                                                                                      
       catch: (cause) =>
         cause instanceof OpenCodeGoUsageError
           ? cause
@@ -346,8 +286,6 @@ export const saveOpenCodeGo = (
 
     if ("error" in checked) return checked;
 
-    // A new key may belong to another workspace: its list replaces the old key's, and
-    // until it is read Dolly offers DeepSeek only.
     yield* credentials.locked(
       credentials
         .put(OPENCODE_GO, { type: "api_key", key })
@@ -360,8 +298,6 @@ export const saveOpenCodeGo = (
         ),
     );
 
-    // The key's first usage report is written before the model list's network wait, so a key
-    // saved meanwhile in another tab can't have its meters overwritten by this one's.
     if (checked.windows.length > 0)
       yield* Effect.promise(() =>
         onUsage({
@@ -377,7 +313,6 @@ export const saveOpenCodeGo = (
     return { connected: true, ...(models?.error && { modelsError: models.error }) };
   });
 
-/** Explicit, bounded, real inference probe, by default on the account's cheapest Go model. No retries or tools. */
 export const testOpenCodeGo = (credentials: Credentials, input: typeof OpenCodeGoProbe.Type) =>
   Effect.gen(function* () {
     const credential = Option.getOrUndefined(yield* credentials.get(OPENCODE_GO));

@@ -55,14 +55,11 @@ const sessions: SavedSession[] = [
   }),
 ];
 
-/** What the server has saved; undefined until a test sets it. */
 let saved: Partial<Preferences> = {};
 const writes: unknown[] = [];
 
-// Sessions a test adds to the list.
 let extra: SavedSession[] = [];
 
-// How long the next save takes to reach the server, to model a slow request.
 let nextWriteDelay = 0;
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -134,7 +131,6 @@ test("lists the chief's workspaces in their own section above Recent", async ({ 
   await expect(chiefList(page)).toContainText("Fix the sidebar grouping");
   await expect(chiefList(page)).toContainText("Triage open papercuts");
 
-  // The owner's own sessions stay in Recent, and pinned ones in Pinned, whoever started them.
   await expect(ownList(page).locator(".workspace-row")).toHaveCount(2);
   await expect(ownList(page)).toContainText("Redesign onboarding flow");
   await expect(ownList(page)).not.toContainText("Fix the sidebar grouping");
@@ -164,18 +160,16 @@ test("closing the section saves it for the owner, and a fresh browser opens it c
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
   await expect(chiefList(page)).toHaveCount(0);
   await expect.poll(() => writes).toEqual([{ chiefWorkspacesOpen: false }]);
-  // A running workspace in the closed section still shows on its heading.
+                                                                          
   await expect(toggle(page).getByLabel("Agent working")).toBeVisible();
   await expect(ownList(page)).toContainText("Redesign onboarding flow");
 
-  // Another browser has nothing remembered: the server's preference still closes it.
   await page.evaluate(() => localStorage.clear());
   await page.reload();
   await expect(ownList(page)).toContainText("Redesign onboarding flow");
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
   await expect(chiefList(page)).toHaveCount(0);
 
-  // A search looks inside the closed section without opening it for good.
   await page.getByRole("button", { name: "Search workspaces", exact: true }).click();
   await page.getByRole("searchbox", { name: "Search workspaces" }).fill("papercuts");
   await expect(chiefList(page).locator(".workspace-row")).toHaveCount(1);
@@ -195,7 +189,6 @@ test("saves toggles in click order even when a save is slow", async ({ page }) =
   await page.goto("/workspace/human-1/session/human-1");
   await expect(chiefList(page)).toBeVisible();
 
-  // The close is slow to arrive; the reopen right after it must still be what the server keeps.
   nextWriteDelay = 1_500;
   await toggle(page).click();
   await toggle(page).click();
@@ -207,7 +200,7 @@ test("saves toggles in click order even when a save is slow", async ({ page }) =
 });
 
 test("a closed section's workspaces are not offered by Show older", async ({ page }) => {
-  // Only the chief's workspaces have older ones.
+                                                 
   extra = Array.from({ length: 6 }, (_, index) =>
     session({
       id: `old-${index}`,
@@ -222,12 +215,10 @@ test("a closed section's workspaces are not offered by Show older", async ({ pag
   await page.goto("/workspace/human-1/session/human-1");
   await expect(ownList(page)).toContainText("Redesign onboarding flow");
 
-  // Closed, it counts every one of its workspaces and leaves nothing for Show older.
   const heading = page.getByRole("button", { name: /^From Dolly 9/ });
   await expect(heading).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByRole("button", { name: /^Show older/ })).toHaveCount(0);
 
-  // Open, the old ones wait behind Show older as in Recent.
   await heading.click();
   await expect(chiefList(page).locator(".workspace-row")).toHaveCount(5);
   await page.getByRole("button", { name: "Show older (4)", exact: true }).click();

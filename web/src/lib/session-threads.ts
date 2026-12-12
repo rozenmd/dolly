@@ -1,7 +1,3 @@
-/**
- * A session's threads: the sessions it spawned, and theirs in turn. They belong to
- * their root's workspace (lib/workspaces.ts).
- */
 
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -12,7 +8,7 @@ type Related = {
   sidebarParentId?: string;
   kept?: boolean;
   automation?: "review";
-  /** The chief of staff: the sessions it spawns are workspaces of their own (lib/workspaces.ts). */
+                                                                                                    
   chief?: boolean;
 };
 
@@ -22,7 +18,6 @@ type Thread = Related & {
   pullRequest?: { number: number; state?: "open" | "draft" | "merged" | "closed" };
 };
 
-/** Where a thread stands, in the order the panel lists them. */
 export type ThreadState = "ready" | "working" | "idle" | "shipped";
 
 export const THREAD_STATE_ORDER: readonly ThreadState[] = ["ready", "working", "idle", "shipped"];
@@ -34,11 +29,6 @@ export const THREAD_STATE_LABEL: Record<ThreadState, string> = {
   shipped: "Shipped",
 };
 
-/**
- * The sessions the sidebar lists. Spawned sessions are not workspace tabs unless the owner kept
- * one, or the chief of staff spawned it: that one starts a workspace of its own. The others are
- * reached from their parent instead.
- */
 export function sidebarSessions<T extends Related>(sessions: readonly T[]): T[] {
   const chiefs = new Set(sessions.flatMap((session) => (session.chief ? [session.id] : [])));
 
@@ -49,20 +39,10 @@ export function sidebarSessions<T extends Related>(sessions: readonly T[]): T[] 
   );
 }
 
-/**
- * Sessions an automation started, such as automatic pull request reviews, stay out of the
- * sidebar, after OpenSession: they are opened from their GitHub links or by URL instead. The
- * open one keeps its row while it is open, and a workspace keeps its row once writable work is
- * started in it.
- */
 export function automated(session: Pick<Related, "automation">) {
   return session.automation !== undefined;
 }
 
-/**
- * The highest known ancestor of `id`, following parent edges; `id` itself for a root. A session
- * the chief of staff spawned is a root, like its workspace (lib/workspaces.ts).
- */
 export function rootSession(sessions: readonly Related[], id: string) {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const seen = new Set([id]);
@@ -83,7 +63,6 @@ export function rootSession(sessions: readonly Related[], id: string) {
   return root?.id ?? id;
 }
 
-/** The sessions `rootId` started, and theirs in turn, newest first. */
 export function sessionThreads<T extends Thread>(sessions: readonly T[], rootId: string): T[] {
   const inside = new Set([rootId]);
   const out: T[] = [];
@@ -115,7 +94,6 @@ export function threadState(session: Thread): ThreadState {
   return "idle";
 }
 
-/** One short line saying where a thread is, from what the session list carries. */
 export function threadStatusLine(session: Thread): string {
   const pull = session.pullRequest;
   const pr = pull ? `#${pull.number}` : "PR";
@@ -136,7 +114,6 @@ export function threadStatusLine(session: Thread): string {
   }
 }
 
-/** Threads by state in panel order; empty groups left out. */
 export function groupThreads<T extends Thread>(threads: readonly T[]) {
   return THREAD_STATE_ORDER.flatMap((state) => {
     const inState = threads.filter((thread) => threadState(thread) === state);
@@ -149,10 +126,6 @@ const Spawned = Schema.fromJsonString(Schema.Struct({ id: Schema.String }));
 
 const SPAWNED = /^Spawned task `([^`]+)`/;
 
-/**
- * The child a finished spawn_task call started, read from its result: "Spawned task `<id>` — …",
- * or the JSON `{id}` that sessions recorded before.
- */
 export function spawnedThreadId(name: string, status: string, output: string): string | null {
   if (name !== "spawn_task" || status !== "done") return null;
 
@@ -163,7 +136,6 @@ export function spawnedThreadId(name: string, status: string, output: string): s
   );
 }
 
-/** The first sentence of a thread's latest reply, as plain text, for the line under its title. */
 export function replyGist(markdown: string, max = 96): string {
   const text = markdown
     .replace(/```[\s\S]*?```/g, " ")

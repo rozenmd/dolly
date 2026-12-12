@@ -12,12 +12,11 @@ let full = process.env.GITHUB_EVENT_NAME !== "pull_request";
 if (!full) {
   try {
     mergeBase = git("merge-base", base, "HEAD").trim();
-    // Include both sides of renames, and deleted inputs. Never infer from HEAD alone.
+                                                                                      
     changes = git("diff", "--name-only", "--no-renames", "-z", mergeBase, "HEAD")
       .split("\0")
       .filter(Boolean);
-    // Only these source/test inputs have an understood dependency boundary.
-    // Configs, lockfiles, generated clients, scripts, assets and unknown paths run everything.
+
     full = changes.some(
       (path) =>
         !/^(src\/.*\.ts|web\/src\/.*\.(ts|tsx)|test\/(?:container\/|worker\/)?[^/]+\.test\.ts|web\/e2e\/.*\.ts)$/.test(
@@ -47,8 +46,6 @@ function add(suite, count, needed, mode = "full") {
     include.push({ suite, shard: `${shard}/${count}`, mode: full ? "full" : mode });
 }
 
-// Worker/DO entrypoints and built browser bundles are not ordinary test imports.
-// Backend source changes therefore run ALL backend/container and bundled tests.
 add("root", 2, backend || touches("test/"), backend ? "full" : "changed");
 
 add("web", 1, backend || touches("web/src/"), "changed");
@@ -59,7 +56,6 @@ add("sandbox", 2, backend || touches("test/container/"));
 
 add("build", 1, backend || touches("web/src/"));
 
-// The Claude Code bridge is its own npm package, run in its own container.
 add("claude-bridge", 1, touches("claude-bridge/"));
 
 const plan = { matrix: { include }, base: mergeBase, full };

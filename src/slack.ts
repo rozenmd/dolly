@@ -15,10 +15,6 @@ import {
 const BotToken = Schema.String.check(Schema.isPattern(/^xoxb-[A-Za-z0-9-]{10,250}$/));
 const SigningSecret = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32,64}$/));
 
-/**
- * A teammate who may start sessions from Slack, by Slack member ID (the only thing a Slack
- * event proves about its sender), with the GitHub login the work is attributed to.
- */
 export const SlackMember = Schema.Struct({
   slackId: SlackId,
   github: Schema.NullOr(Login),
@@ -29,16 +25,14 @@ export type SlackMember = typeof SlackMember.Type;
 const MAX_SLACK_MEMBERS = 200;
 const SlackMembers = Schema.Array(SlackMember).check(Schema.isMaxLength(MAX_SLACK_MEMBERS));
 
-/** What the setup form sends. Omitted secrets keep their saved values; "" clears optional fields. */
 export const SlackSetup = Schema.Struct({
   enabled: Schema.Boolean,
   botToken: Schema.optional(BotToken),
   signingSecret: Schema.optional(SigningSecret),
-  /** No longer read (Slack messages go to the chief of staff); kept when omitted. */
+                                                                                     
   defaultRepository: Schema.optional(Schema.Union([Repository, Schema.Literal("")])),
 });
 
-/** The whole teammate list, saved on its own so editing one person never touches the credentials. */
 export const SlackMembersUpdate = Schema.Struct({ members: SlackMembers });
 
 export type SlackSetup = typeof SlackSetup.Type;
@@ -47,11 +41,11 @@ export const SlackProfile = Schema.Struct({
   enabled: Schema.Boolean,
   botToken: BotToken,
   signingSecret: SigningSecret,
-  /** Who may message the chief of staff from Slack (SLACK_SENDER_RULE decides what empty means). */
+                                                                                                    
   members: Schema.optional(SlackMembers),
-  /** Profiles saved before `members` held a single allowed sender. */
+                                                                      
   allowedUserId: Schema.optional(Schema.NullOr(SlackId)),
-  /** Where the per-thread Slack sessions of older versions checked out; no longer read. */
+                                                                                           
   defaultRepository: Schema.NullOr(Repository),
   teamId: Schema.String,
   teamName: Schema.String,
@@ -60,7 +54,6 @@ export const SlackProfile = Schema.Struct({
 
 export type SlackProfile = typeof SlackProfile.Type;
 
-/** The saved teammates, reading a single legacy allowed sender as a member without a login. */
 export function slackMembers(profile: SlackProfile): readonly SlackMember[] {
   if (profile.members) return profile.members;
 
@@ -80,7 +73,6 @@ export const readSlackProfile = (storage: DurableObjectStorage) =>
     ),
   );
 
-/** Call a Slack Web API method with the bot token. Slack reports failures as `ok: false` with HTTP 200. */
 export const slackApi = Effect.fn("Slack.api")(function* (
   token: string,
   method: string,
@@ -133,7 +125,6 @@ export const configureSlack = Effect.fn("Slack.configure")(function* (
   if (!botToken || !signingSecret)
     return { error: "Paste the bot token (xoxb-…) and signing secret from your Slack app." };
 
-  // auth.test proves the token works and names the workspace whose members are not external.
   const identity = yield* slackApi(botToken, "auth.test", {}).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(AuthTest)),
     Effect.map((value) => ({ ok: true as const, value })),
@@ -146,7 +137,7 @@ export const configureSlack = Effect.fn("Slack.configure")(function* (
     enabled: input.enabled,
     botToken,
     signingSecret,
-    // Reconnecting keeps the teammates; they are edited separately.
+                                                                    
     members: saved ? slackMembers(saved) : [],
     defaultRepository:
       input.defaultRepository === undefined
@@ -162,7 +153,6 @@ export const configureSlack = Effect.fn("Slack.configure")(function* (
   return { configured: true };
 });
 
-/** Replace the teammate list. One entry per Slack member ID and per GitHub login; the last wins. */
 export const saveSlackMembers = Effect.fn("Slack.saveMembers")(function* (
   storage: DurableObjectStorage,
   members: readonly SlackMember[],
@@ -188,7 +178,6 @@ export const saveSlackMembers = Effect.fn("Slack.saveMembers")(function* (
   return { members: unique };
 });
 
-/** The web app's origin, recorded from signed-in requests so Slack replies can link to sessions. */
 const PUBLIC_BASE_URL_KEY = "slack:public-base-url";
 
 export const rememberPublicBaseUrl = Effect.fn("Slack.rememberPublicBaseUrl")(function* (
@@ -214,7 +203,6 @@ const isRepeatedReaction = Schema.is(
   Schema.Struct({ error: Schema.Literals(["already_reacted", "no_reaction"]) }),
 );
 
-/** Add or remove a reaction. Repeats are not failures, so retries stay idempotent. */
 export const setSlackReaction = Effect.fn("Slack.reaction")(function* (
   token: string,
   channel: string,
@@ -238,7 +226,6 @@ export const removeSlack = (storage: DurableObjectStorage) =>
     Effect.as({ configured: false }),
   );
 
-/** Public status: never the token or signing secret. */
 export const slackStatus = Effect.fn("Slack.status")(function* (
   storage: DurableObjectStorage,
   urls: { ingress: string; publicBaseUrl: string },
@@ -261,7 +248,7 @@ export const slackStatus = Effect.fn("Slack.status")(function* (
     eventsUrl: webhookBaseUrl ? `${webhookBaseUrl}/slack/events` : null,
     actionsUrl: webhookBaseUrl ? `${webhookBaseUrl}/slack/actions` : null,
     createAppUrl: manifestOptions ? slackCreateAppUrl(manifestOptions) : null,
-    /** Pretty JSON for Slack's "From a manifest" box, when the pre-filled link is not used. */
+                                                                                               
     manifest: manifestOptions ? JSON.stringify(buildSlackManifest(manifestOptions), null, 2) : null,
     scopes: SLACK_SCOPE_GROUPS,
     events: SLACK_BOT_EVENTS,
@@ -280,7 +267,6 @@ const UserInfo = Schema.Struct({
   }),
 });
 
-/** A sender's Slack name, for reading only: authorization never depends on it. */
 export const slackUserName = Effect.fn("Slack.userName")(function* (token: string, user: string) {
   const info = yield* slackApi(token, "users.info", { user }).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(UserInfo)),
@@ -292,11 +278,9 @@ export const slackUserName = Effect.fn("Slack.userName")(function* (token: strin
     info.user.real_name?.trim() ||
     "";
 
-  // Names are user-controlled; keep them to one short line in the prompt.
   return name.replace(/\s+/g, " ").slice(0, 80) || null;
 });
 
-/** Post one message in a thread. Callers split long text first (slack-events.ts splitSlackMessage). */
 export const postSlackReply = Effect.fn("Slack.reply")(function* (
   token: string,
   channel: string,
@@ -311,7 +295,6 @@ export const postSlackReply = Effect.fn("Slack.reply")(function* (
   });
 });
 
-/** Image attachments are read with the bot token: at most six, skipping any over 4 MiB. */
 export const MAX_SLACK_IMAGES = 6;
 export const MAX_SLACK_IMAGE_BYTES = 4 * 1024 * 1024;
 

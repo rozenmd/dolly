@@ -1,32 +1,18 @@
-/**
- * Code mode for MCP servers, after opencode's (packages/core/src/codemode): instead of one model
- * tool per MCP tool, or a tool that dumps every schema, the model writes a short JavaScript program
- * for the `mcp` tool. The program calls `tools.<server>.<tool>(args)`, finds tools the prompt's
- * catalog left out with `search()`, and returns only what the model needs.
- *
- * Programs run in @opencode/codemode's interpreter (psychoscript), inside this Worker: no network,
- * files, timers or credentials of their own. Every tool call comes back to the host, which sends
- * it over the server's MCP session with the stored grant, so credentials never enter the program
- * or a sandbox.
- */
+
 import { CodeMode, Extension, Namespace, Tool, toolError } from "@opencode/codemode";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { CallToolResult } from "./mcp-client";
 
-/** One tool as cached from tools/list, already compacted. */
 export type CatalogTool = { name: string; description?: string; inputSchema?: JsonObject };
 
 export type JsonObject = { readonly [key: string]: Schema.Json };
 
-/** What a program may do in one `mcp` call. */
 export const CODE_LIMITS = { timeoutMs: 120_000, maxToolCalls: 40, maxOutputBytes: 40_000 };
 
-/** Characters of tool names listed in the system prompt; search() returns the rest. */
 const CATALOG_BUDGET = 4_000;
 
-/** Characters of text and base64 images one result may hand back. */
 const MAX_RESULT_TEXT = 50_000;
 
 const MAX_IMAGE_CHARS = 2 * 1024 * 1024;
@@ -35,25 +21,20 @@ const MAX_ERROR_TEXT = 4_000;
 
 const JsonRecord = Schema.Record(Schema.String, Schema.Json);
 
-/** A JSON object, or none: MCP schemas and arguments must be objects. */
 export const decodeJsonObject = Schema.decodeUnknownOption(JsonRecord);
 
 const isString = Schema.is(Schema.String);
 
-/** callTool's arguments: server, exact MCP tool name and optional arguments object. */
 const decodeCallToolArgs = Schema.decodeUnknownOption(
   Schema.Tuple([Schema.String, Schema.String, Schema.optionalKey(JsonRecord)]),
 );
 
-/** Tool names the prompt may show: host-checked shape, no prose a server could steer with. */
 const SAFE_TOOL_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
-/** Images a run's tool results produced, attached to the `mcp` result within one budget. */
 export class ImageSink {
   readonly images: { type: "image"; data: string; mimeType: string }[] = [];
   private chars = 0;
 
-  /** Keep an image if it fits, and say what the program sees in its place. */
   add(data: string, mimeType: string) {
     this.chars += data.length;
 
@@ -65,7 +46,6 @@ export class ImageSink {
   }
 }
 
-/** Text a program would otherwise get as a string, parsed when it is JSON. */
 function parsedText(text: string): Schema.Json {
   try {
     return Schema.decodeUnknownSync(Schema.Json)(JSON.parse(text));
@@ -74,7 +54,6 @@ function parsedText(text: string): Schema.Json {
   }
 }
 
-/** A tools/call result as the value a program receives. Errors become a thrown ToolError. */
 export function scriptValue(result: typeof CallToolResult.Type, images: ImageSink): Schema.Json {
   const parts: string[] = [];
 
@@ -105,20 +84,12 @@ export function scriptValue(result: typeof CallToolResult.Type, images: ImageSin
   return parts.length === 1 ? parsedText(text) : text;
 }
 
-/** Calls one MCP tool on one server with JSON arguments. */
 export type CallTool = (
   server: string,
   tool: string,
   args: JsonObject,
 ) => Promise<typeof CallToolResult.Type>;
 
-/**
- * The key each tool is reachable under: always its exact MCP name, so a path means the same tool
- * in every catalog snapshot. Dots nest (`get.item` is `tools.<server>.get.item`). A name gets no
- * path when it can't nest cleanly (an empty segment) or when a shorter tool name is one of its
- * prefixes (`get` and `get.item`); `callTool` reaches it by exact name. A path can disappear
- * after a refresh, but never dispatches a different tool.
- */
 export function toolKeys(tools: CatalogTool[]) {
   const names = new Set(tools.map((tool) => tool.name));
   const keys = new Map<string, string>();
@@ -138,7 +109,6 @@ export function toolKeys(tools: CatalogTool[]) {
   return keys;
 }
 
-/** The code mode tools for these servers: one namespace each, one tool per MCP tool. */
 export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, images: ImageSink) {
   const namespaces = new Map<string, Namespace.Namespace>();
 
@@ -155,7 +125,7 @@ export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, i
         Tool.make({
           description: tool.description ?? "",
           input: tool.inputSchema ?? { type: "object" },
-          // Results are whatever the server returns; an empty schema keeps them.
+                                                                                 
           output: {},
           execute: (input) => dispatch(call, images, server, name, decodeJsonObject(input ?? {})),
         }),
@@ -168,7 +138,6 @@ export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, i
   return Object.fromEntries(namespaces);
 }
 
-/** One tool call from a program: arguments checked, result mapped, failures as ToolError. */
 function dispatch(
   call: CallTool,
   images: ImageSink,
@@ -189,11 +158,6 @@ function dispatch(
   });
 }
 
-/**
- * Run one program over these servers' tools. `callTool(server, name, args)` also reaches a tool
- * by its exact MCP name: one the cached catalog cut off, a dotted name without a key, or any tool
- * of a configured server whose listing failed. It shares the program's call budget.
- */
 export async function runCode(
   code: string,
   servers: Map<string, CatalogTool[]>,
@@ -203,8 +167,6 @@ export async function runCode(
   const images = new ImageSink();
   let calls = 0;
 
-  // One budget for every call that reaches a server, through tools.* or callTool alike.
-  // (search() runs locally; code mode's own maxToolCalls also bounds it with tools.*.)
   const counted: CallTool = (server, tool, args) => {
     calls += 1;
 
@@ -219,7 +181,7 @@ export async function runCode(
   const exact = Extension.make({
     name: "mcp",
     globals: {
-      // Arguments cross as plain-data copies (see @opencode/codemode Extension.make).
+                                                                                      
       callTool: Extension.async((...raw: readonly Schema.Json[]) => {
         const parsed = decodeCallToolArgs(raw);
 
@@ -243,7 +205,6 @@ export async function runCode(
   return { result: await Effect.runPromise(runtime.execute(code)), images };
 }
 
-/** A finished run as the `mcp` tool's output. */
 export function resultOutput(
   result: CodeMode.Result,
   images: ImageSink,
@@ -264,14 +225,11 @@ export function resultOutput(
 
   if (result.logs?.length) sections.push(`Logs:\n${result.logs.join("\n")}`);
 
-  // A failed program may already have changed data: say exactly which calls went out.
   if (!result.ok && sent.length)
     sections.push(
       `Tool calls already made, which may have changed data (check before retrying): ${sent.join(", ")}`,
     );
 
-  // Always, not just on failure: an empty search() on a server that failed to list must not
-  // read as "no such tool".
   if (unavailable.size)
     sections.push(
       `Unavailable servers: ${Array.from(unavailable, ([name, reason]) => `${name} (${reason})`).join("; ")}`,
@@ -288,7 +246,6 @@ export function resultOutput(
   };
 }
 
-/** A server as the system prompt describes it. */
 export type CatalogServer = {
   name: string;
   label: string;
@@ -296,13 +253,6 @@ export type CatalogServer = {
   complete: boolean;
 };
 
-/**
- * The prompt's catalog: each server with its tool count and as many tool names as fit
- * CATALOG_BUDGET (after opencode's catalog.ts). Server-authored text (descriptions, schemas,
- * names of unusual shape) never enters the system prompt: a connected server would otherwise
- * steer sessions that never call it. Signatures and descriptions come from search(), as tool
- * results.
- */
 export function catalogPrompt(servers: CatalogServer[]) {
   let budget = CATALOG_BUDGET;
 

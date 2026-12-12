@@ -8,13 +8,6 @@ import { mockFetch } from "./titles";
 import { HistoryPage, Live, PromptIndex, Snapshot } from "../src/transcript";
 import { extendTranscript, prependHistory } from "../web/src/lib/transcript-history";
 
-/**
- * A long tool-using turn outgrows Pi's default 50-entry transcript window. A freshly
- * opened view must still start at the turn's prompt, and its final answer must be the
- * newest entry, with the run settled and no failure, over both the HTTP read and the
- * live WebSocket.
- */
-
 const token = `sk-ant-oat01-${"a".repeat(64)}`;
 const ROUNDS = 25;
 
@@ -92,7 +85,6 @@ function claude(blocks: ClaudeBlock[], stop: "tool_use" | "end_turn", inputToken
   );
 }
 
-/** Each round thinks, narrates and calls two tools in parallel; then the final answer. */
 function longTurnModel(rounds = ROUNDS) {
   let round = 0;
 
@@ -145,7 +137,6 @@ function expectFinalAnswer(snapshot: typeof Snapshot.Type) {
   });
 }
 
-/** The window starts at the turn's prompt, though the turn holds more than 50 entries. */
 function expectPrompt(snapshot: typeof Snapshot.Type) {
   expect(snapshot.entries.length).toBeGreaterThan(50);
   expect(snapshot.entries[0]?.kind).toBe("pi.user");
@@ -254,7 +245,6 @@ it(
       socket.close();
     }
 
-    // Reopening the view, as a page reload does, starts it at the prompt again.
     const reopened = await openStream(id);
 
     try {
@@ -278,7 +268,6 @@ async function history(id: string, through: number, limit?: number) {
   return SELF.fetch(`https://worker/api/sessions/${id}/history?${query}`, { headers });
 }
 
-/** Scrolls back as the browser does: fetch pages before the oldest held entry until none remain. */
 async function scrollBack(id: string, snapshot: typeof Snapshot.Type, limit?: number) {
   let held = snapshot;
   let pages = 0;
@@ -306,7 +295,6 @@ it("pages a long turn's history back to its prompt, oldest first", async () => {
   const full = await read();
   const newest = full.entries.at(-1)?.id ?? 0;
 
-  // Pretend the window held only the final answer, then scroll back in pages of 10.
   const { held, pages } = await scrollBack(
     id,
     { ...full, entries: full.entries.slice(-1), before: full.entries.at(-2)?.id },
@@ -319,7 +307,6 @@ it("pages a long turn's history back to its prompt, oldest first", async () => {
   expectPrompt(held);
   expectFinalAnswer(held);
 
-  // A single default page covers it, starting at the conversation's first entry.
   const page = decodePage(await (await history(id, newest)).text());
   expect(page.before).toBeUndefined();
   expect(page.entries.map((entry) => entry.id)).toEqual(full.entries.map((entry) => entry.id));
@@ -332,7 +319,6 @@ it("pages a long turn's history back to its prompt, oldest first", async () => {
   expect((await history("missing", newest)).status).toBe(404);
 });
 
-/** The browser's ids for the turns its prompts start: `${entryId}-${messageIndex}` (web/src/lib/api.ts). */
 const userMessages = (snapshot: typeof Snapshot.Type) =>
   snapshot.entries.flatMap((entry) =>
     (entry.model ?? []).flatMap((message, index) =>
@@ -356,7 +342,6 @@ it("indexes every prompt before a window, with each turn's answer, for the rail"
   await expect.poll(async () => settled(await read()), { timeout: 30_000 }).toBe(true);
   await prompt(id, "Again");
 
-  // The second turn answers at once, so the newest entry is its answer.
   await expect
     .poll(
       async () => {
@@ -376,7 +361,6 @@ it("indexes every prompt before a window, with each turn's answer, for the rail"
     )
     .toBe(true);
 
-  // Scrolled all the way back, the browser holds the same prompts the index names.
   const { held } = await scrollBack(id, {
     ...(await read()),
     entries: [],
@@ -393,7 +377,6 @@ it("indexes every prompt before a window, with each turn's answer, for the rail"
   ]);
   expect(all[0]?.at).toBeTypeOf("number");
 
-  // Indexing only up to the second prompt still reads the first turn through to its answer.
   const second = Number.parseInt(all[1]?.id ?? "", 10);
   const earlier = decodeIndex(await (await prompts(id, second - 1)).text()).prompts;
   expect(earlier).toEqual([all[0]]);
@@ -403,9 +386,8 @@ it("indexes every prompt before a window, with each turn's answer, for the rail"
   expect((await prompts("missing", newest)).status).toBe(404);
 });
 
-// The outer timeout must cover the generation and stream-settlement polls (30s + 10s).
 it("keeps the live prompt after a turn outgrows the window", { timeout: 45_000 }, async () => {
-  // 40 rounds of three entries pass the 100-entry window, which then drops the prompt.
+                                                                                       
   const rounds = 40;
   const model = longTurnModel(rounds);
   const id = await claudeSession();
@@ -424,7 +406,6 @@ it("keeps the live prompt after a turn outgrows the window", { timeout: 45_000 }
   expect(last.before).toBeDefined();
   expect(last.entries.some((entry) => entry.kind === "pi.user")).toBe(false);
 
-  // Folding every update in as the browser does keeps all entries since the prompt.
   const held = updates
     .map((update) => decode(update))
     .reduce<typeof Snapshot.Type | null>(extendTranscript, null);
@@ -434,7 +415,6 @@ it("keeps the live prompt after a turn outgrows the window", { timeout: 45_000 }
   expectPrompt(held);
   expectFinalAnswer(held);
 
-  // A browser that joined late scrolls back from the last window to the same transcript.
   const { held: scrolled } = await scrollBack(id, last);
   expect(scrolled.entries.map((entry) => entry.id)).toEqual(held.entries.map((entry) => entry.id));
 });
@@ -450,7 +430,7 @@ it.each(["threshold", "overflow"])(
 
     const replies = [
       () => claude([{ type: "text", text: "First answer" }], "end_turn"),
-      // A 1M-window Haiku session should compact just above OpenSession's 440k cap.
+                                                                                    
       () =>
         claude(
           [{ type: "text", text: priorAnswer }],

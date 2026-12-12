@@ -1,12 +1,6 @@
-/** A preview's width is in CSS pixels, independent of screenshot scale. */
+                                                                           
 export const DESKTOP_MIN_WIDTH = 761;
 
-/**
- * Headless Browser Run has no mouse. Unlike a local Chrome launched with the e2e HOVER_FLAG,
- * BrowserRunAcquireOptions has no Blink/launch arguments and CDP's setEmulatedMedia does not
- * override pointer features. Install before navigation; leave a native desktop alone.
- * This approximates media queries in document stylesheets readable via CSSOM, not input events.
- */
 export const DESKTOP_POINTER_SHIM = String.raw`(() => {
   const media = window.matchMedia.bind(window);
   if (media("(hover: hover) and (pointer: fine) and (any-hover: hover) and (any-pointer: fine)").matches) return;

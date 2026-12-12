@@ -26,7 +26,6 @@ const PULL_HEADLINES = {
   closed: "Closed",
 } as const;
 
-/** The threads a session handed work to, grouped by where they stand. */
 function ThreadsBand({
   threads,
   onOpen,
@@ -49,7 +48,6 @@ function ThreadsBand({
   );
 }
 
-/** The header button that shows and hides the summary card. */
 export function SessionSummaryToggle({ summary }: { summary: SummaryState }) {
   return (
     <IconButton
@@ -65,7 +63,6 @@ export function SessionSummaryToggle({ summary }: { summary: SummaryState }) {
   );
 }
 
-/** One quiet row: a glyph in a shared rail, a label, and a value at the right edge. */
 function Row({
   icon,
   label,
@@ -100,17 +97,6 @@ function Row({
   );
 }
 
-/**
- * A floating card at the top right of the conversation pane that summarises
- * the session, modelled on Open Session's workspace summary: the pull request
- * and where it stands in a tinted band at the top, then quiet rows for the
- * agent's status and the diff size, the threads it spawned, then the
- * repository, the model and the session ID.
- *
- * On a pane with room it stands beside the transcript, which steps aside for
- * it. On a narrower pane it is an overlay that closes on Escape or the next
- * click outside it.
- */
 export function SessionSummaryCard({
   summary,
   session,
@@ -127,11 +113,11 @@ export function SessionSummaryCard({
   running: boolean;
   failure?: string;
   threads: readonly ThreadSession[];
-  /** Open a thread as its own page. */
+                                       
   onOpenThread: (id: string) => void;
-  /** The thread open inside the card, if any. */
+                                                 
   peek?: string;
-  /** Open a thread inside the card, or go back to the card's summary with undefined. */
+                                                                                        
   onPeek: (id: string | undefined) => void;
   lookup: (id: string) => ThreadSession | undefined;
 }) {
@@ -151,7 +137,6 @@ export function SessionSummaryCard({
 
   useEffect(() => setCopied(false), [session.id]);
 
-  // An overlay leaves like any other popup; a standing card stays put.
   useEffect(() => {
     if (standing) return;
 

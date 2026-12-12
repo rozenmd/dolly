@@ -1,8 +1,6 @@
 import * as Schema from "effect/Schema";
 import { request, type ApiBody } from "./api";
 
-/** Settings > Automations: the API in src/automation-routes.ts, behaviour in src/automations.ts. */
-
 export const AutomationRun = Schema.Struct({
   trigger: Schema.Literals(["schedule", "manual", "webhook", "pull_request"]),
   at: Schema.Number,
@@ -22,7 +20,7 @@ export const Automation = Schema.Struct({
   schedule: Schema.optional(Schema.String),
   timeZone: Schema.optional(Schema.String),
   runAt: Schema.optional(Schema.Number),
-  /** Runs for each pull request instead: the automatic pull request review. */
+                                                                               
   event: Schema.optional(Schema.Literal("pull_request")),
   enabled: Schema.Boolean,
   readOnly: Schema.Boolean,
@@ -39,7 +37,7 @@ export const Automation = Schema.Struct({
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
   nextRunAt: Schema.optional(Schema.Number),
-  /** The secret webhook path on the ingress Worker, when the automation has one. */
+                                                                                    
   webhookPath: Schema.optional(Schema.String),
   runs: Schema.Array(AutomationRun),
 });
@@ -58,7 +56,6 @@ export async function listAutomations(signal?: AbortSignal) {
   ).automations;
 }
 
-/** Creates an automation, or saves changes to one; `null` fields are cleared. */
 export async function saveAutomation(id: string | undefined, body: ApiBody) {
   return decode(
     id === undefined
@@ -71,14 +68,12 @@ export async function deleteAutomation(id: string) {
   await request(path(id), undefined, undefined, "DELETE");
 }
 
-/** Starts a run now; resolves to its session. */
 export async function runAutomation(id: string) {
   return Schema.decodeUnknownSync(
     Schema.fromJsonString(Schema.Struct({ sessionId: Schema.optional(Schema.String) })),
   )(await request(`${path(id)}/run`, { requestId: crypto.randomUUID() }, undefined, "POST"));
 }
 
-/** Common schedules, offered before a custom cron expression. */
 export const SCHEDULE_PRESETS = [
   { schedule: "0 * * * *", label: "Every hour" },
   { schedule: "0 9 * * *", label: "Every day at 09:00" },
@@ -91,7 +86,6 @@ const DAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Frid
 
 const pad = (value: string) => value.padStart(2, "0");
 
-/** A plain-words reading of the common cron shapes; anything else shows the expression itself. */
 export function describeSchedule(schedule: string) {
   const preset = SCHEDULE_PRESETS.find((item) => item.schedule === schedule);
 
@@ -118,19 +112,16 @@ export function describeSchedule(schedule: string) {
   return `Cron ${schedule}`;
 }
 
-/** The browser's IANA time zone, the default for new schedules. */
 export function localTimeZone() {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 }
 
 const two = (value: number) => String(value).padStart(2, "0");
 
-/** A local date and time as `<input type="datetime-local">` reads and writes them. */
 export function dateTimeInput(date: Date) {
   return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
 }
 
-/** "Fri 21 Nov, 09:00": a short local date and time. */
 export function shortDateTime(at: number) {
   return new Date(at).toLocaleString([], {
     weekday: "short",
@@ -141,13 +132,11 @@ export function shortDateTime(at: number) {
   });
 }
 
-/** Replaces an automation's webhook URL with a new secret; the old URL stops working. */
 export async function rotateWebhook(id: string) {
-  // One save: revoking and re-adding could leave no URL if the second request were lost.
+                                                                                         
   return saveAutomation(id, { webhook: "rotate" });
 }
 
-/** The ingress Worker's origin from its GitHub hook URL, or the workers.dev guess. */
 export function ingressOrigin(ingress: string | null | undefined, guess: string) {
   if (!ingress) return guess;
 

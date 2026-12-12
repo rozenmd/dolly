@@ -12,19 +12,8 @@ import { sessionMetadataKey } from "../src/model-defaults";
 import type { SavedSession } from "../src/session-contracts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 
-/**
- * Sidebar housekeeping for a session that runs in its own Durable Object: archive, "keep in
- * sidebar", pin, seen, a rename and its model settings are the session's own metadata, so they are
- * applied by the object that hosts it (which pushes the fresh row) and never by `owner`. The rows,
- * scopes and count badges `owner` serves are asserted from what that object pushed.
- *
- * Real Durable Objects, real storage and the real Worker routes throughout: only the model's HTTP
- * responses are faked. No container runs here, so no shell command or git operation is exercised.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** A Codex Responses SSE stream answering `text`. */
 function answer(text: string) {
   const item = {
     type: "message",
@@ -57,7 +46,6 @@ function answer(text: string) {
   );
 }
 
-/** A model error, as a provider refusing the request answers: the run fails (`attention.ts`). */
 const failure = () =>
   new Response(JSON.stringify({ error: { message: "Invalid request: bad tool" } }), {
     status: 400,
@@ -66,7 +54,6 @@ const failure = () =>
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** The public id of a session `owner` created, as the composer would. */
 async function createSession() {
   const created = await owner().createSession({});
 
@@ -75,7 +62,6 @@ async function createSession() {
   return created.id;
 }
 
-/** A worker spawned through `owner`'s own spawn boundary, with the setting on. */
 async function remoteChild(content = "Do the thing") {
   await owner().setSessionObjects(true);
 
@@ -87,7 +73,6 @@ async function remoteChild(content = "Do the thing") {
   return { parent, publicId: spawned.id };
 }
 
-/** The facts `owner` holds for a remote session, once its object has pushed them. */
 async function factsOf(publicId: string): Promise<SessionFacts> {
   await expect
     .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 15_000 })
@@ -100,7 +85,6 @@ async function factsOf(publicId: string): Promise<SessionFacts> {
   return facts;
 }
 
-/** One list page as the sidebar reads it: the rows it shows and the badges it announces. */
 async function page(scope: string) {
   const response = await SELF.fetch(`https://worker/api/sessions?scope=${scope}`, { headers });
 
@@ -114,12 +98,10 @@ async function page(scope: string) {
   return { rows: await response.json<SavedSession[]>(), counts };
 }
 
-/** The badges alone, for a scope nobody asserts rows of. */
 async function badges(): Promise<SessionListCounts> {
   return (await page("all")).counts;
 }
 
-/** The body each sidebar choice sends: one of the three the routes decode (session-contracts.ts). */
 type ChoiceBody =
   | { archived?: boolean; kept?: boolean; pinned?: boolean; seen?: number }
   | { title: string }
@@ -136,18 +118,16 @@ beforeEach(async () => {
   await reset();
   await signIn();
 
-  // The owner is the only object with a credential: a session object reaches it over RPC.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+                                                                                        
       expires: Date.now() + 30 * 86_400_000,
     });
   });
 
-  // The Worker's routing gate caches per isolate, and these tests share one.
   resetSessionHomesForTests();
 });
 
@@ -162,8 +142,6 @@ it("archives a remote session: its row moves scope and the badges follow it", as
   const { parent, publicId } = await remoteChild();
   await factsOf(publicId);
 
-  // A first list read creates the chief of staff and fills the stored table, so the badges below
-  // move only because of the archive.
   expect((await page("active")).rows.map(({ id }) => id)).toEqual(
     expect.arrayContaining([parent, publicId]),
   );
@@ -175,7 +153,6 @@ it("archives a remote session: its row moves scope and the badges follow it", as
   expect(archived.status).toBe(200);
   expect(await archived.json()).toEqual({ archived: true });
 
-  // The choice is its own object's metadata, and the row it pushed carries it to `owner`.
   await expect
     .poll(async () => (await factsOf(publicId)).row.archived, { timeout: 15_000 })
     .toBe(true);
@@ -189,7 +166,6 @@ it("archives a remote session: its row moves scope and the badges follow it", as
   expect((await page("active")).rows.map(({ id }) => id)).not.toContain(publicId);
   expect((await page("archived")).rows.map(({ id }) => id)).toContain(publicId);
 
-  // Unarchiving puts it back, and the badges return to what they were.
   const restored = await select(publicId, { archived: false });
 
   expect(restored.status).toBe(200);
@@ -218,7 +194,6 @@ it("renames a remote session, and the row a deep link reads is the renamed one",
     .poll(async () => (await factsOf(publicId)).row.title, { timeout: 15_000 })
     .toBe("Renamed by the owner");
 
-  // `owner` serves the deep link row from the pushed facts, nested under the parent it recorded.
   const row = await SELF.fetch(`https://worker/api/sessions/${publicId}/row`, { headers });
 
   expect(row.status).toBe(200);
@@ -256,7 +231,6 @@ it("keeps, pins and re-models a remote session, and the row it pushes carries ea
     .poll(async () => (await factsOf(publicId)).row.speed, { timeout: 15_000 })
     .toBe("fast");
 
-  // Each one is in the row the sidebar reads, not in a copy `owner` keeps beside it.
   const listed = (await page("active")).rows.find(({ id }) => id === publicId);
 
   expect(listed).toMatchObject({ kept: true, speed: "fast" });
@@ -269,7 +243,6 @@ it("clears a remote session's attention when the owner sees it", async () => {
   const { publicId } = await remoteChild();
   await factsOf(publicId);
 
-  // The run failed in the child's own object, so its own row carries the attention it built.
   await expect
     .poll(async () => (await factsOf(publicId)).row.attention?.reason, { timeout: 20_000 })
     .toBe("failed");
@@ -281,7 +254,6 @@ it("clears a remote session's attention when the owner sees it", async () => {
     reason: "failed",
   });
 
-  // Opening the session shows it seen up to the time of the attention the owner was shown.
   const seen = await select(publicId, { seen: at });
 
   expect(seen.status).toBe(200);
@@ -297,8 +269,6 @@ it("clears a remote session's attention when the owner sees it", async () => {
 it("serves the same choices for a local session from owner while a home exists", async () => {
   mockFetch(async () => answer("Done"));
 
-  // A remote worker first, so the deployment has homes and the gate routes: this is the case a
-  // local session must not be confused with.
   const { publicId } = await remoteChild();
   await factsOf(publicId);
 
@@ -324,7 +294,6 @@ it("serves the same choices for a local session from owner while a home exists",
     "Renamed locally",
   );
 
-  // The remote worker was never involved: `owner` answered for its own conversation.
   expect((await factsOf(publicId)).row.title).not.toBe("Renamed locally");
   expect(await badges()).toEqual({
     ...before,
@@ -336,8 +305,6 @@ it("serves the same choices for a local session from owner while a home exists",
 it("redacts the owner's MCP credentials from a remote title", async () => {
   mockFetch(async () => answer("Done"));
 
-  // A static header value, as `/api/connections/mcp` stores it in `owner` (mcp.ts's `secrets()`).
-  // No generic redaction pattern matches it, so only the owner's MCP list can remove it.
   const header = "bento-static-header-value-123";
 
   await runInDurableObject(owner(), (_, state) =>
@@ -357,7 +324,7 @@ it("redacts the owner's MCP credentials from a remote title", async () => {
   const renamed = await select(publicId, { title: `Uses ${header}` }, "/title");
 
   expect(renamed.status).toBe(200);
-  // The title the object saved is the redacted one, in the answer and in the row it pushed.
+                                                                                            
   expect(await renamed.json()).toMatchObject({ title: "Uses [redacted]" });
 
   await expect
@@ -369,7 +336,6 @@ it("redacts the owner's MCP credentials from a remote title", async () => {
 it("validates a remote session's model against the owner's OpenCode Go list", async () => {
   mockFetch(async () => answer("Done"));
 
-  // The account's Go allowlist is `owner`'s: only it refreshes and stores the list.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:opencode-go", { type: "api_key", key: "go-test-key" });
     await state.storage.put("opencode-go:models", { ids: ["glm-5.3"], fetchedAt: Date.now() });
@@ -380,7 +346,6 @@ it("validates a remote session's model against the owner's OpenCode Go list", as
 
   const chosen = await select(publicId, { model: "opencode-go/glm-5.3" }, "/settings");
 
-  // A model the account allows must be accepted where the session runs, not only in `owner`.
   expect(chosen.status).toBe(200);
   expect(await chosen.json()).toMatchObject({ model: "opencode-go/glm-5.3" });
 
@@ -389,7 +354,6 @@ it("validates a remote session's model against the owner's OpenCode Go list", as
     .toBe("opencode-go/glm-5.3");
 }, 60_000);
 
-/** Give a session the repository its workspace is checked out from, as a code session has one. */
 async function withRepository(id: string) {
   const conversation = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<ConversationId>(`session:${id}`),
@@ -412,16 +376,10 @@ it("applies the chief-child exception to a remote ask task, and only to a chief'
 
   await owner().setSessionObjects(true);
 
-  // A repository-backed `ask` task: its workspace is read-only, so its row carries `automation:
-  // "review"`. Spawned by the chief, it is a delegation — and a local chief delegation's row has no
-  // marker (`buildSessionRow` skips it for the chief's children), so the sidebar keeps its
-  // workspace visible. A child in its own object cannot see that owner edge (`child-parent:` is
-  // `owner`'s record), so `owner` applies the same exception when it receives the push.
   const chief = await runInDurableObject(owner(), (agent) => agent["ensureChief"]());
 
   if (chief === undefined) throw new Error("owner could not create the chief");
 
-  // The same repository as the parent's: no GitHub lookup, and the child's checkout is read-only.
   await withRepository(chief.session);
 
   const investigate = await owner().spawnChild(chief.session, {
@@ -434,7 +392,6 @@ it("applies the chief-child exception to a remote ask task, and only to a chief'
   if (investigate === undefined || "error" in investigate)
     throw new Error(`spawn refused: ${JSON.stringify(investigate)}`);
 
-  // Stored, served and deep-linked: one row, with no marker.
   expect((await factsOf(investigate.id)).row.automation).toBeUndefined();
 
   const listed = (await page("active")).rows.find(({ id }) => id === investigate.id);
@@ -448,8 +405,6 @@ it("applies the chief-child exception to a remote ask task, and only to a chief'
   expect(deep.status).toBe(200);
   expect(await deep.json()).toMatchObject({ id: investigate.id, parentId: chief.session });
 
-  // The same read-only workspace spawned by an ordinary session keeps its marker: the exception is
-  // the chief's child, not a read-only worker.
   const parent = await createSession();
 
   await withRepository(parent);
@@ -470,10 +425,6 @@ it("applies the chief-child exception to a remote ask task, and only to a chief'
 it("builds a read-only spawned worker's row as its workspace gives it, marker and kept alike", async () => {
   const parent = await createSession();
 
-  // A repository-backed ask-mode worker: its workspace is read-only, so `buildSessionRow` puts
-  // `automation: "review"` on its row — the marker the web reads to decide what is automated. A
-  // remote row must carry exactly what a local one would (the sidebar's own classification, which
-  // never takes it as a review, is `session-facts.ts`'s `inScope`, tested there).
   const cid = await runInDurableObject(owner(), async (agent) => {
     const created = await agent["harness"].commit(async (tx) => {
       const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -493,8 +444,6 @@ it("builds a read-only spawned worker's row as its workspace gives it, marker an
       return made;
     }, BACKGROUND_CONTEXT);
 
-    // The worker's own sidebar choice: "keep in sidebar" only means anything for a spawned
-    // session, and its owner edge lives in `owner` (`child-parent:`), not in this object.
     await agent["ctx"].storage.put(sessionMetadataKey(created.id), { kept: true });
 
     return created.id;
@@ -507,14 +456,11 @@ it("builds a read-only spawned worker's row as its workspace gives it, marker an
       return (await buildSessionRow(pass, cid, preload))?.row;
     });
 
-  // The session object's row: its owner edge is `owner`'s record, so it says `spawned`.
   const remote = await built({ parent: undefined, spawned: true });
 
   expect(remote?.automation).toBe("review");
   expect(remote?.kept).toBe(true);
 
-  // A local child keeps today's row: its owner edge is the conversation id `owner` minted, which
-  // is what a local row's parent is.
   const parentConversation = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<ConversationId>(`session:${parent}`),
   );

@@ -6,7 +6,6 @@ import { rpc } from "./operations";
 import { MAX_SLACK_BYTES } from "./slack-events";
 import type { Env } from "./env";
 
-/** Only this named entrypoint is bound to the public ingress Worker for Slack. */
 export class SlackIngress extends WorkerEntrypoint<Env> {
   override async fetch(request: Request) {
     const app = new Hono();

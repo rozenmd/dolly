@@ -18,21 +18,6 @@ import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers } from "./session";
 import { forEachHome, Home, prepare, scripted, type ToolArguments } from "./parity";
 
-/**
- * The `issues` tool through the real paths (agent.ts, src/issues-tool.ts, src/projects.ts): a
- * session's model asks for it, the object hosting the session resolves the session's own identity
- * from its own record, and the tracker's directory resolves the project from that identity.
- *
- * The scenarios cover each actor the membership rule names — a worker whose parent owns a project,
- * an orchestrator that owns its own, a depth-2 worker resolving through the chain, an unbound web
- * session and the chief (GEN by default, or any named project), a GitHub-started session
- * (refused with no tracker call) and a
- * read-only session (reads yes, writes refused) — plus the storage rules that come with them:
- * member rows are written once by a write and never by a read, a secret never reaches a project
- * object, the switch is read once per call and off refuses, and an older directory or an existing
- * conversation is handled without a stack or a missing tool.
- */
-
 const uuid = () => crypto.randomUUID();
 
 const directory = () => env.PROJECTS.getByName(DIRECTORY);
@@ -54,7 +39,6 @@ async function newProject(code: string, ownerSession?: string) {
   ).project;
 }
 
-/** The directory's member rows: one small row per session that has written through the tool. */
 function members() {
   return runInDurableObject(directory(), (_instance, state) =>
     state.storage.sql
@@ -65,12 +49,10 @@ function members() {
   );
 }
 
-/** One scripted model round that asks for `issues` with `args`, then answers. */
 function issueCall(args: ToolArguments, answer: string) {
   return scripted([{ call: { name: "issues", arguments: () => args } }, { say: answer }]);
 }
 
-/** The last `issues` tool result a session's model saw, decoded. */
 async function issueResult(home: Home) {
   const results = await home.toolResults();
   const result = results.filter((entry) => entry.tool === "issues").at(-1);
@@ -95,7 +77,6 @@ forEachHome(
   async (home) => {
     home.script(scripted([{ say: "Ready" }]));
 
-    // The worker's parent is an orchestrator: a worker of each home's orchestrator is the case.
     await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
     await trackerOn();
     await newProject("ACME", home.parent);
@@ -152,8 +133,6 @@ forEachHome(
     await trackerOn();
     await newProject("ORCH", home.publicId);
 
-    // Fields the schema does not offer: decoded input is the tool's own record, and nothing a model
-    // chooses can name the actor (the stored author is the orchestrator's own id below).
     home.script(
       issueCall(
         {
@@ -214,7 +193,6 @@ forEachHome(
     await trackerOn();
     await newProject("ACME", home.publicId);
 
-    // The session is read-only from here on, as an `ask` worker or a read-only automation is.
     await runInDurableObject(home.stub, async (agent) => {
       await agent["harness"].commit(async (tx) => {
         // SAFETY: `localId` is the conversation id the object hosting this session adopted.
@@ -234,7 +212,6 @@ forEachHome(
     const read = await issueResult(home);
     expect(read.isError).toBe(false);
 
-    // A read wrote no member row: only a write claims one.
     expect(await members()).toEqual([]);
 
     const access = vi.spyOn(Projects.prototype, "issuesAccess");
@@ -276,7 +253,6 @@ it("the chief may write GEN by default and ACME by name", async () => {
     await trackerOn();
     await newProject("ACME");
 
-    // The session is the chief of staff: its record names this conversation.
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put(CHIEF_KEY, {
         session: home.publicId,
@@ -317,7 +293,6 @@ it("the chief may write GEN by default and ACME by name", async () => {
       ["Named ACME"],
     );
 
-    // The chief's named write claims no member row in ACME; its default GEN write did.
     expect(await members()).toEqual([{ public_id: home.publicId, project: "GEN", via: "general" }]);
   } finally {
     await abortAllDurableObjects();
@@ -347,7 +322,7 @@ it("refuses a non-chief naming another project, before any tracker write", async
           project: "OTHER",
           title: "Not mine",
           requestId: uuid(),
-          // Fields no schema offers cannot turn this into a chief call.
+                                                                        
           actor: "chief",
           author: "chief",
           by: "chief",
@@ -366,7 +341,6 @@ it("refuses a non-chief naming another project, before any tracker write", async
     expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
     expect(await members()).toEqual([]);
 
-    // Naming the project the session already resolves to is allowed, and is still a write.
     home.script(
       issueCall({ action: "create", project: "ACME", title: "Mine", requestId: uuid() }, "Allowed"),
     );
@@ -434,7 +408,6 @@ it("a chief in its own object may name a project, but a stale chief answer is ne
     await trackerOn();
     await newProject("ACME");
 
-    // The conversation-less record is the shape a chief in an object of its own has.
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put(CHIEF_KEY, { session: home.publicId } satisfies ChiefRecord);
     });
@@ -456,13 +429,10 @@ it("a chief in its own object may name a project, but a stale chief answer is ne
     expect(made.body.project).toBe("ACME");
     expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
 
-    // A chief answer is never cached: the object holds only canRead/id/ancestors for a non-chief.
     expect(
       await runInDurableObject(home.stub, (agent) => agent["issuesActorCache"]),
     ).toBeUndefined();
 
-    // A new chief is created: this session is no longer the chief. The next write is scoped again;
-    // a cached `chief: true` would still have let it write ACME.
     const successor = mintPublicId();
 
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -603,7 +573,6 @@ it("refuses a chief's archived target even when GEN is also archived", async () 
     await trackerOn();
     await newProject("ACME");
 
-    // Materialise GEN, then archive it directly: the API forbids archiving the tracker's home.
     await directory().listProjects({ includeArchived: true });
 
     await runInDurableObject(directory(), (_instance, state) =>
@@ -868,8 +837,6 @@ it("refuses a GitHub-started session with no tracker call at all", async () => {
     await home.startWeb("Ready?", { answer: "Ready" });
     await trackerOn();
 
-    // The session's root is a GitHub thread that is not an automatic review: the same gate that
-    // refuses the `dolly` tool's session reads refuses the tracker.
     await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
       await agent["harness"].commit(async (tx) => {
         const threads = await tx.doc(GitHubThreads);
@@ -910,8 +877,6 @@ it("lets an automation run use the tracker, and a read-only automation read but 
     await home.startWeb("Ready?", { answer: "Ready" });
     await trackerOn();
 
-    // The object was started as a web session; its owner record is what makes it an automation
-    // run, exactly the record an automation creation writes.
     await runInDurableObject(env.AGENT.getByName("owner"), async (_agent, state) => {
       // SAFETY: `home.publicId` is the public id the web start decoded from the create answer.
       await state.storage.put(sessionOriginKey(home.publicId as PublicSessionId), {
@@ -1181,7 +1146,7 @@ it("resolves a depth-2 worker through its stored family chain, not through tool 
       state.storage.put({
         [remoteParentKey(first)]: orchestrator,
         [remoteParentKey(second)]: first,
-        // The root was started from the web app, the origin that may read sessions.
+                                                                                    
         [sessionOriginKey(orchestrator)]: sessionOriginRecord({
           kind: "web",
           at: Date.now(),
@@ -1189,15 +1154,12 @@ it("resolves a depth-2 worker through its stored family chain, not through tool 
       }),
     );
 
-    // `owner`'s own walk: the session, its parent and its orchestrator, bounded.
     await expect(env.AGENT.getByName("owner").issuesOrigin(second)).resolves.toEqual({
       canRead: true,
       ancestors: [second, first, orchestrator],
       chief: false,
     });
 
-    // The directory resolves the chain to the orchestrator's project, and records the worker's one
-    // member row when it writes.
     await expect(
       directory().issuesAccess({ actor: second, ancestors: [first, orchestrator], write: true }),
     ).resolves.toMatchObject({ enabled: true, code: "ORCH" });
@@ -1248,8 +1210,6 @@ it("stops a family walk at an older session object that has no adoptedParent", a
       state.storage.put(homeKey(worker), `session-${worker}`),
     );
 
-    // An older session object answers no parent for itself (it has no `adoptedParent`); the walk
-    // stops rather than throwing or inventing one.
     vi.spyOn(Agent.prototype, "adoptedParent").mockResolvedValueOnce(undefined);
 
     await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toEqual({
@@ -1436,8 +1396,6 @@ it("masks every string in every tool answer, including text stored over HTTP", a
     await trackerOn();
     await newProject("ACME");
 
-    // Written through the HTTP route before the credential existed: the tool must mask it on the
-    // way out, because the stored text cannot have been redacted then.
     const created = await SELF.fetch("https://worker/api/projects/ACME/issues", {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
@@ -1609,7 +1567,6 @@ it("writes one member row per session and one issue per requestId, announcing th
     await expect.poll(() => announced.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(announced.mock.calls.every((call) => call[0]?.codes?.includes("ACME"))).toBe(true);
 
-    // A directory from before the live feed still stores the write; announcing is best effort.
     announced.mockResolvedValueOnce(undefined);
 
     home.script(
@@ -1632,7 +1589,6 @@ it("asks owner for a session object's family once per object instance", async ()
   try {
     home.script(scripted([{ say: "Ready" }]));
 
-    // The worker's parent is an orchestrator: a worker of each home's orchestrator is the case.
     await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
     await trackerOn();
     await newProject("ACME", home.parent);

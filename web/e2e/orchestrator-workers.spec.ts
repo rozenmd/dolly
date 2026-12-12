@@ -1,8 +1,6 @@
 import { expect, test, type Page } from "./browser";
 import type { SavedSession } from "../src/lib/api";
 
-// Collapsible orchestrator rows: workers stay out of the sidebar until the owner asks for them,
-// with the rolled-up status still visible and the open worker kept in view.
 const now = Date.now();
 const key = "dolly.orchestrators.expanded.v1";
 
@@ -22,7 +20,7 @@ const session = (fields: Partial<SavedSession> & { id: string; title: string }):
 });
 
 const fixtures = (): SavedSession[] => [
-  // Oldest first in the Orchestrators section, so "Own the public API" is the first row.
+                                                                                         
   session({
     id: "platform",
     title: "Own the public API",
@@ -111,7 +109,6 @@ test.beforeEach(async ({ page }) => {
       const id = path.split("/").at(-1) ?? "";
       const body = request.postDataJSON() ?? {};
 
-      // Opening a session clears the attention it showed, as the server does.
       if ("seen" in body) {
         sessions = sessions.map((item) => {
           if (item.id !== id) return item;
@@ -154,7 +151,6 @@ test.beforeEach(async ({ page }) => {
 const orchestrators = (page: Page) =>
   page.getByRole("navigation", { name: "Orchestrators", exact: true });
 
-// The toggle is a sibling of the row button, so it lives on the item, not inside the row.
 const item = (page: Page, title: string) =>
   orchestrators(page).locator(".workspace-item").filter({ hasText: title });
 
@@ -182,14 +178,12 @@ test("starts collapsed, shows how many workers are hidden, and reserves the chev
   await expect(api.locator(".workspace-worker-count")).toHaveText("3 workers");
   await expect(orchestrators(page).locator(".workspace-child")).toHaveCount(0);
 
-  // The empty wrapper stays mounted (hidden) so the toggle's aria-controls resolves.
   const list = page.locator("#orchestrator-workers-platform");
 
   await expect(list).toHaveCount(1);
   await expect(list).not.toBeVisible();
   await expect(list.locator(".workspace-child")).toHaveCount(0);
 
-  // An orchestrator with no workers has no toggle, but titles still line up.
   const solo = row(page, "Own the mobile app");
 
   await expect(
@@ -218,14 +212,13 @@ test("the chevron toggles without opening; the row opens without toggling", asyn
   await expect(
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Paginate the search" }),
   ).toBeVisible();
-  // A worker of a worker shows too.
+                                    
   await expect(
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Read the CI logs" }),
   ).toBeVisible();
-  // Toggling did not open the orchestrator.
+                                            
   expect(await page.evaluate(() => window.location.pathname)).toBe("/feed");
 
-  // The row still opens it, and leaves the workers open.
   await api.click();
   await expect(
     page.getByRole("heading", { name: "Own the public API", exact: true }),
@@ -235,7 +228,6 @@ test("the chevron toggles without opening; the row opens without toggling", asyn
     .toBe("/workspace/platform/session/platform");
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
 
-  // Collapsing it again works from there, without navigating.
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expect(
@@ -254,7 +246,6 @@ test("remembers one orchestrator's choice across reloads, per browser", async ({
 
   await page.reload();
 
-  // Only the one the owner expanded is open; the others are still collapsed.
   await expect(
     item(page, "Own the public API").locator(".workspace-workers-toggle"),
   ).toHaveAttribute("aria-expanded", "true");
@@ -267,12 +258,11 @@ test("remembers one orchestrator's choice across reloads, per browser", async ({
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Fix invoice rounding" }),
   ).toHaveCount(0);
 
-  // The stored map holds only orchestrators that still exist, and only what the owner chose.
   expect(await stored(page)).toEqual({ platform: true });
 });
 
 test("merges a toggle into another tab's saved choice instead of erasing it", async ({ page }) => {
-  // Another tab saved its own choice after this page read the map. Toggling here must keep it.
+                                                                                               
   await page.evaluate(
     (name) => localStorage.setItem(name, JSON.stringify({ billing: true, gone: true })),
     key,
@@ -283,7 +273,6 @@ test("merges a toggle into another tab's saved choice instead of erasing it", as
 
   await page.reload();
 
-  // Both this tab's toggle and the other tab's earlier choice survive; the gone id is pruned.
   await expect(
     item(page, "Own the public API").locator(".workspace-workers-toggle"),
   ).toHaveAttribute("aria-expanded", "true");
@@ -303,10 +292,8 @@ test("a stale tab's first Show click keeps another tab's expansion", async ({ pa
   const api = item(page, "Own the public API");
   const toggle = api.locator(".workspace-workers-toggle");
 
-  // Let this tab hydrate on the empty map and render "Show".
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
 
-  // Another tab expands platform after this page read the map; this page still says "Show".
   await page.evaluate(
     (name) => localStorage.setItem(name, JSON.stringify({ platform: true })),
     key,
@@ -315,7 +302,6 @@ test("a stale tab's first Show click keeps another tab's expansion", async ({ pa
 
   await toggle.click();
 
-  // The click follows what this tab rendered: it opens, rather than flipping storage's true to false.
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Add rate limit headers" }),
@@ -336,14 +322,12 @@ test("keeps the rolled-up attention and working dots while collapsed", async ({ 
   await expect(working).toHaveCount(1);
   await expect(search.locator(".workspace-worker-count")).toHaveText("1 worker");
 
-  // Expanding and collapsing again leaves the same roll-up: the dot comes from the hidden rows.
   await item(page, "Own the public API").locator(".workspace-workers-toggle").click();
   await expect(attention).toHaveCount(1);
   await item(page, "Own the public API").locator(".workspace-workers-toggle").click();
   await expect(attention).toHaveCount(1);
   await expect(working).toHaveCount(1);
 
-  // An idle orchestrator with no attention or running worker stays idle while collapsed.
   await expect(row(page, "Own billing").getByLabel("Idle", { exact: true })).toHaveCount(1);
   await expect(row(page, "Own the mobile app").getByLabel("Idle", { exact: true })).toHaveCount(1);
 });
@@ -365,14 +349,13 @@ test("shows only the open worker under a collapsed orchestrator, and no longer o
   await expect(orchestrators(page).locator(".workspace-child")).toHaveText(
     /Add rate limit headers/,
   );
-  // The wrapper aria-controls names exists for the one row it holds.
+                                                                     
   await expect(
     orchestrators(page).locator("#orchestrator-workers-platform .workspace-child"),
   ).toHaveCount(1);
-  // Keeping the open worker visible is not a choice: nothing is written to storage.
+                                                                                    
   expect(await stored(page)).toBeNull();
 
-  // Navigating away hides it again; the orchestrator never expanded itself.
   await page
     .getByRole("navigation", { name: "Workspaces", exact: true })
     .locator(".workspace-row")
@@ -386,7 +369,7 @@ test("shows only the open worker under a collapsed orchestrator, and no longer o
 test("toggles from the keyboard, keeps focus on the chevron, and catches a hidden worker's focus", async ({
   page,
 }) => {
-  // The section's + is the row's preceding tab stop.
+                                                     
   await page.getByRole("button", { name: "New orchestrator", exact: true }).focus();
   await page.keyboard.press("Tab");
 
@@ -405,7 +388,6 @@ test("toggles from the keyboard, keeps focus on the chevron, and catches a hidde
   await expect(toggle).toBeFocused();
   await expect(orchestrators(page).locator(".workspace-child")).toHaveCount(0);
 
-  // Collapsing while a worker row has focus moves focus to the chevron instead of dropping it.
   await page.keyboard.press("Enter");
 
   const rate = orchestrators(page)

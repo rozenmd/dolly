@@ -10,7 +10,6 @@ const token = `sk-ant-oat01-${"w".repeat(64)}`;
 
 type ClaudeRequest = { tools?: { name: string }[]; messages: unknown[] };
 
-/** A Claude SSE response with one text block or one tool_use block. */
 function claude(block: { text: string } | { tool: string; input: object; id: string }) {
   const content =
     "text" in block
@@ -68,7 +67,6 @@ function claude(block: { text: string } | { tool: string; input: object; id: str
 const ToolResult = Schema.Struct({ type: Schema.Literal("tool_result"), content: Schema.String });
 const Message = Schema.Struct({ content: Schema.Array(Schema.Unknown) });
 
-/** The text of the last tool_result the model was sent. */
 function lastToolResult(request: ClaudeRequest): string {
   const texts: string[] = [];
 
@@ -136,7 +134,6 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
     if (!request.url.includes("/v1/messages")) return new Response("{}");
     const body = await request.json<ClaudeRequest>();
 
-    // Saving the token probes Claude, and the session is titled, without tools.
     if (!body.tools?.length && !JSON.stringify(body.messages).includes("tool_result"))
       return claude({ text: "Title" });
     turns++;
@@ -193,7 +190,6 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
   expect(sent.status).toBe(202);
   await expect.poll(() => toolTurns.length, { timeout: 15_000 }).toBe(2);
 
-  // The tool is offered to the model.
   expect(offered).toContain("web_fetch");
 
   const fetched = lastToolResult(toolTurns[0]!);
@@ -201,7 +197,7 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
   expect(fetched).toContain("redirected to: https://blog.example.com/ai-code-review/");
   expect(fetched).toContain("# How we review code with AI");
   expect(fetched).toContain("[the setup guide](https://blog.example.com/docs/setup)");
-  // Chrome, scripts and styles are dropped; only the head of the long page is inline.
+                                                                                      
   expect(fetched).not.toContain("track()");
   expect(fetched).not.toContain("Copyright");
   expect(fetched).not.toContain("Home");
@@ -213,13 +209,10 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
   expect(found).toContain("1 match in");
   expect(found).toContain("The reviewer budget is capped at 50 comments per PR.");
 
-  // Searching by handle served the stored copy: the site saw one fetch plus its redirect.
   expect(siteRequests.map((request) => request.url)).toEqual([
     "https://blog.example.com/ai-code-review",
     "https://blog.example.com/ai-code-review/",
   ]);
-
-  // No cookies or credentials leave the Worker.
 
   for (const request of siteRequests) {
     expect(request.headers.get("cookie")).toBeNull();
@@ -279,7 +272,6 @@ it("refuses private destinations on every hop, stored secrets in URLs and binary
     await expect(fetch("https://public.example.com/image.png")).rejects.toThrow("is not text");
   });
 
-  // Only the public first hops were dialled; no private address or secret-bearing URL was.
   expect(dialled).toEqual([
     "https://public.example.com/hop",
     "https://public.example.com/mapped",
@@ -304,7 +296,7 @@ it("keeps pages per conversation for an hour and reads them by offset", async ()
       text: "TAIL",
       truncated: false,
     });
-    // Another conversation cannot read this one's page.
+                                                        
     expect(() => pages.read("c2", page.handle, {})).toThrow("No fetched page");
     expect((await pages.fetch("c1", "https://example.com/notes.txt", {}, [])).cached).toBe(true);
 

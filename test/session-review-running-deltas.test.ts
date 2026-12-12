@@ -23,8 +23,6 @@ async function seed(review = false) {
         model: [{ role: "user", content: "Fixture", timestamp: 1 }],
       });
 
-      // The review is admitted before its workspace is configured: SQL scope is reviews,
-      // but the optional presentation field `automation` does not yet mark it as one.
       if (review)
         (await tx.doc(GitHubThreads)).threads["review:fixture/repo#1@abc123"] = {
           id: session.id,
@@ -76,8 +74,6 @@ it.each([true, false])(
     expect(before.pinned).toBe(Number(!pinned));
     expect((await list("pinned")).rows.map((row) => row.id)).toEqual(pinned ? [] : [id]);
 
-    // Evict the warmed object, then subscribe before any list GET. This leaves the SQL table
-    // and the browser's old generation intact but no in-memory scoped baselines.
     await abortAllDurableObjects();
     const feed = await listen();
 
@@ -118,7 +114,7 @@ it.each([true, false])(
       });
 
       await expect.poll(() => feed.frames.at(-1)?.version, { timeout: 3000 }).toBe(version);
-      // A rename may have published first. There must be an invalidation, not only row deltas.
+                                                                                               
       expect(feed.frames).toContainEqual({ type: "sessions", version: expect.any(Number) });
       const after = await list("pinned");
       expect(after.rows.map((row) => row.id)).toEqual(pinned ? [id] : []);
@@ -141,8 +137,7 @@ it("publishes fresh stored rows at both foreground transitions inside the runnin
   try {
     const checkRow = async (running: boolean) => {
       const row = await runInDurableObject(owner(), async (agent, state) => {
-        // A writer marks the table; the next production serve drains its marks. Compare
-        // that actual served row before any verifying GET could heal it with a live build.
+
         const stored = await agent["storedSessions"](
           "all",
           undefined,
@@ -170,8 +165,6 @@ it("publishes fresh stored rows at both foreground transitions inside the runnin
     const task = await runInDurableObject(owner(), async (agent) => {
       const h = agent["harness"];
 
-      // A real foreground scheduler task; park it in its initial local sleep and abort it
-      // before any CI polling. The live tool slot gives the row a nonempty line to clear.
       const task = await h.commit(async (tx) => {
         (await tx.doc(LiveDoc, cid)).tools = [
           { callId: "edit", name: "edit_file", status: "running" },

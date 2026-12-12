@@ -135,7 +135,7 @@ it("propagates rejected workspace calls without unhandled RPC rejections", async
   await runInDurableObject(sandbox, async (_, state) => {
     await state.storage.put("workspace", config);
   });
-  // The Agent's path resolves the failure as a value: workerd logs a rejected RPC as uncaught.
+                                                                                               
   expect(await sandbox.prepareSettled({ ...config, ref: "other" })).toEqual({
     failure: {
       operation: "workspace.configure",
@@ -144,7 +144,6 @@ it("propagates rejected workspace calls without unhandled RPC rejections", async
     },
   });
 
-  // prepare itself still rejects (checked in the object, where the rejection is not an RPC's).
   const failure = await runInDurableObject(sandbox, (instance) =>
     instance.prepare({ ...config, ref: "other" }).then(
       () => undefined,
@@ -165,14 +164,11 @@ it("reports a missing Container binding as an ordinary setup failure", async () 
     networkHosts: [],
   };
 
-  // The test Worker's Sandbox has no Container binding, as in the Worker suites that prewarm.
-  // Background setup records the failure (it used to die, a defect logged as uncaught).
   expect(await sandbox.warm(config)).toEqual({ queued: true });
   await expect
     .poll(() => runInDurableObject(sandbox, (_, state) => state.storage.get("workspace:setup")))
     .toMatchObject({ state: "failed", error: "Sandbox Container binding is not configured" });
 
-  // A tool's prepare gets the same message as a typed failure value.
   expect(await sandbox.prepareSettled(config)).toMatchObject({
     failure: {
       operation: "sandbox.container",
@@ -310,7 +306,6 @@ it("can inspect an unstarted sandbox without invoking preparation or starting a 
   });
 });
 
-/** A container whose crash the test controls: stopping it discards nothing but the flag. */
 function fakeContainer() {
   const starts: Parameters<Container["start"]>[0][] = [];
 
@@ -336,7 +331,7 @@ function withContainer(
   state: DurableObjectState,
   container: ReturnType<typeof fakeContainer>,
 ) {
-  // Everything the Sandbox reads from its state after construction, plus the fake container.
+                                                                                             
   const ctx = {
     id: state.id,
     storage: state.storage,
@@ -344,7 +339,6 @@ function withContainer(
     waitUntil: (promise: Promise<unknown>) => state.waitUntil(promise),
   };
 
-  // The container's filesystem; a real crash is simulated only by the running flag.
   const files = new Map<string, string>();
 
   const fileSystem = {
@@ -398,7 +392,6 @@ it("gives large snapshots more than two minutes and explains a timed-out save", 
     const container = fakeContainer();
     withContainer(instance, state, container);
 
-    // Production saves of ~2 GB checkouts took up to ~2 minutes under load.
     expect(CHECKPOINT_TIMEOUT_MS).toBeGreaterThanOrEqual(5 * 60_000);
 
     await instance.prepare(config);
@@ -407,7 +400,6 @@ it("gives large snapshots more than two minutes and explains a timed-out save", 
 
     await instance.run("printf work > unsaved.txt");
 
-    // The platform snapshot stalls past the (shortened) limit and keeps running afterwards.
     Object.assign(instance, { checkpointTimeoutMs: 50 });
     let inProgress = true;
     container.snapshotContainer = async () => {
@@ -430,7 +422,6 @@ it("gives large snapshots more than two minutes and explains a timed-out save", 
       ),
     );
 
-    // The old save stays the restore point and the change is still known to be unsaved.
     expect(await state.storage.get("snapshot:checkpoint")).toEqual(restorePoint);
     expect(await state.storage.get("workspace:unsaved")).toEqual(expect.any(Number));
     expect(await state.storage.get("snapshot:error")).toMatchObject({
@@ -438,7 +429,6 @@ it("gives large snapshots more than two minutes and explains a timed-out save", 
       error: expect.stringContaining("Workspace save timed out"),
     });
 
-    // Once the stalled snapshot finishes, the next turn-end save succeeds and clears the error.
     inProgress = false;
     await expect(instance.checkpoint("turn-3")).resolves.toMatchObject({
       id: "snapshot-after-stall",
@@ -461,11 +451,9 @@ it("tells the next repository tool, once, that a restart discarded unsaved chang
       savedAt: Date.parse("2026-01-02T03:04:05Z"),
     });
 
-    // A live container (e.g. after Durable Object eviction) lost nothing.
     expect((await instance.prepare(config)).restored).toBeUndefined();
     await instance.run("printf work > unsaved.txt");
 
-    // The container stops mid-turn; the next tool restores the turn-end snapshot.
     container.running = false;
     const restored = (await instance.prepare(config)).restored;
 
@@ -477,20 +465,16 @@ it("tells the next repository tool, once, that a restart discarded unsaved chang
     expect(restored).toContain("end of turn turn-1");
     expect(restored).toContain("git fetch origin dolly/test");
 
-    // Reported once, not on every later tool call.
     expect((await instance.prepare(config)).restored).toBeUndefined();
 
-    // Nothing unsaved since the restore: a later stop loses nothing and says nothing.
     container.running = false;
     expect((await instance.prepare(config)).restored).toBeUndefined();
 
-    // Saved work is not reported as lost.
     await instance.writeFile("/workspace/repo/saved.txt", "saved");
     expect(await instance.checkpoint("turn-2")).toMatchObject({ turnId: "turn-2" });
     container.running = false;
     expect((await instance.prepare(config)).restored).toBeUndefined();
 
-    // Reads do not count as changes; file writes do.
     await instance.readFile("/workspace/repo/saved.txt");
     container.running = false;
     expect((await instance.prepare(config)).restored).toBeUndefined();

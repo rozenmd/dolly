@@ -105,7 +105,7 @@ it("groups paraphrases across sessions without resolving identical reports in an
     log("Desktop preview screenshots crop the footer on narrow displays");
 
     const signature = store.read(first.id).signature;
-    // A later system-signature migration must not rederive these keys from individual messages.
+                                                                                                
     state.storage.sql.exec("DELETE FROM app_papercuts_meta WHERE key = 'signature_version'");
     new Papercuts(state.storage.sql);
     expect(store.groups().total).toBe(4);
@@ -133,7 +133,6 @@ it("keeps distinct reports in a session burst, deduplicating only exact scoped a
     const paraphrase = "The rename control is missing from desktop preview screenshots on hover";
     const signature = "agent||desktop preview screenshots omit the rename control on hover";
 
-    // Older groups could share a signature across repositories and areas.
     for (const [repo, area] of [
       ["org/a", "preview"],
       ["org/b", "preview"],
@@ -196,7 +195,7 @@ it("favors the closest original report, retaining its historical group without c
 
     const permissions = log("Registry cache drops archive permissions");
     const both = log("Registry cache restore drops package metadata and archive permissions");
-    // Shares vocabulary with the combined report, but not enough with either original.
+                                                                                       
     const distinct = log("Registry archive permissions missing after package restore");
     expect(
       store
@@ -236,12 +235,11 @@ it("recognizes exceptions, diagnostics, JSON failures and shell exit codes witho
     '{"exitCode":0}',
     '{"ok":true}',
     "not JSON",
-    // grep/diff/test answering "no": exit 1 with nothing on stderr is not a failure.
+                                                                                     
     '{"stdout":"","stderr":"  \\n","exitCode":1}',
   ])
     expect(toolFailure(text(value))).toBeUndefined();
 
-  // Exit 1 with output on stdout only: "no" from grep/diff/test, a real failure from anything else.
   const quiet = (stdout: string) => text(JSON.stringify({ stdout, stderr: "", exitCode: 1 }));
   const diff = quiet("--- a\n+++ b\n-old\n+new");
 
@@ -377,7 +375,7 @@ it("gives repeats of one failure the same signature and different failures diffe
   expect(papercutSignature("model", "529 servers overloaded, retry req_011CXyz123")).toBe(
     "model||<n> servers overloaded, retry <id>",
   );
-  // A missing command is one problem whatever the exit code.
+                                                             
   expect(papercutSignature("tool:shell", shell("sh: 1: rg: not found"))).toBe(
     papercutSignature("tool:shell", shell("sh: 1: rg: not found", 1)),
   );
@@ -387,7 +385,7 @@ it("gives repeats of one failure the same signature and different failures diffe
 });
 
 it("groups clipped legacy entries by what survived the clip, never by their stdout", () => {
-  // The old logger stored the whole reply clipped at 4,000 characters.
+                                                                       
   const legacy = (stdout: string) =>
     JSON.stringify({ stdout, stderr: "sh: 1: rg: not found\n", exitCode: 127 }).slice(0, 4000);
 
@@ -412,7 +410,7 @@ it("groups clipped legacy entries by what survived the clip, never by their stdo
 it("adds signatures to entries stored before signatures existed", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const sql = state.storage.sql;
-    // The Agent already created the current table; put it back in its pre-signature shape.
+                                                                                           
     new Papercuts(sql);
     sql.exec("DROP INDEX app_papercuts_agent_scope");
     sql.exec("DROP INDEX app_papercuts_signature");
@@ -442,7 +440,6 @@ it("adds signatures to entries stored before signatures existed", async () => {
   });
 });
 
-/** Log an entry as if at `time`, so paging, grouping and cutoffs are deterministic. */
 function logAt(
   store: Papercuts,
   time: number,
@@ -588,7 +585,6 @@ it("resolves by ids or by signature before a time, keeping later repeats open", 
 it("stops a page short of its row limit before it outgrows the tool output limit", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const store = new Papercuts(state.storage.sql);
-    // Letters, since signatures replace numbers: each entry gets its own signature.
 
     const word = (index: number) =>
       String.fromCharCode(97 + Math.floor(index / 26)) + String.fromCharCode(97 + (index % 26));
@@ -686,7 +682,7 @@ it("resolves open entries older than a number of days as stale, optionally for o
 it("adds resolution columns to existing rows, marking already resolved entries as fixed", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const sql = state.storage.sql;
-    // Put the table back in its shape before resolution reasons existed.
+                                                                         
     new Papercuts(sql);
     sql.exec("ALTER TABLE app_papercuts DROP COLUMN resolution_reason");
     sql.exec("ALTER TABLE app_papercuts DROP COLUMN resolution_note");
@@ -723,7 +719,6 @@ async function credentials() {
   });
 }
 
-/** Every counted tool failure, one row per UTC day, signature and session. */
 async function toolFailureRows() {
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     new Papercuts(state.storage.sql);
@@ -743,7 +738,7 @@ async function toolFailureRows() {
 }
 
 async function entries() {
-  // Every entry, open or resolved, with its full message.
+                                                          
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const store = new Papercuts(state.storage.sql);
 
@@ -827,7 +822,7 @@ it("keeps every field of a redacted shell failure, so a bearer token can't swall
     for (const port of [443, 8443])
       await agent["captureToolFailure"]({ name: "shell", arguments: { command } }, failure(port));
   });
-  // Counted, not logged: one row for the signature, holding the latest redacted summary.
+                                                                                         
   expect((await entries()).filter((row) => row.source.startsWith("tool:"))).toEqual([]);
   const rows = (await toolFailureRows()).filter((row) => row.source === "tool:shell");
   expect(rows).toHaveLength(1);
@@ -920,7 +915,7 @@ it("registers the papercuts tool and captures failed tool results through the re
     resolution_reason: "wontfix",
     resolution_note: "Documented elsewhere",
   });
-  // The failed workspace call is counted, not logged.
+                                                      
   expect(rows).toHaveLength(1);
   const [failure] = await toolFailureRows();
   expect(failure).toMatchObject({ source: "tool:workspace", count: 1 });
@@ -1010,7 +1005,6 @@ it("refuses to resolve papercuts from a read-only session", async () => {
   expect(submitted.status).toBe(202);
   await expect.poll(() => bodies.length, { timeout: 15_000 }).toBe(calls.length + 1);
 
-  // Both resolves were refused and the list still answered.
   expect(bodies[1]).toContain("Read-only sessions can list and read papercuts");
   expect(bodies[2]).toContain("Read-only sessions can list and read papercuts");
   expect(bodies[3]).toContain("Old failure");
@@ -1045,7 +1039,7 @@ it("counts github and workspace failures with their real error, action and repos
       "github",
       { operation: { action: "read_file", repository: "example/gone", path: "a", ref: "main" } },
     ],
-    // A readable repository without that pull request: an answer, not a failure.
+                                                                                 
     [
       "github",
       { operation: { action: "read_pull_request", repository: "example/here", number: 201 } },
@@ -1106,7 +1100,6 @@ it("counts github and workspace failures with their real error, action and repos
     );
   });
 
-  // A rejection such as a dropped connection, with the code Node and Workers errors carry.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
     const github = agent["githubForSession"].bind(agent);
@@ -1115,7 +1108,7 @@ it("counts github and workspace failures with their real error, action and repos
     agent["runWorkspace"] = async () => Promise.reject(new Error("Sandbox went away"));
   });
   await start();
-  // The model got the answer; the log never did.
+                                                 
   await expect
     .poll(() => bodies.find((body) => body.includes("example/here has no pull request #201")), {
       timeout: 4_000,
@@ -1137,7 +1130,7 @@ it("counts github and workspace failures with their real error, action and repos
       ),
     ]),
   );
-  // The context names where it failed, never what: an error-like repository name isn't the key.
+                                                                                                
   expect(
     (await toolFailureRows()).find((row) => row.message.startsWith("socket hang up"))?.signature,
   ).toBe("tool:github||socket hang up (code econnreset)");
@@ -1150,7 +1143,6 @@ it("counts github and workspace failures with their real error, action and repos
   expect(notFound!.signature).toBe("tool:github||provider returned http <n>: not found");
 });
 
-/** A tool result carrying one text part, as tools return them. */
 type Reply = {
   stdout?: string;
   stderr?: string;
@@ -1168,7 +1160,7 @@ const reply = (value: Reply) => ({
 });
 
 it("skips exit 1 with nothing on either stream, as in the entries logged before #178 deployed", () => {
-  // One of the 61 `tool:shell|1|` entries, all logged on 2026-11-26, before the skip deployed.
+                                                                                               
   const empty = reply({
     stdout: "",
     stderr: "",
@@ -1185,7 +1177,7 @@ it("skips exit 1 with nothing on either stream, as in the entries logged before 
 });
 
 it("keys a Node crash on its error line, not on Node's boilerplate or code frame", () => {
-  // From entries grouped as `tool:shell|1|triggeruncaughtexception(`.
+                                                                      
   const strip = JSON.stringify({
     exitCode: 1,
     command: "node --disable-warning=ExperimentalWarning --input-type=module <<'JS'",
@@ -1244,7 +1236,7 @@ it("keys a Node crash on its error line, not on Node's boilerplate or code frame
 });
 
 it("keys a setup warning on what failed, not on the head of an install log cut to its tail", () => {
-  // A repository's `.agents/setup exited 22`, split into groups by where the tail started.
+                                                                                           
   const log = (start: string) =>
     [
       start,
@@ -1276,7 +1268,6 @@ it("keys a setup warning on what failed, not on the head of an install log cut t
 
   expect(new Set(signatures)).toEqual(new Set(["tool:workspace||- .<path> exited <n>"]));
 
-  // The stored summary keeps the problems section, and keys the same way.
   const summary = toolFailure(
     reply({
       state: "warning",
@@ -1291,14 +1282,12 @@ it("keys a setup warning on what failed, not on the head of an install log cut t
   });
   expect(papercutSignature("tool:workspace", summary)).toBe(signatures[0]);
 
-  // A `state` that is not a setup state is a tool's own data: never stored, never setup-clipped.
   const secret = JSON.parse(
     toolFailure(reply({ state: "Bearer private-token", error: "request failed" }))!,
   );
 
   expect(secret).toEqual({ error: "request failed" });
 
-  // Summaries stored before `state` was kept had only the error's first 500 characters.
   expect(
     papercutSignature(
       "tool:workspace",
@@ -1309,7 +1298,6 @@ it("keys a setup warning on what failed, not on the head of an install log cut t
     ),
   ).toBe(signatures[0]);
 
-  // Without a problems section, the end of the log is kept.
   const plain = JSON.parse(
     toolFailure(reply({ state: "warning", error: `${"y".repeat(2000)}\nSetup exited 1` }))!,
   );
@@ -1324,7 +1312,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
   const fetch =
     "From http://github.workspace/example-org/secret-app\n * branch            5e2b8d0c4a7f19e3b6d2c8a04f7e1b9d3c6a2f58 -> FETCH_HEAD\n";
 
-  // c078d578: the real error sat under git fetch's progress lines.
   expect(
     papercutSignature(
       "tool:shell",
@@ -1337,7 +1324,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|1|wc: apps/{,web-v<n>/}agents.md: no such file or directory");
 
-  // The stored summary clips stderr to its head: progress is dropped first, so the error survives.
   const updates = Array.from(
     { length: 7 },
     (_, index) =>
@@ -1350,7 +1336,7 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
       stderr: `${fetch}${updates}\nwc: AGENTS.md: No such file or directory\n`,
       exitCode: 1,
     }),
-    // A path the command did not name: a missing file it typed would be the agent's guess.
+                                                                                           
     { arguments: { command: "git fetch origin && wc -l $(cat files.txt)" } },
   )!;
 
@@ -1359,7 +1345,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     "tool:shell|1|wc: agents.md: no such file or directory",
   );
 
-  // Progress alone leaves no stderr to store; the command names the failure.
   const progressOnly = toolFailure(reply({ stdout: "", stderr: fetch, exitCode: 1 }), {
     arguments: { command: "git fetch origin main" },
   })!;
@@ -1367,7 +1352,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
   expect(JSON.parse(progressOnly)).not.toHaveProperty("stderr");
   expect(papercutSignature("tool:shell", progressOnly)).toBe("tool:shell|1|git");
 
-  // 9542fc7c: progress alone says nothing; the command that ran does.
   expect(
     papercutSignature(
       "tool:shell",
@@ -1380,7 +1364,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|1|git");
 
-  // Other git progress lines are skipped the same way.
   expect(
     papercutSignature(
       "tool:shell",
@@ -1403,7 +1386,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|128|fatal: bad object <hash>");
 
-  // A rejected push is a failure, not progress.
   expect(
     papercutSignature(
       "tool:shell",
@@ -1415,8 +1397,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|1|! [rejected] head -> main (fetch first)");
 
-  // ea14b23a, d5cc5678: a shell reply clipped at 4,000 characters whose only error-like text is
-  // the setup status it ended with: that describes setup, not the command.
   const setup = `,"workspaceSetup":{"state":"warning","updatedAt":1795646315642,"error":"les/.pnpm-7c05e2fa postinstall: Done\\n.../node_modules/.pnpm-7c05e2fa postinstall$ node -e \\"import('./scripts/postinstall.js').catch(() => void 0)\\"\\n.../node_modules/@sentry/.pnpm-7c05e2fa postinstall$ node ./scripts/install.js\\nAgent skills awaiting approval: @tan`;
 
   expect(
@@ -1426,7 +1406,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|1|truncated tool result");
 
-  // pnpm lifecycle lines never name a failure; `: Failed` does.
   const pnpm = [
     ".../node_modules/.pnpm-7c05e2fa postinstall: Done",
     `.../node_modules/.pnpm-7c05e2fa postinstall$ node -e "import('./scripts/postinstall.js').catch(() => void 0)"`,
@@ -1447,7 +1426,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|1|.<path> postinstall: failed");
 
-  // c50d1a16: lint-staged's progress on stderr of a commit that went through.
   const lintStaged = [
     "[STARTED] Backing up original state...",
     "[COMPLETED] Backed up original state in git stash (a3c7e9b21)",
@@ -1471,7 +1449,6 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
     ),
   ).toBe("tool:shell|1|[failed] oxfmt --write [failed]");
 
-  // 967b5f97: vitest's coloured banner is not the key; colour codes never reach a signature.
   expect(
     papercutSignature(
       "tool:shell",
@@ -1486,7 +1463,6 @@ it("keys a failure with nothing on stderr on the command that ran, not on stdout
   const summary = (command: string, stdout: string, exitCode = 1) =>
     toolFailure(reply({ stdout, stderr: "", exitCode }), { arguments: { command } })!;
 
-  // From groups keyed on `✓ built in <n>s`, a grep match and `<p>`.
   const built = summary(
     "pnpm build 2>&1 | tail -3",
     ".cloudflare/output/v1/workers/default/bundle/index.js  5,656.21 kB\n\n✓ built in 3.91s\n",
@@ -1502,7 +1478,7 @@ it("keys a failure with nothing on stderr on the command that ran, not on stdout
       "tool:shell",
       summary("git rev-parse HEAD; git grep -n mcp -- workers/app.ts; sed -n 1,5p a.html", "<p>"),
     ),
-    // The status is the last command's, so it names the group.
+                                                               
   ).toBe("tool:shell|1|sed");
   expect(
     papercutSignature(
@@ -1514,7 +1490,6 @@ it("keys a failure with nothing on stderr on the command that ran, not on stdout
     ),
   ).toBe("tool:shell|1|node");
 
-  // A thrown error printed on stdout still names the failure.
   expect(
     papercutSignature(
       "tool:shell",
@@ -1573,14 +1548,12 @@ it("drops a repeat of one signature from the same conversation within ten second
       }),
     ).toEqual({ id: first, duplicate: true });
 
-    // Another conversation, a later repeat, and manual logs without a conversation all count.
     logAt(store, 1_000_200, { conversationId: "b", message: message(916) });
     logAt(store, 1_010_001, { conversationId: "a", message: message(916) });
     logAt(store, 1_010_002, { message: message(916) });
     logAt(store, 1_010_003, { message: message(916) });
     expect(store.list().total).toBe(5);
 
-    // A repeat right after its entry was resolved is a recurrence, not a duplicate.
     const fixed = logAt(store, 2_000_000, { conversationId: "c", message: message(1) });
     vi.spyOn(Date, "now").mockReturnValueOnce(2_000_100);
     store.resolve({ id: fixed });
@@ -1597,7 +1570,7 @@ it("drops a repeat of one signature from the same conversation within ten second
 it("recomputes open entries' signatures once when the algorithm changes, leaving resolved ones", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const sql = state.storage.sql;
-    // The Agent already ran the current migration; go back to before the version marker.
+                                                                                         
     new Papercuts(sql);
     sql.exec("DROP TABLE app_papercuts_meta");
 
@@ -1614,7 +1587,7 @@ it("recomputes open entries' signatures once when the algorithm changes, leaving
     ] as const;
 
     const messages = {
-      // The shape main stored: the error's first 500 characters, without `state`.
+                                                                                  
       a: JSON.stringify({
         error:
           "npm ERR! code E404\nodules/.pnpm-b82d4e51 postinstall: Done\nSetup finished with problems:\n- .agents/setup exited 22",
@@ -1673,7 +1646,6 @@ it("recomputes open entries' signatures once when the algorithm changes, leaving
       sql.exec("SELECT value FROM app_papercuts_meta WHERE key = 'signature_version'").one().value,
     ).toBe(SIGNATURE_VERSION);
 
-    // Once: a later start leaves signatures alone.
     sql.exec("UPDATE app_papercuts SET signature = 'kept' WHERE id = 'a'");
     new Papercuts(sql);
     expect(signatures().a).toBe("kept");
@@ -1713,7 +1685,6 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const capture = agent["captureToolFailure"].bind(agent);
 
-    // Never failures: a call skipped for the owner's steer, and calls a restart cut off.
     await capture(
       { name: "mcp" },
       harness("blocked", `Tool call blocked: ${STEER_TOOL_SKIP}`),
@@ -1733,13 +1704,13 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
       harness("interrupted", "Tool shell was interrupted by a restart and may have partially run"),
       conversationId,
     );
-    // A command still running when its own call was aborted.
+                                                             
     await capture(shell, killed, conversationId, true);
   });
   expect(await logged()).toEqual([]);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    // Nobody here stopped the run: a genuine abort, or a command killed by something else.
+                                                                                           
     await agent["captureToolFailure"](
       shell,
       harness("aborted", "Tool shell was aborted"),
@@ -1750,7 +1721,7 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
       killed,
       conversationId,
     );
-    // Other blocks are still failures.
+                                       
     await agent["captureToolFailure"](
       { name: "github" },
       harness("blocked", "Tool call blocked: read-only session"),
@@ -1760,7 +1731,7 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
   expect(await logged()).toHaveLength(3);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    // After the owner stops the run, the calls it had in flight are not failures.
+                                                                                  
     agent["stops"].set(String(conversationId), {
       at: Date.now(),
       calls: new Set(["call_github", "call_shell"]),
@@ -1771,7 +1742,7 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
       conversationId,
     );
     await agent["captureToolFailure"]({ id: "call_shell", ...shell }, killed, conversationId);
-    // The replacement run's own calls are.
+                                           
     await agent["captureToolFailure"]({ id: "call_next", ...shell }, killed, conversationId);
   });
   const rows = await logged();
@@ -1787,7 +1758,7 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
 });
 
 it("groups preview errors across ports, times and pages under the current signatures", () => {
-  // Messages from preview.ts and browser-preview.ts; their varying parts must not split groups.
+                                                                                                
   const pairs = [
     [
       "Dev server on port 5173 exited at 2026-11-27T10:00:00.000Z; check preview status logs, then use preview start again",
@@ -1877,7 +1848,6 @@ it("never logs guidance: the tool answering as designed, from the replies the lo
   ] as const)
     expect(toolFailure(text(value), call)).toBeUndefined();
 
-  // A 404 for the repository itself, a refused log and other codes still point to a problem.
   for (const [value, call] of [
     [
       { ok: false, code: "provider_error", message: "Provider returned HTTP 404: Not Found" },
@@ -1901,10 +1871,8 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
   const shell = (command: string, value: { stdout?: string; stderr?: string; exitCode: number }) =>
     toolFailure(reply({ stdout: "", stderr: "", ...value }), { arguments: { command } });
 
-  // From the catch-all groups `tool:shell|1|git`, `|1|sed`, `|1|curl`, `|2|grep`, `|2|git`,
-  // `|1|cat`, `|2|ls` and the missing-path ones: the agent's own guesses.
   for (const [command, value] of [
-    // The last command is rg or grep answering "no"; the `|` inside its quotes is not a pipe.
+                                                                                              
     [
       "git status --short; find . -name AGENTS.md -not -path '*/node_modules/*' -not -path '*/.git/*'; rg -n 'Widget|Gadget|render-item|exportItems|itemData\\.size' --glob '!*.lock' --glob '!pnpm-lock.yaml'",
       { stdout: "./AGENTS.md\n./worker/AGENTS.md\n./web/AGENTS.md", exitCode: 1 },
@@ -1917,12 +1885,12 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       'curl -s http://browser.workspace/json/version; echo; hostname -I 2>/dev/null; ls web/node_modules/.bin | grep -i -E "^vite$|playwright|puppeteer"; ls node_modules/.bin | grep -iE "playwright|puppeteer"',
       { stdout: '{"Browser":"Cloudflare Browser Run"}\n10.0.0.1 fd00::11', exitCode: 1 },
     ],
-    // A heredoc's body is not commands: the status is the grep after it.
+                                                                         
     [
       "python3 - <<'EOF'\np='a.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('a|b', 'c; d'))\nEOF\ngit diff --stat; grep -n 'items' src/routes/items.ts",
       { stdout: " 3 files changed, 38 insertions(+), 27 deletions(-)", exitCode: 1 },
     ],
-    // Its stderr sent to /dev/null: a probe the agent expected might fail.
+                                                                           
     [
       "cat AGENTS.md | head -80; echo ----; cd services/api; cat config.* 2>/dev/null | head -60; cat AGENTS.md 2>/dev/null",
       { stdout: '  "name": "api",\n}', exitCode: 1 },
@@ -1935,7 +1903,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       "git ls-files | grep -iE 'docker|compose' ; ls -la; cat AGENTS.md CLAUDE.md 2>/dev/null | head -50; ls .claude .agents 2>/dev/null",
       { stdout: "… `main`. The deploy workflow", exitCode: 2 },
     ],
-    // Paths the command named that don't exist, on stderr or (with 2>&1) at the end of stdout.
+                                                                                               
     [
       "grep -rho '\"ACCESS_[A-Z_]*\"[^}]*' .cloudflare/output 2>/dev/null | head -4; ls .cloudflare/output/v1/workers/default/",
       {
@@ -1992,7 +1960,6 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
   ] as const)
     expect(shell(command, value), command).toBeUndefined();
 
-  // Real failures still log: the environment, not the agent's typing.
   for (const [command, value, signature] of [
     [
       "cat AGENTS.md worker/AGENTS.md; cat package.json; npx --yes pnpm@latest install",
@@ -2013,7 +1980,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stderr: "bash: line 1: terraform: command not found", exitCode: 127 },
       "tool:shell||command not found: terraform",
     ],
-    // A thrown error on stdout outranks a silenced or no-match ending.
+                                                                       
     [
       'grep -n "apt-get\\|python3" Dockerfile | head -20; python3 -c "import yaml" 2>&1; which strings go terraform',
       {
@@ -2028,7 +1995,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stderr: "fatal: git cat-file: could not get object info", exitCode: 128 },
       "tool:shell|128|fatal: git cat-file: could not get object info",
     ],
-    // A missing path the command did not name, as a `cd $(npm root -g)/npm` into a broken prefix.
+                                                                                                  
     [
       'cd $(npm root -g)/npm && grep -rn "devEngines" lib | head -20',
       {
@@ -2038,7 +2005,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       },
       "tool:shell|1|bash: line <n>: cd: <path>: no such file or directory",
     ],
-    // A thrown error on stdout outranks a missing path on stderr from an earlier command.
+                                                                                          
     [
       `cat missing.txt; node -e 'throw new Error("build failed")' 2>&1`,
       {
@@ -2049,8 +2016,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       },
       "tool:shell|1|cat: missing.txt: no such file or directory",
     ],
-    // Without pipefail a pipeline's status is its last command's, which names the group, unless
-    // that is an output filter like tail.
+
     [
       `printf '%s\n' data | node -e 'console.log("checks failed"); process.exitCode = 1'`,
       { stdout: "checks failed", exitCode: 1 },
@@ -2061,7 +2027,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stdout: "Tests 1 failed", exitCode: 1 },
       "tool:shell|1|pnpm",
     ],
-    // Mixed with a missing path, another error still logs.
+                                                           
     [
       "cat missing.txt; pnpm build",
       {
@@ -2070,14 +2036,13 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       },
       "tool:shell|1|error: build failed with <n> error",
     ],
-    // An unsilenced command that printed only to stdout is still a failure, keyed on the command
-    // whose status it is.
+
     [
       "cat package.json; pnpm lint",
       { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
       "tool:shell|1|pnpm",
     ],
-    // Also when the stored command is clipped before that part.
+                                                                
     [
       `git status; ${"sed -n '1,80p' src/papercuts.ts; ".repeat(10)}pnpm lint`,
       { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
@@ -2138,7 +2103,7 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
   });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-    // As the afterTool hook does: every result is checked for a setup that ended badly.
+                                                                                        
     const capture = async (
       call: { name: string; arguments?: object },
       result: Parameters<typeof toolFailure>[0],
@@ -2171,8 +2136,6 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
       );
     }
 
-    // A checkout or attach reports it under `setup`: a new attempt counts once, however often
-    // it is read after.
     for (const command of ["ls", "pwd"]) {
       await capture(
         {
@@ -2197,7 +2160,6 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
       );
     }
 
-    // The same setup's end, read again by a successful shell call, isn't counted again.
     await capture(
       { name: "shell", arguments: { command: "ls" } },
       reply({
@@ -2209,7 +2171,6 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
       second,
     );
 
-    // Not infrastructure: a 404 and an ordinary command failure are only counted.
     await capture(
       github("read_file"),
       providerError("Provider returned HTTP 404: Not Found"),
@@ -2227,7 +2188,7 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     ["system:github-403", 2],
     ["system:github-5xx", 2],
     ["system:push-permission", 2],
-    // Two sessions' setup, plus one more attempt read through attach and shell: once each.
+                                                                                           
     ["system:workspace-setup", 3],
   ]);
   expect(rows.every((row) => row.last_seen_at !== null && row.resolved_at === null)).toBe(true);
@@ -2237,12 +2198,11 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     "tool:workspace",
   ]);
 
-  // A group counts the repeats, and a resolved system entry opens a new one when it comes back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const store = new Papercuts(state.storage.sql);
     const push = store.groups().groups.find((group) => group.source === "system:push-permission");
     expect(push).toMatchObject({ count: 2, sessions: 1 });
-    // First seen two days ago, last seen a minute ago: a fix merged yesterday didn't fix it.
+                                                                                             
     state.storage.sql.exec(
       "UPDATE app_papercuts SET created_at = ?, last_seen_at = ? WHERE id = ?",
       Date.now() - 2 * 86_400_000,
@@ -2323,15 +2283,14 @@ it("counts tool failures by day, signature and session, and reads the most wides
 
     const often = JSON.stringify({ exitCode: 2, stderr: "fatal: bad object", command: "git log" });
 
-    // `often` fails five times in one session; `flaky` once each in three sessions, over two days.
     for (let index = 0; index < 5; index++) record(now - index, "a", often);
     record(now - 86_400_000, "a", flaky);
     record(now, "b", flaky, "Example-Org/Other-App");
     record(now, "c", flaky);
-    // Older than the 30 days kept: dropped when a later failure is recorded.
+                                                                             
     record(now - 31 * 86_400_000, "d", flaky);
     record(now, "c", flaky);
-    // The same session after switching repositories: counted under each repository.
+                                                                                    
     record(now, "c", flaky, "example-org/other-app");
 
     vi.spyOn(Date, "now").mockReturnValue(now);
@@ -2394,7 +2353,7 @@ it(
     const bodies: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
       const body = String(init?.body ?? "");
-      // The session title is generated alongside: not one of this conversation's turns.
+                                                                                        
       const title = body.includes("as a short title");
       const index = title ? calls.length : bodies.length;
 
@@ -2476,7 +2435,6 @@ it("resolves open tool-failure papercuts as stale once, leaving every other entr
       log("workspace:checkpoint", "Workspace save timed out"),
     ];
 
-    // As on the first start after deploy.
     state.storage.sql.exec("DELETE FROM app_papercuts_meta WHERE key = ?", TOOL_PAPERCUTS_RETIRED);
     store = new Papercuts(state.storage.sql);
 
@@ -2493,7 +2451,6 @@ it("resolves open tool-failure papercuts as stale once, leaving every other entr
 
     for (const id of kept) expect(store.read(id).resolved_at).toBeNull();
 
-    // It ran once: a later start leaves a new tool entry open.
     const later = log("tool:shell", "Later failure");
     store = new Papercuts(state.storage.sql);
     expect(store.read(later).resolved_at).toBeNull();
@@ -2530,7 +2487,6 @@ it("groups a worker's forwarded failure with the same failure from another worke
     const store = new Papercuts(state.storage.sql);
     const failure = { repository: "org/repo", message: "rg: not found", source: "tool:shell" };
 
-    // Two session objects and `owner`'s own session hitting the same failed tool call: one group.
     store.recordToolFailure({
       ...failure,
       conversationId: "worker-a",

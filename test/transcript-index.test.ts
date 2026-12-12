@@ -9,10 +9,8 @@ import { mockFetch } from "./titles";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** A secret the owner has stored (a connected Claude API key), so redact() knows it by value. */
 const storedSecret = "stored-owner-secret-value-7f3a9c";
 
-/** Credential formats redact() must catch without knowing them. Made up; none is real. */
 const leaks = {
   aws: "AKIAZZTESTEXAMPLE7QX",
   github: `ghp_${"T3stT0ken".repeat(4)}`,
@@ -20,7 +18,7 @@ const leaks = {
   jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.c2lnbmF0dXJldGVzdHZhbHVl",
   pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKjtestpemblockbodyQQ\n-----END RSA PRIVATE KEY-----",
   assignment: "DB_PASSWORD=hunter2zebra",
-  /** Quoted with spaces: JSON escaping its quotes must not hide it from redaction. */
+                                                                                      
   quoted: 'export DB_PASSWORD="dollar test password"',
 };
 
@@ -121,7 +119,6 @@ async function rows(conversationId?: ConversationId) {
   );
 }
 
-/** Send a prompt; resolves once the message is queued. */
 async function send(id: string, content: string) {
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
@@ -134,14 +131,12 @@ async function send(id: string, content: string) {
   return conversationOf(id);
 }
 
-/** Wait until a conversation's index has a row `found` accepts. */
 async function indexed(conversationId: ConversationId, found: (row: Row) => boolean) {
   await expect
     .poll(async () => (await rows(conversationId)).some(found), { timeout: 10_000 })
     .toBe(true);
 }
 
-/** Send a prompt and wait until its turn has been indexed through its final answer. */
 async function run(id: string, content: string, final: string) {
   const conversationId = await send(id, content);
 
@@ -150,7 +145,6 @@ async function run(id: string, content: string, final: string) {
   return conversationId;
 }
 
-/** Every term the FTS index holds, read through fts5vocab rather than the content table. */
 async function vocabulary() {
   return runInDurableObject(agent(), (_, state) => {
     state.storage.sql.exec(
@@ -218,10 +212,8 @@ it("indexes a turn's text, tool calls and tool results when it ends", async () =
     ]),
   );
 
-  // The dolly tool's calls and results (copies of other sessions) are left out.
   expect(indexed.some((row) => row.tool === "dolly")).toBe(false);
 
-  // The FTS index finds it, ranked, with a snippet.
   const hits = await runInDurableObject(agent(), (_, state) =>
     state.storage.sql
       .exec<{ role: string; snippet: string }>(
@@ -235,7 +227,6 @@ it("indexes a turn's text, tool calls and tool results when it ends", async () =
   expect(hits.map((hit) => hit.role).sort()).toEqual(["assistant", "assistant", "user"]);
   expect(hits[0]?.snippet).toContain("[flamingo]");
 
-  // A second turn indexes only what is new: the watermark moved past the first.
   model([answer("Rolled the flamingo migration back")]);
   await run(id, "Roll it back", "Rolled the flamingo migration back");
   const again = await rows(conversationId);
@@ -327,10 +318,8 @@ it("never writes a known secret or a credential shape into the index", async () 
   const id = await session();
   const conversationId = await send(id, prompt);
 
-  // The final answer is redacted too, so wait for the row that starts with it.
   await indexed(conversationId, (row) => row.text.startsWith("Echo:"));
 
-  // A tool result serialized as JSON, as shell's is, with a quoted credential in its output.
   await runInDurableObject(agent(), async (instance) => {
     const result: ToolResultMessage = {
       role: "toolResult",
@@ -349,7 +338,6 @@ it("never writes a known secret or a credential shape into the index", async () 
       timestamp: Date.now(),
     };
 
-    // A structured MCP result: an opaque token known only by its field name.
     const structured: ToolResultMessage = {
       ...result,
       toolCallId: "call_mcp",
@@ -418,7 +406,6 @@ it("backfills existing sessions in slices and resumes after an interruption", as
 
   const before = await rows();
 
-  // Forget the index, as if these sessions predated it.
   await runInDurableObject(agent(), async (_, state) => {
     state.storage.sql.exec(`DELETE FROM app_transcript_text`);
     state.storage.sql.exec(
@@ -428,7 +415,6 @@ it("backfills existing sessions in slices and resumes after an interruption", as
     await state.storage.delete("migration:transcript-index");
   });
 
-  // One small slice stops partway through the first session.
   const partial = await runInDurableObject(agent(), async (instance, state) => ({
     done: await instance["transcripts"].backfillSlice(1),
     cursor: await state.storage.get<number>("transcript-index:backfill-cursor"),
@@ -439,7 +425,6 @@ it("backfills existing sessions in slices and resumes after an interruption", as
   expect((await rows()).length).toBeGreaterThan(0);
   expect((await rows()).length).toBeLessThan(before.length);
 
-  // Evicted mid-backfill: the restarted object resumes it by itself and finishes it.
   await abortAllDurableObjects();
   await SELF.fetch("https://worker/api/sessions", { headers });
 
@@ -451,7 +436,6 @@ it("backfills existing sessions in slices and resumes after an interruption", as
     )
     .toBe(true);
 
-  // Exactly what turn-end indexing wrote, nothing twice, and the FTS index agrees.
   expect(await rows()).toEqual(before);
   await runInDurableObject(agent(), (_, state) => {
     state.storage.sql.exec(

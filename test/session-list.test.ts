@@ -33,7 +33,7 @@ async function seed() {
     );
 
     await state.storage.put("session:legacy-id", conversation.id);
-    // Sessions from before metadata was recorded at creation have none.
+                                                                        
     await state.storage.delete(`session-meta:${conversation.id}`);
     await harness.commit(async (tx) => {
       const workspace = await tx.doc(ConversationWorkspace, conversation.id);
@@ -41,7 +41,7 @@ async function seed() {
         { repository: "octocat/project", ref: "main" },
         String(conversation.id),
       );
-      // Simulate a deployment predating the coordination index.
+                                                                
       (await tx.doc(SessionIndex)).ids = {};
       await tx.appendEntry(conversation.id, {
         kind: "pi.input",
@@ -66,7 +66,7 @@ it("discovers legacy sessions without browser storage and retains their public I
   const expected = [
     {
       id: "legacy-id",
-      // Sessions from before workspaces were recorded are workspaces of their own.
+                                                                                   
       workspaceId: "legacy-id",
       title: "Fix mobile discovery",
       model: "gpt-6-luna",
@@ -74,7 +74,7 @@ it("discovers legacy sessions without browser storage and retains their public I
       repository: "octocat/project",
       ref: "main",
       updatedAt: 259,
-      // Frozen at the time it was ordered by before owner prompts were recorded.
+                                                                                 
       promptedAt: 259,
       archived: false,
       running: false,
@@ -89,12 +89,10 @@ it("discovers legacy sessions without browser storage and retains their public I
 it("freezes the owner prompt time of sessions from before it was recorded, once", async () => {
   await seed();
 
-  // A worker the owner kept as a tab counts toward its workspace's order, so it is frozen too.
   const kept = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const harness = agent["harness"];
     const parent = (await state.storage.get<ConversationId>("session:legacy-id"))!;
 
-    // Owned through an anchor task, as spawn_task creates its workers.
     const worker = await harness.commit(async (tx) => {
       const anchor = await tx.createTask(Anchor, null, {
         ownership: { kind: "conversation" },
@@ -124,7 +122,6 @@ it("freezes the owner prompt time of sessions from before it was recorded, once"
     promptedAt: 400,
   });
 
-  // A later message that isn't the owner's (a schedule, a CI wake, a worker's report) leaves it.
   const before = Date.now();
 
   const later = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
@@ -138,8 +135,6 @@ it("freezes the owner prompt time of sessions from before it was recorded, once"
       });
     }, BACKGROUND_CONTEXT);
 
-    // A session created after the backfill, as Slack or GitHub intake creates one, gets no
-    // prompt time until the owner prompts it, but its creation is recorded.
     const fresh = await harness.createConversation(
       { ownership: { kind: "ownerless" } },
       BACKGROUND_CONTEXT,
@@ -151,7 +146,6 @@ it("freezes the owner prompt time of sessions from before it was recorded, once"
   const created = (await list()).find((session) => session.id === String(later))?.createdAt ?? 0;
   expect(created).toBeGreaterThanOrEqual(before);
 
-  // A teammate's later reply moves its activity, not its creation, which orders it.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent["harness"].commit(async (tx) => {
       await tx.appendEntry(later, {
@@ -214,7 +208,6 @@ it("reuses saved transcript summaries for 35 active and 85 archived sessions aft
       }
     }, BACKGROUND_CONTEXT);
 
-    // Like sessions from before metadata was recorded at creation, only archive choices.
     for (const id of ids.slice(0, 35)) await state.storage.delete(`session-meta:${id}`);
 
     for (const id of ids.slice(35))
@@ -228,7 +221,6 @@ it("reuses saved transcript summaries for 35 active and 85 archived sessions aft
   expect(initial.filter((session) => session.archived)).toHaveLength(85);
   await abortAllDurableObjects();
 
-  // Count full transcript-page reads, not the lightweight tip check used for invalidation.
   const entries = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const conversation = await agent["harness"].conversation(firstId, BACKGROUND_CONTEXT);
 
@@ -274,12 +266,10 @@ it("redacts cached titles again when credentials change", async () => {
     }, BACKGROUND_CONTEXT);
   });
 
-  // Connecting a subscription also creates the chief of staff (chief.ts); it is not this session.
   const titled = async () => (await list()).find((session) => !session.chief)?.title;
 
   expect(await titled()).toBe(`Check ${key}`);
-  // Through the credential writer, as connecting a subscription stores one: that is what drops
-  // owner's in-memory redaction list (redaction-secrets.ts).
+
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key })),
   );
@@ -334,7 +324,6 @@ it("persists archive choices across restarts and rejects the retired browser imp
 it("pins a workspace across restarts, keeping its pin time when pinned again", async () => {
   await seed();
 
-  // Strings are allowed only to prove the API rejects them.
   const update = (body: { pinned?: boolean | string; archived?: boolean | string }) =>
     SELF.fetch("https://worker/api/sessions/legacy-id", {
       method: "PUT",
@@ -351,7 +340,6 @@ it("pins a workspace across restarts, keeping its pin time when pinned again", a
   await abortAllDurableObjects();
   expect((await list())[0].pinnedAt).toBe(pinnedAt);
 
-  // Pinning again, or archiving and restoring, leaves the workspace where it was in Pinned.
   expect((await update({ pinned: true })).status).toBe(200);
   expect((await update({ archived: true })).status).toBe(200);
   expect((await update({ archived: false })).status).toBe(200);
@@ -368,7 +356,6 @@ it("pins a workspace across restarts, keeping its pin time when pinned again", a
   expect((await update({ pinned: "yes" })).status).toBe(400);
   expect((await update({})).status).toBe(400);
 
-  // A malformed field fails the whole update instead of applying only the valid pin.
   expect((await update({ archived: "yes", pinned: true })).status).toBe(400);
   expect((await list())[0].pinnedAt).toBeUndefined();
 });
@@ -407,7 +394,6 @@ it("reports a pull request opened deep in the transcript and remembers it after 
         ],
       });
 
-      // Push the result outside the newest page.
       for (let i = 0; i < 80; i++) {
         await tx.appendEntry(conversation!, {
           kind: "pi.input",
@@ -423,7 +409,6 @@ it("reports a pull request opened deep in the transcript and remembers it after 
     url: "https://github.com/octocat/project/pull/42",
   };
 
-  // GitHub is not connected in tests, so state is unknown rather than an error.
   expect((await list())[0].pullRequest).toEqual(pullRequest);
   await abortAllDurableObjects();
   expect((await list())[0].pullRequest).toEqual(pullRequest);
@@ -477,7 +462,6 @@ it("marks sessions with an in-flight agent turn as running", async () => {
     .toBe(false);
 });
 
-/** Arguments of the calls this file's model fake makes. */
 type CallArguments = { prompt?: string; in_minutes?: number; url?: string };
 
 type Call = { id: string; name: string; input: CallArguments };
@@ -490,7 +474,6 @@ const callItem = ({ id, name, input }: Call) => ({
   arguments: JSON.stringify(input),
 });
 
-/** One Responses API stream event: its type and that type's fields. */
 type StreamEvent = {
   type: string;
   output_index?: number;
@@ -524,7 +507,6 @@ function completed(output: ReturnType<typeof callItem>[]) {
   };
 }
 
-/** A Codex model response of one or more function calls, as the ChatGPT backend streams it. */
 function functionCalls(...calls: Call[]) {
   const items = calls.map(callItem);
 
@@ -543,10 +525,6 @@ function functionCalls(...calls: Call[]) {
   });
 }
 
-/**
- * A response that starts streaming one call once `start` settles, holds it half written, and
- * finishes it once `finish` settles: the step is in the live doc before any tool task exists.
- */
 function streamedCall(call: Call, start: Promise<void>, finish: Promise<void>) {
   const item = callItem(call);
   const encoder = new TextEncoder();
@@ -594,7 +572,6 @@ async function connectOpenAI(refresh: string) {
   });
 }
 
-/** An open sidebar socket, counting the "refetch the list" messages it gets. */
 async function openFeed() {
   const response = await SELF.fetch("https://worker/api/events", {
     headers: { ...headers, Upgrade: "websocket", Origin: "https://worker" },
@@ -656,8 +633,6 @@ it("says what a running session is doing, redacted, and tells open sidebars when
   let asked = 0;
   let fetching = false;
 
-  // The model asks for a schedule_prompt call, then streams a web_fetch call that the test holds
-  // half written, of a page the test holds open, then fails, which ends the run.
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = new Request(input, init);
 
@@ -693,21 +668,19 @@ it("says what a running session is doing, redacted, and tells open sidebars when
   const session = async () => (await list()).find((item) => item.id === id);
 
   try {
-    // The tool call's arguments are redacted before they are summarised, like titles.
+                                                                                      
     await expect
       .poll(async () => (await session())?.activity)
       .toBe("schedule_prompt in 1h · Deploy with [redacted]");
     expect(await session()).toMatchObject({ running: true });
 
-    // Force the activity path after the structural graph message has settled, then read the
-    // socket delta: it must carry the redacted line under the same public ID as the list.
     await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
       const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
       const sessionsFeed = agent["sessionsFeed"];
       const entry = sessionsFeed["watched"].get(String(conversation));
 
       if (!entry) throw new Error("the running session is not watched");
-      // Let the graph's structural message clear, then exercise the activity path alone.
+                                                                                         
       sessionsFeed["clearTrailing"]();
       entry.text = undefined;
       sessionsFeed["dirty"].add(String(conversation));
@@ -724,14 +697,11 @@ it("says what a running session is doing, redacted, and tells open sidebars when
       )
       .toBe("schedule_prompt in 1h · Deploy with [redacted]");
 
-    // The next generation is waiting on the model: its start has been announced already, and
-    // nothing else the list shows changes until the model streams the next call.
     await expect.poll(() => asked).toBe(2);
     await pause(500);
     const before = feed.announced;
     startStreaming();
 
-    // A call still streaming is announced from the live doc, before any tool task exists.
     await expect.poll(() => feed.announced, { timeout: 5_000 }).toBeGreaterThan(before);
     expect(await session()).toMatchObject({ running: true, activity: "Reading the web" });
     expect(fetching).toBe(false);
@@ -739,7 +709,6 @@ it("says what a running session is doing, redacted, and tells open sidebars when
     finishStreaming();
     await expect.poll(() => fetching).toBe(true);
 
-    // Unchanged activity is not announced again. Wait out the trailing coalescing window first.
     await pause(1_100);
     const settled = feed.announced;
     await pause(2_500);
@@ -748,7 +717,7 @@ it("says what a running session is doing, redacted, and tells open sidebars when
 
     servePage();
     await expect.poll(async () => (await session())?.running).toBe(false);
-    // Only running sessions say what they are doing.
+                                                     
     expect((await session())?.activity).toBeUndefined();
   } finally {
     startStreaming();
@@ -769,8 +738,6 @@ it("keeps a round's running call in reach and folds several sessions' moves into
   const waiting = new Set<string>();
   const fetching = new Set<string>();
 
-  // Each session asks for five calls in one round, waits on the model until the test releases
-  // it, then fetches a page the test holds open, then fails, which ends its run.
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const request = new Request(input, init);
     const page = /^https:\/\/docs\.example\.com\/(\w+)$/.exec(request.url);
@@ -818,7 +785,7 @@ it("keeps a round's running call in reach and folds several sessions' moves into
   };
 
   try {
-    // Five results landed after the round's assistant entry; its last call is still found.
+                                                                                           
     await expect.poll(() => waiting.size).toBe(3);
     expect(await activities()).toEqual(tags.map((tag) => `schedule_prompt in 5h · ${tag} 5`));
 
@@ -826,7 +793,6 @@ it("keeps a round's running call in reach and folds several sessions' moves into
     const before = feed.announced;
     release();
 
-    // Three sessions move at once: one feed-wide announcement, then quiet.
     await expect.poll(() => fetching.size).toBe(3);
     await expect.poll(() => feed.announced, { timeout: 5_000 }).toBeGreaterThan(before);
     await pause(2_500);

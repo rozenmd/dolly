@@ -2,13 +2,8 @@ import { ArrowUpTrayIcon } from "@heroicons/react/24/outline";
 import { useEffect, useRef, useState } from "react";
 import { useWindowFileDrop } from "../lib/drop-zone";
 
-/** Matches the overlay's CSS fade, so the element leaves the top layer once it is invisible. */
 const FADE_MS = 120;
 
-/**
- * The window-wide file drop zone. One overlay for every route, above dialogs and menus, driven by
- * window listeners; the composer that receives the files is the registered attach target.
- */
 export function WindowDropZone() {
   const [visible, setVisible] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -17,8 +12,6 @@ export function WindowDropZone() {
 
   useWindowFileDrop(setVisible);
 
-  // The top layer is what puts the overlay above a modal <dialog>; without the Popover API the
-  // element still covers the app but cannot rise above one.
   useEffect(() => {
     setPopover("showPopover" in HTMLElement.prototype);
   }, []);
@@ -47,8 +40,6 @@ export function WindowDropZone() {
     };
   }, [mounted, popover]);
 
-  // Dev preview only: a real OS drag cannot be started by the preview tool, so `?drop-preview=1`
-  // keeps a file drag over the window, which shows the overlay exactly as a drag would.
   useEffect(() => {
     if (!import.meta.env.DEV) return;
 

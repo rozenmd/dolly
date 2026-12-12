@@ -123,7 +123,7 @@ test("uses a weak scoped ETag on the next conditional read, not a different scop
   const focus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await focus();
   await expect.poll(() => validators.length).toBe(2);
-  // A new version after that 304 still applies against its confirmed body.
+                                                                           
   (await connected.promise).send(
     JSON.stringify({
       type: "sessions",
@@ -404,7 +404,7 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
   }
 
   await discarded.promise;
-  // Dispatch recovery only after the routed result has been consumed by loadScope.
+                                                                                   
   await page.waitForTimeout(100);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect.poll(() => pinned).toEqual([undefined, '"1:pinned"', '"1:pinned"']);
@@ -439,7 +439,7 @@ test("legacy zero and unversioned responses never become conditional list reques
 }) => {
   await page.addInitScript((row) => {
     localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify([row]));
-    // Older clients persisted this when a list response had no parseable ETag.
+                                                                               
     localStorage.setItem("dolly.sessions.version.v1", "0");
   }, task);
   const validators: (string | undefined)[] = [];
@@ -494,7 +494,7 @@ test("an unsolicited 304 cannot confirm a legacy zero cache", async ({ page }) =
     });
   });
   await page.goto("/");
-  // Without a validator the client must retry, not accept the old list and wait for a poll.
+                                                                                            
   await expect(page.getByRole("heading", { name: "Recovered", exact: true })).toBeVisible();
   expect(validators).toEqual([undefined, undefined]);
 });
@@ -527,7 +527,7 @@ test("a failed cache write drops the stored proof and reload fetches the body", 
   expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2"))).toBeNull();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByRole("heading", { name: "Version 43", exact: true })).toBeVisible();
-  // Storage is still full. Neither the focus read nor a fresh tab may reuse the failed proof.
+                                                                                              
   await page.reload();
   await expect(page.getByRole("heading", { name: "Version 43", exact: true })).toBeVisible();
   expect(offered).toEqual([undefined, '"41:active"', undefined, undefined]);
@@ -545,8 +545,7 @@ test("new and legacy writers cannot pair one tab's body with another tab's valid
       const result = get.call(this, name);
 
       if (name === key) {
-        // Interleave at the exact storage read boundary. Both generations can be written by
-        // another tab, but there is only one read from which to hydrate rows AND proof.
+
         Storage.prototype.getItem = get;
         const other = [{ ...row, title: "Other tab" }];
         localStorage.setItem(key, JSON.stringify({ rows: other, version: 41, activeCount: 1 }));
@@ -610,7 +609,7 @@ for (const entry of [
 test("Active membership follows the server for a readonly work row, including order and local edits across reload", async ({
   page,
 }) => {
-  // A readonly work session looks like a review, but is not in GitHubThreads. Active serves it.
+                                                                                                
   const readonlyWork = { ...task, automation: "review", updatedAt: 2 };
   const other = { ...task, id: "other", title: "Other work", updatedAt: 4 };
 
@@ -657,8 +656,7 @@ test("Active membership follows the server for a readonly work row, including or
   await page.reload();
   await expect.poll(() => validators).toEqual([undefined, '"2:active"']);
   await expect.poll(() => Boolean(transcript)).toBe(true);
-  // Transcript traffic can update the timestamp before a list delta. This is a local overlay,
-  // even when the row cosmetically looks like another scope; it must survive only provisionally.
+
   transcript!.send(
     JSON.stringify({
       entries: [
@@ -729,7 +727,6 @@ test("a startup 304 that lost its Active proof immediately catches up without a 
     release.resolve();
   }
 
-  // No focus, list announcement or synthetic poll: the now-useless 304 itself owes a read.
   await expect.poll(() => offered).toEqual(['"40:active"', undefined]);
   await expect(page.getByRole("heading", { name: "Current body", exact: true })).toBeVisible();
   expect((await cache(page))?.proof).toEqual({ version: 41, activeCount: 1 });
@@ -748,7 +745,7 @@ test("a startup 304 for Active reconciles a stale pinned review from the cache t
 
   await page.addInitScript(
     (rows) => {
-      // The previous tab received its Active 200 after an unpin and reloaded before Pinned's response.
+                                                                                                       
       localStorage.setItem(
         "dolly.sessions.cache.v2",
         JSON.stringify({ rows, version: 41, activeCount: 1 }),

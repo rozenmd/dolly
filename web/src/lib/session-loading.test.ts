@@ -59,7 +59,7 @@ it("pauses retries while hidden, resets on success, resumes online and stops on 
     expect(load).toHaveBeenCalledTimes(2);
 
     browser.dispatchEvent(new Event("focus"));
-    await vi.advanceTimersByTimeAsync(300); // The success reset the next failure to the first wait.
+    await vi.advanceTimersByTimeAsync(300);                                                         
     expect(load).toHaveBeenCalledTimes(4);
     browser.dispatchEvent(new Event("online"));
     await vi.advanceTimersByTimeAsync(5_000);
@@ -93,15 +93,14 @@ describe("selection after a successful list", () => {
   });
 
   it("opens the same session for a public id typed in another case", () => {
-    // A legacy UUID link, and a remembered choice from before the case rule: both are the same
-    // session as the lower-case row the list carries.
+
     expect(nextSelection(saved, "3F0C9A52-6B1E-4D7A-9C2F-8A1B2C3D4E5F", "", false)).toBe(
       "3f0c9a52-6b1e-4d7a-9c2f-8a1b2c3d4e5f",
     );
     const withMinted = [...saved, { ...row, id: "abcdef123456", promptedAt: 1 }];
 
     expect(nextSelection(withMinted, undefined, "ABCDEF123456", true)).toBe("abcdef123456");
-    // A decimal conversation id has no case to normalise.
+                                                          
     expect(nextSelection(saved, "12", "", false)).toBe("12");
   });
 
@@ -109,7 +108,7 @@ describe("selection after a successful list", () => {
     expect(nextSelection(saved, undefined, "remembered", true)).toBe("remembered");
     expect(nextSelection(saved, undefined, "missing", true)).toBe("last");
     const archived = saved.map((item) => ({ ...item, archived: item.id === "remembered" }));
-    // The feed discards an invalid provisional id, without opening the fallback until Back.
+                                                                                            
     expect(nextSelection(archived, undefined, "remembered", false)).toBe("");
     expect(nextSelection(archived, undefined, "remembered", true)).toBe("last");
     expect(nextSelection(archived, "remembered", "", false)).toBe("remembered");

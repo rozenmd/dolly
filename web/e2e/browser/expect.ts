@@ -3,17 +3,14 @@ import type { Json } from "./cdp";
 import { Locator, VISIBLE } from "./locator";
 import { Page, sleep } from "./page";
 
-/** Playwright's default assertion timeout. */
 const TIMEOUT = 5_000;
 
 type Options = { timeout?: number };
 
-/** What an assertion compares against, for its failure message. */
 type Expected = string | number | RegExp | undefined;
 
 type Check = (locator: Locator, elements: string[]) => Promise<{ pass: boolean; actual: string }>;
 
-/** Evaluate on the single matching element; zero elements yields undefined, several are a strict-mode violation. */
 const one = async <T>(
   locator: Locator,
   elements: string[],
@@ -30,7 +27,6 @@ const one = async <T>(
 
 const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
 
-/** Playwright's text assertions are case-sensitive, with whitespace normalized. */
 const textPasses = (actual: string, expected: string | RegExp, contain: boolean) => {
   if (expected instanceof RegExp) return expected.test(normalize(actual));
 
@@ -154,7 +150,6 @@ class LocatorAssertions {
     );
   }
 
-  /** A JSON-serializable DOM property such as a <details> element's `open`. */
   toHaveJSProperty(name: string, expected: Json, options?: Options) {
     return this.property(
       "toHaveJSProperty",
@@ -237,7 +232,6 @@ class PageAssertions {
   }
 }
 
-/** expect.poll: retry a Vitest matcher against fn() until it passes or times out. */
 class Poll<T> {
   constructor(
     private readonly fn: () => T | Promise<T>,

@@ -7,13 +7,6 @@ import { Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
-/**
- * The write_file and edit_file tools run through Pi, the Agent Durable Object and
- * the Sandbox Durable Object's RPC surface. Only the container filesystem is
- * simulated (an in-memory stand-in for Sandbox Files with Linux error semantics);
- * test/container/sandbox.test.ts covers the same operations against a real container.
- */
-
 function fileError(code: string, operation: string, path: string) {
   return Object.assign(new Error(`${code}: ${path}`), {
     name: "SandboxFileError",
@@ -183,7 +176,7 @@ it("writes and edits sandbox files through Pi tools, reporting line diff stats a
       })
     ).status,
   ).toBe(202);
-  // The turn runs several model rounds and tool calls; the default 1s poll is too tight on CI.
+                                                                                               
   await expect
     .poll(
       async () =>
@@ -249,7 +242,6 @@ it("writes and edits sandbox files through Pi tools, reporting line diff stats a
   ]);
   expect(requests).toBe(calls.length + 1);
 
-  // The tools' JSON schemas reach the model as part of the conversation's tool set.
   expect(raw).toContain('"name":"edit_file","description":"Edit an existing UTF-8 file');
   expect(new TextDecoder().decode(filesystem.files.get("/workspace/src/app.ts"))).toBe(
     "const b = 2;\n",

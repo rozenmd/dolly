@@ -1,12 +1,3 @@
-/**
- * Five-field cron schedules (minute hour day-of-month month day-of-week) evaluated in an IANA
- * time zone, for automations (automations.ts). Supports `*`, numbers, ranges `a-b`, steps `* /n`
- * and `a-b/n`, lists, month and weekday names, and 7 as Sunday. As in Vixie cron, when both
- * day-of-month and day-of-week are restricted a day matching either one fires.
- *
- * Wall times skipped by a daylight-saving jump do not fire; a wall time repeated when clocks go
- * back fires once, at its first occurrence.
- */
 
 export type Cron = {
   minutes: ReadonlySet<number>;
@@ -14,7 +5,7 @@ export type Cron = {
   days: ReadonlySet<number>;
   months: ReadonlySet<number>;
   weekdays: ReadonlySet<number>;
-  /** Whether the day-of-month and day-of-week fields were each restricted (not starting `*`). */
+                                                                                                 
   daysRestricted: boolean;
   weekdaysRestricted: boolean;
 };
@@ -67,7 +58,7 @@ function parseField(text: string, field: Field): { values: Set<number> } | { err
 
       if (more !== undefined) return { error: `Invalid ${field.name} "${part}"` };
       from = value(start, field);
-      // A step on a single value runs to the end of the field, as in Vixie cron.
+                                                                                 
       to = end === undefined ? (stepText === undefined ? from : field.max) : value(end, field);
     }
 
@@ -80,7 +71,6 @@ function parseField(text: string, field: Field): { values: Set<number> } | { err
   return { values };
 }
 
-/** Parse a five-field expression, or describe what is wrong with it. */
 export function parseCron(expression: string): Cron | { error: string } {
   const parts = expression.trim().split(/\s+/);
 
@@ -114,13 +104,12 @@ export function parseCron(expression: string): Cron | { error: string } {
     days: days.values,
     months: months.values,
     weekdays: weekdays.values,
-    // As in Vixie cron, a field starting with `*` (also `*/2`) counts as unrestricted.
+                                                                                       
     daysRestricted: !dayText.startsWith("*"),
     weekdaysRestricted: !weekdayText.startsWith("*"),
   };
 }
 
-/** Whether `timeZone` is an IANA zone this runtime knows. */
 export function validTimeZone(timeZone: string) {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone });
@@ -133,7 +122,6 @@ export function validTimeZone(timeZone: string) {
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
-/** Wall-clock fields of `instant` in `timeZone`. */
 function wall(instant: number, timeZone: string) {
   let format = formatters.get(timeZone);
 
@@ -164,16 +152,14 @@ function wall(instant: number, timeZone: string) {
   };
 }
 
-/** The wall time of `instant` in `timeZone`, written as if it were UTC. */
 function wallAsUtc(instant: number, timeZone: string) {
   const fields = wall(instant, timeZone);
 
   return Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour, fields.minute);
 }
 
-/** The first instant whose wall time in `timeZone` is `local` (a wall time written as UTC). */
 function instantOf(local: number, timeZone: string) {
-  // Two refinements settle the zone offset; then prefer an earlier instant with the same wall time.
+                                                                                                    
   const first = local - (wallAsUtc(local, timeZone) - local);
   const instant = local - (wallAsUtc(first, timeZone) - first);
 
@@ -186,10 +172,8 @@ function instantOf(local: number, timeZone: string) {
 
 const DAY = 86_400_000;
 
-/** How far ahead to look: a leap day on a Monday can be years away, but not more than this. */
 const SEARCH_DAYS = 366 * 8;
 
-/** The first time strictly after `after` the schedule fires in `timeZone`, if any within years. */
 export function nextCronTime(cron: Cron, after: number, timeZone = "UTC"): number | undefined {
   const start = wall(after, timeZone);
   const startDay = Date.UTC(start.year, start.month - 1, start.day);
@@ -216,7 +200,6 @@ export function nextCronTime(cron: Cron, after: number, timeZone = "UTC"): numbe
       for (const minute of minutes) {
         const local = day + hour * 3_600_000 + minute * 60_000;
 
-        // Wall times well before the start cannot come after it; only a repeated hour can.
         if (local < startLocal - 3 * 3_600_000) continue;
         const instant = timeZone === "UTC" ? local : instantOf(local, timeZone);
 
@@ -227,10 +210,6 @@ export function nextCronTime(cron: Cron, after: number, timeZone = "UTC"): numbe
   return undefined;
 }
 
-/**
- * The shortest gap between the next `count` firings after `after`, in milliseconds; undefined
- * when it fires fewer than twice in that window.
- */
 export function shortestInterval(cron: Cron, after: number, timeZone = "UTC", count = 48) {
   let previous = nextCronTime(cron, after, timeZone);
   let shortest: number | undefined;

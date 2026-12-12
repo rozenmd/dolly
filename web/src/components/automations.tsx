@@ -35,12 +35,6 @@ import { ModelPicker } from "./model-select";
 import { RepositoryPicker } from "./repositories";
 import { Input, Select, Textarea } from "./ui";
 
-/**
- * Settings > Automations, after OpenSession's: prompts that start a fresh session on a schedule,
- * once at a set time, when run by hand, or for each pull request (the automatic review).
- * Behaviour lives in src/automations.ts.
- */
-
 const message = (cause: unknown, fallback: string) =>
   cause instanceof Error && cause.message ? cause.message : fallback;
 
@@ -51,7 +45,6 @@ const STATUS: Record<AutomationRun["status"], { label: string; dot: string }> = 
   skipped: { label: "Skipped", dot: "" },
 };
 
-/** What the pull request trigger does, for the row and the form. */
 const PULL_REQUEST_WHEN = "When a pull request is opened or updated";
 
 function whenLabel(automation: Automation) {
@@ -72,7 +65,6 @@ const TRIGGER: Record<AutomationRun["trigger"], string> = {
   pull_request: "for a pull request",
 };
 
-/** Where this dolly's ingress Worker serves webhooks, for full webhook URLs. */
 function useIngressOrigin() {
   const [origin, setOrigin] = useState(() => guessIngress(window.location.hostname));
 
@@ -93,7 +85,6 @@ function useIngressOrigin() {
   return origin;
 }
 
-/** A full webhook URL, or its path alone when the ingress Worker's address is unknown. */
 const webhookUrl = (origin: string, path: string) => `${origin}${path}`;
 
 function RunLine({ run, now }: { run: AutomationRun; now: number }) {
@@ -131,14 +122,10 @@ export function AutomationsSettings() {
   const [error, setError] = useState("");
   const [now, setNow] = useState(Date.now);
   const [busy, setBusy] = useState("");
-  /**
-   * The automations whose webhook URL is being replaced, each until its own request settles.
-   * Held here, not in the form, so that closing and reopening the form mid-rotation can neither
-   * start a second rotation nor miss the new URL, whichever other automation rotates meanwhile.
-   */
+
   const [rotating, setRotating] = useState<ReadonlySet<string>>(() => new Set());
   const origin = useIngressOrigin();
-  /** The latest load: an earlier one that answers later holds older state, so it is dropped. */
+                                                                                                
   const loads = useRef(0);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -158,7 +145,7 @@ export function AutomationsSettings() {
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
-    // Runs settle on their own; keep their status current while the page is open.
+                                                                                  
     const timer = setInterval(() => void load(controller.signal), 15_000);
 
     return () => {
@@ -174,8 +161,6 @@ export function AutomationsSettings() {
     try {
       const next = await rotateWebhook(id);
 
-      // The form and the row menu both read the list: neither may offer the URL just revoked,
-      // nor have a poll that started before the rotation restore it.
       ++loads.current;
       setAutomations(
         (current) =>
@@ -247,10 +232,10 @@ export function AutomationsSettings() {
 
       {editing && (
         <AutomationForm
-          // A row saved since the form opened opens afresh: Edit again must show what is saved now.
+                                                                                                    
           key={editing === "new" ? "new" : `${editing.id}:${editing.updatedAt}`}
           automation={editing === "new" ? undefined : editing}
-          // Only one automation reviews pull requests: another one can't take the trigger.
+                                                                                           
           reviewer={
             automations?.find(
               (automation) =>
@@ -259,8 +244,7 @@ export function AutomationsSettings() {
             )?.name
           }
           origin={origin}
-          // The URL as the list holds it now, not as the form opened: a rotation finishing after
-          // the form was closed and reopened still reaches it.
+
           webhookPath={
             editing === "new"
               ? undefined
@@ -292,7 +276,7 @@ export function AutomationsSettings() {
         <ul className="settings-card mcp-list" aria-label="Automations">
           {automations.map((automation) => {
             const last = automation.runs[0];
-            // A skipped fire can be newer than the run still going: look past it.
+                                                                                  
             const running = automation.runs.some((run) => run.status === "running");
 
             return (
@@ -331,7 +315,7 @@ export function AutomationsSettings() {
                       )}
                     </div>
                   </div>
-                  {/* A pull request automation runs for a pull request; there is nothing to run by hand. */}
+                  {                                                                                         }
                   {!automation.event && (
                     <button
                       type="button"
@@ -440,26 +424,24 @@ export function AutomationsSettings() {
 
 type When = "schedule" | "once" | "manual" | "pull_request";
 
-/** Everything the form edits, as it stands. */
 type FormValues = {
   name: string;
   prompt: string;
   when: When;
   schedule: string;
   timeZone: string;
-  /** A `datetime-local` value; empty when cleared. */
+                                                      
   runAt: string;
   repository: string;
   ref: string;
   readOnly: boolean;
   model: string;
   mcpServers: readonly string[];
-  /** Whether it has a webhook URL. */
+                                      
   webhook: boolean;
   enabled: boolean;
 };
 
-/** The values a form opens with: an automation's, or a new one's defaults. */
 function initialValues(automation: Automation | undefined): FormValues {
   return {
     name: automation?.name ?? "",
@@ -472,7 +454,7 @@ function initialValues(automation: Automation | undefined): FormValues {
           ? "once"
           : "manual",
     schedule: automation?.schedule ?? SCHEDULE_PRESETS[1].schedule,
-    // The API reads a schedule without a zone as UTC; only a new schedule starts in the browser's.
+                                                                                                   
     timeZone: automation?.schedule ? (automation.timeZone ?? "UTC") : localTimeZone(),
     runAt: dateTimeInput(
       new Date(automation?.runAt ?? Math.ceil((Date.now() + 3_600_000) / 3_600_000) * 3_600_000),
@@ -487,14 +469,11 @@ function initialValues(automation: Automation | undefined): FormValues {
   };
 }
 
-/** The full API body for `values`, or why it can't be saved. */
 function bodyOf(values: FormValues): { error: string } | { body: ApiBody } {
   const at = values.when === "once" ? new Date(values.runAt) : undefined;
 
   if (at && Number.isNaN(at.getTime())) return { error: "Choose a date and time to run it at." };
 
-  // The review pipeline decides where a pull request automation runs: read-only, on the pull
-  // request's own repository, with no MCP servers, schedule or webhook.
   if (values.when === "pull_request")
     return {
       body: {
@@ -530,8 +509,7 @@ function bodyOf(values: FormValues): { error: string } | { body: ApiBody } {
         ? {
             repository: values.repository,
             ...(values.ref && { ref: values.ref }),
-            // Never sent: the form doesn't edit network hosts, and the server keeps the ones
-            // it holds for the same repository, so a stale form can't restore revoked hosts.
+
           }
         : null,
     },
@@ -540,14 +518,8 @@ function bodyOf(values: FormValues): { error: string } | { body: ApiBody } {
 
 const differs = <T,>(a: T, b: T) => JSON.stringify(a) !== JSON.stringify(b);
 
-/**
- * What an edit sends: only the fields the owner changed. Resending the rest would re-validate an
- * old one-off time, or undo a pause made from the list while the form was open.
- */
 function patchOf(body: ApiBody, initial: ApiBody): ApiBody {
-  // What a run may do is the repository, read-only and MCP servers together: a change to any one
-  // sends all three as shown, so a concurrent edit to another can't combine into access nobody
-  // chose (another tab turning read-only off while this one moves the repository).
+
   const access =
     differs(body.workspace, initial.workspace) ||
     differs(body.readOnly, initial.readOnly) ||
@@ -586,18 +558,18 @@ function AutomationForm({
   onSaved,
 }: {
   automation?: Automation;
-  /** The name of another automation that already reviews pull requests, if one does. */
+                                                                                        
   reviewer: string | undefined;
   origin: string;
-  /** The automation's current webhook URL path, from the page's list. */
+                                                                         
   webhookPath: string | undefined;
-  /** Whether its URL is being replaced; one rotation at a time, held by the page. */
+                                                                                     
   rotating: boolean;
   onRotate: () => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
-  /** The automation as the form opened it: its values and the access an edit is made against. */
+                                                                                                 
   const [opened] = useState(automation);
   const [initial] = useState(() => initialValues(opened));
   const [name, setName] = useState(initial.name);
@@ -612,14 +584,14 @@ function AutomationForm({
   const [model, setModel] = useState(initial.model);
   const [mcpServers, setMcpServers] = useState(initial.mcpServers);
   const [available, setAvailable] = useState<readonly string[]>([]);
-  /** Whether `available` is known, so recipes don't tick servers before they are listed. */
+                                                                                            
   const [loaded, setLoaded] = useState(false);
-  /** Servers whose live status is connected: a recipe needs all of its own. */
+                                                                               
   const [connected, setConnected] = useState<readonly string[]>([]);
   const [connectionsFailed, setConnectionsFailed] = useState(false);
   const [enabled, setEnabled] = useState(initial.enabled);
   const [webhook, setWebhook] = useState(initial.webhook);
-  /** The URL the Copy button last copied: "Copied" only while that is still the URL shown. */
+                                                                                              
   const [copied, setCopied] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -638,8 +610,7 @@ function AutomationForm({
         );
         setLoaded(true);
       })
-      // Unknown isn't "none connected": recipes needing servers stay off rather than save
-      // without them.
+
       .catch(() => {
         if (!controller.signal.aborted) setConnectionsFailed(true);
       });
@@ -652,8 +623,6 @@ function AutomationForm({
   async function save(event: FormEvent) {
     event.preventDefault();
 
-    // A recipe's prompt is about "this repository", and read-only runs only read one. A pull
-    // request automation reads each pull request's own.
     if (when !== "pull_request" && !repository && (picked || readOnly)) {
       setError(
         picked
@@ -689,14 +658,11 @@ function AutomationForm({
     const before = automation && bodyOf(initial);
     const patch = before && !("error" in before) ? patchOf(built.body, before.body) : built.body;
 
-    // An access change is made against the access shown: the server refuses it if another
-    // tab or the API changed that since, rather than undo (say) a switch to read-only.
     const body =
       opened && patch.readOnly !== undefined
         ? {
             ...patch,
-            // From the same snapshot as the form's values, never a fresher prop: stale values
-            // paired with current access would pass the server's check.
+
             accessWas: {
               readOnly: opened.readOnly,
               mcpServers: opened.mcpServers,
@@ -706,7 +672,6 @@ function AutomationForm({
           }
         : patch;
 
-    // Nothing changed: an empty patch is not a request the API accepts.
     if (automation && Object.keys(body).length === 0) {
       onClose();
 
@@ -733,10 +698,9 @@ function AutomationForm({
           <span className="field-help">Start from a recipe</span>
           <div className="automation-recipe-list">
             {AUTOMATION_RECIPES.map((recipe) => {
-              // Every MCP server the recipe works through, connected: without one, its runs
-              // couldn't do the job it describes.
+
               const missing = recipe.mcpServers.filter((server) => !connected.includes(server));
-              // Only one automation reviews pull requests.
+                                                           
               const taken = recipe.event === "pull_request" && reviewer !== undefined;
 
               return (
@@ -972,7 +936,7 @@ function AutomationForm({
             value={repository}
             onChange={(next, defaultRef) => {
               setRepository(next);
-              // Back on the automation's own repository: its own branch, not the last one picked.
+                                                                                                  
               setRef(
                 next === automation?.workspace?.repository
                   ? (automation.workspace.ref ?? "")

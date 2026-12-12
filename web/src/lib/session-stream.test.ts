@@ -64,8 +64,7 @@ it("reconnects dropped sockets with backoff and cancels retries on cleanup", () 
 });
 
 it("turns a minute of activity into two structural refreshes, not one per message", () => {
-  // Scripted minute: two sessions move every five seconds, a status write at 20s and an archive
-  // at 40s. Versions are the server's; activity deltas are applied in place.
+
   const messages = [];
   let version = 100;
 
@@ -99,7 +98,6 @@ it("turns a minute of activity into two structural refreshes, not one per messag
     if (action !== "ignore") held = message.version;
   }
 
-  // The old handler refetched on every one of these messages.
   expect(messages).toHaveLength(14);
   expect(calls).toBe(2);
 });

@@ -9,11 +9,6 @@ export type PickerOption = {
   group?: string;
 };
 
-/**
- * A button that opens a popover listbox. Used instead of native selects where the
- * menu needs icons, groups and footers. The trigger exposes the current value as
- * `data-value` so tests and forms can read it.
- */
 export function Picker({
   id,
   label,
@@ -97,7 +92,7 @@ export function Picker({
 
       if (options[active]) choose(options[active]);
     } else if (event.key === "Escape") {
-      // Don't let the surrounding dialog close too.
+                                                    
       event.preventDefault();
       event.stopPropagation();
       close();

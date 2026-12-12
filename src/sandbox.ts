@@ -96,17 +96,10 @@ const PREVIEW_LOG = `${PREVIEW_DIRECTORY}/preview.log`;
 const JOB_SUPERVISOR = `${SHELL_JOB_DIRECTORY}/job.py`;
 const JOB_RECORD_PREFIX = "shell-job:";
 
-/** Finished job records kept for shell_jobs list; older ones are forgotten. */
 const JOB_RECORDS_KEPT = 30;
 
-/** Files attached to prompts that this sandbox writes (see syncAttachments). */
 const ATTACHMENTS_KEY = "attachments:staged";
 
-/**
- * The newest staged attachments kept (about 150 bytes each). A file older than this that a
- * container has never written is not written later; that takes this many newer files staged in
- * the same sandbox first.
- */
 const MAX_STAGED_FILES = 1000;
 
 const isStagedFile = (file: StagedFile) =>
@@ -117,7 +110,6 @@ const isStagedFile = (file: StagedFile) =>
 
 const CA_BUNDLE = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 
-/** The environment of an agent command: its own variables, then fixed git and TLS settings. */
 const commandEnv = (env: Readonly<Record<string, string>>, command: string) => ({
   ...env,
   DOLLY_COMMAND: command,
@@ -136,15 +128,14 @@ type RunningPreview = {
   expiresAt: number;
   process: ExecProcess;
   exited: boolean;
-  /** Whether the server has answered on its port at least once. */
+                                                                   
   ready: boolean;
-  /** Unused WebSocket tickets by secret; they end with the preview (preview-socket.ts). */
+                                                                                           
   tickets: Map<string, PreviewTicket>;
-  /** Why a used ticket's upgrade failed at the dev server, by secret, for the shim to report. */
+                                                                                                 
   socketFailures: Map<string, { message: string; expiresAt: number }>;
 };
 
-/** What one preview WebSocket may open: the page's path, origin and cookies, until expiresAt. */
 type PreviewTicket = { path: string; hostname: string; cookie?: string; expiresAt: number };
 
 type InitializationTiming = {
@@ -161,7 +152,6 @@ type ContainerInitialization = InitializationTiming & {
   steps: InitializationTiming[];
 };
 
-/** Drain output without retaining unbounded bytes. Scoped cancellation releases the stream reader. */
 export const readBounded = Effect.fn("Sandbox.readBounded")(function* (
   stream: ReadableStream<Uint8Array> | null,
   options: { readonly limit: number },
@@ -195,7 +185,6 @@ export const readBounded = Effect.fn("Sandbox.readBounded")(function* (
   );
 });
 
-/** Drain output into a bounded tail, relaying it as text as it arrives. */
 export const drainStream = Effect.fn("Sandbox.drainStream")(function* (
   stream: ReadableStream<Uint8Array> | null,
   tail: OutputTail,
@@ -232,7 +221,6 @@ export const drainStream = Effect.fn("Sandbox.drainStream")(function* (
   );
 });
 
-/** Where a streamed command's output goes: bounded tails for the result, and an optional live relay. */
 type StreamedOutput = {
   readonly stdout: OutputTail;
   readonly stderr: OutputTail;
@@ -241,20 +229,17 @@ type StreamedOutput = {
 
 const CONTAINER_UNCONFIGURED = "Sandbox Container binding is not configured";
 
-/** Options of {@link Sandbox.run}. */
 export type RunOptions = {
-  /** Seconds before the command is stopped; default 60, at most `SHELL_TIMEOUT_MAX_SECONDS`. */
+                                                                                                
   readonly timeout?: number;
-  /** Names the run for {@link Sandbox.cancel}. */
+                                                  
   readonly executionId?: string;
-  /** Receives stdout and stderr as text as they arrive, in batches. */
+                                                                       
   readonly onOutput?: (text: string) => void | Promise<void>;
 };
 
-/** A foreground shell command that `Sandbox.detach` can move to the background. */
 type Detachable = { readonly detach: AbortController };
 
-/** Resolves with no result once `signal` aborts; never otherwise. */
 function whenDetached(signal: AbortSignal) {
   return Effect.promise(
     () =>
@@ -265,26 +250,22 @@ function whenDetached(signal: AbortSignal) {
   );
 }
 
-/** Options of {@link Sandbox.shell}. */
 export type ShellOptions = RunOptions & {
-  /** Start in the background and return at once. */
+                                                    
   readonly background?: boolean;
 };
 
-/** A command's result. `timedOut` commands were stopped, and carry their output so far. */
 export type RunResult = {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
   readonly timedOut?: true;
-  /** Why a shell tool command was stopped rather than moved to the background. */
+                                                                                  
   readonly note?: string;
 };
 
-/** A shell tool command's result: finished, still running in the background, or refused. */
 export type ShellOutcome = RunResult | ShellJobStarted | ReturnType<typeof guidance>;
 
-/** Stream a file through a line window, cancelling the read once the window is full. */
 export const readWindow = Effect.fn("Sandbox.readWindow")(function* (
   stream: ReadableStream<Uint8Array> | null,
   range: FileRange,
@@ -324,48 +305,31 @@ export const readWindow = Effect.fn("Sandbox.readWindow")(function* (
   return describeWindow(window.finish(), complete ? window.totalLines : undefined);
 });
 
-/** The container filesystem operations the file tools use. */
 type FileSystem = Pick<Files, "stat" | "readFile" | "writeFile" | "mkdir">;
 
-/** A file tool result: the file's absolute path and its line-level change. */
 export type FileChange = DiffStats & {
   readonly path: string;
-  /** write_file only: the file did not exist before. */
+                                                        
   readonly created?: boolean;
-  /** edit_file only: how many matches of old_string were replaced. */
+                                                                      
   readonly replacements?: number;
 };
 
-/**
- * A file tool request the model can correct (a missing or ambiguous match, a
- * directory, binary or oversized file). It is returned as data rather than thrown
- * across RPC, which is reserved for sandbox and transport failures.
- */
 class FileRefusal extends Schema.TaggedError<FileRefusal>()("FileRefusal", {
   message: Schema.String,
 }) {}
 
-/** A completed change, or why the request was refused without touching the file. */
 export type FileResult = { readonly change: FileChange } | { readonly refused: string };
 
-/**
- * How long the platform keeps an idle container. A running command is not activity by itself:
- * every command that ran past this in production (5-6 minute test suites) finished, and then the
- * container was stopped within seconds, taking the turn's unsaved edits with it. So a running
- * command, and a running turn (see keepAlive), register activity every KEEPALIVE_MS.
- */
 const INACTIVITY_TIMEOUT_MS = 300_000;
 const KEEPALIVE_MS = 60_000;
 
-/** A command timeout in whole seconds, within what the shell tool accepts. */
 const commandTimeout = (seconds: number) =>
   Math.min(Math.max(Math.ceil(seconds), 1), SHELL_TIMEOUT_MAX_SECONDS);
 
-/** Stop a supervised command: TERM reaches its isolated process group, then KILL if it lingers. */
 const terminate = (process: ExecProcess) =>
   attempt("sandbox.process.terminate", async () => {
-    // The supervisor forwards TERM to the command's isolated group,
-    // then escalates and waits. Do not kill just its shell.
+
     process.kill(15);
     await process.exitCode;
   }).pipe(
@@ -381,7 +345,6 @@ const terminate = (process: ExecProcess) =>
     ),
   );
 
-/** What `job.py status` prints. */
 const JobReport = Schema.Struct({
   state: Schema.Literals(["running", "exited", "lost", "missing"]),
   exitCode: Schema.optional(Schema.Number),
@@ -408,7 +371,6 @@ const decodeJobReport = (text: string) => {
   }
 };
 
-/** A setup that failed before the installer could report: nothing says dependencies are in. */
 const setupFailure = (cause: Cause.Cause<unknown>) => ({
   error: redact(Cause.pretty(cause)).slice(-2000),
   dependencies: "failed" as const,
@@ -424,7 +386,6 @@ const fileResult = (operation: Effect.Effect<FileChange, FileRefusal | Operation
     ),
   );
 
-/** A file's metadata, or null when nothing exists at the path. */
 async function statIfPresent(files: FileSystem, path: string, signal: AbortSignal) {
   try {
     return await files.stat(path, { signal });
@@ -435,7 +396,6 @@ async function statIfPresent(files: FileSystem, path: string, signal: AbortSigna
   }
 }
 
-/** A whole UTF-8 file for editing, or null when it does not exist yet. */
 const readText = Effect.fn("Sandbox.readText")(function* (files: FileSystem, path: string) {
   const stat = yield* attempt("sandbox.file.stat", (signal) => statIfPresent(files, path, signal));
 
@@ -454,7 +414,6 @@ const readText = Effect.fn("Sandbox.readText")(function* (files: FileSystem, pat
 
   const bytes = yield* attempt("sandbox.file.read", () => response.arrayBuffer());
 
-  // ignoreBOM keeps a byte-order mark in the text, so rewriting the file preserves it.
   return yield* attempt("sandbox.file.decode", async () =>
     new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
   ).pipe(Effect.mapError(() => refuse(`${path} is not UTF-8 text; change it with shell instead`)));
@@ -522,7 +481,6 @@ interface SandboxState extends DurableObjectState {
   };
 }
 
-/** Whether a git guard was asked for a repository this checkout does not hold. */
 const pinned = (checkout: { repository: string | undefined }, repository: string) =>
   checkout.repository === undefined ||
   checkout.repository.toLowerCase() !== repository.toLowerCase();
@@ -531,52 +489,42 @@ export class Sandbox extends DurableObject<Env> {
   private readonly permit = Semaphore.makeUnsafe(1);
   private initialized = false;
   private prepared = false;
-  /** When this object last registered container activity (touch), in memory only. */
+                                                                                     
   private lastActivity = 0;
-  /** How long a turn-end snapshot may take; tests shorten it. */
+                                                                 
   private checkpointTimeoutMs = CHECKPOINT_TIMEOUT_MS;
-  /**
-   * Git tokens by scope, in memory only and never stored: a token minted for this checkout's one
-   * repository, reused for the rest of the git operation (see GIT_GRANT_IDLE_MS).
-   */
+
   private readonly gitGrants = new Map<
     "read" | "write",
     { token: string; at: number; used: number }
   >();
-  /** How long a token serves consecutive git requests, and for how long at most; tests shorten them. */
+                                                                                                        
   private gitGrantIdleMs = GIT_GRANT_IDLE_MS;
   private gitGrantMaxMs = GIT_GRANT_MAX_MS;
-  /**
-   * What a guard needs from this object's own storage, read once per object: the Agent object that
-   * hosts the session (`workspace:agent`, written by `prepare`), the checkout's repository, and
-   * whether that checkout is read-only.
-   */
+
   private gitCheckout:
     | { agent: string; repository: string | undefined; readOnly: boolean; recorded: boolean }
     | undefined;
   private setupAbort: AbortController | undefined;
   private setupOperations = 0;
-  /** In-progress `run` calls by execution ID, for `cancel`. */
+                                                               
   private readonly executions = new Map<string, AbortController>();
-  /** Cancelled execution IDs whose run had not arrived yet, with when they were cancelled. */
+                                                                                              
   private readonly earlyCancels = new Map<string, number>();
-  /** In-progress foreground shell commands by execution ID, for `detach`. */
+                                                                             
   private readonly detachable = new Map<string, Detachable>();
   private dependencySetup: Promise<void> | undefined;
   private dependencyAbort: AbortController | undefined;
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
   private initialization?: ContainerInitialization;
-  /** Whether this container has the current job supervisor; reset when a container starts. */
+                                                                                              
   private jobSupervisorInstalled = false;
-  /** Supervisors of commands moved to the background, so their handles outlive the call. */
+                                                                                            
   private readonly jobProcesses = new Map<string, ExecProcess>();
-  /**
-   * Whether every staged attachment is known to be on this container's disk, in memory only: a new
-   * container, a newly staged file or an evicted object checks again (see syncAttachments).
-   */
+
   private attachmentsSynced = false;
-  /** Bumped on each stage, so a sync that read an older list never marks a newer one synced. */
+                                                                                                
   private attachmentsGeneration = 0;
 
   constructor(ctx: SandboxState, env: Env) {
@@ -698,8 +646,7 @@ export class Sandbox extends DurableObject<Env> {
         initialization.restoringSnapshot = !wasRunning && Boolean(snapshot);
 
         if (!wasRunning) {
-          // Reap any installer belonging to the previous container before
-          // authorizing or starting setup in its replacement.
+
           this.dependencyAbort?.abort();
           yield* this.timeInitialization(
             initialization,
@@ -732,8 +679,6 @@ export class Sandbox extends DurableObject<Env> {
           this.jobSupervisorInstalled = false;
           this.jobProcesses.clear();
 
-          // The previous container held changes newer than the last save. They are
-          // gone now; record it so the next repository tool says so explicitly.
           if (workspace)
             yield* this.timeInitialization(
               initialization,
@@ -761,8 +706,7 @@ export class Sandbox extends DurableObject<Env> {
           );
 
           if (wasRunning || snapshot) {
-            // A Durable Object eviction does not necessarily stop its container.
-            // Reuse that live checkout, but never infer readiness for a fresh image.
+
             this.initialized = true;
 
             const setup = yield* this.timeInitialization(
@@ -844,8 +788,7 @@ export class Sandbox extends DurableObject<Env> {
     env: Readonly<Record<string, string>> = {},
     streamed?: StreamedOutput,
   ) {
-    // Initialization probes must not recursively re-enter container() when a
-    // lazy container startup fails.
+
     const container = initializingContainer ?? (yield* this.container());
     const startedAt = Date.now();
     this.lastActivity = startedAt;
@@ -902,7 +845,7 @@ export class Sandbox extends DurableObject<Env> {
             },
             { concurrency: "unbounded" },
           ),
-          // Never completes: keeps the container alive for as long as the command runs.
+                                                                                        
           this.heartbeat(container),
         ),
       (process) => (exited ? Effect.void : terminate(process)),
@@ -921,11 +864,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   });
 
-  /**
-   * Register container activity: renew the inactivity timeout and run a no-op process. Which of
-   * the two the platform counts is not documented, so both are done; failures are ignored, since
-   * a container that is gone is reported by the next repository tool.
-   */
   private touch(container: Container) {
     this.lastActivity = Date.now();
 
@@ -939,18 +877,12 @@ export class Sandbox extends DurableObject<Env> {
     ]).pipe(Effect.timeout("30 seconds"), Effect.ignore);
   }
 
-  /** Touch the container every KEEPALIVE_MS, forever: race it against the work it covers. */
   private heartbeat(container: Container): Effect.Effect<never> {
     return Effect.forever(
       Effect.sleep(`${KEEPALIVE_MS / 1000} seconds`).pipe(Effect.andThen(this.touch(container))),
     );
   }
 
-  /**
-   * Called by the agent while a turn works (before each model request), so a turn that spends
-   * minutes without repository tools doesn't lose its unsaved changes to the inactivity
-   * timeout. Never starts a container, and touches it at most once per KEEPALIVE_MS.
-   */
   async keepAlive() {
     const container = this.ctx.container;
 
@@ -994,7 +926,7 @@ export class Sandbox extends DurableObject<Env> {
     }).pipe(
       Effect.onError((cause) =>
         Effect.gen({ self: this }, function* () {
-          // Log before collecting diagnostics so a failed/hung probe cannot hide the original failure.
+                                                                                                       
           yield* Effect.logError({
             event: "workspace_checkout_failed",
             ...context,
@@ -1046,7 +978,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Called only by the durable run-end task, never by setup or individual commands. */
   checkpoint(turnId: string) {
     return Effect.runPromise(
       this.permit.withPermit(
@@ -1057,7 +988,6 @@ export class Sandbox extends DurableObject<Env> {
 
           if (previous?.turnId === turnId) return previous;
 
-          // Saving must never resurrect a stopped container or clone over lost work.
           if (!this.ctx.container?.running) return null;
           const container = yield* this.container();
 
@@ -1069,8 +999,6 @@ export class Sandbox extends DurableObject<Env> {
 
           if (setup?.state === "installing") this.startDependencySetup(container);
 
-          // Setup writes the same filesystem. Join it without making reads or
-          // shell commands wait; never snapshot a partially restored archive.
           yield* attempt(
             "workspace.dependencies.wait",
             () => this.dependencySetup ?? Promise.resolve(),
@@ -1104,8 +1032,7 @@ export class Sandbox extends DurableObject<Env> {
               }
             }).pipe(
               Effect.timeout(`${this.checkpointTimeoutMs} millis`),
-              // A bare "Operation timed out after '5m'" told nobody what was at stake. The platform
-              // snapshot itself cannot be cancelled: a later save waits for it ("already in progress").
+
               Effect.catchTag("TimeoutError", () =>
                 Effect.fail(
                   new OperationError({
@@ -1155,14 +1082,12 @@ export class Sandbox extends DurableObject<Env> {
       this.ctx.storage.transaction(async (tx) => {
         await tx.put("snapshot:checkpoint", snapshot);
         await tx.delete("snapshot:error");
-        // Runs under the foreground permit, so no change can land between the
-        // container snapshot and this acknowledgement.
+
         await tx.delete("workspace:unsaved");
       }),
     );
   }
 
-  /** Called under the permit before a repository command or file write may change files. */
   private markUnsaved() {
     return attempt("workspace.unsaved", () =>
       this.ctx.storage.transaction(async (tx) => {
@@ -1251,7 +1176,7 @@ export class Sandbox extends DurableObject<Env> {
             error: redact(
               result.stderr || result.stdout || `Setup exited ${result.exitCode}`,
             ).slice(-2000),
-            // dolly-setup.py exits 2 when only the repository's .agents/setup failed.
+                                                                                      
             dependencies: result.exitCode === 2 ? ("installed" as const) : ("failed" as const),
           };
         }),
@@ -1268,8 +1193,6 @@ export class Sandbox extends DurableObject<Env> {
     const controller = new AbortController();
     this.dependencyAbort = controller;
 
-    // No foreground permit: checkout-ready tools must not queue behind installs
-    // or cache publication. Retain ownership for cancellation and checkpoints.
     this.dependencySetup = Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         const warning = yield* this.installDependencies(container).pipe(
@@ -1289,7 +1212,6 @@ export class Sandbox extends DurableObject<Env> {
     this.ctx.waitUntil(this.dependencySetup);
   }
 
-  /** Persist intent before returning; tools join the same serialized prepare. */
   async warm(config: WorkspaceConfig, agent?: string) {
     const existing = await this.ctx.storage.get<WorkspaceConfig>("workspace");
 
@@ -1300,7 +1222,6 @@ export class Sandbox extends DurableObject<Env> {
         details: null,
       });
 
-    // After the checkout is known to be this object's: a refused workspace records nothing.
     await this.rememberAgent(agent);
 
     if (!existing) {
@@ -1351,7 +1272,6 @@ export class Sandbox extends DurableObject<Env> {
       this.initialized = false;
     }
 
-    // Initialize first so a restarted container never uses a stale warm flag.
     const container = yield* this.container();
 
     const info = {
@@ -1365,8 +1285,6 @@ export class Sandbox extends DurableObject<Env> {
         this.ctx.storage.get<WorkspaceSetup>("workspace:setup"),
       );
 
-      // A live container can outlast its DO. The container-side lock/result
-      // joins an existing installer rather than starting a second one.
       if (setup?.state === "installing") this.startDependencySetup(container);
 
       return {
@@ -1389,7 +1307,6 @@ export class Sandbox extends DurableObject<Env> {
     };
   });
 
-  /** `signal` can interrupt this operation alone; a restart interrupts every one. */
   private runWorkspaceOperation<A, E>(operation: Effect.Effect<A, E>, signal?: AbortSignal) {
     const controller = (this.setupAbort ??= new AbortController());
     this.setupOperations++;
@@ -1415,14 +1332,9 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /**
-   * Prepare for a repository tool. If a container replacement discarded unsaved
-   * changes since the previous tool, the notice is returned exactly once.
-   */
   async prepare(config: WorkspaceConfig, agent?: string) {
     const prepared = await this.prepareSerialized(config);
 
-    // After the prepare succeeded: a refused workspace (another checkout's) records no host name.
     await this.rememberAgent(agent);
 
     const restored = await this.ctx.storage.transaction(async (tx) => {
@@ -1436,13 +1348,6 @@ export class Sandbox extends DurableObject<Env> {
     return { ...prepared, restored: restored ? restoreNotice(restored) : undefined };
   }
 
-  /**
-   * Keep the name of the Agent object that hosts this checkout's session, so the sandbox can ask it
-   * for git guards. The first host to prepare the checkout names it and a later one never replaces
-   * it: a child that shares its parent's checkout prepares the same sandbox from its own object,
-   * and answering the parent's git from the child's borrowed App state would be someone else's
-   * policy. One small put per sandbox object; the value is an object name and nothing else.
-   */
   private async rememberAgent(agent: string | undefined) {
     if (!agent) return;
 
@@ -1454,16 +1359,6 @@ export class Sandbox extends DurableObject<Env> {
     await this.ctx.storage.put("workspace:agent", agent);
   }
 
-  /**
-   * The installation token a git request uses (see git-transport.ts): one repository, and read or
-   * write ability. Answered from memory for the rest of the git operation, so a clone, fetch or
-   * push costs the hosting object one call rather than one per HTTP request, and no pack byte
-   * passes through any Durable Object.
-   *
-   * The repository always comes from this object's own stored checkout, never from the caller: a
-   * token is only ever for the repository the container's git remote names. A read-only checkout
-   * never receives a write token, whatever asks.
-   */
   async gitGrant(input: GitGrantRequest): Promise<GitGrantResult> {
     const checkout = await this.storedCheckout();
 
@@ -1495,10 +1390,6 @@ export class Sandbox extends DurableObject<Env> {
     return granted;
   }
 
-  /**
-   * The default branch the ref rule refuses, read for every receive-pack POST: a branch that
-   * became the default after a token was cached must still be refused.
-   */
   async gitFacts(input: GitFactsRequest): Promise<GitFactsResult> {
     const checkout = await this.storedCheckout();
 
@@ -1507,10 +1398,6 @@ export class Sandbox extends DurableObject<Env> {
     return this.askHost(checkout, (host) => this.mintFacts(host, input));
   }
 
-  /**
-   * The public-write policy, read only for a POST that carries ref updates: the destination's
-   * visibility as it is now, and the repositories the App can reach.
-   */
   async gitPolicy(input: GitFactsRequest): Promise<GitPolicyResult> {
     const checkout = await this.storedCheckout();
 
@@ -1519,13 +1406,6 @@ export class Sandbox extends DurableObject<Env> {
     return this.askHost(checkout, (host) => this.mintPolicy(host, input));
   }
 
-  /**
-   * Ask the object that hosts this checkout's session, and `owner` when that one cannot answer: a
-   * session object borrows the App state, which can be unavailable, and `owner` holds it — with the
-   * same allowlist, the same guards and the same repository. So a host that cannot answer costs one
-   * more call, never a git operation that worked before this change. The answer itself is returned
-   * as it came: a refusal (a revoked account, a signing failure) is not a failure to ask.
-   */
   private async askHost<T extends { ok: true } | GitRefusal>(
     checkout: { agent: string },
     ask: (agent: string) => Promise<T>,
@@ -1539,7 +1419,6 @@ export class Sandbox extends DurableObject<Env> {
     return ask("owner");
   }
 
-  /** One guard RPC to `agent`: the object that owns the App state, and nothing else. */
   private async mintGrant(agent: string, input: GitGrantRequest): Promise<GitGrantResult> {
     return this.guardAnswer<GitGrantResult>("git_grant_failed", agent, async (stub) =>
       stub.gitGrant(input),
@@ -1558,7 +1437,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Run one guard RPC, answering a failed call as a refusal rather than a rejected RPC. */
   private async guardAnswer<A extends { ok: boolean }>(
     event: string,
     agent: string,
@@ -1573,12 +1451,6 @@ export class Sandbox extends DurableObject<Env> {
     }
   }
 
-  /**
-   * The host object's name, this checkout's repository and whether it is read-only, from this
-   * object's own storage, read once per sandbox object (a token is then answered from memory).
-   * `owner` when nothing was recorded, which is every checkout made before git guards existed:
-   * today's behaviour exactly.
-   */
   private async storedCheckout() {
     if (this.gitCheckout?.repository !== undefined) return this.gitCheckout;
 
@@ -1599,12 +1471,6 @@ export class Sandbox extends DurableObject<Env> {
     return this.gitCheckout;
   }
 
-  /**
-   * {@link prepare} for the Agent's tools: an {@link OperationError} (a checkout that failed, another
-   * workspace, no Container) resolves as `{ failure }` rather than rejecting, because workerd logs
-   * every rejected Durable Object RPC as an uncaught exception. The Agent rethrows it as the tool's
-   * error. Anything else, such as a timeout, still rejects.
-   */
   async prepareSettled(
     config: WorkspaceConfig,
     agent?: string,
@@ -1654,13 +1520,6 @@ export class Sandbox extends DurableObject<Env> {
     return setup;
   }
 
-  /**
-   * Run a command in the workspace. `env` adds variables such as the agent's git identity; it cannot
-   * override the fixed git and TLS settings. Each stream's result is its last 32 KiB. A command that
-   * reaches its timeout is stopped and returns its output so far with `timedOut`; one cancelled
-   * through {@link cancel} is stopped and rejects. Callers that cancel should use
-   * {@link runUntilCancelled}, which reports the cancellation as a value.
-   */
   async run(
     command: string,
     env: Readonly<Record<string, string>> = {},
@@ -1678,12 +1537,6 @@ export class Sandbox extends DurableObject<Env> {
     return outcome;
   }
 
-  /**
-   * {@link run}, except that a command cancelled through {@link cancel} resolves `{ cancelled: true }`
-   * instead of rejecting. workerd logs every rejected Durable Object RPC as an uncaught exception, so
-   * an expected stop must cross the RPC boundary as a value; `runCancellable` turns it back into the
-   * caller's rejection. Real failures still reject.
-   */
   runUntilCancelled(
     command: string,
     env: Readonly<Record<string, string>> = {},
@@ -1705,12 +1558,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /**
-   * The shell tool's command. Unlike {@link runUntilCancelled}, a command that reaches its timeout
-   * moves to the background instead of being stopped, and `background` starts it there: it keeps
-   * running (up to SHELL_JOB_MAX_SECONDS) with its output in files, and {@link shellJobStatus}
-   * follows it. A background command does not hold the sandbox, so other tools run meanwhile.
-   */
   shell(
     command: string,
     env: Readonly<Record<string, string>> = {},
@@ -1732,13 +1579,6 @@ export class Sandbox extends DurableObject<Env> {
     });
   }
 
-  /**
-   * Move a foreground {@link shell} command started with this `executionId` to the background
-   * now, as if it had reached its timeout: it keeps running and the call returns its job. One
-   * still starting moves as soon as it starts. Nothing moves while {@link SHELL_JOB_LIMIT}
-   * commands already run in the background: the command keeps running in the foreground. Returns
-   * whether it will move.
-   */
   detach(executionId: string): Promise<boolean> {
     const command = this.detachable.get(executionId);
 
@@ -1757,7 +1597,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Run a command under the permit in the prepared workspace, stoppable through {@link cancel}. */
   private cancellableCommand<A>(
     options: RunOptions,
     run: (cwd: string, streamed: StreamedOutput) => Effect.Effect<A, unknown>,
@@ -1799,12 +1638,10 @@ export class Sandbox extends DurableObject<Env> {
         if (executionId && this.executions.get(executionId) === cancel)
           this.executions.delete(executionId);
 
-        // Live output must reach the caller before the result does.
         await streamed.relay?.close();
       });
   }
 
-  /** Write the job supervisor once per container: a container restored from a snapshot may predate it. */
   private installJobSupervisor(container: Container) {
     if (this.jobSupervisorInstalled) return Effect.void;
 
@@ -1863,7 +1700,7 @@ export class Sandbox extends DurableObject<Env> {
           `${SHELL_JOB_DIRECTORY}/${id}`,
           String(SHELL_JOB_MAX_SECONDS),
         ],
-        // A background job writes only to files: nobody reads its pipes.
+                                                                         
         background
           ? { cwd, signal, env: commandEnv(env, command), stdout: "ignore", stderr: "ignore" }
           : { cwd, signal, env: commandEnv(env, command) },
@@ -1877,7 +1714,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Delete a job's directory without waiting: a failure only leaves files job.py prunes later. */
   private removeJobFiles(container: Container, id: string) {
     this.ctx.waitUntil(
       Effect.runPromise(
@@ -1892,7 +1728,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Keep a background supervisor's handle while it runs, and remember the job. */
   private adoptJob = Effect.fn("Sandbox.adoptJob")(function* (
     this: Sandbox,
     id: string,
@@ -1954,11 +1789,10 @@ export class Sandbox extends DurableObject<Env> {
               },
               { concurrency: "unbounded" },
             ),
-            // Never completes: keeps the container alive for as long as the command runs.
+                                                                                          
             this.heartbeat(container),
           ).pipe(Effect.timeoutOption(`${timeout} seconds`));
 
-          // A detach (the owner's message interrupted the turn) moves it on now, as a timeout would.
           const finished = yield* detachable
             ? running.pipe(Effect.raceFirst(whenDetached(detachable.detach.signal)))
             : running;
@@ -1967,7 +1801,6 @@ export class Sandbox extends DurableObject<Env> {
 
           const sofar = { stdout: streamed.stdout.text(), stderr: streamed.stderr.text() };
 
-          // Too many already run in the background: stop this one, as before jobs existed.
           if ((yield* this.runningJobs()) >= SHELL_JOB_LIMIT)
             return {
               ...sofar,
@@ -1995,11 +1828,11 @@ export class Sandbox extends DurableObject<Env> {
         }),
       (process) =>
         detached
-          ? // SIGUSR1: the supervisor stops forwarding output to this call and keeps it in files.
-            // If the command ended meanwhile, its outcome is still in its directory for the waiter.
+          ?                                                                                       
+                                                                                                    
             Effect.try(() => process.kill(10)).pipe(Effect.ignore)
           : (exited ? Effect.void : terminate(process)).pipe(
-              // A foreground result was delivered (or the call stopped): nobody needs its files.
+                                                                                                 
               Effect.andThen(Effect.sync(() => this.removeJobFiles(container, id))),
             ),
     );
@@ -2034,7 +1867,6 @@ export class Sandbox extends DurableObject<Env> {
     return started;
   });
 
-  /** Run job.py with an action, never through a login shell: it must be quick and quiet. */
   private jobCommand = Effect.fn("Sandbox.jobCommand")(function* (
     this: Sandbox,
     container: Container,
@@ -2065,7 +1897,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Forget the oldest finished jobs past JOB_RECORDS_KEPT; job.py prunes their files. */
   private pruneJobRecords() {
     return this.jobRecords().pipe(
       Effect.flatMap((records) => {
@@ -2081,16 +1912,12 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** The container if it is running: job reads never start one, since a stopped one lost its jobs. */
   private liveContainer() {
     const container = this.ctx.container;
 
-    // Not this.initialized: a recreated Durable Object starts without it, while the container
-    // (and the jobs in it) may have kept running.
     return container?.running ? container : undefined;
   }
 
-  /** Background commands still running, checked in the container. */
   private runningJobs = Effect.fn("Sandbox.runningJobs")(function* (this: Sandbox) {
     let running = 0;
 
@@ -2100,11 +1927,6 @@ export class Sandbox extends DurableObject<Env> {
     return running;
   });
 
-  /**
-   * A job's state and the end of its output, read in the container. Never starts a container: a
-   * stopped one lost its jobs. While a job runs this registers activity, so the container is not
-   * stopped as idle under it; the first look at a finished one records its outcome.
-   */
   private probeJob = Effect.fn("Sandbox.probeJob")(function* (
     this: Sandbox,
     record: ShellJobRecord,
@@ -2135,7 +1957,7 @@ export class Sandbox extends DurableObject<Env> {
 
         status =
           state === "missing"
-            ? // Its supervisor may not have written anything yet.
+            ?                                                     
               { ...base, state: Date.now() - record.startedAt < 10_000 ? "running" : "lost" }
             : { ...base, ...rest, startedAt: rest.startedAt ?? record.startedAt, state };
       } else if (record.outcome) status = { ...base, ...record.outcome };
@@ -2156,14 +1978,12 @@ export class Sandbox extends DurableObject<Env> {
         this.ctx.storage.put(`${JOB_RECORD_PREFIX}${record.id}`, { ...record, outcome }),
       );
 
-      // It may have changed files after the last turn-end save.
       if (status.state === "exited" && this.prepared) yield* this.markUnsaved();
     }
 
     return { ...status, stopped: status.stopped ?? record.stopped };
   });
 
-  /** A background command's state and the end of its output; `unknown` for an id it never started. */
   shellJobStatus(id: string): Promise<ShellJobStatus> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -2178,7 +1998,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** This sandbox's background commands, newest first, without their output. */
   shellJobs() {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -2204,7 +2023,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Stop a background command (TERM to its process group, then KILL) and report how it ended. */
   shellJobStop(id: string): Promise<ShellJobStatus | ReturnType<typeof guidance>> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -2224,7 +2042,6 @@ export class Sandbox extends DurableObject<Env> {
         yield* attempt("sandbox.job.record", () => this.ctx.storage.put(key, stopping));
         yield* this.jobCommand(container, ["stop", `${SHELL_JOB_DIRECTORY}/${id}`]);
 
-        // The supervisor escalates to KILL after a second; give it a little more.
         let status = yield* this.probeJob(stopping);
 
         for (let tries = 0; status.state === "running" && tries < 10; tries++) {
@@ -2237,10 +2054,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /**
-   * Stop a {@link run} started with this `executionId`: its process group gets TERM, then KILL, and
-   * the run rejects. Returns whether such a run was still in progress.
-   */
   cancel(executionId: string) {
     const execution = this.executions.get(executionId);
 
@@ -2250,7 +2063,6 @@ export class Sandbox extends DurableObject<Env> {
       return true;
     }
 
-    // The cancel can overtake its run's own RPC: remember it briefly so that run never starts.
     const now = Date.now();
 
     for (const [id, at] of this.earlyCancels) if (now - at > 60_000) this.earlyCancels.delete(id);
@@ -2259,14 +2071,12 @@ export class Sandbox extends DurableObject<Env> {
     return false;
   }
 
-  /** The running container's filesystem, with native Linux semantics. */
   private files = Effect.fn("Sandbox.files")(function* (this: Sandbox) {
     const files: FileSystem = new Files(yield* this.container());
 
     return files;
   });
 
-  /** Run a file operation in the prepared workspace, as shell commands are. */
   private fileOperation<A>(
     operation: (files: FileSystem) => Effect.Effect<A, OperationError>,
     writes = false,
@@ -2292,10 +2102,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /**
-   * Record files attached to a prompt for this sandbox to write (files.ts). Never starts the
-   * container: they are written before the next command or file operation.
-   */
   async stageAttachments(files: readonly StagedFile[]) {
     const valid = files.filter((file) => isStagedFile(file));
 
@@ -2314,18 +2120,9 @@ export class Sandbox extends DurableObject<Env> {
     return { staged: valid.length };
   }
 
-  /**
-   * Write each staged attachment that this container doesn't have yet (missing, or not its size),
-   * streaming it from R2. Runs under the permit before commands and file operations, so a file
-   * attached while the container was stopped is there when the agent first looks. The container is
-   * initialized first: a replacement one clears `attachmentsSynced`, so it is checked again.
-   * Failures are logged, not thrown, and one file's failure doesn't stop the others: the owner's
-   * command still runs, and the next one tries again.
-   */
   private syncAttachments() {
     return Effect.gen({ self: this }, function* () {
-      // Before the read, so a file staged at any point after it (even while a stopped container
-      // starts below) keeps the sandbox from being marked synced with this older list.
+
       const generation = this.attachmentsGeneration;
 
       const staged = yield* attempt("sandbox.attachments.read", () =>
@@ -2357,11 +2154,10 @@ export class Sandbox extends DurableObject<Env> {
         complete &&= written;
       }
 
-      // A file staged meanwhile was not in this list: leave it for the next operation.
       if (complete && generation === this.attachmentsGeneration) this.attachmentsSynced = true;
     }).pipe(
       Effect.timeout("120 seconds"),
-      // Errors only: a cancelled command's interruption still stops it.
+                                                                        
       Effect.catch((error) =>
         Effect.logWarning({
           event: "sandbox_attachments_failed",
@@ -2372,7 +2168,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Write one staged attachment unless it is already there; false when it can't be. */
   private writeAttachment = Effect.fn("Sandbox.writeAttachment")(function* (
     this: Sandbox,
     files: FileSystem,
@@ -2388,7 +2183,6 @@ export class Sandbox extends DurableObject<Env> {
       this.env.SCREENSHOTS.get(file.key),
     );
 
-    // Stored copies expire with the bucket's lifecycle; a snapshot may still hold the file.
     if (!object) {
       yield* Effect.logWarning({
         event: "sandbox_attachment_missing",
@@ -2409,7 +2203,6 @@ export class Sandbox extends DurableObject<Env> {
     return true;
   });
 
-  /** Read a line window (default: the first 2,000 lines or 50 KiB), noting how to continue. */
   readFile(path: string, range: FileRange = {}) {
     return this.fileOperation((files) =>
       attempt("sandbox.file.open", (signal) => files.readFile(path, { signal })).pipe(
@@ -2418,21 +2211,14 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Create or replace a UTF-8 file, creating missing parent directories. */
   writeFile(path: string, content: string) {
     return this.fileOperation((files) => fileResult(writeChange(files, path, content)), true);
   }
 
-  /** Replace an exact, unambiguous string in an existing UTF-8 file. */
   editFile(path: string, edit: Edit) {
     return this.fileOperation((files) => fileResult(editChange(files, path, edit)), true);
   }
 
-  /**
-   * Run the git proxy's scan of a push (see pushScanScript) beside the command that holds the
-   * permit: that command is the `git push` waiting on the proxy, so taking the permit would
-   * deadlock. The scan only reads the repository. Any failure is returned as exit code -1.
-   */
   scanPush(script: string): Promise<{ exitCode: number; stdout: string }> {
     const container = this.ctx.container;
 
@@ -2446,7 +2232,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Read only the ready active checkout; never start a container just to build a prompt. */
   skills() {
     if (!this.prepared || !this.ctx.container?.running)
       return Promise.resolve({ status: "unavailable" as const });
@@ -2473,7 +2258,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Deliberately ephemeral: an evicted DO cannot re-authorize an old server. */
   private livePreview(token?: string) {
     const preview = this.preview;
 
@@ -2486,7 +2270,6 @@ export class Sandbox extends DurableObject<Env> {
       : undefined;
   }
 
-  /** Whether anything answers HTTP on the port; any status counts. Never starts a container. */
   private async previewAnswers(port: number) {
     const container = this.ctx.container;
 
@@ -2518,18 +2301,17 @@ export class Sandbox extends DurableObject<Env> {
 
       return redact(tail.text());
     } catch {
-      // No log exists before the first preview.
+                                                
       return "";
     }
   }
 
-  /** Explain a missing preview: expired, stopped, exited or lost to a sandbox restart. */
   private async previewUnavailableMessage() {
     return previewUnavailable(await this.ctx.storage.get<PreviewRecord>(PREVIEW_RECORD_KEY));
   }
 
   private async endPreview(preview: RunningPreview, ended: PreviewEnd) {
-    // An expired preview's supervisor stopped itself; "expired" is the better explanation.
+                                                                                           
     if (preview.expiresAt <= Date.now()) return;
     const record = await this.ctx.storage.get<PreviewRecord>(PREVIEW_RECORD_KEY);
 
@@ -2539,10 +2321,10 @@ export class Sandbox extends DurableObject<Env> {
 
   private async stopPreviewProcess(ended: PreviewEnd = "stopped") {
     const preview = this.preview;
-    this.preview = undefined; // Revoke before waiting for process cleanup.
+    this.preview = undefined;                                              
 
     if (!preview) return;
-    // Record first so callers racing the kill see why, but never let a failed write skip it.
+                                                                                             
     const recorded = this.endPreview(preview, ended);
     void recorded.catch(() => {});
 
@@ -2552,7 +2334,7 @@ export class Sandbox extends DurableObject<Env> {
         await preview.process.exitCode;
       }
     } catch (error) {
-      // A stopped/replaced container has already disposed of this process.
+                                                                           
       if (this.ctx.container?.running) throw error;
     }
 
@@ -2572,13 +2354,10 @@ export class Sandbox extends DurableObject<Env> {
           await this.stopPreviewProcess();
           const container = await Effect.runPromise(this.container());
 
-          // Do not accidentally publish an unrelated service already on this port.
           if (await this.previewAnswers(port))
             throw new Error("Preview port is already in use; choose another port");
           const workspace = await this.ctx.storage.get("workspace");
 
-          // Restored containers may predate image-provided runtime directories.
-          // Keep this outside the checkout and use the current Worker's supervisor.
           const files = new Files(container);
           await files.mkdir(PREVIEW_DIRECTORY, { recursive: true });
           await files.writeFile(PREVIEW_SUPERVISOR, previewSupervisor);
@@ -2643,7 +2422,7 @@ export class Sandbox extends DurableObject<Env> {
             const logs = await this.previewLogs();
 
             if (!preview.exited) {
-              // Slow servers (large monorepos) keep starting; status and screenshot pick them up.
+                                                                                                  
               const hints = readinessHints(logs, port);
 
               return {
@@ -2681,7 +2460,6 @@ export class Sandbox extends DurableObject<Env> {
     const logs = await this.previewLogs();
     const status: PreviewStatus = { running: false, ready: false, state: "stopped", logs };
 
-    // The server may have exited, or been stopped, while we probed and read logs.
     if (!preview || this.livePreview() !== preview) {
       status.message = await this.previewUnavailableMessage();
 
@@ -2713,7 +2491,6 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  /** Authorize a screenshot, first waiting for a still-starting server to answer. */
   async previewCapability(waitMs = PREVIEW_SCREENSHOT_WAIT_MS) {
     const preview = this.livePreview();
 
@@ -2748,10 +2525,6 @@ export class Sandbox extends DurableObject<Env> {
     return { token: preview.token, expiresAt: preview.expiresAt };
   }
 
-  /**
-   * WebSocket upgrades from a preview or brokered browser, which RPC cannot carry. Each needs
-   * the capability its RPC twin takes: a live preview's token, or a port of a running container.
-   */
   override async fetch(request: Request) {
     const headers = new Headers(request.headers);
     const token = headers.get(PREVIEW_TOKEN_HEADER);
@@ -2764,7 +2537,6 @@ export class Sandbox extends DurableObject<Env> {
     if (!isWebSocketUpgrade(request)) return new Response("Not found", { status: 404 });
     const forwarded = new Request(request, { headers });
 
-    // A public request (PreviewSocketIngress): its ticket is its only capability.
     if (ticket !== null) return this.previewSocket(forwarded, ticket);
 
     if (token !== null) return this.previewFetch(forwarded, token);
@@ -2775,10 +2547,6 @@ export class Sandbox extends DurableObject<Env> {
     return new Response("Not found", { status: 404 });
   }
 
-  /**
-   * A single-use ticket for one WebSocket from a live preview's page to path, carrying the
-   * page's cookies; null when the preview is stopped, expired or another's (preview-socket.ts).
-   */
   previewSocketTicket(token: string, ticket: { path: string; hostname: string; cookie?: string }) {
     const preview = this.livePreview(token);
 
@@ -2788,7 +2556,6 @@ export class Sandbox extends DurableObject<Env> {
     for (const [secret, { expiresAt }] of preview.tickets)
       if (expiresAt <= now) preview.tickets.delete(secret);
 
-    // Map order is insertion order: drop the oldest beyond the cap.
     for (const secret of preview.tickets.keys()) {
       if (preview.tickets.size < MAX_PREVIEW_TICKETS) break;
       preview.tickets.delete(secret);
@@ -2804,11 +2571,6 @@ export class Sandbox extends DurableObject<Env> {
     return secret;
   }
 
-  /**
-   * Redeem a WebSocket ticket once: open the page's path on the live preview's port. When the
-   * dev server refuses the upgrade or drops the connection, remember why under the ticket, so the
-   * shim can report that rather than suspect the ingress Worker (previewSocketFailure).
-   */
   private async previewSocket(request: Request, secret: string) {
     const preview = this.livePreview();
     const ticket = preview?.tickets.get(secret);
@@ -2838,7 +2600,7 @@ export class Sandbox extends DurableObject<Env> {
     let response: Response;
 
     try {
-      // The page's own origin, so portFetch rewrites a same-origin Origin as it does for HTTP.
+                                                                                               
       response = await this.portFetch(
         new Request(`http://${ticket.hostname}${ticket.path}`, {
           method: request.method,
@@ -2861,11 +2623,6 @@ export class Sandbox extends DurableObject<Env> {
     return response;
   }
 
-  /**
-   * Why the dev server refused a used ticket's WebSocket, once, or null when nothing was recorded.
-   * Still answered once the server has exited (as it may have mid-upgrade), until the preview
-   * is stopped or replaced.
-   */
   previewSocketFailure(token: string, secret: string) {
     const preview = this.preview?.token === token ? this.preview : undefined;
     const failure = preview?.socketFailures.get(secret);
@@ -2882,10 +2639,6 @@ export class Sandbox extends DurableObject<Env> {
     return this.portFetch(request, preview.port);
   }
 
-  /**
-   * Serve a brokered Browser Run page from a port in this workspace's running container.
-   * Never starts a container: a browser request must not resurrect a workspace.
-   */
   async browserFetch(request: Request, port: number) {
     if (!this.ctx.container?.running)
       return new Response("The workspace container is not running", { status: 503 });
@@ -2897,12 +2650,12 @@ export class Sandbox extends DurableObject<Env> {
     const url = new URL(request.url);
     url.protocol = "http:";
     const page = url.origin;
-    // Use an internal host accepted by dev servers, rather than disabling host checks.
+                                                                                       
     url.host = "localhost";
-    // As if the browser had connected to http://localhost itself: no proxy's forwarding headers.
+                                                                                                 
     const headers = withoutEdgeHeaders(new Headers(request.headers));
     headers.set("Host", "localhost");
-    // The page's own Origin must match that Host, or same-origin checks refuse it.
+                                                                                   
     localOrigin(headers, page, url.origin);
 
     return this.ctx.container!.getTcpPort(port).fetch(
@@ -2918,8 +2671,7 @@ export class Sandbox extends DurableObject<Env> {
   diagnostics() {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-        // Deliberately bypass container()/prepare(): even an old or broken
-        // checkout must remain inspectable, without starting an empty instance.
+
         const container = this.ctx.container;
 
         const setup = yield* attempt("workspace.setup.read", () =>
@@ -2968,7 +2720,7 @@ export class Sandbox extends DurableObject<Env> {
   }
 
   async restart() {
-    // Do not queue a restart behind a hung dependency install.
+                                                               
     this.setupAbort?.abort();
     this.dependencyAbort?.abort();
     await this.dependencySetup;

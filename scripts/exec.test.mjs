@@ -10,7 +10,6 @@ import { test } from "node:test";
 const script = fileURLToPath(new URL("../container/exec.py", import.meta.url));
 const linux = { skip: process.platform !== "linux" };
 
-// The Worker's fixed script: the command travels in DOLLY_COMMAND, not argv.
 const { EXEC_SCRIPT: evalScript } = await import("../src/exec-script.ts");
 
 const home = mkdtempSync(join(tmpdir(), "dolly-exec-home-"));
@@ -20,7 +19,7 @@ const run = (command, options = {}) =>
     encoding: "utf8",
     timeout: 15000,
     ...options,
-    // A hermetic HOME: the host's login files (such as ~/.bash_logout) are not under test.
+                                                                                           
     env: { ...process.env, HOME: home, DOLLY_COMMAND: command },
   });
 
@@ -50,7 +49,7 @@ test("command supervisor runs commands with bash", linux, () => {
 });
 
 test("older sh supervisors still run commands with bash", linux, () => {
-  // Workspaces restored from an older snapshot keep a supervisor that runs `sh -lc`.
+                                                                                     
   const marker = `dolly-marker-${randomUUID()}`;
 
   const result = spawnSync("sh", ["-lc", evalScript], {
@@ -72,7 +71,7 @@ exit 4`,
 });
 
 test("command text stays out of every process's argv", linux, () => {
-  // pgrep never matches itself, so any match is the supervisor or its shell.
+                                                                             
   const marker = `dolly-marker-${randomUUID()}`;
 
   const result = run(
@@ -93,7 +92,7 @@ for (const signum of [2, 15])
     `command supervisor cancels and escalates the entire group on signal ${signum}`,
     linux,
     () => {
-      // Python drives the fixture so this also exercises real process groups on Linux.
+                                                                                       
       const result = spawnSync(
         "python3",
         [

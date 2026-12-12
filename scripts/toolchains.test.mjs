@@ -8,7 +8,6 @@ import { test } from "node:test";
 
 const container = fileURLToPath(new URL("../container", import.meta.url));
 
-/** What container/toolchains.py detects in a checkout holding `files`. */
 const detect = (t, files) => {
   const root = mkdtempSync(join(tmpdir(), "dolly-toolchains-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -87,7 +86,7 @@ test("prefers mise.toml, then .tool-versions, then each tool's own file, and rep
         ["go", "1.22.5", ".tool-versions"],
         ["terraform", "1.9.8", "mise.toml"],
       ],
-      // Node is node_runtime.py's; it is neither installed here nor reported as unsupported.
+                                                                                             
       unsupported: ["python"],
     },
   );

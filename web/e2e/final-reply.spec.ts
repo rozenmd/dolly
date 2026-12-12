@@ -3,11 +3,6 @@ import { ciWaitMessage } from "../../src/ci-wait-message";
 import { INTERRUPT_NOTE_BLOCK } from "../../src/interrupt-message";
 import { expect, test, type Page, type WebSocketRoute } from "./browser";
 
-// A turn that ends without a reply of its own: its work log opens by itself, and nothing claims
-// the agent "finished without a final reply" (that notice is gone). A steer or a wake starts a new
-// turn without a notice on the one before. Fixture-backed: the transcript is the only thing the
-// browser sees.
-
 const signedIn = {
   github: {
     connected: true,
@@ -32,7 +27,6 @@ const SESSION = {
 
 type Entry = { id: number; kind: string; model: (typeof Message.Type)[] };
 
-/** The arguments these fixtures' tool calls carry. */
 type ToolArguments = {
   command?: string;
   path?: string;
@@ -48,7 +42,6 @@ const user = (id: number, content: string, minutes: number): Entry => ({
   model: [{ role: "user", content, timestamp: start + minutes * 60_000 }],
 });
 
-/** One assistant message with a tool call, and the tool's result, in a single transcript entry. */
 const worked = (
   id: number,
   name: string,
@@ -75,7 +68,6 @@ const worked = (
   ],
 });
 
-/** A final assistant reply. */
 const reply = (id: number, text: string, minutes: number): Entry => ({
   id,
   kind: "pi.message",
@@ -89,7 +81,6 @@ const reply = (id: number, text: string, minutes: number): Entry => ({
   ],
 });
 
-/** Opens a session streamed from `entries`, and returns a way to push a newer snapshot. */
 async function open(page: Page, entries: Entry[], live: typeof Live.Type = {}) {
   let socket: WebSocketRoute | undefined;
 
@@ -113,7 +104,6 @@ async function open(page: Page, entries: Entry[], live: typeof Live.Type = {}) {
     socket!.send(JSON.stringify({ entries: next, docs: { "pi.live": nextLive } }));
 }
 
-/** What the deleted notice said: no fixture should ever render it. */
 const noMissingReplyNotice = (page: Page) =>
   expect(page.getByText("The agent finished without a final reply", { exact: false })).toHaveCount(
     0,
@@ -133,12 +123,11 @@ test("a settled tool-only turn opens its work log without a missing-reply notice
   const log = page.locator("details.work-log");
 
   await expect(log).toHaveCount(1);
-  // Opened by itself: there is no reply to read, so nothing the agent wrote is hidden.
+                                                                                       
   await expect(log).toHaveJSProperty("open", true);
   await expect(log.locator("> summary")).toContainText("Worked");
   await expect(log.locator("> summary")).toContainText("1 step");
 
-  // From then on it is the owner's choice, kept across the next snapshot of the same turn.
   await log.locator("> summary").click();
   await expect(log).toHaveJSProperty("open", false);
   push([prompt, first, worked(3, "shell", { command: "pnpm lint" }, "Lint clean", 2)]);
@@ -152,8 +141,7 @@ test("a steer starts a new turn without a notice on the tool-only turn before it
 }) => {
   const prompt = user(1, "Run the tests", 0);
   const tests = worked(2, "shell", { command: "pnpm test" }, "3 tests passed", 1);
-  // Sent while the run was working: it joins at the next step boundary as a user message of its
-  // own, without the interrupt note, so the turn before it was not stopped.
+
   const steer = user(3, "Also check the logs", 2);
   const logs = worked(4, "shell", { command: "ls logs" }, "debug.log", 3);
 
@@ -163,7 +151,7 @@ test("a steer starts a new turn without a notice on the tool-only turn before it
 
   await expect(prompts).toHaveCount(2);
   await expect(prompts.nth(1)).toContainText("Also check the logs");
-  // The same run carried on: the second turn has the answer, the first has none of its own.
+                                                                                            
   await expect(page.getByRole("article", { name: "assistant message" })).toContainText(
     "The logs look clean.",
   );
@@ -185,7 +173,6 @@ test("a wake-up starts a new turn without a notice on the tool-only turn before 
     1,
   );
 
-  // The wake-up is written for the model; the web app shows its outcome as a notice.
   const wake = user(
     3,
     ciWaitMessage("22", {
@@ -239,7 +226,7 @@ test("stopped, failed and interrupted turns keep their own messages", async ({ p
     failed,
     user(9, "Stop and read the issue", 6),
     worked(10, "shell", { command: "cat issue.md" }, "An issue", 7),
-    // "Interrupt and send now" cut that turn short to deliver this one.
+                                                                        
     user(12, `Actually, fix the docs\n\n${INTERRUPT_NOTE_BLOCK}`, 8),
   ]);
 
@@ -250,7 +237,7 @@ test("stopped, failed and interrupted turns keep their own messages", async ({ p
   await expect(page.getByText("Task ended without an answer")).toBeVisible();
   await expect(page.getByText("The model request failed with 529.")).toBeVisible();
   await expect(page.getByText("Interrupted to send your next message.")).toBeVisible();
-  // The failed turn is the only alert; the stopped and interrupted ones are statuses.
+                                                                                      
   await expect(page.getByRole("alert")).toHaveCount(1);
   await noMissingReplyNotice(page);
 });

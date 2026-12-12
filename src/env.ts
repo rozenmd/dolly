@@ -15,9 +15,9 @@ export interface Env {
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
   ACCESS_LOCAL_DEV?: string;
-  /** Test only: makes every 304 verify against a full build, so a missed writer fails loudly. */
+                                                                                                 
   DOLLY_TEST?: string;
-  /** Local development only (dev-seed.ts); never set by the production config. */
+                                                                                  
   DEV_SIGNED_IN?: string;
   AGENT: DurableObjectNamespace<Agent>;
   AUTH: DurableObjectNamespace<Auth>;

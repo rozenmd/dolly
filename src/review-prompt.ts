@@ -6,23 +6,10 @@ import { isAutomaticReview } from "./github-review";
 import { VERDICT_INSTRUCTION, type LastReview } from "./review-handoff";
 import { PUBLIC_WRITE_RULE } from "./repository-privacy";
 
-/**
- * The automatic review's prompt, after OpenSession: the review automation's prompt (by default
- * OpenSession's tuned review instructions, review-instructions.ts), then the PR's
- * stated intent and human conversation, and on a re-review a digest of Dolly's earlier findings
- * with their thread state, so each review runs fresh on its own commit but converges instead of
- * starting over. Dolly's review agent publishes its own review with the github tool, so the output
- * section is Dolly's, not OpenSession's JSON contract.
- */
-
-/**
- * A comment in a review thread. `bot` marks GitHub App and bot accounts; `trusted` marks this App,
- * the allowed senders and installed GitHub Apps, whose feedback a fix round may act on.
- */
 export type ThreadComment = {
-  /** The REST id thread replies need; null when GitHub sent none. */
+                                                                     
   id: number | null;
-  /** The review the comment was submitted with, if known. */
+                                                             
   review: number | null;
   author: string;
   bot: boolean;
@@ -38,18 +25,17 @@ export type ReviewThread = {
   comments: readonly ThreadComment[];
 };
 
-/** What a review reads about its pull request besides the diff. */
 export type PullReviewContext = {
   title: string;
   author: string;
   body: string;
   baseRef: string;
-  /** This App's own login, `slug[bot]`. */
+                                           
   self: string;
-  /** Conversation comments, oldest first. */
+                                             
   discussion: readonly { author: string; bot: boolean; body: string; createdAt: string }[];
   threads: readonly ReviewThread[];
-  /** Submitted reviews, oldest first. */
+                                         
   reviews: readonly {
     id: number | null;
     author: string;
@@ -74,7 +60,6 @@ function clip(text: string, cap: number) {
   return flat.length > cap ? `${flat.slice(0, cap - 1)}…` : flat;
 }
 
-/** A review session can't change anything, whatever the automation's prompt says. */
 const READ_ONLY_INSTRUCTION =
   "Do NOT edit files or ask questions. This session is read-only: it cannot change files, push, edit the PR or open new PRs, so suggest fixes in the review instead.";
 
@@ -82,18 +67,12 @@ const PLAIN_REVIEW_INSTRUCTION = `## Review execution
 
 Perform this as a plain review yourself in this run. Do not follow skill workflows or delegate to other sessions. Use only direct repository inspection and your own reasoning. ${READ_ONLY_INSTRUCTION}`;
 
-/**
- * Untrusted multi-line text made safe to quote inside a `"""` block: a run of three or more double
- * quotes can't close the block early, and a Markdown heading can't pose as one of this prompt's own
- * `## ` sections (like "## Publishing the review"). Everything else is kept as written.
- */
 export function quoteUntrusted(text: string) {
   return text
     .replace(/"{3,}/g, (quotes) => "'".repeat(quotes.length))
     .replace(/^([ \t]*)(#{1,6})(?=[ \t]|$)/gm, "$1\\$2");
 }
 
-/** The author's stated goal: the anchor that keeps review rounds from drifting. */
 export function prIntentSection(pull: Pick<PullReviewContext, "author" | "body">) {
   const body = quoteUntrusted((pull.body || "").trim());
 
@@ -110,7 +89,6 @@ ${body.length > BODY_CAP ? `${body.slice(0, BODY_CAP)}…` : body}
 Judge the diff against this stated goal: flag work that does not serve it (scope creep) and stated goals the diff does not actually achieve. Keep every review round anchored to this intent.`;
 }
 
-/** Recent human conversation on the PR, so a teammate's context reaches the reviewer. */
 export function prDiscussionSection(pull: Pick<PullReviewContext, "discussion">) {
   const humans = pull.discussion.filter((comment) => !comment.bot && comment.body.trim());
 
@@ -133,18 +111,12 @@ export type PriorFinding = {
   path: string;
   title: string;
   reply?: string;
-  /** The thread's first comment, for resolve_review_thread; null when GitHub sent no id. */
+                                                                                            
   id: number | null;
-  /** Whether the thread is resolved on GitHub already. */
+                                                          
   resolved: boolean;
 };
 
-/**
- * Dolly's earlier inline findings on this PR with their live thread state. Only a reply from the
- * PR's author on an unresolved thread counts as an answer, whether it says the finding is fixed or
- * disputes it; anyone else's reply leaves the finding open. A resolved or outdated thread was
- * addressed.
- */
 export function classifyPriorFindings(
   pull: Pick<PullReviewContext, "threads" | "self" | "author">,
 ) {
@@ -172,7 +144,6 @@ export function classifyPriorFindings(
   return out.slice(-MAX_DIGEST_FINDINGS);
 }
 
-/** Open inline threads human reviewers started. */
 export function openHumanThreadLines(pull: Pick<PullReviewContext, "threads">) {
   return pull.threads
     .filter((thread) => {
@@ -187,12 +158,6 @@ export function openHumanThreadLines(pull: Pick<PullReviewContext, "threads">) {
     );
 }
 
-/**
- * How a returning reviewer uses the digest. Each review runs in a fresh session, so without these
- * rules it audits every head as if it were a new PR: the fixes it asked for become new code to
- * find fault with, each fix adds mechanism to cover the last round's edge case, and the PR drifts
- * away from its goal one "P1" at a time instead of converging.
- */
 const REREVIEW_RULES = `How to use this: you are the same reviewer returning, not a new one. A re-review checks that the PR is converging; it is NOT a fresh audit of whatever the new commits added.
 
 What a re-review is for, and all it is for:
@@ -215,9 +180,8 @@ Converge, don't escalate:
 
 Close the threads you have settled: for each of your findings marked "thread open" below whose fix you checked and found correct (or whose author's rationale you accept), call github resolve_review_thread with the repository, PR number and that thread's comment id, once per thread. Never resolve a thread whose finding still holds, and leave human reviewers' threads alone. Resolving is bookkeeping, not a substitute for your review: still publish it.`;
 
-/** The re-review digest: what Dolly concluded last time and what happened to each finding since. */
 export function priorReviewSection(opts: {
-  /** Earlier automatic reviews of this PR, at other heads. */
+                                                              
   rounds?: number;
   lastReview?: LastReview;
   priorFindings: readonly PriorFinding[];
@@ -283,7 +247,6 @@ export function priorReviewSection(opts: {
   return parts.join("\n");
 }
 
-/** How many earlier heads of this PR Dolly's automatic review has already reviewed. */
 export function earlierReviewRounds(
   pull: Pick<PullReviewContext, "reviews" | "self">,
   sha: string,
@@ -310,10 +273,6 @@ export type ReviewRequest = {
   pushed?: boolean;
 };
 
-/**
- * The whole prompt for one automatic review of `review.sha`: the review automation's prompt
- * (`instructions`), then what this review is about and how to publish it.
- */
 export function reviewPrompt(
   review: ReviewRequest,
   pull: PullReviewContext | undefined,
@@ -326,9 +285,6 @@ export function reviewPrompt(
   const priorFindings = pull ? classifyPriorFindings(pull) : [];
   const humanThreadLines = pull ? openHumanThreadLines(pull) : [];
 
-  // A re-review only when Dolly has actually reviewed this PR before. A push alone isn't
-  // evidence: the opening review may have been skipped or superseded, and a first review must
-  // audit the whole PR, not check fixes against findings that were never made.
   const isUpdate = lastReview !== undefined || rounds > 0;
 
   const header = isUpdate

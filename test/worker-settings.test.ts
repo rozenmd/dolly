@@ -6,11 +6,6 @@ import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { resetStorage } from "./storage";
 
-/**
- * The worker settings beside the worker model: the effort, speed and auto-fallback an
- * orchestrator's new children start with (Coordination.spawn, Agent.workerSettings).
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 const Listed = Schema.Struct({
@@ -29,7 +24,6 @@ const RequestBody = Schema.fromJsonString(
   Schema.Struct({ model: Schema.String, service_tier: Schema.optional(Schema.String) }),
 );
 
-/** A one-line Claude answer over SSE. */
 function claudeReply(text = "Done") {
   const events = [
     {
@@ -62,7 +56,6 @@ function claudeReply(text = "Done") {
   );
 }
 
-/** What ChatGPT answers once the subscription's usage limit is reached. */
 const usageLimit = () =>
   Response.json(
     {
@@ -74,7 +67,6 @@ const usageLimit = () =>
     { status: 429 },
   );
 
-/** The model requests children made for their task, by the task's text. */
 let requests: { task: string; model: string; tier: string | undefined }[] = [];
 let roots: string[] = [];
 
@@ -100,7 +92,6 @@ beforeEach(async () => {
       requests.push({ task, model: body.model, tier: body.service_tier });
     }
 
-    // Ends the run without an answer; these tests look at how it started.
     return Response.json({ error: { message: "Model unavailable" } }, { status: 400 });
   });
 });
@@ -112,7 +103,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** A JSON request body: settings, a new session or a child, as the web app sends them. */
 type Body = Record<string, string | boolean | number | null>;
 
 function call(path: string, method = "GET", body?: Body) {
@@ -135,7 +125,6 @@ async function root(body: Record<string, string | boolean>) {
 
 let tasks = 0;
 
-/** Spawn a child over HTTP, as the composer's API does; returns its id and the task's text. */
 async function spawn(parent: string, model?: string) {
   const task = `Worker task ${++tasks}`;
 
@@ -168,8 +157,7 @@ const configure = (id: string, body: Record<string, string | boolean | null>) =>
   call(`/sessions/${id}/settings`, "PUT", body);
 
 it("leaves children as they were when no worker settings are set", async () => {
-  // Today a child starts on the owner's default effort for new sessions, not its parent's, at
-  // standard speed and with the owner's auto-fallback default.
+
   expect((await call("/settings/model", "PUT", { thinkingLevel: "low" })).status).toBe(200);
   const parent = await root({ thinkingLevel: "high", speed: "fast", autoFallback: false });
 
@@ -202,7 +190,6 @@ it("starts new children with the worker effort, speed and auto-fallback, normali
     workerAutoFallback: false,
   });
 
-  // No model named: the parent's model, with the worker effort, speed and fallback.
   const first = await spawn(parent);
   expect(await listed(first.id)).toMatchObject({
     model: "gpt-6-luna",
@@ -210,13 +197,11 @@ it("starts new children with the worker effort, speed and auto-fallback, normali
     speed: "fast",
     autoFallback: false,
   });
-  // Its first request already runs at that speed.
+                                                  
   await expect
     .poll(() => requests.find((request) => request.task === first.task), { timeout: 4000 })
     .toEqual({ task: first.task, model: "gpt-6-luna", tier: "priority" });
 
-  // An explicit model wins for the model; the worker effort still applies, normalised for it
-  // (GPT-6.2 has no "off", so it becomes High as the composer's normalisation makes it).
   const explicit = await spawn(parent, "gpt-6.2-astra");
   expect(await listed(explicit.id)).toMatchObject({
     model: "gpt-6.2-astra",
@@ -224,14 +209,12 @@ it("starts new children with the worker effort, speed and auto-fallback, normali
     speed: "fast",
   });
 
-  // Changing the settings affects new spawns only.
   expect(
     (await configure(parent, { workerThinkingLevel: "xhigh", workerSpeed: "standard" })).status,
   ).toBe(200);
   expect(await listed(first.id)).toMatchObject({ thinkingLevel: "off", speed: "fast" });
   expect(await listed((await spawn(parent)).id)).toMatchObject({ thinkingLevel: "xhigh" });
 
-  // Cleared: back to how children started before worker settings.
   const cleared = await configure(parent, {
     workerThinkingLevel: null,
     workerSpeed: null,
@@ -254,21 +237,17 @@ it("normalises the worker effort for the worker model when either is chosen", as
 
   expect((await configure(parent, { workerThinkingLevel: "off" })).status).toBe(200);
 
-  // A worker model without "off": the saved effort moves to what it accepts.
   const moved = await configure(parent, { workerModel: "gpt-6.2-sol" });
   expect(await moved.json()).toEqual({ workerModel: "gpt-6.2-sol", workerThinkingLevel: "high" });
   expect(await listed(parent)).toMatchObject({ workerThinkingLevel: "high" });
 
-  // An effort the worker model doesn't accept, picked directly, is normalised too.
   const picked = await configure(parent, { workerThinkingLevel: "off" });
   expect(await picked.json()).toEqual({ workerThinkingLevel: "high" });
 
-  // One it accepts is kept as chosen.
   expect(await (await configure(parent, { workerThinkingLevel: "max" })).json()).toEqual({
     workerThinkingLevel: "max",
   });
 
-  // A new orchestrator's worker effort is normalised for its worker model as it starts.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
   });
@@ -309,14 +288,12 @@ it("records the worker speed and auto-fallback before the first prompt, even if 
     200,
   );
 
-  // As if the object restarted between the spawn's commit and its metadata write.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     agent["coordination"]["deps"].spawned = async () => {};
   });
 
   const child = await spawn(parent);
 
-  // The child's first delivery recorded them before its prompt went in: it already runs fast.
   await expect
     .poll(() => requests.find((request) => request.task === child.task), { timeout: 4000 })
     .toEqual({ task: child.task, model: "gpt-6-luna", tier: "priority" });
@@ -353,8 +330,6 @@ it("gives a worker the model its parent is configured on, not the fallback the p
     .poll(() => listed(parent).then((session) => session.model), { timeout: 20_000 })
     .toBe("claude-opus-5-5");
 
-  // No worker model saved: the child starts on the model its parent is configured on, not the
-  // fallback the parent is on, so it has a configured model and a return of its own.
   const child = await spawn(parent);
 
   expect(child.model).toBe("gpt-6-luna");
@@ -379,7 +354,6 @@ it("refuses a worker whose model can't run when auto-fallback is off, instead of
     ).status,
   ).toBe(200);
 
-  // Auto-fallback off: the worker fallback may not take the child's run, at the start either.
   expect((await call("/settings/model", "PUT", { autoFallback: false })).status).toBe(200);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -397,7 +371,6 @@ it("refuses a worker whose model can't run when auto-fallback is off, instead of
   expect(error).toContain("claude-opus-5-5 can't run");
   expect(error).toContain("Auto-fallback is off");
 
-  // No child was created on the fallback.
   const children = await call(`/sessions/${parent}/children`);
   expect(await children.json()).toMatchObject({ children: [] });
 }, 30_000);
@@ -413,8 +386,6 @@ it("refuses children when their saved worker model can't run and no worker fallb
       .status,
   ).toBe(200);
 
-  // Claude goes away: nothing stands in for the worker model, so the spawn is refused. It is not
-  // moved onto the parent's model, and the choice stays saved for when Claude is back.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -426,13 +397,12 @@ it("refuses children when their saved worker model can't run and no worker fallb
 
   expect(refused.status).not.toBe(202);
   expect(await refused.text()).toContain("claude-opus-5-5 can't run");
-  // Claude has no Off: the saved effort reads as High for it.
+                                                              
   expect(await listed(parent)).toMatchObject({
     workerModel: "claude-opus-5-5",
     workerThinkingLevel: "high",
   });
 
-  // The worker fallback takes its place: children start on it, at the effort saved with it.
   expect(
     (
       await configure(parent, {
@@ -466,8 +436,6 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
     ).status,
   ).toBe(200);
 
-  // Claude goes away: the child starts on the worker fallback, and is configured on the worker
-  // model it returns to, so its own children run on that, not the fallback.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:anthropic");
   });
@@ -475,11 +443,9 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
   const child = await spawn(parent);
 
   expect(child.model).toBe("gpt-6-sol");
-  // Nothing is pinned onto the child: what its own children start on is its own setting, resolved
-  // at each spawn, so the child shows only the model it is running on.
+
   expect(await listed(child.id)).toMatchObject({ model: "gpt-6-sol" });
 
-  // Claude is back: the grandchild runs on the model the child is configured on.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:anthropic", credential);
   });
@@ -487,18 +453,16 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
   const grandchild = await spawn(child.id);
 
   expect(grandchild.model).toBe("claude-opus-5-5");
-  // And at the effort the child returns to ("low", the worker effort it was started with), not the
-  // effort it is on while its fallback runs.
+
   expect(await listed(grandchild.id)).toMatchObject({
     model: "claude-opus-5-5",
     thinkingLevel: "low",
   });
 }, 30_000);
 
-/** The fallback record a session holds: the model it returns to, and the one it is on. */
 const fallbackOf = (id: string) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    // A web session's id is an alias for its conversation; a child's id is the conversation.
+                                                                                             
     const conversation = (await state.storage.get<string>(`session:${id}`)) ?? id;
 
     const metadata = await state.storage.get<{
@@ -538,8 +502,6 @@ it("refuses a spawn when the model its parent is configured on can't run, and st
     .poll(() => listed(parent).then((session) => session.model), { timeout: 20_000 })
     .toBe("claude-opus-5-5");
 
-  // ChatGPT goes away: the model the parent is configured on can't run, though the fallback it is
-  // on still can. No worker model or worker fallback is saved, so no child may start.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
   });
@@ -552,8 +514,6 @@ it("refuses a spawn when the model its parent is configured on can't run, and st
   expect(refused.status).not.toBe(202);
   expect(await refused.text()).toContain("gpt-6-luna can't run");
 
-  // With a worker fallback, the child starts on it and returns to the model its parent is
-  // configured on, never to the fallback its parent is on.
   expect((await configure(parent, { workerFallbackModel: "claude-opus-5-5" })).status).toBe(200);
 
   const child = await spawn(parent);

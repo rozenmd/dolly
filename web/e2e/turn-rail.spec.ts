@@ -15,7 +15,6 @@ const signedIn = {
   user: { login: "octocat" },
 };
 
-/** `turns` answered prompts, each answer `paragraphs` long; the first turn opens a pull request. */
 function transcript(turns: number, paragraphs: number) {
   const start = Date.now() - 60 * 60_000;
   const entries: { id: number; kind: string; model: (typeof Message.Type)[] }[] = [];
@@ -62,11 +61,6 @@ function transcript(turns: number, paragraphs: number) {
   return entries;
 }
 
-/**
- * Opens a session of `turns` prompts. With `window`, the live view holds only its newest `window` entries,
- * as a long session's does: earlier ones come from the history and prompt-index routes, which record what
- * they were asked for.
- */
 async function open(
   page: Page,
   {
@@ -95,7 +89,6 @@ async function open(
 
     if (url.pathname === "/api/auth") return route.fulfill({ json: signedIn });
 
-    // Small pages, so reaching the first turn takes several.
     if (url.pathname === "/api/sessions/rail/history") {
       asked.history.push(through);
       const older = entries.filter((entry) => entry.id <= through);
@@ -132,7 +125,7 @@ async function open(
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.routeWebSocket("**/api/sessions/rail/events", (socket) =>
-    // JSON drops an undefined `before`: a window holding the whole session.
+                                                                            
     socket.send(JSON.stringify({ entries: shown, before, docs: {} })),
   );
   await page.goto("/", { waitUntil: "networkidle" });
@@ -143,7 +136,6 @@ async function open(
 
 const rail = (page: Page) => page.getByRole("button", { name: "Jump to a message" });
 
-/** Each tick's horizontal scale and opacity, top to bottom. */
 const ticks = (page: Page) =>
   page.evaluate(() =>
     [...document.querySelectorAll<HTMLElement>(".turn-tick")].map((tick) => ({
@@ -152,7 +144,6 @@ const ticks = (page: Page) =>
     })),
   );
 
-/** Where a tick's centre is on screen. */
 const tickPoint = (page: Page, index: number) =>
   page.evaluate((at) => {
     const box = document.querySelectorAll(".turn-tick")[at]!.getBoundingClientRect();
@@ -161,7 +152,6 @@ const tickPoint = (page: Page, index: number) =>
     return { x: strip.left + strip.width / 2, y: box.top + box.height / 2 };
   }, index);
 
-/** How far below the conversation's top edge a prompt's turn starts. */
 const turnOffset = (page: Page, prompt: string) =>
   page.evaluate((text) => {
     const scroll = document.querySelector(".conversation-scroll")!.getBoundingClientRect();
@@ -170,7 +160,6 @@ const turnOffset = (page: Page, prompt: string) =>
       (node) => node.textContent === text,
     );
 
-    // Not rendered yet (a turn still loading): far from anywhere it could be parked.
     if (!bubble) return 1e9;
 
     return Math.round(bubble.closest(".turn")!.getBoundingClientRect().top - scroll.top);
@@ -186,10 +175,8 @@ test("previews a turn under the pointer with a lens of ticks, and jumps to it on
   await expect(rail(page)).toBeVisible();
   await expect(page.locator(".turn-tick")).toHaveCount(8);
 
-  // Pinned to the newest output, the last prompt is the one being read.
   await expect.poll(async () => (await ticks(page)).findIndex((tick) => tick.ink === 1)).toBe(7);
 
-  // Point at the first tick: the card describes its turn, outcome included.
   const first = await tickPoint(page, 0);
   await page.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...first });
   await expect.poll(async () => (await preview(page)).includes("Prompt 0")).toBe(true);
@@ -197,18 +184,15 @@ test("previews a turn under the pointer with a lens of ticks, and jumps to it on
   expect(card).toContain("Answer 0, line 0.");
   expect(card).toContain("Pull request #1439");
 
-  // The lens: the tick under the pointer is longest, and growth falls off with distance.
   await expect.poll(async () => (await ticks(page))[0]?.scale).toBe(1);
   const lens = await ticks(page);
   expect(lens[1]!.scale).toBeLessThan(1);
   expect(lens[1]!.scale).toBeGreaterThan(lens[3]!.scale);
 
-  // Scrubbing down the strip moves the card with the pointer.
   const third = await tickPoint(page, 2);
   await page.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...third });
   await expect.poll(async () => (await preview(page)).includes("Prompt 2")).toBe(true);
 
-  // Clicking parks that turn just below the conversation's top edge.
   for (const type of ["mousePressed", "mouseReleased"])
     await page.session.send("Input.dispatchMouseEvent", {
       type,
@@ -220,7 +204,6 @@ test("previews a turn under the pointer with a lens of ticks, and jumps to it on
     .poll(async () => Math.abs((await turnOffset(page, "Prompt 2")) - 20) <= 2)
     .toBe(true);
 
-  // Leaving the rail closes the card, and the turn now being read is marked.
   await page.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 700, y: 400 });
   await expect(page.locator(".turn-preview")).toHaveCount(0);
   await expect.poll(async () => (await ticks(page)).findIndex((tick) => tick.ink === 1)).toBe(2);
@@ -242,7 +225,7 @@ test("the rail answers the keyboard", async ({ page }) => {
 });
 
 test("stays out of the way when there is nowhere to jump", async ({ page }) => {
-  // Fits on one screen.
+                        
   await open(page, { turns: 2, paragraphs: 1 });
   await expect(rail(page)).toHaveCount(0);
 });
@@ -255,23 +238,20 @@ test("is hidden at phone widths", async ({ page }) => {
 test("reaches back to the first prompt of a session whose start isn't loaded yet", async ({
   page,
 }) => {
-  // 12 turns; the live window holds only the last three, and nothing earlier has loaded.
+                                                                                         
   const asked = await open(page, { turns: 12, paragraphs: 20, window: 6 });
   await expect(page.locator(".prompt-bubble").filter({ hasText: "Prompt 0" })).toHaveCount(0);
 
-  // Every prompt is on the rail, indexed by the server up to the window.
   await expect(rail(page)).toBeVisible();
   await expect(page.locator(".turn-tick")).toHaveCount(12);
   expect(asked.prompts).toEqual([asked.prompts[0]]);
   expect(asked.history).toEqual([]);
 
-  // The first tick previews the first turn from the index.
   const first = await tickPoint(page, 0);
   await page.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...first });
   await expect.poll(async () => (await preview(page)).includes("Prompt 0")).toBe(true);
   expect(await preview(page)).toContain("Answer 0, line 0.");
 
-  // Clicking loads every page back to it, then parks it just below the top edge.
   for (const type of ["mousePressed", "mouseReleased"])
     await page.session.send("Input.dispatchMouseEvent", {
       type,
@@ -285,7 +265,6 @@ test("reaches back to the first prompt of a session whose start isn't loaded yet
   expect(asked.history.length).toBeGreaterThan(1);
   expect(asked.history).toEqual([...new Set(asked.history)]);
 
-  // Still one tick per prompt, now from the loaded turns, and the first is the one being read.
   await page.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 700, y: 400 });
   await expect(page.locator(".turn-tick")).toHaveCount(12);
   await expect.poll(async () => (await ticks(page)).findIndex((tick) => tick.ink === 1)).toBe(0);

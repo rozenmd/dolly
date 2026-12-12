@@ -316,7 +316,7 @@ test("archives sidebar sessions on hover or keyboard focus without opening them"
   });
 
   await expect(selectedArchive).toHaveCSS("opacity", "1");
-  // Rename, then pin, then archive in the row's actions.
+                                                         
   await page.keyboard.press("Tab");
   await expect(
     selectedRow.getByRole("button", { name: "Rename workspace: Task 7", exact: true }),
@@ -351,7 +351,6 @@ test("pins an older workspace above Recent and keeps it pinned across reloads", 
   await row.hover();
   await row.getByRole("button", { name: "Pin workspace: Task 0", exact: true }).click();
 
-  // An old pinned workspace stays in sight without Show older, and leaves Recent.
   await expect(pinned.locator(".workspace-row")).toHaveCount(1);
   await expect(pinned).toContainText("Task 0");
   await expect(workspaces).not.toContainText("Task 0");
@@ -359,7 +358,6 @@ test("pins an older workspace above Recent and keeps it pinned across reloads", 
   await expect(page.getByRole("button", { name: "Show older (2)", exact: true })).toBeVisible();
   await expect(pinned).toContainText("Task 0");
 
-  // The header pins the open workspace; Pinned lists workspaces in the order they were pinned.
   await page.getByRole("button", { name: "Pin workspace", exact: true }).click();
   await expect(page.getByRole("button", { name: "Unpin workspace", exact: true })).toBeVisible();
   await expect(pinned.locator(".workspace-title")).toHaveCount(2);

@@ -83,19 +83,15 @@ const Message = Schema.Struct({
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
-/** Text may be empty when files are attached: the attachments are the message. */
 const PromptMessage = Schema.Struct({
   content: Schema.Trim.check(Schema.isMaxLength(32_768)),
   requestId: Message.fields.requestId,
   images: Schema.optional(Schema.Array(PromptImage).check(Schema.isMaxLength(MAX_IMAGES))),
-  /** PDFs, sent to the model as the files themselves. */
+                                                         
   documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
-  /** Any other file: written into the sandbox, never sent to the model (files.ts). */
+                                                                                      
   files: Schema.optional(Schema.Array(PromptFile).check(Schema.isMaxLength(MAX_FILES))),
-  /**
-   * Ignored: the owner's message always steers a working run, never queues. Older web apps still
-   * send it, and one set to queue (false) must not hold the message back.
-   */
+
   steer: Schema.optional(Schema.Boolean),
 }).check(
   Schema.makeFilter((message) =>
@@ -106,8 +102,7 @@ const PromptMessage = Schema.Struct({
       ? undefined
       : "Expected content or at least one attachment",
   ),
-  // One request carries them all: within the providers' request and page limits, and the body
-  // limit of this route and of the RPC that hands them to the Agent.
+
   Schema.makeFilter((message) =>
     [...(message.images ?? []), ...(message.documents ?? []), ...(message.files ?? [])].reduce(
       (sum, item) => sum + base64Size(item.data),
@@ -124,7 +119,6 @@ const PromptMessage = Schema.Struct({
   ),
 );
 
-/** Hono owns HTTP; Effect programs run once at the request boundary. */
 function handle(
   c: Context<{ Bindings: Env }>,
   program: Effect.Effect<Response, OperationError | InvalidInput, AgentApi>,
@@ -166,7 +160,6 @@ app.use("*", async (c, next) => {
 
 app.get("/api/health", (c) => c.json({ ok: true }));
 
-// Browser redirects cannot supply a bearer token; these routes enforce Access themselves.
 app.route("/", githubSetupRoutes);
 
 app.use("/api/*", async (c, next) => {
@@ -183,30 +176,10 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 
-/**
- * The control plane: sessions list, accounts, settings, integrations, and the session-side state a
- * session object doesn't serve yet. Routes that act on one session reach their object through
- * `agentFor` (session-home.ts), or here when the owner owes that state first.
- */
 const owner = (c: Context<{ Bindings: Env }>) => c.env.AGENT.getByName("owner");
 
-/**
- * This request's sign-in: a valid access cookie is verified in the isolate and costs no object
- * call, and anything else asks the `auth` object once for a renewal (auth-request.ts).
- */
 const session = (c: Context<{ Bindings: Env }>) => resolveSignIn(c.req.raw, c.env);
 
-/**
- * The refusal a per-session route would answer for a session that has its own object, when the
- * route lives only on `owner`.
- *
- * Nothing routes through this any more: `refusedRoutes` is empty, because every `/api/sessions/:id…`
- * route is served by the object that hosts the session (`agentFor`/`routedRead`/`routedWrite`, and
- * `sessionRow` for the row). It is kept, and pinned to `refusedRoutes` by the route-walk test, so a
- * route that ever has to stay on `owner` gets the plain 409 instead of describing a different
- * conversation with the same local id. It asks `owner` nothing while no home exists
- * (session-home.ts).
- */
 async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   const id = c.req.param("id");
 
@@ -215,13 +188,6 @@ async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
   return c.json({ error: SESSION_NOT_HOME }, 409);
 }
 
-/**
- * Nothing outside this origin changes anything. A browser puts `Origin` on every non-GET and
- * `Sec-Fetch-Site` on every request, so both must agree with this request; a request carrying
- * neither came from a non-browser client (a test, curl, another Worker), which no third-party page
- * can drive. The session cookies are `__Host-` and SameSite as well, so a cross-site form post
- * arrives without them at all.
- */
 app.use("/api/*", async (c, next) => {
   if (c.req.method !== "GET" && c.req.method !== "HEAD" && !sameOrigin(c.req.raw))
     return c.json({ error: "Cross-origin request refused" }, 403);
@@ -229,7 +195,6 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 
-// Signing in needs only Cloudflare Access. So does creating the GitHub App, until someone owns it.
 app.use("/api/*", async (c, next) => {
   if (c.req.path === "/api/auth" || c.req.path === "/api/auth/github") return next();
 
@@ -241,14 +206,11 @@ app.use("/api/*", async (c, next) => {
 
   const signedIn = await session(c);
 
-  // An auth object that cannot answer is an outage, not a sign-out — and never a sign-in.
   if (signedIn.state === "failed")
     return c.json({ error: "Request failed; check Worker logs" }, 502);
 
   if (signedIn.state === "signed-out") return c.json({ error: "Sign in with GitHub" }, 401);
 
-  // Set before the handler runs, so any response it builds carries the refreshed cookie. Raw
-  // responses (the WebSocket proxies) drop it, and their next normal request renews instead.
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
 
@@ -256,7 +218,7 @@ app.use("/api/*", async (c, next) => {
 });
 
 app.use("/api/*", (c, next) => {
-  // File writes are bounded by GitHub and platform request limits, not the general API cap.
+                                                                                            
   if (c.req.path === "/api/integrations/github/execute") return next();
 
   const prompt = c.req.method === "POST" && /^\/api\/sessions\/[^/]+\/messages$/.test(c.req.path);
@@ -272,7 +234,6 @@ const DEVICE_COOKIE = "__Host-dolly-github-device";
 
 const cookie = { path: "/", secure: true, httpOnly: true, sameSite: "Lax" } as const;
 
-// Private image bytes use the same Access + GitHub-owner authentication as transcripts.
 app.get("/api/screenshots/:format/:hash", async (c) => {
   const { format, hash } = c.req.param();
 
@@ -299,12 +260,9 @@ app.get("/api/auth", async (c) => {
 
   if ("error" in state) return c.json(state, 502);
 
-  // An auth object that cannot answer is an outage, not a sign-out: the app retries rather than
-  // showing its sign-in screen.
   if (signedIn.state === "failed")
     return c.json({ error: "Request failed; check Worker logs" }, 502);
 
-  // Signing in needs only Access, so a signed-out browser still gets an answer here.
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
 
@@ -313,8 +271,6 @@ app.get("/api/auth", async (c) => {
       ? { login: signedIn.identity.login }
       : null;
 
-  // Settings requires a connected App. Supply its display state only for the local fixture;
-  // GitHub operations continue to read the real connection from the owner's storage.
   if (devSignedIn(c.env) && !state.github.connected)
     return c.json({ ...state, github: DEV_GITHUB_APP, ownerClaimed: true, user });
 
@@ -349,14 +305,8 @@ app.get("/api/auth/github", async (c) => {
 
   if (result.state === "expired") return c.json(result);
 
-  // A pre-`auth`-object `owner` (one that has not restarted since the deploy that added it) answers
-  // the sign-in without `ownerId`, a field this route never asks it for. Its token is a legacy
-  // record `owner` wrote after GitHub confirmed the owner, so hand it over as the renewal
-  // credential and let the next request copy it (`renew` → `adopt`, auth.ts), which re-checks the
-  // record's owner and expiry itself: a token nothing recorded signs this browser out, never in.
-  // Safe to delete once no `owner` object can still be a version behind (one deploy, say).
   if (!Number.isSafeInteger(result.ownerId) || result.ownerId <= 0) {
-    // Event name only: a sign-in answer must never carry a token or a login into a log.
+                                                                                        
     console.error(
       JSON.stringify({ event: "auth_sign_in_previous_version", operation: "auth.register" }),
     );
@@ -365,8 +315,6 @@ app.get("/api/auth/github", async (c) => {
     return c.json({ state: "signed_in", login: result.login });
   }
 
-  // Record the sign-in before anything reaches the browser: a credential nothing stored would
-  // sign the browser out again on its next request, so a failure here sets no cookie at all.
   let registered;
 
   try {
@@ -376,7 +324,7 @@ app.get("/api/auth/github", async (c) => {
       login: result.login,
     });
   } catch (cause) {
-    // Never the cause's details: they must not carry a token or key to a log.
+                                                                              
     console.error(
       JSON.stringify({
         event: "auth_register_failed",
@@ -385,10 +333,6 @@ app.get("/api/auth/github", async (c) => {
       }),
     );
 
-    // A final answer, not 502: the poll exchanged the device code (the `owner` record is gone and
-    // GitHub refuses a second exchange), so the client's retry cannot finish this sign-in — it
-    // would only ask again without the device cookie and be told the code "expired". 403 is the
-    // one status the sign-in screen treats as over, so it shows this instead.
     return c.json(
       { error: "GitHub approved the sign-in, but dolly could not record it. Sign in again." },
       403,
@@ -407,11 +351,10 @@ app.delete("/api/auth/session", async (c) => {
   const token = cookieValue(c.req.raw, RENEWAL_COOKIE) ?? "";
 
   try {
-    // One object call: the tombstone, the record and the legacy copy in `owner` all go there.
+                                                                                              
     await c.env.AUTH.getByName("auth").signOut(Date.now(), token);
   } catch (cause) {
-    // Nothing was revoked, so this browser is not signed out: keep its credential (the only handle
-    // that can revoke the record) and say the sign-out failed, so pressing it again still works.
+
     console.error(
       JSON.stringify({
         event: "auth_signout_failed",
@@ -618,7 +561,6 @@ app.post("/api/auth/opencode-go/test", (c) =>
   ),
 );
 
-/** Settings' Refresh models: read the account's Go model list now and answer with the status. */
 app.post("/api/auth/opencode-go/models", (c) =>
   handle(
     c,
@@ -710,21 +652,6 @@ app.put("/api/settings/preferences", (c) =>
   ),
 );
 
-/**
- * The stored switch that lets `spawn_task` create workers in their own session objects. Off until
- * the owner turns it on; it governs new spawns only, so turning it off again leaves every recorded
- * home routing (session-home.ts). An optional `parents` list limits it to the parent sessions it
- * names (absent: every spawn, empty: none); each entry is a session id (the id its URL shows, or
- * its conversation id), trimmed, and there are at most SESSION_OBJECT_PARENTS_MAX of them.
- *
- * `web`, `orchestrator`, `chief` and `automation` are the per-kind switches beside it
- * (session-remote.ts): a session started from the web app that is not an orchestrator, a session
- * started as an orchestrator, the chief of staff, and a run of an automation. They are independent
- * of `enabled` and of each other, and absent means off. `web` and `orchestrator` choose the home a
- * new web start is created in (`startSession`); nothing reads `chief` or `automation` yet, so
- * storing either changes nothing. The PUT writes the whole value, so an omitted optional field
- * clears a stored one — the rule `parents` already follows.
- */
 app.get("/api/settings/session-objects", (c) =>
   handle(
     c,
@@ -737,8 +664,7 @@ app.put("/api/settings/session-objects", (c) =>
     c,
     Effect.gen(function* () {
       const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
-        // Reject an unknown key instead of stripping it: a misspelt `parents` must be a 400, not
-        // an unrestricted `{ enabled: true }` that sends every new spawn to its own object.
+
         Effect.flatMap(
           Schema.decodeUnknownEffect(SessionObjectsSettingBody, { onExcessProperty: "error" }),
         ),
@@ -766,11 +692,6 @@ app.put("/api/settings/session-objects", (c) =>
   ),
 );
 
-/**
- * The window a rows route reads: `hours` from 1 to 48 (24 by default), or the body of the 400 that
- * says so. Shared by the three debug rows routes, so all three accept the same window and refuse
- * the same values.
- */
 function rowsWindow(c: Context<{ Bindings: Env }>): { hours: number } | { error: string } {
   const hours = Number(c.req.query("hours") ?? 24);
 
@@ -779,10 +700,6 @@ function rowsWindow(c: Context<{ Bindings: Env }>): { hours: number } | { error:
     : { error: "Expected hours from 1 to 48" };
 }
 
-/**
- * Owner-only like every `/api/*` route: the Agent's own SQLite row counters, per UTC hour, as the
- * `rows_read` log line sees them (rows-meter.ts). Read-only: it changes nothing.
- */
 app.get("/api/debug/rows", (c) =>
   handle(
     c,
@@ -796,12 +713,6 @@ app.get("/api/debug/rows", (c) =>
   ),
 );
 
-/**
- * `owner`'s report plus, for each session object it recorded a home for (the newest
- * `ROWS_ALL_CAP` of them), that object's totals, and the grand total: one call, only when it is
- * made, so the programme's last measurement can compare the control plane with its sessions.
- * Registered before `/api/debug/rows/:id`, which matches `all` as an id otherwise.
- */
 app.get("/api/debug/rows/all", (c) =>
   handle(
     c,
@@ -815,16 +726,6 @@ app.get("/api/debug/rows/all", (c) =>
   ),
 );
 
-/**
- * The same report from the object that hosts one session (`session-<public id>`), for measuring
- * what the session objects cost: `GET /api/debug/rows` reads `owner`, this reads a session's own
- * meter, which never leaves that object. A session is named by its public id, its only unique
- * name; an id with no recorded home answers 404, and `owner` is never asked for its own report here.
- *
- * The existence check is `owner`'s recorded home (`homeRecorded`), not the routing gate: routing
- * answers a 16-character id from its shape alone, and every object can report a row meter, so the
- * shape would answer a report for an id no spawn ever minted.
- */
 app.get("/api/debug/rows/:id", (c) =>
   handle(
     c,
@@ -845,17 +746,8 @@ app.get("/api/debug/rows/:id", (c) =>
   ),
 );
 
-/**
- * The longest key `after` accepts: a key-value key, not a name the object has to look up.
- */
 const STORAGE_AFTER_MAX = 512;
 
-/**
- * What `GET /api/debug/storage` was asked to measure — one table (`table`, with `bytes=1` for its
- * value lengths) or one key prefix (`kv`, with `after` to continue a truncated page) — or the body of
- * the 400 that says what is wrong. Never both: one request measures one thing, so its cost stays
- * bounded to that thing.
- */
 function storageAsk(c: Context<{ Bindings: Env }>): { ask: StorageAsk } | { error: string } {
   const table = c.req.query("table");
   const kv = c.req.query("kv");
@@ -883,17 +775,6 @@ function storageAsk(c: Context<{ Bindings: Env }>): { ask: StorageAsk } | { erro
   return { ask: { table, kv, after, bytes: bytes === "1" } };
 }
 
-/**
- * Owner-only like every `/api/*` route: what one object's SQLite database holds, for seeing how much
- * of what a Durable Object stores is in which table (storage-report.ts).
- *
- * Read-only and never automatic: it runs only when it is called, and it measures one table (its row
- * count, or with `bytes=1` the byte length of its values) or one key prefix at a time. The database's
- * used bytes are a property read (`sql.databaseSize`: used pages, so freed pages do not count), so
- * asking without a `table` or `kv` costs one schema read. Per-table bytes are not available on this
- * platform (no `dbstat`, `PRAGMA page_count` refused), so a table's answer is its rows and, when
- * asked, the bytes of its values — never the pages it occupies.
- */
 app.get("/api/debug/storage", (c) =>
   handle(
     c,
@@ -904,38 +785,13 @@ app.get("/api/debug/storage", (c) =>
 
       const report = yield* rpc("debug.storage", () => owner(c).storageReport(parsed.ask));
 
-      // A table the object does not hold names nothing: a 404 says so instead of an empty measure.
       return report ? c.json(report) : c.json({ error: "Table not found" }, 404);
     }),
   ),
 );
 
-/**
- * Empty: no `/api/sessions/:id…` route reads `owner`'s copy of a session any more. A homed session
- * answers its own transcript, history, prompts, messages and abort, the sidebar choices it owns (a
- * rename, archive, "keep in sidebar", a pin, a seen mark, the model settings), its child registry
- * (the parent's own document; api.ts's `children`), its sidebar row, and its queue with its order,
- * scheduler, CI wait and workspace (api.ts).
- *
- * The list and the middleware below are kept as the seam the route-walk test pins: a route that ever
- * needs to stay on `owner` goes here, and a refusal never parses a body or reaches the control
- * plane. While nothing is homed it costs at most one tiny `hasHomes` request a minute.
- *
- * Exported so the route-walk test can prove every `/api/sessions/:id…` route is in exactly one of
- * this list, `factsRoutes` and the routes a session object serves itself.
- */
 export const refusedRoutes: readonly (readonly [string, string])[] = [];
 
-/**
- * Empty: the row route was the last one `owner` answered from the facts a homed session pushed to it
- * (`remoteSessionRow`), and the object that hosts a session now answers it itself (`sessionRow` in
- * agent.ts, routed in api.ts), applying `owner`'s half of the row to the conversation it adopted.
- * `owner.remoteSessionRow` is kept as that path's reference answer, not as a route.
- *
- * Kept as the table the route-walk test pins, beside `refusedRoutes`: a route that has to be served
- * from `owner`'s copy of a session's pushed facts goes here. While nothing is homed the row costs
- * the same gate check every per-session read makes and then `owner`'s own row, exactly as before.
- */
 export const factsRoutes: readonly (readonly [string, string])[] = [];
 
 for (const [method, path] of refusedRoutes)
@@ -1006,9 +862,6 @@ app.put("/api/sessions/:id", (c) =>
         ),
       );
 
-      // Archive, "keep in sidebar", pin and seen are the session's own metadata (`session-meta:<id>`
-      // in the object that hosts it), so the object that hosts it applies them and pushes the fresh
-      // row: `owner` keeps no second copy of a choice about a conversation it does not have.
       const agent = yield* AgentApi;
       const result = yield* agent.updateSession(c.req.param("id"), input);
 
@@ -1028,14 +881,11 @@ app.put("/api/sessions/:id/title", (c) =>
         Effect.mapError(() => new InvalidInput({ message: "Expected a title string" })),
       );
 
-      // A title is the session's own metadata too, written (and redacted) by the object that hosts
-      // it, which then pushes the row that shows it.
       const agent = yield* AgentApi;
       const result = yield* agent.renameSession(c.req.param("id"), input.title);
 
       if (!result) return c.json({ error: "Session not found" }, 404);
 
-      // A title the rules refuse, or the chief of staff (named in Settings > Account).
       return c.json(result, "error" in result ? 400 : 200);
     }),
   ),
@@ -1102,8 +952,6 @@ app.post("/api/sessions/:id/workspace", (c) =>
 
       const agent = yield* AgentApi;
 
-      // The sandbox and the checkout belong to the object that hosts the session; `owner` holds
-      // only the repository enrolment a session object asks it for (agent.ts's runWorkspace).
       const result = yield* agent.workspace(c.req.param("id"), input);
 
       return c.json(result, "error" in result ? 409 : 200);
@@ -1187,7 +1035,6 @@ app.get("/api/sessions/:id/children/:childId", (c) =>
   ),
 );
 
-/** The sidebar's change feed (sessions-feed.ts): `{"type":"sessions"}` means refetch the list. */
 app.get("/api/events", (c) => {
   const origin = c.req.header("Origin");
 
@@ -1215,9 +1062,6 @@ app.get("/api/sessions/:id/events", async (c) => {
   const url = new URL("https://agent/");
   url.searchParams.set("session", id);
 
-  // A session that has a home publishes its own events (session-home.ts). A stream cannot be
-  // replayed, so this retries only the upgrade: a not-found from an object that hosts no such
-  // conversation opened nothing (see `routedStream`).
   return routedStream(c.env, id, (session) =>
     session.fetch(new Request(url, { headers: { Upgrade: "websocket" } })),
   );
@@ -1233,7 +1077,6 @@ const HistoryQuery = Schema.Struct({
   ),
 });
 
-/** Transcript entries before a view's window, oldest first, so the browser can scroll back to the start. */
 app.get("/api/sessions/:id/history", (c) =>
   handle(
     c,
@@ -1266,7 +1109,6 @@ const PromptsQuery = Schema.Struct({
   through: Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
 });
 
-/** Every prompt at or before a view's window, so the conversation's rail can reach turns not yet loaded. */
 app.get("/api/sessions/:id/prompts", (c) =>
   handle(
     c,
@@ -1287,15 +1129,6 @@ app.get("/api/sessions/:id/prompts", (c) =>
   ),
 );
 
-/**
- * One row, for a deep link into a scope the sidebar has not loaded yet. `sessionRow` (api.ts) reads
- * through the object that serves the session (`routedRead`): a session without a home gets `owner`'s
- * row, exactly as before; a homed one gets the row its own object builds from the conversation it
- * adopted, never `owner`'s row for the local conversation that shares its id.
- *
- * Access is unchanged: this route sits behind the same `/api/*` middleware as every other one
- * (Cloudflare Access, then the signed-in owner), because only the call inside it moved.
- */
 app.get("/api/sessions/:id/row", (c) =>
   handle(
     c,
@@ -1355,7 +1188,6 @@ app.post("/api/sessions/:id/messages", (c) =>
   ),
 );
 
-/** A queued submission's ID from the path, or undefined when it isn't a positive integer. */
 function queuedSubmission(c: Context<{ Bindings: Env }>) {
   const submissionId = Number(c.req.param("submissionId"));
 
@@ -1381,7 +1213,6 @@ app.post("/api/sessions/:id/queue/:submissionId/steer", (c) =>
   ),
 );
 
-/** Interrupt and send now: stop the running turn and deliver this queued message at once. */
 app.post("/api/sessions/:id/queue/:submissionId/interrupt", (c) =>
   handle(
     c,
