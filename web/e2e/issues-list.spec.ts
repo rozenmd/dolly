@@ -521,6 +521,13 @@ test(
       await search.fill("no such issue title");
       await expect(page.getByText("No matching issues", { exact: true })).toBeVisible();
       await captureState(page, "search-none", ".issues-inner");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(
+        page,
+        "Clear search",
+        page.getByRole("button", { name: "Clear search and epic", exact: true }),
+      );
+      await page.setViewportSize({ width: 1280, height: 900 });
       await expect(page.locator(".issues-section")).toHaveCount(0);
       await page.getByRole("button", { name: "Clear search and epic", exact: true }).click();
       await expect(needsHeading).toHaveText("Needs you 2", { timeout: 15_000 });
@@ -1149,6 +1156,9 @@ test(
       });
       await expect(page.locator(".issue-detail .inline-alert .secondary-button")).toBeVisible();
       await captureState(page, "error-detail", ".issue-detail");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "Detail Retry", page.locator(".issue-detail .secondary-button"));
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       // A failed list answers an alert with Retry; Retry asks again (two needs-you list hits), not
       // a no-op. This is the one state the preview tool cannot stage (no interception).
@@ -1169,6 +1179,9 @@ test(
       await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible();
       expect(listNeedsHits).toBe(2);
       await captureState(page, "error-list", ".issues-inner");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "List Retry", page.locator(".inline-alert .secondary-button"));
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       // Off means the link is gone and the page says how to turn it back on.
       await page.setViewportSize({ width: 1280, height: 900 });

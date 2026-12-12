@@ -181,7 +181,12 @@ export async function captureState(
     within = ".issues-view, .workspace-header .header-actions",
   }: { crop?: Crop; focus?: string; within?: string } = {},
 ) {
-  if (!screens) return;
+  if (!screens) {
+    // Callers rely on the documented desktop width even when a run captures no evidence.
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    return;
+  }
 
   const clip = (selector: string, file: string) =>
     crop === "element" ? shotClip(page, selector, file) : shotClipViewport(page, selector, file);
