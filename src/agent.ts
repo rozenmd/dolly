@@ -15504,7 +15504,10 @@ export class Agent extends DurableObject<Env> {
       // So when this pass could not read whether the predecessor was live, ask once more now that the
       // sweep has run: an end that landed here is used here, and the review runs instead of sleeping
       // another backoff (a quarter of an hour for a review `owner` hosts).
+      // Only a delivery that was TAKEN can be ended here: one whose inbox still holds it has not
+      // reached its object at all, so that object has no record of it and would answer "not live".
       const ended =
+        inObject.delivered &&
         live === undefined &&
         (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) === false;
 
