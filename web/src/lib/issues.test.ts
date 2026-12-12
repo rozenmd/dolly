@@ -1,3 +1,4 @@
+import { createCommentVector } from "../../../test/create-comment-fixture";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { RequestError } from "./api";
 import {
@@ -650,10 +651,24 @@ describe("createIssue", () => {
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       sent.push({ url, init });
 
-      return new Response(JSON.stringify({ issue: record, comment: { id: 1, body: "Say why" } }), {
-        status: 201,
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({
+          issue: record,
+          comment: {
+            id: 1,
+            itemKind: "issue",
+            itemNumber: 1,
+            body: "Say why",
+            author: "owner",
+            authorTitle: null,
+            createdAt: record.createdAt,
+          },
+        }),
+        {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        },
+      );
     });
 
     try {
@@ -676,7 +691,7 @@ describe("createIssue", () => {
     }
   });
 
-  it("posts the comment itself when an older Worker's answer confirms none", async () => {
+  it("posts the comment itself when an older Worker omits the comment field", async () => {
     const sent: { url: string; init: RequestInit | undefined }[] = [];
 
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -707,7 +722,7 @@ describe("createIssue", () => {
       await createIssue(
         "ACME",
         { title: "Needs the owner", status: "needs you", comment: "Say why" },
-        "request-1",
+        createCommentVector.requestId,
       );
 
       expect(sent.map((entry) => entry.url)).toEqual([
@@ -721,10 +736,41 @@ describe("createIssue", () => {
       // the client sent.
       const derived = String(JSON.parse(String(sent[1]?.init?.body)).requestId);
 
-      expect(derived).toMatch(
-        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-      );
-      expect(derived).not.toBe("request-1");
+      expect(derived).toBe(createCommentVector.commentId);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not post a follow-up when the create explicitly answers comment: null", async () => {
+    const send = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ issue: record, comment: null }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await createIssue("ACME", { title: "A retry", comment: "Do not publish" });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refuses an invalid comment before sending a create to an older Worker", async () => {
+    const send = vi.fn();
+
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await expect(
+        createIssue("ACME", { title: "Invalid", comment: "a".repeat(20_001) }),
+      ).rejects.toThrow("1 to 20,000");
+      expect(send).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }

@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { olderProjectCreates } from "./older-project";
 import { Agent } from "../src/agent";
 import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -1964,20 +1965,7 @@ forEachHome(
     await trackerOn();
     await newProject("ACME", home.publicId);
 
-    // An older project object's create schema does not know `comment`: it strips the field and
-    // answers no comment. The tool sees that and adds the comment itself, under an id derived from
-    // the create's.
-    const create = Projects.prototype.createIssue;
-
-    const strip = vi.spyOn(Projects.prototype, "createIssue").mockImplementationOnce(function (
-      this: Projects,
-      now,
-      value,
-    ) {
-      const { comment: _dropped, ...older } = value;
-
-      return create.call(this, now, older);
-    });
+    const older = olderProjectCreates();
 
     home.script(
       issueCall(
@@ -1992,9 +1980,15 @@ forEachHome(
     );
     await home.prompt("Open it", { answer: "Opened it" });
 
-    strip.mockRestore();
+    older.issue.mockRestore();
+    older.epic.mockRestore();
 
     const created = await issueResult(home);
+    expect(created.body.comment).toMatchObject({
+      body: "Kept anyway",
+      author: home.publicId,
+      authorTitle: null,
+    });
     // SAFETY: the create answer's `issue` is the issue record src/projects.ts describes.
     const number = (created.body.issue as { number?: number } | undefined)?.number ?? 0;
 
@@ -2061,6 +2055,59 @@ forEachHome(
     },
   },
 );
+
+it("does not publish changed-payload retries or send invalid creates to an older object", async () => {
+  const home = new Home("owner");
+
+  home.script(scripted([{ say: "Ready" }]));
+  await home.startWeb("File work", { answer: "Ready" });
+  await trackerOn();
+  await newProject("ACME", home.publicId);
+
+  const run = async (input: Parameters<typeof issueCall>[0], answer: string) => {
+    home.script(issueCall(input, answer));
+    await home.prompt(answer, { answer });
+
+    return issueResult(home);
+  };
+
+  for (const action of ["create", "epic_create"] as const) {
+    const original = { action, title: "No comment", requestId: uuid() };
+    const created = await run(original, `Opened ${action}`);
+    const replayed = await run({ ...original, comment: "Do not publish" }, `Retried ${action}`);
+
+    expect(created.isError).toBe(false);
+    expect(created.body.comment).toBeNull();
+    expect(replayed).toEqual(created);
+  }
+
+  expect((await projectObject("ACME").getIssue({ number: 1 })).comments).toEqual([]);
+  expect((await projectObject("ACME").getEpic({ number: 2 })).comments).toEqual([]);
+
+  const older = olderProjectCreates();
+
+  for (const action of ["create", "epic_create"] as const) {
+    const missing = await run(
+      { action, title: "Missing comment", status: "needs you", requestId: uuid() },
+      `Refused missing ${action}`,
+    );
+
+    const invalid = await run(
+      { action, title: "Invalid comment", comment: "a".repeat(20_001), requestId: uuid() },
+      `Refused invalid ${action}`,
+    );
+
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain(
+      "(failed: comment): creating a `needs you` issue needs a comment in the same call",
+    );
+    expect(invalid.isError).toBe(true);
+    expect(invalid.text).toContain("1 to 20,000 characters");
+  }
+
+  expect(older.issue).not.toHaveBeenCalled();
+  expect(older.epic).not.toHaveBeenCalled();
+});
 
 forEachHome(
   "stops a cleared owner resolving there through the tool, and leaves what it filed",

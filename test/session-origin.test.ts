@@ -132,10 +132,10 @@ async function recordOrigin(publicId: PublicSessionId, orchestrator?: boolean) {
 }
 
 /**
- * The origin record a later change will write when an automation run gets an object of its own:
- * `{ kind: "automation", automationId, at }`, in the same put as the home. Nothing in this build
- * writes one — an automation run is still a conversation in `owner` — so the tests below write it
- * by hand, exactly as the web record was written before its creation path existed.
+ * The origin record `owner` writes when an automation's run gets an object of its own:
+ * `{ kind: "automation", automationId, at }`, in the same put as the home. The creation path lives
+ * in agent.ts's `startAutomationRun` (test/automation-run-object.test.ts drives it); these tests
+ * write the record by hand, so each reader of it is decided in one place.
  */
 async function recordAutomationOrigin(
   publicId: PublicSessionId,
@@ -568,6 +568,9 @@ it("walks a worker's ancestry through a parentless parent to the web origin", as
 
   expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](worker))).toEqual({
     origin: { kind: "web" },
+    // The session the walk ended at: a run's workers are scoped from *its* admitted copy, so the
+    // walk names the id it found as well as the origin.
+    root: parentless,
   });
 
   // Which is what the two callers ask for: every server, and other sessions' history readable —
@@ -672,33 +675,40 @@ it("gives a web session owner created in its own object every server, with no re
 }, 60_000);
 
 /**
- * The `automation` origin record (session-origin.ts): the vocabulary this change adds, and the one
- * record no path writes yet — an automation run is still a conversation in `owner`.
+ * The `automation` origin record (session-origin.ts): what a run of an automation looks like in an
+ * object of its own.
  *
- * The readers that decide a permission refuse it exactly as they refuse a record they cannot read
- * (`hostedFrom` and what it feeds, `homedTarget`, `deliverFrom`, `ownerAutomations`), and the ones
- * that read the record for its presence accept it by presence, as they accept any record `owner`
- * wrote (`rowOrigin`, `createChildForSessionObject`, `sessionFacts`, the push-kind agreement). Both
- * are pinned here, one test per reader, because the later change that creates a run in an object of
- * its own is the change that has to decide each of them and change the test to say so. None of it is
- * reachable today: nothing writes a record of this kind.
+ * Every permission reader accepts it where it accepts the web origin a run `owner` hosts reads as on
+ * main (such a run is an ownerless conversation with no thread, so `sessionOrigin` says `web`):
+ * `originMayReadSessions` (the `dolly` tool's session reads), `webRooted` (`statusFrom`/`waitFrom`'s
+ * widest leg), `homedTarget` and `deliverFrom`'s target leg (a home a web-rooted session may
+ * message), and `deliverFrom`'s sender leg (a sender that may reach every session). `ownerAutomations`
+ * is the one that still refuses it, because the `automations` tool is not a run's. The readers that
+ * read it for what a run may use or by presence accept it as any record `owner` wrote (`workerScope`,
+ * `rowOrigin`, `createChildForSessionObject`, `sessionFacts` and the push-kind agreement). Each is
+ * pinned here, one test per reader.
  */
-it("gives an automation origin record no origin to walk to, at no cost (hostedFrom)", async () => {
+it("answers where a run of an automation came from, at no cost (hostedFrom)", async () => {
   const id = mintObjectSessionId();
   const origin = await recordAutomationOrigin(id);
   const unknown = mintObjectSessionId();
 
-  // What is stored is the record this test wrote, of the kind this build now knows: the answers
-  // below are about that kind, not about a value that failed to decode.
+  // What is stored is the record this test wrote, of the kind this build knows.
   expect(await stored("owner", sessionOriginKey(id))).toEqual(origin);
   expect(origin).toMatchObject({ kind: "automation", automationId: expect.any(String) });
 
   const spies = await countStorage();
 
   // The walk `selfQueryFor` (the `dolly` tool) and the MCP scope make: no `child-parent:` to follow,
-  // and an origin record this build does not accept as an origin — the answer an id with nothing
-  // recorded gets, which is what a record of this kind has always answered.
-  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toBeUndefined();
+  // so the answer is `owner`'s own origin record — a run of the automation it names. The permission
+  // readers downstream accept it as the web origin a run `owner` hosts reads as on main; each has
+  // its own test below.
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](id))).toEqual({
+    origin: {
+      kind: "automation",
+      automationId: origin.kind === "automation" ? origin.automationId : "",
+    },
+  });
 
   const counted = {
     get: spies.get.mock.calls.length,
@@ -723,7 +733,7 @@ it("gives an automation origin record no origin to walk to, at no cost (hostedFr
   expect(unknownCounted).toEqual(counted);
 });
 
-it("gives a session whose origin record is an automation no MCP server (workerScope)", async () => {
+it("gives a run of an automation no MCP server when its automation is gone (workerScope)", async () => {
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put("mcp:servers", {
       linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
@@ -734,8 +744,11 @@ it("gives a session whose origin record is an automation no MCP server (workerSc
 
   await recordAutomationOrigin(id);
 
-  // The scope is resolved from the walk above, so a record of this kind resolves to none: not a
-  // narrowed copy of the web answer, the answer an id `owner` cannot place gets.
+  // A run's servers are its automation's, read from `owner`'s own `AutomationDoc` (`workerScope` →
+  // `automationRunScope`); this record names an automation that was never stored, so the answer is
+  // the failing-closed one — and it is the same answer an id `owner` cannot place gets, which is
+  // what makes this the reader's only failing leg. A run whose automation lists servers gets exactly
+  // those (test/automation-run-object.test.ts drives it).
   const borrowed = await owner().ownerMcp(id);
   const unknown = await owner().ownerMcp(mintObjectSessionId());
 
@@ -744,7 +757,7 @@ it("gives a session whose origin record is an automation no MCP server (workerSc
   expect(borrowed.servers).toEqual({});
 });
 
-it("treats an automation origin record as no home a message can reach (homedTarget)", async () => {
+it("treats an automation origin record as a home a message can reach (homedTarget)", async () => {
   const id = mintObjectSessionId();
 
   await recordAutomationOrigin(id);
@@ -754,11 +767,12 @@ it("treats an automation origin record as no home a message can reach (homedTarg
   await push(id, 1);
 
   // The check `Coordination.send` asks `owner` for: a home naming the session's own object plus an
-  // origin record `owner` accepts as web is a session it created itself; this record is not one.
-  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](id))).toBeUndefined();
+  // origin record `owner` accepts as a session it created itself. Both kinds are one — a web start
+  // and a run of an automation — because a run `owner` hosts is a session any web-rooted session may
+  // message on main, so this record is one a message reaches.
+  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](id))).toBe(id);
 
-  // The contrast this refusal is measured against: the web record beside it is a home, so the
-  // refusal above is the record's kind and not a broken fixture.
+  // The contrast this answer is measured against: the web record beside it, answered the same way.
   const web = mintObjectSessionId();
 
   await recordOrigin(web);
@@ -766,7 +780,7 @@ it("treats an automation origin record as no home a message can reach (homedTarg
   expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](web))).toBe(web);
 });
 
-it("delivers to a web origin record and refuses an automation one (deliverFrom)", async () => {
+it("delivers to an automation origin record as it does to a web one (deliverFrom)", async () => {
   // Both legs at the boundary that decides a target: the sender is a web session in an object of
   // its own, which `deliverFrom` reads as the web app's, so the target's own record is what the
   // answer is decided on. A sender `owner` hosts is refused before the target's record is read at
@@ -794,17 +808,13 @@ it("delivers to a web origin record and refuses an automation one (deliverFrom)"
 
   const message = () => ({ requestId: crypto.randomUUID(), content: "Hello from the session" });
 
-  // The new kind is refused where an unknown id is: the target's record is read, and the message is
-  // not handed to the object that hosts it. A build that accepted the record would deliver, and this
-  // equality fails on the `ok: true` it would answer.
-  expect(await owner().deliverFrom(sender, automation, message())).toEqual({
-    ok: false,
-    error: `No task/session with id \`${automation}\`.`,
-  });
+  // The run's record is a target a web-rooted sender may message: it is one `owner` created itself
+  // with no parent, exactly like a web start, and a run `owner` hosts is a conversation on main that
+  // the same sender reaches. The answer is the target object's own delivery, not a refusal here.
+  expect(await owner().deliverFrom(sender, automation, message())).toMatchObject({ ok: true });
 
-  // A web record is a target, and the delivery reaches the object hosting it — the answer comes from
-  // that object, not from this object's refusal. This is the leg the assertion above is measured
-  // against.
+  // The web record beside it is answered the same way, so the assertion above is the record's kind
+  // and not a broken fixture.
   expect(await owner().deliverFrom(sender, webTarget, message())).toMatchObject({ ok: true });
 }, 60_000);
 
@@ -846,21 +856,20 @@ it("accepts an automation origin record by presence where the answer is not a pe
   });
 });
 
-it("does not let an automation origin record read other sessions (sessionOrigin, originMayReadSessions)", async () => {
+it("lets an automation origin record read other sessions, as a run owner hosts does (originMayReadSessions)", async () => {
   const id = mintObjectSessionId();
 
   await recordAutomationOrigin(id);
 
-  // `originMayReadSessions` is what grants the `dolly` tool's session reads, and it is asked with
-  // the origin `hostedFrom` reports: no origin, so the refusal a session of an unknown origin gets.
-  // `sessionOrigin` — the conversation-keyed reader beside it, which never reads this record — gains
-  // no member for this kind either (`SessionOrigin` is untouched), so no path can read the record as
-  // the web app's and the two readers keep answering what they answered before.
+  // `originMayReadSessions` is what grants the `dolly` tool's session reads, and it is asked with the
+  // origin `hostedFrom` reports: a run of an automation, from `owner`'s own record. That is the
+  // origin a run `owner` hosts has on main — its conversation is `ownerless` with no thread, so
+  // `sessionOrigin` says `web` — and the answer is the same one, read-only or not.
   expect(
     await owner().selfQueryFor({ caller: id, request: { action: "list_sessions" } }),
-  ).toMatchObject({ ok: false });
+  ).toMatchObject({ ok: true });
 
-  // And a web record still reads, so the refusal is the kind's and not everyone's.
+  // A web record reads the same way, so the two kinds are one answer here.
   const web = mintObjectSessionId();
 
   await recordOrigin(web);
@@ -883,24 +892,23 @@ it("refuses an automation origin record where the record is decoded on its own (
   });
 });
 
-it("does not let an automation origin record read a status outside its own family (statusFrom)", async () => {
+it("lets an automation origin record read a status outside its own family, as a run owner hosts does (statusFrom)", async () => {
   // The read a session object relays for `task_status` (`OwnerServices.statusFrom`, main's new leg):
   // `owner` places the target by its `home:` and the two family edges, and decides the widest leg
   // from what started the caller — `webRooted`, which reads the caller's own record through
-  // `hostedFrom`. So the record of an `automation` kind is not web-rooted, exactly as no record is,
-  // and the caller keeps its own family only.
+  // `hostedFrom`. A run of an automation is web-rooted for the same reason a run `owner` hosts is:
+  // on main its conversation is `ownerless` with no thread, so `reachesAll` answers true.
   const target = await webSessionInObject();
   const automation = mintObjectSessionId();
 
   await recordAutomationOrigin(automation);
 
-  // Refused the widest leg, in main's words for a session outside the caller's family.
-  expect(await owner().statusFrom(automation, target, 5)).toEqual({
-    error: `\`${target}\` is not a task this session spawned or its parent.`,
+  // The widest leg is allowed, so the read answers the target's status.
+  expect(await owner().statusFrom(automation, target, 5)).toMatchObject({
+    status: { state: "idle" },
   });
 
-  // The contrast the refusal is measured against: a web record is web-rooted, so the same read of
-  // the same target answers its status.
+  // The contrast this answer is measured against: a web record reads the same target the same way.
   const web = mintObjectSessionId();
 
   await recordOrigin(web);

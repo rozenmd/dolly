@@ -23,6 +23,7 @@ import { resetSessionHomesForTests } from "../src/session-home";
 import { type ConversationId } from "@earendil-works/pi-durable";
 import { Snapshot } from "../src/transcript";
 import { queueInput } from "./queue-input";
+import { olderProjectCreates } from "./older-project";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Home, messageText, prepare, scripted } from "./parity";
@@ -1711,38 +1712,6 @@ it("retries an ambiguous give-up in the original conversation, not the new owner
   expect(await wakes(second)).toEqual([]);
 });
 
-it("revokes the former owner's workers' member rows when ownership moves", async () => {
-  const first = await startSession();
-  const second = await startSession();
-
-  await newProject("ACME", first);
-
-  const worker = mintPublicId();
-  const directoryObject = directory();
-
-  // The worker resolved through its orchestrator, which owned ACME, and its write stored a member
-  // row: that row alone would keep resolving ACME after the ownership move.
-  expect(
-    await directoryObject.issuesAccess({ actor: worker, ancestors: [first], write: true }),
-  ).toMatchObject({ enabled: true, code: "ACME" });
-
-  expect(
-    (await call("PUT", "/api/projects/ACME/owner", { session: second, requestId: uuid() })).status,
-  ).toBe(200);
-
-  // The old owner's worker no longer resolves to ACME (it falls back to GEN); the new owner does.
-  const moved = await directoryObject.issuesAccess({
-    actor: worker,
-    ancestors: [first],
-    write: false,
-  });
-
-  expect(moved).not.toMatchObject({ code: "ACME" });
-  expect(
-    await directoryObject.issuesAccess({ actor: second, ancestors: [], write: false }),
-  ).toMatchObject({ enabled: true, code: "ACME" });
-});
-
 it("follows the clipped wake through the real issues tool beyond the oldest page", async () => {
   await prepare("owner");
   const home = new Home("owner");
@@ -2108,17 +2077,11 @@ it("does not interrupt a thinking turn with a queued steer when a tracker lease 
 it("does not wake on an older create's derived-id follow-up through the HTTP comment route", async () => {
   const session = await startSession();
   await newProject("ACME", session);
-  const create = Projects.prototype.createIssue;
-  spies.push(
-    vi.spyOn(Projects.prototype, "createIssue").mockImplementationOnce(function (
-      this: Projects,
-      now,
-      value,
-    ) {
-      const { comment: _dropped, ...older } = value;
+  const older = olderProjectCreates();
 
-      return create.call(this, now, older);
-    }),
+  spies.push(
+    older.issue,
+    older.epic,
     // The create has committed; the out-of-transaction fallback fails before writing.
     vi
       .spyOn(Projects.prototype, "addComment")

@@ -127,9 +127,17 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automa
  * existed has none of them, so each reads as off. A stored switch of any other type is off too, and
  * never affects `enabled` or `parents`.
  *
- * `chief` and `automation` are read by nothing yet: this value is the vocabulary a later change
- * creates a chief in an object of its own and an automation run behind, and until it does, a stored
- * `chief: true` or `automation: true` moves no start anywhere.
+ * `chief` is the chief of staff: its switch exists and nothing reads it yet — the change that does
+ * must not rely on a write made in the window a deploy overlaps, exactly as `automation`'s note
+ * below says.
+ *
+ * `automation` is read by `Automations.admit` (automations.ts) on every run, from `owner`'s cached
+ * read of this setting: on, the run is claimed in its document and created in an object of its own
+ * (agent.ts's `Agent.startAutomationRun`); off, the run is a conversation in `owner`, as it always
+ * was. A write can still land in the window a deploy overlaps: a PUT handled by this build can reach
+ * an `owner` still on the previous build, whose decode does not know the field — it stores the
+ * setting without `automation` and answers 200 with what it stored, so the switch can be absent
+ * although the PUT asked for it. Read the setting back before relying on such a write.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
@@ -147,13 +155,13 @@ export type SessionObjectsSetting = {
    */
   chief?: boolean;
   /**
-   * A run of an automation: the one switch no start reads yet.
+   * A run of an automation (automations.ts): on, it is created in an object of its own; off or absent,
+   * it is a conversation in `owner`, as it always was.
    *
    * A write of it can land in the window a deploy overlaps: a PUT handled by this build can reach an
    * `owner` still on the previous build, whose decode does not know the field — it stores the setting
    * without `automation` and answers 200 with what it stored, so the switch can be absent although the
-   * PUT asked for it. Nothing reads it yet, so no behaviour differs; the change that does read it must
-   * not rely on a write made in that window.
+   * PUT asked for it. Read the setting back before relying on such a write.
    */
   automation?: boolean;
 };

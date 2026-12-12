@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { test } from "vite-plus/test";
+import { expect as assert, test } from "vite-plus/test";
 import { CdpConnection } from "./browser/cdp";
 import { expect } from "./browser/expect";
 import { Page, sleep } from "./browser/page";
@@ -1107,12 +1107,17 @@ test(
         updatedAt,
       });
 
-      await page.route(/\/api\/sessions\?scope=active$/, (route) =>
+      const sessionList = /\/api\/sessions\?scope=active$/;
+      let emptyOrchestrators = false;
+
+      await page.route(sessionList, (route) =>
         route.fulfill({
-          json: [
-            sessionRow(releasedId, "Release manager", 2),
-            sessionRow(longOwnerTitledId, longOwnerTitle, 1),
-          ],
+          json: emptyOrchestrators
+            ? []
+            : [
+                sessionRow(releasedId, "Release manager", 2),
+                sessionRow(longOwnerTitledId, longOwnerTitle, 1),
+              ],
         }),
       );
 
@@ -1123,6 +1128,8 @@ test(
       // The pixel evidence this change is judged by, measured in the page rather than inferred
       // from the stylesheet: the dialog's rows at desktop width, the select's painted value colour
       // and the hint's.
+      await page.setViewportSize({ width: 1440, height: 900 });
+
       const ownerStyles = await page.locator(".modal").evaluate((modal) => {
         const height = (selector: string) => {
           const element = modal.querySelector<HTMLElement>(selector);
@@ -1152,7 +1159,13 @@ test(
         };
       });
 
-      console.log("owner-styles", JSON.stringify(ownerStyles));
+      assert(ownerStyles.owner).toBe(34);
+      assert(ownerStyles.ownerColor).toBe("rgb(207, 207, 207)");
+      assert(ownerStyles.hintColor).toBe("rgb(154, 154, 154)");
+      assert(ownerStyles.archive).toBe(34);
+      assert(
+        ownerStyles.rows.filter((row) => row.tag === "INPUT").map((row) => row.height),
+      ).toEqual([34, 34]);
 
       // The list behind the dialog holds both, and the closed control shows the long title's start
       // while the option and the select's tooltip keep it whole.
@@ -1186,6 +1199,16 @@ test(
       );
       await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
       await page.setViewportSize({ width: 1280, height: 900 });
+
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      emptyOrchestrators = true;
+      await open(page, `/issues?project=${formProject}`, ".issues-inner");
+      await page.getByRole("button", { name: "Manage project", exact: true }).click();
+      await expect(page.locator("#project-owner option")).toHaveCount(1);
+      await expect(page.getByRole("option", { name: "No owner", exact: true })).toHaveCount(1);
+      await expect(page.getByLabel("Owner session", { exact: true })).toHaveValue("");
+      await captureDialog(page, "dialog-manage-owner-empty");
+      emptyOrchestrators = false;
 
       // The server's own owner refusal, and the one message a refused owner write leaves behind: a
       // session that owns another project is refused, and once the project itself was saved the
@@ -1262,6 +1285,7 @@ test(
       ).toBe(storedOwner);
       // A rename conflict leaves ownership exactly as it was: the owner is written last, so a
       // refused rename cannot have changed which session writes to the project.
+      await page.setViewportSize({ width: 390, height: 844 });
       await page.getByLabel("New code", { exact: true }).fill(bolt);
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(
@@ -1270,7 +1294,10 @@ test(
       expect(
         (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
       ).toBe(storedOwner);
+      await captureHere(page, "dialog-manage-409-phone-390");
+      await captureHere(page, "dialog-manage-409-phone-390-2x", ".modal");
       await captureDialog(page, "dialog-manage-409");
+      await page.setViewportSize({ width: 1280, height: 900 });
       await page.getByLabel("New code", { exact: true }).fill("");
 
       await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");

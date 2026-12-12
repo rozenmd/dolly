@@ -5,7 +5,9 @@ import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
 import {
+  CommentBody as CommentText,
   commentRequestIdFor,
+  createNeedsYouCommentError,
   DIRECTORY,
   GENERAL_BOOTSTRAP_REQUEST,
   GENERAL_ARCHIVE_REFUSAL,
@@ -1187,7 +1189,7 @@ const CreateIssueBody = Schema.Struct({
   /** The stored spelling a record answers with, not the query's `needs-you`. */
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
   /** The issue's first comment, stored by the same write; required for `needs you` by the object. */
-  comment: Schema.optional(Schema.String),
+  comment: Schema.optional(CommentText),
   epic: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   requestId: Schema.String.check(Schema.isUUID()),
 });
@@ -1222,7 +1224,7 @@ const CommentBody = Schema.Struct({
 /** A create's answer: the issue, and the first comment when the object confirms it stored one. */
 const IssueAnswer = Schema.Struct({
   issue: AnsweredIssue,
-  comment: Schema.optional(AnsweredComment),
+  comment: Schema.optional(Schema.NullOr(AnsweredComment)),
 });
 
 const IssueUpdateAnswer = Schema.Struct({
@@ -1588,6 +1590,9 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
 
   if (Option.isNone(input)) return c.json({ error: CREATE_ISSUE_RULE }, 400);
 
+  if (input.value.status === "needs you" && input.value.comment === undefined)
+    return c.json({ error: createNeedsYouCommentError().message }, 400);
+
   const project = await resolveProject(c, code);
 
   if (!project.ok) return c.json({ error: project.error }, project.status);
@@ -1638,7 +1643,7 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
     {
       code: project.value.code,
       issue: issueView(answer.value.issue, project.value.code),
-      ...(comment !== undefined && { comment }),
+      comment: comment ?? null,
     },
     201,
   );
@@ -1873,7 +1878,7 @@ export const EpicThreadAnswer = Schema.Struct({
 /** An epic create's answer: the epic, and the first comment when the object confirms one. */
 const EpicAnswer = Schema.Struct({
   epic: AnsweredEpic,
-  comment: Schema.optional(AnsweredComment),
+  comment: Schema.optional(Schema.NullOr(AnsweredComment)),
 });
 
 const EpicUpdateAnswer = Schema.Struct({
@@ -1893,8 +1898,10 @@ const CREATE_EPIC_RULE =
 const CreateEpicBody = Schema.Struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
+  // Status is derived; only inspect an explicit needs-you request for the create preflight.
+  status: Schema.optional(Schema.Unknown),
   /** The epic's first comment, stored by the same write. */
-  comment: Schema.optional(Schema.String),
+  comment: Schema.optional(CommentText),
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
@@ -2037,6 +2044,9 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
 
   if (Option.isNone(input)) return c.json({ error: CREATE_EPIC_RULE }, 400);
 
+  if (input.value.status === "needs you" && input.value.comment === undefined)
+    return c.json({ error: createNeedsYouCommentError().message }, 400);
+
   const project = await resolveProject(c, code);
 
   if (!project.ok) return c.json({ error: project.error }, project.status);
@@ -2080,7 +2090,7 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
     {
       code: project.value.code,
       epic: epicView(answer.value.epic, project.value.code),
-      ...(comment !== undefined && { comment }),
+      comment: comment ?? null,
     },
     201,
   );

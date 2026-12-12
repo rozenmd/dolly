@@ -3,9 +3,16 @@ import { runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { projectObjectName, Projects } from "../src/projects";
+import {
+  commentRequestIdFor,
+  createNeedsYouCommentError,
+  projectObjectName,
+  Projects,
+} from "../src/projects";
 import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 import { projectView, ProjectAnswer, RenameAnswer } from "../src/projects-routes";
+import { createCommentVector } from "./create-comment-fixture";
+import { olderProjectCreates } from "./older-project";
 import { headers, signIn } from "./session";
 
 /**
@@ -774,7 +781,7 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
   expect(epic.body.epic?.number).toBeDefined();
   expect(
     (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
-  ).toMatchObject([{ body: "The plan", itemKind: "epic" }]);
+  ).toMatchObject([{ body: "The plan", itemKind: "epic", author: "owner", authorTitle: null }]);
 
   await call("POST", "/api/projects/ACME/epics", {
     title: "An epic with a plan",
@@ -791,21 +798,10 @@ it("finishes a comment an older project object dropped from a create", async () 
   await trackerOn();
   await newProject("ACME");
 
-  // An older project object's create schema does not know `comment`: it strips the field and
-  // answers no comment. The route sees that and adds the comment itself, once.
-  const issueCreate = Projects.prototype.createIssue;
+  const older = olderProjectCreates();
+  const { requestId, commentId } = createCommentVector;
 
-  const stripIssue = vi.spyOn(Projects.prototype, "createIssue").mockImplementationOnce(function (
-    this: Projects,
-    now,
-    value,
-  ) {
-    const { comment: _dropped, ...older } = value;
-
-    return issueCreate.call(this, now, older);
-  });
-
-  const requestId = uuid();
+  expect(await commentRequestIdFor(requestId)).toBe(commentId);
 
   const created = await call("POST", "/api/projects/ACME/issues", {
     title: "Opened by an older object",
@@ -813,10 +809,13 @@ it("finishes a comment an older project object dropped from a create", async () 
     requestId,
   });
 
-  stripIssue.mockRestore();
-
   expect(created.status).toBe(201);
-  expect(created.body.comment).toMatchObject({ body: "Kept anyway", itemKind: "issue" });
+  expect(created.body.comment).toMatchObject({
+    body: "Kept anyway",
+    itemKind: "issue",
+    author: "owner",
+    authorTitle: null,
+  });
   expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toMatchObject([
     { body: "Kept anyway" },
   ]);
@@ -833,31 +832,73 @@ it("finishes a comment an older project object dropped from a create", async () 
   expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toHaveLength(1);
 
   // The epic route covers the same skew on its own answer.
-  const epicCreate = Projects.prototype.createEpic;
-
-  const stripEpic = vi.spyOn(Projects.prototype, "createEpic").mockImplementationOnce(function (
-    this: Projects,
-    now,
-    value,
-  ) {
-    const { comment: _dropped, ...older } = value;
-
-    return epicCreate.call(this, now, older);
-  });
-
   const epic = await call("POST", "/api/projects/ACME/epics", {
     title: "An epic from an older object",
     comment: "The plan",
     requestId: uuid(),
   });
 
-  stripEpic.mockRestore();
+  older.issue.mockRestore();
+  older.epic.mockRestore();
 
   expect(epic.status).toBe(201);
-  expect(epic.body.comment).toMatchObject({ body: "The plan", itemKind: "epic" });
+  expect(epic.body.comment).toMatchObject({
+    body: "The plan",
+    itemKind: "epic",
+    author: "owner",
+    authorTitle: null,
+  });
   expect(
     (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
   ).toMatchObject([{ body: "The plan" }]);
+});
+
+it.each(["issues", "epics"])(
+  "replays a create without a comment on %s without publishing the retry's note",
+  async (collection) => {
+    await trackerOn();
+    await newProject("ACME");
+
+    const path = `/api/projects/ACME/${collection}`;
+    const original = { title: "Opened quietly", requestId: uuid() };
+    const created = await call("POST", path, original);
+
+    expect(created).toMatchObject({ status: 201, body: { comment: null } });
+    expect(await call("POST", path, { ...original, comment: "Do not publish" })).toEqual(created);
+    expect(await call("GET", `${path}/1`)).toMatchObject({ status: 200, body: { comments: [] } });
+  },
+);
+
+it("preflights both create routes before an older project object can write", async () => {
+  await trackerOn();
+  await newProject("ACME");
+  const older = olderProjectCreates();
+
+  for (const collection of ["issues", "epics"]) {
+    const path = `/api/projects/ACME/${collection}`;
+
+    for (const comment of ["a".repeat(20_001), " ", "\uD800"]) {
+      expect(
+        await call("POST", path, { title: "Invalid", comment, requestId: uuid() }),
+      ).toMatchObject({ status: 400 });
+    }
+
+    expect(
+      await call("POST", path, {
+        title: "Missing comment",
+        status: "needs you",
+        requestId: uuid(),
+      }),
+    ).toEqual({
+      status: 400,
+      body: { error: createNeedsYouCommentError().message },
+    });
+  }
+
+  expect(older.issue).not.toHaveBeenCalled();
+  expect(older.epic).not.toHaveBeenCalled();
+  expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+  expect((await projectObject("ACME").listEpics({})).epics).toEqual([]);
 });
 
 it("syncs a rename even when the client's requestId already wrote an issue", async () => {
@@ -1224,11 +1265,18 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
   ).toEqual({ status: 409, body: { error: "The general project cannot have an owner." } });
 
   // 409: an archived project is refused until it is unarchived.
+  expect(
+    await call("PUT", "/api/projects/BETA/owner", { session: other, requestId: uuid() }),
+  ).toMatchObject({ status: 200, body: { project: { ownerSession: other } } });
   await call("POST", "/api/projects/BETA/archive", { requestId: uuid() });
 
   expect(
     await call("PUT", "/api/projects/BETA/owner", { session: other, requestId: uuid() }),
   ).toEqual({ status: 409, body: { error: "Project `BETA` is archived; unarchive it first" } });
+
+  expect(
+    await call("PUT", "/api/projects/BETA/owner", { session: null, requestId: uuid() }),
+  ).toMatchObject({ status: 200, body: { project: { archived: true, ownerSession: null } } });
 
   // Replay: one request id, one answer, whatever the retry now says.
   const requestId = uuid();
@@ -1273,6 +1321,71 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "ACME")
       ?.ownerSession,
   ).toBe(null);
+});
+
+it("revokes the former owner's workers through current and retired codes on transfer", async () => {
+  await trackerOn();
+  const first = mintPublicId();
+  const second = mintPublicId();
+  const oldWorker = mintPublicId();
+  const otherOldWorker = mintPublicId();
+  const newWorker = mintPublicId();
+  const fallback = mintPublicId();
+
+  await newProject("ACME");
+  expect(
+    await call("PUT", "/api/projects/ACME/owner", { session: first, requestId: uuid() }),
+  ).toMatchObject({ status: 200 });
+
+  const write = async (actor: string, ancestors: string[], title: string) => {
+    const target = await directory().issuesAccess({ actor, ancestors, write: true });
+
+    if (!target.enabled) throw new Error("Tracker is off");
+
+    return (
+      await env.PROJECTS.getByName(target.objectName).createIssue(NOW, {
+        title,
+        author: actor,
+        requestId: uuid(),
+      })
+    ).issue;
+  };
+
+  expect(await write(oldWorker, [first], "Already filed")).toMatchObject({ key: "ACME-1" });
+  expect(await write(fallback, [], "Already in general")).toMatchObject({ code: "GEN" });
+  expect(
+    await call("POST", "/api/projects/ACME/rename", { newCode: "ACMES", requestId: uuid() }),
+  ).toMatchObject({ status: 200 });
+  expect(await write(otherOldWorker, [first], "Filed after rename")).toMatchObject({
+    code: "ACMES",
+  });
+
+  const path = "/api/projects/ACMES/owner";
+  const requestId = uuid();
+  const transfer = await call("PUT", path, { session: second, requestId });
+
+  expect(transfer).toMatchObject({ status: 200, body: { project: { ownerSession: second } } });
+
+  const members = () =>
+    inObject("projects", (sql) =>
+      sql.exec("SELECT public_id, project, via FROM member ORDER BY public_id").toArray(),
+    );
+
+  expect(await members()).toEqual([{ public_id: fallback, project: "GEN", via: "general" }]);
+  expect(
+    await directory().issuesAccess({ actor: oldWorker, ancestors: [first], write: false }),
+  ).toMatchObject({ code: "GEN" });
+  expect(await write(oldWorker, [first], "Filed after transfer")).toMatchObject({ code: "GEN" });
+  expect(await write(newWorker, [second], "Filed for new owner")).toMatchObject({ code: "ACMES" });
+  expect(await call("GET", "/api/projects/ACME/issues/1")).toMatchObject({
+    status: 200,
+    body: { issue: { title: "Already filed", author: oldWorker } },
+  });
+
+  const beforeReplay = await members();
+
+  expect(await call("PUT", path, { session: null, requestId })).toEqual(transfer);
+  expect(await members()).toEqual(beforeReplay);
 });
 
 it("reads an older answer as the shape it is, refuses one it cannot, and answers 503 without the method", async () => {
