@@ -15071,6 +15071,7 @@ export class Agent extends DurableObject<Env> {
       );
 
       const fresh = entries.filter(([, entry]) => at - entry.at < GITHUB_DELIVERY_REPLY_MS);
+
       const older = entries
         .filter(([, entry]) => at - entry.at >= GITHUB_DELIVERY_REPLY_MS)
         .slice(0, GITHUB_DELIVERY_KEYS_MAX);

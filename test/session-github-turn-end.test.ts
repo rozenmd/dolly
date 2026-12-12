@@ -553,6 +553,12 @@ async function stoppedTurn(
   // A failure runs out the library's own retries first, so the model keeps failing until the
   // delivery is terminal; only then is every further request answered, and nothing waits on the
   // dead turn.
+  // The delivery must have a task at all: `not.toContain("running")` alone passes vacuously on
+  // "no-task", which is exactly the state a lost delivery leaves behind.
+  await expect
+    .poll(async () => stateOf(delivery), { timeout: 60_000 })
+    .not.toBe("no-task");
+
   await expect
     .poll(async () => JSON.stringify(await stateOf(delivery)), { timeout: 60_000 })
     .not.toContain('"running"');
