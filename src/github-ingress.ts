@@ -8,8 +8,11 @@ import { rpc } from "./operations";
 import type { Env } from "./env";
 
 const retryOwnerWebhook = (error: Error) =>
+  Object.getPrototypeOf(error) === Error.prototype &&
+  error.name === "Error" &&
+  !Predicate.hasProperty(error, "_tag") &&
   !(Predicate.hasProperty(error, "overloaded") && error.overloaded === true) &&
-  ((Predicate.hasProperty(error, "retryable") && error.retryable === true) ||
+  ((Predicate.hasProperty(error, "durableObjectReset") && error.durableObjectReset === true) ||
     error.message === "Durable Object reset because its code was updated.");
 
 export class GitHubIngress extends WorkerEntrypoint<Env> {

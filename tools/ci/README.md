@@ -13,7 +13,7 @@ tests and production packaging can run independently. Production packaging no
 longer waits for container tests. We already use Oxlint and a native checker:
 swapping toolchains is not the first speed win.
 
-Root and sandbox tests each run on two runners. `ci-sequencer.ts` assigns the
+Root tests run on three runners and sandbox tests on two. `ci-sequencer.ts` assigns the
 longest recorded files first to the lightest shard, with a fixed cold-start
 allowance per file and a conservative estimate for new files. All files remain
 isolated; no test assertions, timeouts or lint rules are weakened.

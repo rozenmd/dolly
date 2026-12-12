@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GitHubThreads } from "../src/github-inbox";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 import { GitHubIngress } from "../src/github-ingress";
+import { OperationError } from "../src/operations";
 import { ingress } from "../src/ingress";
 import type { SavedSession } from "../src/session-contracts";
 import { headers, signIn } from "./session";
@@ -125,7 +126,12 @@ function ownerWebhookAttempts() {
   return { invoke, getByName, entry };
 }
 
-const resetError = () => new Error("Durable Object reset because its code was updated.");
+const resetMessage = "Durable Object reset because its code was updated.";
+
+const brokenStubError = () =>
+  Object.assign(new Error("The call was canceled and the Durable Object was reset."), {
+    durableObjectReset: true,
+  });
 
 const open = Harness.open;
 let harnesses: Harness[] = [];
@@ -243,7 +249,7 @@ it("validates signatures over raw bytes and rejects unauthorized installations a
 
 it("retries a code-update reset before the owner processes the delivery", async () => {
   const { entry, getByName, invoke } = ownerWebhookAttempts();
-  invoke.mockRejectedValueOnce(resetError());
+  invoke.mockRejectedValueOnce(new Error(resetMessage));
 
   expect((await hook(payload, "ping", undefined, entry)).status).toBe(204);
   expect(getByName.mock.calls).toEqual([["owner"], ["owner"]]);
@@ -264,9 +270,7 @@ it("uses the admission receipt when the owner reply is lost after commit", async
     expect(admitted).toMatchObject({ status: 202, duplicate: false });
     taskId = "taskId" in admitted ? admitted.taskId : undefined;
 
-    throw Object.assign(new Error("The call was canceled and the Durable Object was reset."), {
-      retryable: true,
-    });
+    throw brokenStubError();
   });
   invoke.mockImplementationOnce(async (call) => {
     const admitted = await call();
@@ -290,7 +294,7 @@ it("uses the admission receipt when the owner reply is lost after commit", async
 
 it("returns the existing 500 after one retry if the owner keeps resetting", async () => {
   const { entry, getByName, invoke } = ownerWebhookAttempts();
-  invoke.mockRejectedValue(resetError());
+  invoke.mockRejectedValue(brokenStubError());
 
   expect((await hook(payload, "ping", undefined, entry)).status).toBe(500);
   expect(getByName.mock.calls).toEqual([["owner"], ["owner"]]);
@@ -299,8 +303,13 @@ it("returns the existing 500 after one retry if the owner keeps resetting", asyn
 
 it.each([
   ["unrelated", new Error("Unexpected failure")],
-  ["overloaded", Object.assign(resetError(), { retryable: true, overloaded: true })],
-])("does not retry an %s failure", async (_, error) => {
+  ["generic retryable", Object.assign(new Error("Disconnected"), { retryable: true })],
+  [
+    "overloaded",
+    Object.assign(new Error(resetMessage), { durableObjectReset: true, overloaded: true }),
+  ],
+  ["typed", new OperationError({ operation: "test", message: resetMessage, details: null })],
+])("does not retry a %s failure", async (_, error) => {
   const { entry, getByName, invoke } = ownerWebhookAttempts();
   invoke.mockRejectedValueOnce(error);
 
