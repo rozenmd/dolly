@@ -480,6 +480,11 @@ const GetIssue = Schema.Struct({
   number: IssueNumber,
   after: Schema.optional(CommentId),
   limit: Schema.optional(PageLimit),
+  /**
+   * The NEWEST page instead of the oldest: the model's `issues get` reads a thread it is acting on
+   * (a reply can be far past the first page), so the reply it was told to read must be in it.
+   */
+  latest: Schema.optional(Schema.Boolean),
 });
 
 const ListIssues = Schema.Struct({
@@ -617,6 +622,8 @@ const AddComment = Schema.Struct({
 const OwnerReplyRef = Schema.Struct({
   issue: IssueNumber,
   comment: CommentId,
+  /** The recipient the caller resolved for this row; a row already claimed keeps its own. */
+  session: Schema.NullOr(Schema.String),
 });
 
 /** One project object's name, as a project object is addressed. */
@@ -956,6 +963,8 @@ export type OwnerReplyClaimAnswer =
       readonly state: "claimed";
       /** The claim token: `ownerReplySettle` accepts only this attempt. */
       readonly attempt: number;
+      /** The recipient recorded for this row (the first claim's), or null for none. */
+      readonly session: string | null;
       /** The project's current code, for the visible id in the message. */
       readonly code: string;
       readonly issue: {
@@ -1514,6 +1523,8 @@ type OwnerReplyRow = {
   attempts: number;
   /** How many times this row has been claimed; the CURRENT value is the claim token. */
   claim: number;
+  /** The recipient the first claim resolved, or null when none was assigned then. */
+  session: string | null;
   next_at: number;
   state: "pending" | "claimed" | "delivered" | "failed";
   reason: string | null;
@@ -1522,7 +1533,7 @@ type OwnerReplyRow = {
 };
 
 const OWNER_REPLY_COLUMNS =
-  "comment_id, at, attempts, claim, next_at, state, reason, claimed_at, settled_at";
+  "comment_id, at, attempts, claim, session, next_at, state, reason, claimed_at, settled_at";
 
 /**
  * Record that `commentId` is a wake the project owes its session. Called ONLY inside the transaction
@@ -1801,6 +1812,9 @@ export class Projects extends DurableObject<Env> {
       at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
       claim INTEGER NOT NULL DEFAULT 0,
+      -- The recipient this row was claimed for, recorded once: a lease retry after an ownership
+      -- change still wakes the session that may already have the prompt, never a second one.
+      session TEXT,
       next_at INTEGER NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('pending','claimed','delivered','failed')),
       reason TEXT,
@@ -1861,6 +1875,13 @@ export class Projects extends DurableObject<Env> {
       const columns = this.columnsOf(sql, "issue");
 
       if (!columns.has("session_id")) sql.exec("ALTER TABLE issue ADD COLUMN session_id TEXT");
+
+      // Version 5's first shape had no recipient column; add it in place on an object an earlier
+      // build of this version created. Additive and nullable: a row without it re-resolves once.
+      const outbox = this.columnsOf(sql, "owner_reply");
+
+      if (outbox.size > 0 && !outbox.has("session"))
+        sql.exec("ALTER TABLE owner_reply ADD COLUMN session TEXT");
     }
 
     if (role.kind === "directory") {
@@ -2765,13 +2786,21 @@ export class Projects extends DurableObject<Env> {
       const changed = row.owner_session !== session;
 
       if (changed) {
-        // A member row written WHILE this session owned the project must not outlive that
-        // ownership: the member pass would otherwise still resolve the old owner — and only the
-        // old owner — into a project it no longer owns. Only the rows its ownership wrote are
-        // removed (`via = 'owner'`); a row an ordinary join or fallback wrote stays, exactly as the
-        // issues it already filed in the project stay.
-        if (row.owner_session !== null)
-          sql.exec("DELETE FROM member WHERE public_id = ? AND via = 'owner'", row.owner_session);
+        // Changing (or clearing) the owner revokes EVERY member row that resolves into this
+        // project: a worker's `via = 'parent'` row was written because its parent owned the
+        // project, so leaving it would let the old owner's workers keep writing there after the
+        // move. Rows for other projects (GEN's fallback included) are untouched. A former member
+        // that still resolves to the project — the new owner, or a session that owns it — writes a
+        // fresh row on its next write; a session that no longer does writes none.
+        const object = objectNameOf(row.code, row.object_name);
+
+        sql.exec(
+          `DELETE FROM member
+           WHERE project = ?
+              OR project IN (SELECT code FROM code_alias WHERE project_object = ?)`,
+          row.code,
+          object,
+        );
 
         sql.exec("UPDATE project SET owner_session = ? WHERE code = ?", session, row.code);
       }
@@ -3160,13 +3189,16 @@ export class Projects extends DurableObject<Env> {
     const limit = pageLimit(decoded.value.limit);
 
     // One query carries the outbox's terminal state too (it is the same row set a thread read
-    // already needs, not a second round trip).
+    // already needs, not a second round trip). `latest` reads the same page from the end, in
+    // ascending order, so an instruction to `issues get` can find a reply far down a long thread.
+    const latest = decoded.value.latest === true;
+
     const rows = project.sql
       .exec<CommentReplyRow>(
         `SELECT ${COMMENT_COLUMNS}, r.state AS reply_state, r.reason AS reply_reason
          FROM comment c LEFT JOIN owner_reply r ON r.comment_id = c.id
          WHERE c.item_kind = 'issue' AND c.item_number = ? AND c.id > ?
-         ORDER BY c.id
+         ORDER BY c.id ${latest ? "DESC" : ""}
          LIMIT ?`,
         decoded.value.number,
         decoded.value.after ?? 0,
@@ -3174,9 +3206,11 @@ export class Projects extends DurableObject<Env> {
       )
       .toArray();
 
-    const comments = rows.slice(0, limit).map(commentRecord);
+    const page = latest ? rows.slice(0, limit).reverse() : rows.slice(0, limit);
 
-    const thread = rows.slice(0, limit).map((row) => {
+    const comments = page.map(commentRecord);
+
+    const thread = page.map((row) => {
       const comment = commentRecord(row);
       const delivery = ownerReplyDelivery(row.reply_state, row.reply_reason);
 
@@ -3196,7 +3230,9 @@ export class Projects extends DurableObject<Env> {
       issue: issueRecord(row, project.code),
       comments: thread,
       pulls,
-      nextAfter: rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
+      // A newest page has no forward cursor: `after` moves forwards, and older comments are not
+      // part of what this read is for. A caller that needs the whole thread pages from the start.
+      nextAfter: latest ? null : rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
     };
   }
 
@@ -4033,7 +4069,7 @@ export class Projects extends DurableObject<Env> {
         `Expected { issue: positive integer, comment: positive integer } (failed: ${failedFields(OwnerReplyRef.fields, value)})`,
       );
 
-    const { issue, comment } = decoded.value;
+    const { issue, comment, session: resolved } = decoded.value;
 
     await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
 
@@ -4065,14 +4101,18 @@ export class Projects extends DurableObject<Env> {
       }
 
       // `claim` is the token; `attempts` counts transient failures only, so the backoff ladder
-      // never skips a rung because a claim was made.
+      // never skips a rung because a claim was made. `session` is recorded once, so a lease retry
+      // after an ownership change still targets the session the first attempt resolved.
       const attempt = row.claim + 1;
+      const session = row.session ?? resolved;
 
       project.sql.exec(
-        `UPDATE owner_reply SET state = ?, claim = ?, claimed_at = ?, settled_at = NULL
+        `UPDATE owner_reply SET state = ?, claim = ?, session = ?, claimed_at = ?,
+                               settled_at = NULL
          WHERE comment_id = ?`,
         OWNER_REPLY_CLAIMED,
         attempt,
+        session,
         at,
         comment,
       );
@@ -4088,6 +4128,7 @@ export class Projects extends DurableObject<Env> {
       return {
         state: "claimed",
         attempt,
+        session,
         code: project.code,
         issue: {
           number: issue,
@@ -4314,34 +4355,36 @@ export class Projects extends DurableObject<Env> {
         });
       } catch (cause) {
         console.warn("projects_owner_reply_failed", exceptionDetails(cause).message);
-
-        // Only a row that is STILL pending had its claim refused before it landed: settle the
-        // transient failure here. A claimed row may have prompted already; its lease retries it
-        // with the same derived request id, which the conversation dedupes.
-        this.ctx.storage.transactionSync(() => {
-          const current = ownerReplyRow(sql, row.comment_id);
-
-          if (current?.state !== OWNER_REPLY_PENDING) return;
-
-          const attempts = current.attempts + 1;
-
-          if (at - current.at >= OWNER_REPLY_GIVE_UP)
-            failOwnerReply(sql, row.comment_id, OWNER_REPLY_GAVE_UP, at);
-          else
-            sql.exec(
-              `UPDATE owner_reply SET attempts = ?, next_at = ? WHERE comment_id = ?`,
-              attempts,
-              ownerReplyFailureTime(at, current.at, attempts),
-              row.comment_id,
-            );
-        });
       }
+
+      // Whatever the call answered, a row STILL pending and due was not claimed (directory or
+      // claim failure returns without claiming): one transient failure is recorded here, so the
+      // alarm backs off instead of spinning. A claimed row may have prompted already; its lease
+      // retries it with the same derived request id, which the conversation dedupes.
+      this.ctx.storage.transactionSync(() => this.ownerReplyRetryOrGiveUp(sql, row.comment_id, at));
     }
 
     await this.armOwnerReplies();
+  }
 
-    // More rows may be due than one alarm drains: a second later is enough and keeps the wake near.
-    if (rows.length > OWNER_REPLY_PER_ALARM) await this.armOwnerReplyAt(at + 1_000);
+  /** One transient step for a row this alarm could not claim: backoff, or the visible give-up. */
+  private ownerReplyRetryOrGiveUp(sql: SqlStorage, comment: number, at: number): void {
+    const current = ownerReplyRow(sql, comment);
+
+    if (current?.state !== OWNER_REPLY_PENDING || current.next_at > at) return;
+
+    const attempts = current.attempts + 1;
+
+    if (at - current.at >= OWNER_REPLY_GIVE_UP)
+      failOwnerReply(sql, comment, OWNER_REPLY_GAVE_UP, at);
+    else
+      sql.exec(
+        `UPDATE owner_reply SET attempts = ?, next_at = ? WHERE comment_id = ? AND state = ?`,
+        attempts,
+        ownerReplyFailureTime(at, current.at, attempts),
+        comment,
+        OWNER_REPLY_PENDING,
+      );
   }
 
   /** Set the outbox's alarm to `when`, never moving an earlier one later. */

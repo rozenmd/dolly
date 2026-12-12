@@ -1366,3 +1366,132 @@ it("residual: a direct ownerReply call with the owner author does create a deliv
   expect((await wakes(session))[0]).toContain("Written by a non-route caller");
   expect(direct.comment.author).toBe("owner");
 });
+
+it("keeps the first claim's recipient when ownership moves before the lease retry", async () => {
+  const first = await startSession();
+  const second = await startSession();
+
+  await newProject("ACME", first);
+  const number = await newIssue("ACME");
+
+  expect((await comment("ACME", number, "One reply, one session")).status).toBe(201);
+
+  // The prompt lands for `first`, then the settle write cannot be written: the row stays claimed
+  // with `first` recorded as its recipient.
+  const settle = vi
+    .spyOn(Projects.prototype, "ownerReplySettle")
+    .mockRejectedValueOnce(new Error("storage unavailable"));
+
+  spies.push(settle);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(first);
+
+  expect(await wakes(first)).toHaveLength(1);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "claimed" }]);
+
+  settle.mockRestore();
+
+  // Ownership moves to `second` BEFORE the lease runs out. The retry re-resolves the directory, but
+  // the row's recorded recipient wins: `second` is never woken for a reply it never had.
+  expect(
+    (await call("PUT", "/api/projects/ACME/owner", { session: second, requestId: uuid() })).status,
+  ).toBe(200);
+
+  clockAt(Date.now() + 31_000);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(first);
+  await settled(second);
+
+  expect(await wakes(first)).toHaveLength(1);
+  expect(await wakes(second)).toHaveLength(0);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "delivered" }]);
+});
+
+it("revokes the former owner's workers' member rows when ownership moves", async () => {
+  const first = await startSession();
+  const second = await startSession();
+
+  await newProject("ACME", first);
+
+  const worker = mintPublicId();
+  const directoryObject = directory();
+
+  // The worker resolved through its orchestrator, which owned ACME, and its write stored a member
+  // row: that row alone would keep resolving ACME after the ownership move.
+  expect(
+    await directoryObject.issuesAccess({ actor: worker, ancestors: [first], write: true }),
+  ).toMatchObject({ enabled: true, code: "ACME" });
+
+  expect(
+    (await call("PUT", "/api/projects/ACME/owner", { session: second, requestId: uuid() })).status,
+  ).toBe(200);
+
+  // The old owner's worker no longer resolves to ACME (it falls back to GEN); the new owner does.
+  const moved = await directoryObject.issuesAccess({
+    actor: worker,
+    ancestors: [first],
+    write: false,
+  });
+
+  expect(moved).not.toMatchObject({ code: "ACME" });
+  expect(
+    await directoryObject.issuesAccess({ actor: second, ancestors: [], write: false }),
+  ).toMatchObject({ enabled: true, code: "ACME" });
+});
+
+it("reads the newest page, so the instructed `issues get` can find a late reply", async () => {
+  const session = await startSession();
+
+  await newProject("ACME", session);
+  const number = await newIssue("ACME", "A long thread");
+
+  for (let index = 0; index < 30; index += 1)
+    expect((await comment("ACME", number, `Comment ${index}`)).status).toBe(201);
+
+  const oldest = await projectObject("ACME").getIssue({ number });
+
+  expect(oldest.comments).toHaveLength(20);
+  expect(oldest.comments[0]?.body).not.toBe("Comment 29");
+  expect(oldest.nextAfter).not.toBeNull();
+
+  const newest = await projectObject("ACME").getIssue({ number, latest: true });
+  const ids = newest.comments.map((entry) => entry.id);
+
+  expect(newest.comments).toHaveLength(20);
+  expect(newest.comments.at(-1)?.body).toBe("Comment 29");
+  expect(newest.nextAfter).toBeNull();
+  expect(ids).toEqual([...ids].sort((left, right) => left - right));
+});
+
+it("backs off when the claim itself fails, instead of spinning the alarm", async () => {
+  const session = await startSession();
+
+  await newProject("ACME", session);
+  const number = await newIssue("ACME");
+
+  expect((await comment("ACME", number, "Claim fails once")).status).toBe(201);
+
+  const claim = vi
+    .spyOn(Projects.prototype, "ownerReplyClaim")
+    .mockRejectedValueOnce(new Error("RPC unavailable"));
+
+  spies.push(claim);
+
+  const at = Date.now();
+
+  clockAt(at);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+
+  // The call returned without claiming: the row is still pending, but its next attempt moved into
+  // the future (one transient step), so the alarm cannot fire on the same instant forever.
+  const rows = await replyRows("ACME");
+
+  expect(rows).toMatchObject([{ state: "pending", attempts: 1 }]);
+  expect(rows[0]?.next_at).toBeGreaterThan(at);
+  expect(await wakes(session)).toHaveLength(0);
+
+  claim.mockRestore();
+});

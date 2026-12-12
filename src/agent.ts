@@ -1452,6 +1452,7 @@ const OwnerReplyClaimAnswer = Schema.Struct({
       status: Schema.String,
     }),
   ),
+  session: Schema.optional(Schema.NullOr(Schema.String)),
   comment: Schema.optional(
     Schema.Struct({
       id: Schema.Finite,
@@ -4087,14 +4088,61 @@ export class Agent extends DurableObject<Env> {
 
     const tracker = this.env.PROJECTS.getByName(project);
 
-    // The claim is first and is the only thing that can turn this call into a prompt. A call for a
-    // comment with no deliverable row (historical, a create comment, a tool comment, an epic, a
-    // wrong issue number, delivered, failed, in-flight) answers `none` and writes not a byte.
+    // Resolve the recipient FIRST, so the claim can record it once: a lease retry after an
+    // ownership change then still wakes the session that may already have the prompt. The claim
+    // (below) is still the only thing that can turn this call into a prompt.
+    let ownerSession: string | null;
+    let paused = false;
+
+    try {
+      const owner = Schema.decodeUnknownOption(ProjectOwnerAnswer)(
+        await this.env.PROJECTS.getByName(DIRECTORY).projectOwner({ project }),
+      );
+
+      // An answer this build cannot read (a directory one deploy behind, a broken one) is a
+      // transient failure, never "unassigned": only an explicit `ownerSession: null` is that.
+      if (
+        Option.isNone(owner) ||
+        !owner.value.found ||
+        owner.value.isGeneral === undefined ||
+        owner.value.enabled === undefined ||
+        owner.value.archivedAt === undefined
+      )
+        return CHECKED;
+
+      // The tracker was turned off or the project archived between the write and this delivery:
+      // nobody is woken, and the row is terminal and visible as `paused` (the owner can Retry it
+      // after unarchiving or turning the tracker back on). Only an EXPLICIT answer does this.
+      if (owner.value.enabled === false || owner.value.archivedAt !== null) {
+        paused = true;
+        ownerSession = null;
+      } else if (owner.value.isGeneral) {
+        const chief = await this.ensureChief().catch(() => undefined);
+
+        if (chief === undefined) return CHECKED;
+
+        ownerSession = chief.session;
+      } else {
+        if (owner.value.ownerSession === undefined) return CHECKED;
+
+        ownerSession = owner.value.ownerSession;
+      }
+    } catch (cause) {
+      console.warn("tracker_reply_owner_failed", exceptionDetails(cause).message);
+
+      // Nothing was claimed: the alarm records the transient failure and backs off, so a directory
+      // outage cannot spin the alarm.
+      return CHECKED;
+    }
+
+    // The claim is what decides whether this call may prompt at all. A call for a comment with no
+    // deliverable row (historical, a create comment, a tool comment, an epic, a wrong issue number,
+    // delivered, failed, in-flight) answers `none` and writes not a byte.
     let claimed: typeof OwnerReplyClaimAnswer.Type;
 
     try {
       const answer = Schema.decodeUnknownOption(OwnerReplyClaimAnswer)(
-        await tracker.ownerReplyClaim(Date.now(), { issue, comment }),
+        await tracker.ownerReplyClaim(Date.now(), { issue, comment, session: ownerSession }),
       );
 
       if (Option.isNone(answer)) return CHECKED;
@@ -4131,63 +4179,15 @@ export class Agent extends DurableObject<Env> {
       return CHECKED;
     }
 
-    let ownerSession: string | null;
-
-    try {
-      const owner = Schema.decodeUnknownOption(ProjectOwnerAnswer)(
-        await this.env.PROJECTS.getByName(DIRECTORY).projectOwner({ project }),
-      );
-
-      // An answer this build cannot read (a directory one deploy behind, a broken one) is a
-      // transient failure, never "unassigned": only an explicit `ownerSession: null` is that.
-      if (
-        Option.isNone(owner) ||
-        !owner.value.found ||
-        owner.value.isGeneral === undefined ||
-        owner.value.enabled === undefined ||
-        owner.value.archivedAt === undefined
-      ) {
-        await this.settleTrackerReply(project, comment, attempt, "transient");
-
-        return CHECKED;
-      }
-
-      // The tracker was turned off or the project archived between the write and this delivery:
-      // nobody is woken, and the row is terminal and visible as `paused` (the owner can Retry it
-      // after unarchiving or turning the tracker back on). Only an EXPLICIT answer does this; a
-      // missing field above stays transient.
-      if (owner.value.enabled === false || owner.value.archivedAt !== null) {
-        await this.settleTrackerReply(project, comment, attempt, "paused");
-
-        return CHECKED;
-      }
-
-      if (owner.value.isGeneral) {
-        const chief = await this.ensureChief().catch(() => undefined);
-
-        if (chief === undefined) {
-          await this.settleTrackerReply(project, comment, attempt, "transient");
-
-          return CHECKED;
-        }
-
-        ownerSession = chief.session;
-      } else {
-        if (owner.value.ownerSession === undefined) {
-          await this.settleTrackerReply(project, comment, attempt, "transient");
-
-          return CHECKED;
-        }
-
-        ownerSession = owner.value.ownerSession;
-      }
-    } catch (cause) {
-      console.warn("tracker_reply_owner_failed", exceptionDetails(cause).message);
-
-      await this.settleTrackerReply(project, comment, attempt, "transient");
+    if (paused) {
+      await this.settleTrackerReply(project, comment, attempt, "paused");
 
       return CHECKED;
     }
+
+    // The row's own recorded recipient wins: it is the session the FIRST claim resolved, so a
+    // retry after an ownership change cannot wake a second session for the same reply.
+    ownerSession = claimed.session ?? ownerSession;
 
     if (ownerSession === null) {
       await this.settleTrackerReply(project, comment, attempt, "none");
@@ -21100,6 +21100,9 @@ export class Agent extends DurableObject<Env> {
         const answer = await this.env.PROJECTS.getByName(target.objectName).getIssue({
           number: required(input.number, "`get` needs the issue number"),
           limit: Math.min(input.limit ?? 20, 100),
+          // The model reads a thread it is acting on: the newest page is where a reply it was told
+          // to read is, however long the thread grew before it.
+          latest: true,
         });
 
         return finish({ project: target.code, ...answer });
