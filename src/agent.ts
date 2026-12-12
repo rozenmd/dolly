@@ -6386,6 +6386,17 @@ export class Agent extends DurableObject<Env> {
   /** The `github-notified:<deliveryKey>` markers: one wake per delivery, whoever sends it. */
   private static readonly GITHUB_NOTIFIED_PREFIX = "github-notified:";
 
+  /**
+   * How many new markers this instance writes between prunes. A prune applies the reply cache's own
+   * rule (`GITHUB_DELIVERY_REPLY_MS`, `GITHUB_DELIVERY_KEYS_MAX`) to the whole prefix, so at most one
+   * cap of markers that the rule would drop sits past it between two prunes - and no delivery pays
+   * for a list of the prefix, which is what pruning on every write would cost this object.
+   */
+  private static readonly GITHUB_NOTIFIED_PRUNE_EVERY = GITHUB_DELIVERY_KEYS_MAX;
+
+  /** New markers this instance has written: the prune runs every full cap of them. */
+  private notifiedWrites = 0;
+
   /** One delivery's wake, marked before the call so the sweep and the `finally` send it once. */
   private async notifyReviewEnded(threadKey: string, delivery: string): Promise<void> {
     if (this.role !== "session") return;
@@ -6394,10 +6405,54 @@ export class Agent extends DurableObject<Env> {
 
     if ((await this.ctx.storage.get(marker)) !== undefined) return;
 
-    await this.ctx.storage.put(marker, Date.now());
+    await this.markNotified(marker);
     await this.env.AGENT.getByName("owner")
       .githubReviewEnded(this.callerName(), threadKey)
       .catch(() => undefined);
+  }
+
+  /**
+   * Mark one delivery's wake as sent, and keep the markers within the reply cache's rule every full
+   * cap of new ones: the record is one key per delivery, and without this it would grow with every
+   * delivery the thread ever takes.
+   */
+  private async markNotified(marker: string): Promise<void> {
+    await this.ctx.storage.put(marker, Date.now());
+
+    this.notifiedWrites += 1;
+
+    if (this.notifiedWrites % Agent.GITHUB_NOTIFIED_PRUNE_EVERY === 0) await this.pruneNotified();
+  }
+
+  /**
+   * Every marker younger than the reply window, and at most `GITHUB_DELIVERY_KEYS_MAX` older ones:
+   * the rule `githubDeliver` applies to its own reply cache (`app.github-deliveries`), over the keys
+   * this object holds. A marker whose value is not a stamp is dropped as an old one - the value is
+   * only ever `Date.now()`, so a shape this build cannot read is a marker from a build that wrote
+   * something else, and keeping it for ever is the unbounded growth this prune exists to stop.
+   */
+  private async pruneNotified(): Promise<void> {
+    const markers = await this.ctx.storage.list<unknown>({
+      prefix: Agent.GITHUB_NOTIFIED_PREFIX,
+    });
+
+    const now = Date.now();
+    const older: [string, number][] = [];
+
+    for (const [marker, value] of markers.entries()) {
+      const at = Schema.is(Schema.Number)(value) ? value : 0;
+
+      if (now - at < GITHUB_DELIVERY_REPLY_MS) continue;
+
+      older.push([marker, at]);
+    }
+
+    // Newest first, so what the cap keeps is the newest of the old ones.
+    older.sort(([, left], [, right]) => right - left);
+
+    const drop = older.slice(GITHUB_DELIVERY_KEYS_MAX).map(([marker]) => marker);
+
+    if (drop.length > 0) await this.ctx.storage.delete(drop);
   }
 
   /**
@@ -6441,7 +6496,7 @@ export class Agent extends DurableObject<Env> {
 
       if (input === undefined) continue;
 
-      await this.ctx.storage.put(marker, Date.now());
+      await this.markNotified(marker);
       await this.env.AGENT.getByName("owner")
         .githubReviewEnded(this.callerName(), githubThreadKey(input))
         .catch(() => undefined);
