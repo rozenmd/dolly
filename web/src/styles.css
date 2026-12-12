@@ -5444,8 +5444,10 @@ label.connection-row {
   .device-everywhere {
     justify-self: stretch;
   }
-  /* Two lines at most: the banner never pushes the header off a phone screen. */
+  /* The text over a full-width control, two lines at most: the banner never pushes the header off
+     a phone screen, and the control never takes the room the sentence needs. */
   .auth-banner {
+    flex-direction: column;
     align-items: stretch;
     gap: 8px;
     padding: 8px 12px;
