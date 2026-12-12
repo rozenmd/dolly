@@ -1,4 +1,5 @@
 import type { ReviewOutcome } from "./session-facts";
+import type { PublicSessionId } from "./session-id";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AgentDoc,
@@ -436,6 +437,7 @@ export async function recordRunSession(
   automationId: string,
   key: string,
   publicId: string,
+  expectedAt?: number,
 ): Promise<boolean> {
   if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return false;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
@@ -443,7 +445,13 @@ export async function recordRunSession(
 
   if (!state || !run || run.status !== "running") return false;
 
-  if (run.conversationId !== undefined || run.taskId !== undefined) return false;
+  if (
+    (expectedAt !== undefined && run.at !== expectedAt) ||
+    (run.publicId !== undefined && run.publicId !== publicId) ||
+    run.conversationId !== undefined ||
+    run.taskId !== undefined
+  )
+    return false;
 
   run.publicId = publicId;
 
@@ -703,7 +711,7 @@ function pendingAfterSave(next: Automation, previous: Readonly<State> | undefine
 }
 
 type Claim =
-  | { status: "duplicate"; sessionId?: string; hosted?: boolean }
+  | { status: "duplicate"; sessionId?: string; hosted?: boolean; running?: boolean }
   | { status: "busy"; sessionId?: string }
   | { status: "stale" }
   | { status: "claimed" }
@@ -721,6 +729,7 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
+  prearmScheduled: () => Promise<void>;
 
   start: (request: {
     automationId: string;
@@ -735,7 +744,10 @@ export type AutomationObjectRuns = {
     | { pending: true }
   >;
 
-  marker: (automationId: string, runKey: string) => Promise<string | undefined>;
+  marker: (
+    automationId: string,
+    runKey: string,
+  ) => Promise<PublicSessionId | "unreadable" | undefined>;
 
   abandon: (
     automationId: string,
@@ -782,6 +794,8 @@ async function admit(
 
   const objectRuns = await runtime.objectRuns.enabled();
 
+  if (objectRuns && due !== undefined) await runtime.objectRuns.prearmScheduled();
+
   const claim: Claim = await harness.commit(async (tx): Promise<Claim> => {
     const index = await tx.doc(AutomationIndex);
 
@@ -797,6 +811,9 @@ async function admit(
         status: "duplicate",
         ...(duplicate.sessionId !== undefined && { sessionId: duplicate.sessionId }),
         ...(duplicate.hosted && { hosted: true }),
+        ...(state.runs.some((run) => run.key === key && run.status === "running") && {
+          running: true,
+        }),
       };
 
     if (state.revision !== revision) return { status: "stale" };
@@ -915,8 +932,16 @@ async function admit(
     return { status: "started", conversationId: claim.conversationId };
 
   if (claim.status !== "claimed") {
-    if (claim.status === "duplicate" && objectRuns && claim.hosted !== true) {
+    if (
+      claim.status === "duplicate" &&
+      (objectRuns || payload !== undefined) &&
+      !claim.hosted &&
+      claim.running
+    ) {
       const open = await runtime.objectRuns.marker(id, key);
+
+      if (open === "unreadable" || (open !== undefined && !objectRuns))
+        return { status: "pending" };
 
       if (open !== undefined) {
         const resumed = await runtime.objectRuns.start({
@@ -1223,7 +1248,9 @@ export class Automations {
   private async duplicateSession(id: string, key: string, sessionId: string | undefined) {
     if (sessionId !== undefined) return sessionId;
 
-    return await this.host.objectRuns.marker(id, key);
+    const marker = await this.host.objectRuns.marker(id, key);
+
+    return marker === "unreadable" ? undefined : marker;
   }
 
   private async admittedSession(id: string, key: string, admission: Admission) {
@@ -1249,7 +1276,12 @@ export class Automations {
         continue;
       }
 
-      if (now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS) {
+      if (
+        now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS ||
+        (run.trigger === "schedule" &&
+          run.publicId === undefined &&
+          run.conversationId === undefined)
+      ) {
         live.set(run.key, true);
 
         continue;
@@ -1385,8 +1417,16 @@ export class Automations {
       const seen = admitted(state, key);
 
       if (seen) {
-        if (await this.host.objectRuns.enabled()) {
+        const row = state.runs.find((run) => run.key === key);
+
+        if (!seen.hosted && row?.status === "running") {
           const open = await this.host.objectRuns.marker(id, key);
+
+          if (
+            open === "unreadable" ||
+            (open !== undefined && !(await this.host.objectRuns.enabled()))
+          )
+            return { status: 503, error: "This delivery has not run yet; retry it" };
 
           if (open !== undefined) {
             const agent = await this.host.agent(state.automation);

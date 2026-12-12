@@ -164,9 +164,9 @@ export type Renewed =
   | { readonly state: "owner-mismatch" }
   | { readonly state: "unavailable" };
 
-export type SocketClose = (host: string, sid: string) => Promise<void>;
+export type SocketClose = (host: string, sid: string, evicted?: true) => Promise<void>;
 
-async function closeOnHost(env: Env, host: string, sid: string) {
+async function closeOnHost(env: Env, host: string, sid: string, evicted?: true) {
   if (!SOCKET_HOST.test(host))
     throw new Error("The socket host is not an object this build addresses");
 
@@ -174,9 +174,10 @@ async function closeOnHost(env: Env, host: string, sid: string) {
 
   if (name === undefined) throw new Error("The socket host has no object name");
 
-  const stub = namespace === "projects" ? env.PROJECTS.getByName(name) : env.AGENT.getByName(name);
-
-  const count = await stub.closeSocketsFor(sid);
+  const count =
+    namespace === "projects"
+      ? await env.PROJECTS.getByName(name).closeSocketsFor(sid)
+      : await env.AGENT.getByName(name).closeSocketsFor(sid, evicted);
 
   if (!Number.isSafeInteger(count) || count < 0)
     throw new Error("Invalid socket close confirmation");
@@ -197,7 +198,7 @@ export const beforeSocketCloseForTests = (next?: () => void) => {
 function socketCloser(env: Env): SocketClose {
   const override = env.DOLLY_TEST === "1" ? socketCloseOverride : undefined;
 
-  return override ?? ((host, sid) => closeOnHost(env, host, sid));
+  return override ?? ((host, sid, evicted) => closeOnHost(env, host, sid, evicted));
 }
 
 function base64url(bytes: Uint8Array) {
@@ -853,7 +854,9 @@ export class Auth extends DurableObject<Env> {
       if (!(await this.liveRecord(storage, existing.value.record, sid, at)))
         return { state: "refused" as const };
 
-      return { state: "ok" as const };
+      return {
+        state: existing.value.hosts.includes(host) ? ("ok" as const) : ("unavailable" as const),
+      };
     }
 
     const found = await this.signInRecord(storage, sid, at);
@@ -887,9 +890,14 @@ export class Auth extends DurableObject<Env> {
     const owed = new Set(Option.isSome(existing) ? (existing.value.pending ?? []) : []);
 
     while (registered.length > SOCKET_HOSTS_MAX) {
-      const oldest = registered.findIndex((name) => name !== host && !owed.has(name));
+      const oldest = registered.findIndex(
+        (name) => name.startsWith("agent:") && name !== host && !owed.has(name),
+      );
 
-      if (oldest === -1) break;
+      const evicted = registered[oldest];
+
+      if (evicted === undefined || !(await this.trySocketClose(evicted, sid, true)))
+        return { state: "unavailable" as const };
 
       registered.splice(oldest, 1);
     }
@@ -956,11 +964,11 @@ export class Auth extends DurableObject<Env> {
     return true;
   }
 
-  private async trySocketClose(host: string, sid: string) {
+  private async trySocketClose(host: string, sid: string, evicted?: true) {
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     try {
-      const call = socketCloser(this.env)(host, sid).then(
+      const call = socketCloser(this.env)(host, sid, evicted).then(
         () => true,
         () => false,
       );

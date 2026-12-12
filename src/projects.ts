@@ -3522,6 +3522,8 @@ export class Projects extends DurableObject<Env> {
 
     const at = Date.now();
 
+    await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
     this.ctx.storage.transactionSync(() => pruneOwnerReplies(sql, at));
 
     const rows = sql

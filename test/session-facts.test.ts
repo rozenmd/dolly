@@ -445,6 +445,26 @@ it("pushes a remote child's row, running state and activity to owner", async () 
   expect(idle?.row.running).toBe(false);
 }, 40_000);
 
+it("does not republish an acknowledged idle payload when only the send time changes", async () => {
+  await owner().setSessionObjects(false, undefined, { web: true });
+  const publicId = await createSession();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+  await expect.poll(() => owner().remoteFact(publicId), { timeout: 15_000 }).toBeDefined();
+
+  await runInDurableObject(stub, async (agent) => {
+    agent["remoteFactsChanged"]();
+    await agent["flushRemoteFacts"]();
+  });
+
+  const { seq } = await factsOf(publicId);
+  await runInDurableObject(stub, async (agent) => {
+    agent["remoteFactsChanged"]();
+    await agent["flushRemoteFacts"]();
+  });
+
+  expect((await factsOf(publicId)).seq).toBe(seq);
+}, 30_000);
+
 it("keeps only a strictly newer push, so a stale or duplicate seq changes nothing", async () => {
   mockFetch(async () => answer("Done"));
 
