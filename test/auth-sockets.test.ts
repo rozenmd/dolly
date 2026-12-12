@@ -9,7 +9,7 @@ import {
   SOCKET_SIGNED_OUT_REASON,
 } from "../src/auth-contract";
 import { Agent } from "../src/agent";
-import { DIRECTORY } from "../src/projects";
+import { DIRECTORY, Projects } from "../src/projects";
 import { SID_RECHECK_MS, socketHostForTests, type SocketAttachment } from "../src/socket-sign-in";
 import { sessionObjectNameOf } from "./session-id";
 import { headers, signIn, signInBrowser } from "./session";
@@ -446,97 +446,170 @@ it("costs nothing while a socket is idle, and one check per sign-in while frames
   }
 });
 
-it("stops a revoked sign-in's streaming when every close is lost, and only that sign-in's", async () => {
-  const feed = sessionsFeed();
-  const doomed = await open(feed.path, mine.cookie);
-  const survives = await open(feed.path, other.cookie);
+/** Every host, with one session `owner` hosts and one in an object of its own. */
+async function allHosts() {
+  const { hosted, homed } = await sessions();
 
-  // Every `closeSocketsFor` from `auth` fails: an object from the build before it has the method,
-  // so the RPC the fast path makes throws and the retry keeps throwing.
-  const closeSocketsFor = Object.getOwnPropertyDescriptor(Agent.prototype, "closeSocketsFor");
+  await env.PROJECTS.getByName(DIRECTORY).setSettings({ enabled: true });
+
+  return [
+    sessionsFeed(),
+    stream(hosted, "owner", mine.cookie),
+    stream(homed, sessionObjectNameOf(homed), mine.cookie),
+    projectsFeed(),
+  ];
+}
+
+/** The version a feed frame carries, for the feeds whose protocol is a version the client follows. */
+function versionOf(host: Host, frame: string) {
+  const decoded = Schema.decodeUnknownSync(Schema.Struct({ version: Schema.Finite }))(
+    JSON.parse(frame),
+  );
+
+  return decoded.version;
+}
+
+it("stops a revoked sign-in's streaming when every close is lost, on every host", async () => {
+  // The fast path is gone for every host: the agent objects and the directory are from the build
+  // before `closeSocketsFor`, so each close `auth` makes throws and every retry keeps throwing.
+  const closes = [
+    Object.getOwnPropertyDescriptor(Agent.prototype, "closeSocketsFor"),
+    Object.getOwnPropertyDescriptor(Projects.prototype, "closeSocketsFor"),
+  ];
 
   Object.defineProperty(Agent.prototype, "closeSocketsFor", {
     value: undefined,
     configurable: true,
   });
+  Object.defineProperty(Projects.prototype, "closeSocketsFor", {
+    value: undefined,
+    configurable: true,
+  });
 
   try {
-    await expect
-      .poll(
-        async () =>
-          (await SELF.fetch(`${devices}/${mine.sid}`, { method: "DELETE", headers })).status,
-      )
-      .toBe(200);
+    for (const [index, host] of (await allHosts()).entries()) {
+      const doomedBrowser = await signInBrowser(`lost-close-browser-${index}`);
+      const doomed = await open(host.path, doomedBrowser.cookie);
+      const survives = await open(host.path, other.cookie);
 
-    // The doomed socket was never closed by `auth`; it is still open until a frame is due.
-    expect(doomed.closed()).toBeUndefined();
+      try {
+        const revoked = await SELF.fetch(`${devices}/${doomedBrowser.sid}`, {
+          method: "DELETE",
+          headers: { Cookie: other.cookie },
+        });
 
-    await feed.expire(mine.sid);
-    await feed.frame(other.cookie);
+        expect(revoked.status).toBe(200);
+        // Nothing closed it: the host was never reached.
+        expect(doomed.closed()).toBeUndefined();
 
-    await expect
-      .poll(() => doomed.closed(), { timeout: 5_000 })
-      .toEqual({
-        code: SOCKET_SIGNED_OUT,
-        reason: SOCKET_SIGNED_OUT_REASON,
+        // A stream's first frame is its snapshot, whatever the sign-in is doing.
+        if (host.tag === "stream") await frames(doomed);
+
+        const before = doomed.frames.length;
+
+        await host.expire(doomedBrowser.sid);
+        await host.frame(other.cookie);
+
+        await expect
+          .poll(() => doomed.closed(), { timeout: 5_000 })
+          .toEqual({
+            code: SOCKET_SIGNED_OUT,
+            reason: SOCKET_SIGNED_OUT_REASON,
+          });
+
+        // A feed's protocol carries the revocation frame; a stream has no frame to carry it, and
+        // neither gets the frame that was due.
+        expect(doomed.frames.slice(before)).toEqual(
+          host.tag === "stream" ? [] : [JSON.stringify({ type: "auth", state: "revoked" })],
+        );
+
+        // The other browser got the frame: one sign-in's check delays nobody else's delivery.
+        await frames(survives);
+      } finally {
+        doomed.socket.close();
+        survives.socket.close();
+      }
+    }
+  } finally {
+    if (closes[0] !== undefined)
+      Object.defineProperty(Agent.prototype, "closeSocketsFor", closes[0]);
+
+    if (closes[1] !== undefined)
+      Object.defineProperty(Projects.prototype, "closeSocketsFor", closes[1]);
+  }
+}, 60_000);
+
+it("withholds frames and closes 1001 while auth is down, on every host, and the reconnect loses none", async () => {
+  for (const host of await allHosts()) {
+    const live = await open(host.path, mine.cookie);
+
+    try {
+      // A stream sends its snapshot on connect; a feed sends nothing until something changes, so one
+      // frame establishes the version this socket has applied.
+      if (host.tag !== "stream") await host.frame(mine.cookie);
+
+      await frames(live);
+
+      const before = live.frames.length;
+      const lastVersion = host.tag === "stream" ? 0 : versionOf(host, live.frames.at(-1) ?? "{}");
+
+      // `auth` refuses to answer at all: no frame may be delivered on an unverified sign-in.
+      socketHostForTests(async () => {
+        throw new Error("auth is unreachable");
       });
-    // The feed's protocol carries the revocation frame: that is all it ever got, and no event.
-    expect(doomed.frames).toEqual([JSON.stringify({ type: "auth", state: "revoked" })]);
-    // The other browser got that frame: a check for one sign-in delays nobody else.
-    await frames(survives);
-  } finally {
-    if (closeSocketsFor !== undefined)
-      Object.defineProperty(Agent.prototype, "closeSocketsFor", closeSocketsFor);
 
-    doomed.socket.close();
-    survives.socket.close();
+      await host.expire(mine.sid);
+      await host.frame(mine.cookie);
+
+      await expect
+        .poll(() => live.closed(), { timeout: 5_000 })
+        .toEqual({
+          code: 1001,
+          reason: "Sign-in check failed",
+        });
+      // The frame that was due never arrived.
+      expect(live.frames).toHaveLength(before);
+
+      // The browser reconnects: its upgrade is checked again, and what it gets is the whole state —
+      // the stream's snapshot, or a feed version newer than anything it already applied.
+      socketHostForTests();
+
+      const again = await open(host.path, mine.cookie);
+
+      try {
+        if (host.tag === "stream") {
+          await frames(again);
+
+          const snapshot = again.frames[0] ?? "";
+
+          expect(snapshot).toContain("another step");
+          // One complete snapshot: the step appears once, so nothing is duplicated.
+          expect(snapshot.split("another step")).toHaveLength(2);
+
+          continue;
+        }
+
+        // A feed sends nothing on connect: the client refetches, and what it then applies is a
+        // version past everything it had seen, never one it already applied.
+        expect(again.frames).toEqual([]);
+
+        await host.frame(mine.cookie);
+        await host.frame(mine.cookie);
+
+        await expect.poll(() => again.frames.length, { timeout: 5_000 }).toBeGreaterThan(0);
+
+        const versions = again.frames.map((frame) => versionOf(host, frame));
+
+        expect(Math.min(...versions)).toBeGreaterThan(lastVersion);
+        expect(new Set(versions).size).toBe(versions.length);
+      } finally {
+        again.socket.close();
+      }
+    } finally {
+      live.socket.close();
+    }
   }
-});
-
-it("withholds frames and closes 1001 while auth is down, and the reconnect loses none", async () => {
-  const { hosted } = await sessions();
-  const host = stream(hosted, "owner", mine.cookie);
-  const live = await open(host.path, mine.cookie);
-
-  try {
-    await frames(live);
-
-    // `auth` refuses to answer at all: no frame may be delivered on an unverified sign-in.
-    socketHostForTests(async () => {
-      throw new Error("auth is unreachable");
-    });
-
-    await host.expire(mine.sid);
-    await host.frame(mine.cookie);
-
-    await expect
-      .poll(() => live.closed(), { timeout: 5_000 })
-      .toEqual({
-        code: 1001,
-        reason: "Sign-in check failed",
-      });
-    expect(live.frames.filter((text) => text.includes("another step"))).toEqual([]);
-  } finally {
-    live.socket.close();
-  }
-
-  // The browser reconnects: its upgrade is checked again, and the snapshot it gets is the whole
-  // transcript, so what the break withheld is there and nothing is doubled.
-  socketHostForTests();
-
-  const again = await open(host.path, mine.cookie);
-
-  try {
-    await frames(again);
-
-    const snapshot = again.frames[0] ?? "";
-
-    expect(snapshot).toContain("another step");
-    expect(snapshot.split("another step")).toHaveLength(2);
-  } finally {
-    again.socket.close();
-  }
-});
+}, 60_000);
 
 it("accepts a socket from an older Worker untagged, as before", async () => {
   const response = await env.AGENT.getByName("owner").fetch(
@@ -611,6 +684,47 @@ it("gives up on a host that never confirms a close, after its bound and without 
     if (closeSocketsFor !== undefined)
       Object.defineProperty(Agent.prototype, "closeSocketsFor", closeSocketsFor);
 
+    socket.socket.close();
+  }
+});
+
+it("costs exactly one Auth call per upgrade and none per message on an open stream", async () => {
+  const { hosted } = await sessions();
+  const host = stream(hosted, "owner", mine.cookie);
+  const calls = countChecks();
+
+  const socket = await open(host.path, mine.cookie);
+
+  try {
+    await frames(socket);
+
+    // One call for the upgrade, before anything was forwarded.
+    expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(1);
+    expect(calls[0]?.host).toBe("agent:owner");
+
+    // A second socket from the same sign-in to the same host is one more upgrade and one more call:
+    // the registration is the same entry, so nothing is counted twice.
+    const second = await open(host.path, mine.cookie);
+
+    try {
+      expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(2);
+      expect((await registered(mine.sid))?.hosts).toEqual(["agent:owner"]);
+    } finally {
+      second.socket.close();
+    }
+
+    // A message moves the transcript and sends frames, and asks nothing: the check is fresh.
+    for (let sent = 0; sent < 3; sent += 1) await host.frame(mine.cookie);
+
+    await frames(socket, 4);
+    expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(2);
+
+    // Nothing that went over the socket is a credential.
+    const access = mine.cookie.split(";")[0]?.split("=")[1] ?? "no-access-cookie";
+
+    expect(access).not.toBe("no-access-cookie");
+    expect(socket.frames.join("\n")).not.toContain(access);
+  } finally {
     socket.socket.close();
   }
 });
