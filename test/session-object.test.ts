@@ -1996,7 +1996,8 @@ it("adds mcp to a worker adopted before it was offered, and leaves a read-only o
   expect(upgraded.modelTools).toContain("mcp");
   expect(await stored(name, "migration:session-mcp-tool")).toBe(true);
 
-  // A read-only worker's allowlist has no write_file: the upgrade leaves it exactly as it was.
+  // A read-only worker's allowlist has no write_file, so it gets no `mcp`; the tracker tool it
+  // does get may only read.
   const readOnly = spawned();
 
   await adopt(readOnly.stub, readOnly.publicId);
@@ -2036,7 +2037,7 @@ it("adds mcp to a worker adopted before it was offered, and leaves a read-only o
         BACKGROUND_CONTEXT,
       ),
     ),
-  ).toEqual(["shell", "read_file"]);
+  ).toEqual(["shell", "read_file", "issues"]);
 }, 40_000);
 
 it("reaches the very next borrow when the run is narrowed, and keeps a refresh on its window", async () => {

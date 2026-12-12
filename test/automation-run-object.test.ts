@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   AgentDoc,
+  type ConversationId,
   type JsonObject,
   type SessionDocFamilyToken,
   type SessionDocToken,
@@ -20,6 +21,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
+import type { PublicSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
 import { remoteFactsKey } from "../src/session-facts";
@@ -2637,6 +2639,55 @@ function runConfig(automationId: string): RunBeginConfig {
   };
 }
 
+/** A bare webhook claim with the object's stored copy and a take-over marker, without a creator. */
+async function plantBareCopy(
+  created: { id: string },
+  key: string,
+  publicId: PublicSessionId,
+  body: string,
+) {
+  const now = Date.now();
+  const requestId = `automation:${created.id}:${key}`;
+
+  await objectFor(publicId).stub.adopt({
+    publicId,
+    spawnKey: `automation-run:${created.id}:${key}`,
+    model: MODEL,
+    thinkingLevel: "medium",
+    kind: "automation",
+    pendingBegin: {
+      requestId,
+      prompt: body,
+      at: now,
+      deadlineAt: now + RUN_CREATION_WINDOW_MS,
+      config: runConfig(created.id),
+    },
+  });
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+
+      if (!state) throw new Error("the automation has no state");
+
+      state.runs.unshift({ key, trigger: "webhook", at: now, status: "running" });
+      state.requests[key] = { at: now };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: {
+        kind: "automation",
+        automationId: created.id,
+        at: now,
+      } satisfies SessionOriginRecord,
+      [`create-open:run:${created.id}:${key}`]: { publicId, takeover: true },
+    }),
+  );
+}
+
 it("an old owner's inline automation begin writes no stored copy, and submits once", async () => {
   model(() => answer("Old owner run"));
 
@@ -3170,6 +3221,204 @@ it("hosts a webhook delivery in owner when its object cannot be reached, and run
   expect(requests).toHaveLength(1);
 }, 90_000);
 
+it("deletes the marker first and leaves a never-answered copy unbegun", async () => {
+  let now = Date.UTC(2034, 5, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Hosted, discard wedged"));
+
+  await switchOn();
+
+  const created = await create({ name: "Wedged discard", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-wedged-discard";
+
+  let abandoned: string | undefined;
+  let finishDiscard: () => void = () => {};
+
+  const discardPending = new Promise<void>((resolve) => {
+    finishDiscard = resolve;
+  });
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const lost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+
+    throw new Error("the adoption committed, its answer was lost");
+  });
+
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await discardPending);
+
+  const answered = await deliver(created.id, secret, '{"issue":"wedged discard body"}', delivery);
+
+  expect(answered.status).toBe(202);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the fall-back answered no session");
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toEqual([]);
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+
+  // Give the background discard every chance to run; it never answers, and no begin may follow.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+  expect((await owner().sessions()).some((row) => row.id === abandoned)).toBe(false);
+  expect(requests).toHaveLength(1);
+
+  // The row and automation go away, and a repair runs well past the bound: the marker is already
+  // gone, the copy stays unbegun, and the hosted body has still run exactly once.
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+
+  finishDiscard();
+  discard.mockRestore();
+  lost.mockRestore();
+}, 90_000);
+
+it("answers 202 when the adopt and the discard both never answer", async () => {
+  await connect();
+
+  const requests = model(() => answer("Both RPCs unresolved"));
+
+  await switchOn();
+
+  const created = await create({ name: "Both unresolved", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-both-unresolved";
+
+  const adopt = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(async () => await new Promise<never>(() => {}));
+
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await new Promise<never>(() => {}));
+
+  const realSetTimeout = globalThis.setTimeout;
+
+  // SAFETY: the mock has the same signature as the global it replaces.
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    handler: Parameters<typeof setTimeout>[0],
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    return realSetTimeout(handler, ms === RUN_CREATION_STALL_MS ? 0 : ms, ...args);
+  }) as typeof setTimeout);
+
+  const answered = await deliver(created.id, secret, '{"issue":"both unresolved body"}', delivery);
+
+  timer.mockRestore();
+  adopt.mockRestore();
+  discard.mockRestore();
+
+  expect(answered.status).toBe(202);
+  expect(answered.sessionId).toBeDefined();
+  expect(
+    await stored("owner", `create-open:run:${created.id}:webhook:${delivery}`),
+  ).toBeUndefined();
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+}, 90_000);
+
+it("does not acknowledge a recorded id between 120 s and 150 s when it has no body", async () => {
+  let now = Date.UTC(2033, 0, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Never runs"));
+
+  await switchOn();
+
+  const created = await create({ name: "Empty recorded id", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-empty-recorded";
+  const key = `webhook:${delivery}`;
+  const id = minted();
+
+  await runInDurableObject(owner(), (owner) =>
+    owner["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+
+      if (!state) throw new Error("the automation has no state");
+
+      state.runs.unshift({ key, trigger: "webhook", at: now, status: "running", publicId: id });
+      state.requests[key] = { at: now, publicId: id };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${created.id}:${key}`, id),
+  );
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(sessionOriginKey(id), {
+      kind: "automation",
+      automationId: created.id,
+      at: now,
+    } satisfies SessionOriginRecord),
+  );
+
+  now += RUN_CREATION_WINDOW_MS + 5_000;
+
+  // The recorded id has no copy and no submission: the retry must not be answered as a run.
+  const retried = await deliver(created.id, secret, '{"issue":"empty recorded body"}', delivery);
+
+  expect(retried).toEqual({
+    status: 503,
+    error: "This delivery has not run yet; retry it",
+  });
+  expect(retried.sessionId).toBeUndefined();
+
+  now += RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [row] = await runsOf(created.id);
+
+  expect(row).toMatchObject({ status: "failed" });
+  expect(row?.sessionId).toBeUndefined();
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeUndefined();
+  expect(requests).toHaveLength(0);
+}, 90_000);
+
 it("hosts the delivery when an adoption commits but its answer is lost, and never begins the copy", async () => {
   await connect();
 
@@ -3246,7 +3495,7 @@ it("hosts the delivery when an adoption commits but its answer is lost, and neve
   expect(requests).toHaveLength(1);
 }, 90_000);
 
-it("answers the recorded object when a fall-back loses the bare-row race, and repairs its copy once", async () => {
+it("answers the recorded object when its copy has begun, and never runs that copy twice", async () => {
   await connect();
 
   const requests = model(() => answer("Recorded before the fall-back"));
@@ -3293,7 +3542,9 @@ it("answers the recorded object when a fall-back loses the bare-row race, and re
 
   const marker = `create-open:run:${created.id}:${key}`;
 
-  expect(await stored("owner", marker)).toBe(id);
+  // The recorded id is answered only after its object confirms the copy has begun; the fall-back
+  // publishes that session and drops the marker, so the repair has nothing left to begin.
+  expect(await stored("owner", marker)).toBeUndefined();
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 0,
@@ -3305,6 +3556,73 @@ it("answers the recorded object when a fall-back loses the bare-row race, and re
   expect(await stored("owner", marker)).toBeUndefined();
 
   recorded.mockRestore();
+}, 90_000);
+
+it("answers the hosted duplicate when a stored creation loses its record race", async () => {
+  const now = Date.UTC(2035, 0, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Hosted race winner"));
+
+  await switchOn();
+
+  const created = await create({ name: "Hosted race", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-hosted-race";
+  const id = minted();
+
+  const hosted = await runInDurableObject(owner(), async (agent) => {
+    const conversation = await agent["harness"].commit(async (tx) => {
+      const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+
+      if (!state) throw new Error("the automation has no state");
+
+      state.runs.unshift({
+        key,
+        trigger: "webhook",
+        at: now,
+        status: "running",
+        conversationId: conversation.id,
+      });
+      state.requests[key] = { at: now, conversationId: conversation.id };
+
+      return conversation;
+    }, BACKGROUND_CONTEXT);
+
+    return conversation.id;
+  });
+
+  const adopt = vi.spyOn(Agent.prototype, "adopt").mockResolvedValue({
+    publicId: id,
+    conversationId: String(hosted),
+    pending: true,
+  });
+
+  const answered = await runInDurableObject(owner(), async (agent) => {
+    const state = (await agent["harness"].snapshot(AutomationDoc, created.id, BACKGROUND_CONTEXT))
+      ?.state;
+
+    if (!state) throw new Error("the automation has no state");
+
+    return await agent["finishAutomationRun"]({
+      publicId: id,
+      automationId: created.id,
+      runKey: key,
+      trigger: "webhook",
+      at: now,
+      startedAt: now,
+      automation: state.automation,
+      payload: '{"issue":"hosted race body"}',
+    });
+  });
+
+  adopt.mockRestore();
+
+  expect(answered).toEqual({ conversationId: hosted });
+  expect(requests).toHaveLength(0);
 }, 90_000);
 
 it("keeps a hosted fall-back run going after its automation is deleted", async () => {
@@ -3614,6 +3932,362 @@ it("leaves a marker when its automation's document cannot be read", async () => 
 
   expect((await inFlight).status).toBe(202);
   await expect.poll(async () => await stored("owner", marker), { timeout: 10_000 }).toBeUndefined();
+}, 90_000);
+
+it("waits out a bare take-over's bound, then begins its stored copy once", async () => {
+  let now = Date.UTC(2034, 3, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Aged bare takeover"));
+
+  await switchOn();
+
+  const created = await create({ name: "Aged takeover", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-aged-takeover";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Aged bare takeover body");
+
+  now += 60_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 1,
+    more: false,
+  });
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeDefined();
+  expect(requests).toHaveLength(0);
+
+  now += 100_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeUndefined();
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+  expect((await transcript(String(id))).split("Aged bare takeover body").length - 1).toBe(1);
+}, 90_000);
+
+it("a gone row with take-over and no ownedBy leaves its copy unbegun", async () => {
+  let now = Date.UTC(2034, 3, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Never begun takeover"));
+
+  await switchOn();
+
+  const created = await create({ name: "No owner takeover", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-no-owner";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "No-owner body");
+
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeUndefined();
+  expect(requests).toHaveLength(0);
+  expect(
+    (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+  ).toHaveLength(1);
+}, 90_000);
+
+it("a gone row with an absent ownedBy begins its stored copy once", async () => {
+  let now = Date.UTC(2034, 3, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Gone row copy"));
+
+  await switchOn();
+
+  const created = await create({ name: "Gone row copy", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-gone-copy";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Gone-row body");
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${created.id}:${key}`, {
+      publicId: id,
+      takeover: true,
+      ownedBy: 424242,
+    }),
+  );
+
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeUndefined();
+  expect((await transcript(String(id))).split("Gone-row body").length - 1).toBe(1);
+}, 90_000);
+
+it("reads a legacy string marker as a bare run and begins its copy at the bound", async () => {
+  let now = Date.UTC(2034, 4, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Answered legacy body"));
+
+  await switchOn();
+
+  const created = await create({ name: "Legacy marker", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-legacy-marker";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Legacy marker body");
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${created.id}:${key}`, id),
+  );
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect((await transcript(String(id))).split("Legacy marker body").length - 1).toBe(1);
+}, 90_000);
+
+it("logs an unreadable marker once and leaves it unbegun", async () => {
+  await connect();
+
+  const requests = model(() => answer("Unreadable marker"));
+
+  await switchOn();
+
+  const created = await create({ name: "Unreadable marker", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-unreadable";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Unreadable body");
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${created.id}:${key}`, { nonsense: true }),
+  );
+
+  const warn = vi.spyOn(console, "warn");
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toEqual({
+    nonsense: true,
+  });
+  expect(
+    warn.mock.calls.filter((call) => String(call[0]).includes("automation_run_marker_unreadable")),
+  ).toHaveLength(1);
+  expect(requests).toHaveLength(0);
+  expect(
+    (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+  ).toHaveLength(1);
+}, 90_000);
+
+it("a recorded row ignores the take-over and begins its stored copy once", async () => {
+  const requests = model(() => answer("Recorded after takeover"));
+
+  await switchOn();
+
+  const created = await create({ name: "Recorded takeover", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-recorded-takeover";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Recorded takeover body");
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+      const row = state?.runs.find((entry) => entry.key === key);
+
+      if (!state || !row) throw new Error("the run row is gone");
+
+      row.publicId = id;
+      state.requests[key] = { at: row.at, publicId: id };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeUndefined();
+  expect((await transcript(String(id))).split("Recorded takeover body").length - 1).toBe(1);
+}, 90_000);
+
+it("a hosted conversation survives the row and the automation, and its marker never begins", async () => {
+  let abandoned: string | undefined;
+
+  const requests = model(() => answer("Hosted survives"));
+
+  await switchOn();
+
+  const created = await create({ name: "Hosted survives", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-hosted-survives";
+  const key = `webhook:${delivery}`;
+  const markerKey = `create-open:run:${created.id}:${key}`;
+
+  const unreachable = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async (input) => {
+    abandoned = input.publicId;
+
+    throw new Error("the session object is unreachable");
+  });
+
+  const answered = await deliver(created.id, secret, '{"issue":"hosted survives body"}', delivery);
+
+  unreachable.mockRestore();
+
+  expect(answered.status).toBe(202);
+
+  const hosted = answered.sessionId;
+
+  if (hosted === undefined) throw new Error("the fall-back answered no hosted session");
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  // SAFETY: the hosted id is the decimal conversation id the fall-back answered.
+  const hostedConversation = Number(hosted) as ConversationId;
+
+  const conversation = await runInDurableObject(owner(), (agent) =>
+    agent["harness"].conversation(hostedConversation, BACKGROUND_CONTEXT),
+  );
+
+  expect(conversation).toBeDefined();
+
+  // The hosted-row release also deletes the marker before any object call: a wedged discard cannot
+  // delay it.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, { publicId: abandoned, takeover: true }),
+  );
+
+  const wedgedDiscard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await new Promise<never>(() => {}));
+
+  expect(await runInDurableObject(owner(), (agent) => agent["releaseRun"](created.id, key))).toBe(
+    "kept",
+  );
+  expect(await stored("owner", markerKey)).toBeUndefined();
+
+  wedgedDiscard.mockRestore();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, { publicId: abandoned, takeover: true }),
+  );
+
+  // Hosted row, crash between (b) and (b2): no `ownedBy` yet; the row is still enough.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+  expect(await stored("owner", markerKey)).toBeUndefined();
+  expect(requests).toHaveLength(1);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, {
+      publicId: abandoned,
+      takeover: true,
+      ownedBy: Number(hosted),
+    }),
+  );
+
+  // Hosted row with `ownedBy`: delete the marker and never begin the abandoned copy.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+  expect(await stored("owner", markerKey)).toBeUndefined();
+  expect(requests).toHaveLength(1);
+
+  // Row pruned from the history: the hosted conversation remains, so `ownedBy` is still proof.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+
+      if (!state) throw new Error("the automation has no state");
+
+      state.runs.splice(
+        state.runs.findIndex((entry) => entry.key === key),
+        1,
+      );
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, {
+      publicId: abandoned,
+      takeover: true,
+      ownedBy: Number(hosted),
+    }),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+  expect(await stored("owner", markerKey)).toBeUndefined();
+  expect(requests).toHaveLength(1);
+
+  // The automation deleted: the hosted conversation still exists, so the marker still cannot begin.
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      agent["harness"].conversation(hostedConversation, BACKGROUND_CONTEXT),
+    ),
+  ).toBeDefined();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, {
+      publicId: abandoned,
+      takeover: true,
+      ownedBy: Number(hosted),
+    }),
+  );
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+  expect(await stored("owner", markerKey)).toBeUndefined();
+  expect(requests).toHaveLength(1);
 }, 90_000);
 
 it("leaves a marker with no origin record without counting it or re-arming the alarm", async () => {

@@ -75,6 +75,7 @@ type Body = {
     description: string | null;
     archived: boolean;
     createdAt: number;
+    counts?: { needsYou: number; inReview: number; done: number };
   }[];
   code?: string;
   issues?: { number: number; code: string; key: string; status: string; updatedAt: number }[];
@@ -113,9 +114,28 @@ async function newIssue(code: string, title: string, at = NOW) {
 
 beforeEach(signIn);
 
+beforeEach(async () => {
+  // The default-on behaviour has its own test file; these route tests start from the old off state.
+  await directory().setSettings({ enabled: false });
+});
+
 // The spies below patch a class prototype in the isolate the whole worker shares: leave nothing
 // installed for the next test.
 afterEach(() => vi.restoreAllMocks());
+
+it("bootstraps GEN when a fresh resolve asks for it while enabled", async () => {
+  await trackerOn();
+
+  expect(await read("/GEN/issues")).toEqual({
+    status: 200,
+    body: {
+      code: "GEN",
+      issues: [],
+      counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
+      nextCursor: null,
+    },
+  });
+});
 
 it("answers exactly what an unmatched path answers, from one directory call, while the switch is off", async () => {
   const listProjects = vi.spyOn(Projects.prototype, "listProjects");
@@ -158,9 +178,9 @@ it("answers exactly what an unmatched path answers, from one directory call, whi
   // project object's database still has none.
   expect(await tables(projectObjectName("ACME"))).toEqual([]);
 
-  // The directory's own tables exist (its first read creates them, the only write on a read path)
-  // and hold just the schema version: the switch was not written.
-  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(1);
+  // The directory's own tables exist (the explicit off choice this file starts with wrote the
+  // switch row); the request itself wrote nothing.
+  expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(2);
 });
 
 it("keeps the unmatched-path 404 when the list itself fails on a tracker that is off", async () => {
@@ -208,7 +228,22 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
     status: 200,
     body: {
       projects: [
-        { code: "ACME", title: "Acme work", description: null, archived: false, createdAt: NOW },
+        {
+          code: "ACME",
+          title: "Acme work",
+          description: null,
+          archived: false,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
+        {
+          code: "GEN",
+          title: "General",
+          description: null,
+          archived: false,
+          createdAt: expect.any(Number),
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
       ],
     },
   });
@@ -217,14 +252,37 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
     status: 200,
     body: {
       projects: [
-        { code: "ACME", title: "Acme work", description: null, archived: false, createdAt: NOW },
-        { code: "BETA", title: "Beta work", description: null, archived: true, createdAt: NOW },
+        {
+          code: "ACME",
+          title: "Acme work",
+          description: null,
+          archived: false,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
+        {
+          code: "BETA",
+          title: "Beta work",
+          description: null,
+          archived: true,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
+        {
+          code: "GEN",
+          title: "General",
+          description: null,
+          archived: false,
+          createdAt: expect.any(Number),
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
       ],
     },
   });
 
   expect((await read("?archived=0")).body.projects?.map((project) => project.code)).toEqual([
     "ACME",
+    "GEN",
   ]);
   expect(await read("?archived=yes")).toEqual({
     status: 400,
@@ -242,14 +300,13 @@ it("lists projects, hiding an archived one unless the query asks for it", async 
     },
   });
 
-  // A read creates nothing, the general project included: `GEN` is minted by the write that first
-  // files an item in it (a later step), and `ensureGeneralProject` claims a request id every time,
-  // so a GET that called it would write a request row per read.
+  // The list now includes the general project, and a later list is a replay of the one bootstrap
+  // write rather than a write of its own.
   expect(
     (await directory().listProjects({ includeArchived: true })).projects.map(
       (project) => project.code,
     ),
-  ).toEqual(["ACME", "BETA"]);
+  ).toEqual(["ACME", "BETA", "GEN"]);
 });
 
 it("pages issues with its cursor, with no duplicate while one is updated between pages", async () => {
@@ -422,7 +479,7 @@ it("finds a renamed project by its retired code and answers the current one", as
     body: { code: "ZENO", issue: { number: 1, key: "ZENO-1" } },
   });
 
-  expect((await read()).body.projects?.map((project) => project.code)).toEqual(["ZENO"]);
+  expect((await read()).body.projects?.map((project) => project.code)).toEqual(["GEN", "ZENO"]);
 });
 
 it("answers one current code even before a rename is synced to the project object", async () => {
@@ -466,13 +523,29 @@ it("keeps an archived project's issues readable, and lists it only when asked", 
 
   await trackerOn();
 
-  // The list hides it unless the query asks, and then says it is archived.
-  expect((await read()).body.projects).toEqual([]);
+  // The list hides it unless the query asks, and then says it is archived; GEN is the one project
+  // a fresh on deployment always shows.
+  expect((await read()).body.projects?.map((project) => project.code)).toEqual(["GEN"]);
   expect(await read("?archived=1")).toEqual({
     status: 200,
     body: {
       projects: [
-        { code: "ACME", title: "Acme work", description: null, archived: true, createdAt: NOW },
+        {
+          code: "ACME",
+          title: "Acme work",
+          description: null,
+          archived: true,
+          createdAt: NOW,
+          counts: { needsYou: 0, inReview: 1, done: 0 },
+        },
+        {
+          code: "GEN",
+          title: "General",
+          description: null,
+          archived: false,
+          createdAt: expect.any(Number),
+          counts: { needsYou: 0, inReview: 0, done: 0 },
+        },
       ],
     },
   });
@@ -626,6 +699,9 @@ it("reads without writing: a GET creates no project, issue, comment or request r
   await newIssue("ACME", "An issue");
 
   await trackerOn();
+
+  // The first on request bootstraps GEN: let that write happen before the snapshot this test makes.
+  await directory().listProjects({});
 
   const counts = async () => ({
     projects: await inObject("projects", (sql) => count(sql, "project")),

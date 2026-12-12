@@ -1,6 +1,8 @@
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { env } from "cloudflare:workers";
+import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
+import type { IssuesToolInput } from "../src/issues-tool";
 import {
   SELF,
   abortAllDurableObjects,
@@ -211,6 +213,16 @@ const text =
   () =>
     claude(value);
 
+const issuesTool =
+  (input: IssuesToolInput): Reply =>
+  () =>
+    claudeWith({ tool: "issues", input });
+
+const spawnTool =
+  (input: { prompt: string; mode?: string }): Reply =>
+  () =>
+    claudeWith({ tool: "spawn_task", input });
+
 /**
  * Fake Slack and Claude, and every URL either was asked for. The chief's model requests take
  * `answers` in order, and a worker's take `worker`; either falls back to a plain answer.
@@ -323,6 +335,32 @@ async function chief() {
   return { record, id, home: sessionObjectNameOf(id) };
 }
 
+const directory = () => env.PROJECTS.getByName(DIRECTORY);
+
+const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
+
+async function trackerOn() {
+  await directory().setSettings({ enabled: true });
+}
+
+async function newTrackerProject(code: string) {
+  await directory().createProject(Date.now(), {
+    code,
+    title: `${code} work`,
+    requestId: crypto.randomUUID(),
+  });
+}
+
+async function webPrompt(id: string, content: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content, requestId: crypto.randomUUID() }),
+  });
+
+  expect(response.status).toBe(202);
+}
+
 /** The chief's session snapshot, as the web app reads it. */
 async function chiefSnapshot(id: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${id}`, { headers });
@@ -369,6 +407,145 @@ async function chiefAnswered(id: string, home: string, answer: string) {
     )
     .toBe(true);
 }
+
+it("gives a Slack-created chief in its own object the same tracker access as web", async () => {
+  await switchChiefOn();
+  await trackerOn();
+  await newTrackerProject("ACME");
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    agent["redaction"]?.invalidate();
+  });
+
+  const answers: Reply[] = [];
+  const { bodies, replies } = fake(answers);
+  const access = vi.spyOn(Projects.prototype, "issuesAccess");
+  const creates = vi.spyOn(Projects.prototype, "createIssue");
+  const baseline = { access: access.mock.calls.length, creates: creates.mock.calls.length };
+
+  const sequence = (prefix: string) => [
+    issuesTool({ action: "projects" }),
+    issuesTool({
+      action: "create",
+      title: `${prefix} default`,
+      description: `${prefix} ${"x".repeat(190)}${claudeToken}`,
+      requestId: crypto.randomUUID(),
+    }),
+    issuesTool({
+      action: "create",
+      project: "ACME",
+      title: `${prefix} named`,
+      requestId: crypto.randomUUID(),
+    }),
+    issuesTool({ action: "list", project: "GEN", limit: 10 }),
+    text(`${prefix} done`),
+  ];
+
+  answers.push(...sequence("slack"));
+  await dm("900.1", "tracker");
+
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+          state.storage.get<ChiefRecord>(CHIEF_KEY),
+        ),
+      { timeout: 20_000 },
+    )
+    .not.toBeUndefined();
+
+  const { record, id, home } = await chief();
+
+  expect(record.conversation).toBeUndefined();
+
+  await chiefAnswered(id, home, "slack done");
+
+  const slack = {
+    access: access.mock.calls.length - baseline.access,
+    creates: creates.mock.calls.length - baseline.creates,
+  };
+
+  expect(slack).toEqual({ access: 3, creates: 2 });
+  expect(replies().at(-1)?.body.text).toBe("slack done");
+  expect(bodies.join("\n")).toContain("descriptionClipped");
+
+  const gen = (await projectObject("GEN").listIssues({})).issues;
+  const acme = (await projectObject("ACME").listIssues({})).issues;
+
+  expect(gen.map((issue) => issue.title)).toContain("slack default");
+  expect(acme.map((issue) => issue.title)).toEqual(["slack named"]);
+  expect(JSON.stringify(gen)).not.toContain(claudeToken);
+  expect(JSON.stringify(gen)).toContain("[redacted");
+
+  answers.push(...sequence("web"));
+  await webPrompt(id, "tracker");
+  await chiefAnswered(id, home, "web done");
+
+  const web = {
+    access: access.mock.calls.length - baseline.access - slack.access,
+    creates: creates.mock.calls.length - baseline.creates - slack.creates,
+  };
+
+  expect(web).toEqual(slack);
+
+  answers.push(...sequence("slack2"));
+  await dm("901.1", "tracker again");
+  await chiefAnswered(id, home, "slack2 done");
+
+  const slackAgain = {
+    access: access.mock.calls.length - baseline.access - slack.access - web.access,
+    creates: creates.mock.calls.length - baseline.creates - slack.creates - web.creates,
+  };
+
+  expect(slackAgain).toEqual(slack);
+  expect((await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+    expect.arrayContaining(["slack default", "web default", "slack2 default"]),
+  );
+}, 90_000);
+
+it("keeps a worker spawned by the Slack-created chief out of another project", async () => {
+  await switchChiefOn();
+  await trackerOn();
+  await newTrackerProject("ACME");
+
+  const answers: Reply[] = [];
+
+  const worker: Reply[] = [
+    issuesTool({
+      action: "create",
+      project: "ACME",
+      title: "Worker named",
+      requestId: crypto.randomUUID(),
+    }),
+    text("Worker done"),
+  ];
+
+  const { workerBodies } = fake(answers, worker);
+  const creates = vi.spyOn(Projects.prototype, "createIssue");
+
+  answers.push(
+    spawnTool({ prompt: "File it as a worker", mode: "scratch" }),
+    text("Worker started"),
+  );
+  await dm("902.1", "spawn a worker");
+
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+          state.storage.get<ChiefRecord>(CHIEF_KEY),
+        ),
+      { timeout: 20_000 },
+    )
+    .not.toBeUndefined();
+
+  const { id, home } = await chief();
+
+  await chiefAnswered(id, home, "Worker started");
+  await expect.poll(() => workerBodies.join("\n"), { timeout: 20_000 }).toContain("Only the chief");
+
+  expect(creates).not.toHaveBeenCalled();
+  expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+}, 90_000);
 
 /** Run `owner`'s repair pass now, as the deadline a create armed would (`chief.test.ts`). */
 async function repairNow() {

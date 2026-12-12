@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vite-plus/test";
+import { beforeEach, expect, it } from "vite-plus/test";
 import { projectObjectName, type Projects } from "../src/projects";
 
 /**
@@ -23,6 +23,11 @@ const LATER = NOW + 1_000;
 const uuid = () => crypto.randomUUID();
 
 const directory = () => env.PROJECTS.getByName("projects");
+
+beforeEach(async () => {
+  // This file covers the directory's own calls; the default-on routes have their own test file.
+  await directory().setSettings({ enabled: false });
+});
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
@@ -161,6 +166,23 @@ function versionOneSchema(sql: SqlStorage, role: "directory" | "project") {
   )`);
 }
 
+it("does not bootstrap GEN from resolve while the tracker is disabled", async () => {
+  // Run the refusal on the object itself: this runtime also reports an RPC rejection as an
+  // uncaught error, even when the awaiting test catches it.
+  await expect(call("projects", (object) => object.resolve({ code: "GEN" }))).rejects.toThrow(
+    /Project `GEN` was not found/,
+  );
+
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(0);
+  expect(
+    await inObject("projects", (sql) =>
+      sql
+        .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'general_bootstrap'")
+        .toArray(),
+    ),
+  ).toEqual([]);
+});
+
 it("creates an issue, numbering it from the sequence epics share", async () => {
   const first = await projectObject("ACME").createIssue(NOW, {
     title: "The export drops the last row",
@@ -177,6 +199,7 @@ it("creates an issue, numbering it from the sequence epics share", async () => {
     code: "ACME",
     key: "ACME-1",
     epicNumber: null,
+    sessionId: null,
     title: "The export drops the last row",
     description: "Reproduced twice.",
     status: "in review",
@@ -240,7 +263,7 @@ it("creates an issue, numbering it from the sequence epics share", async () => {
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 3, done: 1, epics: 1 },
   });
@@ -628,6 +651,7 @@ it("applies a rename's sync in revision order, so a delayed one cannot undo a ne
     code: "NOVA",
     objectName: "project-ACME",
     codeRevision: 2,
+    archivedAt: null,
   });
 
   expect((await newIssue("ACME", "After both renames", NOW + 5)).issue.key).toBe("NOVA-1");
@@ -999,9 +1023,11 @@ it("refuses an unknown issue number the same way from every method", async () =>
   expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "request"))).toBe(1);
 });
 
-it("refuses a comment on an epic for now, and an item kind it does not know", async () => {
+it("refuses a comment on an epic that does not exist, and an item kind it does not know", async () => {
   const { issue } = await newIssue("ACME", "An issue", NOW);
 
+  // An issue and an epic share one number sequence, so the kind the caller names decides which
+  // item it meant; there is no epic 1 here, and the refusal says so rather than answering an issue.
   await expect(
     call(projectObjectName("ACME"), (object) =>
       object.addComment(NOW, {
@@ -1012,7 +1038,7 @@ it("refuses a comment on an epic for now, and an item kind it does not know", as
         requestId: uuid(),
       }),
     ),
-  ).rejects.toThrow(/Comments on epics arrive in a later step/);
+  ).rejects.toThrow(/Epic `ACME-1` was not found/);
 
   // SAFETY: what the RPC receives is a JSON body, so an item kind the tracker has never had is a
   // value a broken caller can send.
@@ -1032,6 +1058,8 @@ it("refuses a comment on an epic for now, and an item kind it does not know", as
 });
 
 it("creates the general project once and keeps GEN reserved", async () => {
+  await directory().setSettings({ enabled: true });
+
   const requestId = uuid();
 
   const first = await directory().ensureGeneralProject(NOW, {
@@ -1047,6 +1075,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-GEN",
+    counts: { needsYou: 0, inReview: 0, done: 0 },
   });
 
   // A second call — any request id, any time — answers the project that already exists.
@@ -1086,7 +1115,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
   // The general project's own object answers like any other project's.
   await expect(projectObject("GEN").describe()).resolves.toEqual({
     code: "GEN",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
   });
@@ -1185,6 +1214,7 @@ it("renames a project's title, clears its description and refuses a reused reque
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-ACME",
+    counts: { needsYou: 0, inReview: 0, done: 0 },
   });
 
   // A retry answers what the first call wrote, whatever the body now says.
@@ -1249,6 +1279,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 0,
+    archivedAt: null,
   });
 
   const requestId = uuid();
@@ -1268,6 +1299,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     archivedAt: null,
     // The object is named after the code the project had when it was created, for good.
     objectName: "project-ACME",
+    counts: { needsYou: 0, inReview: 1, done: 0 },
   });
 
   // The answer names the revision a sync must carry; the whole rename is one request, so a retry
@@ -1282,11 +1314,13 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ZENO",
     objectName: "project-ACME",
     codeRevision: 1,
+    archivedAt: null,
   });
   await expect(directory().resolve({ code: "ZENO" })).resolves.toEqual({
     code: "ZENO",
     objectName: "project-ACME",
     codeRevision: 1,
+    archivedAt: null,
   });
   await expect(call("projects", (object) => object.resolve({ code: "NOPE" }))).rejects.toThrow(
     /Project `NOPE` was not found/,
@@ -1323,7 +1357,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
 
   await expect(projectObject("ACME").describe()).resolves.toMatchObject({
     code: "ZENO",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 1,
   });
   await expect(projectObject("ACME").describe({ code: "ZENO" })).resolves.toMatchObject({
@@ -1366,6 +1400,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 2,
+    archivedAt: null,
   });
   expect(
     await inObject("projects", (sql) =>
@@ -1566,6 +1601,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 0,
+    archivedAt: null,
   });
 
   await expect(
@@ -1575,6 +1611,8 @@ it("upgrades a version 1 object in place and answers every new method", async ()
   await expect(directory().listProjects({ includeArchived: true })).resolves.toMatchObject({
     projects: [{ code: "ACME" }],
   });
+
+  await directory().setSettings({ enabled: true });
 
   await expect(
     directory().ensureGeneralProject(NOW + 2, { requestId: uuid() }),
@@ -1588,6 +1626,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
       code: "ACME",
       key: "ACME-1",
       epicNumber: null,
+      sessionId: null,
       title: "Already here",
       description: null,
       status: "in review",
@@ -1605,7 +1644,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 1, done: 0, epics: 0 },
   });
@@ -1618,8 +1657,8 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     newComment("ACME", created.issue.number, "A comment", LATER + 1),
   ).resolves.toMatchObject({ comment: { id: 1, body: "A comment" } });
 
-  // Both objects record version 2, the directory has the column the upgrade added, and it is the
-  // only schema difference: nothing version 1 wrote was renamed, repurposed or dropped.
+  // Both objects record version 3, the directory has the columns the upgrades added, and they are
+  // the only schema difference: nothing version 1 wrote was renamed, repurposed or dropped.
   expect(
     await inObject("projects", (sql) => ({
       version: sql
@@ -1638,12 +1677,16 @@ it("upgrades a version 1 object in place and answers every new method", async ()
         .sort(),
     })),
   ).toEqual({
-    version: "2",
-    versions: 1,
+    version: "4",
+    versions: 2,
     columns: [
       "archived_at",
       "code",
       "code_revision",
+      "counts_at",
+      "counts_done",
+      "counts_in_review",
+      "counts_needs_you",
       "created_at",
       "description",
       "object_name",
@@ -1670,5 +1713,5 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     ),
   ).toHaveLength(1);
 
-  await expect(projectObject("ACME").describe()).resolves.toMatchObject({ schemaVersion: 2 });
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({ schemaVersion: 4 });
 });

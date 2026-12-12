@@ -36,6 +36,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Layer from "effect/Layer";
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
@@ -324,6 +325,15 @@ import {
   githubNoreplyIdentity,
 } from "./git-identity";
 import { exceptionDetails, OAUTH_FIELD, redact, redactedJson, redactText } from "./diagnostics";
+import {
+  ISSUES_TOOL_NAME,
+  issueKeyParts,
+  ISSUES_WRITE_ACTIONS,
+  IssuesToolDescription,
+  IssuesToolInput,
+  issuesOtherProjectRefusal,
+} from "./issues-tool";
+import { DIRECTORY, isProjectObjectName, type Projects } from "./projects";
 import {
   Papercuts,
   PapercutRequest,
@@ -646,6 +656,7 @@ function placeholderModel(stored: string | null) {
 /** What started a session's root conversation (Agent.sessionOrigin). */
 type SessionOrigin =
   | { kind: "web" }
+  | { kind: "automation" }
   | { kind: "github"; review: boolean }
   | { kind: "slack"; thread: { channel: string; threadTs: string } }
   /**
@@ -710,6 +721,16 @@ function originMayReadSessions(origin: SessionOrigin | undefined) {
     origin?.kind === "automation" ||
     (origin?.kind === "github" && origin.review === true)
   );
+}
+
+/**
+ * Who may use the issue tracker: a web-app session, an automation run, and the workers of either;
+ * never a GitHub- or Slack-started session, and never an automatic review (which is a GitHub
+ * origin). `originMayReadSessions` is deliberately wider: automatic reviews may read sessions, but
+ * the tracker refuses them entirely.
+ */
+function originMayUseTracker(origin: SessionOrigin | undefined) {
+  return origin?.kind === "web" || origin?.kind === "automation";
 }
 
 /**
@@ -1609,6 +1630,109 @@ const LIVE_VISIBILITY_DEADLINE_MS = 4_000;
  */
 const REMOTE_ORIGIN_HOPS = 4;
 
+/** The most family ids one tracker access call names: the session and its eight nearest ancestors. */
+const ISSUES_FAMILY_MAX = 9;
+
+/** One step of `owner`'s family walk: a recorded parent, a confirmed parentless root, or unknown. */
+type IssuesParentStep =
+  | { readonly kind: "parent"; readonly id: string }
+  | { readonly kind: "root" }
+  | { readonly kind: "unknown" };
+
+/** The session the `issues` tool acts for: its family, gate, and whether it is the chief. */
+type IssuesActor = {
+  readonly id: string;
+  readonly ancestors: string[];
+  readonly canRead: boolean;
+  readonly chief: boolean;
+};
+
+/** The project one `issues` write or spawn link lands in. */
+type IssuesWriteTarget = { readonly code: string; readonly objectName: string };
+
+/** What the `issues` tool answers when the session may not use the tracker at all. */
+const ISSUES_READ_REFUSAL =
+  "This session may not use the issue tracker: only sessions started from the web app or an automation may.";
+
+/** The most of a description one tool list row carries; `get` has the full text. */
+const ISSUES_ANSWER_DESCRIPTION_MAX = 200;
+
+/** A JSON object, as every answer the tracker returns is made of. */
+type TrackerJsonObject = { readonly [key: string]: Schema.Json };
+
+const TrackerJsonRecord = Schema.Record(Schema.String, Schema.Json);
+
+function trackerJsonObject(value: Schema.Json): value is TrackerJsonObject {
+  return !Array.isArray(value) && Schema.is(TrackerJsonRecord)(value);
+}
+
+/**
+ * Mask every string in a tracker answer with the session's current secrets. The tool's HTTP twin
+ * stores text as it was written, and a secret may have been added after that write, so reads are
+ * masked too — not just the inputs a write carries. Keys and numbers are untouched, and this runs
+ * before any list description is clipped, so a cut can never split a secret into a visible prefix.
+ */
+function redactAnswer(value: Schema.Json, secrets: readonly string[]): Schema.Json {
+  if (Schema.is(Schema.String)(value)) return redact(value, secrets);
+
+  if (Array.isArray(value)) return value.map((item) => redactAnswer(item, secrets));
+
+  if (trackerJsonObject(value)) {
+    const masked: { [key: string]: Schema.Json } = {};
+
+    for (const [key, item] of Object.entries(value)) masked[key] = redactAnswer(item, secrets);
+
+    return masked;
+  }
+
+  return value;
+}
+
+/** Keep one list row's description short, after it was masked; point the caller at `get`. */
+function clipTrackerRow(value: Schema.Json): Schema.Json {
+  if (!trackerJsonObject(value)) return value;
+
+  const description = value["description"];
+
+  if (!Schema.is(Schema.String)(description) || description.length <= ISSUES_ANSWER_DESCRIPTION_MAX)
+    return value;
+
+  return {
+    ...value,
+    description: `${description.slice(0, ISSUES_ANSWER_DESCRIPTION_MAX - 1)}…`,
+    descriptionClipped: true,
+  };
+}
+
+/** Mask first, then bound what a `list` or `projects` answer returns; `get` is the full text. */
+function clipTrackerAnswer(action: IssuesToolInput["action"], value: Schema.Json): Schema.Json {
+  if (!trackerJsonObject(value)) return value;
+
+  const field = Match.value(action).pipe(
+    Match.when("list", () => "issues" as const),
+    Match.when("projects", () => "projects" as const),
+    Match.orElse(() => undefined),
+  );
+
+  if (field === undefined) return value;
+
+  const rows = value[field];
+
+  if (!Array.isArray(rows)) return value;
+
+  return { ...value, [field]: rows.map(clipTrackerRow) };
+}
+
+/** What it answers when a read-only session asks it to write. */
+const ISSUES_READ_ONLY_REFUSAL =
+  "This session is read-only: it may read the issue tracker but not write to it.";
+
+/** What it answers while the tracker's switch is off. */
+const ISSUES_OFF = "The issue tracker is off.";
+
+/** What it answers when the tracker cannot be reached, including an older directory object. */
+const ISSUES_UNAVAILABLE = "The issue tracker is unavailable right now.";
+
 /** A failed push is retried from the object's alarm, not in a tight loop. */
 const REMOTE_FACTS_RETRY_MS = 5_000;
 
@@ -2207,6 +2331,26 @@ const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
 
 const runOpenKey = (automationId: string, runKey: string) =>
   `${RUN_OPEN_PREFIX}${automationId}:${runKey}`;
+
+/** A run's open marker: a legacy value is the bare `publicId`; a fall-back adds its take-over. */
+type RunMarker = {
+  publicId: PublicSessionId;
+  takeover?: true;
+  ownedBy?: ConversationId;
+};
+
+/** The marker's two shapes as stored: a legacy string or the take-over object. */
+type StoredRunMarker = string | { publicId: string; takeover?: true; ownedBy?: number };
+
+/** The marker's two shapes at the storage boundary: a legacy string or the take-over object. */
+const RunMarkerValue = Schema.Union([
+  Schema.String,
+  Schema.Struct({
+    publicId: Schema.String,
+    takeover: Schema.optional(Schema.Literal(true)),
+    ownedBy: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  }),
+]);
 
 /**
  * The most of a run's summary or error that is kept, matching what `AutomationRunTask` keeps for a
@@ -2949,6 +3093,29 @@ export class Agent extends DurableObject<Env> {
     active: () => this.claudeTransport === "claude-code",
     fetch: (request) => this.env.CLAUDE_CODE.getByName(CLAUDE_CODE_INSTANCE).fetch(request),
   };
+  /**
+   * The `issues` tool's positive, NON-CHIEF resolution of this object's own session, cached for the
+   * instance. There is no TTL: the adoption record is immutable and `owner`'s answer about its
+   * origin and family is stable. A refusal is never cached, so a late origin record can be seen by
+   * the next tool call.
+   *
+   * A chief answer is never cached. `CHIEF_KEY` can move to a new session, and a cached `chief:
+   * true` would keep cross-project write rights for the session that is no longer the chief. A
+   * cached non-chief answer can only deny cross-project rights if `CHIEF_KEY` later names that
+   * session, never grant them. Nothing on this branch writes an automation origin record yet; that
+   * arrives with the automation-runs pull request.
+   */
+  private issuesActorCache?:
+    | {
+        readonly for: string;
+        readonly actor: {
+          readonly id: string;
+          readonly ancestors: string[];
+          readonly canRead: boolean;
+        };
+      }
+    | undefined;
+
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
@@ -3337,6 +3504,9 @@ export class Agent extends DurableObject<Env> {
         ).pipe(Effect.provide(this.services)),
       ),
     reachesAll: (id) => this.startedFromWeb(id).catch(() => false),
+    // A spawn that names an issue links the new session to it after the child exists; a refusal
+    // or a tracker outage is answered in the tool result and never fails the spawn.
+    issueLink: (input) => this.linkSpawnIssue(input),
     // A session `owner` created itself in an object of its own (a web start): `send` asks this on a
     // miss, so a web-started session here can message one. Only `owner` keeps those records, and a
     // session object answers nothing — there `reachesAll` reads any adopted conversation as
@@ -3618,6 +3788,28 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
 
     await this.ctx.storage.put("migration:session-mcp-tool", true);
+  }
+
+  /**
+   * Add the `issues` tool to the one conversation this object hosts, once, if the spawn's tool list
+   * predates it. Unlike the write tools, a read-only worker gets it too: it may read the tracker,
+   * and the tool refuses its writes.
+   */
+  private async upgradeIssuesTool() {
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return;
+
+    if (await this.ctx.storage.get("migration:session-issues-tool")) return;
+
+    await this.harness.commit(async (tx) => {
+      const agent = await tx.doc(AgentDoc, adopted.conversation);
+
+      for (const names of [agent.tools, agent.modelTools])
+        if (Array.isArray(names) && !names.includes(ISSUES_TOOL_NAME)) names.push(ISSUES_TOOL_NAME);
+    }, BACKGROUND_CONTEXT);
+
+    await this.ctx.storage.put("migration:session-issues-tool", true);
   }
 
   /** Work only the control plane does: creating sessions, automations, the list, settings. */
@@ -11464,7 +11656,12 @@ export class Agent extends DurableObject<Env> {
     // same automation gets (`mcpScope`), read from `owner`'s own document — none listed means no
     // server at all, and a read-only automation lists none (`validate` refuses that combination), so
     // the read-only leg of the local rule cannot differ here. Widen nothing, narrow nothing.
-    if (host !== undefined && host.origin?.kind === "automation")
+    if (
+      host !== undefined &&
+      host.origin?.kind === "automation" &&
+      "automationId" in host.origin &&
+      host.origin.automationId !== undefined
+    )
       scope = await this.automationRunScope(
         host.origin.automationId,
         "root" in host && host.root !== undefined ? host.root : id,
@@ -12502,6 +12699,29 @@ export class Agent extends DurableObject<Env> {
       },
     } satisfies ToolRegistration;
 
+    // The built-in issue tracker, read and written by a session (issues-tool.ts). The actor is
+    // resolved from this object's own records, never from the input; a session that may not read
+    // other sessions, and a read-only session's writes, are refused before any tracker call.
+    const issuesTool = {
+      name: ISSUES_TOOL_NAME,
+      description: IssuesToolDescription,
+      parameters: toolParameters(IssuesToolInput),
+      replay: "unsafe",
+      executionMode: "sequential",
+      execute: async (input: IssuesToolInput, api) => {
+        const parsed = Schema.decodeUnknownSync(IssuesToolInput)(input);
+
+        return {
+          output: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(await this.runIssuesTool(parsed, api.conversationId)),
+            },
+          ],
+        };
+      },
+    } satisfies ToolRegistration;
+
     const tools: ToolRegistration[] = [
       shell,
       shellJobs,
@@ -12518,6 +12738,7 @@ export class Agent extends DurableObject<Env> {
       mcpTool,
       automationTool,
       connectionsTool,
+      issuesTool,
       {
         name: "preview",
         description:
@@ -13276,6 +13497,9 @@ export class Agent extends DurableObject<Env> {
     if (this.role === "session")
       yield* attempt("mcp.session.tools.update", () => this.upgradeMcpTool());
 
+    if (this.role === "session")
+      yield* attempt("issues.session.tools.update", () => this.upgradeIssuesTool());
+
     if (
       !(yield* attempt("automations.migration.read", () =>
         this.migrationDone("migration:automations-tool"),
@@ -13364,6 +13588,33 @@ export class Agent extends DurableObject<Env> {
             } while (cursor);
           }, BACKGROUND_CONTEXT)
           .then(() => this.ctx.storage.put("migration:connections-tool", true)),
+      );
+
+    // The issue tracker tool goes to every conversation, read-only ones included: they may read,
+    // and the tool refuses their writes before it calls anything.
+    if (
+      !(yield* attempt("issues.migration.read", () => this.migrationDone("migration:issues-tool")))
+    )
+      yield* attempt("issues.tools.update", () =>
+        this.harness
+          .commit(async (tx) => {
+            let cursor: Cursor | undefined;
+
+            do {
+              const page = await tx.scanConversations({}, 100, cursor);
+
+              for (const conversation of page.items) {
+                const agent = await tx.doc(AgentDoc, conversation.id);
+
+                for (const names of [agent.tools, agent.modelTools])
+                  if (Array.isArray(names) && !names.includes(issuesTool.name))
+                    names.push(issuesTool.name);
+              }
+
+              cursor = page.next;
+            } while (cursor);
+          }, BACKGROUND_CONTEXT)
+          .then(() => this.ctx.storage.put("migration:issues-tool", true)),
       );
 
     // Sessions saved with an explicit tool list get ask_owner too; only top-level ones use it.
@@ -18358,7 +18609,10 @@ export class Agent extends DurableObject<Env> {
       enabled: async () =>
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
       start: (request) => this.startAutomationRun(request),
-      marker: (automationId, runKey) => this.runMarker(automationId, runKey),
+      marker: (automationId, runKey) =>
+        this.runMarker(automationId, runKey).then((marker) =>
+          marker === undefined || marker === "unreadable" ? undefined : marker.publicId,
+        ),
       abandon: (automationId, runKey) => this.releaseRun(automationId, runKey),
       live: (publicId) => this.objectRunLive(publicId),
     };
@@ -18376,14 +18630,17 @@ export class Agent extends DurableObject<Env> {
     automationId: string,
     runKey: string,
   ): Promise<"released" | "kept" | "unknown" | "open"> {
-    const publicId = await this.runMarker(automationId, runKey);
+    const marker = await this.runMarker(automationId, runKey);
 
-    if (publicId === undefined) {
+    if (marker === "unreadable") return "open";
+
+    if (marker === undefined) {
       await this.abandonRunMarker(automationId, runKey);
 
       return "released";
     }
 
+    const publicId = marker.publicId;
     const state = await this.automationState(automationId);
     const row = state?.runs.find((entry) => entry.key === runKey);
     const requestId = `automation:${automationId}:${runKey}`;
@@ -18392,24 +18649,66 @@ export class Agent extends DurableObject<Env> {
     // discards a copy the abandoned object may have stored and removes its marker. The marker goes
     // whether or not the object can answer: no later path may begin that copy.
     if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
-      // The hosted task owns the run; drop any abandoned object copy best-effort and the marker
-      // unconditionally, so no later path can begin that copy.
-      try {
-        await this.env.AGENT.getByName(sessionObjectName(publicId)).discardStoredBegin(requestId);
-      } catch {
-        // Best-effort only; the marker going is what prevents a begin.
-      }
-
+      // The hosted task owns the run. The marker goes first and never waits on the object: after it
+      // is gone, no begin route remains (the stored begin is reachable only through
+      // `finishStoredBegin`, which no hosted row and no marker can reach). The copy is dropped
+      // best-effort in the background; if the object never answers, the copy stays and is never
+      // begun.
       await this.abandonRunMarker(automationId, runKey);
 
+      this.ctx.waitUntil(
+        this.env.AGENT.getByName(sessionObjectName(publicId))
+          .discardStoredBegin(requestId)
+          .catch(() => {}),
+      );
+
       return "kept";
+    }
+
+    // A take-over marker reads by the row that exists, never by the flag alone. A hosted row was
+    // handled above; a bare row is left open before the bound and may begin its stored copy at the
+    // bound; a gone row never begins without `ownedBy`, and with `ownedBy` never begins when that
+    // conversation still exists.
+    if (row === undefined && marker.takeover === true) {
+      if (marker.ownedBy === undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "released";
+      }
+
+      const exists = await this.hostedConversationExists(marker.ownedBy);
+
+      if (exists === true) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "kept";
+      }
+
+      if (exists === undefined) return "open";
+    }
+
+    if (row !== undefined && row.publicId === undefined && marker.takeover === true) {
+      if (marker.ownedBy !== undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "kept";
+      }
+
+      const age = await this.runOriginAge(publicId);
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
     }
 
     // A row that is not running cannot be begun: this path never begins a stored copy for a run
     // nothing can list, and never releases one. A row that does not yet name this session is the
     // normal repair's to record first: the mutating begun check must not submit a body before the
-    // row names the session it would settle.
-    if (row?.status !== "running" || row.publicId !== publicId) return "open";
+    // row names the session it would settle. The one exception is the aged bare take-over, which is
+    // not hosted and begins its stored copy.
+    if (
+      row?.status !== "running" ||
+      (row.publicId !== publicId && !(row.publicId === undefined && marker.takeover === true))
+    )
+      return "open";
 
     const answer = await this.runCreationAnswer(publicId, requestId);
 
@@ -18486,14 +18785,155 @@ export class Agent extends DurableObject<Env> {
    * the session its creation was making. One delete of a key that is usually already gone.
    */
   private async abandonRunMarker(automationId: string, runKey: string) {
+    const marker = await this.runMarker(automationId, runKey);
+
+    // An unreadable value is never deleted; an absent one is already gone.
+    if (marker === "unreadable" || marker === undefined) return;
+
     await this.ctx.storage.delete(runOpenKey(automationId, runKey));
   }
 
   /** The public id a run's open marker names, or undefined when its creation minted none yet. */
-  private async runMarker(automationId: string, runKey: string) {
-    const marker = await this.ctx.storage.get<string>(runOpenKey(automationId, runKey));
+  /**
+   * The value of a run's open marker, decoded once for every reader: a legacy string is a run with no
+   * take-over, an object carries the take-over flag and the hosted conversation. An unreadable value
+   * is logged once and left exactly as it is; it is never begun and never deleted.
+   */
+  private decodeRunMarker(
+    value: StoredRunMarker | undefined,
+  ): RunMarker | "unreadable" | undefined {
+    if (value === undefined) return undefined;
 
-    return marker === undefined ? undefined : parsePublicId(marker);
+    const decoded = Schema.decodeUnknownOption(RunMarkerValue)(value);
+
+    if (Option.isNone(decoded)) return "unreadable";
+
+    // SAFETY: the schema above decoded exactly this union.
+    const raw = decoded.value as StoredRunMarker;
+    const legacy = Schema.is(Schema.String)(raw);
+    const publicId = parsePublicId(legacy ? raw : raw.publicId);
+
+    if (publicId === undefined) return "unreadable";
+
+    if (legacy) return { publicId };
+
+    return {
+      publicId,
+      ...(raw.takeover === true && { takeover: true as const }),
+      // SAFETY: the schema checked `ownedBy` as a non-negative safe integer.
+      ...(raw.ownedBy !== undefined && { ownedBy: raw.ownedBy as ConversationId }),
+    };
+  }
+
+  private async runMarker(
+    automationId: string,
+    runKey: string,
+  ): Promise<RunMarker | "unreadable" | undefined> {
+    const key = runOpenKey(automationId, runKey);
+    const marker = this.decodeRunMarker(await this.ctx.storage.get<StoredRunMarker>(key));
+
+    if (marker === "unreadable") this.warnUnreadableMarker(automationId, runKey);
+
+    return marker;
+  }
+
+  private warnUnreadableMarker(automationId: string, runKey: string) {
+    const key = runOpenKey(automationId, runKey);
+
+    if (this.unreadableWebClaims.has(key)) return;
+
+    this.unreadableWebClaims.add(key);
+    console.warn("automation_run_marker_unreadable", {
+      event: "automation_run_marker_unreadable",
+      automationId,
+      runKey,
+    });
+  }
+
+  private async runOriginAge(publicId: PublicSessionId): Promise<number | undefined> {
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+
+    return origin === undefined ? undefined : Date.now() - origin.at;
+  }
+
+  /** (a) Mark a bare run's marker as taken over before the hosted commit. */
+  private async markRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
+    return await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.ownedBy !== undefined
+      )
+        return false;
+
+      await tx.put(key, { publicId, takeover: true } satisfies RunMarker);
+
+      return true;
+    });
+  }
+
+  /** (b2) Add the hosted conversation to a marker that is already taken over. */
+  private async addRunOwner(
+    automationId: string,
+    runKey: string,
+    publicId: PublicSessionId,
+    ownedBy: ConversationId,
+  ) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.takeover !== true
+      )
+        return;
+
+      await tx.put(key, { publicId, takeover: true, ownedBy } satisfies RunMarker);
+    });
+  }
+
+  /** The take-over lost to a record: make the marker bare again for the recorded recovery. */
+  private async clearRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.takeover !== true ||
+        seen.ownedBy !== undefined
+      )
+        return;
+
+      await tx.put(key, { publicId } satisfies RunMarker);
+    });
+  }
+
+  /** Delete a readable marker; an unreadable value is never deleted. */
+  private async deleteRunMarker(automationId: string, runKey: string) {
+    const marker = await this.runMarker(automationId, runKey);
+
+    if (marker === "unreadable" || marker === undefined) return;
+
+    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+  }
+
+  /** Whether a hosted run's conversation still exists in `owner`'s storage. */
+  private async hostedConversationExists(id: ConversationId): Promise<boolean | undefined> {
+    try {
+      return (await this.harness.conversation(id, BACKGROUND_CONTEXT)) !== undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -18588,6 +19028,36 @@ export class Agent extends DurableObject<Env> {
     if (run.conversationId !== undefined || run.taskId !== undefined)
       return { error: "This run is hosted here" };
 
+    const marker = await this.runMarker(automationId, runKey);
+
+    // An unreadable value is never begun and never deleted: the sender is not answered as a run,
+    // and the repair leaves the marker exactly as it is.
+    if (marker === "unreadable")
+      return run.trigger === "webhook"
+        ? { pending: true }
+        : { error: "This run's marker cannot be read" };
+
+    // A take-over marker on a bare claim means the fall-back's hosted commit did not land. It is
+    // never begun before the release bound: the sender is told to retry (and gets the same answer),
+    // and the repair leaves the marker open until 150 s. At the bound it is not hosted, so the stored
+    // copy is begun exactly as today. An `ownedBy` marker on a bare row is inconsistent and never
+    // begins.
+    if (run.publicId === undefined && marker?.takeover === true) {
+      if (marker.ownedBy !== undefined)
+        return run.trigger === "webhook" ? { pending: true } : { error: "This run was taken over" };
+
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(
+        sessionOriginKey(marker.publicId),
+      );
+
+      const age = origin === undefined ? undefined : Date.now() - origin.at;
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS)
+        return run.trigger === "webhook"
+          ? { pending: true }
+          : { error: "This run is still being taken over" };
+    }
+
     // Armed before the put: after it the session exists, and a crash before anything else runs no
     // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
     // is the one that finishes it (they share the `create-open:` prefix on purpose).
@@ -18606,11 +19076,13 @@ export class Agent extends DurableObject<Env> {
       run.publicId !== undefined
         ? parsePublicId(run.publicId)
         : await this.ctx.storage.transaction(async (tx) => {
-            const seen = await tx.get<string>(markerKey);
+            const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(markerKey));
 
-            // A marker this build did not write is answered, not replaced: the id it names is the
-            // run's, whatever shape check it fails.
-            if (seen !== undefined) return parsePublicId(seen);
+            // Every shape reader goes through the decoder. An unreadable marker is never replaced,
+            // begun or deleted; the caller already refused it before this transaction.
+            if (seen === "unreadable") return undefined;
+
+            if (seen !== undefined) return seen.publicId;
 
             const id = mintObjectSessionId();
 
@@ -18697,7 +19169,7 @@ export class Agent extends DurableObject<Env> {
 
       if ("begun" in answer) {
         await this.publishRemote(publicId);
-        await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+        await this.abandonRunMarker(automationId, runKey);
 
         return { publicId };
       }
@@ -18726,92 +19198,170 @@ export class Agent extends DurableObject<Env> {
     > => {
       if (plan.repair === true || plan.payload === undefined) return undefined;
 
-      const hosted = await this.harness.commit(async (tx) => {
-        const index = await tx.doc(AutomationIndex);
+      const before = await this.runMarker(automationId, runKey);
 
-        if (!Object.hasOwn(index.automations, automationId)) return undefined;
-        const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-        const row = state?.runs.find((entry) => entry.key === runKey);
+      // An unreadable value is never touched, hosted or begun. A marker already owned by a hosted
+      // conversation, or naming another run, is not this bare claim's to take over.
+      if (
+        before === "unreadable" ||
+        (before !== undefined && (before.ownedBy !== undefined || before.publicId !== publicId))
+      )
+        return undefined;
 
-        if (
-          !state ||
-          !row ||
-          row.status !== "running" ||
-          row.publicId !== undefined ||
-          row.conversationId !== undefined ||
-          row.taskId !== undefined
-        )
+      // (a) The marker is taken over BEFORE the hosted commit: a crash from here leaves a bare row
+      // and a flagged marker, never a hosted row whose marker was never written. If the marker is
+      // already gone, the hosted commit may still be safe (there is nothing left to begin) and no
+      // take-over write is made.
+      try {
+        if (before !== undefined && !(await this.markRunTakeover(automationId, runKey, publicId)))
           return undefined;
+      } catch {
+        return undefined;
+      }
 
-        const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, conversation.id, agent);
+      // (b) The hosted row, task, conversation and request are one `owner` commit; the row's ids
+      // and the request's `conversationId` are what later readers use as the hosted evidence.
+      let hosted: { conversationId: ConversationId } | undefined;
 
-        if (automation.readOnly)
-          (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+      try {
+        hosted = await this.harness.commit(async (tx) => {
+          const index = await tx.doc(AutomationIndex);
 
-        if (automation.workspace)
-          (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
-            automation.workspace,
-            String(conversation.id),
-            { readOnly: automation.readOnly },
+          if (!Object.hasOwn(index.automations, automationId)) return undefined;
+          const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+          const row = state?.runs.find((entry) => entry.key === runKey);
+
+          if (
+            !state ||
+            !row ||
+            row.status !== "running" ||
+            row.publicId !== undefined ||
+            row.conversationId !== undefined ||
+            row.taskId !== undefined
+          )
+            return undefined;
+
+          const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          await configure(tx, conversation.id, agent);
+
+          if (automation.readOnly)
+            (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+
+          if (automation.workspace)
+            (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+              automation.workspace,
+              String(conversation.id),
+              { readOnly: automation.readOnly },
+            );
+
+          (await tx.doc(AutomationRunDoc, conversation.id)).run = {
+            automationId,
+            name: automation.name,
+            trigger,
+            mcpServers: [...automation.mcpServers],
+          };
+
+          const taskId = await tx.createTask(
+            AutomationRunTask,
+            {
+              automationId,
+              key: runKey,
+              content: runPrompt(automation, trigger, row.at, plan.payload),
+            },
+            {
+              conversationId: conversation.id,
+              ownership: { kind: "conversation" },
+              background: true,
+            },
           );
 
-        (await tx.doc(AutomationRunDoc, conversation.id)).run = {
-          automationId,
-          name: automation.name,
-          trigger,
-          mcpServers: [...automation.mcpServers],
-        };
+          row.conversationId = conversation.id;
+          row.taskId = taskId;
 
-        const taskId = await tx.createTask(
-          AutomationRunTask,
-          {
-            automationId,
-            key: runKey,
-            content: runPrompt(automation, trigger, row.at, plan.payload),
-          },
-          {
-            conversationId: conversation.id,
-            ownership: { kind: "conversation" },
-            background: true,
-          },
-        );
+          const request = Object.hasOwn(state.requests, runKey)
+            ? state.requests[runKey]
+            : undefined;
 
-        row.conversationId = conversation.id;
-        row.taskId = taskId;
+          if (request !== undefined) {
+            delete request.publicId;
+            request.conversationId = conversation.id;
+          } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
 
-        const request = Object.hasOwn(state.requests, runKey) ? state.requests[runKey] : undefined;
-
-        if (request !== undefined) {
-          delete request.publicId;
-          request.conversationId = conversation.id;
-        } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
-
-        return { conversationId: conversation.id };
-      }, BACKGROUND_CONTEXT);
+          return { conversationId: conversation.id };
+        }, BACKGROUND_CONTEXT);
+      } catch {
+        // The commit may have landed before its answer was lost; the row read below decides.
+        hosted = undefined;
+      }
 
       if (hosted === undefined) {
-        // Lost the bare-row race: answer the session the winner recorded, if it recorded one.
+        // Lost the bare-row race. A hosted row is another fall-back's, and is safe to answer. A
+        // recorded public id is answered only when the object confirms `begun`; a row with an id
+        // but neither is not a run. A bare row keeps the take-over marker for the repair's age
+        // bound; a gone row deletes it and never begins the copy.
         const after = (await this.automationState(automationId))?.runs.find(
           (entry) => entry.key === runKey,
         );
 
-        if (after?.publicId !== undefined) return { publicId: after.publicId };
+        if (after?.conversationId !== undefined) {
+          await this.abandonRunMarker(automationId, runKey);
+          this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
 
-        if (after?.conversationId !== undefined) return { conversationId: after.conversationId };
+          return { conversationId: after.conversationId };
+        }
+
+        if (after?.publicId !== undefined) {
+          const afterId = parsePublicId(after.publicId);
+
+          if (afterId !== undefined) {
+            await this.clearRunTakeover(automationId, runKey, afterId);
+
+            const answer = await this.runCreationAnswer(afterId, requestId);
+
+            if ("begun" in answer) {
+              await this.publishRemote(afterId);
+              await this.abandonRunMarker(automationId, runKey);
+
+              return { publicId: after.publicId };
+            }
+          }
+
+          return undefined;
+        }
+
+        if (after === undefined) await this.abandonRunMarker(automationId, runKey);
 
         return undefined;
       }
 
-      // The hosted task owns the body now. Drop the abandoned object creation's marker and copy
-      // best-effort; deleting the marker is what makes "never begin it" true.
-      try {
-        await stub.discardStoredBegin(requestId);
-      } catch {
-        // Best-effort only.
+      // (b2) The conversation exists in `owner`'s storage; the marker records that fact for the
+      // row-gone reader. A failed write is harmless: the row's ids remain the primary evidence, and
+      // its repair deletes the marker.
+      if (before !== undefined) {
+        try {
+          await this.addRunOwner(automationId, runKey, publicId, hosted.conversationId);
+        } catch {
+          console.warn("automation_run_marker_owner_failed", {
+            event: "automation_run_marker_owner_failed",
+            automationId,
+            runKey,
+          });
+        }
       }
 
-      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      // (c) The marker goes before any object call; an unreadable marker is never deleted.
+      try {
+        await this.abandonRunMarker(automationId, runKey);
+      } catch {
+        console.warn("automation_run_marker_delete_failed", {
+          event: "automation_run_marker_delete_failed",
+          automationId,
+          runKey,
+        });
+      }
+
+      // (d) Answer 202, then (e) drop the copy without ever awaiting the object.
+      this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
 
       return hosted;
     };
@@ -19001,10 +19551,26 @@ export class Agent extends DurableObject<Env> {
     }
 
     if (!recorded) {
+      // A fall-back won this run's bare-row race while this creation was adopting: the row now
+      // names a hosted conversation and the hosted task already has the body. Answer that run as
+      // main answers a running duplicate, without another object call. The marker was deleted with
+      // the hosted row; a stored copy is discarded best-effort and is never begun.
+      const row = (await this.automationState(automationId))?.runs.find(
+        (entry) => entry.key === runKey,
+      );
+
+      if (row?.conversationId !== undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        if (stored) this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
+
+        return { conversationId: row.conversationId };
+      }
+
       // The row is gone or already settled: nothing will list this session, so nothing may begin or
       // publish it. A stored copy is never silently dropped: it stays with its marker, which the
       // repair leaves; an older object's marker goes as before.
-      if (!stored) await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      if (!stored) await this.abandonRunMarker(automationId, runKey);
 
       return { error: "The automation no longer records this run" };
     }
@@ -19022,7 +19588,7 @@ export class Agent extends DurableObject<Env> {
         return { error: "A webhook run's creation cannot be finished without its body" };
 
       await this.publishRemote(publicId);
-      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      await this.abandonRunMarker(automationId, runKey);
 
       return { publicId };
     }
@@ -19035,7 +19601,7 @@ export class Agent extends DurableObject<Env> {
 
         if (!("error" in begun)) {
           await this.publishRemote(publicId);
-          await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+          await this.abandonRunMarker(automationId, runKey);
 
           return { publicId };
         }
@@ -19092,7 +19658,7 @@ export class Agent extends DurableObject<Env> {
     // repair pass, which publishes again rather than starting a second session.
     await this.publishRemote(publicId);
 
-    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+    await this.abandonRunMarker(automationId, runKey);
 
     return { publicId };
   }
@@ -19135,7 +19701,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async repairAutomationRunPage(): Promise<WebRepairPass> {
-    const open = await this.ctx.storage.list<string>({
+    const open = await this.ctx.storage.list<StoredRunMarker>({
       prefix: RUN_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
       ...(this.runRepairAfter !== undefined && { startAfter: this.runRepairAfter }),
@@ -19143,13 +19709,94 @@ export class Agent extends DurableObject<Env> {
 
     const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
 
-    for (const [marker, publicId] of open) {
+    for (const [marker, value] of open) {
       const run = openedRun(marker);
 
       // Not a key this build writes: left exactly as it is, and counted for nobody.
       if (run === undefined) continue;
 
+      const decoded = this.decodeRunMarker(value);
+
+      // An unreadable value is logged once, left exactly as it is, never begun and never deleted.
+      // It is not counted open: the alarm must not spin on a value no pass can settle.
+      if (decoded === "unreadable") {
+        this.warnUnreadableMarker(run.automationId, run.runKey);
+
+        continue;
+      }
+
+      if (decoded === undefined) continue;
+
       try {
+        const read = await this.automationStateForRepair(run.automationId);
+
+        // A failed read is not a deleted automation: leave the marker for a later pass.
+        if (read.fault) {
+          this.runCycleOpen += 1;
+
+          continue;
+        }
+
+        const row = read.state?.runs.find((entry) => entry.key === run.runKey);
+
+        // A hosted row owns the body: the hosted task runs it once. The marker goes before any
+        // object call, and the copy is discarded without being awaited.
+        if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+          await this.abandonRunMarker(run.automationId, run.runKey);
+
+          this.ctx.waitUntil(
+            this.env.AGENT.getByName(sessionObjectName(decoded.publicId))
+              .discardStoredBegin(`automation:${run.automationId}:${run.runKey}`)
+              .catch(() => {}),
+          );
+
+          continue;
+        }
+
+        // A take-over on a bare claim is not hosted: before the release bound it is left open (no
+        // begin), and at the bound the stored copy is begun as today. An `ownedBy` on a bare row is
+        // inconsistent and never begins.
+        if (row !== undefined && row.publicId === undefined && decoded.takeover === true) {
+          if (decoded.ownedBy !== undefined) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            continue;
+          }
+
+          const age = await this.runOriginAge(decoded.publicId);
+
+          if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) {
+            this.runCycleOpen += 1;
+
+            continue;
+          }
+        }
+
+        // A row that is gone is the release branch's to decide: `ownedBy` proves a hosted
+        // conversation exists (never begin), its absence falls through to the stored copy, and a
+        // flag without `ownedBy` never begins.
+        if (row === undefined && decoded.takeover === true) {
+          if (decoded.ownedBy === undefined) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            continue;
+          }
+
+          const exists = await this.hostedConversationExists(decoded.ownedBy);
+
+          if (exists === true) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            continue;
+          }
+
+          if (exists === undefined) {
+            this.runCycleOpen += 1;
+
+            continue;
+          }
+        }
+
         const answered = await this.startAutomationRun({
           automationId: run.automationId,
           runKey: run.runKey,
@@ -19164,7 +19811,7 @@ export class Agent extends DurableObject<Env> {
 
         if (
           "error" in answered &&
-          (await this.abandonAutomationRun(run, publicId, answered.error)) === "open"
+          (await this.abandonAutomationRun(run, decoded, answered.error)) === "open"
         )
           this.runCycleOpen += 1;
       } catch (error) {
@@ -19250,13 +19897,11 @@ export class Agent extends DurableObject<Env> {
 
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
-    publicId: string,
+    marker: RunMarker,
     error: string,
   ): Promise<"settled" | "open" | "left"> {
-    const answered = parsePublicId(publicId);
-
-    if (answered === undefined) return "left";
-
+    const answered = marker.publicId;
+    const publicId = answered;
     const requestId = `automation:${run.automationId}:${run.runKey}`;
     const read = await this.automationStateForRepair(run.automationId);
 
@@ -19267,21 +19912,19 @@ export class Agent extends DurableObject<Env> {
     const state = read.state;
     const row = state?.runs.find((entry) => entry.key === run.runKey);
 
-    // A fall-back hosted this run in `owner`: discard any copy its abandoned object creation stored,
-    // and never begin it. The marker goes whether or not that discard answers, so even a deleted
-    // automation cannot let a later repair begin the copy. Its `home:` and `session-origin:` stay as
-    // they are, and the never-published object session is not listed.
+    // A fall-back hosted this run in `owner`. The marker goes first and never waits on the object:
+    // after it is gone, no begin route remains (the stored begin is reachable only through
+    // `finishStoredBegin`, which no hosted row and no marker can reach). The copy is dropped
+    // best-effort in the background; if the object never answers, the copy stays and is never begun.
+    // The `home:`/`session-origin:` stay, and the never-published object session is not listed.
     if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
-      // Best-effort: the hosted task already carries the body, and deleting the marker first is what
-      // makes "never begin it" true even if the object is unreachable or its automation is deleted
-      // before a later repair looks. An orphan copy may remain, but it can never be begun.
-      try {
-        await this.env.AGENT.getByName(sessionObjectName(answered)).discardStoredBegin(requestId);
-      } catch {
-        // The marker still goes: no copy is ever begun for a hosted row.
-      }
+      await this.abandonRunMarker(run.automationId, run.runKey);
 
-      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+      this.ctx.waitUntil(
+        this.env.AGENT.getByName(sessionObjectName(answered))
+          .discardStoredBegin(requestId)
+          .catch(() => {}),
+      );
 
       return "settled";
     }
@@ -19293,6 +19936,27 @@ export class Agent extends DurableObject<Env> {
     // creating path can still store its copy (its hand-off deadline is the window), and releasing the
     // marker first would orphan it.
     if (row === undefined) {
+      // A take-over marker whose row is gone: `ownedBy` naming a conversation that still exists is
+      // proof the hosted task exists, so the copy is never begun. Its absence falls through to the
+      // stored copy; the flag without `ownedBy` never begins (the hosted commit never ran).
+      if (marker.takeover === true) {
+        if (marker.ownedBy !== undefined) {
+          const exists = await this.hostedConversationExists(marker.ownedBy);
+
+          if (exists === true) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            return "settled";
+          }
+
+          if (exists === undefined) return "open";
+        } else {
+          await this.abandonRunMarker(run.automationId, run.runKey);
+
+          return "settled";
+        }
+      }
+
       const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
 
       // No origin: this build's mint writes it with the marker in one transaction, so a marker without
@@ -19319,7 +19983,7 @@ export class Agent extends DurableObject<Env> {
 
       if ("begun" in answer) {
         await this.publishRemote(answered);
-        await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+        await this.abandonRunMarker(run.automationId, run.runKey);
 
         return "settled";
       }
@@ -19327,7 +19991,7 @@ export class Agent extends DurableObject<Env> {
       // The object explicitly says there is nothing stored and nothing submitted, and there is no
       // row left to run it: release the marker rather than leave one list entry and one call per
       // pass for ever. An unknown above still leaves it.
-      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+      await this.abandonRunMarker(run.automationId, run.runKey);
 
       return "settled";
     }
@@ -19340,7 +20004,7 @@ export class Agent extends DurableObject<Env> {
 
       if (!("unknown" in begun) && begun.begun) {
         await this.publishRemote(answered);
-        await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+        await this.abandonRunMarker(run.automationId, run.runKey);
 
         return "settled";
       }
@@ -19348,10 +20012,27 @@ export class Agent extends DurableObject<Env> {
       return "left";
     }
 
+    // A take-over on a bare claim is not hosted. Before the release bound it stays open with no
+    // begin; at the bound the stored copy is begun as today. An `ownedBy` on a bare row is
+    // inconsistent and never begins.
+    if (marker.takeover === true && row.publicId === undefined) {
+      if (marker.ownedBy !== undefined) {
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
+
+      const age = await this.runOriginAge(answered);
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+    }
+
     // A running row that does not yet name this session is the normal repair's to record first: the
     // mutating begun check must not submit a body before the row names the session it would settle.
-    // Counted open, so the next pass runs the record-first path.
-    if (row.publicId !== publicId) return "open";
+    // Counted open, so the next pass runs the record-first path. The one exception is the aged bare
+    // take-over above, which is not hosted and begins its stored copy.
+    if (row.publicId !== publicId && !(marker.takeover === true && row.publicId === undefined))
+      return "open";
 
     const answer = await this.runCreationAnswer(answered, requestId);
 
@@ -19360,7 +20041,7 @@ export class Agent extends DurableObject<Env> {
 
     if ("begun" in answer) {
       await this.publishRemote(answered);
-      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+      await this.abandonRunMarker(run.automationId, run.runKey);
 
       return "settled";
     }
@@ -19385,7 +20066,7 @@ export class Agent extends DurableObject<Env> {
         );
     }
 
-    await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+    await this.abandonRunMarker(run.automationId, run.runKey);
 
     return "settled";
   }
@@ -22040,12 +22721,818 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * Whether `owner`'s own `CHIEF_KEY` names `caller` as the chief of staff. This is the only chief
+   * answer the tracker uses: never tool input and never a session object's local `meta.chief`.
+   * It is one local storage read, folded into `issuesOrigin`'s existing answer; a session object
+   * caches only a non-chief actor, so a chief is re-asked on every call and a new chief cannot
+   * inherit cached cross-project rights from the session it replaced.
+   */
+  private async chiefFor(caller: string): Promise<boolean> {
+    const record = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY).catch(() => undefined);
+
+    return isChiefSession(record, caller);
+  }
+
+  /**
+   * `owner`'s answer about one session in its own object, for the `issues` tool: whether that
+   * session may use the tracker at all (only a root started from the web app; automatic reviews are
+   * refused like GitHub- and Slack-started sessions), whether it is the chief of staff, and the
+   * family chain up from it — its own public id first, then each `child-parent:` ancestor, bounded.
+   *
+   * The caller is claimed by the session object: Durable Object RPC names no caller, so this trusts
+   * the id exactly as it trusts any push, and what it can choose is bounded by the directory's own
+   * resolution. `chief` is `owner`'s own record (`CHIEF_KEY`), read once here; it is not a local
+   * flag and cannot be selected by tool input. It is a read: nothing here is written.
+   */
+  async issuesOrigin(
+    caller: string,
+  ): Promise<{ canRead: boolean; ancestors: string[]; chief: boolean }> {
+    this.ownerOnly();
+
+    const id = parsePublicId(caller);
+
+    if (id === undefined) return { canRead: false, ancestors: [], chief: false };
+
+    const ancestors: string[] = [id];
+    let current: string = id;
+
+    let reachedRoot = false;
+
+    for (let hop = 0; hop < ISSUES_FAMILY_MAX - 1; hop++) {
+      let step: IssuesParentStep;
+
+      try {
+        step = await this.issuesParent(current);
+      } catch {
+        step = { kind: "unknown" };
+      }
+
+      if (step.kind === "unknown") break;
+
+      if (step.kind === "root") {
+        reachedRoot = true;
+        break;
+      }
+
+      const parent = parsePublicId(step.id);
+
+      if (parent === undefined || ancestors.includes(parent)) break;
+
+      ancestors.push(parent);
+      current = parent;
+    }
+
+    // A bounded walk that did not reach a parentless id cannot name a trustworthy root: refuse,
+    // even if the last id happens to have an otherwise usable record.
+    if (!reachedRoot) return { canRead: false, ancestors, chief: false };
+
+    // The root's origin, from `owner`'s own records. Automatic reviews are refused entirely (reads
+    // included), just like GitHub- and Slack-started sessions; web sessions and automation runs are
+    // allowed. `sessionOrigin` rejects when either thread document cannot be read, and that failure
+    // is a refusal here; its web default is trusted only after both reads completed with no thread
+    // record for the root.
+    const origin = (await this.hostedFrom(id).catch(() => undefined))?.origin;
+    let canRead = originMayUseTracker(origin);
+
+    // An automation object's own record is not an origin `hostedFrom` walks to (the other security
+    // readers keep refusing it), so the tracker reads the root's raw record here: the run and its
+    // workers keep the tracker, while `originMayReadSessions` still refuses them other sessions.
+    // Nothing on this branch writes such a record yet; the automation-runs pull request will.
+    if (!canRead) {
+      const root = ancestors.at(-1);
+      const recorded = root === undefined ? undefined : await this.ownedOrigin(root);
+
+      canRead = recorded?.kind === "automation";
+    }
+
+    return { canRead, ancestors, chief: await this.chiefFor(id) };
+  }
+
+  /**
+   * One hop up a session's family for {@link issuesOrigin}: `owner`'s own `child-parent:` record,
+   * or — for a session that lives in an object of its own — that object's adoption record, asked
+   * only from the home `owner` wrote for the id. The second hop costs one RPC and is what a remote
+   * worker or its child has instead of an owner-side edge (a session object records its own
+   * parent in its own storage; `owner` records only the home it minted).
+   */
+  private async issuesParent(current: string): Promise<IssuesParentStep> {
+    const local = await this.ctx.storage.get<string>(remoteParentKey(current));
+
+    if (local === undefined) {
+      const remote = await this.remoteParentOfHomed(current);
+
+      if (remote.kind === "parent") return this.parentStep(remote.id);
+
+      if (remote.kind === "unknown") {
+        // A session `owner` hosts has no home and no `child-parent:`. It is a root when it names a
+        // conversation here, or when `hostedFrom` can place its origin; an unresolvable id stays
+        // unknown, never a root.
+        const conversation = await this.conversationOf(current).catch(() => undefined);
+
+        if (conversation !== undefined) return { kind: "root" };
+
+        const placed = await this.hostedFrom(current).catch(() => undefined);
+
+        if (placed?.origin !== undefined) return { kind: "root" };
+      }
+
+      return remote;
+    }
+
+    return this.parentStep(local);
+  }
+
+  /** A recorded parent address as a family step: public id, aliased conversation, or unknown. */
+  private async parentStep(recorded: string): Promise<IssuesParentStep> {
+    // A spawn records the address it was given: a public id for a parent in an object of its own,
+    // and the parent conversation's canonical id for one this object hosts. The public id is the
+    // name the tracker's project links, so a conversation id is mapped through owner's own alias.
+    const parent = parsePublicId(recorded);
+
+    if (parent !== undefined) return { kind: "parent", id: parent };
+
+    const conversation = Number(recorded);
+
+    if (!Number.isSafeInteger(conversation) || conversation <= 0) return { kind: "unknown" };
+
+    // SAFETY: the record was checked to be a positive safe integer immediately above, and a
+    // conversation id is exactly that number branded (pi-durable).
+    const aliased = await this.sessionAlias(conversation as ConversationId).catch(() => undefined);
+
+    return aliased === undefined ? { kind: "unknown" } : { kind: "parent", id: aliased };
+  }
+
+  /**
+   * The parent record a session object holds for the session it adopted, asked through its home.
+   * No home is an id owner cannot place; a home whose object answers no parent is a confirmed root;
+   * a failed or unreadable RPC is `unknown`, never a parentless root.
+   */
+  private async remoteParentOfHomed(current: string): Promise<IssuesParentStep> {
+    const home = await this.ctx.storage.get<string>(homeKey(current));
+
+    if (home === undefined) return { kind: "unknown" };
+
+    try {
+      const id = await this.env.AGENT.getByName(home).adoptedParent(current);
+
+      return id === undefined ? { kind: "root" } : { kind: "parent", id };
+    } catch {
+      return { kind: "unknown" };
+    }
+  }
+
+  /**
+   * The parent a session object's own adoption record names, for `owner`'s family walk. Answers
+   * only about the session this object hosts; any other id gets nothing.
+   */
+  async adoptedParent(publicId: string) {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.publicId !== publicId) return undefined;
+
+    return adopted.parentPublicId;
+  }
+
+  /**
+   * The session the `issues` tool acts for, and the family it may resolve a project through. The id
+   * is never tool input: in a session object it is the object's own adoption record (and `owner`'s
+   * answer about its family, one RPC per object instance), and in `owner` it is this conversation
+   * mapped through its own aliases and family records.
+   *
+   * `undefined` (or `canRead: false`) is the tool's refusal, made before any tracker call.
+   */
+  private async issuesActor(conversationId: ConversationId): Promise<IssuesActor | undefined> {
+    if (this.role === "session") {
+      if (this.adopted === undefined) return undefined;
+
+      // The id is the object's own stored identity, never tool input. `callerName()` is the same
+      // adoption record the rest of the object uses and is what `owner`'s record is compared with.
+      const own = this.callerName();
+      const cached = this.issuesActorCache;
+
+      // Only a positive, non-chief answer is cached, for the object's life (there is no expiry).
+      // A refusal is re-asked on the next call; a chief answer is always re-asked so `CHIEF_KEY`
+      // moving to a new chief can never leave cross-project rights with the old one.
+      if (cached !== undefined && cached.for === own && cached.actor.canRead)
+        // The cache holds only canRead/id/ancestors. A cached actor is necessarily non-chief (a
+        // chief answer is never stored), so its chief bit is false. The product has no path that
+        // promotes an existing session: a new chief is a new object, so this cannot hide a chief.
+        return { ...cached.actor, chief: false };
+
+      const origin = await this.env.AGENT.getByName("owner")
+        .issuesOrigin(this.callerName())
+        .catch(() => undefined);
+
+      if (origin === undefined) return undefined;
+
+      const actor: IssuesActor = {
+        id: own,
+        ancestors: origin.ancestors.filter((id) => id !== own),
+        canRead: origin.canRead,
+        chief: origin.chief,
+      };
+
+      if (actor.canRead && !actor.chief)
+        this.issuesActorCache = {
+          for: own,
+          actor: { id: actor.id, ancestors: actor.ancestors, canRead: actor.canRead },
+        };
+
+      return actor;
+    }
+
+    const ids = await this.issuesFamilyIds(conversationId);
+    const id = ids[0];
+
+    if (id === undefined) return undefined;
+
+    return {
+      id,
+      ancestors: ids.slice(1),
+      canRead: await this.trackerMayRead(conversationId).catch(() => false),
+      chief: await this.chiefFor(id),
+    };
+  }
+
+  /**
+   * A conversation's family in `owner`, its own id first: the public id where the conversation has
+   * one (the `session:` alias, cached), else its conversation id, then each owner chain hop. One
+   * harness commit and up to two alias lookups; a conversation with no public alias is named by its
+   * canonical id, which is stable in this object and names no other session.
+   */
+  private async issuesFamilyIds(conversationId: ConversationId): Promise<string[]> {
+    const conversations = await this.harness.commit(async (tx) => {
+      const ids: ConversationId[] = [];
+      let record = await tx.conversation(conversationId);
+      let reachedRoot = false;
+
+      for (let hop = 0; record !== undefined && hop < ISSUES_FAMILY_MAX; hop++) {
+        ids.push(record.id);
+
+        if (record.owner === undefined) {
+          reachedRoot = true;
+          break;
+        }
+
+        record = await tx.conversation(record.owner.conversationId);
+      }
+
+      // A bounded walk that did not end at a parentless conversation cannot name a root; refuse
+      // rather than treating the last hop as if it were one.
+      return reachedRoot ? ids : [];
+    }, BACKGROUND_CONTEXT);
+
+    if (conversations.length === 0) return [];
+
+    const aliases = await Promise.all(conversations.map((id) => this.sessionAlias(id)));
+
+    return conversations.map((id, index) => aliases[index] ?? String(id));
+  }
+
+  /**
+   * Link a spawned session to the issue its `spawn_task` named. This is metadata on a task that
+   * already exists, so it returns a reason instead of throwing: the same access rule as the issues
+   * tool (the session gate, the read-only veto, one `issuesAccess`), and the key must name the
+   * session's own writable project. One `getIssue` proves the number exists (a bad number is its
+   * own "no such issue" reason, not "unavailable"), then one `linkSession` writes it; a fresh
+   * request id per spawn, so a restarted spawn's second link is the issue's current answer.
+   */
+  private async linkSpawnIssue(input: {
+    parent: ConversationId;
+    issue: string;
+    child: string;
+    requestId: string;
+  }): Promise<{ linked: boolean; reason?: string }> {
+    const parts = issueKeyParts(input.issue);
+
+    if (parts === undefined) return { linked: false, reason: "expected an issue key like ACME-12" };
+
+    // Reasons from this path are part of a spawn's tool answer, not an exception the issues tool's
+    // own `refuse()` handles. Read secrets lazily, only when there is a reason to mask, and never
+    // fail the spawn because that read failed: built-in redaction still applies with an empty list.
+    let reasonSecrets: readonly string[] | undefined;
+
+    const safeReason = async (reason: string) => {
+      reasonSecrets ??= await Effect.runPromise(this.secrets()).catch(() => []);
+
+      return redact(reason, reasonSecrets);
+    };
+
+    try {
+      const actor = await this.issuesActor(input.parent);
+
+      if (actor === undefined || !actor.canRead)
+        return { linked: false, reason: ISSUES_READ_REFUSAL };
+
+      if (await this.isReadOnly(input.parent))
+        return { linked: false, reason: ISSUES_READ_ONLY_REFUSAL };
+
+      const directory = this.env.PROJECTS.getByName(DIRECTORY);
+      let objectName: string;
+      let code: string;
+
+      if (actor.chief) {
+        // The chief may link an issue in any project; the switch still gates the tracker. Do not
+        // call `issuesAccess`, so this link claims no member row and does not move the chief's
+        // default project.
+        if (!(await directory.settings()).enabled) return { linked: false, reason: ISSUES_OFF };
+
+        try {
+          const target = await this.namedIssuesTarget(parts.code, true);
+
+          objectName = target.objectName;
+          code = target.code;
+        } catch (cause) {
+          const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
+
+          return {
+            linked: false,
+            reason:
+              reason.startsWith("Project `") || reason.includes(" is archived")
+                ? await safeReason(reason)
+                : ISSUES_UNAVAILABLE,
+          };
+        }
+      } else {
+        // The switch first: an off tracker must answer the same sentence for every named code,
+        // before any resolve can distinguish unknown, archived or active.
+        const access = await directory.issuesAccess({
+          actor: actor.id,
+          ancestors: [...actor.ancestors],
+          write: false,
+        });
+
+        if (!access.enabled) return { linked: false, reason: ISSUES_OFF };
+
+        let target: IssuesWriteTarget;
+
+        // Compare first: the current code needs no resolve. A renamed alias still resolves through
+        // the directory, and a different project still resolves only to be refused.
+        if (parts.code.toUpperCase() === access.code) {
+          target = { code: access.code, objectName: access.objectName };
+        } else {
+          try {
+            target = await this.namedIssuesTarget(parts.code, false);
+          } catch (cause) {
+            const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
+
+            return {
+              linked: false,
+              reason:
+                reason.startsWith("Project `") || reason.includes(" is archived")
+                  ? await safeReason(reason)
+                  : ISSUES_UNAVAILABLE,
+            };
+          }
+
+          if (access.code !== target.code)
+            return {
+              linked: false,
+              reason: await safeReason(issuesOtherProjectRefusal(access.code)),
+            };
+        }
+
+        const joined = await directory.issuesAccess({
+          actor: actor.id,
+          ancestors: [...actor.ancestors],
+          write: true,
+        });
+
+        if (!joined.enabled) return { linked: false, reason: ISSUES_OFF };
+
+        objectName = target.objectName;
+        code = target.code;
+      }
+
+      if (!isProjectObjectName(objectName)) return { linked: false, reason: ISSUES_UNAVAILABLE };
+
+      const object = this.env.PROJECTS.getByName(objectName);
+      const missing = `Issue \`${parts.code}-${parts.number}\` was not found in this project.`;
+
+      try {
+        await object.getIssue({ number: parts.number });
+      } catch (cause) {
+        if (cause instanceof Error && cause.message.endsWith(" was not found"))
+          return { linked: false, reason: await safeReason(missing) };
+
+        throw cause;
+      }
+
+      await object.linkSession(Date.now(), {
+        number: parts.number,
+        session: input.child,
+        requestId: input.requestId,
+      });
+
+      const announced = directory.announceProjects({ codes: [code] }).catch((cause) => {
+        console.warn("issues_announce_failed", exceptionDetails(cause).message);
+      });
+
+      this.ctx.waitUntil(announced);
+
+      return { linked: true };
+    } catch (cause) {
+      console.warn("issues_spawn_link_failed", exceptionDetails(cause).message);
+
+      const reason =
+        cause instanceof Error && cause.message.endsWith(" was not found")
+          ? `Issue \`${parts.code}-${parts.number}\` was not found in this project.`
+          : ISSUES_UNAVAILABLE;
+
+      return {
+        linked: false,
+        reason: reason === ISSUES_UNAVAILABLE ? reason : await safeReason(reason),
+      };
+    }
+  }
+
+  /**
+   * Resolve a project code a chief or spawn names, including an old code after a rename, and
+   * report whether that project is archived from the same directory answer. `resolve` is the
+   * authority and carries the archive moment, so this is one call even while GEN is archived; no
+   * list is involved and an archived GEN cannot hide another project's state.
+   *
+   * `refuseArchived` is true only for a chief's named write and a chief's spawn link. Every other
+   * write keeps the ordinary unnamed-write behaviour, which is to write to the session's own
+   * project whether or not it is archived.
+   */
+  private async namedIssuesTarget(
+    code: string,
+    refuseArchived: boolean,
+  ): Promise<IssuesWriteTarget> {
+    const directory = this.env.PROJECTS.getByName(DIRECTORY);
+    let resolved: Awaited<ReturnType<Projects["resolve"]>>;
+
+    try {
+      resolved = await directory.resolve({ code });
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "";
+
+      if (message.startsWith("Project `") && message.endsWith("was not found"))
+        throw new Error(`${message}.`);
+
+      throw new Error(ISSUES_UNAVAILABLE);
+    }
+
+    if (!isProjectObjectName(resolved.objectName)) throw new Error(ISSUES_UNAVAILABLE);
+
+    // `!= null` is deliberate: an older directory's `resolve` answer predates `archivedAt`, so
+    // the field is absent at runtime during a rolling deploy. This build treats absence as "not
+    // archived" rather than refusing every chief write for minutes. The previous build's named
+    // target helper called `listProjects` and could see an archived row; this one does not list,
+    // so it has no evidence to refuse on and must not invent one.
+    if (refuseArchived && resolved.archivedAt != null)
+      throw new Error(
+        `Project \`${resolved.code}\` is archived; unarchive it in Settings before writing to it.`,
+      );
+
+    return { code: resolved.code, objectName: resolved.objectName };
+  }
+
+  /**
+   * One `issues` tool call, against the real tracker objects. The order is the access rule: the
+   * session gate and the read-only veto come first (no tracker call when either refuses), then one
+   * directory call answers the switch and the session's project together. A write announces its
+   * project on the directory's live feed, exactly as an HTTP write does.
+   *
+   * Every write's `author`/`by` is the actor resolved above, never an input field. One fresh
+   * secrets read per call masks the text this call sends and every string in the answer it returns
+   * (the HTTP routes store text as it was written, so a read can otherwise expose a secret saved
+   * after that write); list descriptions are clipped only after masking. A credential never reaches
+   * a project or the model in clear.
+   */
+  private async runIssuesTool(
+    input: IssuesToolInput,
+    conversationId: ConversationId,
+  ): Promise<Schema.Json> {
+    const write = ISSUES_WRITE_ACTIONS.has(input.action);
+    const actor = await this.issuesActor(conversationId);
+
+    if (actor === undefined || !actor.canRead) throw new Error(ISSUES_READ_REFUSAL);
+
+    if (write && (await this.isReadOnly(conversationId))) throw new Error(ISSUES_READ_ONLY_REFUSAL);
+
+    // One owner read per tool call, after every refusal that does not need it. The same list masks
+    // the text this call sends and every string in the answer it returns; a per-field read would be
+    // several owner calls for one write.
+    const secrets = await Effect.runPromise(this.secrets());
+
+    const finish = (value: Schema.Json) =>
+      clipTrackerAnswer(input.action, redactAnswer(value, secrets));
+
+    const directory = this.env.PROJECTS.getByName(DIRECTORY);
+    const now = Date.now();
+
+    // The same masking the answers use: a project code a refusal echoes is redacted with the
+    // current secrets before it becomes the tool's error text, never after.
+    const refuse = (message: string): never => {
+      throw new Error(redact(message, secrets));
+    };
+
+    const targetFor = async (code: string, refuseArchived: boolean) => {
+      try {
+        return await this.namedIssuesTarget(code, refuseArchived);
+      } catch (cause) {
+        if (cause instanceof Error) refuse(cause.message);
+
+        throw cause;
+      }
+    };
+
+    const accessFor = async (
+      join: boolean,
+    ): Promise<{ readonly enabled: true; readonly code: string; readonly objectName: string }> => {
+      try {
+        const answer = await directory.issuesAccess({
+          actor: actor.id,
+          ancestors: [...actor.ancestors],
+          write: join,
+        });
+
+        if (!answer.enabled) throw new Error(ISSUES_OFF);
+
+        return { enabled: true, code: answer.code, objectName: answer.objectName };
+      } catch (cause) {
+        if (cause instanceof Error && cause.message === ISSUES_OFF) throw cause;
+
+        console.warn("issues_access_failed", exceptionDetails(cause).message);
+
+        // The one access refusal the model can act on: GEN is archived, so say how to fix it rather
+        // than claiming the tracker is down.
+        if (cause instanceof Error && cause.message.includes("The general project is archived"))
+          throw new Error(cause.message);
+
+        throw new Error(ISSUES_UNAVAILABLE);
+      }
+    };
+
+    // A chief naming a project needs only the switch here; the named target supplies the project.
+    // Every other write first asks for its own project, and a non-chief's named write compares the
+    // target with it before any member row or tracker write happens.
+    const namedWrite = write && input.project !== undefined;
+    const access = namedWrite && actor.chief ? undefined : await accessFor(write && !namedWrite);
+
+    if (input.action === "projects") {
+      if (access === undefined) throw new Error(ISSUES_UNAVAILABLE);
+
+      const answer = await directory.listProjects({ includeArchived: false });
+
+      const projects = answer.projects.slice(0, 50).map((project) => ({
+        code: project.code,
+        title: project.title,
+        description: project.description,
+        ...(project.counts !== undefined && { counts: project.counts }),
+      }));
+
+      return finish({ projects, truncated: answer.projects.length > projects.length });
+    }
+
+    let writeTarget: IssuesWriteTarget | undefined;
+
+    if (write) {
+      if (namedWrite && actor.chief) {
+        // The chief may name any active project; the switch still gates the whole tracker. This
+        // path deliberately does not call `issuesAccess`, so a chief's cross-project write does not
+        // claim a member row in the target and does not change the project its next default write
+        // resolves to.
+        if (!(await directory.settings()).enabled) throw new Error(ISSUES_OFF);
+
+        writeTarget = await targetFor(input.project!, true);
+      } else {
+        if (access === undefined) throw new Error(ISSUES_UNAVAILABLE);
+
+        if (namedWrite) {
+          // Compare first: an exact current-code match needs no resolve at all. The archive state
+          // is deliberately ignored here, exactly as it is for the same session's unnamed write.
+          if (input.project!.toUpperCase() === access.code) {
+            await accessFor(true);
+            writeTarget = { code: access.code, objectName: access.objectName };
+          } else {
+            const target = await targetFor(input.project!, false);
+
+            if (target.code !== access.code) refuse(issuesOtherProjectRefusal(access.code));
+
+            // A named alias of the session's own project is still a write: claim its member row
+            // exactly as an unnamed write does.
+            await accessFor(true);
+            writeTarget = target;
+          }
+
+          if (writeTarget === undefined) throw new Error(ISSUES_UNAVAILABLE);
+        } else {
+          writeTarget = { code: access.code, objectName: access.objectName };
+        }
+      }
+    }
+
+    const code = writeTarget?.code ?? access?.code;
+    const objectName = writeTarget?.objectName ?? access?.objectName;
+
+    if (code === undefined || objectName === undefined || !isProjectObjectName(objectName))
+      throw new Error(ISSUES_UNAVAILABLE);
+
+    const object = this.env.PROJECTS.getByName(objectName);
+
+    /** The project a read names, or the session's own; a write never reaches this. */
+    const readTarget = async (): Promise<IssuesWriteTarget> => {
+      if (input.project === undefined) return { code, objectName };
+
+      const resolved = await directory.resolve({ code: input.project });
+
+      if (!isProjectObjectName(resolved.objectName)) throw new Error(ISSUES_UNAVAILABLE);
+
+      return { code: resolved.code, objectName: resolved.objectName };
+    };
+
+    const requestId = (): string => {
+      const decoded =
+        input.requestId === undefined
+          ? Option.none()
+          : Schema.decodeUnknownOption(Schema.String.check(Schema.isUUID()))(input.requestId);
+
+      if (Option.isNone(decoded))
+        throw new Error(
+          "Every write needs a UUID requestId, so a retry with the same id is the same write.",
+        );
+
+      return decoded.value;
+    };
+
+    const redactText = (text: string) => redact(text, secrets);
+
+    const announce = (changed: string) => {
+      const call = directory.announceProjects({ codes: [changed] }).catch((cause) => {
+        console.warn("issues_announce_failed", exceptionDetails(cause).message);
+      });
+
+      this.ctx.waitUntil(call);
+    };
+
+    const required = <A>(value: A | undefined, message: string): A => {
+      if (value === undefined) throw new Error(message);
+
+      return value;
+    };
+
+    switch (input.action) {
+      case "list": {
+        const target = await readTarget();
+
+        const answer = await this.env.PROJECTS.getByName(target.objectName).listIssues({
+          ...(input.status !== undefined && { status: input.status }),
+          ...(input.after !== undefined && { after: input.after }),
+          limit: Math.min(required(input.limit ?? 20, "Expected a limit"), 100),
+        });
+
+        return finish({ project: target.code, ...answer });
+      }
+
+      case "get": {
+        const target = await readTarget();
+
+        const answer = await this.env.PROJECTS.getByName(target.objectName).getIssue({
+          number: required(input.number, "`get` needs the issue number"),
+          limit: Math.min(input.limit ?? 20, 100),
+        });
+
+        return finish({ project: target.code, ...answer });
+      }
+
+      case "create": {
+        const title = required(input.title, "`create` needs a title");
+
+        const answer = await object.createIssue(now, {
+          title: await redactText(title),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          ...(input.status !== undefined && { status: input.status }),
+          ...(input.epic !== undefined && input.epic !== null && { epicNumber: input.epic }),
+          author: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return finish({ project: code, ...answer });
+      }
+
+      case "update": {
+        const answer = await object.updateIssue(now, {
+          number: required(input.number, "`update` needs the issue number"),
+          ...(input.title !== undefined && { title: await redactText(input.title) }),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          ...(input.status !== undefined && { status: input.status }),
+          ...(input.epic !== undefined && { epicNumber: input.epic }),
+          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
+          by: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return finish({ project: code, ...answer });
+      }
+
+      case "comment": {
+        const body = required(input.comment, "`comment` needs the comment text");
+
+        const answer = await object.addComment(now, {
+          itemKind: "issue",
+          itemNumber: required(input.number, "`comment` needs the issue number"),
+          body: await redactText(body),
+          author: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return finish({ project: code, ...answer });
+      }
+
+      case "link_pull":
+      case "unlink_pull": {
+        const request = {
+          number: required(input.number, `\`${input.action}\` needs the issue number`),
+          repository: required(input.repository, `\`${input.action}\` needs a repository`),
+          pullNumber: required(
+            input.pull_number,
+            `\`${input.action}\` needs the pull request number`,
+          ),
+          requestId: requestId(),
+        };
+
+        const answer =
+          input.action === "link_pull"
+            ? await object.linkPull(now, request)
+            : await object.unlinkPull(now, request);
+
+        announce(code);
+
+        return finish({ project: code, ...answer });
+      }
+
+      case "epic_create": {
+        const title = required(input.title, "`epic_create` needs a title");
+
+        const answer = await object.createEpic(now, {
+          title: await redactText(title),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          author: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return finish({ project: code, ...answer });
+      }
+
+      case "epic_update": {
+        const answer = await object.updateEpic(now, {
+          number: required(input.number, "`epic_update` needs the epic number"),
+          ...(input.title !== undefined && { title: await redactText(input.title) }),
+          ...(input.description !== undefined && {
+            description: input.description === null ? null : await redactText(input.description),
+          }),
+          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
+          by: actor.id,
+          requestId: requestId(),
+        });
+
+        announce(code);
+
+        return finish({ project: code, ...answer });
+      }
+    }
+  }
+
+  /**
    * Whether a session may read other sessions' history (the `dolly` tool's session actions):
    * one started from the web app, or an automatic pull request review, which is read-only and
    * whose thread no one else writes in. Fails closed.
    */
   private async mayReadSessions(conversationId: ConversationId) {
     return originMayReadSessions(await this.sessionOrigin(conversationId));
+  }
+
+  /**
+   * The tracker's own gate. `sessionOrigin` reads both the GitHub and Slack thread documents; if
+   * either read is unreadable it rejects, and this catch refuses rather than falling through to a
+   * web default. The web default is trusted only when both reads completed and neither has a
+   * thread record for the root. This does not change the shared origin default other gates use.
+   */
+  private async trackerMayRead(conversationId: ConversationId) {
+    try {
+      return originMayUseTracker(await this.sessionOrigin(conversationId));
+    } catch {
+      return false;
+    }
   }
 
   /** GitHub's visibility of each repository the App can reach; an empty map when GitHub can't say. */
