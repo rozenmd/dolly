@@ -71,6 +71,12 @@ export type SocketHostName = `agent:${string}` | `projects:${string}`;
 export const SOCKET_HOST = /^(agent|projects):[A-Za-z0-9_-]{1,64}$/;
 
 /**
+ * Why `auth.socketHost` is being asked: an upgrade registers the host and may write, a send-time
+ * re-check only reads. A re-check never writes, whatever the host's position in the list.
+ */
+export type SocketHostPurpose = "upgrade" | "recheck";
+
+/**
  * Where the legacy prune stopped, per record prefix: an object key to continue after. A position,
  * never a filter — what counts as expired is `owner`'s own clock.
  */

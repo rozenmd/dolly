@@ -17,6 +17,7 @@ import {
   type AuthDevice,
   type AuthDeviceList,
   type AuthLegacyCursor,
+  type SocketHostPurpose,
 } from "./auth-contract";
 import { signingKeyRing, type SigningKeyPolicy } from "./signing-keys";
 
@@ -104,6 +105,13 @@ const Renewal = Schema.Struct({
 const RevokedSid = Schema.Struct({
   until: Instant,
 });
+
+/**
+ * How many hosts one sign-in's registration keeps. Past it the oldest host that owes no close is
+ * evicted: its socket is not closed at once by a revoke, but the send-time guard stops it at its
+ * next frame, so the cost of the bound is one frame's delay and never a refused upgrade.
+ */
+const SOCKET_HOSTS_MAX = 64;
 
 /** The socket hosts holding one sign-in's sockets, and the closes still owed to them. */
 const Sockets = Schema.Struct({
@@ -947,7 +955,7 @@ export class Auth extends DurableObject<Env> {
    * new host. The renewal list is read because a sign-in is keyed by the hash of its token, not by
    * its sid: its size is the number of signed-in browsers.
    */
-  async socketHost(now: number, sid: string, host: string) {
+  async socketHost(now: number, sid: string, host: string, purpose: SocketHostPurpose = "recheck") {
     instant(now);
 
     const at = Date.now();
@@ -965,13 +973,42 @@ export class Auth extends DurableObject<Env> {
     const key = `${SOCKETS_PREFIX}${sid}`;
     const existing = Schema.decodeUnknownOption(Sockets)(await this.ctx.storage.get(key));
 
-    if (Option.isSome(existing) && existing.value.hosts.includes(host))
-      return { state: "ok" as const };
+    if (Option.isSome(existing) && existing.value.hosts.includes(host)) {
+      // A send-time re-check reads and nothing more: an upgrade of a host that is already newest
+      // does not write either, so one open socket costs one read a minute and no writes.
+      const position = existing.value.hosts.indexOf(host);
+      const newest = position === existing.value.hosts.length - 1;
 
-    const hosts = Option.isSome(existing) ? [...existing.value.hosts, host] : [host];
+      if (purpose === "recheck" || newest) return { state: "ok" as const };
+
+      // An upgrade moves its host to the newest end: the list is ordered by last registration,
+      // which is what decides who is evicted first.
+      const hosts = [
+        ...existing.value.hosts.slice(0, position),
+        ...existing.value.hosts.slice(position + 1),
+        host,
+      ];
+
+      await this.ctx.storage.put(key, { ...existing.value, hosts } satisfies Sockets);
+
+      return { state: "ok" as const };
+    }
+
+    const registered = Option.isSome(existing) ? [...existing.value.hosts, host] : [host];
+    const owed = new Set(Option.isSome(existing) ? (existing.value.pending ?? []) : []);
+
+    // Past the bound the oldest host that owes no close goes: an owed close is retried until the
+    // host confirms or the sign-in ends, so it is never the one dropped.
+    while (registered.length > SOCKET_HOSTS_MAX) {
+      const oldest = registered.findIndex((name) => name !== host && !owed.has(name));
+
+      if (oldest === -1) break;
+
+      registered.splice(oldest, 1);
+    }
 
     await this.ctx.storage.put(key, {
-      hosts,
+      hosts: registered,
       until: at + RENEWAL_TTL_MS,
       attempts: Option.isSome(existing) ? existing.value.attempts : undefined,
       pending: Option.isSome(existing) ? existing.value.pending : undefined,

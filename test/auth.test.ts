@@ -1858,28 +1858,110 @@ describe("the security review's cases", () => {
     }
   });
 
-  it("holds every host one tab opens, however many sessions it walks through", async () => {
+  it("keeps the sixty-four most recent hosts, and never refuses an upgrade past them", async () => {
     const mine = await signIn();
     const auth = env.AUTH.getByName("auth");
 
-    // A tab that visits sessions one after another registers a host per session, and nothing
-    // releases one when its last socket closes: a cap here would refuse the ninth session of a
-    // day's work, so there is none.
-    for (let index = 0; index < 24; index += 1)
+    // A tab that walks through a hundred sessions: a cap here would refuse the sixty-fifth upgrade,
+    // so there is none — the oldest host that owes no close is evicted instead.
+    for (let index = 0; index < 100; index += 1)
       expect(await auth.socketHost(Date.now(), mine.sid, `agent:session-${index}`)).toEqual({
         state: "ok",
       });
 
-    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({ state: "ok" });
-    // A host already registered is not an upgrade: it still answers, and adds nothing.
-    expect(await auth.socketHost(Date.now(), mine.sid, "agent:session-0")).toEqual({ state: "ok" });
+    const registration = await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) =>
+      state.storage.get<{ hosts: string[] }>(`auth:sockets:${mine.sid}`),
+    );
+
+    expect(registration?.hosts).toHaveLength(64);
+    expect(registration?.hosts[0]).toBe("agent:session-36");
+    expect(registration?.hosts.at(-1)).toBe("agent:session-99");
+
+    const closed: string[] = [];
+
+    socketCloseForTests(async (host) => {
+      closed.push(host);
+    });
+
+    try {
+      expect((await revokeDevice(mine.sid)).status).toBe(200);
+    } finally {
+      socketCloseForTests();
+    }
+
+    // The sixty-four still in the registration are asked at once; the evicted thirty-six are not
+    // (their sockets stop at their next frame instead, which is the bound's cost).
+    expect(closed).toHaveLength(64);
+    expect(closed).toContain("agent:session-36");
+    expect(closed).not.toContain("agent:session-35");
+  });
+
+  it("never evicts a host whose close is still owed", async () => {
+    const mine = await signIn();
+    const auth = env.AUTH.getByName("auth");
+    const now = Date.now();
 
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
-      const registration = await state.storage.get<{ hosts: string[] }>(`auth:sockets:${mine.sid}`);
-
-      expect(registration?.hosts).toHaveLength(25);
-      expect(new Set(registration?.hosts).size).toBe(25);
+      await state.storage.put(`auth:sockets:${mine.sid}`, {
+        hosts: ["agent:old"],
+        until: now + 86_400_000,
+        pending: ["agent:old"],
+        attempts: 1,
+        nextAt: now + 30_000,
+      });
     });
+
+    for (let index = 0; index < 100; index += 1)
+      await auth.socketHost(Date.now(), mine.sid, `agent:session-${index}`);
+
+    const registration = await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) =>
+      state.storage.get<{ hosts: string[]; pending: string[] }>(`auth:sockets:${mine.sid}`),
+    );
+
+    expect(registration?.hosts).toHaveLength(64);
+    expect(registration?.hosts).toContain("agent:old");
+    expect(registration?.hosts).not.toContain("agent:session-36");
+    expect(registration?.pending).toEqual(["agent:old"]);
+  });
+
+  it("reads without writing on a re-check, and moves a host only on an upgrade", async () => {
+    const mine = await signIn();
+    const auth = env.AUTH.getByName("auth");
+
+    await auth.socketHost(Date.now(), mine.sid, "agent:owner", "upgrade");
+    await auth.socketHost(Date.now(), mine.sid, "agent:session-1", "upgrade");
+
+    let writes = () => 0;
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      const put = vi.spyOn(state.storage, "put");
+
+      writes = () => put.mock.calls.length;
+    });
+
+    // The send-time re-check of the oldest host: the frame path costs one read and no write.
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "recheck")).toEqual({
+      state: "ok",
+    });
+    expect(writes()).toBe(0);
+
+    // The same host on an upgrade moves to the newest end, which is one write.
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "upgrade")).toEqual({
+      state: "ok",
+    });
+    expect(writes()).toBe(1);
+
+    const registration = await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) =>
+      state.storage.get<{ hosts: string[] }>(`auth:sockets:${mine.sid}`),
+    );
+
+    expect(registration?.hosts).toEqual(["agent:session-1", "agent:owner"]);
+
+    // Already newest on an upgrade: nothing moved, so nothing was written.
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "upgrade")).toEqual({
+      state: "ok",
+    });
+    expect(writes()).toBe(1);
   });
 
   it("leaves a renewal record it cannot read where it is", async () => {

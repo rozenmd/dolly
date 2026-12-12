@@ -7,6 +7,7 @@ import {
   SOCKET_SIGNED_OUT,
   SOCKET_SIGNED_OUT_REASON,
   type AuthFeedFrame,
+  type SocketHostPurpose,
 } from "./auth-contract";
 import type { Env } from "./env";
 
@@ -183,11 +184,16 @@ export type SocketHostAnswer = { readonly state?: string | undefined };
  * both go through it, so a fake object at this boundary is the object's own shape and nothing else.
  * Production always asks the real `auth` object; there is no other path.
  */
-export type SocketHostCall = (env: Env, host: string, sid: string) => Promise<SocketHostAnswer>;
+export type SocketHostCall = (
+  env: Env,
+  host: string,
+  sid: string,
+  purpose: SocketHostPurpose,
+) => Promise<SocketHostAnswer>;
 
 /** The real call: the `auth` object's own answer about one sign-in and one host. */
-const askSocketHost: SocketHostCall = (env, host, sid) =>
-  env.AUTH.getByName("auth").socketHost(Date.now(), sid, host);
+const askSocketHost: SocketHostCall = (env, host, sid, purpose) =>
+  env.AUTH.getByName("auth").socketHost(Date.now(), sid, host, purpose);
 
 /** A replaced call, while a test run has installed one (see `socketHostForTests`). */
 let socketHostOverride: SocketHostCall | undefined;
@@ -231,13 +237,18 @@ function verdictOf(answer: SocketHostAnswer | undefined): Verdict {
  * a throw: a host this object cannot name, a call that fails and a shape this build does not know
  * are all `unknown`, which every caller treats as "do not deliver".
  */
-async function ask(env: Env, host: string | undefined, sid: string): Promise<Verdict> {
+async function ask(
+  env: Env,
+  host: string | undefined,
+  sid: string,
+  purpose: SocketHostPurpose,
+): Promise<Verdict> {
   if (host === undefined) return "unknown";
 
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const call = socketHostCaller(env)(env, host, sid).then(verdictOf, () => UNKNOWN);
+    const call = socketHostCaller(env)(env, host, sid, purpose).then(verdictOf, () => UNKNOWN);
 
     const timeout = new Promise<Verdict>((resolve) => {
       timer = setTimeout(() => resolve("unknown"), SID_CHECK_TIMEOUT_MS);
@@ -258,7 +269,7 @@ export type UpgradeAnswer = "ok" | "refused" | "unavailable";
  * exist, so the Worker refuses the upgrade instead of forwarding it.
  */
 export async function checkSocketHost(env: Env, sid: string, host: string): Promise<UpgradeAnswer> {
-  return Match.value(await ask(env, host, sid)).pipe(
+  return Match.value(await ask(env, host, sid, "upgrade")).pipe(
     Match.when("ok", () => "ok" as const),
     Match.when("refused", () => "refused" as const),
     Match.orElse(() => "unavailable" as const),
@@ -383,7 +394,7 @@ export class SignInGuard {
 
     if (running !== undefined) return running;
 
-    const call = ask(this.env, this.host(), sid);
+    const call = ask(this.env, this.host(), sid, "recheck");
 
     this.inflight.set(sid, call);
     void call.then(() => {
