@@ -623,9 +623,13 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
     expect(await tasksOf(publicId)).toEqual([]);
     // Backoff, and an alarm to run it: 5 s doubling, jittered by up to a fifth either way.
     expect(drain.attempts).toBe(runs.length + 1);
-    expect(drain.nextAt - now).toBeGreaterThan(0.8 * waiting - 1);
-    expect(drain.nextAt - now).toBeLessThan(1.2 * waiting + 1);
-    expect(alarm).toBe(drain.nextAt);
+    // The jitter is ±20%, and `nextAt` is stamped a moment before this read: compare with a margin.
+    expect(drain.nextAt - now).toBeGreaterThan(0.8 * waiting - 5);
+    expect(drain.nextAt - now).toBeLessThan(1.2 * waiting + 5);
+    // Armed for that moment: `alarm` stamps `nextAt` and then arms with its own `Date.now()`, so the
+    // two can differ by a millisecond or two.
+    expect(alarm).toBeGreaterThan(now);
+    expect(Math.abs((alarm ?? 0) - drain.nextAt)).toBeLessThan(1_000);
 
     runs.push(drain.attempts);
   };
@@ -658,7 +662,9 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
   expect(await tasksOf(publicId)).toHaveLength(1);
   expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:13"]);
-  // Nothing left to retry, so the drain's own bookkeeping went with it.
+  // A drain run that takes everything on its page still answers "not drained" (it cannot know the
+  // page was the whole queue), so the next run clears the bookkeeping and the backoff.
+  await held.drain(inbox);
   expect(await inboxValue(inbox, "inbox:drain")).toBeUndefined();
 }, 90_000);
 
@@ -833,14 +839,10 @@ it("delivers a delivery accepted while the alarm was disarmed once the next acce
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:101", "taken:102"]);
 }, 90_000);
 
-// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here): the drain's
-// `list({ prefix: PENDING_PREFIX, limit: 1 })` makes every loop iteration read the same first key,
-// and the unreadable branch's `continue` then re-reads that key for the rest of the run instead of
-// moving past it. An unreadable pending record therefore WEDGES the inbox: the records after it are
-// never delivered. The test asserts the documented behaviour - left byte for byte, logged once
-// each, and the deliveries after them still taken - so it passes as soon as the drain reads past an
-// unreadable key (a cursor, or a skip set) instead of re-reading it.
-it.fails("logs an unreadable pending record once, leaves it as it is, and still delivers the rest", async () => {
+// The drain takes one page (`PENDING_PER_DRAIN`) and skips the records it cannot read for the whole
+// run (`src/github-inbox-object.ts`, `drain()`), so an unreadable record is left alone instead of
+// being re-read in place of the delivery behind it.
+it("logs an unreadable pending record once, leaves it as it is, and still delivers the rest", async () => {
   await switchGitHubOn();
 
   const held = holdAlarm();
@@ -888,6 +890,67 @@ it.fails("logs an unreadable pending record once, leaves it as it is, and still 
   expect(await tasksOf(publicId)).toHaveLength(1);
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:103"]);
   expect(await inboxKeysOf(inbox, "pending:")).toEqual([junkKey, newerKey]);
+}, 90_000);
+
+// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here): the drain takes
+// ONE page of `PENDING_PER_DRAIN` records (`src/github-inbox-object.ts:311-314`, `limit:
+// PENDING_PER_DRAIN`) and skips the unreadable ones for the run (`:327-336`), but it never lists
+// PAST them. A page that is entirely unreadable records is therefore the same page on every run:
+// they are never deleted, so the deliveries sorted behind a full page of them are never listed at
+// all, and the thread is wedged exactly as before for anything behind that page. The test asserts
+// the documented behaviour - every unreadable record left alone and logged once, and the readable
+// delivery behind a full page still taken, in this run or a later one - so it passes once the drain
+// pages past what it cannot read (a cursor/`startAfter` over the skipped keys).
+it.fails("delivers the delivery behind a full page of unreadable pending records", async () => {
+  await switchGitHubOn();
+
+  // `src/github-inbox-object.ts`'s `PENDING_PER_DRAIN`, the page one drain run reads.
+  const PAGE = 10;
+
+  const held = holdAlarm();
+  const inbox = inboxOf(threadKey());
+  const { order } = recordDeliveries();
+
+  // A full page of records this build cannot read, plus one, all older than the delivery behind them.
+  const unreadable = Array.from(
+    { length: PAGE + 1 },
+    (_, index) => `pending:${String(index + 1).padStart(15, "0")}:junk${index}`,
+  );
+
+  const junk = { not: "a delivery" };
+
+  await runInDurableObject(inbox, (_, state) =>
+    state.storage.put(Object.fromEntries(unreadable.map((key) => [key, junk]))),
+  );
+
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  expect(await inbox.accept(threadKey(), comment(103))).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+
+  // Several runs: "in this run or a later one" is the claim, and a later run is where a page-sized
+  // skip would pay off.
+  await held.drain(inbox);
+  await held.drain(inbox);
+  await held.drain(inbox);
+
+  // Every unreadable record is still there, byte for byte.
+  for (const key of unreadable) expect(await inboxValue(inbox, key)).toEqual(junk);
+
+  // The delivery behind them is taken, once, by the run that finally reaches it.
+  expect(order).toEqual(["103"]);
+
+  const publicId = await hostedSession(threadKey());
+
+  expect(await tasksOf(publicId)).toHaveLength(1);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:103"]);
+
+  // Each unreadable record is logged once, not once per run.
+  const logged = warnings.mock.calls.filter((call) => call[0] === "github_inbox_unreadable");
+
+  expect(logged).toHaveLength(unreadable.length);
 }, 90_000);
 
 it("goes through the inbox with the switch off, for a thread already hosted in its own object", async () => {
