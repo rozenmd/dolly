@@ -1082,7 +1082,7 @@ export type RunSessionMeta = {
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
 const REVIEW_FACTS_REPLAY_KEY = "session-facts:review-replay";
 
-type ReviewFactsReplay = { push: SessionFacts; attempts: number; retryAt: number };
+type ReviewFactsReplay = { seq: number; outcome: ReviewOutcome; attempts: number; retryAt: number };
 
 /**
  * `session-run-end:<conversation>` → the end of the last turn of this object's run of an automation
@@ -1112,7 +1112,12 @@ const AREA_CHARS = 80;
  * exact same push, and `true` once it ran. It says the step ran on `owner`, not that a waiter was
  * woken: a stop with no wait registered still answers `woke: true`.
  */
-type SessionFactsAnswer = { stored: boolean; woke?: boolean; reviewOutcome?: true };
+type SessionFactsAnswer = {
+  stored: boolean;
+  woke?: boolean;
+  reviewOutcome?: true;
+  reviewRowCurrent?: true;
+};
 
 /** The RPC boundary of a push: a session object's facts, parsed before `owner` stores them. */
 const SessionFactsInput = Schema.Struct({
@@ -3479,7 +3484,8 @@ export class Agent extends DurableObject<Env> {
   private reviewOutcomeSent = false;
   private reviewOutcomeDeferred = false;
   private reviewFactsReplay: ReviewFactsReplay | undefined;
-  private recoveredReviewPush: SessionFacts | undefined;
+  private reviewFactsRetryAt: number | undefined;
+  private reviewStartup = false;
   /**
    * The exact push that said the session stopped running, kept until `owner` confirms the wake
    * its parent's `session_turn` wait is owed (`woke: true`). A resend carries the same `seq`, so
@@ -5069,11 +5075,6 @@ export class Agent extends DurableObject<Env> {
 
     const saved = await this.remoteFacts.save(canonical, directory);
 
-    const answer = {
-      stored: saved.stored,
-      ...(saved.reviewOutcome && { reviewOutcome: true as const }),
-    };
-
     const outcomeOnly =
       canonical.reviewOutcome !== undefined &&
       known?.review === true &&
@@ -5083,6 +5084,15 @@ export class Agent extends DurableObject<Env> {
       known.running === canonical.running &&
       known.activity === canonical.activity &&
       JSON.stringify(known.row) === JSON.stringify(canonical.row);
+
+    const answer = {
+      stored: saved.stored,
+      ...(saved.reviewOutcome && { reviewOutcome: true as const }),
+      ...(saved.reviewOutcome &&
+        (saved.stored || (outcomeOnly && known.seenAt === canonical.seenAt)) && {
+          reviewRowCurrent: true as const,
+        }),
+    };
 
     if (saved.stored && !outcomeOnly) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
@@ -10626,7 +10636,8 @@ export class Agent extends DurableObject<Env> {
 
     // An instance that starts (or is evicted) after a failed push converges without a wake: it
     // builds the facts now and only a newer `seq` is stored at the other end.
-    this.remoteFactsChanged();
+    if (this.reviewStartup) this.queueRemoteFacts();
+    else this.remoteFactsChanged();
 
     // A run whose turn ended before an eviction still owes `owner` its end, which this object keeps
     // in its own storage: one read per instance, and the push that carries it is armed here.
@@ -10741,6 +10752,7 @@ export class Agent extends DurableObject<Env> {
   private setRemoteRunning(id: ConversationId, running: boolean) {
     if (this.factsRunning === running) return;
 
+    const initial = this.factsRunning === undefined;
     const ended = this.factsRunning === true;
     this.factsRunning = running;
 
@@ -10768,7 +10780,7 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    this.remoteFactsChanged();
+    if (!initial || !this.reviewStartup) this.remoteFactsChanged();
   }
 
   /**
@@ -10835,42 +10847,77 @@ export class Agent extends DurableObject<Env> {
       return;
     }
 
-    if (replay?.push.reviewOutcome === undefined) return;
+    if (replay?.outcome === undefined) return;
 
-    this.reviewOutcome = replay.push.reviewOutcome;
+    this.reviewOutcome = replay.outcome;
     this.reviewFactsReplay = replay;
-    this.recoveredReviewPush = replay.push;
-    this.factsSeq = replay.push.seq;
-
-    if (replay.retryAt > Date.now()) this.factsRetryAt = replay.retryAt;
+    this.reviewStartup = true;
+    this.reviewFactsRetryAt = replay.retryAt;
   }
 
-  private async sendReviewFacts(push: SessionFacts): Promise<boolean> {
+  private async prepareReviewFacts(seq: number, outcome: ReviewOutcome) {
     const prior = this.reviewFactsReplay?.attempts ?? 0;
     const attempts = prior >= REMOTE_FACTS_WAKE_ATTEMPTS ? 1 : prior + 1;
-    const replay = { push, attempts, retryAt: Date.now() + REMOTE_FACTS_RETRY_MS };
+    const replay = { seq, outcome, attempts, retryAt: Date.now() + REMOTE_FACTS_RETRY_MS };
 
-    await this.ctx.storage.put({
-      [REMOTE_FACTS_SEQ_KEY]: push.seq,
-      [REVIEW_FACTS_REPLAY_KEY]: replay,
-    });
-    this.factsSeq = push.seq;
+    if (this.reviewFactsReplay === undefined) {
+      await this.ctx.storage.put({
+        [REMOTE_FACTS_SEQ_KEY]: seq,
+        [REVIEW_FACTS_REPLAY_KEY]: replay,
+      });
+      this.factsSeq = seq;
+    } else await this.ctx.storage.put(REVIEW_FACTS_REPLAY_KEY, replay);
+
     this.reviewFactsReplay = replay;
+    this.reviewOutcomeDeferred = attempts >= REMOTE_FACTS_WAKE_ATTEMPTS;
+    this.reviewFactsRetryAt = this.reviewOutcomeDeferred ? undefined : replay.retryAt;
+  }
 
-    const answer = await this.sendRemoteFacts(push).catch(() => undefined);
+  private async maskedReviewOutcome(outcome: ReviewOutcome): Promise<ReviewOutcome> {
+    if (outcome.error === undefined) return { status: outcome.status };
 
-    if (answer?.reviewOutcome && answer.woke !== false) {
-      if (!push.running) await this.settleWaiters(push);
+    const secrets = await this.titleSecrets();
+
+    return {
+      status: outcome.status,
+      error: redact(outcome.error, secrets).slice(0, REVIEW_OUTCOME_ERROR_CHARS),
+    };
+  }
+
+  private async acknowledgeReviewFacts(answer: SessionFactsAnswer | undefined) {
+    if (answer?.reviewOutcome) {
       await this.ctx.storage.put(REVIEW_FACTS_REPLAY_KEY, "acknowledged");
       this.reviewFactsReplay = undefined;
       this.reviewOutcomeSent = true;
-
-      return false;
+      this.reviewFactsRetryAt = undefined;
     }
 
-    this.reviewOutcomeDeferred = attempts >= REMOTE_FACTS_WAKE_ATTEMPTS;
+    if (this.reviewStartup) {
+      this.reviewStartup = false;
 
-    return !this.reviewOutcomeDeferred;
+      if (!answer?.reviewRowCurrent || (await this.storedWaiters()).length > 0)
+        this.factsPending = true;
+    }
+  }
+
+  private async pushReviewFacts(facts: Omit<SessionFacts, "seq">, nextSeq: number) {
+    const pending = this.reviewFactsReplay;
+
+    const outcome =
+      pending?.outcome ??
+      (this.reviewOutcome && (await this.maskedReviewOutcome(this.reviewOutcome)));
+
+    if (outcome === undefined) return;
+
+    const seq = pending?.seq ?? nextSeq;
+
+    await this.prepareReviewFacts(seq, outcome);
+
+    const answer = await this.sendRemoteFacts({ ...facts, seq, reviewOutcome: outcome }).catch(
+      () => undefined,
+    );
+
+    await this.acknowledgeReviewFacts(answer);
   }
 
   private async restoreReviewOutcome(adopted: AdoptedSession) {
@@ -10903,7 +10950,10 @@ export class Agent extends DurableObject<Env> {
 
   private reviewOutcomeReady() {
     return (
-      this.reviewOutcome !== undefined && !this.reviewOutcomeSent && !this.reviewOutcomeDeferred
+      this.reviewOutcome !== undefined &&
+      !this.reviewOutcomeSent &&
+      !this.reviewOutcomeDeferred &&
+      (this.reviewFactsRetryAt ?? 0) <= Date.now()
     );
   }
 
@@ -10915,16 +10965,18 @@ export class Agent extends DurableObject<Env> {
     if (this.role !== "session" || this.adopted?.begun !== true) return;
 
     this.factsPending = true;
-    this.reviewOutcomeDeferred = false;
+    this.reviewStartup = false;
     this.queueRemoteFacts();
   }
 
-  private queueRemoteFacts() {
-    if (this.reviewOutcomeDeferred || (!this.factsPending && !this.reviewOutcomeReady())) return;
+  private ordinaryFactsReady() {
+    return (
+      this.factsRetryAt === undefined && (this.factsPending || this.factsWakePending !== undefined)
+    );
+  }
 
-    // A rejected push waits for the object's alarm: a later row or activity change is folded into
-    // that retry, never used to hammer an unhealthy `owner` before the window is over.
-    if (this.factsRetryAt !== undefined) return;
+  private queueRemoteFacts() {
+    if (!this.ordinaryFactsReady() && !this.reviewOutcomeReady()) return;
 
     // One timer at a time; a push already in flight takes the trailing edge instead.
     if (this.factsTimer !== undefined || this.factsSending) return;
@@ -10948,18 +11000,10 @@ export class Agent extends DurableObject<Env> {
    * waits behind it, so the resend never overtakes the state it is confirming.
    */
   private async flushRemoteFacts() {
-    const resend = this.factsWakePending;
-    const reviewReplay = this.reviewFactsReplay;
+    const ordinary = this.ordinaryFactsReady();
+    const resend = ordinary ? this.factsWakePending : undefined;
 
-    if (
-      this.factsSending ||
-      this.reviewOutcomeDeferred ||
-      (reviewReplay === undefined &&
-        resend === undefined &&
-        !this.factsPending &&
-        !this.reviewOutcomeReady())
-    )
-      return;
+    if (this.factsSending || (!ordinary && !this.reviewOutcomeReady())) return;
 
     const adopted = this.adopted;
 
@@ -10967,19 +11011,13 @@ export class Agent extends DurableObject<Env> {
 
     // A fresh build supersedes the pending flag; a resend leaves it for the change it is holding
     // back to take the trailing edge once the wake is confirmed.
-    if (resend === undefined && reviewReplay === undefined) this.factsPending = false;
+    if (ordinary && resend === undefined) this.factsPending = false;
 
     this.factsSending = true;
 
     let retry = false;
 
     try {
-      if (reviewReplay !== undefined) {
-        retry = await this.sendReviewFacts(reviewReplay.push);
-
-        return;
-      }
-
       if (resend !== undefined) {
         const answer = await this.sendRemoteFacts(resend);
 
@@ -11014,45 +11052,36 @@ export class Agent extends DurableObject<Env> {
 
       const facts = await this.buildRemoteFacts(adopted);
 
-      if (facts === undefined) return;
-
-      const recovered = this.recoveredReviewPush;
-
-      if (recovered !== undefined) {
-        const {
-          at: _then,
-          seq: _seq,
-          reviewOutcome: _outcome,
-          waiters: _waiters,
-          ...previous
-        } = recovered;
-
-        const { at: _now, ...current } = facts;
-
-        this.recoveredReviewPush = undefined;
-
-        if (
-          JSON.stringify(previous) === JSON.stringify(current) &&
-          (await this.storedWaiters()).length === 0
-        )
-          return;
-      }
-
-      const seq = this.factsSeq + 1;
-
-      if (facts.reviewOutcome !== undefined) {
-        const waiters = facts.running ? [] : await this.storedWaiters();
-        const push = { ...facts, seq, ...(waiters.length > 0 && { waiters }) };
-
-        retry = await this.sendReviewFacts(push);
+      if (facts === undefined) {
+        if (this.reviewOutcomeReady()) this.reviewFactsRetryAt = undefined;
 
         return;
       }
 
+      const seq = this.factsSeq + 1;
+
+      if (!ordinary) {
+        await this.pushReviewFacts(facts, seq);
+
+        return;
+      }
+
+      const outcome =
+        this.reviewFactsReplay === undefined && this.reviewOutcomeReady() && this.reviewOutcome
+          ? await this.maskedReviewOutcome(this.reviewOutcome).catch(() => {
+              this.reviewFactsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+
+              return undefined;
+            })
+          : undefined;
+
       // Persist the number before the push: an eviction after the RPC must not let the next
       // instance send a lower one and have owner drop its facts as stale.
-      await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
-      this.factsSeq = seq;
+      if (outcome !== undefined) await this.prepareReviewFacts(seq, outcome);
+      else {
+        await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
+        this.factsSeq = seq;
+      }
 
       // The sessions waiting on this one (`wait_for`), as this object's own storage names them: a
       // stop carries them to `owner`, which wakes each in its own home and stores nothing of it.
@@ -11070,7 +11099,12 @@ export class Agent extends DurableObject<Env> {
         this.factsWakeAttempts = 1;
       }
 
-      const answer = await this.sendRemoteFacts(pushed);
+      const answer = await this.sendRemoteFacts({
+        ...pushed,
+        ...(outcome && { reviewOutcome: outcome }),
+      });
+
+      if (outcome !== undefined) await this.acknowledgeReviewFacts(answer);
 
       // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
       // lost push, so it is not retried. The waiters stay: their deadlines retire them.
@@ -11096,9 +11130,11 @@ export class Agent extends DurableObject<Env> {
         await this.settleWaiters(pushed);
       } else retry = true;
     } catch {
-      retry = true;
+      retry = ordinary;
 
-      this.factsPending = true;
+      if (ordinary) this.factsPending = true;
+      else if (!this.reviewOutcomeDeferred)
+        this.reviewFactsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
 
       // A rejected send is one attempt too: an unreachable `owner` must not hold the row for ever.
       if (this.factsWakePending !== undefined) {
@@ -11114,13 +11150,16 @@ export class Agent extends DurableObject<Env> {
 
       if (retry) {
         // The same alarm window a failed push already uses, coalesced behind any newer change.
-        this.factsRetryAt = this.reviewFactsReplay?.retryAt ?? Date.now() + REMOTE_FACTS_RETRY_MS;
+        this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+      }
+
+      if (retry || this.reviewFactsRetryAt !== undefined) {
         await Effect.runPromise(Effect.suspend(() => this.arm(this.harness.wake()))).catch(
           () => undefined,
         );
-      } else {
-        this.queueRemoteFacts();
       }
+
+      this.queueRemoteFacts();
     }
   }
 
@@ -12246,8 +12285,6 @@ export class Agent extends DurableObject<Env> {
       // A run of an automation: how its last turn ended, for the row `owner` settles (see
       // `recordRunEnd`). One field of the value the push already stores.
       ...(adopted.kind === "automation" && this.runEnd !== undefined && { runEnd: this.runEnd }),
-      ...(!this.reviewOutcomeSent &&
-        this.reviewOutcome !== undefined && { reviewOutcome: this.reviewOutcome }),
     };
 
     if (built.row.running === true && built.row.activity !== undefined)
@@ -15686,9 +15723,10 @@ export class Agent extends DurableObject<Env> {
         const factsAt = this.role === "session" ? (this.factsRetryAt ?? Infinity) : Infinity;
 
         const reviewAt =
-          this.reviewDeliveryWatch !== undefined || this.reviewOutcomeReady()
+          (this.factsSending ? undefined : this.reviewFactsRetryAt) ??
+          (this.reviewDeliveryWatch !== undefined || this.reviewOutcomeReady()
             ? now + 60_000
-            : Infinity;
+            : Infinity);
 
         // A failed run's notice retries in the same slot, for the same reason.
         const failedAt = this.role === "session" ? (this.failedRetryAt ?? Infinity) : Infinity;
@@ -15754,8 +15792,7 @@ export class Agent extends DurableObject<Env> {
             );
           }
 
-          if (this.reviewOutcomeReady() && this.factsRetryAt === undefined)
-            yield* Effect.promise(() => this.flushRemoteFacts());
+          if (this.reviewOutcomeReady()) yield* Effect.promise(() => this.flushRemoteFacts());
 
           // A failed run's notice retries here too: at least once, never in a tight loop.
           if (

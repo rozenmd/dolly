@@ -15,6 +15,7 @@ import { GitHubDeliveries, GitHubThreads, githubThreadKey } from "../src/github-
 import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
+import { ConversationWorkspace } from "../src/workspace";
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -1810,7 +1811,7 @@ it.each([false, true])(
     prompt.mockResolvedValue({ skip: "stale" });
     await stub.nudgeReview();
     await expect
-      .poll(() => runInDurableObject(stub, (agent) => agent["factsRetryAt"]))
+      .poll(() => runInDurableObject(stub, (agent) => agent["reviewFactsRetryAt"]))
       .toBeDefined();
 
     if (evicted) {
@@ -1822,7 +1823,7 @@ it.each([false, true])(
     const restarted = env.AGENT.getByName(sessionObjectNameOf(id));
 
     await runInDurableObject(restarted, async (agent) => {
-      agent["factsRetryAt"] = Date.now() - 1;
+      agent["reviewFactsRetryAt"] = Date.now() - 1;
       await agent.alarm();
       await agent["flushRemoteFacts"]();
     });
@@ -1956,6 +1957,7 @@ it("projects older facts as running and tolerates an older receiver stripping th
   const automation = await createReviewAutomation();
   const send = Agent.prototype.sessionFacts;
   const sequences: number[] = [];
+  const rawRef = "Bearer test-fixture-token-not-a-credential";
 
   const oldDecoder = Schema.Struct({
     publicId: Schema.String,
@@ -1975,6 +1977,7 @@ it("projects older facts as running and tolerates an older receiver stripping th
     const answer = await send.call(this, { ...legacy, ...decoded });
 
     if (reviewOutcome !== undefined) {
+      expect(facts.row.ref).toBe(rawRef);
       expect(answer).toEqual({ stored: sequences.length === 0, woke: true });
       sequences.push(facts.seq);
     }
@@ -1983,31 +1986,61 @@ it("projects older facts as running and tolerates an older receiver stripping th
   });
 
   reviewMock([]);
-  vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ skip: "stale" });
+  const prompt = vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
 
   const id = await deliverReview();
   const stub = env.AGENT.getByName(sessionObjectNameOf(id));
 
-  await expect.poll(() => runInDurableObject(stub, (agent) => agent["factsRetryAt"])).toBeDefined();
+  await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
+  await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
+  await runInDurableObject(stub, async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("Review not adopted");
+
+    await agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, adopted.conversation);
+
+      if (workspace.config === null) throw new Error("No review workspace");
+
+      workspace.config.ref = rawRef;
+    }, BACKGROUND_CONTEXT);
+  });
+  prompt.mockResolvedValue({ skip: "stale" });
+  await stub.nudgeReview();
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["reviewFactsRetryAt"]))
+    .toBeDefined();
   await runInDurableObject(stub, async (agent, state) => {
     for (let attempt = 1; attempt < 5; attempt += 1) {
-      agent["factsRetryAt"] = Date.now() - 1;
+      agent["reviewFactsRetryAt"] = Date.now() - 1;
       await agent.alarm();
     }
 
-    expect(agent["factsRetryAt"]).toBeUndefined();
-    expect(await state.storage.get("session-facts:review-replay")).toMatchObject({
+    expect(agent["reviewFactsRetryAt"]).toBeUndefined();
+    const pending = await state.storage.get("session-facts:review-replay");
+
+    expect(pending).toEqual({
       attempts: 5,
-      push: { seq: sequences[0], reviewOutcome: { status: "succeeded" } },
+      seq: sequences[0],
+      outcome: { status: "succeeded" },
       retryAt: expect.any(Number),
     });
+    expect(JSON.stringify(pending)).not.toContain(rawRef);
     await agent.alarm();
   });
   expect(sequences).toEqual(Array.from({ length: 5 }, () => sequences[0]));
   expect(await ownerFacts(id)).not.toHaveProperty("reviewOutcome");
   expect((await owner().automationRead(automation))?.runs).toMatchObject([{ status: "running" }]);
 
+  expect(await stub.archiveSession(id, true)).toEqual({ archived: true });
+  await expect.poll(() => ownerFacts(id)).toMatchObject({ row: { archived: true } });
+  expect(sequences).toEqual(Array.from({ length: 5 }, () => sequences[0]));
+
   const seq = (await ownerFacts(id))?.seq;
+
+  expect(seq).toBeGreaterThan(sequences[0] ?? Infinity);
+
   const spies = await instrumentAll(reviewKey);
 
   receiver.mockRestore();
@@ -2015,7 +2048,7 @@ it("projects older facts as running and tolerates an older receiver stripping th
     runInDurableObject(stub, (_, state) => state.abort("Evict after legacy reply")),
   ).rejects.toThrow();
   await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), async (agent) => {
-    agent["factsRetryAt"] = Date.now() - 1;
+    agent["reviewFactsRetryAt"] = Date.now() - 1;
     await agent.alarm();
     await agent["flushRemoteFacts"]();
   });
