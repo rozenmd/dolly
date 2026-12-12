@@ -483,11 +483,6 @@ const GetIssue = Schema.Struct({
   number: IssueNumber,
   after: Schema.optional(CommentId),
   limit: Schema.optional(PageLimit),
-  /**
-   * The NEWEST page instead of the oldest: the model's `issues get` reads a thread it is acting on
-   * (a reply can be far past the first page), so the reply it was told to read must be in it.
-   */
-  latest: Schema.optional(Schema.Boolean),
 });
 
 const ListIssues = Schema.Struct({
@@ -1528,6 +1523,8 @@ type OwnerReplyRow = {
   claim: number;
   /** The recipient the first claim resolved, or null when none was assigned then. */
   session: string | null;
+  /** 1 when the owner's Retry re-armed this row; a terminal failure then announces the project. */
+  rearmed: number;
   next_at: number;
   state: "pending" | "claimed" | "delivered" | "failed";
   reason: string | null;
@@ -1536,7 +1533,7 @@ type OwnerReplyRow = {
 };
 
 const OWNER_REPLY_COLUMNS =
-  "comment_id, at, attempts, claim, session, next_at, state, reason, claimed_at, settled_at";
+  "comment_id, at, attempts, claim, session, rearmed, next_at, state, reason, claimed_at, settled_at";
 
 /**
  * Record that `commentId` is a wake the project owes its session. Called ONLY inside the transaction
@@ -1818,6 +1815,8 @@ export class Projects extends DurableObject<Env> {
       -- The recipient this row was claimed for, recorded once: a lease retry after an ownership
       -- change still wakes the session that may already have the prompt, never a second one.
       session TEXT,
+      -- Set by the owner's Retry: a failure after a retry must reach the open issue (see settle).
+      rearmed INTEGER NOT NULL DEFAULT 0,
       next_at INTEGER NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('pending','claimed','delivered','failed')),
       reason TEXT,
@@ -1879,12 +1878,16 @@ export class Projects extends DurableObject<Env> {
 
       if (!columns.has("session_id")) sql.exec("ALTER TABLE issue ADD COLUMN session_id TEXT");
 
-      // Version 5's first shape had no recipient column; add it in place on an object an earlier
-      // build of this version created. Additive and nullable: a row without it re-resolves once.
+      // Version 5's earlier shapes lack the recipient and retry columns; add them in place on an
+      // object an earlier build of this version created. Additive: a row without them re-resolves
+      // once, and is not treated as re-armed.
       const outbox = this.columnsOf(sql, "owner_reply");
 
       if (outbox.size > 0 && !outbox.has("session"))
         sql.exec("ALTER TABLE owner_reply ADD COLUMN session TEXT");
+
+      if (outbox.size > 0 && !outbox.has("rearmed"))
+        sql.exec("ALTER TABLE owner_reply ADD COLUMN rearmed INTEGER NOT NULL DEFAULT 0");
     }
 
     if (role.kind === "directory") {
@@ -3192,16 +3195,13 @@ export class Projects extends DurableObject<Env> {
     const limit = pageLimit(decoded.value.limit);
 
     // One query carries the outbox's terminal state too (it is the same row set a thread read
-    // already needs, not a second round trip). `latest` reads the same page from the end, in
-    // ascending order, so an instruction to `issues get` can find a reply far down a long thread.
-    const latest = decoded.value.latest === true;
-
+    // already needs, not a second round trip).
     const rows = project.sql
       .exec<CommentReplyRow>(
         `SELECT ${COMMENT_COLUMNS}, r.state AS reply_state, r.reason AS reply_reason
          FROM comment c LEFT JOIN owner_reply r ON r.comment_id = c.id
          WHERE c.item_kind = 'issue' AND c.item_number = ? AND c.id > ?
-         ORDER BY c.id ${latest ? "DESC" : ""}
+         ORDER BY c.id
          LIMIT ?`,
         decoded.value.number,
         decoded.value.after ?? 0,
@@ -3209,11 +3209,9 @@ export class Projects extends DurableObject<Env> {
       )
       .toArray();
 
-    const page = latest ? rows.slice(0, limit).reverse() : rows.slice(0, limit);
+    const comments = rows.slice(0, limit).map(commentRecord);
 
-    const comments = page.map(commentRecord);
-
-    const thread = page.map((row) => {
+    const thread = rows.slice(0, limit).map((row) => {
       const comment = commentRecord(row);
       const delivery = ownerReplyDelivery(row.reply_state, row.reply_reason);
 
@@ -3233,9 +3231,7 @@ export class Projects extends DurableObject<Env> {
       issue: issueRecord(row, project.code),
       comments: thread,
       pulls,
-      // A newest page has no forward cursor: `after` moves forwards, and older comments are not
-      // part of what this read is for. A caller that needs the whole thread pages from the start.
-      nextAfter: latest ? null : rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
+      nextAfter: rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
     };
   }
 
@@ -4237,6 +4233,19 @@ export class Projects extends DurableObject<Env> {
 
     await this.armOwnerReplies();
 
+    // A retried reply that failed AGAIN is the one state an open issue cannot learn otherwise: the
+    // Retry action cleared its failure line while the row was pending, and no write follows. One
+    // feed event here makes the view reread and show the failure; a first-time failure is not
+    // announced (it changes no line the view was already showing).
+    const settled = ownerReplyRow(project.sql, comment);
+
+    if (applied && settled?.state === OWNER_REPLY_FAILED && settled.rearmed === 1)
+      await this.env.PROJECTS.getByName(DIRECTORY)
+        .announceProjects({ codes: [project.code] })
+        .catch((cause) =>
+          console.warn("projects_owner_reply_announce_failed", exceptionDetails(cause).message),
+        );
+
     return { applied };
   }
 
@@ -4279,7 +4288,7 @@ export class Projects extends DurableObject<Env> {
       project.sql.exec(
         `UPDATE owner_reply
          SET state = ?, at = ?, attempts = 0, claim = 0, next_at = ?, reason = NULL,
-             claimed_at = NULL, settled_at = NULL
+             claimed_at = NULL, settled_at = NULL, rearmed = 1
          WHERE comment_id = ?`,
         OWNER_REPLY_PENDING,
         at,

@@ -1495,6 +1495,15 @@ export function setTrackerReplyIsOwnerInputForTests(value: boolean | undefined):
  * one-line flip of the constant.
  */
 
+/**
+ * Whether a submitted prompt interrupts a response still thinking. The base rule is "whenever the
+ * input is queued"; the ONLY exception is a deduped retry of a tracker wake, whose first attempt
+ * already placed the input and interrupted for it.
+ */
+export function promptInterrupts(fresh: boolean, quietRetry: boolean, queued: boolean): boolean {
+  return (!quietRetry || fresh) && queued;
+}
+
 /** The one answer every `trackerReply` path gives (see `TrackerReplyAnswer`). */
 const CHECKED: TrackerReplyAnswer = { checked: true };
 
@@ -4294,7 +4303,7 @@ export class Agent extends DurableObject<Env> {
       `${token}-END`,
       ...(clipped
         ? [
-            `The reply above is truncated (600 of ${length} characters shown). Read the full reply with \`issues get\` on ${key} before acting.`,
+            `The reply above is truncated (600 of ${length} characters shown). Read the full reply with \`issues get\` on ${key} (limit: 100) before acting.`,
           ]
         : []),
       `Answer in the tracker with \`issues comment\` on ${key}.`,
@@ -4356,11 +4365,12 @@ export class Agent extends DurableObject<Env> {
         [],
         [],
         this.trackerReplyIsOwnerInput(),
+        true,
       );
 
     return this.homeOf(parsed).then((home) =>
       home === undefined
-        ? this.prompt(parsed, content, requestId, [], [], [], this.trackerReplyIsOwnerInput())
+        ? this.prompt(parsed, content, requestId, [], [], [], this.trackerReplyIsOwnerInput(), true)
         : this.env.AGENT.getByName(home).prompt(
             parsed,
             content,
@@ -4369,6 +4379,7 @@ export class Agent extends DurableObject<Env> {
             [],
             [],
             this.trackerReplyIsOwnerInput(),
+            true,
           ),
     );
   }
@@ -21171,9 +21182,6 @@ export class Agent extends DurableObject<Env> {
         const answer = await this.env.PROJECTS.getByName(target.objectName).getIssue({
           number: required(input.number, "`get` needs the issue number"),
           limit: Math.min(input.limit ?? 20, 100),
-          // The model reads a thread it is acting on: the newest page is where a reply it was told
-          // to read is, however long the thread grew before it.
-          latest: true,
         });
 
         return finish({ project: target.code, ...answer });
@@ -21673,9 +21681,12 @@ export class Agent extends DurableObject<Env> {
     documents: readonly PromptDocument[] = [],
     files: readonly PromptFile[] = [],
     asOwnerInput = true,
+    // Only a tracker wake sets this: a deduped retry of it must not repeat the fresh prompt's
+    // interrupt. Every other prompt keeps the base rule (see `promptInterrupts`).
+    quietRetry = false,
   ) {
     return this.rows.scope("run", () =>
-      this.startRun(id, content, requestId, images, documents, files, asOwnerInput),
+      this.startRun(id, content, requestId, images, documents, files, asOwnerInput, quietRetry),
     );
   }
 
@@ -21687,6 +21698,7 @@ export class Agent extends DurableObject<Env> {
     documents: readonly PromptDocument[],
     files: readonly PromptFile[],
     asOwnerInput: boolean,
+    quietRetry: boolean,
   ) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -21770,9 +21782,11 @@ export class Agent extends DurableObject<Env> {
 
             // Placed ahead of the follow-ups, it may cut a thinking response short even with
             // follow-ups queued: the boundary that ends the turn places it first.
-            // A deduped retry (same request id) already placed this input and interrupted for it:
-            // repeating the fresh prompt's side effects is not what a retry is for.
-            return { id, fresh, interrupts: fresh && steerQueued(inbox) };
+            return {
+              id,
+              fresh,
+              interrupts: promptInterrupts(fresh, quietRetry, steerQueued(inbox)),
+            };
           }, BACKGROUND_CONTEXT),
         );
 

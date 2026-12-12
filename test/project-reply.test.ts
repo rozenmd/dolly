@@ -8,7 +8,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as Schema from "effect/Schema";
-import { Agent, setTrackerReplyIsOwnerInputForTests } from "../src/agent";
+import { Agent, promptInterrupts, setTrackerReplyIsOwnerInputForTests } from "../src/agent";
 import { OwnerInputDoc } from "../src/automation-tool";
 import { DIRECTORY, Projects, projectObjectName, SCHEMA_VERSION } from "../src/projects";
 import { type ChiefRecord } from "../src/chief";
@@ -190,8 +190,8 @@ function replyRows(code: string) {
 function commentRows(code: string) {
   return runInDurableObject(projectObject(code), (_instance, state) =>
     state.storage.sql
-      .exec<{ comment_id: number; item_kind: string }>(
-        "SELECT id AS comment_id, item_kind FROM comment ORDER BY id",
+      .exec<{ comment_id: number; item_kind: string; author: string }>(
+        "SELECT id AS comment_id, item_kind, author FROM comment ORDER BY id",
       )
       .toArray(),
   );
@@ -1511,6 +1511,8 @@ it("writes no row for the issues tool, whatever author or by a model sends", asy
 
   expect(comments).toHaveLength(2);
   expect(comments.map((row) => row.item_kind)).toEqual(["issue", "issue"]);
+  // The model sent `author: "owner"`; the tool ignored it and stored the session's own id.
+  expect(comments.map((row) => row.author)).toEqual([home.publicId, home.publicId]);
 });
 
 it("records the tracker wake as the owner's own input through the one seam", async () => {
@@ -1646,28 +1648,59 @@ it("revokes the former owner's workers' member rows when ownership moves", async
   ).toMatchObject({ enabled: true, code: "ACME" });
 });
 
-it("reads the newest page, so the instructed `issues get` can find a late reply", async () => {
+it("the clipped wake's `issues get` instruction reaches the full reply with limit 100", async () => {
   const session = await startSession();
 
   await newProject("ACME", session);
   const number = await newIssue("ACME", "A long thread");
 
+  // Thirty comments written the tool's way (no outbox rows), then one long owner reply through the
+  // route: its wake is the only pending one.
   for (let index = 0; index < 30; index += 1)
-    expect((await comment("ACME", number, `Comment ${index}`)).status).toBe(201);
+    await projectObject("ACME").addComment(Date.now(), {
+      itemKind: "issue",
+      itemNumber: number,
+      body: `Comment ${index}`,
+      author: session,
+      requestId: uuid(),
+    });
 
-  const oldest = await projectObject("ACME").getIssue({ number });
+  const long = "z".repeat(601);
 
-  expect(oldest.comments).toHaveLength(20);
-  expect(oldest.comments[0]?.body).not.toBe("Comment 29");
-  expect(oldest.nextAfter).not.toBeNull();
+  expect((await comment("ACME", number, long)).status).toBe(201);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(session);
 
-  const newest = await projectObject("ACME").getIssue({ number, latest: true });
-  const ids = newest.comments.map((entry) => entry.id);
+  const [wake] = await wakes(session);
 
-  expect(newest.comments).toHaveLength(20);
-  expect(newest.comments.at(-1)?.body).toBe("Comment 29");
-  expect(newest.nextAfter).toBeNull();
-  expect(ids).toEqual([...ids].sort((left, right) => left - right));
+  expect(wake).toBeDefined();
+
+  // SAFETY: the expect above rules out undefined; `wakes` only ever returns strings.
+  const text = wake as string;
+
+  expect(text).toContain(
+    "Read the full reply with `issues get` on ACME-1 (limit: 100) before acting.",
+  );
+
+  // A plain `issues get` is unchanged: the oldest page with a forward cursor, and the reply is not
+  // on it. Following the message's `limit: 100` (the tool's own cap) does return the full reply.
+  const first = await projectObject("ACME").getIssue({ number });
+
+  expect(first.comments).toHaveLength(20);
+  expect(first.nextAfter).not.toBeNull();
+  expect(first.comments.some((entry) => entry.body === long)).toBe(false);
+
+  const followed = await projectObject("ACME").getIssue({ number, limit: 100 });
+
+  expect(followed.comments.at(-1)?.body).toBe(long);
+
+  // Paging forward still works, exactly as on the base.
+  const next = await projectObject("ACME").getIssue({
+    number,
+    after: first.nextAfter ?? undefined,
+  });
+
+  expect(next.comments[0]?.id).toBeGreaterThan(first.comments.at(-1)?.id ?? 0);
 });
 
 it("backs off when the claim itself fails, instead of spinning the alarm", async () => {
@@ -1898,4 +1931,71 @@ it("the seam test hook is inert outside the test binding", async () => {
 
   expect(after?.submissions.length).toBe((before?.submissions.length ?? 0) + 1);
   expect(await wakes(session)).toHaveLength(1);
+});
+
+it("announces a failure after Retry, so the open issue can show it again", async () => {
+  // No owner: every delivery fails `unassigned`.
+  await newProject("ACME");
+  const number = await newIssue("ACME");
+
+  const posted = await comment("ACME", number, "Nobody to wake");
+  const id = commentId(posted);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "failed", reason: "unassigned" }]);
+
+  const announce = vi.spyOn(Projects.prototype, "announceProjects");
+
+  spies.push(announce);
+
+  // The owner's Retry, at the object (the route announces its own write, which is not what this
+  // assertion is about). The alarm may settle the re-armed row before or after this call.
+  await projectObject("ACME").ownerReplyRetry(Date.now(), {
+    issue: number,
+    comment: id,
+    requestId: uuid(),
+  });
+
+  await runReplyAlarm("ACME");
+
+  await expect.poll(async () => (await replyRows("ACME"))[0]?.state).toBe("failed");
+
+  // The failure after a Retry is announced, so an open issue that cleared its line while the row
+  // was pending rereads and shows it again.
+  expect(announce).toHaveBeenCalledWith({ codes: ["ACME"] });
+});
+
+it("keeps the base interrupt rule for ordinary prompts and quiets only tracker retries", () => {
+  // An ordinary deduped retry: exactly the base answer (a queued input interrupts).
+  expect(promptInterrupts(false, false, true)).toBe(true);
+  expect(promptInterrupts(true, false, true)).toBe(true);
+  // A tracker wake's lease retry: the first attempt already interrupted, so it does not.
+  expect(promptInterrupts(false, true, true)).toBe(false);
+  expect(promptInterrupts(true, true, true)).toBe(true);
+  expect(promptInterrupts(false, true, false)).toBe(false);
+});
+
+it("uses the x-run fallback when every derived boundary candidate occurs", async () => {
+  const requestId = "tracker-reply:project-ACME:999";
+
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(requestId)),
+  );
+
+  const base = `owner-reply-${Array.from(digest.slice(0, 8), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("")}`;
+
+  // The text contains the base and all fifteen extensions: every candidate the derivation would
+  // normally use is present, so the guarantee comes from the appended x-run.
+  const text = [base, ...Array.from({ length: 15 }, (_, index) => `${base}-${index + 1}`)].join(
+    "\n",
+  );
+
+  const token = await runInDurableObject(owner(), (agent) =>
+    agent["trackerReplyBoundary"](requestId, text),
+  );
+
+  expect(token).toBe(`${base}-x`);
+  expect(text.includes(token)).toBe(false);
 });
