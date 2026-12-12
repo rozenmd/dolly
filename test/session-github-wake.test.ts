@@ -207,7 +207,13 @@ function ownerKeys() {
   return runInDurableObject(owner(), async (_, state) => [...(await state.storage.list()).keys()]);
 }
 
-type FixtureState = { head: string; hold: string | undefined; advanceAfterPost?: string };
+type FixtureState = {
+  head: string;
+  hold: string | undefined;
+  advanceAfterPost?: string;
+  response?: string;
+  rejectNextReview?: boolean;
+};
 
 type PostedReview = { number: number; commit: string };
 
@@ -263,7 +269,8 @@ function fixture() {
       }
 
       return stream(
-        "Looks good to me\n\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5",
+        state.response ??
+          "Looks good to me\n\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5",
       );
     }
 
@@ -352,6 +359,12 @@ function fixture() {
 
     if (reviews) {
       if (init?.method === "GET") return Response.json([]);
+
+      if (state.rejectNextReview) {
+        state.rejectNextReview = false;
+
+        return Response.json({ message: "Temporary review failure" }, { status: 503 });
+      }
 
       const body = JSON.parse(String(init?.body));
 
@@ -1039,6 +1052,101 @@ it.each([
     expect(prompts).toHaveLength(3);
   },
   240_000,
+);
+
+it.each(["reply", "handoff"])(
+  "does not nudge a review sleeping in its %s retry",
+  async (phase) => {
+    const { posted, prompts, state } = fixture();
+    const first = review(shaA);
+    const second = review(shaB);
+    const now = Date.now;
+    let clockOffset = 0;
+
+    vi.spyOn(Date, "now").mockImplementation(() => now() + clockOffset);
+    await abortAllDurableObjects();
+    await switchGitHub(true);
+
+    const previous = await created(first);
+    const ended = vi.spyOn(Agent.prototype, "githubReviewEnded").mockResolvedValue({ ok: true });
+
+    await session(previous).githubDeliver(first);
+    await expect.poll(() => prompts.length).toBe(1);
+    state.head = shaB;
+    await switchGitHub(false);
+    await expect(hook(pullPayload("synchronize", shaB))).resolves.toMatchObject({ status: 202 });
+
+    const task = (await threadOf(second))?.events[deliveryKey(second)];
+    const taskState = () => taskStateIn(owner(), task);
+
+    await expect
+      .poll(taskState)
+      .toMatchObject({ status: "sleeping", checkpoint: { phase: "deliver" } });
+
+    const predecessorWait = await taskState();
+
+    if (predecessorWait?.status !== "sleeping") throw new Error("No predecessor backstop");
+
+    const requests: string[] = [];
+
+    const abort = await runInDurableObject(owner(), (agent) => {
+      if (phase === "handoff") {
+        const deps = agent["githubHandoffDeps"];
+
+        vi.spyOn(deps, "owner").mockResolvedValue({ kind: "remote", publicId: previous });
+        vi.spyOn(deps, "remote").mockImplementation(async (_, message) => {
+          requests.push(message.requestId);
+
+          return requests.length === 1 ? { ok: false, error: "Retry handoff" } : { ok: true };
+        });
+      }
+
+      return vi
+        .spyOn(agent["harness"], "abortTask")
+        .mockRejectedValueOnce(new Error("Abort commit lost"));
+    });
+
+    if (phase === "reply") state.rejectNextReview = true;
+    else
+      state.response =
+        "Fix the crash.\nVERDICT: verdict=request_changes blocking=1 findings=1 confidence=5";
+
+    state.hold = undefined;
+    await expect.poll(() => ended.mock.calls).toContainEqual([previous, githubThreadKey(first)]);
+
+    clockOffset = predecessorWait.until - now() + 1;
+    await runInDurableObject(owner(), (agent) => agent.alarm());
+    await expect
+      .poll(taskState, { timeout: 10_000 })
+      .toMatchObject({ status: "sleeping", checkpoint: { phase, attempts: 1 } });
+
+    const retry = await taskState();
+
+    if (retry?.status !== "sleeping") throw new Error("No review retry");
+
+    expect(posted.map((entry) => entry.commit)).toEqual(phase === "reply" ? [] : [shaB]);
+    expect(requests).toHaveLength(phase === "handoff" ? 1 : 0);
+    ended.mockRestore();
+
+    expect(await owner().githubReviewEnded(previous, githubThreadKey(first))).toEqual({ ok: true });
+    expect((await threadOf(second))?.events[deliveryKey(second)]).toBe(task);
+    expect(abort).not.toHaveBeenCalled();
+    expect(await taskState()).toEqual(retry);
+
+    clockOffset = retry.until - now() + 1;
+    await runInDurableObject(owner(), (agent) => agent.alarm());
+    await expect
+      .poll(taskState, { timeout: 10_000 })
+      .toMatchObject({ status: "terminal", outcome: { status: "completed" } });
+    expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
+    expect(prompts).toHaveLength(2);
+    expect(requests).toEqual(
+      phase === "handoff"
+        ? Array.from({ length: 2 }, () => `review-handoff:${REPOSITORY}#${NUMBER}:${shaB}`)
+        : [],
+    );
+  },
+  60_000,
 );
 
 it("a review that is still joining announces nothing and wakes nobody until it has run", async () => {

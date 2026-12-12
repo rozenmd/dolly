@@ -4699,6 +4699,11 @@ export class Agent extends DurableObject<Env> {
       if (record?.state.status !== "sleeping" && record?.state.status !== "waiting")
         return undefined;
 
+      const checkpoint = record.state.checkpoint;
+
+      if (!Predicate.hasProperty(checkpoint, "phase") || checkpoint.phase !== "deliver")
+        return undefined;
+
       if (record.abortRequested || record.conversationId === undefined) return undefined;
 
       const input = Option.getOrUndefined(
