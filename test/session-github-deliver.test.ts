@@ -173,7 +173,7 @@ it("refuses another thread's delivery, starting nothing, and blocks it without m
     blocked: true,
   });
 
-  expect(await stub.githubDeliver(other)).toEqual({ error: expect.any(String) });
+  expect(await stub.githubDeliver(other)).toEqual({ error: expect.any(String), invalid: true });
 });
 
 it("accepts any thread's delivery for a session adopted before the thread was recorded", async () => {
