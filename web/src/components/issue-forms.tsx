@@ -464,21 +464,26 @@ export function IssueFormModal({
                 ))}
               </select>
             </label>
-            {status === "needs you" && (
-              <div className="issue-field">
-                <label htmlFor="issue-comment">Comment</label>
-                <textarea
-                  id="issue-comment"
-                  className="input issue-comment-input"
-                  value={comment}
-                  aria-describedby="issue-comment-hint"
-                  onChange={(event) => setComment(event.target.value)}
-                />
-                <span id="issue-comment-hint" className="issue-field-hint">
+            {/* Always shown: a note typed for one status must stay visible (and removable) when
+                the status changes, or a Save would publish text the form no longer shows. */}
+            <div className="issue-field">
+              {/* Its own id: the issue detail panel's comment box is `#issue-comment`. */}
+              <label htmlFor="issue-create-comment">Comment</label>
+              <textarea
+                id="issue-create-comment"
+                className="input issue-comment-input"
+                value={comment}
+                {...(status === "needs you" && {
+                  "aria-describedby": "issue-create-comment-hint",
+                })}
+                onChange={(event) => setComment(event.target.value)}
+              />
+              {status === "needs you" && (
+                <span id="issue-create-comment-hint" className="issue-field-hint">
                   An issue that needs you says what needs doing.
                 </span>
-              </div>
-            )}
+              )}
+            </div>
             {projectEpics.length > 0 && (
               <label className="issue-field">
                 <span>Epic</span>

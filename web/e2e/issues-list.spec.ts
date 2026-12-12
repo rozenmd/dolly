@@ -225,6 +225,9 @@ test(
     const createEpic = async (code: string, title: string) =>
       decodeEpic(await write("POST", `/projects/${code}/epics`, { title, requestId: uuid() }));
 
+    /** The comment every fixture `needs you` issue opens with: the object refuses one without. */
+    const FIXTURE_COMMENT = "Please pick this up.";
+
     const createIssue = async (
       code: string,
       title: string,
@@ -232,7 +235,12 @@ test(
       description?: string,
     ) => {
       const base = { title, status, requestId: uuid() } satisfies WriteBody;
-      const body = description ? { ...base, description } : base;
+
+      const body = {
+        ...base,
+        ...(status === "needs you" && { comment: FIXTURE_COMMENT }),
+        ...(description && { description }),
+      };
 
       return decodeIssue(await write("POST", `/projects/${code}/issues`, body));
     };
@@ -901,8 +909,10 @@ test(
       await page.reload();
       await dismissDialog(page);
       await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
-      await expect(page.locator(".issue-comment")).toHaveCount(2);
-      await expect(page.locator(".issue-comment p").first()).toHaveText(
+      // The issue's own first comment is the one it opened with, then the two written here.
+      await expect(page.locator(".issue-comment")).toHaveCount(3);
+      await expect(page.locator(".issue-comment p").first()).toHaveText("Please pick this up.");
+      await expect(page.locator(".issue-comment p").nth(1)).toHaveText(
         "Checked the callback order.",
       );
       await expect(page.locator(".issue-comment p").last()).toHaveText(
@@ -1032,7 +1042,10 @@ test(
       await page.getByLabel("Title", { exact: true }).fill("A form-created issue");
       await page.getByLabel("Description", { exact: true }).fill("Opened from the toolbar.");
       // The default status is `needs you`, which needs the comment that says what needs doing.
-      await page.getByLabel("Comment", { exact: true }).fill("Pick this up next.");
+      await page
+        .locator(".issue-form")
+        .getByLabel("Comment", { exact: true })
+        .fill("Pick this up next.");
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page).toHaveURL(
         new RegExp(`/issues/${formProject}-1\\?project=${formProject}$`),
