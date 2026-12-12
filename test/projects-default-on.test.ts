@@ -99,7 +99,7 @@ it("turns a fresh deployment on with its first request and writes GEN in the dir
   expect(rows.bootstrap).toMatch(/^\d+$/);
   // On is the absence of a choice: the first request does not write "true" over the default.
   expect(rows.enabled).toBeUndefined();
-  expect(rows.version).toBe("4");
+  expect(rows.version).toBe("5");
 
   // The list carries GEN, and the next read writes nothing more.
   const listed = await projects();

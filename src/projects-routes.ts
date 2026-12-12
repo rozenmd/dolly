@@ -240,7 +240,7 @@ const INVALID_INPUT = /\(failed: | is a reserved project code$/;
  * route answers as a 409, again in the object's words.
  */
 const CONFLICT =
-  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;|^Only a reply whose delivery gave up can be retried$/;
+  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;|^Only a reply that was not delivered can be retried$/;
 
 /**
  * One write on a `Projects` object, classified. The classification is the one difference from
@@ -507,10 +507,11 @@ const AnsweredComment = Schema.Struct({
   /**
    * Present only when the tracker tried to wake a session for this owner comment and could not:
    * `unassigned` (the project has no assigned session), `missing` (the assigned session does not
-   * exist) or `gave-up` (transient failures for 24 h). Absent for delivered replies and for every
-   * comment an agent wrote; additive, so an object one version behind answers none.
+   * exist), `gave-up` (transient failures for 24 h) or `paused` (the project was archived, or the
+   * tracker was turned off, before the wake). Absent for delivered replies and for every comment an
+   * agent wrote; additive, so an object one version behind answers none.
    */
-  delivery: Schema.optional(Schema.Literals(["unassigned", "missing", "gave-up"])),
+  delivery: Schema.optional(Schema.Literals(["unassigned", "missing", "gave-up", "paused"])),
 });
 
 /** One pull request linked to an issue, as the last read of it left it. */
@@ -1709,8 +1710,8 @@ const REARM_RULE = "Expected { requestId: UUID }";
 
 /**
  * `POST /api/projects/:code/issues/:number/comments/:comment/rearm`: the owner's Retry action for
- * one comment whose wake gave up (or had no session, or a session that is gone). Only a `failed`
- * outbox row can be re-armed; the object resets it to `pending` with a fresh 24 h window and sets
+ * one comment whose wake gave up (or had no session, a session that is gone, or a project that was
+ * paused). Only a `failed` outbox row can be re-armed; the object resets it to `pending` with a fresh 24 h window and sets
  * its alarm, and the answer's `delivery: "pending"` is what the issue view shows until the alarm
  * runs. The request id makes the action replayable, like every other write here.
  *
