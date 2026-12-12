@@ -18666,8 +18666,8 @@ export class Agent extends DurableObject<Env> {
     }
 
     // A take-over marker reads by the row that exists, never by the flag alone. A hosted row was
-    // handled above; a bare row is left open before the bound and may begin its stored copy at the
-    // bound; a gone row never begins without `ownedBy`, and with `ownedBy` never begins when that
+    // handled above; a bare row is left open before the bound and never begun here at any age; a
+    // gone row never begins without `ownedBy`, and with `ownedBy` never begins when that
     // conversation still exists.
     if (row === undefined && marker.takeover === true) {
       if (marker.ownedBy === undefined) {
@@ -18702,13 +18702,9 @@ export class Agent extends DurableObject<Env> {
     // A row that is not running cannot be begun: this path never begins a stored copy for a run
     // nothing can list, and never releases one. A row that does not yet name this session is the
     // normal repair's to record first: the mutating begun check must not submit a body before the
-    // row names the session it would settle. The one exception is the aged bare take-over, which is
-    // not hosted and begins its stored copy.
-    if (
-      row?.status !== "running" ||
-      (row.publicId !== publicId && !(row.publicId === undefined && marker.takeover === true))
-    )
-      return "open";
+    // row names the session it would settle. That includes an aged bare take-over; the repair's
+    // `startAutomationRun` records it and only then begins.
+    if (row?.status !== "running" || row.publicId !== publicId) return "open";
 
     const answer = await this.runCreationAnswer(publicId, requestId);
 

@@ -2706,6 +2706,47 @@ async function plantBareCopy(
   );
 }
 
+/** A real fall-back hosted run whose object copy is kept because its discard never answers. */
+async function hostedCopyWithKeptObject(created: { id: string }, secret: string, delivery: string) {
+  let abandoned: string | undefined;
+  let finishDiscard: () => void = () => {};
+
+  const discardPending = new Promise<void>((resolve) => {
+    finishDiscard = resolve;
+  });
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const lost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+
+    throw new Error("the adoption committed, its answer was lost");
+  });
+
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await discardPending);
+
+  const answered = await deliver(created.id, secret, '{"issue":"hosted race body"}', delivery);
+
+  expect(answered.status).toBe(202);
+
+  lost.mockRestore();
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  return {
+    abandonedId: abandoned,
+    finishDiscard,
+    discard,
+    hosted: answered.sessionId,
+  };
+}
+
 it("an old owner's inline automation begin writes no stored copy, and submits once", async () => {
   model(() => answer("Old owner run"));
 
@@ -3667,6 +3708,229 @@ it("answers the hosted duplicate when a stored creation loses its record race", 
     .toEqual([]);
 }, 90_000);
 
+it("repair's row read stalls while a fall-back hosted commit lands", async () => {
+  let now = Date.UTC(2035, 3, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Hosted repair race"));
+
+  await switchOn();
+
+  const created = await create({ name: "Repair race", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const key = "webhook:delivery-repair-row-race";
+  const markerKey = `create-open:run:${created.id}:${key}`;
+  const setup = await hostedCopyWithKeptObject(created, secret, "delivery-repair-row-race");
+
+  if (setup.hosted === undefined) throw new Error("the fall-back answered no hosted session");
+
+  // SAFETY: the hosted id is the decimal conversation id the fall-back answered.
+  const hosted = Number(setup.hosted) as ConversationId;
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  // The row looks like the bare claim the repair is about to read; the hosted task and its body
+  // already exist.
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+      const row = state?.runs.find((entry) => entry.key === key);
+
+      if (!state || !row) throw new Error("the run row is gone");
+
+      delete row.conversationId;
+      delete row.taskId;
+      row.status = "running";
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, { publicId: setup.abandonedId, takeover: true }),
+  );
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  let releaseRead: () => void = () => {};
+  let readReached: () => void = () => {};
+
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+
+  const readDone = new Promise<void>((resolve) => {
+    readReached = resolve;
+  });
+
+  const realRead = await runInDurableObject(owner(), (agent) => {
+    const real = agent["automationStateForRepair"];
+
+    agent["automationStateForRepair"] = async (id) => {
+      const state = await real.call(agent, id);
+
+      readReached();
+      await readGate;
+
+      return state;
+    };
+
+    return real;
+  });
+
+  const pending = runInDurableObject(owner(), (agent) =>
+    agent["abandonAutomationRun"](
+      { automationId: created.id, runKey: key },
+      { publicId: asPublicId(setup.abandonedId), takeover: true },
+      "hosted race",
+    ),
+  );
+
+  await readDone;
+
+  // The real fall-back's hosted row and marker cleanup land after the snapshot was read.
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+      const row = state?.runs.find((entry) => entry.key === key);
+
+      if (!state || !row) throw new Error("the run row is gone");
+
+      row.conversationId = hosted;
+      row.taskId = undefined;
+      row.status = "running";
+    }, BACKGROUND_CONTEXT);
+
+    await agent["ctx"].storage.delete(markerKey);
+  });
+
+  releaseRead();
+
+  expect(await pending).toBe("open");
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["automationStateForRepair"] = realRead;
+  });
+
+  expect(requests).toHaveLength(1);
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(setup.abandonedId)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+
+  setup.finishDiscard();
+  setup.discard.mockRestore();
+}, 90_000);
+
+it("releaseRun's row read stalls while a fall-back hosted commit lands", async () => {
+  let now = Date.UTC(2035, 3, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Hosted release race"));
+
+  await switchOn();
+
+  const created = await create({ name: "Release race", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const key = "webhook:delivery-release-row-race";
+  const markerKey = `create-open:run:${created.id}:${key}`;
+  const setup = await hostedCopyWithKeptObject(created, secret, "delivery-release-row-race");
+
+  if (setup.hosted === undefined) throw new Error("the fall-back answered no hosted session");
+
+  // SAFETY: the hosted id is the decimal conversation id the fall-back answered.
+  const hosted = Number(setup.hosted) as ConversationId;
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+      const row = state?.runs.find((entry) => entry.key === key);
+
+      if (!state || !row) throw new Error("the run row is gone");
+
+      delete row.conversationId;
+      delete row.taskId;
+      row.status = "running";
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, { publicId: setup.abandonedId, takeover: true }),
+  );
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  let releaseRead: () => void = () => {};
+  let readReached: () => void = () => {};
+
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+
+  const readDone = new Promise<void>((resolve) => {
+    readReached = resolve;
+  });
+
+  const realRead = await runInDurableObject(owner(), (agent) => {
+    const real = agent["automationState"];
+
+    agent["automationState"] = async (id) => {
+      const state = await real.call(agent, id);
+
+      readReached();
+      await readGate;
+
+      return state;
+    };
+
+    return real;
+  });
+
+  const pending = runInDurableObject(owner(), (agent) => agent["releaseRun"](created.id, key));
+
+  await readDone;
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+      const row = state?.runs.find((entry) => entry.key === key);
+
+      if (!state || !row) throw new Error("the run row is gone");
+
+      row.conversationId = hosted;
+      row.taskId = undefined;
+      row.status = "running";
+    }, BACKGROUND_CONTEXT);
+
+    await agent["ctx"].storage.delete(markerKey);
+  });
+
+  releaseRead();
+
+  expect(await pending).toBe("open");
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["automationState"] = realRead;
+  });
+
+  expect(requests).toHaveLength(1);
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(setup.abandonedId)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+
+  setup.finishDiscard();
+  setup.discard.mockRestore();
+}, 90_000);
+
 it("never begins a hosted copy when the marker vanished between list and abandon", async () => {
   let now = Date.UTC(2035, 1, 1, 0, 0);
 
@@ -4140,7 +4404,7 @@ it("waits out a bare take-over's bound, then begins its stored copy once", async
   expect((await transcript(String(id))).split("Aged bare takeover body").length - 1).toBe(1);
 }, 90_000);
 
-it("never begins a bare aged take-over when a hosted task already ran", async () => {
+it("rule pin: a hand-set bare aged take-over never begins beside a hosted task", async () => {
   let now = Date.UTC(2035, 2, 1, 0, 0);
 
   vi.spyOn(Date, "now").mockImplementation(() => now);
