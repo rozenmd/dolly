@@ -205,6 +205,7 @@ import {
 } from "./github-inbox";
 import {
   GitHubAcceptAnswer,
+  GitHubPendingAnswer,
   githubInboxName,
   type GitHubCreateForAnswer,
   type GitHubThreadHostAnswer,
@@ -2893,7 +2894,10 @@ export class Agent extends DurableObject<Env> {
       this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
     // A review that follows one whose session lives in an object of its own: `owner` asks that
     // object whether its delivery is still running, exactly as it asks the object that asked for a
-    // prompt. A record with no receipt yet is the creation window: still coming.
+    // prompt. An object-hosted thread has no receipt here (`admitGitHub` hands its delivery to the
+    // thread's inbox and returns before writing one), so a missing receipt says nothing about
+    // whether the review ended: the answer comes from the records that do exist - the inbox and the
+    // object itself (`remoteReviewComing`).
     previousLive: (thread) =>
       Effect.promise(async () => {
         const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
@@ -2907,9 +2911,12 @@ export class Agent extends DurableObject<Env> {
 
         if (publicId === undefined || delivery === undefined) return false;
 
-        if (record.events[delivery] === undefined) return true;
+        // A thread `owner` hosted wrote this receipt when it admitted the delivery: that task is
+        // `owner`'s own, and the object answers whether it is still running.
+        if (record.events[delivery] !== undefined)
+          return await this.remoteDeliveryLive(publicId, delivery);
 
-        return await this.remoteDeliveryLive(publicId, delivery);
+        return await this.remoteReviewComing(thread, publicId, delivery);
       }),
     slackNotice: this.slackNoticeTask,
     comment: (review, body) =>
@@ -15432,6 +15439,56 @@ export class Agent extends DurableObject<Env> {
 
       return undefined;
     }
+  }
+
+  /**
+   * Whether a review that lives in an object of its own is still coming, read from the two records
+   * that hold it: its thread's inbox (`pending`, which is `seen` written and `taken` not yet) and the
+   * object itself (`githubDeliveryLive`, the task that delivery started).
+   *
+   * `owner` writes nothing new to answer this, and could not: `admitGitHub` hands an object-hosted
+   * thread's delivery to its inbox and returns before it writes a receipt, so `events` is empty for
+   * ever for one of those threads. A missing receipt is a fact about where the thread lives, not
+   * about the review still coming - which is why this asks the two records that exist instead.
+   *
+   * `undefined` when either read failed (an unreachable inbox or object, a build without the
+   * method): the join treats that as "still coming", because a predecessor `owner` cannot see must
+   * never end the successor's delivery unposted. `false` only when both answered: the inbox has
+   * taken the delivery and the object says its task is no longer live - the review has ended.
+   */
+  private async remoteReviewComing(
+    thread: string,
+    publicId: PublicSessionId,
+    delivery: string,
+  ): Promise<boolean | undefined> {
+    let pending: boolean;
+
+    try {
+      const answer = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubPendingAnswer)(
+          await this.env.GITHUB_INBOX.getByName(githubInboxName(thread)).pending(thread, delivery),
+        ),
+      );
+
+      // An inbox this build cannot read has not answered: still coming.
+      if (answer === undefined) return undefined;
+
+      pending = answer.pending;
+    } catch (error) {
+      console.warn("github_inbox_pending_failed", {
+        event: "github_inbox_pending_failed",
+        thread,
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+
+    // Accepted and not taken yet: the delivery is on its way to the object (the creation window
+    // included), so the review has not run.
+    if (pending) return true;
+
+    return await this.remoteDeliveryLive(publicId, delivery);
   }
 
   /**
