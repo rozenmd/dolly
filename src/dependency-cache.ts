@@ -3,7 +3,6 @@ import type { WorkspaceConfig } from "./workspace";
 
 const maxArchiveBytes = 512 * 1024 * 1024;
 
-/** The outbound capability supplies the repository; the sandbox cannot choose another prefix. */
 export async function dependencyCache(
   request: Request,
   bucket: R2Bucket,

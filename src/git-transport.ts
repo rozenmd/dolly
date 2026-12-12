@@ -11,12 +11,6 @@ import {
 } from "./repository-privacy";
 import { exceptionDetails } from "./diagnostics";
 
-/**
- * Reachable from every sandbox. Besides package registries, raw.githubusercontent.com serves
- * pinned files from public GitHub repositories, such as OpenAPI schemas that code generators
- * download, and Playwright's CDN mirrors serve the browsers `playwright install` downloads.
- * Requests carry no credentials: the outbound strips auth headers.
- */
 const defaultNetworkHosts = new Set([
   "registry.npmjs.org",
   "registry.yarnpkg.com",
@@ -26,28 +20,18 @@ const defaultNetworkHosts = new Set([
   "playwright.download.prss.microsoft.com",
 ]);
 
-/**
- * Official toolchain distribution hosts and the package registries those toolchains use,
- * reachable from every sandbox for reads only (GET and HEAD), so setup can install the
- * toolchains a repository declares (container/toolchains.py) and agents can fetch their
- * modules, providers and packages afterwards. A `path` limits a shared host to one prefix:
- * proxy.golang.org redirects module zips to its own Cloud Storage bucket, and the rest of
- * storage.googleapis.com stays closed. See docs/toolchains.md.
- */
 const readOnlyNetworkHosts: { host: string; path?: string }[] = [
-  // Go: module proxy (also serves the golang.org/toolchain releases) and checksum database.
   { host: "proxy.golang.org" },
   { host: "sum.golang.org" },
   { host: "storage.googleapis.com", path: "/proxy-golang-org-prod/" },
-  // Terraform: releases (Terraform itself and HashiCorp's providers) and the public registry.
+
   { host: "releases.hashicorp.com" },
   { host: "registry.terraform.io" },
-  // Python: the package index and the files it serves.
+
   { host: "pypi.org" },
   { host: "files.pythonhosted.org" },
 ];
 
-/** Whether a sandbox may send `request` to `url` without the owner adding the host. */
 function readOnlyDestination(method: string, url: URL) {
   if (method !== "GET" && method !== "HEAD") return false;
   const host = url.hostname.toLowerCase();
@@ -57,34 +41,16 @@ function readOnlyDestination(method: string, url: URL) {
   );
 }
 
-/** What a git request asks the session's object for: one repository, read or write. */
 export type GitGrantRequest = { repository: string; write: boolean };
 
-/** What a guard asks for: the checkout's own repository, which the sandbox pins. */
 export type GitFactsRequest = { repository: string };
 
-/**
- * The one thing a burst of git requests reuses: the installation token for this checkout's
- * repository, scoped to whether the burst may write. Nothing else is cached, because every guard
- * fact (the default branch, the destination's visibility, the inventory) is read where it is used.
- */
 export type GitGrant = { token: string };
 
-/** The default branch the ref rule refuses, read for every receive-pack POST. */
 export type GitFacts = { defaultBranch: string };
 
-/**
- * The public-write guard's policy, as `GitHub.publicWriteContext` answers it: whether the
- * repository is public, and when it is, every repository the App can reach with its visibility.
- * Read only for a POST that carries ref updates: nothing else is published.
- */
 export type GitPolicy = { public: false } | { public: true; repositories: KnownRepository[] };
 
-/**
- * A guard fact the object asked could not answer. `not_connected` means it holds no GitHub App
- * state: a session object holds none of its own, and borrows the owner's. Either way the sandbox
- * asks `owner` next, which holds the App (see Sandbox.gitGrant).
- */
 export type GitRefusal = { ok: false; code: "not_connected" | "failed" };
 
 export type GitGrantResult = { ok: true; grant: GitGrant } | GitRefusal;
@@ -93,59 +59,32 @@ export type GitFactsResult = { ok: true; facts: GitFacts } | GitRefusal;
 
 export type GitPolicyResult = { ok: true; policy: GitPolicy } | GitRefusal;
 
-/** The Worker code beside the sandbox that a git request borrows: neither is the control plane. */
 export type GitDeps = {
-  /** A token from the checkout's own sandbox, which holds it for one git operation. */
   grant(request: GitGrantRequest): Promise<GitGrantResult>;
-  /** The default branch as it is now, for the POST whose refs are validated against it. */
+
   facts(request: GitFactsRequest): Promise<GitFactsResult>;
-  /** The destination's visibility and the inventory, for a POST with ref updates to scan. */
+
   policy(request: GitFactsRequest): Promise<GitPolicyResult>;
-  /** Run the push scan in the sandbox that pushes (see pushScanScript). */
+
   scanPush(script: string): Promise<{ exitCode: number; stdout: string }>;
 };
 
-/**
- * How long one token serves consecutive git requests from one sandbox: a clone, fetch or push is a
- * burst of two or three HTTP requests, and the sandbox reuses the token for the rest of the burst.
- * Fifteen seconds of silence ends the operation, so a revoked account stops git within that window
- * of the sandbox's last git request and a new operation always asks again.
- */
 export const GIT_GRANT_IDLE_MS = 15_000;
 
-/**
- * The longest one token is reused, however busy git is: a session that pushes continuously still
- * re-reads the App's allowlist every two minutes. Both the object that mints a grant and the one
- * that borrows its App state read that state fresh when they answer (Sandbox.gitGrant,
- * Agent.gitGrant), so the windows never stack: a revocation is seen within fifteen seconds of the
- * sandbox's last git request, and never later than two minutes.
- */
 export const GIT_GRANT_MAX_MS = 2 * 60_000;
 
-/** A checked receive-pack request: forward `body`, or refuse it with `pushRefusal`. */
 export type CheckedPush =
   | {
       accepted: true;
       body: ReadableStream<Uint8Array>;
-      /** The commits the push points branches at, for the public-write guard. */
+
       updates: string[];
       sideband: boolean;
     }
   | { accepted: false; sideband: boolean };
 
-/** Capabilities that make git demultiplex the receive-pack response into sideband channels. */
 const SIDEBAND = new Set(["side-band", "side-band-64k"]);
 
-/**
- * Every receive-pack command must update a branch other than `defaultBranch` and never delete
- * one. Force pushes are allowed: to the server they are ordinary updates.
- *
- * A body that is exactly one flush packet is git's probe: before streaming a pack larger than
- * http.postBuffer (1 MiB by default) it posts `0000` to check that the endpoint answers. It
- * carries no commands, so it changes nothing, and refusing it fails the push with a bare
- * `RPC failed; HTTP 403`. Pushing a new branch from a shallow checkout hits this whenever the
- * default branch has moved on: without a shared commit git sends the whole tree.
- */
 export async function checkedPush(
   body: ReadableStream<Uint8Array> | null,
   defaultBranch: string,
@@ -192,11 +131,9 @@ export async function checkedPush(
         if (!/^[0-9a-f]{4}$/.test(header)) break read;
         const length = Number.parseInt(header, 16);
 
-        // A flush ends the command list, which must hold at least one update.
         if (length === 0) {
           if (updates.length > 0) return { accepted: true, body: forward(), updates, sideband };
 
-          // Only a lone flush, with nothing before or after it, is the probe.
           if (offset !== 0 || prefix.length !== 4) break read;
 
           while (true) {
@@ -229,7 +166,6 @@ export async function checkedPush(
 
         if (offset > 65_536) break read;
 
-        // Shallow clones announce their boundary commits before ref updates.
         if (/^shallow [0-9a-f]{40}$/.test(packet)) {
           if (updates.length > 0) break read;
           continue;
@@ -237,7 +173,6 @@ export async function checkedPush(
 
         const [command, capabilities] = packet.split("\0");
 
-        // The first command lists the capabilities, which say how the refusal can be shown.
         if (updates.length === 0 && capabilities !== undefined)
           sideband = capabilities.split(" ").some((capability) => SIDEBAND.has(capability));
 
@@ -271,11 +206,6 @@ export async function checkedPush(
   }
 }
 
-/**
- * Refuse a receive-pack request so git shows why. Git prints no body for a failed RPC, only
- * `RPC failed; HTTP 403`, but it prints sideband channel 3 as `remote: <reason>` and then fails
- * the push, so a client that asked for a sideband gets the reason there.
- */
 export function pushRefusal(reason: string, sideband: boolean) {
   if (!sideband) return new Response(reason, { status: 403 });
   const payload = new TextEncoder().encode(`\x03${reason}\n`);
@@ -292,13 +222,6 @@ export function pushRefusal(reason: string, sideband: boolean) {
   });
 }
 
-/**
- * Why a push to a public repository is refused (see repository-privacy.ts): the commits it points
- * branches at name a repository the App can reach that isn't public, in their messages or the lines
- * they add. The pushing sandbox scans its own repository, so every push is checked, from workspace
- * push or git in the shell, in any worktree. It fails closed: a push that can't be scanned is
- * refused.
- */
 export async function publicPushRefusal(
   policy: GitPolicy,
   repository: string,
@@ -328,16 +251,6 @@ export async function publicPushRefusal(
     : undefined;
 }
 
-/**
- * One git HTTP request: the route and the push guards run here, in Worker code beside the sandbox,
- * and the request then goes to github.com directly — no Durable Object is on the byte path.
- *
- * Only the installation token is reused across a git operation (the sandbox holds it for the
- * burst). Every guard fact is read where the guard uses it: the default branch for each
- * receive-pack POST, and the destination's visibility with the inventory for the POST that carries
- * ref updates — so a repository that became public, or a branch that became the default, since the
- * token was minted is judged on what it is now, exactly as when the request went through `owner`.
- */
 export async function gitTransport(
   request: Request,
   workspace: WorkspaceConfig,
@@ -375,8 +288,6 @@ export async function gitTransport(
     if (!granted.ok) return failure();
 
     if (request.method === "POST" && route.write) {
-      // The refs a POST carries are judged against the default branch as it is now, not one a
-      // cached grant named: a branch that became the default since must still be refused.
       const read = await deps.facts({ repository: workspace.repository });
 
       if (!read.ok) return failure();
@@ -390,9 +301,6 @@ export async function gitTransport(
 
       body = checked.body;
 
-      // The publication check runs only for a POST with ref updates, on the destination's
-      // visibility as it is now: discovery and git's `0000` probe publish nothing and load no
-      // inventory. A policy that cannot be read refuses the push (fail closed).
       if (checked.updates.length) {
         const policy = await deps.policy({ repository: workspace.repository });
 
@@ -445,22 +353,14 @@ export async function gitTransport(
   } catch (error) {
     return failure(error);
   } finally {
-    // The response owns the body once github.com accepted it; a request that never got there, or
-    // that was refused here, leaves the container's stream unread, so release it.
     if (body && !body.locked) await body.cancel().catch(() => {});
   }
 }
 
-/** Only a Sandbox can mint this per-conversation capability through ctx.exports. */
 export class WorkspaceOutbound extends WorkerEntrypoint<
   Env,
   WorkspaceConfig & { dependencyCacheToken?: string; sandbox?: string }
 > {
-  /**
-   * The Durable Object that owns this checkout: it holds the git grant cache and runs the push
-   * scan, and it is the sandbox that minted this entrypoint. Undefined only for props no Sandbox
-   * writes, which then answer as a failed grant rather than reaching another checkout's object.
-   */
   private checkout() {
     const id = this.ctx.props.sandbox;
 

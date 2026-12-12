@@ -7,7 +7,6 @@ import {
 } from "./documents";
 import { MAX_FILE_BYTES, MAX_FILES } from "../../../src/attachment-files";
 
-/** A screenshot attached to a prompt, sent as base64 alongside its text. */
 export type ImageAttachment = {
   readonly kind: "image";
   readonly id: string;
@@ -18,7 +17,6 @@ export type ImageAttachment = {
   readonly preview: string;
 };
 
-/** A PDF attached to a prompt, sent as base64 and read by the model as the file itself. */
 export type DocumentAttachment = {
   readonly kind: "document";
   readonly id: string;
@@ -29,10 +27,6 @@ export type DocumentAttachment = {
   readonly pages: number;
 };
 
-/**
- * Any other file (CSV, logs, archives, office documents, media): sent as base64, written into the
- * session's sandbox for the agent to read, and never sent to the model (`src/files.ts`).
- */
 export type FileAttachment = {
   readonly kind: "file";
   readonly id: string;
@@ -47,10 +41,8 @@ export const MAX_IMAGES = 4;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
-/** Some platforms leave a dropped PDF's type empty; its extension still says what it is. */
 const isPdf = (file: File) => file.type === PDF_TYPE || (!file.type && /\.pdf$/i.test(file.name));
 
-/** No more attachments fit once every kind is at its limit. */
 export const attachmentsFull = (attachments: readonly Attachment[]) =>
   count(attachments, "image") >= MAX_IMAGES &&
   count(attachments, "document") >= MAX_DOCUMENTS &&
@@ -59,11 +51,8 @@ export const attachmentsFull = (attachments: readonly Attachment[]) =>
 const count = (attachments: readonly Attachment[], kind: Attachment["kind"]) =>
   attachments.filter((item) => item.kind === kind).length;
 
-// Only dimensions, never image bytes. The served URL is content-addressed (src/images.ts), so
-// two attachments named e.g. 'image.png' cannot give each other the wrong aspect ratio.
 const recentImageSizes = new Map<string, { width: number; height: number }>();
 
-/** Reserve a recently attached image's natural size while the transcript's copy downloads. */
 export function localImageSize(src: string) {
   return src.startsWith("/api/screenshots/") ? recentImageSizes.get(src) : undefined;
 }
@@ -88,9 +77,7 @@ async function rememberImageSize(file: File, preview: string) {
     recentImageSizes.set(src, { width: image.naturalWidth, height: image.naturalHeight });
 
     if (recentImageSizes.size > 128) recentImageSizes.delete(recentImageSizes.keys().next().value!);
-  } catch {
-    // A preview the browser cannot decode can still be attached; there is no size to reserve.
-  }
+  } catch {}
 }
 
 function base64(file: Blob) {
@@ -102,7 +89,6 @@ function base64(file: Blob) {
   });
 }
 
-/** "1.5 MB", "12 KB" or "300 bytes": how big a file is, for chips and limit messages. */
 export function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} byte${bytes === 1 ? "" : "s"}`;
 
@@ -114,10 +100,6 @@ export function formatSize(bytes: number) {
 const MAX_FILE_MB = MAX_FILE_BYTES / 1024 / 1024;
 const MAX_TOTAL_MB = MAX_ATTACHMENT_BYTES / 1024 / 1024;
 
-/**
- * Reads attached files: screenshots and PDFs for the model to read natively, and any other file for
- * the sandbox. Returns the accepted attachments and a message for any rejected ones.
- */
 export async function readAttachments(
   files: Iterable<File>,
   existing: readonly Attachment[],
@@ -239,14 +221,12 @@ export async function readAttachments(
 
 type PromptDocumentBody = { name: string; mimeType: string; pages: number; data: string };
 
-/** The prompt body's attachment fields. */
 type AttachmentsBody = {
   images?: { mimeType: string; data: string; name?: string }[];
   documents?: PromptDocumentBody[];
   files?: { name: string; data: string }[];
 };
 
-/** The prompt body's `images`, `documents` and `files`, omitting each when there are none. */
 export function attachmentsBody(attachments: readonly Attachment[]) {
   const body: AttachmentsBody = {};
 

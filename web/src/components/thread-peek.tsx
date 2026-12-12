@@ -10,11 +10,6 @@ import { PullRequestIcon } from "./sidebar";
 import { ThreadDot, type ThreadSession } from "./threads";
 import { IconButton } from "./ui";
 
-/**
- * A thread opened inside the session summary: where it stands first (its state, its pull request
- * and diff), then its conversation, live, and a box to keep talking to it. Back returns to the
- * thread list; the expand button opens the thread as its own page when it needs the room.
- */
 export function ThreadPeek({
   id,
   session,
@@ -28,14 +23,14 @@ export function ThreadPeek({
   lookup: (id: string) => ThreadSession | undefined;
   onBack: () => void;
   onOpenFull: (id: string) => void;
-  /** Open another thread here: one this thread started. */
+
   onOpenThread: (id: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<{ id: string; value: typeof Snapshot.Type }>();
   const [error, setError] = useState("");
   const [choices] = useState(() => new Map<string, Map<string, boolean>>());
   const scroll = useRef<HTMLDivElement>(null);
-  // Opens on where the thread stands; once the reader scrolls to the end, new messages keep them there.
+
   const follow = useRef(false);
   const view = snapshot?.id === id ? snapshot.value : undefined;
   const turns = view ? turnsFromSnapshot(view) : [];
@@ -159,17 +154,10 @@ export function ThreadPeek({
   );
 }
 
-/** Unsent replies by thread, kept while the thread view switches between threads. */
 const drafts = new Map<string, string>();
 
-/**
- * Each thread's last failed send, kept beside its draft: retrying the same text reuses its request
- * ID, even after the thread view was closed and reopened, so a message the server accepted before
- * the connection dropped is not run twice.
- */
 const retries = new Map<string, { content: string; requestId: string }>();
 
-/** The box under a thread: a message goes straight to the thread's agent, as if typed in it. */
 function ThreadReply({ id }: { id: string }) {
   const [text, setText] = useState(() => drafts.get(id) ?? "");
   const [pending, setPending] = useState(false);
@@ -211,7 +199,7 @@ function ThreadReply({ id }: { id: string }) {
           placeholder="Message this thread"
           rows={1}
           value={text}
-          // Held while sending, so the draft that a successful send clears is the one it sent.
+
           readOnly={pending}
           onChange={(event) => {
             setText(event.target.value);

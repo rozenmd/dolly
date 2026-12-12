@@ -5,18 +5,8 @@ import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
 const token = "test-session-token";
 const owner = { id: 1, login: "octocat" };
 
-/**
- * Request headers for a browser signed in with GitHub as the owner. Call `signIn` first: it fills
- * this object's `Cookie` with a valid signed access cookie and the renewal credential, so a request
- * is authenticated in the Worker isolate without touching an object.
- */
 export const headers = { Cookie: "" };
 
-/**
- * Seed the owner, one legacy session record and the `auth` object a completed GitHub device sign-in
- * would leave behind. `owner`'s legacy record is what a browser signed in before the `auth` object
- * existed still holds; the auth record is what every later request uses.
- */
 export async function signIn() {
   const digest = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),

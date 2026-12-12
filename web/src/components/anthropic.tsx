@@ -40,7 +40,7 @@ export function AnthropicConnection({
   variant = "panel",
 }: {
   onConnection: (connected: boolean) => void;
-  /** "row" renders a compact settings row matching the ChatGPT connection. */
+
   variant?: "panel" | "row";
 }) {
   const [expanded, setExpanded] = useState(false);

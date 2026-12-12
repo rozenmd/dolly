@@ -6,7 +6,6 @@ import { MAX_WEBHOOK_BYTES } from "./github-webhook";
 import { rpc } from "./operations";
 import type { Env } from "./env";
 
-/** Only this named entrypoint is bound to the public webhook Worker. */
 export class GitHubIngress extends WorkerEntrypoint<Env> {
   override async fetch(request: Request) {
     if (new URL(request.url).pathname !== "/hooks/github" || request.method !== "POST")

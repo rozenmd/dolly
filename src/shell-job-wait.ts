@@ -3,13 +3,6 @@ import { defineTask, type ConversationId, type Harness } from "@earendil-works/p
 import { shellJobMessage, type CiWaitOutcome } from "./ci-wait-message";
 import { shellJobPollDelay, type ShellJobStatus } from "./shell-job";
 
-/**
- * Tells a session when one of its background shell commands ends. It sleeps in Pi's durable task
- * store between looks at the Sandbox, so it survives restarts and Durable Object eviction, and
- * each look keeps the container from idling out under the command (Sandbox.probeJob). The result
- * steers a running turn, as opencode's background notices do, or starts the next one.
- */
-
 type JobWaitInput = {
   readonly sandboxId: string;
   readonly jobId: string;
@@ -21,18 +14,14 @@ type JobWaitState = { readonly phase: "poll"; readonly polls: number };
 
 type JobWaitResult = { readonly outcome: CiWaitOutcome | "stopped" };
 
-/** How the Worker reads a job: Sandbox.shellJobStatus over RPC. */
 export type ShellJobReads = (sandboxId: string, jobId: string) => Promise<ShellJobStatus>;
 
-/** Give up following a job after this long; its supervisor stops it well before. */
 const FOLLOW_LIMIT_MS = 3 * 60 * 60 * 1000;
 
-/** Commands shown in a notice's headline are cut to this many characters. */
 const HEADLINE_COMMAND = 80;
 
 const fence = (text: string) => `\`\`\`\n${text.replaceAll("```", "``​`")}\n\`\`\``;
 
-/** The notice's outcome, headline and detail for a job that is no longer running. */
 export function shellJobNotice(status: ShellJobStatus, command: string) {
   const short =
     command.length > HEADLINE_COMMAND ? `${command.slice(0, HEADLINE_COMMAND - 1)}…` : command;
@@ -89,13 +78,11 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
         const { polls } = task.state.checkpoint;
         const now = runtime.now();
 
-        // The read happens outside the commit; a crash before the commit just reads again.
         let status: ShellJobStatus | undefined;
 
         try {
           status = await reads()(task.input.sandboxId, task.input.jobId);
         } catch {
-          // A failed look (an RPC hiccup) is retried at the next poll, not reported.
           status = undefined;
         }
 
@@ -111,7 +98,6 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
           return;
         }
 
-        // Stopped through shell_jobs: whoever stopped it already has its result.
         if (status?.stopped || status?.state === "unknown")
           return runtime.commit(
             () => ({
@@ -139,7 +125,7 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
                 "Act on this result if your work depends on it; otherwise carry on with what you were doing.",
             }),
             requestId: `shell-job:${task.id}`,
-            // Joins a running turn at its next boundary, or starts one.
+
             whenBusy: "steer",
           });
 
@@ -155,7 +141,6 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
   });
 }
 
-/** Start following a background job for its conversation. */
 export async function followShellJob(
   harness: Harness,
   task: ReturnType<typeof shellJobWaitTask>,
@@ -171,7 +156,7 @@ export async function followShellJob(
     await tx.createTask(
       task,
       { ...input, createdAt: Date.now() },
-      // Background: a stopped turn must not cancel the notice of a command that keeps running.
+
       { ownership: { kind: "conversation" }, background: true },
     );
   }, context);

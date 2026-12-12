@@ -3,10 +3,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { attempt } from "./operations";
 
-/** Slack request bodies are capped at 1 MiB. */
 export const MAX_SLACK_BYTES = 1_048_576;
 
-/** Slack request timestamps must be within five minutes. */
 const MAX_SKEW_SECONDS = 300;
 
 export const SlackId = Schema.String.check(Schema.isPattern(/^[A-Z0-9]{2,32}$/));
@@ -49,7 +47,6 @@ const Envelope = Schema.Union([
 
 export type SlackMessageEvent = typeof MessageEvent.Type;
 
-/** One admitted DM or mention. `threadTs` is the thread the reply goes to. */
 export const SlackDelivery = Schema.Struct({
   kind: Schema.Literals(["direct_message", "mention"]),
   channel: SlackId,
@@ -57,7 +54,7 @@ export const SlackDelivery = Schema.Struct({
   threadTs: Ts,
   user: SlackId,
   text: Schema.String,
-  /** True when this continues an existing thread rather than starting one. */
+
   reply: Schema.Boolean,
   files: Schema.Array(
     Schema.Struct({
@@ -85,10 +82,6 @@ export function shouldHandleDirectMessage(event: SlackMessageEvent) {
   );
 }
 
-/**
- * True when the sender belongs to another Slack workspace (a Slack Connect partner in a
- * shared channel). A sender with no team is external only in a shared channel.
- */
 export function isExternalSlackSender(check: {
   senderTeamId: string | null;
   homeTeamId: string | null;
@@ -109,7 +102,6 @@ export function slackEventSenderTeam(event: SlackMessageEvent) {
 const hex = (bytes: ArrayBuffer) =>
   Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
-/** Slack's v0 HMAC over `v0:<timestamp>:<exact body>`, compared in constant time. */
 export const verifySlackSignature = Effect.fn("Slack.verifySignature")(function* (
   secret: string,
   body: ArrayBuffer,
@@ -174,7 +166,6 @@ export const parseSlackEvent = (body: ArrayBuffer): ParsedSlackEvent => {
       ? "mention"
       : null;
 
-  // Edits, deletions and other subtypes carry no sender; only messages and file shares start work.
   if (
     !kind ||
     (event.subtype && event.subtype !== "file_share") ||
@@ -194,7 +185,6 @@ export const parseSlackEvent = (body: ArrayBuffer): ParsedSlackEvent => {
   };
 };
 
-/** Remove the bot's own mention so the prompt reads as the person's request. */
 export function slackPromptText(text: string, botUserId: string | null) {
   const cleaned = botUserId ? text.replaceAll(`<@${botUserId}>`, "") : text;
 
@@ -208,7 +198,6 @@ export function slackPromptText(text: string, botUserId: string | null) {
     .trim();
 }
 
-/** A Markdown table row's cells, or undefined for a line that isn't one. */
 function tableCells(line: string) {
   const trimmed = line.trim();
 
@@ -228,7 +217,6 @@ function tableCells(line: string) {
 const isSeparator = (cells: readonly string[]) =>
   cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
 
-/** Slack has no tables: each Markdown table becomes a code block with aligned columns. */
 function tablesToCode(markdown: string) {
   const lines = markdown.split("\n");
   const out: string[] = [];
@@ -286,14 +274,9 @@ function tablesToCode(markdown: string) {
   return out.join("\n");
 }
 
-/** Slack drops leading spaces, so every two of a list item's indent become an em space. */
 const indent = (spaces: string) =>
   "\u2003".repeat(Math.ceil(spaces.replace(/\t/g, "  ").length / 2));
 
-/**
- * Slack mrkdwn from model Markdown: bold, links, headings, strike-through, nested lists (their
- * indent kept), and tables as aligned code blocks. Code is left alone.
- */
 export function markdownToSlack(markdown: string) {
   return tablesToCode(markdown)
     .split(/(```[\s\S]*?```|`[^`\n]+`)/g)
@@ -318,14 +301,11 @@ export function markdownToSlack(markdown: string) {
     .join("");
 }
 
-/** Under Slack's recommended message length, so long replies are not collapsed or cut. */
 export const SLACK_CHUNK = 3_900;
 
-/** Cut a line too long for one message into pieces of `size`. */
 function cut(line: string, size: number) {
   const out: string[] = [];
 
-  // A positive step, whatever the caller's budget: the loop must always reach the end.
   const step = Math.max(1, size);
 
   for (let offset = 0; offset < line.length; offset += step)
@@ -334,7 +314,6 @@ function cut(line: string, size: number) {
   return out;
 }
 
-/** Lines into runs of at most `room` units, a newline apart. */
 function packLines(lines: readonly string[], room: number) {
   const out: string[] = [];
   let current: string | undefined;
@@ -354,11 +333,6 @@ function packLines(lines: readonly string[], room: number) {
   return out;
 }
 
-/**
- * Split Slack text into messages of at most `limit` UTF-16 units, at paragraph boundaries where it
- * can, then lines, then hard. A code block split across messages is closed at the end of one and
- * reopened at the start of the next, so each message renders on its own. Nothing is dropped.
- */
 export function splitSlackMessage(text: string, limit = SLACK_CHUNK) {
   const pieces: string[] = [];
 
@@ -371,8 +345,7 @@ export function splitSlackMessage(text: string, limit = SLACK_CHUNK) {
 
       const newline = part.indexOf("\n");
       const first = newline < 0 ? "```" : part.slice(0, newline + 1);
-      // A language tag is short. A long first line is content written after the backticks: keep
-      // it in the body and reopen with a bare fence, so every message has room for content.
+
       const opener = first.length <= 32 ? first : "```\n";
       const body = part.slice(first.length <= 32 ? first.length : 3, -3).replace(/\n$/, "");
       const room = limit - opener.length - 4;
@@ -390,7 +363,6 @@ export function splitSlackMessage(text: string, limit = SLACK_CHUNK) {
     }
   }
 
-  // Pack the pieces back together, a blank line apart, as long as each message fits.
   const messages: string[] = [];
 
   for (const piece of pieces) {
@@ -404,5 +376,4 @@ export function splitSlackMessage(text: string, limit = SLACK_CHUNK) {
   return messages;
 }
 
-/** A Markdown answer as the Slack messages that post it, in order; none for an empty answer. */
 export const slackChunks = (markdown: string) => splitSlackMessage(markdownToSlack(markdown));

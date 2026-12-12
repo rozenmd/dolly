@@ -16,18 +16,6 @@ import {
   shotClipViewport,
 } from "./screens";
 
-/**
- * The issue tracker's screens against a production build of the test Worker, with fixtures made
- * through the real write API in the spec: the Settings switch, the sidebar link and its `needs you`
- * badge, the three list sections, the project picker, Done's remembered state, paging, the phone
- * layout, and the switch turned off again.
- *
- * The Worker is started from this process with the local sign-in fixture (`DOLLY_DEV_SIGNED_IN`),
- * so the page and these requests are the owner without a GitHub sign-in. No API is intercepted:
- * every project, issue, count and settings answer is the real Worker's.
- */
-
-/** Read a control's CSS box at the phone width; icon-only controls must also be 44 wide. */
 async function measureControl(page: Page, label: string, locator: Locator, iconOnly = false) {
   const box = await locator.evaluate((element) => {
     const rect = element.getBoundingClientRect();
@@ -75,7 +63,6 @@ const CreatedEpic = Schema.Struct({
   epic: Schema.Struct({ number: Schema.Finite, key: Schema.String }),
 });
 
-/** A body the tracker's write routes accept: every field is a string or a boolean. */
 type WriteBody = Readonly<Record<string, string | number | boolean>>;
 
 const decodeProjects = (text: string) =>
@@ -97,7 +84,6 @@ const uuid = () => crypto.randomUUID();
 
 const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-/** A six-letter code no current or archived project holds. */
 function newCode(prefix: string, taken: ReadonlySet<string>) {
   for (;;) {
     const code =
@@ -108,11 +94,6 @@ function newCode(prefix: string, taken: ReadonlySet<string>) {
   }
 }
 
-/**
- * Close the first-run model dialog, when the seeded owner has no model connected. It can open a
- * beat after the page's ready selector, so this waits for it to be gone rather than clicking once:
- * a late dialog would otherwise cover the next click.
- */
 async function dismissDialog(page: Page) {
   const close = page.locator('button[aria-label="Close dialog"]');
   let gone = 0;
@@ -290,8 +271,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
     };
 
     try {
-      // Start from a known switch. Only projects this run creates are archived afterwards; a
-      // pre-existing project is left exactly as it was, so a reused store gains no fixtures.
       await setTracker(true);
 
       const existing = await listProjects(true);
@@ -376,7 +355,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
 
       await setTracker(false);
 
-      // Record the switch's own event; the hook's reaction is exercised below.
       await page.addInitScript(() => {
         window.addEventListener("dolly:issue-tracker-changed", () => {
           const root = document.documentElement;
@@ -385,9 +363,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         });
       });
 
-      // A projects read that started before the switch write must not overwrite the newer answer.
-      // Hold the first read, turn the tracker on, announce the switch, release the newer answer,
-      // then release the older one: the link must stay.
       let firstStarted!: () => void;
       let secondStarted!: () => void;
 
@@ -415,7 +390,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await page.route("**/api/projects", async (route) => {
         projectsCalls += 1;
 
-        // The archived list is a different read; let it reach the Worker.
         if (new URL(route.request().url()).searchParams.has("archived")) {
           return route.fulfill({
             headers: { "content-type": "application/json" },
@@ -423,7 +397,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
           });
         }
 
-        // Later creates and updates are real writes, not the list this route stages.
         if (route.request().method() !== "GET") {
           const target = new URL(route.request().url());
 
@@ -473,7 +446,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.locator('a[href="/issues"]')).toBeVisible();
       await setTracker(false);
 
-      // The switch starts off, turns on through Settings, and the route answers from then on.
       await page.evaluate(() => {
         delete document.documentElement.dataset.trackerChanged;
       });
@@ -509,7 +481,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       });
 
       if (capturing) {
-        // Nothing is archived yet, so the same page scrolled to its archived list shows it empty.
         await expect(page.getByText("No archived projects.", { exact: true })).toBeVisible();
         await captureState(page, "archived-empty", ".archived-projects", {
           crop: "element",
@@ -517,7 +488,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         });
       }
 
-      // The link and its count appear only while the tracker is on.
       await open(page, "/", "#workspace-navigation");
 
       const issuesLink = page.locator('a[href="/issues"]');
@@ -546,7 +516,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
       await dismissDialog(page);
 
-      // The three sections, their whole-project counts, and the rows All projects merges.
       await expect(
         page.locator('section[aria-labelledby="issues-needs-you"] .issues-heading'),
       ).toHaveText(`Needs you ${expectedNeeds}`);
@@ -563,7 +532,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.getByText(acmeReview.key, { exact: true })).toBeVisible();
       await expect(page.locator(".issue-project-pill").first()).toBeVisible();
 
-      // Done is collapsed and remembered in this browser; reloading keeps it open.
       const doneToggle = page.locator(".issues-collapse");
 
       await expect(doneToggle).toHaveAttribute("aria-expanded", "false");
@@ -580,10 +548,8 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.locator(".issues-collapse")).toHaveAttribute("aria-expanded", "true");
       await expect(page.getByText(acmeDone[0]!.key, { exact: true })).toBeVisible();
 
-      // Project pills under All projects, before one project is selected.
       await captureState(page, "all-projects", ".issues-inner");
 
-      // The picker filters the list and keeps its choice in the URL across a reload.
       await selectProject(page, `${acme} · Acme`);
       await expect(page).toHaveURL(new RegExp(`\\?project=${acme}$`));
       await expect(
@@ -596,7 +562,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         'section[aria-labelledby="issues-needs-you"] .issues-heading',
       );
 
-      // A title search filters the loaded rows and the section counts.
       const search = page.locator('input[aria-label="Search issues by title"]');
 
       await search.fill("redirect");
@@ -607,7 +572,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await search.fill("");
       await expect(needsHeading).toHaveText("Needs you 2");
 
-      // A search that matches nothing says so, rather than drawing three zero-count sections.
       await search.fill("no such issue title");
       await expect(page.getByText("No matching issues", { exact: true })).toBeVisible();
       await captureState(page, "search-none", ".issues-inner");
@@ -622,7 +586,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await page.getByRole("button", { name: "Clear search and epic", exact: true }).click();
       await expect(needsHeading).toHaveText("Needs you 2", { timeout: 15_000 });
 
-      // The epic pill filters to the issue assigned to it; All epics clears it.
       const epicPill = page.locator(".issue-epic").nth(1);
 
       await expect(epicPill).toContainText(`${acme}-E${acmeEpic.number}`);
@@ -645,12 +608,10 @@ test.each(["list and detail", "create and manage forms"] as const)(
         page.locator('section[aria-labelledby="issues-needs-you"] .issues-heading'),
       ).toHaveText("Needs you 2");
 
-      // A new project with 51 Done issues proves the 50-row page and its Show more button.
       const paging = newCode("P", taken);
 
       await createProject(paging, "Paging");
 
-      // The empty tracker, before the paging fixtures fill it.
       await page.reload();
       await expect(page.locator(".issues-view")).toBeVisible({ timeout: 15_000 });
       await dismissDialog(page);
@@ -674,14 +635,12 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(pagedRows).toHaveCount(50);
       await captureState(page, "done-expanded", ".issues-inner");
 
-      // A filter over a partly loaded section says the matches are loaded rows only.
       const pagedSearch = page.locator('input[aria-label="Search issues by title"]');
 
       await pagedSearch.fill("Paged");
       await expect(page.getByText("Showing loaded matches.", { exact: true })).toBeVisible();
 
       if (capturing) {
-        // The note and a Show more in one frame: the filter keeps only the loaded rows' last one.
         await pagedSearch.fill("Paged issue 49");
         await expect(page.getByText("Showing loaded matches.", { exact: true })).toBeVisible();
         await captureState(page, "showing-loaded", ".issues-inner");
@@ -696,7 +655,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(pagedRows).toHaveCount(51, { timeout: 10_000 });
       await expect(more).toHaveCount(0);
 
-      // A genuinely long title wraps in the row and the detail heading instead of overflowing.
       const longTitle =
         "A genuinely long issue title that keeps going across several lines so the layout has to wrap it cleanly on a phone";
 
@@ -709,7 +667,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.getByText(longTitle, { exact: true })).toBeVisible();
       await captureState(page, "long-title", ".issues-inner");
 
-      // On a phone each row is at least 44px and stacks the title under the key and time.
       await page.setViewportSize({ width: 390, height: 844 });
       await page.reload();
       await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
@@ -770,9 +727,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await measureControl(page, "Show more", page.locator(".issues-more"));
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      // A row opens the detail beside the list. Comments, status moves and the comment a move
-      // back to Needs you needs are all against the real Worker. Issue 1's read is staged with a
-      // worker session id (only the spawn tool writes one); every write still goes to the Worker.
       await page.route("**/api/projects/*/issues/1", async (route) => {
         const request = route.request();
         const target = new URL(request.url());
@@ -824,7 +778,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         "/session/session-demo",
       );
 
-      // The detail assigns, changes and clears the epic through the real PATCH route.
       await page.locator("#issue-epic").click();
       await page.getByRole("option", { name: "No epic", exact: true }).click();
       await expect(page.locator("#issue-epic")).toHaveAttribute("data-value", "", {
@@ -847,7 +800,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         timeout: 15_000,
       });
 
-      // Open the epic's own panel: title, visible derived status, its issues and comments.
       await page.locator(".issue-epic-open").click();
       await expect(page.locator(".epic-detail")).toBeVisible({ timeout: 15_000 });
       await expect(page).toHaveURL(
@@ -881,7 +833,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await page.getByText(acmeNeeds[0]!.title, { exact: true }).click();
       await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
 
-      // An invalid pull reference is refused before any request, with its message.
       const pullInput = page.locator('input[aria-label="Pull request"]');
 
       await pullInput.fill("not a pull request");
@@ -893,7 +844,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       ).toBeVisible();
       await captureState(page, "invalid-pull", ".issue-pulls", { focus: ".issue-pull-form" });
 
-      // Link a pull request through the panel as a pasted GitHub URL, then unlink it.
       await pullInput.fill("https://github.com/acme/web/pull/77");
       await page.locator(".issue-pull-form .secondary-button").click();
       await expect(page.getByText("acme/web#77", { exact: true })).toBeVisible({
@@ -907,7 +857,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         timeout: 15_000,
       });
 
-      // At 20 linked pulls the add form stays visible but disabled, with the limit hint.
       await open(page, `/issues/${boltNeeds.key}?project=${bolt}`, ".issue-detail");
       await expect(
         page.getByText("20 linked pull requests is the limit. Unlink one to add another.", {
@@ -942,7 +891,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
 
       await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
 
-      // A status move is optimistic and the list and badge refresh without a skeleton.
       await inReview.click();
       await expect(inReview).toHaveAttribute("aria-pressed", "true");
       await expect(badge).toContainText("need you", { timeout: 15_000 });
@@ -954,8 +902,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
       await expect(statusButtons.nth(1)).toHaveAttribute("aria-pressed", "true");
 
-      // Moving back to Needs you without a comment is refused before any request; the status
-      // stays where it was. With a comment, the move lands and the comment joins the thread.
       await needsYou.click();
       await expect(
         page.getByText("Add a comment to move this issue to Needs you.", { exact: true }),
@@ -983,8 +929,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
         "Back to the owner: the redirect still fails.",
       );
 
-      // The feed updates the badge, the filtered list and the open detail with no reload. Give the
-      // socket a moment to finish its handshake after the last reload first.
       await sleep(2_000);
 
       await write("PATCH", `/projects/${acme}/issues/${acmeNeeds[1]!.number}`, {
@@ -1012,8 +956,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(needsHeading).toHaveText("Needs you 0", { timeout: 15_000 });
       await expect(badge).toContainText("need you", { timeout: 15_000 });
 
-      // All projects follows a scoped live frame too: a write in another project's tab must
-      // add its row without a reload or a manual refresh.
       await open(page, "/issues", ".issues-view");
       await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
       await sleep(1_000);
@@ -1025,14 +967,11 @@ test.each(["list and detail", "create and manage forms"] as const)(
         timeout: 15_000,
       });
 
-      // An issue with no comments says so.
       await open(page, `/issues/${acmeReview.key}?project=${acme}`, ".issue-detail");
       await expect(page.getByText("No comments yet.", { exact: true })).toBeVisible();
       await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
       await expect(page.locator(".issue-detail h2")).toHaveText(acmeNeeds[0]!.title);
 
-      // On a phone the panel is the page: no list beside it, 44px controls, and Close returns to
-      // the list with the project still selected.
       await page.setViewportSize({ width: 390, height: 844 });
       await page.reload();
       await dismissDialog(page);
@@ -1079,7 +1018,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.locator(".issues-section").first()).toBeVisible();
       await expect(page.locator(".issue-detail")).toHaveCount(0);
 
-      // A failed status move rolls the buttons back to the issue's prior state.
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
       await expect(statusButtons).toHaveCount(3, { timeout: 15_000 });
@@ -1106,7 +1044,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.getByText("The move failed.", { exact: true })).toBeVisible();
       await captureState(page, "error-status-rollback", ".issue-detail");
 
-      // A detail whose read fails says so and offers Retry.
       await page.goto(`/issues/${acmeReview.key}?project=${acme}`);
       await dismissDialog(page);
       await expect(page.getByText("The detail is unavailable.", { exact: true })).toBeVisible({
@@ -1118,8 +1055,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await measureControl(page, "Detail Retry", page.locator(".issue-detail .secondary-button"));
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      // A failed list answers an alert with Retry; Retry asks again (two needs-you list hits), not
-      // a no-op. This is the one state the preview tool cannot stage (no interception).
       let listNeedsHits = 0;
 
       await page.route("**/api/projects/*/issues?status=*&limit=50", (route) => {
@@ -1141,7 +1076,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await measureControl(page, "List Retry", page.locator(".inline-alert .secondary-button"));
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      // Off means the link is gone and the page says how to turn it back on.
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, "/settings/account", "#issue-tracker");
 
@@ -1167,7 +1101,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await page.setViewportSize({ width: 390, height: 844 });
 
       if (capturing) {
-        // The phone navigation is a drawer: open it so the missing Issues row is the evidence.
         await page.locator('button[aria-label="Open navigation"]').click();
         await expect(page.locator(".sidebar-open")).toBeVisible({ timeout: 15_000 });
         await shot(page, "tracker-off-390");
@@ -1185,13 +1118,11 @@ test.each(["list and detail", "create and manage forms"] as const)(
         "/settings/account",
       );
 
-      // A detail address with the tracker off is the off page, not a hidden panel that fetches.
       detailFetches = 0;
       await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".empty-state");
       await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
       expect(detailFetches).toBe(0);
 
-      // Loading skeleton, staged last: hold the list reads, capture, then release and finish.
       await setTracker(true);
 
       let releaseLoading!: () => void;
@@ -1219,8 +1150,6 @@ test.each(["list and detail", "create and manage forms"] as const)(
       releaseLoading();
       await page.unroute("**/api/projects/*/issues?**");
     } finally {
-      // Hide only this run's fixtures, then leave the switch off. Pre-existing projects stay as
-      // they were; a second run over this store sees none of the first run's rows.
       for (const code of created) await archive(code).catch(() => {});
 
       await setTracker(false).catch(() => {});
@@ -1250,9 +1179,6 @@ async function exerciseForms({
   createProject: (code: string, title: string) => Promise<ReturnType<typeof decodeProject>>;
   listProjects: (archived: boolean) => Promise<ReturnType<typeof decodeProjects>>;
 }) {
-  // Creates and edits go through the real routes: a new project, an issue in it, an edited
-  // title, an epic, a project rename and an archive. A separate project keeps Acme's counts
-  // out of it.
   const formProject = newCode("Q", taken);
 
   created.add(formProject);
@@ -1607,7 +1533,6 @@ async function exerciseForms({
   await captureDialog(page, "dialog-manage-general");
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
 
-  // The archived project is listed in Settings and can be unarchived from there.
   await open(page, "/settings/account", "#issue-tracker");
   await expect(page.locator(".archived-projects")).toBeVisible({ timeout: 15_000 });
   const unarchive = page.locator(`button[aria-label="Unarchive ${renamedProject}"]`);

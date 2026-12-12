@@ -12,20 +12,18 @@ import * as Option from "effect/Option";
 import type { Credentials } from "./credentials";
 import { MODEL_PROVIDERS, type ModelProvider } from "./models";
 
-/** One rolling subscription limit, e.g. Claude's 5-hour or weekly window. */
 export type UsageWindow = {
-  /** Short label: 5h, 7d, Opus, … */
   label: string;
-  /** 0–100. */
+
   usedPercent: number;
-  /** Epoch milliseconds, when known. */
+
   resetsAt: number | null;
 };
 
 export type ProviderUsage = {
   providerId: ModelProvider;
   windows: UsageWindow[];
-  /** When these numbers were observed (live fetch or last inference response). */
+
   observedAt: number;
   source: "live" | "headers";
 };
@@ -48,7 +46,6 @@ const numeric = (value: string | undefined) => {
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-/** Label a window by its length: 300 min → 5h, 10080 min → 7d. */
 export function windowLabel(minutes: number | null, fallback: string) {
   if (!minutes || minutes <= 0) return fallback;
 
@@ -66,10 +63,6 @@ const anthropicLabel = (name: string) =>
     .replace(/_/g, " ")
     .replace(/^./, (c) => c.toUpperCase());
 
-/**
- * Claude subscription responses carry `anthropic-ratelimit-unified-<window>-utilization` (0–1)
- * and `…-<window>-reset` (epoch seconds) headers on every inference response.
- */
 export function anthropicHeaderWindows(headers: Record<string, string>): UsageWindow[] {
   const windows: UsageWindow[] = [];
 
@@ -94,10 +87,8 @@ const AnthropicWindow = Schema.Struct({
   resets_at: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-/** Windows are keyed by name; values that aren't windows (e.g. `extra_usage`) are skipped. */
 export const AnthropicUsage = Schema.Record(Schema.String, Schema.Unknown);
 
-/** GET api.anthropic.com/api/oauth/usage: `{ five_hour: { utilization: 0–100, resets_at } , … }`. */
 export function anthropicUsageWindows(body: typeof AnthropicUsage.Type): UsageWindow[] {
   const windows: UsageWindow[] = [];
 
@@ -116,13 +107,8 @@ export function anthropicUsageWindows(body: typeof AnthropicUsage.Type): UsageWi
   return sortWindows(windows);
 }
 
-/** OpenCode Go's gateway: every Go API and its usage endpoint live under it. */
 export const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go";
 
-/**
- * Go asks third-party clients to name themselves rather than send a generic SDK User-Agent
- * (opencode.ai/docs/console/go, "Where can I use it?").
- */
 export const OPENCODE_GO_USER_AGENT = "dolly/1.0 (+https://github.com/rozenmd/dolly)";
 
 const GoMeter = Schema.Struct({
@@ -131,7 +117,6 @@ const GoMeter = Schema.Struct({
   resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-/** GET /inference/go/v1/usage: one meter per limit. */
 export const OpenCodeGoUsage = Schema.Struct({
   usage: Schema.Struct({
     rolling: Schema.optional(GoMeter),
@@ -140,7 +125,6 @@ export const OpenCodeGoUsage = Schema.Struct({
   }),
 });
 
-/** Go's meters as windows: `rolling` is the 5-hour limit, then the weekly and monthly ones. */
 export function openCodeGoUsageWindows(body: typeof OpenCodeGoUsage.Type): UsageWindow[] {
   const meters = [
     ["5h", body.usage.rolling],
@@ -162,7 +146,6 @@ export function openCodeGoUsageWindows(body: typeof OpenCodeGoUsage.Type): Usage
   });
 }
 
-/** Why Go refused a key: 401 for an invalid key, 403 (EntitlementError) for one Go doesn't cover. */
 export class OpenCodeGoUsageError extends Error {
   constructor(
     readonly status: number,
@@ -176,7 +159,6 @@ const GoError = Schema.Struct({
   error: Schema.Struct({ message: Schema.String }),
 });
 
-/** Read Go's usage meters with `key`. Free: it is not an inference request. */
 export async function fetchOpenCodeGoUsage(key: string, signal?: AbortSignal) {
   const response = await fetch(`${OPENCODE_GO_BASE_URL}/v1/usage`, {
     headers: { authorization: `Bearer ${key}`, "user-agent": OPENCODE_GO_USER_AGENT },
@@ -202,7 +184,6 @@ export async function fetchOpenCodeGoUsage(key: string, signal?: AbortSignal) {
   );
 }
 
-/** Shortest windows first, so 5h precedes 7d and model-specific weekly limits come last. */
 function sortWindows(windows: UsageWindow[]) {
   const rank = (label: string) =>
     Match.value(label).pipe(
@@ -214,10 +195,6 @@ function sortWindows(windows: UsageWindow[]) {
   return windows.sort((a, b) => rank(a.label) - rank(b.label));
 }
 
-/**
- * Remember limits reported on a real inference response; costs no extra requests. Only Claude
- * reports them: ChatGPT enforces a connected app's limit without reporting it to the app.
- */
 export async function recordUsageHeaders(
   storage: DurableObjectStorage,
   providerId: ProviderUsage["providerId"],
@@ -254,11 +231,6 @@ async function fetchAnthropicUsage(token: string): Promise<UsageWindow[]> {
   );
 }
 
-/**
- * Current subscription limits per provider. With `refresh`, query each provider's usage
- * endpoint; otherwise (or when that fails, e.g. a setup token without the profile scope)
- * report the limits last seen on an inference response.
- */
 export async function usageReport(
   credentials: Credentials,
   { refresh }: { refresh: boolean },
@@ -283,7 +255,6 @@ export async function usageReport(
           : null
         : (credential.key ?? null);
 
-    // ChatGPT has no usage endpoint for connected apps; its limits live in ChatGPT's settings.
     if (!refresh || !token || providerId === "openai") {
       reports.push({ providerId, connected: true, usage: stored });
       continue;
@@ -298,8 +269,6 @@ export async function usageReport(
       if (windows.length === 0) throw new Error("No usage limits reported");
       const usage: ProviderUsage = { providerId, windows, observedAt: now, source: "live" };
 
-      // The owner may have replaced or removed the credential while the request was out: then
-      // these numbers belong to the old one and are dropped, keeping whatever the new one stored.
       const kept = await Effect.runPromise(
         credentials.locked(
           Effect.gen(function* () {
@@ -340,7 +309,6 @@ export async function usageReport(
   return reports;
 }
 
-/** Keep limits read elsewhere (a key check) as the provider's latest report. */
 export async function rememberUsage(storage: DurableObjectStorage, usage: ProviderUsage) {
   await storage.put(key(usage.providerId), usage);
 }
@@ -349,7 +317,6 @@ export async function forgetUsage(storage: DurableObjectStorage, providerId: str
   await storage.delete(key(providerId));
 }
 
-/** Wrap a Pi stream function so every provider response reports its limit headers. */
 export function observeUsage<TApi extends Api, TOptions extends StreamOptions>(
   fn: StreamFunction<TApi, TOptions>,
   onHeaders: (headers: Record<string, string>) => void,
@@ -359,9 +326,7 @@ export function observeUsage<TApi extends Api, TOptions extends StreamOptions>(
       onResponse: async (response: ProviderResponse, responseModel: Model<Api>) => {
         try {
           onHeaders(response.headers);
-        } catch {
-          // Usage is informational; never fail inference because of it.
-        }
+        } catch {}
 
         await options?.onResponse?.(response, responseModel);
       },

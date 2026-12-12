@@ -139,7 +139,6 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
   expect(sent[1].images).toEqual([{ mimeType: "image/png", data: png, name: "dropped.png" }]);
   expect(sent[3].images).toBeUndefined();
 
-  // A screenshot alone is a complete message: no text needed.
   const send = composer.getByRole("button", { name: "Send message" });
   await expect(send).toBeDisabled();
   await composer.locator('input[type="file"]').setInputFiles({

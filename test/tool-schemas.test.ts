@@ -7,13 +7,6 @@ import * as Schema from "effect/Schema";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 import { Coordination } from "../src/coordination";
 
-/**
- * Pi's Anthropic adapter keeps only a tool schema's root properties/required, because Anthropic
- * rejects a root anyOf. A tool whose parameters were a root union therefore reached Claude as
- * `{"properties": {}}`, so its first call always failed validation. Check the request Claude
- * actually receives.
- */
-
 const token = `sk-ant-oat01-${"a".repeat(64)}`;
 
 type AnthropicTool = {
@@ -112,7 +105,6 @@ it("sends Claude every tool's arguments as root properties", async () => {
     expect.arrayContaining(["papercuts", "dolly", "workspace", "github"]),
   );
 
-  // Only genuinely argument-less tools may arrive empty; a new root-union tool would show up here.
   const empty = tools.filter((tool) => Object.keys(tool.input_schema.properties).length === 0);
   expect(empty.map((tool) => tool.name)).toEqual([
     "list_children",
@@ -121,7 +113,6 @@ it("sends Claude every tool's arguments as root properties", async () => {
     "cancel_wait",
   ]);
 
-  // Length limits the model can't see in a schema it reads loosely are stated in the descriptions.
   expect(byName.github?.description).toContain(
     "message, the commit message, is at most 200 characters",
   );
@@ -129,21 +120,18 @@ it("sends Claude every tool's arguments as root properties", async () => {
     "commit requires message (at most 1,000 characters",
   );
 
-  // Both tools that write to GitHub carry the rule for public repositories.
   for (const tool of [byName.github, byName.workspace]) {
     expect(tool?.description).toContain(PUBLIC_WRITE_RULE);
     expect(tool?.description).toContain("names_private_repository");
   }
 
-  // Opening and finishing a pull request: it opens as a draft, and only what the tool enforces is
-  // stated (the reviewer's findings are guidance the gate can't check, so they stay out).
   expect(byName.github?.description).toContain("not ready for a person to review or merge");
   expect(byName.github?.description).toContain("checks have passed on the latest head");
   expect(byName.github?.description).toContain(
     "no review thread from a trusted author is unresolved",
   );
   expect(byName.github?.description).toContain("convert_pull_request_to_draft");
-  // The workspace tool opens the draft and points at the github operation for the rest.
+
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
     "see github mark_pull_request_ready for when it is ready",
@@ -174,10 +162,6 @@ it("sends Claude every tool's arguments as root properties", async () => {
     },
   });
 
-  // Effect's Schema.Number exports as anyOf [number, string enum "Infinity"/"-Infinity"/"NaN"].
-  // With a string branch in the union, a Claude session's numeric argument (papercuts limit: 200)
-  // reached the tool as the string "200" and failed validation. Number arguments must offer the
-  // model numbers only, in every tool, deferred ones included.
   const nonFinite = (requests[0]?.tools ?? []).filter((tool) =>
     JSON.stringify(tool.input_schema).includes('"NaN"'),
   );
@@ -204,7 +188,6 @@ it("sends Claude every tool's arguments as root properties", async () => {
   });
 });
 
-/** A Responses request: tools sit in `tools` or in an `additional_tools` input item. */
 const OpenAIRequest = Schema.Struct({
   tools: Schema.optional(Schema.Array(Schema.Unknown)),
   input: Schema.optional(Schema.Array(Schema.Unknown)),
@@ -222,13 +205,11 @@ type Json = typeof Schema.Json.Type;
 
 const JsonObject = Schema.Record(Schema.String, Schema.Json);
 
-/** What OpenAI accepts as a function's parameters: an object schema that names its properties. */
 const ObjectSchema = Schema.Struct({
   type: Schema.Literal("object"),
   properties: Schema.Record(Schema.String, Schema.Unknown),
 });
 
-/** Every function tool a request offers the model. */
 function functionTools(request: typeof OpenAIRequest.Type) {
   const items = (request.input ?? []).flatMap((item) =>
     Option.match(Schema.decodeUnknownOption(ToolsItem)(item), {
@@ -242,12 +223,6 @@ function functionTools(request: typeof OpenAIRequest.Type) {
   );
 }
 
-/**
- * OpenAI rejects the whole request when any tool's parameters are not an object schema, so one
- * argument-less tool whose empty `Schema.Struct({})` exported as `{"not": {"type": "null"}}`
- * (retitle_session) made every ChatGPT session fail before answering. Check every tool in the
- * request a ChatGPT session actually sends.
- */
 it("sends OpenAI an object schema with properties for every tool", async () => {
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -282,7 +257,6 @@ it("sends OpenAI an object schema with properties for every tool", async () => {
 
   expect(sent.status).toBe(202);
 
-  // The turn's own request carries the tools; a title request has none.
   const turn = () => requests.map(functionTools).find((tools) => tools.length > 0);
 
   await expect.poll(turn).toBeDefined();
@@ -304,7 +278,6 @@ it("sends OpenAI an object schema with properties for every tool", async () => {
   });
 });
 
-/** A Codex Responses stream answering `text`. */
 function codexAnswer(text: string) {
   const item = {
     type: "message",
@@ -337,12 +310,6 @@ function codexAnswer(text: string) {
   );
 }
 
-/**
- * Pi replays every tool declaration saved in the transcript on each request, so a session that
- * declared retitle_session before the fix kept sending `{"not": {"type": "null"}}` to OpenAI next
- * to the corrected declaration, and kept failing. Rewrite the saved declaration to that old shape
- * and check the next request sends only valid schemas.
- */
 it("repairs a tool schema an existing session declared before the fix", async () => {
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -387,7 +354,6 @@ it("repairs a tool schema an existing session declared before the fix", async ()
   expect((await send("First")).status).toBe(202);
   await expect.poll(() => turns().length).toBe(1);
 
-  // The declaration as a session saved it before the fix.
   const legacy = (value: Json): Json => {
     if (Array.isArray(value)) return value.map(legacy);
 
@@ -418,7 +384,6 @@ it("repairs a tool schema an existing session declared before the fix", async ()
       );
   });
 
-  // Drop the Durable Object's cached transcript so the next turn reads the rewritten entry.
   await abortAllDurableObjects();
 
   expect((await send("Second")).status).toBe(202);
@@ -427,7 +392,6 @@ it("repairs a tool schema an existing session declared before the fix", async ()
   const tools = turns()[1] ?? [];
   const retitles = tools.filter((tool) => tool.name === "retitle_session");
 
-  // The old declaration is still replayed (the transcript is unchanged), but repaired.
   expect(retitles.length).toBeGreaterThan(0);
 
   const invalid = tools.filter((tool) => !Schema.is(ObjectSchema)(tool.parameters));
@@ -435,7 +399,6 @@ it("repairs a tool schema an existing session declared before the fix", async ()
   expect(invalid.map((tool) => [tool.name, tool.parameters])).toEqual([]);
 });
 
-/** A system message as Pi sends Anthropic a tool change: blocks that add or redefine tools. */
 const ToolChangeMessage = Schema.Struct({
   role: Schema.Literal("system"),
   content: Schema.Array(
@@ -457,11 +420,6 @@ const ToolChangeMessage = Schema.Struct({
   ),
 });
 
-/**
- * A session keeps the tool declarations its transcript saved, and a deploy that changes a tool
- * (retitle_session gaining `title`) must reach that session's next turn. Rewrite the saved
- * declaration to the version before the deploy and check what Claude is offered next.
- */
 it("offers an existing Claude session the deployed tool definitions on its next turn", async () => {
   const requests: { tools?: AnthropicTool[]; messages: unknown[] }[] = [];
 
@@ -503,7 +461,6 @@ it("offers an existing Claude session the deployed tool definitions on its next 
 
   const old = "Regenerate this session's title (old build).";
 
-  // The declaration as the build before the deploy saved it: no arguments, the old description.
   const previous = (value: Json): Json => {
     if (Array.isArray(value)) return value.map(previous);
 
@@ -538,7 +495,6 @@ it("offers an existing Claude session the deployed tool definitions on its next 
       );
   });
 
-  // A deploy restarts the Durable Object.
   await abortAllDurableObjects();
 
   expect((await send("Second")).status).toBe(202);
@@ -546,8 +502,6 @@ it("offers an existing Claude session the deployed tool definitions on its next 
 
   const next = turns()[1];
 
-  // The request-level tool list stays as the session first declared it, so its cached prefix
-  // survives; the deployed definition follows as an inline redefinition, which supersedes it.
   expect(next?.tools?.filter((tool) => tool.name === "retitle_session")).toMatchObject([
     { description: old },
   ]);
@@ -567,13 +521,6 @@ it("offers an existing Claude session the deployed tool definitions on its next 
   expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).toEqual(["title"]);
 });
 
-/**
- * spawn_task no longer takes a model: the owner sets a worker's model, and a call that names one is
- * refused. A session keeps the declaration its transcript saved, so a deploy reaches an existing
- * Claude session's next turn as an inline redefinition. Rewrite the saved declaration to the
- * version before the deploy, then check that what Claude is offered is the current declaration: the
- * test fails if the redefinition stops being sent at all, not only if it is stale.
- */
 it("re-sends spawn_task's current declaration to an existing Claude session after a deploy", async () => {
   const requests: { tools?: AnthropicTool[]; messages: unknown[] }[] = [];
 
@@ -613,7 +560,6 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
   expect((await send("First")).status).toBe(202);
   await expect.poll(() => turns().length).toBe(1);
 
-  // The declaration as the build before this change saved it: spawn_task took a model.
   const before = (value: Json): Json => {
     if (Array.isArray(value)) return value.map(before);
 
@@ -655,7 +601,6 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
       );
   });
 
-  // A deploy restarts the Durable Object.
   await abortAllDurableObjects();
 
   expect((await send("Second")).status).toBe(202);
@@ -675,9 +620,6 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
 
   expect(redefined).toHaveLength(1);
 
-  // The declaration this build registers, so the redefinition must carry exactly this: its fields,
-  // its required ones and its description. It fails if no redefinition is sent, and if the one
-  // sent is a stale declaration.
   const current = new Coordination(() => {
     throw new Error("spawn_task's declaration needs no harness");
   })

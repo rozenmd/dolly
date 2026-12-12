@@ -86,10 +86,6 @@ const call = (args: Record<string, string | number | boolean>) =>
     arguments: JSON.stringify(args),
   });
 
-/**
- * Model responses in order, plus Claude's usage endpoint for live refreshes. Title requests get an
- * unusable answer, so sessions keep their first-line titles and `query` can find them by prompt.
- */
 function model(responses: Array<() => Response>, title = "") {
   const usageFetches: string[] = [];
 
@@ -124,7 +120,6 @@ async function session(repository?: string) {
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** A `dolly` call whose arguments are read when the model asks, so they can use earlier results. */
 const dolly = (args: () => Record<string, string | number | boolean>) => () =>
   sse({
     type: "function_call",
@@ -134,7 +129,6 @@ const dolly = (args: () => Record<string, string | number | boolean>) => () =>
     arguments: JSON.stringify(args()),
   });
 
-/** GitHub's visibility of each repository, as `repositoryVisibilities` would answer: no live call. */
 async function visibilities(known: Record<string, "public" | "private" | "internal">) {
   await runInDurableObject(owner(), (agent) => {
     agent["repositoryVisibilities"] = async (names: readonly string[]) =>
@@ -148,7 +142,6 @@ async function snapshot(id: string) {
   return decode(await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text());
 }
 
-/** Send a prompt and wait for the run to settle with an answer. */
 async function run(id: string, content: string) {
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
@@ -160,7 +153,6 @@ async function run(id: string, content: string) {
   await settled(id);
 }
 
-/** Wait until a session's run has ended with an answer. */
 async function settled(id: string) {
   await expect
     .poll(
@@ -182,7 +174,6 @@ async function settled(id: string) {
     .toBe(true);
 }
 
-/** Spawn a task under `parent` through the children API, as spawn_task does. */
 async function spawn(parent: string, content: string, mode?: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
     method: "POST",
@@ -197,7 +188,6 @@ async function spawn(parent: string, content: string, mode?: string) {
 
 const Reply = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json));
 
-/** The part of a read_session answer a window is checked on: its messages' entry ids and cursors. */
 const ReadWindow = Schema.Struct({
   messages: Schema.Array(Schema.Struct({ entry: Schema.Number, role: Schema.String })),
   nextBefore: Schema.optional(Schema.Number),
@@ -207,7 +197,6 @@ const ReadWindow = Schema.Struct({
 const entriesOf = (read: typeof Reply.Type) =>
   Schema.decodeUnknownSync(ReadWindow)(read).messages.map((message) => message.entry);
 
-/** The `dolly` tool results of a session, in order. */
 async function dollyResults(id: string) {
   return (await snapshot(id)).entries.flatMap((entry) =>
     (entry.model ?? []).flatMap((message) =>
@@ -232,7 +221,7 @@ beforeEach(async () => {
       refresh: "test-refresh",
       expires: Date.now() + 3_600_000,
     });
-    // ChatGPT reports no limits to connected apps; Claude's stand in for a provider that does.
+
     await state.storage.put("credential:anthropic", { type: "api_key", key: claudeToken });
     await state.storage.put("usage:anthropic", {
       providerId: "anthropic",
@@ -289,8 +278,6 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
 });
 
 it("lists and reads other web sessions, redacting credentials", async () => {
-  // A token only the reverted Codex sign-in would have issued. Nothing reads it as a provider, but
-  // it sits in storage, so a transcript written before it is stored must still come back redacted.
   const retiredCodex = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-retired-codex" }, exp: 9_999_999_999 }))}.signature`;
 
   model([
@@ -303,8 +290,7 @@ it("lists and reads other web sessions, redacting credentials", async () => {
 
   const alpha = await session();
   await run(alpha, `Alpha migration, token ${access} and ${retiredCodex}`);
-  // Through the credential writer, as the reverted sign-in stored it: that is what drops
-  // owner's in-memory redaction list (redaction-secrets.ts).
+
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     Effect.runPromise(
       agent["credentials"].put("openai-codex", {
@@ -327,7 +313,7 @@ it("lists and reads other web sessions, redacting credentials", async () => {
     total: 1,
     sessions: [{ id: alpha, running: false, archived: false }],
   });
-  // Titles are cut at 80 characters; the credential must be redacted, not truncated.
+
   expect(listed).toMatchObject({
     sessions: [{ title: expect.stringContaining("Alpha migration, token [redacted]") }],
   });
@@ -340,7 +326,7 @@ it("lists and reads other web sessions, redacting credentials", async () => {
     ],
   });
   expect(JSON.stringify([listed, read])).not.toContain(access.slice(0, 20));
-  // The retired Codex token was written before it was stored, so this is redaction at read time.
+
   expect(JSON.stringify([listed, read])).not.toContain(retiredCodex.slice(0, 20));
   expect(read).toMatchObject({
     messages: [
@@ -352,8 +338,6 @@ it("lists and reads other web sessions, redacting credentials", async () => {
 });
 
 it("lists orchestrators by their area, however many newer sessions there are", async () => {
-  // sessions() creates the chief of staff on first use. Open the list before this test's sessions,
-  // so the newest session is the orchestrator's work session and not a freshly created chief.
   expect((await SELF.fetch("https://worker/api/sessions", { headers })).status).toBe(200);
 
   model([
@@ -373,7 +357,6 @@ it("lists orchestrators by their area, however many newer sessions there are", a
   const lead = (await started.json<{ id: string }>()).id;
   await run(lead, "Own the public API in api/\nStart with pagination.");
 
-  // The owner renames it: the title changes, its area doesn't.
   const renamed = await SELF.fetch(`https://worker/api/sessions/${lead}/title`, {
     method: "PUT",
     headers,
@@ -386,7 +369,6 @@ it("lists orchestrators by their area, however many newer sessions there are", a
   await run(work, "Who owns the API?");
   const [newest, orchestrators] = await dollyResults(work);
 
-  // The newer session fills the limit and hides the orchestrator; the filter applies first.
   expect(newest).toMatchObject({ sessions: [{ id: work }] });
   expect(newest).toMatchObject({
     sessions: [expect.not.objectContaining({ area: expect.anything() })],
@@ -398,7 +380,6 @@ it("lists orchestrators by their area, however many newer sessions there are", a
     sessions: [{ id: lead, title: "Ada", orchestrator: true, area: "Own the public API in api/" }],
   });
 
-  // Other sessions carry no flag.
   const { sessions } = Schema.decodeUnknownSync(
     Schema.Struct({
       sessions: Schema.Array(
@@ -432,7 +413,6 @@ it("lists the owner's work by default and titles reviews by pull request", async
   const review = await session();
   const nightly = await session();
 
-  // As github-inbox.ts admits an automatic review and automations.ts starts a run.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const reviewId = (await state.storage.get<ConversationId>(`session:${review}`))!;
     const nightlyId = (await state.storage.get<ConversationId>(`session:${nightly}`))!;
@@ -456,7 +436,6 @@ it("lists the owner's work by default and titles reviews by pull request", async
     }, BACKGROUND_CONTEXT);
   });
 
-  // A read-only ask task is still the owner's work; an automation's worker inherits its run.
   const asked = await spawn(work, "Check the migration", "ask");
   const worker = await spawn(nightly, "Bump the lockfile");
   await settled(asked);
@@ -466,7 +445,6 @@ it("lists the owner's work by default and titles reviews by pull request", async
   await run(reader, "Who is working on what?");
   const [listed, reviews, everything] = await dollyResults(reader);
 
-  // The reader itself is work too, and is listed while it runs.
   expect(listed).toMatchObject({ ok: true, kind: "work", hidden: { review: 1, automation: 2 } });
   expect(listed).toMatchObject({
     sessions: expect.arrayContaining([
@@ -475,7 +453,6 @@ it("lists the owner's work by default and titles reviews by pull request", async
     ]),
   });
 
-  // Compare whole ids: a spawned session's short numeric id can occur inside another's UUID.
   for (const id of [review, nightly, worker])
     expect(listed).toMatchObject({
       sessions: expect.not.arrayContaining([expect.objectContaining({ id })]),
@@ -489,7 +466,7 @@ it("lists the owner's work by default and titles reviews by pull request", async
   });
 
   expect(everything).toMatchObject({ ok: true, kind: "all" });
-  // Earlier tests' sessions are listed too, so check the four this one made.
+
   expect(everything).toMatchObject({
     sessions: expect.arrayContaining(
       [work, review, nightly, reader, asked, worker].map((id) => expect.objectContaining({ id })),
@@ -518,7 +495,6 @@ it("withholds session history from conversations started in a Slack thread", asy
 
   const id = await session();
 
-  // Mark this conversation as a Slack intake thread, as slack-inbox.ts does on creation.
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const conversationId = (await state.storage.get<ConversationId>(`session:${id}`))!;
     await agent["harness"].commit(async (tx) => {
@@ -559,7 +535,6 @@ it("adds the dolly tool to existing sessions' explicit tool lists", async () => 
   });
 });
 
-/** A model response calling any one of the session's tools. */
 const callTool = (name: string, args: Record<string, string | number | boolean>) =>
   sse({
     type: "function_call",
@@ -569,7 +544,6 @@ const callTool = (name: string, args: Record<string, string | number | boolean>)
     arguments: JSON.stringify(args),
   });
 
-/** A session's saved status, once the run that just ended has recorded it. */
 async function statusOf(id: string) {
   let status: { text: string; waitingOn: string; at: number } | undefined;
 
@@ -606,7 +580,6 @@ it("lists where each session's latest run left it, redacted, and what it waits o
   const scheduled = await session();
   await run(scheduled, "Check on the backfill later");
 
-  // Saved when each run ends, outside the run itself.
   expect(await statusOf(idle)).toMatchObject({
     text: "Migrated the billing tables with token [redacted].",
     waitingOn: "owner",
@@ -644,29 +617,23 @@ it("lists where each session's latest run left it, redacted, and what it waits o
 
 it("reads a hosted worker's transcript through its own object, and answers its own dolly calls", async () => {
   const publicRepo = "example-org/open-site";
-  // A stored MCP header value: `owner`'s redaction list is its credentials *and* its MCP secrets
-  // (`titleSecrets`), and a session object borrows that list over RPC rather than reading any MCP
-  // storage of its own.
+
   const mcpSecret = "mcp-header-secret-123456";
 
   const ids = { parent: "", hosted: "", other: "" };
-  // The worker's own object numbers its entries; only its transcript can say which id is which.
+
   const at = { first: 0, second: 0, last: 0 };
 
   model([
-    // Its first run comes back with the credential and the MCP header secret, so a transcript
-    // served from its object has to be redacted on the way out as a local one is.
     () => answer(`Hosted child finished with token ${access} and ${mcpSecret}`),
     () => answer("Hosted child two done"),
-    // Its second run asks the `dolly` tool, which is `owner`'s to answer: itself, the list, a
-    // session that lives in `owner`, and another session hosted in its own object.
+
     dolly(() => ({ action: "read_session", session: ids.hosted })),
     dolly(() => ({ action: "list_sessions" })),
     dolly(() => ({ action: "read_session", session: ids.parent })),
     dolly(() => ({ action: "read_session", session: ids.other })),
     () => answer("Read them"),
-    // A reader in the same public repository reads the hosted transcript five ways: the whole of
-    // it, the newest entry, a window before an entry, one after an entry, and around an entry.
+
     dolly(() => ({ action: "read_session", session: ids.hosted, full: true, limit: 50 })),
     dolly(() => ({ action: "read_session", session: ids.hosted, limit: 1 })),
     dolly(() => ({ action: "read_session", session: ids.hosted, before: at.second, limit: 5 })),
@@ -678,13 +645,11 @@ it("reads a hosted worker's transcript through its own object, and answers its o
       limit: 3,
       maxChars: 100,
     })),
-    // A local session reads as it always did: the same page note, no unavailable transcript.
+
     dolly(() => ({ action: "read_session", session: ids.parent })),
     () => answer("Read the hosted transcript"),
   ]);
 
-  // GitHub is not contacted: the reader works in a public repository and `repositoryVisibilities`
-  // answers for it, so the private note is decided from what `owner` actually holds.
   await visibilities({ [publicRepo]: "public" });
 
   await runInDurableObject(owner(), async (_, state) => {
@@ -711,8 +676,6 @@ it("reads a hosted worker's transcript through its own object, and answers its o
   await settled(hosted);
   await settled(other);
 
-  // `owner` finds a session it does not host through the row it pushes: wait for it, as the list
-  // path does.
   for (const id of [hosted, other])
     await expect
       .poll(async () => (await owner().remoteFact(id))?.publicId, { timeout: 15_000 })
@@ -731,8 +694,6 @@ it("reads a hosted worker's transcript through its own object, and answers its o
 
   const [selfRead, listed, parentRead, hostedRead] = await dollyResults(hosted);
 
-  // A session object cannot answer this itself: `owner` answered it, and the read of its own
-  // transcript came back from its own object through that same answer.
   expect(selfRead).toMatchObject({
     ok: true,
     session: { id: hosted },
@@ -743,17 +704,15 @@ it("reads a hosted worker's transcript through its own object, and answers its o
       }),
     ]),
   });
-  // Its transcript is redacted on the way out of its own object. Its title is the row it pushed,
-  // served as `list_sessions` already serves it; this read adds nothing to that row.
+
   expect(JSON.stringify(selfRead.messages)).not.toContain(access.slice(0, 20));
   expect(listed).toMatchObject({
     ok: true,
     sessions: expect.arrayContaining([expect.objectContaining({ id: hosted })]),
   });
-  // A session in `owner` is served from `owner`, for a caller hosted elsewhere.
+
   expect(parentRead).toMatchObject({ ok: true, session: { id: parent }, messages: [] });
-  // A hosted session reading another hosted session: `owner` finds it by its pushed row and reads
-  // its transcript from the object that hosts it.
+
   expect(hostedRead).toMatchObject({
     ok: true,
     session: { id: other },
@@ -764,8 +723,6 @@ it("reads a hosted worker's transcript through its own object, and answers its o
 
   const [whole, newest, before, after, around, local] = await dollyResults(reader);
 
-  // The whole transcript, from the object hosting it: the pushed row is its metadata, the user's
-  // prompt carries only a redacted credential, and `full` brings the tool calls' arguments.
   expect(whole).toMatchObject({
     ok: true,
     session: { id: hosted, repository: publicRepo },
@@ -792,29 +749,23 @@ it("reads a hosted worker's transcript through its own object, and answers its o
   });
   expect(whole).not.toHaveProperty("transcriptUnavailable");
   expect(JSON.stringify(whole.messages)).not.toContain(access.slice(0, 20));
-  // `owner`'s stored MCP secret is in the list a session object borrows: it is redacted there too.
+
   expect(JSON.stringify(whole.messages)).not.toContain(mcpSecret);
 
-  // limit: the newest entry alone, and where the older ones pick up.
   expect(newest).toMatchObject({ ok: true, olderMessagesOmitted: true, nextBefore: at.last });
   expect(entriesOf(newest)).toEqual([at.last]);
 
-  // before: everything older than that entry, and the cursor back to what came next.
   expect(entriesOf(before).every((entry) => entry < at.second)).toBe(true);
   expect(entriesOf(before).length).toBeGreaterThan(0);
   expect(before).toMatchObject({ nextAfter: entriesOf(before).at(-1) });
 
-  // after: the next message the window can show after the entry named, and nothing before it.
   expect(entriesOf(after)).toHaveLength(1);
   expect(entriesOf(after)[0]).toBeGreaterThan(at.first);
   expect(after).toMatchObject({ nextAfter: entriesOf(after)[0] });
 
-  // around: the anchor is in the window, and maxChars clips its text rather than dropping it.
   expect(entriesOf(around)).toContain(at.first);
   expect(JSON.stringify(around)).toContain("more characters]");
 
-  // A session that lives in `owner` still reads exactly as it did: its own page note
-  // (`around` from search_sessions) and no unavailable transcript.
   expect(local).toMatchObject({
     ok: true,
     session: { id: parent },
@@ -827,9 +778,9 @@ it("reads a hosted worker's transcript through its own object, and answers its o
 
 it("bounds what a hosted read crosses, and refuses a home that names another object", async () => {
   const ids = { hosted: "", other: "" };
-  // One message far bigger than the answer it may produce: it must be cut where it is read.
+
   const oversized = `Oversized answer ${"x".repeat(1_200_000)}`;
-  // What one message loses at the default maxChars (2 000): the count the answer must report.
+
   const omitted = oversized.length - 2_000;
 
   model([
@@ -858,8 +809,6 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
       .poll(async () => (await owner().remoteFact(id))?.publicId, { timeout: 15_000 })
       .toBe(id);
 
-  // What crosses the RPC: the window, clipped here to what an answer can show (`maxChars` per
-  // message, `maxTotalChars` in all), not the 1.2 MB message the transcript holds.
   const wire = JSON.stringify(
     await env.AGENT.getByName(sessionObjectNameOf(hosted)).readTranscriptTail({
       limit: 50,
@@ -873,7 +822,6 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
   expect(wire.length).toBeLessThan(oversized.length / 20);
   expect(wire).toContain("more characters]");
 
-  // A caller that names no limits gets the answer's own defaults: the object bounds itself.
   const unlimited = JSON.stringify(
     await env.AGENT.getByName(sessionObjectNameOf(hosted)).readTranscriptTail({
       limit: 50,
@@ -890,12 +838,10 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
 
   expect(bounded).toMatchObject({ ok: true, session: { id: hosted } });
   expect(JSON.stringify(bounded.messages).length).toBeLessThan(45_000);
-  // The count the object cut by, not the few characters of its own marker a second pass would eat.
+
   expect(JSON.stringify(bounded)).toContain(`[${omitted} more characters]`);
   expect(JSON.stringify(bounded).match(/more characters\]/g)).toHaveLength(1);
 
-  // A recorded home that names another session's object is never read through: the answer stays
-  // what `owner` holds, rather than serving the other session's transcript.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put(homeKey(hosted), sessionObjectNameOf(other));
   });
@@ -913,9 +859,6 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
 }, 90_000);
 
 it("fits one large entry in the window, escaped size and all", async () => {
-  // Two tool calls whose arguments are CSV with line breaks: serializing them escapes every
-  // newline, so an even share of the 40 KB budget still overflows it. An entry that overflows here
-  // would be clipped a second time downstream, and its own marker would be cut.
   const csv = `id,name\n${"1,example\n".repeat(1_995)}`;
   const limits = { maxChars: 20_000, maxTotalChars: 40_000, around: undefined, after: undefined };
 
@@ -939,11 +882,9 @@ it("fits one large entry in the window, escaped size and all", async () => {
 
   const serialized = JSON.stringify(bounded.messages);
 
-  // It fits, because the fit was measured on the serialized window rather than estimated.
   expect(serialized.length).toBeLessThanOrEqual(40_000);
   expect(bounded.bounded).toBe(true);
 
-  // Each argument carries exactly one marker, counting what it actually lost.
   const marker = /\u2026 \[(\d+) more characters\]$/;
 
   for (const call of bounded.messages[0].toolCalls ?? []) {
@@ -955,13 +896,10 @@ it("fits one large entry in the window, escaped size and all", async () => {
     );
   }
 
-  // And the answer's own pass leaves it alone: the same window, not a re-clipped one.
   expect(boundWindow(bounded, limits)).toBe(bounded);
 });
 
 it("bounds a window that claims to be bounded but is not", async () => {
-  // What a peer that sets the flag without doing the work would return. `owner` measures the
-  // messages before trusting it, so the answer is still bounded, and the marker is counted once.
   const oversized = "y".repeat(200_000);
 
   const bounded = boundWindow(
@@ -987,22 +925,18 @@ it("warns a hosted worker that reads private text from a public checkout", async
   const ids = { other: "" };
 
   model([
-    // The session it reads first says something of its own.
     () => answer("Private work done"),
     () => answer("Hosted child done"),
-    // The worker reads a session in the private repository while its own checkout is that private
-    // repository: nothing to warn about.
+
     dolly(() => ({ action: "read_session", session: ids.other })),
     () => answer("Read the private session"),
-    // The same read after it switched to an attached public checkout: the warning is the caller's
-    // *active* checkout, not the primary one its sidebar row carries.
+
     dolly(() => ({ action: "read_session", session: ids.other })),
     () => answer("Read it again"),
   ]);
 
   await visibilities({ [publicRepo]: "public", [privateRepo]: "private" });
 
-  // A session in the private repository with something to read.
   const other = await session(privateRepo);
   ids.other = other;
   await run(other, "Do the private work");
@@ -1011,7 +945,6 @@ it("warns a hosted worker that reads private text from a public checkout", async
 
   await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
 
-  // It shares its parent's private checkout, so its primary repository is the private one.
   const hosted = await spawn(parent, "Do the hosted thing");
 
   await settled(hosted);
@@ -1025,8 +958,6 @@ it("warns a hosted worker that reads private text from a public checkout", async
   expect(quiet).toMatchObject({ ok: true, session: { id: other } });
   expect(quiet).not.toHaveProperty("privateSession");
 
-  // Its own object switches to an attached public checkout, as the workspace tool does. The row it
-  // pushed still names the private primary: only its own object knows where its work lands.
   await runInDurableObject(
     env.AGENT.getByName(sessionObjectNameOf(hosted)),
     async (agent, state) => {
@@ -1060,9 +991,7 @@ it("refuses a hosted worker whose parent started in a Slack thread", async () =>
 
   model([
     () => answer("Hosted child done"),
-    // Its second run asks the tool. Its parent's root is a Slack intake thread, so it inherits the
-    // refusal a session in `owner` gets: `owner` reads its origin from its own records, never from
-    // the caller.
+
     dolly(() => ({ action: "list_sessions" })),
     dolly(() => ({ action: "read_session", session: ids.parent })),
     () => answer("Tried"),
@@ -1077,7 +1006,6 @@ it("refuses a hosted worker whose parent started in a Slack thread", async () =>
 
   await settled(hosted);
 
-  // Mark the parent's conversation as a Slack intake thread, as slack-inbox.ts does on creation.
   await runInDurableObject(owner(), async (agent, state) => {
     const conversationId = (await state.storage.get<ConversationId>(`session:${parent}`))!;
 
@@ -1094,8 +1022,6 @@ it("refuses a hosted worker whose parent started in a Slack thread", async () =>
 }, 90_000);
 
 it("reads a session hosted in its own object from its pushed facts, never as a number", async () => {
-  // GitHub is not contacted: the reader is in a public repository and `repositoryVisibilities`
-  // answers for it, so the privacy note is decided from what `owner` actually holds.
   const publicRepo = "example-org/open-site";
   const privateRepo = "example-org/secret-app";
 
@@ -1109,8 +1035,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
 
   model([
     () => answer("Local child done"),
-    // The hosted worker's own `dolly` call, which `owner` answers: a read of an unknown id must
-    // answer "No session" rather than turn the call into an error.
+
     dolly(() => ({ action: "read_session", session: ids.missing })),
     () => answer("Hosted child in the public repository done"),
     () => answer("Hosted child with no repository done"),
@@ -1127,14 +1052,11 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
 
   await visibilities({ [publicRepo]: "public" });
 
-  // A local child first, while the setting is off: its id is a conversation id, as always.
   const parent = await session(publicRepo);
   const local = await spawn(parent, "Do the local thing");
 
   await settled(local);
 
-  // The hosted worker shares its parent's checkout, so it inherits a private attachment while its
-  // primary repository stays public: the row it pushes carries only that primary repository.
   await runInDurableObject(owner(), async (agent, state) => {
     const conversationId = (await state.storage.get<ConversationId>(`session:${parent}`))!;
 
@@ -1147,8 +1069,6 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     }, BACKGROUND_CONTEXT);
   });
 
-  // From here every spawn lands in its own session object: one in the public repository, one
-  // with no repository at all, whose pushed row cannot say its text is public.
   const parentWithoutRepository = await session();
 
   await runInDurableObject(owner(), (agent) => agent.setSessionObjects(true));
@@ -1201,7 +1121,6 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     listed,
   ] = await dollyResults(reader);
 
-  // A numeric conversation id and a UUID alias of a local session read as before.
   expect(localRead).toMatchObject({
     ok: true,
     session: { id: local },
@@ -1216,10 +1135,6 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   expect(aliasRead).toMatchObject({ ok: true, session: { id: parent }, messages: [] });
   expect(aliasRead).not.toHaveProperty("transcriptUnavailable");
 
-  // A session hosted in its own object: its transcript, read from the object hosting it, with its
-  // pushed row as the metadata. Its primary repository is public, but a private attachment can
-  // reach it through its parent's checkout and the pushed row does not carry that attachment, so
-  // it still reads as private here.
   expect(hostedRead).toMatchObject({
     ok: true,
     session: { id: hostedPublic, repository: publicRepo },
@@ -1232,7 +1147,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
   });
   expect(hostedRead).not.toHaveProperty("transcriptUnavailable");
-  // A hosted session whose row names no repository is unknown too, so private.
+
   expect(hostedEmptyRead).toMatchObject({
     ok: true,
     session: { id: hostedNothing, repository: null },
@@ -1243,21 +1158,12 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   });
   expect(hostedEmptyRead).not.toHaveProperty("transcriptUnavailable");
 
-  // The hosted worker's own read of an unknown UUID stays "No session": its request is answered
-  // by `owner`, and an id nothing knows is still no session.
   expect(await dollyResults(hostedPublic)).toMatchObject([
     { ok: false, error: expect.stringContaining(ids.missing) },
   ]);
 
-  // A UUID that names nothing is still "no session", not "hosted".
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining(ids.missing) });
 
-  // Searching inside a hosted session asks the search objects for it — `owner`'s provider is wired
-  // now — rather than reading its UUID as a number and answering that no session matched the
-  // filters. Nothing has been pushed for this session, so the answer is empty, not a refusal.
-  // Searching inside a hosted session asks the search objects for it and merges what they hold: its
-  // pushed row gives the metadata, its entry id is the hosting object's numbering, and its
-  // visibility stays unknown (what it attached is not visible here), so the private note comes too.
   expect(searched).toMatchObject({
     ok: true,
     hits: expect.arrayContaining([
@@ -1273,7 +1179,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
       expect.stringContaining("describe this object's own index only"),
     ]),
   });
-  // A UUID that names nothing is searched as before: no session, not a hosted one.
+
   expect(searchedMissing).toMatchObject({
     ok: false,
     error: expect.stringContaining(ids.missing),
@@ -1283,7 +1189,6 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   });
   expect(JSON.stringify(searchedMissing)).not.toContain("runs in its own object");
 
-  // The list already shows both hosted sessions from the rows they pushed, under their parent.
   expect(listed).toMatchObject({
     ok: true,
     sessions: expect.arrayContaining([
@@ -1303,18 +1208,8 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
   });
 }, 90_000);
 
-/**
- * Searches of the transcript objects, with fake deps: `search_sessions` merges each search object's
- * page with this object's own index when a `homedSearch` provider answers for them, and nothing
- * supplies one yet (agent.ts wires every other dependency). So the provider's obligations —
- * authorise against the row, mask with the current secrets, never throw — are emulated here, and
- * what these tests are about is the answer: its order, its paging, its filters, and what it claims
- * about `total`, `partial` and each hit.
- */
-
 const SEARCH_TIME = Date.UTC(2026, 2, 1);
 
-/** A row `list_sessions` serves, as `search_sessions` reads it. */
 const searchRow = (id: string, title: string, repository: string): SavedSession => ({
   id,
   model: "gpt-6-sol",
@@ -1323,7 +1218,6 @@ const searchRow = (id: string, title: string, repository: string): SavedSession 
   updatedAt: SEARCH_TIME,
 });
 
-/** A hit the fake transcript index returns for one conversation, ranked where it is put. */
 const localSearchHit = (
   conversationId: number,
   entry: number,
@@ -1331,7 +1225,6 @@ const localSearchHit = (
   at = SEARCH_TIME,
 ): IndexHit => ({ conversationId, entry, role: "user", at, snippet, text: snippet });
 
-/** A hit a fake search object answered: that object's numbering, already masked by the provider. */
 const homedSearchHit = (
   session: string,
   entry: number,
@@ -1340,7 +1233,6 @@ const homedSearchHit = (
   seq = entry,
 ): HomedSearchHit => ({ session, seq, entry, role: "user", time, snippet });
 
-/** The role filter a hit belongs to, as the index's role clauses group them. */
 const searchRoleOf = (hit: IndexHit): SearchRole =>
   hit.role === "toolCall" || hit.role === "toolResult"
     ? "tool"
@@ -1348,7 +1240,6 @@ const searchRoleOf = (hit: IndexHit): SearchRole =>
       ? "compaction"
       : hit.role;
 
-/** Deps whose index is exactly `hits`, ranked; every other dependency is inert. */
 function searchDeps(options: {
   sessions?: SavedSession[];
   hits?: IndexHit[];
@@ -1356,12 +1247,12 @@ function searchDeps(options: {
   attached?: [number, string[]][];
   visibilities?: Record<string, Visibility>;
   caller?: string;
-  /** The row a hosted session pushed, and the tail its own object answers with. */
+
   remoteSession?: SavedSession;
   remoteTail?: TailWindow;
   canReadSessions?: boolean;
   homedSearch?: SelfQueryDeps["homedSearch"];
-  /** A raw answer, for the tests that hand the tool what a provider would never return. */
+
   homedAnswer?: unknown;
 }): SelfQueryDeps {
   const hits = options.hits ?? [];
@@ -1419,7 +1310,6 @@ function searchDeps(options: {
   };
 }
 
-/** The two local sessions and the search-object sessions every merge test reads. */
 const LOCAL_ONE = searchRow("1", "Local one", "example-org/app");
 const LOCAL_TWO = searchRow("2", "Local two", "example-org/secret");
 const HOMED_ONE = searchRow("homedsearch0001a", "Homed one", "example-org/app");
@@ -1448,7 +1338,6 @@ function searchFixture() {
   };
 }
 
-/** Four hits: two local (one in the private repository), one whose conversation has no row. */
 const LOCAL_HITS = [
   localSearchHit(1, 11, "first notes"),
   localSearchHit(1, 12, "second notes", SEARCH_TIME + 60_000),
@@ -1456,7 +1345,6 @@ const LOCAL_HITS = [
   localSearchHit(9, 91, "stray notes", SEARCH_TIME + 180_000),
 ];
 
-/** A `search_sessions` answer, as these tests read one. */
 const SearchAnswer = Schema.Struct({
   ok: Schema.Boolean,
   query: Schema.optional(Schema.String),
@@ -1536,8 +1424,6 @@ it("answers a single-session search_sessions with no search objects exactly as b
 });
 
 it("interleaves this object's page and each search object by rank position", async () => {
-  // Three lists of four: every list's first hit scores the same, so they interleave local first
-  // and then in the order the sources were asked, rather than one index's scores taking the page.
   const deps = searchDeps({
     ...searchFixture(),
     hits: [11, 12, 13, 14].map((entry) => localSearchHit(1, entry, `local ${entry}`)),
@@ -1568,8 +1454,6 @@ it("interleaves this object's page and each search object by rank position", asy
 });
 
 it("pages through a merged answer without duplicates or gaps", async () => {
-  // 120 hits in each of two indexes, 25 per page: every page asks each source for exactly the depth
-  // it ends at, so the ranks a page is built from cannot move as it gets deeper.
   const local = Array.from({ length: 120 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
@@ -1609,7 +1493,6 @@ it("pages through a merged answer without duplicates or gaps", async () => {
 });
 
 it("answers the last page before 250 short, and pages locally only past it", async () => {
-  // Two lists of 300: the fusion alternates them, so `fusedEntry` is the entry a fused index holds.
   const fusedEntry = (index: number) => (index % 2 === 0 ? index / 2 + 1 : 900 + (index - 1) / 2);
 
   const local = Array.from({ length: 300 }, (_, index) =>
@@ -1632,7 +1515,6 @@ it("answers the last page before 250 short, and pages locally only past it", asy
     },
   });
 
-  // A page that ends exactly at the cap is the last full one: no cursor, and nothing is missing.
   const last = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 225 }, deps),
   );
@@ -1641,13 +1523,9 @@ it("answers the last page before 250 short, and pages locally only past it", asy
   expect(last.hits).toHaveLength(25);
   expect(last.nextOffset).toBeUndefined();
 
-  // The cap, not the results, is what stops the walk here: both totals say more matches exist, so
-  // the page says where merged results end instead of looking complete at 250.
   expect(last).toMatchObject({ partial: true });
   expect(last.partialNote).toContain("250");
 
-  // A limit that does not divide the cap still reaches the hits just before it: the page is merged
-  // and comes back short, with `partial`, instead of switching to this object's index.
   const tail = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 230 }, deps),
   );
@@ -1660,8 +1538,6 @@ it("answers the last page before 250 short, and pages locally only past it", asy
   expect(tail.partialNote).toContain("250");
   expect(tail.nextOffset).toBeUndefined();
 
-  // Past the depth itself there is no merged page: this object's index answers as it did before,
-  // and the source is not asked at all.
   const past = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 250 }, deps),
   );
@@ -1672,8 +1548,6 @@ it("answers the last page before 250 short, and pages locally only past it", asy
   expect(past.hits?.map((hit) => hit.session)).toEqual(Array(25).fill(LOCAL_ONE.id));
   expect(past.hits?.[0].entry).toBe(251);
 
-  // A cursor into the tail is offered while the next page still starts inside the depth, and
-  // following it with the same limit stays merged: it can never switch to local ordering mid-walk.
   const nearCap = searchAnswer(
     await selfQuery({ action: "search_sessions", query: "notes", limit: 25, offset: 220 }, deps),
   );
@@ -1694,9 +1568,6 @@ it("answers the last page before 250 short, and pages locally only past it", asy
 });
 
 it("does not advertise a page a cut source cannot fill", async () => {
-  // A source whose own answer was cut by its character cap keeps its `total` but serves the same
-  // short page every time. Once this object's index is exhausted too, one more page would be empty:
-  // the cursor has to stop where the served window ends, not where the totals say.
   const local = Array.from({ length: 20 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
@@ -1728,7 +1599,6 @@ it("does not advertise a page a cut source cannot fill", async () => {
     offset = answer.nextOffset;
   }
 
-  // Three pages for the 25 hits that exist, and no fourth, empty one.
   expect(pages).toEqual([0, 10, 20]);
   expect(seen).toHaveLength(25);
   expect(new Set(seen).size).toBe(25);
@@ -1754,8 +1624,6 @@ it("treats a malformed provider answer as a failed source", async () => {
       await selfQuery({ action: "search_sessions", query: "notes" }, deps),
     );
 
-    // The source that broke its contract costs its own hits, not the call: this object's index is
-    // still served, and the answer says it is partial.
     expect(searched).toMatchObject({ ok: true, partial: true, total: 1 });
     expect(searched.partialNote).toContain("Some results may be missing");
     expect(searched.hits?.map((hit) => hit.entry)).toEqual([11]);
@@ -1776,7 +1644,6 @@ it("counts a part two sources both answered for once", async () => {
 
   const answer = searchAnswer(await selfQuery({ action: "search_sessions", query: "notes" }, deps));
 
-  // One hit per part: the repeat is neither served twice nor counted twice (1 + 2 + 2 - 1).
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21, 31]);
   expect(answer.total).toBe(4);
 });
@@ -1792,7 +1659,6 @@ it("says where merged results stop for a hosted session asked past them", async 
     ),
   );
 
-  // Past the depth there is no merged page, and "not searchable" would be false: say where it stops.
   expect(asked).not.toHaveBeenCalled();
   expect(answer).toMatchObject({ ok: true, partial: true, hits: [] });
   expect(answer.partialNote).toContain("250");
@@ -1824,9 +1690,6 @@ it("decides a repository filter from the merged hits, whatever a source echoes",
     ),
   );
 
-  // The filter reaches the provider in the same form the local filter uses, but its echo decides
-  // nothing here: the row decides every hit, and the source's own count cannot be exact for a filter
-  // it did not answer, so the total is the merged floor and the answer says so.
   expect(asked[0].repository).toBe("example-org/app");
   expect(answer.hits?.map((hit) => hit.session)).toEqual([LOCAL_ONE.id, HOMED_ONE.id]);
   expect(answer.total).toBe(2);
@@ -1857,18 +1720,12 @@ it("still post-filters kind when a source applied the repository filter", async 
     ),
   );
 
-  // No source knows a session's kind, so kind is still applied here: the answer is a floor and says
-  // so, whatever the repository filter did.
   expect(answer.hits?.map((hit) => hit.session)).toEqual([HOMED_REVIEW.id]);
   expect(answer).toMatchObject({ partial: true, total: 1 });
   expect(answer.partialNote).toContain("floor");
 });
 
 it("finds a post-filtered hit a later page would otherwise promote", async () => {
-  // Two local matches for the requested repository, and a search object whose first ten hits are
-  // from another repository and whose eleventh matches. Filtering a window that grew with `offset`
-  // let that eleventh hit enter the window on page two already ranked first in its list, above the
-  // local hit page one had served: the page then repeated it and sliced the shard hit away.
   const deps = searchDeps({
     ...searchFixture(),
     hits: [localSearchHit(1, 1, "local one notes"), localSearchHit(1, 2, "local two notes")],
@@ -1910,8 +1767,6 @@ it("finds a post-filtered hit a later page would otherwise promote", async () =>
     offset = answer.nextOffset;
   }
 
-  // Every match once, in fused order: the shard hit is reached on the page after the first local
-  // one, not skipped because its own first page held no match for the filter.
   expect(seen).toEqual([`${LOCAL_ONE.id}:1`, `${HOMED_ONE.id}:11`, `${LOCAL_ONE.id}:2`]);
 });
 
@@ -1931,7 +1786,6 @@ it("marks a merged answer partial when a search object does not answer", async (
   expect(answer.partialNote).toContain("Some results may be missing");
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21]);
 
-  // A provider that throws breaks its own contract; it is one failed source, not a failed call.
   const throwing = searchDeps({
     ...searchFixture(),
     hits: [localSearchHit(1, 11, "local notes")],
@@ -1956,8 +1810,7 @@ it("drops a merged hit whose session has no row here", async () => {
           homedSearchHit(HOMED_ONE.id, 21, "one notes"),
         ],
         total: 2,
-        // The object answered and counted both hits; the row this object has no session for is the
-        // one that makes the source short, which is what the provider now reports.
+
         partial: true,
       },
     ],
@@ -1968,8 +1821,6 @@ it("drops a merged hit whose session has no row here", async () => {
   expect(answer.hits?.map((hit) => hit.session)).toEqual([LOCAL_ONE.id, HOMED_ONE.id]);
   expect(JSON.stringify(answer)).not.toContain("ghost");
 
-  // Short for this reason reads exactly like short for a failed source: the note says results may be
-  // missing, never which session or why.
   expect(answer).toMatchObject({ partial: true });
   expect(answer.partialNote).toContain("Some results may be missing");
   expect(answer.partialNote).not.toContain("ghost");
@@ -2026,17 +1877,12 @@ it("asks for public-only hits and shows a proven one as public", async () => {
     await selfQuery({ action: "search_sessions", query: "notes", visibility: "public" }, deps),
   );
 
-  // A search object cannot settle this filter from its push-time snapshot, so it is asked to prove
-  // it, and only what it proves is shown: as public, because that is what proving it means.
   expect(asked).toHaveLength(1);
-  // A public-only query takes the whole reachable window too: the provider drops hits after the shard
-  // ranked and limited them, so a page-sized window could end before a survivor.
+
   expect(asked[0]).toMatchObject({ publicOnly: true, depth: 250 });
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([11, 21, 12]);
   expect(answer.hits?.every((hit) => hit.visibility === "public")).toBe(true);
 
-  // The recheck runs after the shard ranked and limited its page, so the total is what this merge
-  // could check — a floor — and the answer says so.
   expect(answer.total).toBe(3);
   expect(answer).toMatchObject({ partial: true });
   expect(answer.partialNote).toContain("floor");
@@ -2057,9 +1903,6 @@ it("shows nothing from a source that did not prove the public-only filter", asyn
     await selfQuery(request, searchDeps({ ...searchFixture(), hits: LOCAL_HITS })),
   );
 
-  // The source did not say it applied the filter, so its hits are not shown: unproven is not public.
-  // What is served is what this object's index answers without a provider, and the answer says why
-  // part of it is missing.
   expect(answer.hits).toEqual(alone.hits);
   expect(answer.total).toBe(2);
   expect(answer).toMatchObject({ partial: true });
@@ -2089,8 +1932,6 @@ it("keeps read_session's hosted note as it was when nothing merges hits", async 
     ),
   );
 
-  // A search hit names nothing in a hosted transcript only while nothing merges those hits: with a
-  // provider, one for this session carries the numbering this read pages on.
   expect(alone.notes?.join(" ")).toContain(
     "or with search_sessions hits, which are indexed here and name nothing there",
   );
@@ -2147,8 +1988,6 @@ it("never asks a search object for a caller that may not read sessions", async (
 });
 
 it("keeps a public-only page from ending at a hit the recheck drops", async () => {
-  // The provider drops a hit whose repository went private AFTER the shard ranked and limited the
-  // page, so a page-sized window would let the survivor behind it be missed entirely.
   const ranked = [
     homedSearchHit(HOMED_TWO.id, 41, "now private notes", SEARCH_TIME, 1),
     homedSearchHit(HOMED_ONE.id, 21, "still public notes", SEARCH_TIME, 2),
@@ -2178,8 +2017,6 @@ it("keeps a public-only page from ending at a hit the recheck drops", async () =
     ),
   );
 
-  // The window is the whole reachable depth, so the survivor behind the dropped hit is served, and
-  // the total is what this merge could check rather than the shard's pre-recheck count.
   expect(depths).toEqual([250]);
   expect(answer.hits?.map((hit) => hit.session)).toEqual([HOMED_ONE.id]);
   expect(answer.hits?.[0].visibility).toBe("public");
@@ -2189,8 +2026,6 @@ it("keeps a public-only page from ending at a hit the recheck drops", async () =
 });
 
 it("drops a proven public hit whose own row's repository is not public", async () => {
-  // The provider can only prove what it re-checked; this object still holds the row, so a hit whose
-  // session's own repository is not public now never reaches a public-only answer.
   const deps = searchDeps({
     ...searchFixture(),
     homedSearch: async () => [
@@ -2214,8 +2049,6 @@ it("drops a proven public hit whose own row's repository is not public", async (
 });
 
 it("drops a hit its source's repository echo does not cover", async () => {
-  // A source can echo the filter and still answer a hit from elsewhere; the row decides, so a
-  // mismatch never reaches the answer even when the echo claims the filter was applied.
   const deps = searchDeps({
     ...searchFixture(),
     hits: [localSearchHit(1, 11, "local notes")],
@@ -2259,8 +2092,6 @@ it("counts a repeated part once, whichever source echoes the filter", async () =
     ),
   );
 
-  // One hit for the part, and the total is the merged floor: a copy may not claim the part's place
-  // only to be dropped for a filter the copy that follows it would have passed.
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([21]);
   expect(answer.total).toBe(1);
   expect(answer).toMatchObject({ partial: true });
@@ -2297,8 +2128,6 @@ it("searches a session hosted in its own object through the search objects", asy
   expect(answer.hits?.map((hit) => hit.entry)).toEqual([21, 22]);
   expect(answer.total).toBe(2);
 
-  // Its metadata is the row it pushed, and its visibility is unknown rather than its repository's:
-  // what it attached is not visible here, so the primary repository cannot claim its text is public.
   expect(answer.hits?.[0]).toMatchObject({
     session: HOMED_ONE.id,
     title: "Homed one",
@@ -2308,7 +2137,6 @@ it("searches a session hosted in its own object through the search objects", asy
   });
   expect(answer.hits?.[0]).not.toHaveProperty("attached");
 
-  // Without a provider there is nowhere else to look, so the refusal stands unchanged.
   const alone = await selfQuery(
     { action: "search_sessions", query: "notes", session: HOMED_ONE.id },
     searchDeps({ ...searchFixture(), hits: LOCAL_HITS }),
@@ -2387,7 +2215,6 @@ it("drops the lowest-ranked hits when a merged answer passes its character cap",
   expect(answer.hits?.length).toBeLessThan(25);
   expect(answer.nextOffset).toBe(answer.hits?.length);
 
-  // This object's index alone keeps answering as it did: the cap drops hits, and says nothing new.
   const alone = await selfQuery(
     { action: "search_sessions", query: "notes", limit: 25 },
     searchDeps({ ...searchFixture(), hits: local }),

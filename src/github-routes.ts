@@ -247,7 +247,6 @@ githubSetupRoutes.get("/api/setup/github/callback", async (c) => {
     ),
   );
 
-  // Back to the app, which continues with GitHub sign-in or shows the error.
   return c.redirect("error" in result ? `/?github=${encodeURIComponent(result.error)}` : "/", 303);
 });
 

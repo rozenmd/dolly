@@ -8,7 +8,6 @@ const owner = () => env.AGENT.getByName("owner");
 
 const read = () => SELF.fetch("https://worker/api/settings/preferences", { headers });
 
-/** A request body as sent, including the malformed ones the endpoint must refuse. */
 type Sent = {
   chiefWorkspacesOpen?: boolean | string | null;
   busySend?: string | null;
@@ -46,7 +45,6 @@ it("keeps the chief's sidebar section open until the owner closes it, in the own
   expect(await closed.json()).toEqual({ chiefWorkspacesOpen: false, busySend: "steer" });
   expect(await (await read()).json()).toEqual({ chiefWorkspacesOpen: false, busySend: "steer" });
 
-  // It is the owner's, in storage, not a browser's: it survives the object restarting.
   await abortAllDurableObjects();
   expect(await (await read()).json()).toEqual({ chiefWorkspacesOpen: false, busySend: "steer" });
   await runInDurableObject(owner(), async (_, state) => {
@@ -56,7 +54,6 @@ it("keeps the chief's sidebar section open until the owner closes it, in the own
     });
   });
 
-  // A change that names nothing keeps what is saved; unknown fields are not stored.
   expect(await (await write({ somethingElse: 1 })).json()).toEqual({
     chiefWorkspacesOpen: false,
     busySend: "steer",
@@ -106,7 +103,6 @@ it("reads stored values that no longer decode as the defaults", async () => {
 
   expect(await (await read()).json()).toEqual({ chiefWorkspacesOpen: true, busySend: "steer" });
 
-  // Each value that no longer decodes falls back on its own; the others keep theirs.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put(PREFERENCES_KEY, { chiefWorkspacesOpen: false, busySend: "later" });
   });
@@ -121,7 +117,6 @@ it("steers by default and keeps the owner's choice of queueing in the owner Dura
   expect(queued.status).toBe(200);
   expect(await queued.json()).toEqual({ chiefWorkspacesOpen: true, busySend: "queue" });
 
-  // Changing another preference keeps it.
   await write({ chiefWorkspacesOpen: false });
   await abortAllDurableObjects();
   expect(await (await read()).json()).toEqual({ chiefWorkspacesOpen: false, busySend: "queue" });

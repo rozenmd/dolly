@@ -13,7 +13,6 @@ type CacheManager = {
   pnp?: boolean;
 };
 
-/** Register unchanged cache journeys in independent files so Vitest can shard them. */
 export function cacheManagers(managers: CacheManager[]) {
   for (const manager of managers) {
     it(`restores ${manager.name} without installing and invalidates its lockfile`, async () => {

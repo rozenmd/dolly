@@ -9,14 +9,6 @@ import { Home, prepare, scripted } from "./parity";
 import "./meta";
 import { headers, signIn } from "./session";
 
-/**
- * The tracker is ON by default: no stored choice is on, only an explicit `false` is off, and an
- * explicit choice survives an upgrade, a restart and every read. The first on request bootstraps
- * the general project in the tracker's own directory (one project row and one `meta` bootstrap
- * marker, never a clients' request-log row), never in `owner`; a failed bootstrap is a 503, never an
- * "on" without GEN; two first requests still make one GEN.
- */
-
 const NOW = 1_700_000_000_000;
 
 function inObject<T>(name: string, run: (sql: SqlStorage) => T) {
@@ -43,7 +35,6 @@ function put(enabled: boolean) {
   });
 }
 
-/** A directory as the build before this branch left it: schema 2, and the choice it stored. */
 function seedOlder(choice: "true" | "false" | undefined) {
   return inObject("projects", (sql) => {
     sql.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
@@ -106,11 +97,10 @@ it("turns a fresh deployment on with its first request and writes GEN in the dir
   expect(rows.projects).toEqual([{ code: "GEN", title: "General", owner_session: null }]);
   expect(rows.requests).toEqual([]);
   expect(rows.bootstrap).toMatch(/^\d+$/);
-  // On is the absence of a choice: the first request does not write "true" over the default.
+
   expect(rows.enabled).toBeUndefined();
   expect(rows.version).toBe("4");
 
-  // The list carries GEN, and the next read writes nothing more.
   const listed = await projects();
 
   expect(listed.status).toBe(200);
@@ -306,7 +296,6 @@ it("refuses to archive GEN by its code and its alias, while renaming it stays al
 it("refuses on with an archived GEN and never unarchives it silently", async () => {
   expect((await setting()).status).toBe(200);
 
-  // An older build could have archived it before the refusal above existed: seed that shape.
   await inObject("projects", (sql) =>
     sql.exec("UPDATE project SET archived_at = ? WHERE code = 'GEN'", NOW + 1),
   );
@@ -375,7 +364,6 @@ it("blocks only operations that need GEN when GEN is archived", async () => {
     ).status,
   ).toBe(503);
 
-  // A per-project route and a session resolving to its own project do not need GEN.
   expect((await SELF.fetch("https://worker/api/projects/ACME/issues", { headers })).status).toBe(
     200,
   );
@@ -576,7 +564,6 @@ it("does no tracker work on a session list or a turn that does not call the tool
   const access = vi.spyOn(Projects.prototype, "issuesAccess");
   const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
 
-  // The session list is not the tracker: it must not ask the directory anything.
   await SELF.fetch("https://worker/api/sessions", { headers });
 
   expect([trackerCalls, list, access, origin].every((spy) => spy.mock.calls.length === 0)).toBe(

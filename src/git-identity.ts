@@ -1,25 +1,7 @@
-/**
- * Commit attribution for agent work, matching Open Session's rules:
- * the GitHub App's bot user authors and commits every agent commit, and the
- * person behind the run is credited with a `Co-authored-by` trailer. No run
- * carries the person's own git identity, so nothing an agent commits can be
- * taken for something the person typed.
- */
-
 export type GitIdentity = { readonly name: string; readonly email: string };
 
-/**
- * How long a session object reuses a null commit identity before asking `owner` again. A claimed
- * identity never changes: `GitHubAuth` writes `auth:owner` once and refuses a second account.
- */
 export const COAUTHOR_RETRY_MS = 120_000;
 
-/**
- * The owner's public commit identity as a session object borrows it: one owner-only RPC answer,
- * memoized in memory. A non-null answer is kept (it cannot change); a null one is retried after
- * `COAUTHOR_RETRY_MS`, so a later sign-in is seen. Concurrent reads share one in-flight call, and
- * a failed call is not cached.
- */
 export class CoauthorIdentity {
   private cached: { at: number; identity: GitIdentity | null } | undefined;
   private pending: Promise<GitIdentity | null> | undefined;
@@ -55,19 +37,12 @@ export class CoauthorIdentity {
   }
 }
 
-/** Sandbox env name carrying the `Co-authored-by` value (`Name <email>`) for the person behind the run. */
 export const GIT_COAUTHOR_ENV = "DOLLY_GIT_COAUTHOR";
 
-/** GitHub's noreply address, which links commits to the account that owns `id`. */
 export function githubNoreplyIdentity(user: { readonly id: number; readonly login: string }) {
   return { name: user.login, email: `${user.id}+${user.login}@users.noreply.github.com` };
 }
 
-/**
- * Environment for agent shell commands. With a connected App, the bot is author and committer;
- * without one, the checkout's own git config decides. An identity without an email sets only
- * names: an empty GIT_AUTHOR_EMAIL would be written literally instead of falling back.
- */
 export function agentGitIdentityEnv(bot: GitIdentity | null, coauthor: GitIdentity | null) {
   const env: Record<string, string> = {};
 
@@ -87,7 +62,6 @@ export function agentGitIdentityEnv(bot: GitIdentity | null, coauthor: GitIdenti
   return env;
 }
 
-/** The commit-trailer instruction. Like Open Session, the agent adds trailers itself; nothing rewrites messages. */
 export function commitAttributionPrompt(coauthor: GitIdentity | null) {
   if (!coauthor?.name || !coauthor.email) return undefined;
 

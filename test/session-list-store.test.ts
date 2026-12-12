@@ -18,7 +18,6 @@ beforeEach(async () => {
 
 afterEach(() => vi.restoreAllMocks());
 
-/** A conversation with one prompt, as history discovery sees it. */
 async function seed(prompt = "Stored row", at = 1) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const conversation = await agent["harness"].commit(async (tx) => {
@@ -36,16 +35,10 @@ async function seed(prompt = "Stored row", at = 1) {
   });
 }
 
-/**
- * The production serve path (the stored rows) beside a live build of the same scope, inside the
- * real Agent Durable Object. `DOLLY_TEST=1` makes an HTTP list verify the two, but a test that
- * compares them directly covers the path a production request takes without a live build.
- */
 async function compare(scope: SessionScope) {
   return runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
 
-    // A full live build first: it is what fills the table after a deploy.
     const live = await agent["liveSessions"]("all", undefined, globals);
 
     const liveScoped =
@@ -110,7 +103,6 @@ it("rebuilds a stored row when a writer marks its session dirty", async () => {
 
   expect(marked).toBe(1);
 
-  // The next serve rebuilds it before reading, so a dirty row is never served.
   const served = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
     const { sessions: rows } = await agent["storedSessions"]("all", undefined, globals);
@@ -124,7 +116,7 @@ it("rebuilds a stored row when a writer marks its session dirty", async () => {
 
   expect(served.rows.find((row) => row.id === session.id)?.archived).toBe(true);
   expect(served.dirty).toBe(0);
-  // Storage holds the redacted row, not the live document.
+
   expect(JSON.parse(served.stored!)).toMatchObject({ id: session.id, archived: true });
 });
 
@@ -137,7 +129,6 @@ it("heals a row a writer never marked, by field name, in the sweep after a list"
 
     await agent["liveSessions"]("all", undefined, globals);
 
-    // A writer that bypasses sessionsChanged: the table cannot know, so the sweep must find it.
     const key = sessionMetadataKey(session.cid);
     const metadata = (await state.storage.get<SessionMetadata>(key)) ?? {};
 
@@ -200,7 +191,6 @@ it("advances the drift sweep past matching rows", async () => {
 it("serves current rows when a write races a stored rebuild", async () => {
   const session = await seed();
 
-  // A row exists, built from a reader that has seen nothing since.
   await list();
 
   const raced = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -211,7 +201,6 @@ it("serves current rows when a write races a stored rebuild", async () => {
     const building = new Promise<void>((resolve) => (entered = resolve));
     const gate = new Promise<void>((resolve) => (release = resolve));
 
-    // Hold the row's build open, so a newer write lands while it is in flight.
     agent["buildStoredRow"] = async (conversationId) => {
       entered();
       await gate;
@@ -233,8 +222,6 @@ it("serves current rows when a write races a stored rebuild", async () => {
     return { rows, dirty: agent["sessionList"].dirtyCount() };
   });
 
-  // The request saw the newer mark and fell back to a live build of the scope, so the row served
-  // is current and the mark is covered by that build.
   expect(raced.dirty).toBe(0);
   expect(raced.rows.find((row) => row.id === session.id)?.archived).toBe(false);
 
@@ -326,7 +313,6 @@ it("serves a live build instead of rebuilding the whole table in one request", a
     return created;
   });
 
-  // Half the sessions archived, written without a writer so their rows keep the old choice.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     for (const id of ids.slice(30))
       await state.storage.put(sessionMetadataKey(id), { archived: true });
@@ -345,7 +331,6 @@ it("serves a live build instead of rebuilding the whole table in one request", a
       return original(conversationId);
     };
 
-    // A global writer marks every stored row: more than one request may rebuild itself.
     agent["sessionList"].markAllDirty();
 
     const { sessions: rows } = await agent["storedSessions"]("active", undefined, globals);
@@ -361,15 +346,12 @@ it("serves a live build instead of rebuilding the whole table in one request", a
     };
   });
 
-  // One request rebuilt no stored row: it served the live build, which stored what it built. The
-  // rows outside the scope keep their marks for the background drain.
   expect(served.builds).toBeLessThanOrEqual(DIRTY_LIMIT);
   expect(served.rows).toEqual(served.live);
   expect(served.rows).toHaveLength(30);
   expect(served.after).toBe(30);
   expect(ids).toHaveLength(60);
 
-  // The next request drains the rest (at or under the limit) and serves them from the table.
   const drained = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
     const { sessions: rows } = await agent["storedSessions"]("all", undefined, globals);
@@ -380,8 +362,6 @@ it("serves a live build instead of rebuilding the whole table in one request", a
   expect(drained.dirty).toBe(0);
   expect(drained.rows).toHaveLength(60);
 
-  // Above the limit the background pass rebuilds in slices instead, so each response makes
-  // bounded progress and none of them pays for the whole table.
   const sliced = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
 
@@ -405,8 +385,6 @@ it("does not mark the table complete while rows built from other inputs remain",
   const filled = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
 
-    // What a secret or row-version change does: every row is stale, and the fill that follows
-    // has no new conversations to add.
     agent["sessionList"].markAllDirty();
     await agent["sessionList"].fill(globals.redaction, () => agent["sessionsVersion"]);
 
@@ -676,7 +654,6 @@ it("fills the table in the background after a scoped build, then serves from it"
       }
     }, BACKGROUND_CONTEXT);
 
-    // Half archived, through storage: the writers that would mark rows dirty never run.
     for (const id of ids.slice(0, 60))
       await state.storage.put(sessionMetadataKey(id), { archived: true });
   });
@@ -684,11 +661,9 @@ it("fills the table in the background after a scoped build, then serves from it"
   const filled = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     const globals = await agent["listGlobals"]();
 
-    // A scoped request builds (and stores) only its own rows.
     await agent["liveSessions"]("active", undefined, globals);
     const scoped = agent["sessionList"].size();
 
-    // The background fill completes the table and marks it current.
     await agent["sessionListFill"](globals.redaction);
 
     return {
@@ -702,7 +677,6 @@ it("fills the table in the background after a scoped build, then serves from it"
   expect(filled.size).toBe(120);
   expect(filled.ready).toBe(true);
 
-  // And the served rows are the live build's, for every scope.
   for (const scope of ["all", "active", "archived"] as const) {
     const result = await compare(scope);
 
@@ -744,13 +718,10 @@ it("rebuilds every stored row when a secret is added", async () => {
 
   expect(before).toContain(key);
 
-  // Through the credential writer, as connecting a subscription stores one: that is what drops
-  // owner's in-memory redaction list (redaction-secrets.ts).
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     Effect.runPromise(agent["credentials"].put("anthropic", { type: "api_key", key })),
   );
 
-  // A title saved before the secret, and a row built from it, are both redacted again.
   expect((await list()).find((row) => row.id === session.id)?.title).toBe("Check [redacted]");
 
   const after = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) =>
@@ -809,7 +780,6 @@ it("prefers the reverse alias over a provisional stored public ID", async () => 
   const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const globals = await agent["listGlobals"]();
 
-    // The live build raced creation and stored the canonical ID as the row's public ID.
     await agent["liveSessions"]("all", undefined, globals);
     await state.storage.put(`session-alias:${session.cid}`, "authoritative-alias");
 
@@ -859,8 +829,6 @@ it("drives a dirty fill to ready from the alarm with no further list requests", 
 
       const globals = await agent["listGlobals"]();
 
-      // One initial request's live build, then a row-shape adoption leaves every stored row
-      // dirty. From here the alarm drives the table; no list request is made until the end.
       await agent["liveSessions"]("all", undefined, globals);
       agent["sessionList"].markAllDirty();
       state.storage.sql.exec("DELETE FROM session_list_meta WHERE key = 'filled'");
@@ -919,8 +887,6 @@ it("keeps draining a completed scan until concurrent marks are below the limit",
     const build = async (id: ConversationId) => {
       const row = await agent["buildStoredRow"](id, pass);
 
-      // A writer marks a row after the scan's snapshot; its mark is newer than the snapshot and
-      // cannot be cleared by this scan.
       agent["sessionList"].markDirty([String(ids[built])]);
       built += 1;
 
@@ -987,7 +953,6 @@ it("does not publish a full live build ready with a writer backlog", async () =>
     const globals = await agent["listGlobals"]();
     const refresh = agent["refreshPullsFrom"].bind(agent);
 
-    // A writer marks rows after the full live build took its dirty snapshot.
     agent["refreshPullsFrom"] = async (rows) => {
       agent["sessionList"].markDirty(ids.map(String));
       await refresh(rows);
@@ -1060,8 +1025,6 @@ it("rechecks the dirty budget after the async running scan", async () => {
 
     await agent["liveSessions"]("all", undefined, globals);
 
-    // 49 marks, two rows whose stored running flag needs clearing. The running scan itself
-    // marks one more row, leaving exactly one budget slot at the old (pre-scan) value.
     agent["sessionList"].markDirty(ids.slice(2, 51).map(String));
     state.storage.sql.exec(
       "UPDATE session_list SET running = 1 WHERE conversation_id IN (?, ?)",
@@ -1109,8 +1072,6 @@ it("keeps a mass expiry on the stored path by bounding request-path marks", asyn
 
     await agent["liveSessions"]("all", undefined, globals);
 
-    // Every cached PR readiness expires together. Before the bound this marked all 120 rows and
-    // sent the next list through the full live fallback.
     state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
 
     const served = await agent["storedSessions"]("all", undefined, globals);
@@ -1144,8 +1105,7 @@ it("keeps the rows, counts and migration flag of overlapping scope reads togethe
     const captured = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const refresh = agent["refreshPullsFrom"].bind(agent);
-    // Pause a real full build after its row reads and first prompt-time backfill. A narrower
-    // build then sees the later archive and no migration while the first reader is suspended.
+
     agent["refreshPullsFrom"] = async (rows) => {
       agent["refreshPullsFrom"] = refresh;
       await refresh(rows);

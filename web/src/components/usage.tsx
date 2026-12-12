@@ -5,14 +5,12 @@ import { ago, duration } from "../lib/time";
 
 const names = { openai: "ChatGPT", anthropic: "Claude", "opencode-go": "OpenCode Go" } as const;
 
-/** ChatGPT enforces a connected app's limit without reporting it to the app. */
 const unreported = {
   openai: "Limits are set under Connected App Limits in ChatGPT settings",
   anthropic: "No usage reported yet",
   "opencode-go": "No usage reported yet",
 } as const;
 
-/** Per-account limit bars: 5h / 7d (and model-specific) windows with reset times. */
 export function UsageLimits() {
   const [reports, setReports] = useState<readonly UsageReport[] | null>(null);
   const [pending, setPending] = useState(false);

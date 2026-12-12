@@ -52,7 +52,6 @@ function sessions(size: number): Row[] {
   return rows;
 }
 
-/** The shape this function replaced: one full scan per workspace (plus tabs). */
 function legacyRows(rows: readonly Row[]) {
   const ids = new Set(rows.flatMap((row) => (row.parentId ? [] : [row.workspaceId ?? row.id])));
 

@@ -30,7 +30,6 @@ export function sameCounts(a: SessionListCounts, b: SessionListCounts) {
 }
 
 function sameRow(left: SavedSession, right: SavedSession, differences?: Set<string>) {
-  // A field removed or reset to undefined is absent on the wire in either case.
   // SAFETY: these keys were taken from the two SavedSession objects.
   const keys = new Set([...Object.keys(left), ...Object.keys(right)]) as Set<keyof SavedSession>;
   let same = true;
@@ -47,7 +46,6 @@ function sameRow(left: SavedSession, right: SavedSession, differences?: Set<stri
   return same;
 }
 
-/** Names of differing list fields, never their values. A different row order isn't a 304 either. */
 export function listDrift(before: readonly SavedSession[], after: readonly SavedSession[]) {
   const fields = new Set<string>();
   const previous = new Map(before.map((row) => [row.id, row]));
@@ -67,7 +65,6 @@ export function listDrift(before: readonly SavedSession[], after: readonly Saved
   return [...fields].sort();
 }
 
-/** Advance proven scopes, not their trust clock. A row delta cannot insert or move rows. */
 export function advanceScopes(
   baselines: ListBaselines,
   previous: number,
@@ -84,7 +81,6 @@ export function advanceScopes(
   for (const [scope, cached] of baselines) {
     if (cached.version !== previous) continue;
 
-    // A work-session pin is a row edit; pinning a review can change the counts.
     if (projected.some((item) => !sameCounts(item.counts, cached.counts))) return "invalidate";
     let rows: SavedSession[] | undefined;
     let reorder = false;
@@ -97,10 +93,7 @@ export function advanceScopes(
       if (update) {
         unseen.delete(before.id);
         const row = update.row;
-        // A row pushed by a session object carries no workspace: which workspace a scope groups it
-        // in, and which ancestor it nests under, are the serving path's to decide (session-facts.ts
-        // remoteRow). Inheriting the cached row's keeps that grouping, so a running dot or an
-        // activity line is an in-place update, not a reason to throw every scope away.
+
         const workspaceId = row.workspaceId ?? before.workspaceId;
 
         if (
@@ -110,7 +103,7 @@ export function advanceScopes(
           Boolean(before.archived) !== Boolean(row.archived)
         )
           return "invalidate";
-        // Nearest included ancestor is scoped. Don't take it from a single-row build.
+
         after = { ...row, workspaceId, sidebarParentId: before.sidebarParentId };
         expiresAt = Math.min(expiresAt, update.expiresAt);
       }
@@ -132,7 +125,6 @@ export function advanceScopes(
     });
   }
 
-  // An unloaded row can still matter to another tab. Activity was compared at its source.
   if (!activity.length && !changed && !unseen.size) {
     for (const [scope, baseline] of next) baselines.set(scope, { ...baseline, version: previous });
 
@@ -144,7 +136,6 @@ export function advanceScopes(
   return "advanced";
 }
 
-/** Each writer owns its projection. Nobody waits on another request's unsettled promise. */
 export class PendingRowReads {
   private readonly pending = new Map<string, Map<string, string | undefined>>();
   get size() {
@@ -160,8 +151,7 @@ export class PendingRowReads {
         lines.has(row.id) ? { ...row, activity: row.running ? lines.get(row.id) : undefined } : row,
     };
   }
-  /** A second write to the same row wins. Other rows can finish independently. A migration
-   * invalidates all scopes even when the originating read has since been superseded. */
+
   async project(
     ids: readonly string[],
     pinChanged: boolean,
@@ -189,8 +179,6 @@ export class PendingRowReads {
         const membership = pinChanged && (!row || (review && !row.archived));
 
         if (!row || mutated || membership) {
-          // Even a superseded pin can change an unloaded scope. A later same-row edit did not
-          // necessarily observe the old membership (especially after hibernation).
           if (finish() || mutated || membership) publish();
 
           return;

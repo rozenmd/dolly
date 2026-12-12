@@ -4,36 +4,20 @@ import { beforeEach, expect, it } from "vite-plus/test";
 import { GENERAL_BOOTSTRAP_REQUEST, projectObjectName, type Projects } from "../src/projects";
 import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 
-/**
- * The projects objects (src/projects.ts), against real Durable Objects and real SQLite storage: a
- * directory named `projects` and one object per project named `project-<CODE>`.
- *
- * Nothing calls the class from the Worker yet, so these tests are the only proof that its schema,
- * its naming and its answers work; test/storage.ts resets this namespace between tests.
- *
- * Successful calls go through the RPC stub, as a caller will. A refusal is asserted on the object
- * itself (`call`), because this runtime also reports every error thrown across RPC as an uncaught
- * exception of its own, which would flood the log with errors the test already expected.
- */
-
 const NOW = 1_700_000_000_000;
 
 const directory = () => env.PROJECTS.getByName("projects");
 
 beforeEach(async () => {
-  // These are the directory's own low-level behaviours; the default-on route behaviour is covered
-  // in test/projects-default-on.test.ts, so keep this file's switch explicitly off.
   await directory().setSettings({ enabled: false });
 });
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
-/** One call on the object itself: a refusal is an ordinary exception, not a transport error. */
 function call<T>(name: string, run: (instance: Projects) => T) {
   return runInDurableObject(env.PROJECTS.getByName(name), (instance) => run(instance));
 }
 
-/** One synchronous read or write inside an object, through its own SQLite handle. */
 function inObject<T>(name: string, run: (sql: SqlStorage) => T) {
   return runInDurableObject(env.PROJECTS.getByName(name), (_instance, state) =>
     run(state.storage.sql),
@@ -70,8 +54,6 @@ it("creates the schema once and survives a second initialisation", async () => {
     projects: 0,
   });
 
-  // Evict every object, then write: a second initialisation finds its schema in place and adds
-  // nothing to it.
   await abortAllDurableObjects();
 
   await directory().createProject(NOW, {
@@ -89,10 +71,8 @@ it("creates the schema once and survives a second initialisation", async () => {
 });
 
 it("decides each object's role from its name, and refuses a name it does not use", async () => {
-  // The directory answers directory methods.
   await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
 
-  // A project object answers project methods.
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
     schemaVersion: 4,
@@ -100,7 +80,6 @@ it("decides each object's role from its name, and refuses a name it does not use
     counts: ZERO_COUNTS,
   });
 
-  // A method the object's role does not serve is refused.
   await expect(call("projects", (object) => object.describe())).rejects.toThrow(
     /is a project method/,
   );
@@ -117,8 +96,6 @@ it("decides each object's role from its name, and refuses a name it does not use
     ),
   ).rejects.toThrow(/is a directory method/);
 
-  // The role and the name are settled before any input, the clock included: a wrong-role object
-  // refuses as that, never as a bad time, while a valid role still validates its clock.
   await expect(
     call(projectObjectName("ACME"), (object) =>
       object.createProject(0, {
@@ -138,7 +115,6 @@ it("decides each object's role from its name, and refuses a name it does not use
     ),
   ).rejects.toThrow(/Expected the current time/);
 
-  // Any other name is refused by every method, before storage is touched.
   for (const name of [
     "",
     "nonsense",
@@ -167,8 +143,6 @@ it("decides each object's role from its name, and refuses a name it does not use
 });
 
 it("refuses every method on an object with no name", async () => {
-  // `newUniqueId()` names nothing: an object reached that way has no role, so every method refuses
-  // before it reads a body or a clock.
   const object = env.PROJECTS.get(env.PROJECTS.newUniqueId());
 
   await expect(runInDurableObject(object, (instance) => instance.listProjects())).rejects.toThrow(
@@ -223,8 +197,6 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
     },
   });
 
-  // The same request id returns the recorded answer, even when the input is spelled differently:
-  // a retry never creates a second project or rewrites the first.
   await expect(
     directory().createProject(NOW + 1, {
       code: "acme",
@@ -247,7 +219,6 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
 });
 
 it("keeps today's caps on the write path and reads a stored answer without them", async () => {
-  // Today's caps are the write path's: past them is refused by field name.
   await expect(
     call("projects", (object) =>
       object.createProject(NOW, {
@@ -269,8 +240,6 @@ it("keeps today's caps on the write path and reads a stored answer without them"
     ),
   ).rejects.toThrow(/failed: description/);
 
-  // A stored answer is read back permissively: a later version that widens a cap writes an answer
-  // this code must still replay, not refuse as invalid.
   const requestId = crypto.randomUUID();
   const title = "x".repeat(500);
   const description = "d".repeat(5_000);
@@ -341,8 +310,6 @@ it("upper-cases a code and refuses one another project already holds", async () 
       ),
     ).rejects.toThrow(/already exists/);
 
-  // The column's own collation is case-insensitive too: even a direct write cannot add `acme`
-  // beside `ACME`.
   await expect(
     inObject("projects", (sql) =>
       sql.exec("INSERT INTO project (code, title, created_at) VALUES ('acme', 'Direct', ?)", NOW),
@@ -364,7 +331,6 @@ it("refuses codes that are not 3 to 6 letters, or are reserved", async () => {
       ),
     ).rejects.toThrow(/failed: code/);
 
-  // Reserved codes are refused whatever their case, after upper-casing.
   for (const code of ["ALL", "NEW", "API", "all", "new", "api"])
     await expect(
       call("projects", (object) =>
@@ -376,19 +342,15 @@ it("refuses codes that are not 3 to 6 letters, or are reserved", async () => {
       ),
     ).rejects.toThrow(/reserved project code/);
 
-  // A refused claim leaves nothing behind: no project row and no request row.
   await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
   expect(await inObject("projects", (sql) => count(sql, "request"))).toBe(0);
 });
 
 it("refuses a project call that names another code", async () => {
-  // The object's name is its identity: a code passed to the call never decides which project
-  // answers, so a caller that names another project is talking to the wrong object.
   await expect(
     call(projectObjectName("ACME"), (object) => object.describe({ code: "OTHER" })),
   ).rejects.toThrow(/answers only for its own code/);
 
-  // The same code in another case is the same project.
   await expect(projectObject("ACME").describe({ code: "acme" })).resolves.toMatchObject({
     code: "ACME",
   });
@@ -450,8 +412,6 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
 });
 
 it("refuses text storage would change, and keeps well-formed text exactly", async () => {
-  // A lone surrogate cannot survive SQLite's text binding: it is stored as U+FFFD, so the answer a
-  // create returned would disagree with every later read of the same project. It is refused.
   // SAFETY: what the RPC receives is a JSON body, and an unpaired surrogate is one of the strings a
   // body can carry even though no caller should send one.
   const loneSurrogate = {
@@ -464,7 +424,6 @@ it("refuses text storage would change, and keeps well-formed text exactly", asyn
     call("projects", (object) => object.createProject(NOW, loneSurrogate)),
   ).rejects.toThrow(/failed: title/);
 
-  // A well-formed emoji round-trips exactly: the create answer, a replay and the list agree.
   const requestId = crypto.randomUUID();
   const title = "Follow up \ud83d\ude80";
 
@@ -503,7 +462,6 @@ it("rejects an issue status the tracker does not have, and counts the three it d
       ),
     );
 
-  // The table itself is the authority on status: a fourth one is a schema change, not a value.
   for (const status of ["blocked", "in progress", "Done", ""])
     await expect(issue(1, status)).rejects.toThrow(/CHECK constraint failed/);
 
