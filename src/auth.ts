@@ -233,9 +233,9 @@ function cleanLabel(value: string | undefined) {
   return text.length > 0 ? text : undefined;
 }
 
-function missingRpc(error: unknown): boolean {
+function missingRpc(error: Error): boolean {
   return (
-    error instanceof Error &&
+    error instanceof TypeError &&
     (error.message.includes("does not implement the method") ||
       error.message.includes('does not implement "'))
   );
@@ -418,7 +418,7 @@ export class Auth extends DurableObject<Env> {
         legacy: pruned.next ?? undefined,
       } satisfies Pruned);
     } catch (cause) {
-      if (missingRpc(cause)) return;
+      if (cause instanceof Error && missingRpc(cause)) return;
 
       console.error(
         JSON.stringify({
