@@ -3104,14 +3104,9 @@ it("answers 202 when the adopt and the discard both never answer", async () => {
 
   const realSetTimeout = globalThis.setTimeout;
 
-  // SAFETY: the mock has the same signature as the global it replaces.
-  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
-    handler: Parameters<typeof setTimeout>[0],
-    ms?: number,
-    ...args: unknown[]
-  ) => {
-    return realSetTimeout(handler, ms === RUN_CREATION_STALL_MS ? 0 : ms, ...args);
-  }) as typeof setTimeout);
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, ms, ...args) => {
+    return realSetTimeout(() => handler(...args), ms === RUN_CREATION_STALL_MS ? 0 : ms);
+  });
 
   const answered = await deliver(created.id, secret, '{"issue":"both unresolved body"}', delivery);
 

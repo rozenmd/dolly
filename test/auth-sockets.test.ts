@@ -656,18 +656,20 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
 }, 60_000);
 
 it("withholds a protected payload at 60 seconds after revoke when immediate close misses the host", async () => {
-  const start = Date.now();
+  const upgradedAt = Date.now();
+  const checkedAt = upgradedAt + 5_000;
 
   vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(start);
+  vi.setSystemTime(upgradedAt);
 
   const feed = sessionsFeed();
   const live = await open(feed.path, mine.cookie);
 
   try {
+    vi.setSystemTime(checkedAt);
     await feed.frame(mine.cookie);
     await frames(live);
-    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(start);
+    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(checkedAt);
 
     for (let index = 0; index < 64; index += 1)
       await env.AUTH.getByName("auth").socketHost(Date.now(), mine.sid, `agent:session-${index}`);
@@ -677,11 +679,11 @@ it("withholds a protected payload at 60 seconds after revoke when immediate clos
     });
     expect(live.closed()).toBeUndefined();
 
-    vi.setSystemTime(start + 59_000);
+    vi.setSystemTime(checkedAt + 59_000);
     await feed.frame(mine.cookie);
     await frames(live, 2);
 
-    vi.setSystemTime(start + 60_000);
+    vi.setSystemTime(checkedAt + 60_000);
     await feed.frame(mine.cookie);
     await expect.poll(() => live.closed()).toEqual({ code: 4001, reason: "Signed out" });
     expect(live.frames.filter((frame) => frame.includes('"sessions"'))).toHaveLength(2);
@@ -1305,6 +1307,86 @@ it("rechecks a protected socket after an observed partial clock rollback", async
     });
     await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
     expect(live.frames.filter((frame) => frame.includes('"sessions"'))).toHaveLength(2);
+  } finally {
+    live.socket.close();
+  }
+});
+
+it("rechecks before the first protected send after the socket host is recreated", async () => {
+  const host = env.PROJECTS.getByName(DIRECTORY);
+
+  await host.setSettings({ enabled: true });
+
+  const start = Date.now();
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+
+  const feed = projectsFeed();
+  const live = await open(feed.path, mine.cookie);
+
+  try {
+    await feed.frame(mine.cookie);
+    await frames(live);
+    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(start);
+
+    socketCloseForTests(async () => {
+      throw new Error("host missed immediate close");
+    });
+    expect(await env.AUTH.getByName("auth").revokeSid(Date.now(), mine.sid)).toEqual({
+      state: "ok",
+    });
+
+    await evictDurableObject(host);
+    expect(await feed.sockets(mine.sid)).toBe(1);
+    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(start);
+
+    vi.setSystemTime(start + 1_000);
+    await feed.frame(mine.cookie);
+    await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
+    expect(live.frames.filter((frame) => frame.includes('"projects"'))).toHaveLength(1);
+  } finally {
+    live.socket.close();
+  }
+});
+
+it("withholds a protected payload when the send handoff crosses the check deadline", async () => {
+  const host = env.PROJECTS.getByName(DIRECTORY);
+
+  await host.setSettings({ enabled: true });
+
+  const start = Date.now();
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+
+  const feed = projectsFeed();
+  const live = await open(feed.path, mine.cookie);
+
+  try {
+    await feed.frame(mine.cookie);
+    await frames(live);
+    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(start);
+
+    vi.setSystemTime(start + 59_999);
+    await runInDurableObject(host, async (projects) => {
+      const guard = projects["feedSignIns"];
+      const deliverable = guard["deliverable"].bind(guard);
+
+      Object.defineProperty(guard, "deliverable", {
+        value: async (...args: Parameters<typeof deliverable>) => {
+          const approved = await deliverable(...args);
+
+          vi.setSystemTime(start + 60_000);
+
+          return approved;
+        },
+        configurable: true,
+      });
+      await projects.announceProjects({ codes: [] });
+    });
+    await expect.poll(() => live.closed()).toMatchObject({ code: 1001 });
+    expect(live.frames).toHaveLength(1);
   } finally {
     live.socket.close();
   }
