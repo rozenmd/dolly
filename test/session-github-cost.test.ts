@@ -664,6 +664,25 @@ async function instrumentAll(threadKey: string) {
   return spies;
 }
 
+async function settledCost(spies: AllSpies, ids: string[]) {
+  let last = "";
+
+  await expect
+    .poll(
+      () => {
+        const now = JSON.stringify(pinnedAll(measureAll(spies), ids));
+        const same = now === last;
+        last = now;
+
+        return same;
+      },
+      { interval: 1_000, timeout: 30_000 },
+    )
+    .toBe(true);
+
+  return pinnedAll(measureAll(spies), ids);
+}
+
 function clearAll(spies: AllSpies) {
   for (const spy of [
     spies.get,
@@ -1249,19 +1268,28 @@ const COST3: Record<
         "github:connected",
         "github:accounts",
         "pr-owner:example/project#8",
+        "child-parent:<session>",
+        "home:<session>",
+        "session-origin:<session>",
+        "chief:session",
+        "remote-facts:<session>",
       ],
       put: [
         "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "home:<session>",
         "session-origin:<session>",
         "homes:any",
+        "remote-facts:<session>",
+        "session-dir:<session>",
+        "sessions-version",
+        "sessions-version-bump",
       ],
       delete: [
         "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       ],
-      list: [],
-      sql: 28,
-      snapshot: 23,
+      list: ["remote-facts:"],
+      sql: 29,
+      snapshot: 24,
       commit: 3,
       rpc: {
         githubThreadHost: 1,
@@ -1320,6 +1348,12 @@ const COST3: Record<
         "search-feed:cursor",
         "search-feed:stuck",
         "snapshot:checkpoint",
+        "session-facts:seq",
+        "session-meta:2",
+        "session-created-pr:2",
+        "session-status:2",
+        "session-transcript-summary:2",
+        "session-pr:2",
       ],
       put: [
         "session-home:adopted",
@@ -1329,12 +1363,16 @@ const COST3: Record<
         "github-notified:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "session-status:2",
         "search-feed:cursor",
+        "session-transcript-summary:2",
+        "session-facts:seq",
+        "session-facts:review-replay",
+        "session-facts:review-replay",
       ],
       delete: ["session-home:adopting", "fallback-return:2"],
       list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
-      sql: 254,
-      snapshot: 15,
-      commit: 6,
+      sql: 261,
+      snapshot: 21,
+      commit: 7,
       rpc: {
         adopt: 1,
         begin: 1,
@@ -1653,7 +1691,7 @@ it("reviews a pull request end to end through the inbox, creation, prompt and ha
   const id = String(threads?.threads[key]?.publicId);
 
   expect(id).not.toBe("undefined");
-  expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.review);
+  expect(await settledCost(spies, [id])).toEqual(COST3.review);
 
   expect(reviews).toHaveLength(1);
   expect(threads?.threads[key]).toEqual({ publicId: id, events: {}, at: expect.any(Number) });
