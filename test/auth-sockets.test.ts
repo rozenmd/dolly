@@ -367,6 +367,87 @@ it("closes an active host before evicting it from the 64-host registration", asy
   }
 }, 30_000);
 
+it("does not evict when one of several socket closes fails", async () => {
+  const live = await open(sessionsFeed().path, mine.cookie);
+  const other = await open(sessionsFeed().path, mine.cookie);
+  const auth = env.AUTH.getByName("auth");
+  const realClose = WebSocket.prototype.close;
+  let closes = 0;
+
+  try {
+    for (let n = 0; n < 63; n++)
+      expect(
+        await auth.socketHost(
+          Date.now(),
+          mine.sid,
+          `agent:${sessionObjectNameOf(mintObjectSessionId())}`,
+        ),
+      ).toEqual({ state: "ok" });
+
+    const close = vi.spyOn(WebSocket.prototype, "close").mockImplementation(function (
+      this: WebSocket,
+      code,
+      reason,
+    ) {
+      if (code === 1001 && ++closes === 1) throw new Error("One socket could not close");
+      realClose.call(this, code, reason);
+    });
+
+    try {
+      const extra = `agent:${sessionObjectNameOf(mintObjectSessionId())}`;
+      expect(await auth.socketHost(Date.now(), mine.sid, extra)).toEqual({ state: "unavailable" });
+      expect(closes).toBe(2);
+      expect((await registered(mine.sid))?.hosts).toContain("agent:owner");
+    } finally {
+      close.mockRestore();
+    }
+  } finally {
+    live.socket.close();
+    other.socket.close();
+  }
+}, 30_000);
+
+it.each(["stream", "feed"])(
+  "fences a pending %s upgrade during host eviction",
+  async (kind) => {
+    const { hosted } = await sessions();
+
+    const path =
+      kind === "stream" ? stream(hosted, "owner", mine.cookie).path : sessionsFeed().path;
+
+    let evicted = false;
+    socketHostForTests(async (workerEnv, host, sid, purpose) => {
+      const auth = workerEnv.AUTH.getByName("auth");
+      const result = await auth.socketHost(Date.now(), sid, host, purpose);
+
+      if (result.state === "ok" && host === "agent:owner" && purpose === "upgrade") {
+        for (let n = 0; n < 64; n++) {
+          const extra = `agent:${sessionObjectNameOf(mintObjectSessionId())}`;
+          const added = await auth.socketHost(Date.now(), sid, extra);
+
+          if (added.state !== "ok") throw new Error("Could not register the extra host");
+        }
+
+        evicted = true;
+      }
+
+      return result;
+    });
+
+    const response = await SELF.fetch(`${worker}${path}`, {
+      headers: { Cookie: mine.cookie, Upgrade: "websocket", Origin: worker },
+    });
+
+    response.webSocket?.accept();
+    response.webSocket?.close();
+    expect(evicted).toBe(true);
+    expect((await registered(mine.sid))?.hosts).not.toContain("agent:owner");
+    expect(response.status).toBe(503);
+    expect(response.webSocket).toBeNull();
+  },
+  30_000,
+);
+
 it("signs one sign-in's sockets out with 4001 and leaves another sign-in streaming", async () => {
   const { hosted, homed } = await sessions();
 

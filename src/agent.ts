@@ -46,6 +46,7 @@ import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
 import {
   SID,
+  SIGNED_OUT_ELSEWHERE,
   SOCKET_SIGNED_OUT,
   SOCKET_SIGNED_OUT_REASON,
   type AuthLegacyCursor,
@@ -578,13 +579,15 @@ import { SessionsFeed, type ActivityChange } from "./sessions-feed";
 import {
   REVOKED_FRAME,
   SignInGuard,
+  checkSocketHost,
   closeSignInSockets,
-  closeUnverifiedSockets,
+  closeEvictedSockets,
   signInFields,
   seededUpgrade,
   signInOfRequest,
   untaggedRefusal,
   sidTag,
+  socketHostName,
   socketTags,
 } from "./socket-sign-in";
 import {
@@ -1217,6 +1220,22 @@ const ChildRunFailedInput = Schema.Struct({
   error: Schema.String,
   evidence: Schema.optional(Schema.String),
 });
+
+const TRACKER_REPLY_REQUEST_PREFIX = "tracker-reply:";
+
+function trackerOwnerText(text: string) {
+  const lines = text.split("\n");
+
+  const token = lines[3]?.match(
+    /^The owner's reply is everything between the two lines containing (owner-reply-[0-9a-f]{16}(?:-(?:[0-9]+|x+))?); those two lines are not part of it\.$/,
+  )?.[1];
+
+  if (token === undefined || lines[4] !== `${token}-BEGIN`) return "";
+
+  const end = lines.indexOf(`${token}-END`, 5);
+
+  return end < 0 ? "" : lines.slice(5, end).join("\n");
+}
 
 const TrackerReplyInput = Schema.Struct({
   project: Schema.String.check(Schema.isMaxLength(200)),
@@ -3408,7 +3427,7 @@ export class Agent extends DurableObject<Env> {
       return CHECKED;
     }
 
-    const requestId = `tracker-reply:${project}:${comment}`;
+    const requestId = `${TRACKER_REPLY_REQUEST_PREFIX}${project}:${comment}`;
 
     const content = await this.trackerReplyText(
       code,
@@ -17984,15 +18003,24 @@ export class Agent extends DurableObject<Env> {
 
     if (!inputs?.length) return undefined;
 
-    const owned = await conversation.commit(async (tx) => {
+    return conversation.commit(async (tx) => {
       const { submissions } = await tx.doc(OwnerInputDoc, id);
       const records = await Promise.all(submissions.map((submission) => tx.submission(submission)));
-      const owner = new Set(records.flatMap((record) => (record?.entry ? [record.entry] : [])));
 
-      return inputs.every((entry) => owner.has(entry));
+      const owner = new Map(
+        records.flatMap((record) => (record?.entry ? [[record.entry, record]] : [])),
+      );
+
+      if (!inputs.every((entry) => owner.has(entry))) return undefined;
+
+      return inputs.map((entry) => {
+        const text = texts.get(entry) ?? "";
+
+        return owner.get(entry)?.requestId?.startsWith(TRACKER_REPLY_REQUEST_PREFIX)
+          ? trackerOwnerText(text)
+          : text;
+      });
     }, BACKGROUND_CONTEXT);
-
-    return owned ? inputs.map((entry) => texts.get(entry) ?? "") : undefined;
   }
 
   async ownerConnections(caller: string, input: ConnectionsToolInput) {
@@ -21464,6 +21492,37 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scope("websocket", () => this.acceptSocket(request));
   }
 
+  private readonly pendingSocketUpgrades = new Map<string, { count: number }>();
+
+  private async openSignedSocket(
+    sid: string | undefined,
+    open: () => Response | Promise<Response>,
+  ) {
+    if (sid === undefined) return open();
+
+    const pending = this.pendingSocketUpgrades.get(sid) ?? { count: 0 };
+    pending.count += 1;
+    this.pendingSocketUpgrades.set(sid, pending);
+
+    try {
+      const host = socketHostName("agent", this.ctx.id.name);
+
+      const answer =
+        host === undefined ? "unavailable" : await checkSocketHost(this.env, sid, host);
+
+      if (answer === "ok" && this.pendingSocketUpgrades.get(sid) === pending) return open();
+
+      return answer === "refused"
+        ? Response.json(SIGNED_OUT_ELSEWHERE, { status: 401 })
+        : Response.json({ error: "Sign-in check failed; retry" }, { status: 503 });
+    } finally {
+      pending.count -= 1;
+
+      if (!pending.count && this.pendingSocketUpgrades.get(sid) === pending)
+        this.pendingSocketUpgrades.delete(sid);
+    }
+  }
+
   private async acceptSocket(request: Request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
@@ -21474,13 +21533,26 @@ export class Agent extends DurableObject<Env> {
     if (untagged !== undefined) return untagged;
 
     if (new URL(request.url).pathname === "/sessions")
-      return this.sessionsFeed.accept(sid, seededUpgrade(request));
+      return this.openSignedSocket(sid, () =>
+        this.sessionsFeed.accept(sid, seededUpgrade(request)),
+      );
 
     const id = new URL(request.url).searchParams.get("session") ?? "";
     const conversation = await Effect.runPromise(this.conversation(id));
 
     if (Option.isNone(conversation)) return new Response("Session not found", { status: 404 });
 
+    return this.openSignedSocket(sid, () =>
+      this.acceptStream(request, id, sid, conversation.value),
+    );
+  }
+
+  private async acceptStream(
+    request: Request,
+    id: string,
+    sid: string | undefined,
+    conversation: StreamConversation,
+  ) {
     const { 0: client, 1: server } = new WebSocketPair();
 
     this.ctx.acceptWebSocket(server, socketTags(STREAM_TAG, sid));
@@ -21493,7 +21565,7 @@ export class Agent extends DurableObject<Env> {
     );
 
     try {
-      await this.stream(server, conversation.value);
+      await this.stream(server, conversation);
     } catch (error) {
       closeSocket(server, 1011, "Session stream ended");
       throw error;
@@ -21601,12 +21673,13 @@ export class Agent extends DurableObject<Env> {
     closeSocket(socket, 1011, "Session stream failed");
   }
 
-  async closeSocketsFor(sid: string, evicted?: true): Promise<number> {
-    if (!SID.test(sid)) return 0;
+  async closeSocketsFor(sid: string, evicted?: true): Promise<number | boolean> {
+    if (!SID.test(sid)) return evicted === true ? false : 0;
 
+    this.pendingSocketUpgrades.delete(sid);
     const sockets = this.ctx.getWebSockets(sidTag(sid));
 
-    if (evicted === true) return closeUnverifiedSockets(sockets);
+    if (evicted === true) return closeEvictedSockets(sockets);
     const feeds = sockets.filter((socket) => this.sessionsFeed.isFeed(socket));
 
     return (

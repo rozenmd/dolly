@@ -31,7 +31,6 @@ import {
   SID,
   SID_HEADER,
 } from "./auth-contract";
-import { checkSocketHost, socketHostName, type UpgradeAnswer } from "./socket-sign-in";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import {
@@ -1078,21 +1077,6 @@ async function upgradeSid(c: Context<{ Bindings: Env }>) {
   return SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;
 }
 
-async function socketRefusal(
-  c: Context<{ Bindings: Env }>,
-  sid: string,
-  host: string | undefined,
-): Promise<Response | undefined> {
-  const answer: UpgradeAnswer =
-    host === undefined ? "unavailable" : await checkSocketHost(c.env, sid, host);
-
-  if (answer === "ok") return undefined;
-
-  return answer === "refused"
-    ? c.json(SIGNED_OUT_ELSEWHERE, 401)
-    : c.json({ error: "Sign-in check failed; retry" }, 503);
-}
-
 app.get("/api/events", async (c) => {
   const origin = c.req.header("Origin");
 
@@ -1103,11 +1087,6 @@ app.get("/api/events", async (c) => {
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
   const sid = await upgradeSid(c);
-
-  const refused =
-    sid === undefined ? undefined : await socketRefusal(c, sid, socketHostName("agent", "owner"));
-
-  if (refused !== undefined) return refused;
 
   return owner(c).fetch(
     new Request("https://agent/sessions", {
@@ -1135,34 +1114,8 @@ app.get("/api/sessions/:id/events", async (c) => {
 
   const sid = await upgradeSid(c);
 
-  const checks = new Map<string, Promise<UpgradeAnswer>>();
-
-  const check = (host: string) => {
-    const running = checks.get(host);
-
-    if (running !== undefined) return running;
-
-    const asked = checkSocketHost(c.env, sid ?? "", host);
-
-    checks.set(host, asked);
-
-    return asked;
-  };
-
-  return routedStream(c.env, id, async (agent) => {
-    if (sid !== undefined) {
-      const host = socketHostName("agent", agent.id.name);
-
-      if (host === undefined) return c.json({ error: "Sign-in check failed; retry" }, 503);
-
-      const answer = await check(host);
-
-      if (answer === "refused") return c.json(SIGNED_OUT_ELSEWHERE, 401);
-
-      if (answer === "unavailable") return c.json({ error: "Sign-in check failed; retry" }, 503);
-    }
-
-    return agent.fetch(
+  return routedStream(c.env, id, (agent) =>
+    agent.fetch(
       new Request(url, {
         headers: {
           Upgrade: "websocket",
@@ -1170,8 +1123,8 @@ app.get("/api/sessions/:id/events", async (c) => {
           ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
         },
       }),
-    );
-  });
+    ),
+  );
 });
 
 const HistoryQuery = Schema.Struct({
