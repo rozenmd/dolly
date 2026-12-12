@@ -736,6 +736,8 @@ export type ResolveAnswer = {
   readonly objectName: string;
   /** How many times this project's code has changed: what a `setCode` sync must name. */
   readonly codeRevision: number;
+  /** The project's archive moment, or null when it is live. */
+  readonly archivedAt: number | null;
 };
 
 export type CodeAnswer = { readonly code: string; readonly revision: number };
@@ -2422,9 +2424,11 @@ export class Projects extends DurableObject<Env> {
   }
 
   /**
-   * The code a caller should use, the object holding that project's data, and the rename revision
-   * that code is at: the one call that answers a current code and a retired one alike. A code
-   * nothing ever had is refused like any other missing project.
+   * The code a caller should use, the object holding that project's data, the rename revision
+   * that code is at, and its archive moment: the one call that answers a current code and a
+   * retired one alike. A missing GEN is bootstrapped when the tracker is enabled, so a direct
+   * route does not depend on another request creating it; a code nothing ever had is refused like
+   * any other missing project.
    */
   async resolve(value: typeof Resolve.Type): Promise<ResolveAnswer> {
     const { sql } = this.directory("resolve");
@@ -2436,12 +2440,31 @@ export class Projects extends DurableObject<Env> {
     const code = decoded.value.code.toUpperCase();
     const row = findProject(sql, code);
 
+    // A fresh deployment can be asked for GEN before any tracker path has bootstrapped it. Reuse
+    // the internal bootstrap here, but only while the tracker is enabled: `resolve` is the one
+    // directory call a project route makes before its object, and it must not mint a tracker home
+    // for an off deployment.
+    if (row === undefined && code === GENERAL_CODE && enabledSetting(sql)) {
+      const created = await this.ensureGeneralProject(Date.now(), {
+        requestId: GENERAL_BOOTSTRAP_REQUEST,
+        bootstrap: true,
+      });
+
+      return {
+        code: created.project.code,
+        objectName: created.project.objectName,
+        codeRevision: 0,
+        archivedAt: created.project.archivedAt,
+      };
+    }
+
     if (row === undefined) throw projectNotFound(code);
 
     return {
       code: row.code,
       objectName: objectNameOf(row.code, row.object_name),
       codeRevision: row.code_revision,
+      archivedAt: row.archived_at,
     };
   }
 

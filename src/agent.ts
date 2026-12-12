@@ -2805,7 +2805,16 @@ export class Agent extends DurableObject<Env> {
    * session, never grant them. Nothing on this branch writes an automation origin record yet; that
    * arrives with the automation-runs pull request.
    */
-  private issuesActorCache?: { readonly for: string; readonly actor: IssuesActor } | undefined;
+  private issuesActorCache?:
+    | {
+        readonly for: string;
+        readonly actor: {
+          readonly id: string;
+          readonly ancestors: string[];
+          readonly canRead: boolean;
+        };
+      }
+    | undefined;
 
   private readonly sessionsFeed: SessionsFeed;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
@@ -20218,8 +20227,11 @@ export class Agent extends DurableObject<Env> {
       // Only a positive, non-chief answer is cached, for the object's life (there is no expiry).
       // A refusal is re-asked on the next call; a chief answer is always re-asked so `CHIEF_KEY`
       // moving to a new chief can never leave cross-project rights with the old one.
-      if (cached !== undefined && cached.for === own && cached.actor.canRead && !cached.actor.chief)
-        return cached.actor;
+      if (cached !== undefined && cached.for === own && cached.actor.canRead)
+        // The cache holds only canRead/id/ancestors. A cached actor is necessarily non-chief (a
+        // chief answer is never stored), so its chief bit is false. The product has no path that
+        // promotes an existing session: a new chief is a new object, so this cannot hide a chief.
+        return { ...cached.actor, chief: false };
 
       const origin = await this.env.AGENT.getByName("owner")
         .issuesOrigin(this.callerName())
@@ -20234,7 +20246,11 @@ export class Agent extends DurableObject<Env> {
         chief: origin.chief,
       };
 
-      if (actor.canRead && !actor.chief) this.issuesActorCache = { for: own, actor };
+      if (actor.canRead && !actor.chief)
+        this.issuesActorCache = {
+          for: own,
+          actor: { id: actor.id, ancestors: actor.ancestors, canRead: actor.canRead },
+        };
 
       return actor;
     }
@@ -20305,6 +20321,17 @@ export class Agent extends DurableObject<Env> {
 
     if (parts === undefined) return { linked: false, reason: "expected an issue key like ACME-12" };
 
+    // Reasons from this path are part of a spawn's tool answer, not an exception the issues tool's
+    // own `refuse()` handles. Read secrets lazily, only when there is a reason to mask, and never
+    // fail the spawn because that read failed: built-in redaction still applies with an empty list.
+    let reasonSecrets: readonly string[] | undefined;
+
+    const safeReason = async (reason: string) => {
+      reasonSecrets ??= await Effect.runPromise(this.secrets()).catch(() => []);
+
+      return redact(reason, reasonSecrets);
+    };
+
     try {
       const actor = await this.issuesActor(input.parent);
 
@@ -20316,6 +20343,7 @@ export class Agent extends DurableObject<Env> {
 
       const directory = this.env.PROJECTS.getByName(DIRECTORY);
       let objectName: string;
+      let code: string;
 
       if (actor.chief) {
         // The chief may link an issue in any project; the switch still gates the tracker. Do not
@@ -20324,7 +20352,10 @@ export class Agent extends DurableObject<Env> {
         if (!(await directory.settings()).enabled) return { linked: false, reason: ISSUES_OFF };
 
         try {
-          objectName = (await this.namedIssuesTarget(parts.code)).objectName;
+          const target = await this.namedIssuesTarget(parts.code, true);
+
+          objectName = target.objectName;
+          code = target.code;
         } catch (cause) {
           const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
 
@@ -20332,29 +20363,13 @@ export class Agent extends DurableObject<Env> {
             linked: false,
             reason:
               reason.startsWith("Project `") || reason.includes(" is archived")
-                ? reason
+                ? await safeReason(reason)
                 : ISSUES_UNAVAILABLE,
           };
         }
       } else {
-        let target: IssuesWriteTarget;
-
-        try {
-          target = await this.namedIssuesTarget(parts.code);
-        } catch (cause) {
-          const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
-
-          return {
-            linked: false,
-            reason:
-              reason.startsWith("Project `") || reason.includes(" is archived")
-                ? reason
-                : ISSUES_UNAVAILABLE,
-          };
-        }
-
-        // Read the session's project without joining it first: a refusal must not claim a member
-        // row for a project the link cannot use.
+        // The switch first: an off tracker must answer the same sentence for every named code,
+        // before any resolve can distinguish unknown, archived or active.
         const access = await directory.issuesAccess({
           actor: actor.id,
           ancestors: [...actor.ancestors],
@@ -20363,8 +20378,33 @@ export class Agent extends DurableObject<Env> {
 
         if (!access.enabled) return { linked: false, reason: ISSUES_OFF };
 
-        if (access.code !== target.code)
-          return { linked: false, reason: issuesOtherProjectRefusal(access.code) };
+        let target: IssuesWriteTarget;
+
+        // Compare first: the current code needs no resolve. A renamed alias still resolves through
+        // the directory, and a different project still resolves only to be refused.
+        if (parts.code.toUpperCase() === access.code) {
+          target = { code: access.code, objectName: access.objectName };
+        } else {
+          try {
+            target = await this.namedIssuesTarget(parts.code, false);
+          } catch (cause) {
+            const reason = cause instanceof Error ? cause.message : ISSUES_UNAVAILABLE;
+
+            return {
+              linked: false,
+              reason:
+                reason.startsWith("Project `") || reason.includes(" is archived")
+                  ? await safeReason(reason)
+                  : ISSUES_UNAVAILABLE,
+            };
+          }
+
+          if (access.code !== target.code)
+            return {
+              linked: false,
+              reason: await safeReason(issuesOtherProjectRefusal(access.code)),
+            };
+        }
 
         const joined = await directory.issuesAccess({
           actor: actor.id,
@@ -20375,6 +20415,7 @@ export class Agent extends DurableObject<Env> {
         if (!joined.enabled) return { linked: false, reason: ISSUES_OFF };
 
         objectName = target.objectName;
+        code = target.code;
       }
 
       if (!isProjectObjectName(objectName)) return { linked: false, reason: ISSUES_UNAVAILABLE };
@@ -20386,7 +20427,7 @@ export class Agent extends DurableObject<Env> {
         await object.getIssue({ number: parts.number });
       } catch (cause) {
         if (cause instanceof Error && cause.message.endsWith(" was not found"))
-          return { linked: false, reason: missing };
+          return { linked: false, reason: await safeReason(missing) };
 
         throw cause;
       }
@@ -20397,6 +20438,12 @@ export class Agent extends DurableObject<Env> {
         requestId: input.requestId,
       });
 
+      const announced = directory.announceProjects({ codes: [code] }).catch((cause) => {
+        console.warn("issues_announce_failed", exceptionDetails(cause).message);
+      });
+
+      this.ctx.waitUntil(announced);
+
       return { linked: true };
     } catch (cause) {
       console.warn("issues_spawn_link_failed", exceptionDetails(cause).message);
@@ -20406,18 +20453,27 @@ export class Agent extends DurableObject<Env> {
           ? `Issue \`${parts.code}-${parts.number}\` was not found in this project.`
           : ISSUES_UNAVAILABLE;
 
-      return { linked: false, reason };
+      return {
+        linked: false,
+        reason: reason === ISSUES_UNAVAILABLE ? reason : await safeReason(reason),
+      };
     }
   }
 
   /**
-   * Resolve a project code a chief names, including an old code after a rename. The directory's
-   * `resolve` is the authority; an unknown code is a sentence the model can act on. The
-   * directory's own list says whether the target is archived — a named write may not use one. An
-   * archived GEN does not block a write to another project, so that one directory error is
-   * re-thrown only when GEN itself is the target.
+   * Resolve a project code a chief or spawn names, including an old code after a rename, and
+   * report whether that project is archived from the same directory answer. `resolve` is the
+   * authority and carries the archive moment, so this is one call even while GEN is archived; no
+   * list is involved and an archived GEN cannot hide another project's state.
+   *
+   * `refuseArchived` is true only for a chief's named write and a chief's spawn link. Every other
+   * write keeps the ordinary unnamed-write behaviour, which is to write to the session's own
+   * project whether or not it is archived.
    */
-  private async namedIssuesTarget(code: string): Promise<IssuesWriteTarget> {
+  private async namedIssuesTarget(
+    code: string,
+    refuseArchived: boolean,
+  ): Promise<IssuesWriteTarget> {
     const directory = this.env.PROJECTS.getByName(DIRECTORY);
     let resolved: Awaited<ReturnType<Projects["resolve"]>>;
 
@@ -20434,25 +20490,15 @@ export class Agent extends DurableObject<Env> {
 
     if (!isProjectObjectName(resolved.objectName)) throw new Error(ISSUES_UNAVAILABLE);
 
-    try {
-      const listed = await directory.listProjects({ includeArchived: true });
-      const row = listed.projects.find((project) => project.code === resolved.code);
-
-      if (row === undefined) throw new Error(ISSUES_UNAVAILABLE);
-
-      if (row.archivedAt !== null)
-        throw new Error(
-          `Project \`${resolved.code}\` is archived; unarchive it in Settings before writing to it.`,
-        );
-    } catch (cause) {
-      if (cause instanceof Error && cause.message.includes("The general project is archived")) {
-        if (resolved.code === "GEN") throw cause;
-
-        // GEN being archived does not close another project's tracker.
-      } else {
-        throw cause;
-      }
-    }
+    // `!= null` is deliberate: an older directory's `resolve` answer predates `archivedAt`, so
+    // the field is absent at runtime during a rolling deploy. This build treats absence as "not
+    // archived" rather than refusing every chief write for minutes. The previous build's named
+    // target helper called `listProjects` and could see an archived row; this one does not list,
+    // so it has no evidence to refuse on and must not invent one.
+    if (refuseArchived && resolved.archivedAt != null)
+      throw new Error(
+        `Project \`${resolved.code}\` is archived; unarchive it in Settings before writing to it.`,
+      );
 
     return { code: resolved.code, objectName: resolved.objectName };
   }
@@ -20490,6 +20536,22 @@ export class Agent extends DurableObject<Env> {
 
     const directory = this.env.PROJECTS.getByName(DIRECTORY);
     const now = Date.now();
+
+    // The same masking the answers use: a project code a refusal echoes is redacted with the
+    // current secrets before it becomes the tool's error text, never after.
+    const refuse = (message: string): never => {
+      throw new Error(redact(message, secrets));
+    };
+
+    const targetFor = async (code: string, refuseArchived: boolean) => {
+      try {
+        return await this.namedIssuesTarget(code, refuseArchived);
+      } catch (cause) {
+        if (cause instanceof Error) refuse(cause.message);
+
+        throw cause;
+      }
+    };
 
     const accessFor = async (
       join: boolean,
@@ -20549,20 +20611,28 @@ export class Agent extends DurableObject<Env> {
         // resolves to.
         if (!(await directory.settings()).enabled) throw new Error(ISSUES_OFF);
 
-        writeTarget = await this.namedIssuesTarget(input.project!);
+        writeTarget = await targetFor(input.project!, true);
       } else {
         if (access === undefined) throw new Error(ISSUES_UNAVAILABLE);
 
         if (namedWrite) {
-          const target = await this.namedIssuesTarget(input.project!);
+          // Compare first: an exact current-code match needs no resolve at all. The archive state
+          // is deliberately ignored here, exactly as it is for the same session's unnamed write.
+          if (input.project!.toUpperCase() === access.code) {
+            await accessFor(true);
+            writeTarget = { code: access.code, objectName: access.objectName };
+          } else {
+            const target = await targetFor(input.project!, false);
 
-          if (target.code !== access.code) throw new Error(issuesOtherProjectRefusal(access.code));
+            if (target.code !== access.code) refuse(issuesOtherProjectRefusal(access.code));
 
-          // A named write to the session's own project is still a write: claim its member row
-          // exactly as an unnamed write does. The comparison above came first, so a refusal made
-          // no tracker write at all.
-          await accessFor(true);
-          writeTarget = target;
+            // A named alias of the session's own project is still a write: claim its member row
+            // exactly as an unnamed write does.
+            await accessFor(true);
+            writeTarget = target;
+          }
+
+          if (writeTarget === undefined) throw new Error(ISSUES_UNAVAILABLE);
         } else {
           writeTarget = { code: access.code, objectName: access.objectName };
         }

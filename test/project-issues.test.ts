@@ -166,6 +166,19 @@ function versionOneSchema(sql: SqlStorage, role: "directory" | "project") {
   )`);
 }
 
+it("does not bootstrap GEN from resolve while the tracker is disabled", async () => {
+  await expect(directory().resolve({ code: "GEN" })).rejects.toThrow(/Project `GEN` was not found/);
+
+  expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(0);
+  expect(
+    await inObject("projects", (sql) =>
+      sql
+        .exec<{ value: string }>("SELECT value FROM meta WHERE key = 'general_bootstrap'")
+        .toArray(),
+    ),
+  ).toEqual([]);
+});
+
 it("creates an issue, numbering it from the sequence epics share", async () => {
   const first = await projectObject("ACME").createIssue(NOW, {
     title: "The export drops the last row",
@@ -634,6 +647,7 @@ it("applies a rename's sync in revision order, so a delayed one cannot undo a ne
     code: "NOVA",
     objectName: "project-ACME",
     codeRevision: 2,
+    archivedAt: null,
   });
 
   expect((await newIssue("ACME", "After both renames", NOW + 5)).issue.key).toBe("NOVA-1");
@@ -1261,6 +1275,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 0,
+    archivedAt: null,
   });
 
   const requestId = uuid();
@@ -1295,11 +1310,13 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ZENO",
     objectName: "project-ACME",
     codeRevision: 1,
+    archivedAt: null,
   });
   await expect(directory().resolve({ code: "ZENO" })).resolves.toEqual({
     code: "ZENO",
     objectName: "project-ACME",
     codeRevision: 1,
+    archivedAt: null,
   });
   await expect(call("projects", (object) => object.resolve({ code: "NOPE" }))).rejects.toThrow(
     /Project `NOPE` was not found/,
@@ -1379,6 +1396,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 2,
+    archivedAt: null,
   });
   expect(
     await inObject("projects", (sql) =>
@@ -1579,6 +1597,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     code: "ACME",
     objectName: "project-ACME",
     codeRevision: 0,
+    archivedAt: null,
   });
 
   await expect(

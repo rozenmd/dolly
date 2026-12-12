@@ -101,12 +101,16 @@ it("links a spawned session to the issue its spawn names", async () => {
 
     const issue = await newIssue("ACME", "Spawn from here");
     const read = vi.spyOn(Projects.prototype, "getIssue");
+    const announced = vi.spyOn(Projects.prototype, "announceProjects");
     const spawned = await spawnWithIssue(home, "ACME-1");
 
     expect(read).toHaveBeenCalledTimes(1);
     expect(spawned.isError).toBe(false);
     expect(spawned.child).toBeTruthy();
     expect(spawned.text).toContain("is linked to this session");
+    await expect
+      .poll(() => announced.mock.calls.some((call) => call[0]?.codes?.includes("ACME")))
+      .toBe(true);
 
     await expect(projectObject("ACME").getIssue({ number: issue.number })).resolves.toMatchObject({
       issue: { number: 1, sessionId: spawned.child },
@@ -130,6 +134,109 @@ it("links a spawned session to the issue its spawn names", async () => {
     expect(plain.isError).toBe(false);
     expect(plain.text).not.toContain("Issue:");
     expect(access).not.toHaveBeenCalled();
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("redacts a spawn link's project mismatch reason", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+  const secret = "ABCDEF";
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: true });
+    await newProject(secret, home.publicId);
+    await newProject("OTHER");
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+      agent["redaction"]?.invalidate();
+    });
+
+    const spawned = await spawnWithIssue(home, "OTHER-1");
+
+    expect(spawned.isError).toBe(false);
+    expect(spawned.text).toContain("was not linked");
+    expect(spawned.text).not.toContain(secret);
+    expect(spawned.text).toContain("[redacted]");
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("redacts a spawn link's unknown-project reason", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+  const secret = "ABCDEF";
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: true });
+    await newProject("OTHER", home.publicId);
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      await state.storage.put("credential:anthropic", { type: "api_key", key: secret });
+      agent["redaction"]?.invalidate();
+    });
+
+    const spawned = await spawnWithIssue(home, `${secret}-1`);
+
+    expect(spawned.isError).toBe(false);
+    expect(spawned.text).toContain("was not linked");
+    expect(spawned.text).not.toContain(secret);
+    expect(spawned.text).toContain("[redacted]");
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("checks the tracker switch before resolving any spawn issue code", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await directory().setSettings({ enabled: false });
+    await newProject("ACME", home.publicId);
+    await newProject("OTHER");
+    await newIssue("ACME", "Archived issue");
+    await directory().archiveProject(Date.now(), { code: "ACME", requestId: uuid() });
+
+    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+    const resolve = vi.spyOn(Projects.prototype, "resolve");
+    const list = vi.spyOn(Projects.prototype, "listProjects");
+    const read = vi.spyOn(Projects.prototype, "getIssue");
+
+    const unknown = await spawnWithIssue(home, "NOPE-1");
+    const archived = await spawnWithIssue(home, "ACME-1");
+    const active = await spawnWithIssue(home, "OTHER-1");
+
+    for (const spawned of [unknown, archived, active]) {
+      expect(spawned.isError).toBe(false);
+      expect(spawned.child).toBeTruthy();
+      expect(spawned.text).toContain("The issue tracker is off.");
+      expect(spawned.text).not.toContain("was not found");
+      expect(spawned.text).not.toContain("archived");
+    }
+
+    expect(access).toHaveBeenCalledTimes(3);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
