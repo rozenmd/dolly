@@ -56,6 +56,7 @@ async function newProject(code = "ACME") {
 type Extra = {
   description?: string;
   status?: "needs you" | "in review" | "done";
+  comment?: string;
   epicNumber?: number;
 };
 
@@ -707,7 +708,10 @@ it("keeps the project list's counts exact after each issue write", async () => {
 
   expect(await counts()).toEqual({ needsYou: 0, inReview: 0, done: 1 });
 
-  await newIssue("ACME", "Second", LATER + 1, { status: "needs you" });
+  await newIssue("ACME", "Second", LATER + 1, {
+    status: "needs you",
+    comment: "Who signs this off?",
+  });
 
   expect(await counts()).toEqual({ needsYou: 1, inReview: 0, done: 1 });
 

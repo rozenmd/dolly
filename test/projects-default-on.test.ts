@@ -337,10 +337,12 @@ it("refuses on with an archived GEN and never unarchives it silently", async () 
 it("blocks only operations that need GEN when GEN is archived", async () => {
   expect((await setting()).status).toBe(200);
 
+  const owner = mintPublicId();
+
   await directory().createProject(NOW, {
     code: "ACME",
     title: "Acme",
-    ownerSession: mintPublicId(),
+    ownerSession: owner,
     requestId: crypto.randomUUID(),
   });
 
@@ -369,7 +371,7 @@ it("blocks only operations that need GEN when GEN is archived", async () => {
     200,
   );
   await expect(
-    directory().issuesAccess({ actor: "owner-session", ancestors: [], write: false }),
+    directory().issuesAccess({ actor: owner, ancestors: [], write: false }),
   ).resolves.toMatchObject({ enabled: true, code: "ACME" });
 
   await runInDurableObject(directory(), async (instance) => {

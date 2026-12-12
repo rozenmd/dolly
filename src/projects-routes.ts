@@ -235,7 +235,7 @@ const INVALID_INPUT = /\(failed: | is a reserved project code$/;
  * route answers as a 409, again in the object's words.
  */
 const CONFLICT =
-  /already exists$|was retired|already answered a `|already owns project|is archived(?:;|$)/;
+  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;/;
 
 /**
  * One write on a `Projects` object, classified. The classification is the one difference from
