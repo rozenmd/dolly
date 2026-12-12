@@ -19,6 +19,7 @@ import type { GitHubRequest } from "../src/github-contracts";
 import { sessionObjectNameOf } from "./session-id";
 import { mintObjectSessionId } from "../src/session-id";
 import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { sessionStatusKey } from "../src/session-status";
 import { PullWatches } from "../src/pull-watch";
 import { Agent } from "../src/agent";
 
@@ -380,6 +381,13 @@ const watchOf = (number: number) =>
     return state?.watches[`${repository}#${number}`];
   });
 
+async function clearDraftWait(stub: DurableObjectStub<Agent>, publicId: string) {
+  await expect
+    .poll(() => stub.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
+  await stub.cancelCiWait(publicId);
+}
+
 type CheckSuiteHook = {
   action: string;
   installation: { id: number };
@@ -658,6 +666,8 @@ it("asks again when a draft's problems change on the same head", async () => {
   const { publicId, stub } = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+
+  await clearDraftWait(stub, publicId);
 
   const child = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
@@ -999,6 +1009,37 @@ it("forwards a CI webhook to the session object whose wait is on the pull reques
   expect(await occurrences(child, publicId, "Opened")).toBe(1);
 }, 40_000);
 
+it("pauses a remote draft opener on an unanswered question", async () => {
+  const { publicId, stub } = await remoteChild();
+  await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
+
+  const conversation = await runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
+
+  if (conversation === undefined) throw new Error("No adopted conversation");
+  await expect
+    .poll(() => stored(sessionObjectNameOf(publicId), sessionStatusKey(conversation)), {
+      timeout: 20_000,
+    })
+    .toBeDefined();
+
+  await runInDurableObject(stub, async (_, state) => {
+    await state.storage.put(sessionStatusKey(conversation), {
+      text: "Need a decision",
+      ask: "Which option?",
+      at: Date.now(),
+    });
+  });
+
+  const sweep = (at: number) =>
+    runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
+
+  await sweep(Date.now() + 200_000);
+  await sweep(Date.now() + 400_000);
+
+  expect(await watchOf(pull.number)).toMatchObject({ stage: "session", pausedForQuestion: true });
+  expect(await occurrences(stub, publicId, "[Draft pull request watch]")).toBe(0);
+}, 60_000);
+
 it("escalates a stuck draft from the remote worker to its parent, in owner", async () => {
   const { parent, publicId, stub } = await remoteChild();
 
@@ -1007,14 +1048,23 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
 
+  await expect
+    .poll(() => stub.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
+  expect(await stub.ciWait(publicId)).toMatchObject({ wait: { kind: "ci" } });
   await sweep(Date.now() + 200_000);
+  expect((await watchOf(pull.number))?.nudged).toBeUndefined();
+  expect(await occurrences(stub, publicId, "[Draft pull request watch]")).toBe(0);
+
+  await stub.cancelCiWait(publicId);
+  await sweep(Date.now() + 400_000);
 
   await expect
     .poll(() => occurrences(stub, publicId, "[Draft pull request watch]"), { timeout: 20_000 })
     .toBe(1);
 
-  await sweep(Date.now() + 400_000);
   await sweep(Date.now() + 600_000);
+  await sweep(Date.now() + 800_000);
 
   await expect
     .poll(() => occurrences(owner(), parent, "[Draft pull request watch]"), { timeout: 20_000 })
@@ -1107,6 +1157,8 @@ it("nudges a parent in its own object through owner's records, once", async () =
     .poll(() => ownerStored(`pr-owner:${repository}#${number}`), { timeout: 20_000 })
     .toBe(grand.publicId);
 
+  await clearDraftWait(grand.stub, grand.publicId);
+
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
 
@@ -1145,6 +1197,8 @@ it("retries the parent rung on one request id, so the parent is nudged once", as
   await expect
     .poll(() => ownerStored(`pr-owner:${repository}#${number}`), { timeout: 20_000 })
     .toBe(grand.publicId);
+
+  await clearDraftWait(grand.stub, grand.publicId);
 
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
@@ -1237,6 +1291,10 @@ it("skips the parent rung when owner's records name no reachable parent", async 
     .poll(() => ownerStored(`pr-owner:${repository}#${thirdNumber}`), { timeout: 20_000 })
     .toBe(third.publicId);
 
+  await clearDraftWait(first.stub, first.publicId);
+  await clearDraftWait(second.stub, second.publicId);
+  await clearDraftWait(third.stub, third.publicId);
+
   const forged = mintObjectSessionId();
 
   await runInDurableObject(owner(), async (_, state) => {
@@ -1284,7 +1342,7 @@ it("skips the parent rung when owner's records name no reachable parent", async 
   }
 }, 90_000);
 
-it("moves the parent rung to the owner when the parent refuses automation", async () => {
+it("moves the parent rung to the owner without delivering to an archived or read-only parent", async () => {
   const archived = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(archived.publicId);
@@ -1309,6 +1367,9 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
   await expect
     .poll(() => ownerStored(`pr-owner:${repository}#${thirdNumber}`), { timeout: 20_000 })
     .toBe(second.publicId);
+
+  await clearDraftWait(first.stub, first.publicId);
+  await clearDraftWait(second.stub, second.publicId);
 
   const conversationOf = (stub: DurableObjectStub<Agent>) =>
     runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
@@ -1379,13 +1440,13 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
       (attempt) =>
         attempt.publicId === archived.publicId && attempt.content.includes(`#${firstNumber}`),
     ),
-  ).toHaveLength(1);
+  ).toHaveLength(0);
   expect(
     attempts.filter(
       (attempt) =>
         attempt.publicId === readOnly.publicId && attempt.content.includes(`#${thirdNumber}`),
     ),
-  ).toHaveLength(1);
+  ).toHaveLength(0);
 
   expect(
     await occurrences(

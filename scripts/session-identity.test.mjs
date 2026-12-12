@@ -5,6 +5,9 @@ import { readFile } from "node:fs/promises";
 const AGENT = new URL("../src/agent.ts", import.meta.url);
 
 const CALLER_FIRST_ARGUMENT = {
+  ownerConnections: "the web session routing the owner's connections tool",
+  ownerPublicBaseUrl: "the session borrowing the public base for its child links",
+  ownerResolvePapercuts: "the session resolving papercuts in the owner's log",
   ownerAutomations: "the session the automations tool acts for",
   ownerMcp: "the session whose MCP servers are being read",
   ownerMcpRefresh: "the session whose MCP grant is being refreshed",

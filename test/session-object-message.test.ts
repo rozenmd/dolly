@@ -340,6 +340,22 @@ it("lets a spawned worker in its own object whose root is web reach a session, a
   expect(await occurrences("owner", String(target.conversation), message)).toBe(1);
 }, 60_000);
 
+it("sends to another session's published worker from its own object", async () => {
+  const sender = await webSessionInObject();
+  const parent = await webSessionInOwner();
+  const worker = await workerInObject(parent.publicId);
+  await expect.poll(() => owner().remoteFact(worker), { timeout: 10_000 }).toBeDefined();
+
+  const message = "A message to another session's worker";
+
+  expect(
+    await send(sender, { id: worker, message, deliveryId: "tool:other-worker" }),
+  ).toMatchObject({
+    ok: true,
+  });
+  expect(await occurrences(sessionObjectNameOf(worker), worker, message)).toBe(1);
+}, 60_000);
+
 const REFUSAL = (id: string) => `No task/session with id \`${id}\`.`;
 
 it("refuses a sender whose root is a GitHub or Slack thread, as main did", async () => {
@@ -483,7 +499,7 @@ it("keeps refusing a self-send from a session owner hosts", async () => {
   expect(await occurrences("owner", String(session.conversation), message)).toBe(0);
 }, 60_000);
 
-it("refuses unknown ids, ids whose records do not match, and another session's worker", async () => {
+it("refuses unknown ids, ids whose records do not match, and an unpublished worker", async () => {
   const sender = await webSessionInObject();
   const message = "Nothing may be delivered to this";
 

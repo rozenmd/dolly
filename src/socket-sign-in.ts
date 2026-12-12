@@ -149,6 +149,10 @@ export function closeSignInSockets(
   return closed;
 }
 
+export function closeUnverifiedSockets(sockets: readonly WebSocket[]) {
+  return closeSignInSockets(sockets, UNVERIFIED_CODE, UNVERIFIED_REASON);
+}
+
 type Verdict = "ok" | "refused" | "unknown";
 
 const UNKNOWN: Verdict = "unknown";

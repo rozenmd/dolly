@@ -8,6 +8,7 @@ import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { mintObjectSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
+import { remoteFactsKey } from "../src/session-facts";
 import { sessionOriginKey } from "../src/session-origin";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
@@ -336,7 +337,33 @@ it("refuses an id whose home names another object", async () => {
 
 const REFUSED_TARGET = { get: 3, put: 0, list: 0, delete: 0 };
 
-it("refuses a target another session spawned in its own object, and writes nothing", async () => {
+it("sends to a published worker spawned by another session", async () => {
+  const sender = await webSessionInOwner();
+  const parent = await webSessionInOwner();
+  await owner().setSessionObjects(true);
+
+  const target = await owner().spawnChild(parent.publicId, {
+    content: "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!target || "error" in target) throw new Error(`spawn refused: ${JSON.stringify(target)}`);
+
+  await expect.poll(() => owner().remoteFact(target.id), { timeout: 10_000 }).toBeDefined();
+
+  const message = "Another session's worker";
+
+  expect(
+    await send(sender.conversation, {
+      id: target.id,
+      message,
+      deliveryId: "tool:spawned-elsewhere",
+    }),
+  ).toMatchObject({ ok: true, status: "sent" });
+  expect(await occurrences(sessionObjectNameOf(target.id), target.id, message)).toBe(1);
+}, 60_000);
+
+it("refuses an unpublished worker, and writes nothing", async () => {
   const sender = await webSessionInOwner();
   const target = mintObjectSessionId();
 
@@ -477,7 +504,7 @@ it("reads one batched get on a miss, and nothing on a hit", async () => {
   expect(reads).toEqual([
     [`session:${target}`],
     [`child-parent:${target}`],
-    [homeKey(target), `child-parent:${target}`, sessionOriginKey(target)],
+    [homeKey(target), `child-parent:${target}`, sessionOriginKey(target), remoteFactsKey(target)],
     [homeKey(target)],
   ]);
   expect(total).toEqual({ get: 4, put: 0, list: 0, delete: 0 });
