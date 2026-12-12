@@ -53,6 +53,7 @@ const sockets: WebSocket[] = [];
 afterEach(async () => {
   for (const socket of sockets.splice(0)) socket.close();
   vi.restoreAllMocks();
+  await runInDurableObject(owner(), (_, state) => state.storage.delete("credential:openai"));
   await abortAllDurableObjects();
 });
 
