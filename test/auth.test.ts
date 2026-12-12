@@ -1858,20 +1858,28 @@ describe("the security review's cases", () => {
     }
   });
 
-  it("refuses an upgrade past the number of hosts one sign-in may hold", async () => {
+  it("holds every host one tab opens, however many sessions it walks through", async () => {
     const mine = await signIn();
     const auth = env.AUTH.getByName("auth");
 
-    for (let index = 0; index < 8; index += 1)
+    // A tab that visits sessions one after another registers a host per session, and nothing
+    // releases one when its last socket closes: a cap here would refuse the ninth session of a
+    // day's work, so there is none.
+    for (let index = 0; index < 24; index += 1)
       expect(await auth.socketHost(Date.now(), mine.sid, `agent:session-${index}`)).toEqual({
         state: "ok",
       });
 
-    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({
-      state: "refused",
-    });
-    // A host already registered is not an upgrade: it still answers.
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({ state: "ok" });
+    // A host already registered is not an upgrade: it still answers, and adds nothing.
     expect(await auth.socketHost(Date.now(), mine.sid, "agent:session-0")).toEqual({ state: "ok" });
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      const registration = await state.storage.get<{ hosts: string[] }>(`auth:sockets:${mine.sid}`);
+
+      expect(registration?.hosts).toHaveLength(25);
+      expect(new Set(registration?.hosts).size).toBe(25);
+    });
   });
 
   it("leaves a renewal record it cannot read where it is", async () => {

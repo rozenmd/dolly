@@ -148,9 +148,6 @@ const LAST_USED_INTERVAL_MS = 60 * 60_000;
  */
 const SOCKET_RETRY_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 15 * 60_000];
 
-/** How many objects may hold sockets for one sign-in: past this, an upgrade is refused. */
-const SOCKET_HOSTS_MAX = 8;
-
 /** One alarm pass touches at most this many registrations and host calls: the rest wait their turn. */
 const SOCKET_RETRY_SIDS = 15;
 const SOCKET_RETRY_CALLS = 30;
@@ -970,9 +967,6 @@ export class Auth extends DurableObject<Env> {
 
     if (Option.isSome(existing) && existing.value.hosts.includes(host))
       return { state: "ok" as const };
-
-    if (Option.isSome(existing) && existing.value.hosts.length >= SOCKET_HOSTS_MAX)
-      return { state: "refused" as const };
 
     const hosts = Option.isSome(existing) ? [...existing.value.hosts, host] : [host];
 
