@@ -119,12 +119,15 @@ function reset(): void {
 const buildHeader = (): Record<string, string> =>
   state.build ? { "X-Dolly-Build": state.build } : {};
 
-/** `/api/auth`'s answer: the sid and the build only while the fixture server has them. */
+/**
+ * `/api/auth`'s answer, shaped as the Worker sends it: `sid` is null or absent, and the build is
+ * only there while the fixture server has one.
+ */
 type AuthAnswer = {
   github: typeof github;
   ownerClaimed: boolean;
   user: { login: string } | null;
-  sid?: string;
+  sid?: string | null;
   build?: string;
 };
 
@@ -133,9 +136,8 @@ const auth = () => {
     github,
     ownerClaimed: true,
     user: state.signedIn ? { login: "octocat" } : null,
+    sid: state.sid && state.signedIn ? SID : null,
   };
-
-  if (state.sid) answer.sid = SID;
 
   if (state.build) answer.build = state.build;
 

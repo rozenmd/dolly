@@ -993,8 +993,11 @@ export const AuthState = Schema.Struct({
   user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
   /** The build answering (src/build.ts); absent on a server older than the build stamp. */
   build: Schema.optional(Schema.String),
-  /** This sign-in's sid; absent on a server older than the devices list. */
-  sid: Schema.optional(Schema.String),
+  /**
+   * This sign-in's sid: the string for the browser asking, `null` when it is signed out, and absent
+   * on a server older than the devices list.
+   */
+  sid: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 export type AuthState = typeof AuthState.Type;
