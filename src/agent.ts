@@ -104,6 +104,7 @@ import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
   AutomationDoc,
+  AutomationIndex,
   AutomationPatch,
   AutomationRunDoc,
   AutomationRunTask,
@@ -18433,6 +18434,37 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The automation's document for the repair, with the difference the release branch needs: a
+   * snapshot that throws is a failed read, not a deleted automation, and nothing is released on an
+   * unknown. `fault` is that difference; `state` is undefined only when the document is really gone.
+   */
+  private async automationStateForRepair(
+    id: string,
+  ): Promise<{ state: Awaited<ReturnType<Agent["automationState"]>>; fault: boolean }> {
+    try {
+      return {
+        state:
+          (await this.harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state ?? undefined,
+        fault: false,
+      };
+    } catch {
+      // A retired document and a failed read both throw. The index is the authority on "gone": the
+      // same commit that retires a document removes its id, so an id the index still names is a
+      // failed read (leave it), and one it does not is really gone.
+      try {
+        const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+        if (index !== undefined && !Object.hasOwn(index.automations, id))
+          return { state: undefined, fault: false };
+      } catch {
+        // The index could not be read either: still unknown.
+      }
+
+      return { state: undefined, fault: true };
+    }
+  }
+
+  /**
    * Drop a run's open marker: its row was settled failed, so the repair must not finish (or publish)
    * the session its creation was making. One delete of a key that is usually already gone.
    */
@@ -19049,13 +19081,27 @@ export class Agent extends DurableObject<Env> {
     if (answered === undefined) return "left";
 
     const requestId = `automation:${run.automationId}:${run.runKey}`;
-    const state = await this.automationState(run.automationId);
+    const read = await this.automationStateForRepair(run.automationId);
+
+    // A failed read is not a deleted automation: leave the marker for a later pass, never release it
+    // on an unknown.
+    if (read.fault) return "open";
+
+    const state = read.state;
     const row = state?.runs.find((entry) => entry.key === run.runKey);
 
     // The automation (or the run's row) is gone: on main the task an accepted delivery created still
     // runs after its definition is deleted, and nothing settles. The stored copy is this run's task,
     // so it is begun and its session published; an object that cannot answer is left, never released.
+    // The same age bound as every other release keeps a creation still inside its window alive: the
+    // creating path can still store its copy (its hand-off deadline is the window), and releasing the
+    // marker first would orphan it.
     if (row === undefined) {
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+      const age = origin === undefined ? undefined : Date.now() - origin.at;
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+
       const answer = await this.runCreationAnswer(answered, requestId);
 
       if ("unknown" in answer)
