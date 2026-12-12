@@ -1,16 +1,19 @@
 import { env } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { Agent } from "../src/agent";
-import { Auth } from "../src/auth";
+import { Auth, socketCloseForTests } from "../src/auth";
 import {
   ACCESS_COOKIE,
   ACCESS_TTL_MS,
   RENEWAL_COOKIE,
   resetAuthKeyCache,
 } from "../src/auth-cookie";
-import { headers as signedIn, signIn } from "./session";
+import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE, type AuthDeviceList } from "../src/auth-contract";
+import { BUILD } from "../src/build";
+import { headers as signedIn, signIn, signInBrowser } from "./session";
 
 /**
  * The sign-in scheme: a signed ten-minute access cookie verified in the Worker isolate, and the
@@ -183,9 +186,9 @@ describe("the signed access cookie", () => {
     await signIn();
     await warm();
 
-    // Past the floor, so the next unknown key id may ask the object once.
+    // Past the window, so the next unknown key id may ask the object once.
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(Date.now() + 31_000));
+    vi.setSystemTime(new Date(Date.now() + 61_000));
 
     const { current } = await keys();
     const exp = Date.now() + 60_000;
@@ -237,39 +240,42 @@ describe("the signed access cookie", () => {
 });
 
 describe("a warm isolate", () => {
-  it("keeps verifying while another request refreshes the key list", async () => {
+  it("serves a burst from one refresh a minute, and shares that one refresh", async () => {
     await signIn();
     await warm();
 
-    // Past the floor, so an unknown key id may trigger one refresh — and hold it open.
+    // Inside the window, a burst of requests — unknown key ids included — asks the object nothing.
+    const start = Date.now();
+    const exp = start + 5 * 60_000;
+    const valid = await mint({ exp });
+
+    const unknownKid = await mint({
+      exp,
+      kid: base64url(crypto.getRandomValues(new Uint8Array(12))),
+    });
+
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(Date.now() + 31_000));
+    vi.setSystemTime(new Date(start));
 
-    const valid = await mint();
-    const forged = base64url(crypto.getRandomValues(new Uint8Array(12)));
-    const unknown = await mint({ kid: forged });
+    const keyList = vi.spyOn(Auth.prototype, "keyList");
 
-    let release = () => {};
+    for (let index = 0; index < 10; index++)
+      expect((await request(accessCookie(valid))).status).toBe(404);
 
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    expect(keyList).not.toHaveBeenCalled();
 
-    const real = Auth.prototype.keyList;
+    // The window is over: the list is re-read once, however many requests arrive, and the cookie
+    // the old list already covers waits for that one read.
+    vi.setSystemTime(new Date(start + 61_000));
 
-    vi.spyOn(Auth.prototype, "keyList").mockImplementation(async (...args) => {
-      await held;
+    const answers = await Promise.all([
+      request(accessCookie(valid)),
+      request(accessCookie(unknownKid)),
+      request(accessCookie(valid)),
+    ]);
 
-      return real.apply(env.AUTH.getByName("auth"), args);
-    });
-
-    const refreshing = request(accessCookie(unknown));
-
-    // The refresh is still in flight; a cookie the cached list already covers must not wait for it.
-    expect((await request(accessCookie(valid))).status).toBe(404);
-
-    release();
-    expect((await refreshing).status).toBe(401);
+    expect(answers.map((answer) => answer.status)).toEqual([404, 401, 404]);
+    expect(keyList).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -717,5 +723,700 @@ describe("the test helper", () => {
     expect((await SELF.fetch(missing, { headers: signedIn })).status).toBe(404);
     expect((await request(renewalCookie())).status).toBe(404);
     expect(owner).not.toHaveBeenCalled();
+  });
+});
+
+const devicesPath = `${worker}/api/auth/devices`;
+
+const cleared = [
+  `${ACCESS_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict`,
+  `${RENEWAL_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`,
+];
+
+const listDevices = (cookie = signedIn.Cookie) =>
+  SELF.fetch(devicesPath, { headers: { Cookie: cookie } });
+
+const revokeDevice = (id: string, cookie = signedIn.Cookie) =>
+  SELF.fetch(`${devicesPath}/${id}`, { method: "DELETE", headers: { Cookie: cookie } });
+
+const revokeEveryDevice = (cookie = signedIn.Cookie) =>
+  SELF.fetch(devicesPath, { method: "DELETE", headers: { Cookie: cookie } });
+
+/** How many sign-in records the auth object holds: what a route that changes nothing must leave. */
+async function renewals() {
+  return runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+    return (await state.storage.list({ prefix: "auth:renewal:" })).size;
+  });
+}
+
+describe("the signed-in browsers", () => {
+  it("lists every sign-in with its label, country and times, and never a credential", async () => {
+    const mine = await signIn();
+
+    const other = await signInBrowser("second-browser", {
+      label: "Firefox on Linux",
+      country: "nz",
+    });
+
+    const answer = await listDevices();
+
+    expect(answer.status).toBe(200);
+    expect(answer.headers.get(BUILD_HEADER)).toBe(BUILD);
+
+    const body = await answer.json<AuthDeviceList>();
+
+    expect(body.devices.map((device) => device.id).sort()).toEqual([mine.sid, other.sid].sort());
+    expect(body.devices.filter((device) => device.current).map((device) => device.id)).toEqual([
+      mine.sid,
+    ]);
+    expect(body.devices.find((device) => device.id === other.sid)).toEqual({
+      id: other.sid,
+      label: "Firefox on Linux",
+      country: "NZ",
+      createdAt: expect.any(Number),
+      lastUsedAt: expect.any(Number),
+      adopted: false,
+      current: false,
+    });
+
+    // The caller's own row is there too, with nothing to show for a sign-in that named no browser.
+    expect(body.devices.find((device) => device.id === mine.sid)).toMatchObject({
+      label: "",
+      country: null,
+      adopted: false,
+    });
+
+    // Never a token or a hash of one: the sid is the whole identifier.
+    const text = JSON.stringify(body);
+
+    expect(text).not.toContain("second-browser");
+    expect(text).not.toContain(await sha256("second-browser"));
+  });
+
+  it("revokes one sign-in: renewal at once, its access cookie inside one key-list window", async () => {
+    const mine = await signIn();
+    const other = await signInBrowser("second-browser");
+
+    await warm();
+    expect((await request(other.cookie)).status).toBe(404);
+
+    const revoked = await revokeDevice(other.sid);
+
+    expect(revoked.status).toBe(200);
+    expect(await revoked.json()).toEqual({ ok: true });
+    // Another browser was revoked, so the caller keeps its own cookies.
+    expect(revoked.headers.getSetCookie()).toEqual([]);
+
+    // The record is gone and its token is tombstoned, so no renewal and no legacy adopt brings it
+    // back — the revoke/renew race has one answer.
+    const hash = await sha256("second-browser");
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect(await state.storage.get(`auth:renewal:${hash}`)).toBeUndefined();
+      expect(await state.storage.get(`auth:revoked:${hash}`)).toMatchObject({
+        at: expect.any(Number),
+        expires: expect.any(Number),
+      });
+      expect(await state.storage.get(`auth:revoked-sid:${other.sid}`)).toMatchObject({
+        until: expect.any(Number),
+      });
+    });
+
+    expect((await request(renewalCookie("second-browser"))).status).toBe(401);
+    expect((await request(renewalCookie("second-browser"))).status).toBe(401);
+
+    // Unknown from now on, and the caller is untouched.
+    expect((await revokeDevice(other.sid)).status).toBe(404);
+    expect((await request(signedIn.Cookie)).status).toBe(404);
+
+    // The access cookie it already holds keeps working until this isolate's list is a window old.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+
+    const refused = await request(other.cookie);
+
+    expect(refused.status).toBe(401);
+    expect(await refused.json()).toEqual(SIGNED_OUT_ELSEWHERE);
+    expect(refused.headers.getSetCookie()).toEqual(cleared);
+    void mine;
+  });
+
+  it("keeps verifying against a stale list while the auth object cannot answer", async () => {
+    await signIn();
+    await warm();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+
+    const keyList = vi.spyOn(Auth.prototype, "keyList").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    // The window is over and the re-read fails: the list this isolate holds keeps verifying.
+    for (let index = 0; index < 5; index++)
+      expect((await request(signedIn.Cookie)).status).toBe(404);
+
+    expect(keyList).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears both cookies when the caller revokes its own sign-in", async () => {
+    const mine = await signIn();
+
+    const answer = await revokeDevice(mine.sid);
+
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ ok: true });
+    expect(answer.headers.getSetCookie()).toEqual(cleared);
+    expect((await request(renewalCookie())).status).toBe(401);
+  });
+
+  it("signs out everywhere in one answer, this browser included", async () => {
+    const mine = await signIn();
+    const other = await signInBrowser("second-browser");
+
+    expect(await renewals()).toBe(2);
+
+    const answer = await revokeEveryDevice();
+
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ ok: true });
+    expect(answer.headers.getSetCookie()).toEqual(cleared);
+
+    expect((await request(renewalCookie())).status).toBe(401);
+    expect((await request(renewalCookie("second-browser"))).status).toBe(401);
+    expect(await renewals()).toBe(0);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      for (const sid of [mine.sid, other.sid])
+        expect(await state.storage.get(`auth:revoked-sid:${sid}`)).toMatchObject({
+          until: expect.any(Number),
+        });
+    });
+  });
+
+  it("answers 404 for an id that names no sign-in, and touches nothing", async () => {
+    await signIn();
+
+    const before = await renewals();
+
+    expect((await revokeDevice("a".repeat(21))).status).toBe(404);
+    expect((await revokeDevice("A".repeat(22))).status).toBe(404);
+
+    expect(await renewals()).toBe(before);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      expect((await state.storage.list({ prefix: "auth:revoked-sid:" })).size).toBe(0);
+    });
+  });
+
+  it("answers as an outage, never as an empty list, when the object cannot answer", async () => {
+    await signIn();
+
+    const list = vi.spyOn(Auth.prototype, "listDevices").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    const failed = await listDevices();
+
+    expect(failed.status).toBe(502);
+    expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
+
+    list.mockRestore();
+
+    const revoke = vi.spyOn(Auth.prototype, "revokeSid").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    const revokeAll = vi.spyOn(Auth.prototype, "revokeAll").mockImplementation(async () => {
+      throw new Error("auth object unavailable");
+    });
+
+    expect((await revokeDevice("A".repeat(22))).status).toBe(502);
+    expect((await revokeEveryDevice()).status).toBe(502);
+
+    revoke.mockRestore();
+    revokeAll.mockRestore();
+  });
+});
+
+describe("the record a renewal reads", () => {
+  it("decodes a record written before the device fields existed", async () => {
+    const mine = await signIn();
+
+    const hash = await sha256(token);
+    const createdAt = Date.now() - 60_000;
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      // Exactly the shape the first version of this object wrote: four fields, nothing else.
+      await state.storage.put(`auth:renewal:${hash}`, {
+        signInId: mine.sid,
+        ownerId: 1,
+        expires: Date.now() + 86_400_000,
+        createdAt,
+      });
+    });
+
+    // It still renews, so an older record is not a sign-out.
+    expect((await request(renewalCookie())).status).toBe(404);
+
+    const body = await (await listDevices()).json<AuthDeviceList>();
+
+    expect(body.devices).toEqual([
+      {
+        id: mine.sid,
+        label: "",
+        country: null,
+        createdAt,
+        // The renewal above wrote a last-used time; an older record has none until its first one.
+        lastUsedAt: expect.any(Number),
+        adopted: false,
+        current: true,
+      },
+    ]);
+  });
+
+  it("refreshes last-used at most once an hour, not on every renewal", async () => {
+    await signIn();
+
+    const hash = await sha256(token);
+    const start = Date.now();
+
+    const lastUsedAt = async () =>
+      runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+        const record = await state.storage.get<{ lastUsedAt?: number }>(`auth:renewal:${hash}`);
+
+        return record?.lastUsedAt;
+      });
+
+    const written = await lastUsedAt();
+
+    expect(written).toBeTypeOf("number");
+
+    // Two minutes later the credential renews twice: the record's last-used time does not move.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(start + 2 * 60_000));
+
+    expect((await request(renewalCookie())).status).toBe(404);
+    expect((await request(renewalCookie())).status).toBe(404);
+    expect(await lastUsedAt()).toBe(written);
+
+    // An hour on, the next renewal records it.
+    vi.setSystemTime(new Date(start + 61 * 60_000));
+
+    expect((await request(renewalCookie())).status).toBe(404);
+    expect(await lastUsedAt()).toBe(start + 61 * 60_000);
+  });
+});
+
+describe("the socket registry", () => {
+  it("records one entry per upgrade and one host per entry", async () => {
+    const mine = await signIn();
+    const auth = env.AUTH.getByName("auth");
+
+    expect(await auth.socketHost(Date.now(), mine.sid, "owner")).toEqual({ state: "ok" });
+    expect(await auth.socketHost(Date.now(), mine.sid, "owner")).toEqual({ state: "ok" });
+    expect(await auth.socketHost(Date.now(), mine.sid, "session-object")).toEqual({
+      state: "ok",
+    });
+
+    await runInDurableObject(auth, async (_, state) => {
+      expect(await state.storage.get(`auth:sockets:${mine.sid}`)).toEqual({
+        hosts: ["owner", "session-object"],
+        until: expect.any(Number),
+        attempts: undefined,
+        pending: undefined,
+      });
+    });
+
+    // Never an id that could not be a sign-in, and never a host name that could be a request.
+    expect(await auth.socketHost(Date.now(), "not-a-sid", "owner")).toEqual({ state: "refused" });
+    expect(await auth.socketHost(Date.now(), mine.sid, "not a host")).toEqual({ state: "refused" });
+  });
+
+  it("closes the sockets of a revoked sign-in, and retries a host that does not answer", async () => {
+    const mine = await signIn();
+    const other = await signInBrowser("second-browser");
+    const auth = env.AUTH.getByName("auth");
+
+    const closes: string[] = [];
+    const broken: string[] = [];
+
+    socketCloseForTests(async (_env, host, sid) => {
+      closes.push(`${host}:${sid}`);
+
+      if (broken.includes(host)) throw new Error("the socket host did not answer");
+    });
+
+    try {
+      expect(await auth.socketHost(Date.now(), other.sid, "owner")).toEqual({ state: "ok" });
+      expect(await auth.socketHost(Date.now(), other.sid, "session-object")).toEqual({
+        state: "ok",
+      });
+
+      // The reachable host closes; the broken one is kept for the alarm.
+      broken.push("owner");
+
+      expect((await revokeDevice(other.sid)).status).toBe(200);
+      expect(closes).toEqual([`owner:${other.sid}`, `session-object:${other.sid}`]);
+
+      const pending = async () =>
+        runInDurableObject(auth, async (_, state) =>
+          state.storage.get(`auth:sockets:${other.sid}`),
+        );
+
+      expect(await pending()).toMatchObject({ hosts: ["owner"], pending: ["owner"], attempts: 1 });
+
+      // A revoked sign-in is never given a socket.
+      expect(await auth.socketHost(Date.now(), other.sid, "owner")).toEqual({ state: "refused" });
+
+      // The host comes back: the next pass closes the socket and drops the registration.
+      broken.length = 0;
+      await auth.retrySocketCloses(Date.now());
+
+      expect(await pending()).toBeUndefined();
+
+      // A host that never answers is given up on, bounded by the attempts on the registration.
+      const third = await signInBrowser("third-browser");
+
+      expect(await auth.socketHost(Date.now(), third.sid, "owner")).toEqual({ state: "ok" });
+      expect((await revokeDevice(third.sid)).status).toBe(200);
+
+      broken.push("owner");
+
+      for (let pass = 0; pass < 6; pass += 1) await auth.retrySocketCloses(Date.now());
+
+      await runInDurableObject(auth, async (_, state) => {
+        expect(await state.storage.get(`auth:sockets:${third.sid}`)).toBeUndefined();
+      });
+    } finally {
+      socketCloseForTests();
+    }
+
+    void mine;
+  });
+});
+
+describe("hourly pruning", () => {
+  it("deletes only what is expired, and only once an hour", async () => {
+    await signIn();
+
+    const hash = await sha256(token);
+    const start = Date.now();
+    const live = { signInId: "c".repeat(22), ownerId: 1, expires: start + 3 * 60 * 60_000 };
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.put("auth:renewal:live", { ...live, createdAt: start });
+      await state.storage.put("auth:renewal:expired", {
+        ...live,
+        signInId: "d".repeat(22),
+        expires: start - 1,
+        createdAt: start - 60,
+      });
+      await state.storage.put("auth:revoked:live-token", {
+        at: start,
+        expires: start + 3 * 60 * 60_000,
+      });
+      await state.storage.put("auth:revoked:expired-token", { at: start - 60, expires: start - 1 });
+      await state.storage.put("auth:revoked-sid:live-sid", { until: start + 3 * 60 * 60_000 });
+      await state.storage.put("auth:revoked-sid:expired-sid", { until: start - 1 });
+      // A registration for a sign-in that has no record left, and one for the record above.
+      await state.storage.put("auth:sockets:orphan-sid", {
+        hosts: ["owner"],
+        until: start + 3 * 60 * 60_000,
+      });
+      await state.storage.put(`auth:sockets:${live.signInId}`, {
+        hosts: ["owner"],
+        until: start + 3 * 60 * 60_000,
+      });
+      await state.storage.put("auth:sockets:expired-sid", {
+        hosts: ["owner"],
+        until: start - 1,
+      });
+      // A record this version cannot read is left where it is, byte for byte.
+      await state.storage.put("auth:revoked:unreadable", { nonsense: true });
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(start + 2 * 60 * 60_000));
+
+    await env.AUTH.getByName("auth").keyList(Date.now());
+
+    const after = (key: string) =>
+      runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => state.storage.get(key));
+
+    expect(await after(`auth:renewal:${hash}`)).toBeDefined();
+    expect(await after("auth:renewal:live")).toEqual({ ...live, createdAt: start });
+    expect(await after("auth:renewal:expired")).toBeUndefined();
+    expect(await after("auth:revoked:live-token")).toBeDefined();
+    expect(await after("auth:revoked:expired-token")).toBeUndefined();
+    expect(await after("auth:revoked-sid:live-sid")).toBeDefined();
+    expect(await after("auth:revoked-sid:expired-sid")).toBeUndefined();
+    expect(await after("auth:sockets:orphan-sid")).toBeUndefined();
+    expect(await after(`auth:sockets:${live.signInId}`)).toBeDefined();
+    expect(await after("auth:sockets:expired-sid")).toBeUndefined();
+    expect(await after("auth:revoked:unreadable")).toEqual({ nonsense: true });
+
+    // Inside the hour another pass does not run: a record that expires now stays until the next.
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.put("auth:revoked:expired-token", { at: start, expires: start + 1 });
+    });
+
+    vi.setSystemTime(new Date(start + 2 * 60 * 60_000 + 30_000));
+    await env.AUTH.getByName("auth").keyList(Date.now());
+
+    expect(await after("auth:revoked:expired-token")).toBeDefined();
+
+    vi.setSystemTime(new Date(start + 3 * 60 * 60_000 + 30_000));
+    await env.AUTH.getByName("auth").keyList(Date.now());
+
+    expect(await after("auth:revoked:expired-token")).toBeUndefined();
+    expect(await after("auth:pruned")).toEqual({ at: start + 3 * 60 * 60_000 + 30_000 });
+  });
+});
+
+describe("version skew", () => {
+  /** Replace a method on the object class, as an `auth` object one deploy behind would lack it. */
+  async function without<A>(name: string, run: () => Promise<A>) {
+    const real = Object.getOwnPropertyDescriptor(Auth.prototype, name);
+
+    Object.defineProperty(Auth.prototype, name, { value: undefined, configurable: true });
+
+    try {
+      return await run();
+    } finally {
+      if (real) Object.defineProperty(Auth.prototype, name, real);
+    }
+  }
+
+  it("verifies live cookies when the object answers no revoked list at all", async () => {
+    await signIn();
+    await warm();
+
+    const real = Auth.prototype.keyList;
+
+    // An older key list: the four fields it has always had, and no `revoked`.
+    vi.spyOn(Auth.prototype, "keyList").mockImplementation(async (...args) => ({
+      ...(await real.apply(env.AUTH.getByName("auth"), args)),
+      revoked: undefined,
+    }));
+
+    resetAuthKeyCache();
+
+    expect((await request(signedIn.Cookie)).status).toBe(404);
+    expect((await request(renewalCookie())).status).toBe(404);
+  });
+
+  it("never treats an older object's missing device RPCs as answers", async () => {
+    const mine = await signIn();
+
+    await without("listDevices", async () => {
+      expect((await listDevices()).status).toBe(502);
+    });
+
+    await without("revokeSid", async () => {
+      expect((await revokeDevice(mine.sid)).status).toBe(502);
+    });
+  });
+
+  it("cannot register a socket with an object that has no socket registry", async () => {
+    await signIn();
+
+    await without("socketHost", async () => {
+      await expect(
+        env.AUTH.getByName("auth").socketHost(Date.now(), "a".repeat(22), "owner"),
+      ).rejects.toThrow();
+    });
+  });
+
+  it("still satisfies the client that predates build and sid", async () => {
+    await signIn();
+
+    const answer = await SELF.fetch(`${worker}/api/auth`, { headers: signedIn });
+    const body = await answer.json<unknown>();
+
+    // The fields the client already reads, in the shapes it reads them.
+    const prior = Schema.Struct({
+      github: Schema.Unknown,
+      ownerClaimed: Schema.Boolean,
+      user: Schema.Union([Schema.Null, Schema.Struct({ login: Schema.String })]),
+    });
+
+    expect(Option.isSome(Schema.decodeUnknownOption(prior)(body))).toBe(true);
+    expect(
+      Option.isSome(
+        Schema.decodeUnknownOption(
+          Schema.Struct({
+            build: Schema.String,
+            sid: Schema.String,
+          }),
+        )(body),
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("the cost of a warm request", () => {
+  it("makes no object call and no storage read, and one key-list read a minute", async () => {
+    await signIn();
+    await warm();
+
+    // Count the auth object's own storage traffic. A request that never reachesthe object cannot
+    // read or write its storage, so a zero here is the measurement, not a deduction.
+    let counted: (() => { reads: number; writes: number }) | undefined;
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      const get = vi.spyOn(state.storage, "get");
+      const list = vi.spyOn(state.storage, "list");
+      const put = vi.spyOn(state.storage, "put");
+      const remove = vi.spyOn(state.storage, "delete");
+
+      counted = () => ({
+        reads: get.mock.calls.length + list.mock.calls.length,
+        writes: put.mock.calls.length + remove.mock.calls.length,
+      });
+    });
+
+    const start = Date.now();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(start));
+
+    const keyList = vi.spyOn(Auth.prototype, "keyList");
+
+    for (let index = 0; index < 20; index += 1)
+      expect((await request(signedIn.Cookie)).status).toBe(404);
+
+    // No object call, so nothing reached the object's storage either.
+    expect(keyList).not.toHaveBeenCalled();
+    expect(counted?.()).toEqual({ reads: 0, writes: 0 });
+
+    // The window's end: one read for the whole burst, not one per request.
+    vi.setSystemTime(new Date(start + 61_000));
+
+    for (let index = 0; index < 20; index += 1)
+      expect((await request(signedIn.Cookie)).status).toBe(404);
+
+    expect(keyList).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the legacy records in owner", () => {
+  const legacyKey = (name: string) => name;
+
+  const put = async (key: string, value: Schema.Json) => {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(key, value);
+    });
+  };
+
+  const read = (key: string) =>
+    runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => state.storage.get(key));
+
+  const prune = () => env.AGENT.getByName("owner").authPruneLegacy();
+
+  it("deletes only the legacy records whose own stored expiry has passed", async () => {
+    const now = Date.now();
+
+    await put(legacyKey("auth:session:live"), { ownerId: 1, expires: now + 86_400_000 });
+    await put(legacyKey("auth:session:expired"), { ownerId: 1, expires: now - 1 });
+    await put(legacyKey("auth:device:live"), {
+      deviceCode: "private-device-code",
+      userCode: "WDJB-MJHT",
+      verificationUri: "https://github.com/login/device",
+      expiresAt: now + 900_000,
+      interval: 5,
+      nextPollAt: now,
+    });
+    await put(legacyKey("auth:device:expired"), {
+      deviceCode: "private-device-code",
+      userCode: "WDJB-MJHT",
+      verificationUri: "https://github.com/login/device",
+      expiresAt: now - 1,
+      interval: 5,
+      nextPollAt: now,
+    });
+    // A record this version cannot read, and one that carries no expiry at all.
+    await put(legacyKey("auth:session:unreadable"), { expires: "soon" });
+    await put(legacyKey("auth:device:no-expiry"), { deviceCode: "private-device-code" });
+
+    expect(await prune()).toEqual({ deleted: 2, next: null });
+
+    expect(await read(legacyKey("auth:session:live"))).toEqual({
+      ownerId: 1,
+      expires: now + 86_400_000,
+    });
+    expect(await read(legacyKey("auth:session:expired"))).toBeUndefined();
+    expect(await read(legacyKey("auth:device:live"))).toMatchObject({ expiresAt: now + 900_000 });
+    expect(await read(legacyKey("auth:device:expired"))).toBeUndefined();
+
+    // Byte for byte: left exactly as they were, not rewritten or dropped.
+    expect(await read(legacyKey("auth:session:unreadable"))).toEqual({ expires: "soon" });
+    expect(await read(legacyKey("auth:device:no-expiry"))).toEqual({
+      deviceCode: "private-device-code",
+    });
+  });
+
+  it("lets no caller's clock decide what is expired", async () => {
+    const now = Date.now();
+
+    await put(legacyKey("auth:session:live"), { ownerId: 1, expires: now + 86_400_000 });
+    await put(legacyKey("auth:device:live"), { expiresAt: now + 900_000 });
+
+    // A far-future timestamp, and junk beside it: the owner's own clock is what counts. The call
+    // is deliberately one this method's type does not declare — that is the caller under test.
+    const ownerStub = env.AGENT.getByName("owner");
+
+    // SAFETY: the intersection only adds the signature this call is written with, so a method that
+    // reads a clock or a cursor from its caller would delete the live records below.
+    const olderCaller = ownerStub as typeof ownerStub & {
+      authPruneLegacy(first: number, second: string): Promise<{ deleted: number; next: null }>;
+    };
+
+    await olderCaller.authPruneLegacy(now + 10 * 365 * 24 * 60 * 60_000, "not a cursor");
+
+    expect(await read(legacyKey("auth:session:live"))).toEqual({
+      ownerId: 1,
+      expires: now + 86_400_000,
+    });
+    expect(await read(legacyKey("auth:device:live"))).toEqual({ expiresAt: now + 900_000 });
+  });
+
+  it("runs inside the hourly prune, one bounded page at a time", async () => {
+    const now = Date.now();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(now));
+
+    const keys = Array.from({ length: 17 }, (_, index) => `auth:session:expired-${index}`);
+
+    for (const [index, key] of keys.entries())
+      await put(key, { ownerId: 1, expires: now - 60_000 + index });
+
+    await env.AUTH.getByName("auth").keyList(now);
+
+    const remaining = async () =>
+      runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        let left = 0;
+
+        for (const [key] of await state.storage.list({ prefix: "auth:session:" }))
+          if (key.startsWith("auth:session:expired-")) left += 1;
+
+        return left;
+      });
+
+    // One page of 16, and a cursor for the hour after it.
+    expect(await remaining()).toBe(1);
+
+    const stamp = await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) =>
+      state.storage.get("auth:pruned"),
+    );
+
+    expect(stamp).toMatchObject({ legacy: { session: expect.any(String) } });
+
+    // The next hourly pass resumes from the cursor and finishes the backlog.
+    vi.setSystemTime(new Date(now + 61 * 60_000));
+    await env.AUTH.getByName("auth").keyList(Date.now());
+
+    expect(await remaining()).toBe(0);
   });
 });

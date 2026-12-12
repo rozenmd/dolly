@@ -22,6 +22,9 @@ import {
   renewalCookieHeader,
 } from "./auth-cookie";
 import { resolveSignIn, sameOrigin } from "./auth-request";
+import { authRoutes, deviceLabel, requestCountry } from "./auth-routes";
+import { BUILD } from "./build";
+import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE } from "./auth-contract";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import {
@@ -161,6 +164,9 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
+  // The build that answered, on every answer a page can read it from: a loaded tab compares it with
+  // the one it started on and reloads when a deploy replaced the Worker under it.
+  c.header(BUILD_HEADER, BUILD);
   await next();
 });
 
@@ -245,6 +251,14 @@ app.use("/api/*", async (c, next) => {
   if (signedIn.state === "failed")
     return c.json({ error: "Request failed; check Worker logs" }, 502);
 
+  // A sign-out recorded on another device: the cookies this browser holds are dead, so the answer
+  // says why and clears them rather than looking like every other 401.
+  if (signedIn.state === "revoked") {
+    for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
+
+    return c.json(SIGNED_OUT_ELSEWHERE, 401);
+  }
+
   if (signedIn.state === "signed-out") return c.json({ error: "Sign in with GitHub" }, 401);
 
   // Set before the handler runs, so any response it builds carries the refreshed cookie. Raw
@@ -308,17 +322,20 @@ app.get("/api/auth", async (c) => {
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
 
-  const user =
-    signedIn.state === "signed-in" || signedIn.state === "renewed"
-      ? { login: signedIn.identity.login }
-      : null;
+  const identity =
+    signedIn.state === "signed-in" || signedIn.state === "renewed" ? signedIn.identity : null;
+
+  const user = identity ? { login: identity.login } : null;
+
+  // Additive, for a loaded page: the build that answered, and which of its sign-ins is asking.
+  const page = { build: BUILD, sid: identity?.sid ?? null };
 
   // Settings requires a connected App. Supply its display state only for the local fixture;
   // GitHub operations continue to read the real connection from the owner's storage.
   if (devSignedIn(c.env) && !state.github.connected)
-    return c.json({ ...state, github: DEV_GITHUB_APP, ownerClaimed: true, user });
+    return c.json({ ...state, github: DEV_GITHUB_APP, ownerClaimed: true, user, ...page });
 
-  return c.json({ ...state, user });
+  return c.json({ ...state, user, ...page });
 });
 
 app.post("/api/auth/github", async (c) => {
@@ -374,6 +391,9 @@ app.get("/api/auth/github", async (c) => {
       token: result.session,
       ownerId: result.ownerId,
       login: result.login,
+      // The device list's own two columns, from this request: display text, nothing reads it.
+      label: deviceLabel(c.req.header("User-Agent")),
+      country: requestCountry(c.req.raw),
     });
   } catch (cause) {
     // Never the cause's details: they must not carry a token or key to a log.
@@ -427,6 +447,10 @@ app.delete("/api/auth/session", async (c) => {
 
   return c.json({ signedIn: false });
 });
+
+// The signed-in browsers, and signing one or all of them out (auth-routes.ts). Behind the sign-in
+// gate and the cross-origin check above, like every other /api route.
+app.route("/", authRoutes);
 
 app.post("/api/auth/chatgpt", (c) =>
   handle(

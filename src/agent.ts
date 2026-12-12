@@ -41,6 +41,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
+import type { AuthLegacyCursor, AuthLegacyPrune } from "./auth-contract";
 import { compactionSettings } from "./compaction";
 import {
   Children,
@@ -635,6 +636,18 @@ import {
  * How many resolved worker scopes `owner` keeps at once: a bound on memory, not on correctness — an
  * evicted entry is resolved again on its next borrow.
  */
+/** How many legacy sign-in records one prune call examines per prefix: a backlog catches up hourly. */
+const LEGACY_PRUNE_PAGE = 16;
+
+/**
+ * The own expiry of a legacy sign-in record: `expires` on `auth:session:*`, `expiresAt` on
+ * `auth:device:*`. Either may be absent; a record with neither is left alone.
+ */
+const LegacyRecordExpiry = Schema.Struct({
+  expires: Schema.optional(Schema.Finite),
+  expiresAt: Schema.optional(Schema.Finite),
+});
+
 const WORKER_SCOPES_MAX = 256;
 
 /** The model a new conversation starts with before its creator configures its own. */
@@ -13609,6 +13622,76 @@ export class Agent extends DurableObject<Env> {
 
   authSignOut(token: string) {
     return this.githubRun(Effect.flatMap(GitHubAuth, (auth) => auth.signOut(token)));
+  }
+
+  /**
+   * Delete the legacy sign-in records whose own stored expiry has passed: `auth:session:*` (a
+   * browser that signed in before the `auth` object existed) and `auth:device:*` (a device flow
+   * nobody finished). The `auth` object calls this from its hourly prune; nothing else does.
+   *
+   * There is no time argument: this object's own clock decides what is expired, so a caller cannot
+   * delete a live record by claiming a later moment. `cursor` says where the previous call stopped
+   * and nothing else: an unknown or impossible cursor is ignored, never a filter. A record this
+   * cannot read, or one that carries no expiry, is left where it is and logged once per call, and
+   * no key is written here — the cursor is the caller's.
+   *
+   * Bounded: at most 16 records of each prefix are examined per call, so a backlog is caught up
+   * over the following hourly passes.
+   */
+  async authPruneLegacy(cursor?: AuthLegacyCursor): Promise<AuthLegacyPrune> {
+    const now = Date.now();
+    let deleted = 0;
+
+    const sweep = async (prefix: string, field: "expires" | "expiresAt", after?: string) => {
+      let last: string | undefined;
+      let examined = 0;
+      let unreadable = 0;
+
+      // One page of one prefix: the cursor is a key to continue after, never a filter.
+      const page: DurableObjectListOptions = {
+        prefix,
+        limit: LEGACY_PRUNE_PAGE,
+        ...(after === undefined ? { startAfter: undefined } : { startAfter: after }),
+      };
+
+      for (const [key, raw] of await this.ctx.storage.list(page)) {
+        last = key;
+        examined += 1;
+
+        const record = Schema.decodeUnknownOption(LegacyRecordExpiry)(raw);
+        const expiry = Option.isSome(record) ? record.value[field] : undefined;
+
+        if (expiry === undefined) {
+          unreadable += 1;
+          continue;
+        }
+
+        if (expiry <= now) {
+          await this.ctx.storage.delete(key);
+          deleted += 1;
+        }
+      }
+
+      // The prefix, never a record: a key here is a hash, and a hash is a credential's fingerprint.
+      if (unreadable > 0)
+        console.error(
+          JSON.stringify({
+            event: "auth_legacy_prune_unreadable",
+            operation: "auth.authPruneLegacy",
+            prefix,
+            records: unreadable,
+          }),
+        );
+
+      return examined === LEGACY_PRUNE_PAGE ? last : undefined;
+    };
+
+    const session = await sweep("auth:session:", "expires", cursor?.session);
+    const device = await sweep("auth:device:", "expiresAt", cursor?.device);
+
+    return session === undefined && device === undefined
+      ? { deleted, next: null }
+      : { deleted, next: { session, device } };
   }
   githubConfigureIngress(url: string) {
     this.ownerOnly();

@@ -7,6 +7,7 @@ import { headers as signedIn, signIn } from "./session";
 import { Agent } from "../src/agent";
 import { Auth } from "../src/auth";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
+import type { AuthDeviceList } from "../src/auth-contract";
 import { DEVICE_FLOW_DISABLED } from "../src/github-auth";
 
 const keys = await crypto.subtle.generateKey(
@@ -64,6 +65,17 @@ async function connectApp() {
   });
 }
 
+/** Everything the owner object holds, so a replay that changes nothing can be proven to. */
+async function ownerSnapshot() {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const entries: [string, unknown][] = [];
+
+    for (const [key, value] of await state.storage.list()) entries.push([key, value]);
+
+    return entries.sort(([left], [right]) => (left < right ? -1 : 1));
+  });
+}
+
 async function due() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     for (const [key, value] of await state.storage.list<object>({ prefix: "auth:device:" }))
@@ -72,7 +84,11 @@ async function due() {
 }
 
 /** Start a device sign-in and approve it on "GitHub" as the given user. */
-async function signInAs(user: { id: number; login: string }, beforeResult?: () => void) {
+async function signInAs(
+  user: { id: number; login: string },
+  beforeResult?: () => void,
+  requestHeaders: Record<string, string> = {},
+) {
   let fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://github.com/login/device/code");
     expect(init?.redirect).toBe("manual");
@@ -81,7 +97,11 @@ async function signInAs(user: { id: number; login: string }, beforeResult?: () =
     return json(deviceCode);
   });
 
-  const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+  const start = await SELF.fetch("https://worker/api/auth/github", {
+    method: "POST",
+    headers: requestHeaders,
+  });
+
   expect(await start.json()).toMatchObject({ state: "awaiting_code", userCode: "WDJB-MJHT" });
   const device = cookie(start, "__Host-dolly-github-device");
   expect(device).toBeDefined();
@@ -89,7 +109,10 @@ async function signInAs(user: { id: number; login: string }, beforeResult?: () =
   fetch.mockRestore();
 
   const poll = () =>
-    SELF.fetch("https://worker/api/auth/github", { headers: { Cookie: device ?? "" } });
+    SELF.fetch("https://worker/api/auth/github", {
+      headers: { ...requestHeaders, Cookie: device ?? "" },
+      cf: { country: "NZ" },
+    });
 
   fetch = vi.spyOn(globalThis, "fetch");
   expect(await (await poll()).json()).toMatchObject({ state: "awaiting_code" });
@@ -131,6 +154,77 @@ afterEach(() => {
 });
 
 describe("GitHub sign-in", () => {
+  it("refuses a replayed sign-in flow and touches nothing", async () => {
+    await connectApp();
+
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () => json(deviceCode));
+
+    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    const device = cookie(start, "__Host-dolly-github-device");
+
+    expect(device).toBeDefined();
+    await due();
+
+    fetch.mockImplementationOnce(async () =>
+      json({ access_token: "private-user-token", token_type: "bearer" }),
+    );
+    fetch.mockImplementationOnce(async () => json({ id: 1, login: "octocat" }));
+
+    const finished = await SELF.fetch("https://worker/api/auth/github", {
+      headers: { Cookie: device ?? "" },
+    });
+
+    expect(await finished.clone().json()).toMatchObject({ state: "signed_in" });
+    fetch.mockRestore();
+
+    const before = await ownerSnapshot();
+
+    const replay = await SELF.fetch("https://worker/api/auth/github", {
+      headers: { Cookie: device ?? "" },
+    });
+
+    // The flow was consumed by the sign-in: the replay is a dead cookie, and nothing was written.
+    expect(await replay.clone().json()).toEqual({ state: "expired" });
+    expect(
+      replay.headers.getSetCookie().filter((value) => value.startsWith(`${RENEWAL_COOKIE}=`)),
+    ).toEqual([]);
+    expect(await ownerSnapshot()).toEqual(before);
+  });
+
+  it("ends signed in, and records the browser the sign-in came from", async () => {
+    await connectApp();
+
+    const result = await signInAs({ id: 1, login: "octocat" }, undefined, {
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    });
+
+    expect(await result.clone().json()).toMatchObject({ state: "signed_in", login: "octocat" });
+
+    const renewal = cookie(result, RENEWAL_COOKIE);
+
+    expect(renewal).toBeDefined();
+
+    const answer = await SELF.fetch("https://worker/api/auth/devices", {
+      headers: { Cookie: renewal ?? "" },
+    });
+
+    expect(answer.status).toBe(200);
+
+    const body = await answer.json<AuthDeviceList>();
+
+    expect(body.devices).toHaveLength(1);
+    expect(body.devices[0]).toMatchObject({
+      label: "Chrome on macOS",
+      country: "NZ",
+      current: true,
+      adopted: false,
+    });
+    expect(body.devices[0]?.id).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  });
+
   it("rejects a redirected device-code response even when its JSON looks valid", async () => {
     await connectApp();
 
@@ -159,7 +253,10 @@ describe("GitHub sign-in", () => {
         .spyOn(globalThis, "fetch")
         .mockImplementationOnce(async () => json(deviceCode));
 
-      const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+      const start = await SELF.fetch("https://worker/api/auth/github", {
+        method: "POST",
+      });
+
       const device = cookie(start, "__Host-dolly-github-device");
       expect(device).toBeDefined();
       await due();
@@ -331,7 +428,10 @@ describe("GitHub sign-in", () => {
       json({ error: "device_flow_disabled" }, 400),
     );
 
-    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    const start = await SELF.fetch("https://worker/api/auth/github", {
+      method: "POST",
+    });
+
     expect(start.status).toBe(409);
     expect(await start.json()).toEqual({ error: DEVICE_FLOW_DISABLED });
   });
@@ -480,7 +580,10 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
   async function startFlow() {
     vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => json(deviceCode));
 
-    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    const start = await SELF.fetch("https://worker/api/auth/github", {
+      method: "POST",
+    });
+
     vi.restoreAllMocks();
 
     const value = cookie(start, "__Host-dolly-github-device");

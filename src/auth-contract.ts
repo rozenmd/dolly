@@ -62,6 +62,21 @@ export const SOCKET_SIGNED_OUT_REASON = "Signed out";
 export type AuthFeedFrame = { readonly type: "auth"; readonly state: "revoked" };
 
 /**
+ * Where the legacy prune stopped, per record prefix: an object key to continue after. A position,
+ * never a filter — what counts as expired is `owner`'s own clock.
+ */
+export type AuthLegacyCursor = {
+  readonly session?: string;
+  readonly device?: string;
+};
+
+/** What one bounded legacy-prune pass did, and where the next one resumes. */
+export type AuthLegacyPrune = {
+  readonly deleted: number;
+  readonly next: AuthLegacyCursor | null;
+};
+
+/**
  * How long a revoked sid stays refused. Its renewal records are deleted, so this only has to cover
  * the window in which an isolate's cached key list can still verify the access cookie: one minute.
  */

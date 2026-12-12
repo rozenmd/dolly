@@ -1,4 +1,5 @@
 import type { Env } from "./env";
+import { SID } from "./auth-contract";
 import { keyListCache } from "./signing-keys";
 
 /**
@@ -20,8 +21,13 @@ export const RENEWAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** How long one signing key signs before the `auth` object starts using a new one. */
 export const SIGNING_PERIOD_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** An unknown key id may mean the auth object rotated, so one re-read is worth it — at most once per window. */
-export const KEY_REFRESH_FLOOR_MS = 30_000;
+/**
+ * How long an isolate may keep verifying against the key list it already holds: the cache's max age
+ * and the floor between two reads are the same window, so a Worker isolate asks the `auth` object
+ * at most once a minute whatever a request presents. It is also the longest a sign-out recorded
+ * somewhere else can go unnoticed here.
+ */
+export const KEY_LIST_MAX_AGE_MS = 60_000;
 
 /**
  * The access cookie: `__Host-`, so it must be Secure, Path=/ and carry no Domain. The renewal
@@ -36,7 +42,6 @@ const MAX_VALUE_LENGTH = 512;
 const PAYLOAD_PART = /^[A-Za-z0-9_-]{1,384}$/;
 const SIGNATURE_PART = /^[A-Za-z0-9_-]{43}$/;
 const KID = /^[A-Za-z0-9_-]{16}$/;
-const SID = /^[A-Za-z0-9_-]{22}$/;
 const OWNER_ID = /^[1-9][0-9]{0,14}$/;
 const EXPIRY = /^[1-9][0-9]{12}$/;
 
@@ -66,6 +71,11 @@ export type SigningKeyList = {
     readonly secret: string;
     readonly verifyUntil: number;
   }[];
+  /**
+   * Sign-ins revoked somewhere else, refused until their entry expires (auth-contract.ts). Absent
+   * from an `auth` object older than this field: an absent list means none, never "refuse all".
+   */
+  readonly revoked?: readonly string[];
 };
 
 function base64url(bytes: Uint8Array) {
@@ -199,6 +209,8 @@ type VerificationKeys = {
     string,
     { readonly cryptoKey: CryptoKey; readonly verifyUntil: number }
   >;
+  /** Sign-ins revoked elsewhere: an in-memory check on every request, never another storage read. */
+  readonly revoked: ReadonlySet<string>;
 };
 
 /** Read the key list from the `auth` object and import every key it offers for verification. */
@@ -218,7 +230,13 @@ async function fetchKeySet(env: Env, now: number): Promise<VerificationKeys | un
       }
     }
 
-    return { current: list.current, owner: list.owner, keys };
+    // An `auth` object one deploy behind answers no `revoked` at all: that is an empty list, never
+    // every sign-in. Only a well-formed sid is worth remembering.
+    const revoked = new Set<string>();
+
+    for (const sid of list.revoked ?? []) if (SID.test(sid)) revoked.add(sid);
+
+    return { current: list.current, owner: list.owner, keys, revoked };
   } catch (cause) {
     console.error(
       JSON.stringify({
@@ -233,11 +251,11 @@ async function fetchKeySet(env: Env, now: number): Promise<VerificationKeys | un
 }
 
 /** One cache per isolate: its lifetime is a Worker isolate's lifetime. Tests start cold. */
-const keyCache = keyListCache<VerificationKeys, Env>(fetchKeySet, KEY_REFRESH_FLOOR_MS);
+const keyCache = keyListCache<VerificationKeys, Env>(fetchKeySet, KEY_LIST_MAX_AGE_MS);
 
 /**
- * The cached key set. A cold isolate reads it once; a key id it does not know asks for one re-read,
- * no more often than the floor, so a forged key id cannot cause a call per request.
+ * The cached key set. A cold isolate reads it once; a list older than the window is re-read before
+ * it answers, which is what bounds how long a revoked sign-in keeps verifying here.
  */
 export const resetAuthKeyCache = () => keyCache.reset();
 
@@ -245,17 +263,20 @@ export const resetAuthKeyCache = () => keyCache.reset();
  * What an access cookie proves.
  *
  * `unavailable` is the key list this isolate could not read at all: the cookie was never checked,
- * so the caller must not call that a sign-out.
+ * so the caller must not call that a sign-out. `revoked` is a valid cookie for a sign-in that was
+ * signed out somewhere else: a sign-out, not an outage, and it has an answer of its own.
  */
 export type Verification =
   | { readonly state: "ok"; readonly identity: Identity }
   | { readonly state: "none" }
+  | { readonly state: "revoked" }
   | { readonly state: "unavailable" };
 
 /**
  * The signed-in identity an access cookie proves. No object call once this isolate holds the key
  * list. The cookie's owner id must be the write-once owner's, so a cookie minted for a different
- * owner — even with a valid signature — is invalid.
+ * owner — even with a valid signature — is invalid, and a sid the cached list names as revoked is
+ * a sign-out that happened elsewhere.
  */
 export async function verifyAccess(value: string, env: Env, now: number): Promise<Verification> {
   const parsed = parseAccess(value);
@@ -283,6 +304,9 @@ export async function verifyAccess(value: string, env: Env, now: number): Promis
   const owner = keys.owner;
 
   if (!owner || owner.id !== parsed.claim.ownerId) return { state: "none" };
+
+  // In memory: the list came with the keys, so this adds no object call and no storage read.
+  if (keys.revoked.has(parsed.claim.sid)) return { state: "revoked" };
 
   return {
     state: "ok",
