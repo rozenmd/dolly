@@ -3102,8 +3102,8 @@ export class Agent extends DurableObject<Env> {
    * A chief answer is never cached. `CHIEF_KEY` can move to a new session, and a cached `chief:
    * true` would keep cross-project write rights for the session that is no longer the chief. A
    * cached non-chief answer can only deny cross-project rights if `CHIEF_KEY` later names that
-   * session, never grant them. Nothing on this branch writes an automation origin record yet; that
-   * arrives with the automation-runs pull request.
+   * session, never grant them. An automation run in its own object writes such an origin record, so
+   * the tracker reads it through this same path.
    */
   private issuesActorCache?:
     | {
@@ -19039,9 +19039,9 @@ export class Agent extends DurableObject<Env> {
 
     // A take-over marker on a bare claim means the fall-back's hosted commit did not land. It is
     // never begun before the release bound: the sender is told to retry (and gets the same answer),
-    // and the repair leaves the marker open until 150 s. At the bound it is not hosted, so the stored
-    // copy is begun exactly as today. An `ownedBy` marker on a bare row is inconsistent and never
-    // begins.
+    // and the repair leaves the marker open until 150 s. At the bound the repair's start path records
+    // the row first and only then begins; this path never begins from a bare row. An `ownedBy`
+    // marker on a bare row is inconsistent and never begins.
     if (run.publicId === undefined && marker?.takeover === true) {
       if (marker.ownedBy !== undefined)
         return run.trigger === "webhook" ? { pending: true } : { error: "This run was taken over" };
@@ -20041,9 +20041,9 @@ export class Agent extends DurableObject<Env> {
       return "left";
     }
 
-    // A take-over on a bare claim is not hosted. Before the release bound it stays open with no
-    // begin; at the bound the stored copy is begun as today. An `ownedBy` on a bare row is
-    // inconsistent and never begins.
+    // A take-over on a bare claim is not hosted. This release path never begins from a bare row:
+    // the repair's `startAutomationRun` records the row first and only then begins, so a fall-back's
+    // hosted commit still wins. An `ownedBy` on a bare row is inconsistent and never begins.
     if (marker.takeover === true && row.publicId === undefined) {
       if (marker.ownedBy !== undefined) {
         await this.abandonRunMarker(run.automationId, run.runKey);
@@ -20058,10 +20058,9 @@ export class Agent extends DurableObject<Env> {
 
     // A running row that does not yet name this session is the normal repair's to record first: the
     // mutating begun check must not submit a body before the row names the session it would settle.
-    // Counted open, so the next pass runs the record-first path. The one exception is the aged bare
-    // take-over above, which is not hosted and begins its stored copy.
-    if (row.publicId !== publicId && !(marker.takeover === true && row.publicId === undefined))
-      return "open";
+    // Counted open, so the next pass runs the record-first path. This includes an aged bare
+    // take-over: the repair's `startAutomationRun` records it and only then begins.
+    if (row.publicId !== publicId) return "open";
 
     const answer = await this.runCreationAnswer(answered, requestId);
 
@@ -22826,7 +22825,7 @@ export class Agent extends DurableObject<Env> {
     // An automation object's own record is not an origin `hostedFrom` walks to (the other security
     // readers keep refusing it), so the tracker reads the root's raw record here: the run and its
     // workers keep the tracker, while `originMayReadSessions` still refuses them other sessions.
-    // Nothing on this branch writes such a record yet; the automation-runs pull request will.
+    // An automation run in its own object writes exactly this origin record (`startAutomationRun`).
     if (!canRead) {
       const root = ancestors.at(-1);
       const recorded = root === undefined ? undefined : await this.ownedOrigin(root);

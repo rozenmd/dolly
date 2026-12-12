@@ -27,6 +27,7 @@ import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origi
 import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
+import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
 import {
   Agent,
   RUN_CREATION_STALL_MS,
@@ -133,6 +134,23 @@ const api = (path: string, method = "GET", body?: Json) =>
   });
 
 const owner = () => env.AGENT.getByName("owner");
+
+const object = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+const directory = () => env.PROJECTS.getByName(DIRECTORY);
+
+const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
+
+/** The conversation one session object adopted, from its own adoption record. */
+async function adoptedConversation(name: string) {
+  return runInDurableObject(env.AGENT.getByName(name), (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error(`${name} adopted no conversation`);
+
+    return adopted.conversation;
+  });
+}
 
 /** The public id a run answered with, proven to be one rather than cast (session-id.ts). */
 const publicIdOf = (sessionId: string) => asPublicId(sessionId);
@@ -3595,6 +3613,23 @@ it("answers the hosted duplicate when a stored creation loses its record race", 
     return conversation.id;
   });
 
+  const requestId = `automation:${created.id}:${key}`;
+
+  await objectFor(id).stub.adopt({
+    publicId: id,
+    spawnKey: `automation-run:${created.id}:${key}`,
+    model: MODEL,
+    thinkingLevel: "medium",
+    kind: "automation",
+    pendingBegin: {
+      requestId,
+      prompt: '{"issue":"hosted race body"}',
+      at: now,
+      deadlineAt: now + RUN_CREATION_WINDOW_MS,
+      config: runConfig(created.id),
+    },
+  });
+
   const adopt = vi.spyOn(Agent.prototype, "adopt").mockResolvedValue({
     publicId: id,
     conversationId: String(hosted),
@@ -3623,6 +3658,13 @@ it("answers the hosted duplicate when a stored creation loses its record race", 
 
   expect(answered).toEqual({ conversationId: hosted });
   expect(requests).toHaveLength(0);
+  await expect
+    .poll(
+      async () =>
+        (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+      { timeout: 10_000 },
+    )
+    .toEqual([]);
 }, 90_000);
 
 it("never begins a hosted copy when the marker vanished between list and abandon", async () => {
@@ -4098,6 +4140,107 @@ it("waits out a bare take-over's bound, then begins its stored copy once", async
   expect((await transcript(String(id))).split("Aged bare takeover body").length - 1).toBe(1);
 }, 90_000);
 
+it("never begins a bare aged take-over when a hosted task already ran", async () => {
+  let now = Date.UTC(2035, 2, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Hosted already"));
+
+  await switchOn();
+
+  const created = await create({ name: "Hosted before release", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-hosted-before-release";
+  const key = `webhook:${delivery}`;
+  const markerKey = `create-open:run:${created.id}:${key}`;
+
+  let abandoned: string | undefined;
+  let finishDiscard: () => void = () => {};
+
+  const discardPending = new Promise<void>((resolve) => {
+    finishDiscard = resolve;
+  });
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const lost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+
+    throw new Error("the adoption committed, its answer was lost");
+  });
+
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await discardPending);
+
+  const answered = await deliver(created.id, secret, '{"issue":"hosted before release"}', delivery);
+
+  expect(answered.status).toBe(202);
+
+  lost.mockRestore();
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  const abandonedId = abandoned;
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  // Leave the hosted task's conversation and body intact, but make the row look like the bare
+  // claim the repair's list saw. The fall-back has already deleted its marker.
+  expect(
+    await runInDurableObject(owner(), (agent) =>
+      agent["harness"].commit(async (tx) => {
+        const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+        const row = state?.runs.find((entry) => entry.key === key);
+
+        if (!state || !row) throw new Error("the run row is gone");
+
+        delete row.conversationId;
+        delete row.taskId;
+        row.status = "running";
+      }, BACKGROUND_CONTEXT),
+    ),
+  ).toBeUndefined();
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, { publicId: abandonedId, takeover: true }),
+  );
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  const outcome = await runInDurableObject(owner(), (agent) =>
+    agent["abandonAutomationRun"](
+      { automationId: created.id, runKey: key },
+      { publicId: asPublicId(abandonedId), takeover: true },
+      "hosted already",
+    ),
+  );
+
+  // The release path never begins a bare row. The repair's record-first start path is the only
+  // caller that may begin the copy, and it would record the row first.
+  expect(outcome).toBe("open");
+  expect(requests).toHaveLength(1);
+  expect(await stored("owner", markerKey)).toEqual({
+    publicId: abandonedId,
+    takeover: true,
+  });
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandonedId)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+
+  finishDiscard();
+  discard.mockRestore();
+}, 90_000);
+
 it("a gone row with take-over and no ownedBy leaves its copy unbegun", async () => {
   let now = Date.UTC(2034, 3, 1, 0, 0);
 
@@ -4541,3 +4684,125 @@ it("does not release a stalled creation's id while its begin can still land", as
 
   parked.mockRestore();
 }, 120_000);
+
+it("lets an object automation run and its worker use the tracker at a hosted run's cost", async () => {
+  model(() => answer("Done"));
+
+  await switchOn();
+  await directory().setSettings({ enabled: true });
+
+  const access = vi.spyOn(Projects.prototype, "issuesAccess");
+  const creates = vi.spyOn(Projects.prototype, "createIssue");
+  const automation = await create({ name: "Tracker run", prompt: "File it" });
+  const { body } = await runByHand(automation.id);
+  const sessionId = body.sessionId;
+
+  if (sessionId === undefined) throw new Error("the run answered no session");
+
+  const publicId = publicIdOf(sessionId);
+  const runName = sessionObjectNameOf(publicId);
+  const runConversation = await adoptedConversation(runName);
+  const start = { access: access.mock.calls.length, creates: creates.mock.calls.length };
+
+  const read = await runInDurableObject(object(publicId), (agent) =>
+    agent["runIssuesTool"]({ action: "projects" }, runConversation),
+  );
+
+  expect(read).toMatchObject({
+    projects: expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
+  });
+
+  const write = await runInDurableObject(object(publicId), (agent) =>
+    agent["runIssuesTool"](
+      { action: "create", title: "From object run", requestId: crypto.randomUUID() },
+      runConversation,
+    ),
+  );
+
+  expect(write).toMatchObject({
+    project: "GEN",
+    issue: expect.objectContaining({ title: "From object run" }),
+  });
+
+  const objectCost = {
+    access: access.mock.calls.length - start.access,
+    creates: creates.mock.calls.length - start.creates,
+  };
+
+  expect(objectCost).toEqual({ access: 2, creates: 1 });
+
+  const spawned = await owner().createChildForSessionObject({
+    spawnKey: crypto.randomUUID(),
+    parentPublicId: publicId,
+    model: MODEL,
+    thinkingLevel: "medium",
+    prompt: "File a worker issue",
+    requestId: crypto.randomUUID(),
+    workspace: { checkout: { kind: "none" }, keepsAskOwner: false, start: {}, title: "Worker" },
+    mode: "code",
+    depth: 0,
+  });
+
+  if (!("publicId" in spawned)) throw new Error("the run spawned no worker");
+
+  const workerConversation = await adoptedConversation(sessionObjectNameOf(spawned.publicId));
+
+  const workerWrite = await runInDurableObject(object(spawned.publicId), (agent) =>
+    agent["runIssuesTool"](
+      { action: "create", title: "From object worker", requestId: crypto.randomUUID() },
+      workerConversation,
+    ),
+  );
+
+  expect(workerWrite).toMatchObject({
+    project: "GEN",
+    issue: expect.objectContaining({ title: "From object worker" }),
+  });
+
+  expect((await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+    expect.arrayContaining(["From object run", "From object worker"]),
+  );
+
+  // The same two tracker calls, from a run `owner` hosts with the switch off, cost the same.
+  await switchOff();
+
+  const hostedAutomation = await create({ name: "Hosted tracker run", prompt: "File it" });
+  const hosted = await runByHand(hostedAutomation.id);
+  const hostedSession = hosted.body.sessionId;
+
+  if (hostedSession === undefined) throw new Error("the hosted run answered no session");
+
+  const hostedId = Number(hostedSession);
+
+  if (!Number.isSafeInteger(hostedId) || hostedId <= 0)
+    throw new Error(`the hosted run answered no conversation: ${hostedSession}`);
+
+  // SAFETY: a hosted run's session id is a positive safe-integer Pi conversation id.
+  const hostedConversation = hostedId as ConversationId;
+  access.mockClear();
+  creates.mockClear();
+
+  const hostedRead = await runInDurableObject(owner(), (agent) =>
+    agent["runIssuesTool"]({ action: "projects" }, hostedConversation),
+  );
+
+  expect(hostedRead).toMatchObject({
+    projects: expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
+  });
+
+  const hostedWrite = await runInDurableObject(owner(), (agent) =>
+    agent["runIssuesTool"](
+      { action: "create", title: "From hosted run", requestId: crypto.randomUUID() },
+      hostedConversation,
+    ),
+  );
+
+  expect(hostedWrite).toMatchObject({
+    project: "GEN",
+    issue: expect.objectContaining({ title: "From hosted run" }),
+  });
+
+  expect({ access: access.mock.calls.length, creates: creates.mock.calls.length }).toEqual(
+    objectCost,
+  );
+}, 90_000);
