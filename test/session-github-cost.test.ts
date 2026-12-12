@@ -1849,6 +1849,96 @@ it.each([false, true])(
   30_000,
 );
 
+it.each([false, true])(
+  "keeps one write for a coalesced stopped row and outcome when the ack is lost (evicted: %s)",
+  async (evicted) => {
+    const automation = await createReviewAutomation();
+    const prompt = vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
+
+    reviewMock([]);
+
+    const id = await deliverReview();
+    const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+
+    await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
+    await expect
+      .poll(() => ownerFacts(id))
+      .toMatchObject({ running: false, row: { archived: false } });
+
+    const spies = await instrumentAll(reviewKey);
+    const send = Agent.prototype.sessionFacts;
+    const pushes: SessionFacts[] = [];
+
+    vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (
+      this: Agent,
+      facts,
+    ) {
+      const answer = await send.call(this, facts);
+
+      if (facts.publicId === id) {
+        pushes.push(facts);
+
+        if (pushes.length === 1) throw new Error("Lost coalesced facts acknowledgement");
+      }
+
+      return answer;
+    });
+
+    await runInDurableObject(stub, (agent) => {
+      agent["factsSending"] = true;
+    });
+    expect(await stub.archiveSession(id, true)).toEqual({ archived: true });
+    prompt.mockResolvedValue({ skip: "stale" });
+    await stub.nudgeReview();
+    await expect
+      .poll(() => runInDurableObject(stub, (agent) => agent["reviewOutcome"]))
+      .toEqual({ status: "succeeded" });
+    await runInDurableObject(stub, async (agent) => {
+      agent["factsSending"] = false;
+      await agent["flushRemoteFacts"]();
+    });
+    expect(pushes).toMatchObject([
+      { running: false, row: { archived: true }, reviewOutcome: { status: "succeeded" } },
+    ]);
+    expect(await ownerFacts(id)).toMatchObject({
+      running: false,
+      row: { archived: true },
+      reviewOutcome: { status: "succeeded" },
+    });
+
+    if (evicted) {
+      await expect(
+        runInDurableObject(stub, (_, state) => state.abort("Evict the coalesced producer")),
+      ).rejects.toThrow();
+    }
+
+    const restarted = env.AGENT.getByName(sessionObjectNameOf(id));
+
+    await runInDurableObject(restarted, async (agent) => {
+      if (!evicted) agent["factsRetryAt"] = Date.now() - 1;
+
+      agent["reviewFactsRetryAt"] = Date.now() - 1;
+      await agent.alarm();
+      await agent["flushRemoteFacts"]();
+      await agent["flushRemoteFacts"]();
+    });
+    expect(pushes.filter((push) => push.reviewOutcome !== undefined)).toHaveLength(2);
+    expect(new Set(pushes.map((push) => push.seq))).toEqual(new Set([pushes[0]?.seq]));
+    expect(measureAll(spies).owner.put.filter((key) => key === remoteFactsKey(id))).toEqual([
+      remoteFactsKey(id),
+    ]);
+    expect(await ownerFacts(id)).toMatchObject({
+      running: false,
+      row: { archived: true },
+      reviewOutcome: { status: "succeeded" },
+    });
+    expect((await owner().automationRead(automation))?.runs).toMatchObject([
+      { status: "succeeded", sessionId: id },
+    ]);
+  },
+  30_000,
+);
+
 it("accepts the webhook before creation and writes the run only after setup", async () => {
   const automation = await createReviewAutomation();
   const begin = vi.spyOn(Agent.prototype, "begin").mockResolvedValueOnce({ error: "not ready" });

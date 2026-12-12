@@ -11132,8 +11132,7 @@ export class Agent extends DurableObject<Env> {
     } catch {
       retry = ordinary;
 
-      if (ordinary) this.factsPending = true;
-      else if (!this.reviewOutcomeDeferred)
+      if (!ordinary && !this.reviewOutcomeDeferred)
         this.reviewFactsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
 
       // A rejected send is one attempt too: an unreachable `owner` must not hold the row for ever.
@@ -11145,6 +11144,8 @@ export class Agent extends DurableObject<Env> {
           this.factsWakeAttempts = 0;
         }
       }
+
+      if (ordinary && this.factsWakePending === undefined) this.factsPending = true;
     } finally {
       this.factsSending = false;
 
