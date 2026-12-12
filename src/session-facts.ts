@@ -551,7 +551,7 @@ export class RemoteFacts {
   async save(
     facts: SessionFacts,
     first?: { publicId: PublicSessionId; record: SessionDirRecord },
-  ): Promise<{ stored: boolean; counted: boolean; reviewOutcome?: boolean }> {
+  ): Promise<{ stored: boolean; counted: boolean; reviewOutcome?: true }> {
     const stored =
       this.facts.get(facts.publicId) ??
       (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
@@ -590,7 +590,7 @@ export class RemoteFacts {
     return {
       stored: true,
       counted: !sameCounts(counted, this.counted),
-      reviewOutcome: reviewOutcome !== undefined,
+      ...(reviewOutcome !== undefined && { reviewOutcome: true as const }),
     };
   }
 

@@ -500,14 +500,19 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
                 const review = event;
 
                 const readOrder = attempt("github.after", async () => {
-                  let relation: Pick<GitHubThreadRecord, "after" | "previous"> | undefined;
+                  let relation:
+                    | (Pick<GitHubThreadRecord, "after" | "previous"> & { superseded: boolean })
+                    | undefined;
 
                   await runtime.commit(async (tx) => {
                     const thread = (await tx.doc(GitHubThreads)).threads[reviewThreadKey(review)];
+                    const current = thread?.events[deliveryKey(review)];
 
-                    if (thread !== undefined) {
-                      relation = { after: thread.after, previous: thread.previous };
-                    }
+                    relation = {
+                      after: thread?.after,
+                      previous: thread?.previous,
+                      superseded: current !== undefined && current !== task.id,
+                    };
 
                     return undefined;
                   }, context);
@@ -517,19 +522,28 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                 let relation = yield* readOrder;
 
-                while (relation?.after !== undefined) {
-                  const task = relation.after;
+                while (!relation?.superseded && relation?.after !== undefined) {
+                  const predecessor = relation.after;
 
-                  const settled = yield* attempt("github.after.wait", () =>
-                    runtime.waitForTask(task, context),
+                  yield* attempt("github.after.wait", () =>
+                    runtime.waitForTask(predecessor, context),
                   );
-
-                  if (settled.state.outcome.status !== "aborted") break;
 
                   relation = yield* readOrder;
 
-                  if (relation?.after === task) break;
+                  if (relation?.after === predecessor) break;
                 }
+
+                if (relation?.superseded)
+                  return yield* attempt("github.superseded", () =>
+                    runtime.commit(
+                      () => ({
+                        status: "terminal",
+                        outcome: { status: "completed", result: null },
+                      }),
+                      context,
+                    ),
+                  );
 
                 const previous = relation?.previous;
 

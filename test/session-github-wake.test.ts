@@ -857,15 +857,28 @@ it("a long join logs github_review_join_slow once, across two slow wakes", async
   expect(lines[0]).toContain("300000");
 }, 600_000);
 
-it.each([false, true])(
-  "an inbox predecessor wakes an owner review without letting the next head overtake it (already queued: %s)",
-  async (queued) => {
+it.each([
+  { queued: false, loseAbort: false },
+  { queued: true, loseAbort: false },
+  { queued: true, loseAbort: true },
+])(
+  "an inbox predecessor wakes an owner review without letting the next head overtake it (already queued: $queued, lost abort: $loseAbort)",
+  async ({ queued, loseAbort }) => {
     const { posted, prompts, state } = fixture();
 
     const shaC = "c".repeat(40);
     const first = review(shaA);
     const second = review(shaB);
     const third = review(shaC);
+
+    let clockOffset = 0;
+
+    if (loseAbort) {
+      const now = Date.now;
+
+      vi.spyOn(Date, "now").mockImplementation(() => now() + clockOffset);
+      await abortAllDurableObjects();
+    }
 
     await switchGitHub(true);
 
@@ -928,27 +941,92 @@ it.each([false, true])(
         .toBe("running");
     };
 
+    const awaited: TaskId[] = [];
+
+    if (loseAbort)
+      await runInDurableObject(owner(), (agent) => {
+        const phases = agent["githubTask"].definition.phases;
+        const original = phases.deliver;
+
+        vi.spyOn(phases, "deliver").mockImplementation((task, runtime, context) => {
+          if (deliveryKey(task.input) !== deliveryKey(third))
+            return original(task, runtime, context);
+
+          return original(
+            task,
+            {
+              ...runtime,
+              waitForTask: (id, context) => {
+                awaited.push(id);
+
+                return runtime.waitForTask(id, context);
+              },
+            },
+            context,
+          );
+        });
+      });
+
     if (queued) {
       await admitThird();
       expect((await threadOf(third))?.after).toBe(waitingTask);
+
+      if (loseAbort) await expect.poll(() => awaited).toEqual([waitingTask]);
     }
+
+    const abort = loseAbort
+      ? await runInDurableObject(owner(), (agent) =>
+          vi
+            .spyOn(agent["harness"], "abortTask")
+            .mockRejectedValueOnce(new Error("Abort commit lost")),
+        )
+      : undefined;
 
     state.hold = shaB;
 
     await expect
       .poll(() => prompts.some((prompt) => prompt.includes(shaB)), { timeout: 20_000 })
       .toBe(true);
+
+    if (abort !== undefined) {
+      await expect.poll(() => abort.mock.calls[0]?.[0]).toBe(waitingTask);
+      expect(await taskStateIn(owner(), waitingTask)).toEqual(sleeping);
+
+      if (sleeping?.status !== "sleeping") throw new Error("Review backstop was not armed");
+
+      clockOffset = sleeping.until - Date.now() + 1;
+
+      try {
+        await runInDurableObject(owner(), (agent) => agent.alarm());
+        await expect
+          .poll(async () => (await taskStateIn(owner(), waitingTask))?.status, { timeout: 5_000 })
+          .not.toBe("sleeping");
+      } finally {
+        clockOffset = 0;
+      }
+    }
+
     await expect
-      .poll(() => taskStateIn(owner(), waitingTask), { timeout: 20_000 })
-      .toMatchObject({ status: "terminal", outcome: { status: "aborted" } });
+      .poll(() => taskStateIn(owner(), waitingTask), { timeout: loseAbort ? 5_000 : 20_000 })
+      .toMatchObject({
+        status: "terminal",
+        outcome: { status: loseAbort ? "completed" : "aborted" },
+      });
 
     if (!queued) await admitThird();
 
-    const predecessor = (await threadOf(third))?.after;
+    const next = await threadOf(third);
+    const predecessor = next?.after;
+    const nextTask = next?.events[deliveryKey(third)];
 
     expect(predecessor).toBeDefined();
     expect(predecessor).not.toBe(waitingTask);
     expect(predecessor).toBe((await threadOf(second))?.events[deliveryKey(second)]);
+
+    if (loseAbort) await expect.poll(() => awaited).toEqual([waitingTask, predecessor]);
+
+    expect((await taskStateIn(owner(), predecessor))?.status).toBe("running");
+    expect((await taskStateIn(owner(), nextTask))?.status).toBe("running");
     expect(posted).toEqual([]);
     expect(prompts).toHaveLength(2);
 
