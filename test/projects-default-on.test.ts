@@ -138,7 +138,7 @@ it("keeps an explicit off through an upgrade, a restart and reads, and never cre
     projects: count(sql, "project"),
   }));
 
-  expect(rows).toEqual({ enabled: "false", version: "4", projects: 0 });
+  expect(rows).toEqual({ enabled: "false", version: "5", projects: 0 });
 });
 
 it("reads an older deployment with no stored choice as on, then bootstraps GEN", async () => {

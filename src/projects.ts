@@ -59,12 +59,14 @@ import { parsePublicId } from "./session-id";
  * `project.object_name` and `project.code_revision` columns and its `code_alias` table; version 3
  * adds the directory's four nullable status-count columns (`counts_needs_you`,
  * `counts_in_review`, `counts_done`, `counts_at`); version 4 adds the issue's nullable
- * `issue.session_id` link. `init` applies them to an object created by an earlier version in the
- * same transaction that creates any missing table, so such an object is upgraded in place the first
- * time this code touches it. Every answer is plain JSON-safe data and later fields are added as
- * optional ones, so objects and Workers running different versions during a deploy still understand
- * each other: an older Worker reading a newer object records the newer version (its `describe`
- * answer says 4) and keeps using the tables and columns it knows.
+ * `issue.session_id` link; version 5 adds the project object's `owner_reply` outbox (one row per
+ * owner-authored issue comment, drained by `owner` to wake the project's session). `init` applies
+ * them to an object created by an earlier version in the same transaction that creates any missing
+ * table, so such an object is upgraded in place the first time this code touches it. Every answer is
+ * plain JSON-safe data and later fields are added as optional ones, so objects and Workers running
+ * different versions during a deploy still understand each other: an older Worker reading a newer
+ * object records the newer version (its `describe` answer says 5) and keeps using the tables and
+ * columns it knows.
  */
 
 /**
@@ -94,14 +96,14 @@ const GENERAL_CODE = "GEN";
 
 const GENERAL_TITLE = "General";
 
-/**
- * The schema this code creates. Version 2 added the directory's `project.object_name` and
+/** The schema this code creates. Version 2 added the directory's `project.object_name` and
  * `project.code_revision` columns and its `code_alias` table; version 3 adds the directory's
  * nullable status counts and the instant they were read; version 4 adds the issue's nullable
- * `session_id` link. Older objects are upgraded in place (see `init`), and nothing an earlier
- * Worker wrote is renamed, repurposed or dropped.
+ * `session_id` link; version 5 adds the project object's `owner_reply` outbox. Older objects are
+ * upgraded in place (see `init`), and nothing an earlier Worker wrote is renamed, repurposed or
+ * dropped.
  */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 const VERSION_KEY = "schema_version";
 
@@ -149,6 +151,7 @@ const LINK_PULL = "link-pull";
 const UNLINK_PULL = "unlink-pull";
 const LINK_SESSION = "link-session";
 const SET_CODE = "set-code";
+const RETRY_OWNER_REPLY = "retry-owner-reply";
 
 const TITLE_MAX = 200;
 const PROJECT_DESCRIPTION_MAX = 4_000;
@@ -177,6 +180,49 @@ const EVENT_CODES_MAX = 8;
 
 /** The most pull requests one issue may link; the next distinct link is refused. */
 const PULL_LINKS_MAX = 20;
+
+/**
+ * The owner-reply outbox (`owner_reply`), one row per owner-authored issue comment written through
+ * the tracker's HTTP routes (never the `issues` tool). Its whole purpose is a wake that is exactly
+ * once per comment: the row is the tracker's own record that a delivery is genuinely pending, so a
+ * forged `Agent.trackerReply` cannot turn an older comment into a new prompt.
+ *
+ * State machine: `pending` (due at `next_at`) → `claimed` (a delivery attempt is running; the
+ * attempt number in `attempts` is its token) → `delivered` (done), `failed` (terminal and visible:
+ * `reason` is `unassigned`, `missing` or `gave-up`), or back to `pending` with a later `next_at`
+ * after a transient failure. A claim that is not settled within {@link OWNER_REPLY_LEASE} may be
+ * claimed again (same request id, so the prompt path dedupes it), which is how a crash after the
+ * claim still delivers.
+ */
+const OWNER_REPLY_PENDING = "pending";
+const OWNER_REPLY_CLAIMED = "claimed";
+const OWNER_REPLY_DELIVERED = "delivered";
+const OWNER_REPLY_FAILED = "failed";
+
+/** Why a reply will never be delivered: no session assigned, the session is gone, or it gave up. */
+const OWNER_REPLY_UNASSIGNED = "unassigned";
+const OWNER_REPLY_MISSING = "missing";
+const OWNER_REPLY_GAVE_UP = "gave-up";
+
+/** How long one delivery attempt may hold a claim before an alarm may retry it. */
+const OWNER_REPLY_LEASE = 30_000;
+
+/** A transient failure gives up this long after the row was (re)armed: 24 h, as the screens say. */
+const OWNER_REPLY_GIVE_UP = 24 * 60 * 60 * 1000;
+
+/** The backoff ladder after transient failures, then hourly: 1 s, 5 s, 30 s, 2 m, 10 m, 30 m. */
+const OWNER_REPLY_BACKOFF: readonly number[] = [1_000, 5_000, 30_000, 120_000, 600_000, 1_800_000];
+const OWNER_REPLY_BACKOFF_MAX = 3_600_000;
+
+/** How many due rows one alarm drains before it re-arms itself for the rest. */
+const OWNER_REPLY_PER_ALARM = 10;
+
+/** Terminal rows are kept this long: delivered 7 days, failed 30 days (visible and re-armable). */
+const OWNER_REPLY_DELIVERED_KEPT = 7 * 24 * 60 * 60 * 1000;
+const OWNER_REPLY_FAILED_KEPT = 30 * 24 * 60 * 60 * 1000;
+
+/** The most terminal rows one write prunes, so a write's cost stays bounded. */
+const OWNER_REPLY_PRUNE_MAX = 100;
 
 /** A status count is bounded so a decoded cached answer cannot hold nonsense. */
 const COUNT_MAX = 1_000_000_000;
@@ -211,6 +257,15 @@ export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived."
  * would make GEN resolve as that session's owned project and take it away from everyone else.
  */
 export const GENERAL_OWNER_REFUSAL = "The general project cannot have an owner.";
+
+/**
+ * The author every HUMAN tracker write is attributed to: the signed-in owner of the web app, as the
+ * tracker routes spell it. It is the ONE stored field that tells a person's comment from an agent's:
+ * a session's `issues` tool writes its own public id here, so a comment whose `author` is this
+ * constant was written by the person, and one written by any session is never woken by
+ * `Agent.trackerReply`.
+ */
+export const TRACKER_OWNER = "owner";
 
 /** Whether a project row is the general project, including one renamed to another code. */
 function isGeneralProject(row: ProjectRow) {
@@ -553,6 +608,41 @@ const AddComment = Schema.Struct({
   requestId: RequestId,
 });
 
+/**
+ * Which pending owner reply `Agent.trackerReply` means: the project OBJECT's name (its identity,
+ * never a code), the issue number and the comment id. Identifiers only: the recipient and the text
+ * are read from the tracker's own records by `owner`, never supplied by the caller.
+ */
+const OwnerReplyRef = Schema.Struct({
+  issue: IssueNumber,
+  comment: CommentId,
+});
+
+/** One project object's name, as a project object is addressed. */
+const ProjectObject = Schema.String.check(
+  Schema.isMaxLength(200),
+  Schema.makeFilter((value: string) => PROJECT_NAME.test(value), {
+    message: "Expected `project-<CODE>` with a code of 3 to 6 letters A-Z",
+  }),
+);
+
+const ProjectOwner = Schema.Struct({ project: ProjectObject });
+
+/** One delivery attempt's result, reported back to the project object that owns the row. */
+const SettleOwnerReply = Schema.Struct({
+  comment: CommentId,
+  /** The claim token `ownerReplyClaim` answered: only the current attempt may settle the row. */
+  attempt: Schema.Int.check(Schema.isGreaterThan(0)),
+  outcome: Schema.Literals(["delivered", "none", "gone", "transient"]),
+});
+
+/** Re-arm a failed owner reply: the owner's Retry action, on one comment of one issue. */
+const RetryOwnerReply = Schema.Struct({
+  issue: IssueNumber,
+  comment: CommentId,
+  requestId: RequestId,
+});
+
 /** A body as it arrived, before any schema has had a say in it: fields a caller may omit. */
 interface SentBody {
   readonly [field: string]: FieldValue;
@@ -648,7 +738,18 @@ const StoredComment = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+  /**
+   * Additive, read-only: absent unless the tracker tried to wake a session for this comment and
+   * could not. One word, the same one the outbox row's `reason` holds, so the web app renders the
+   * state without a second call: `unassigned` (no session on the project), `missing` (the assigned
+   * session does not exist) or `gave-up` (transient failures for 24 h). It is never stored on the
+   * comment; `getIssue` adds it from the `owner_reply` outbox.
+   */
+  delivery: Schema.optional(Schema.Literals(["unassigned", "missing", "gave-up"])),
 });
+
+/** How one owner comment's wake ended, as the issue's HTTP view exposes it. */
+export type OwnerReplyDelivery = "unassigned" | "missing" | "gave-up";
 
 const StoredUpdateAnswer = Schema.Struct({
   issue: StoredIssue,
@@ -822,6 +923,53 @@ export type IssueUpdateAnswer = {
 
 export type CommentAnswer = { readonly comment: CommentRecord };
 
+/**
+ * Which session the tracker directory says owns one project object, and whether it is the general
+ * project. `found: false` is a project object the directory has no row for: `owner` treats it as a
+ * transient failure, never as "unassigned", because it cannot tell an outage from a missing record.
+ */
+export type ProjectOwnerAnswer =
+  | { readonly found: false }
+  | {
+      readonly found: true;
+      /** The session assigned through `setProjectOwner`, or null when the project has none. */
+      readonly ownerSession: string | null;
+      /** Whether this project object is the general project, by its own name (a rename keeps it). */
+      readonly isGeneral: boolean;
+    };
+
+/**
+ * One owner reply `Agent.trackerReply` may deliver, or nothing. `none` is every case that must not
+ * become a prompt: no outbox row, a row that is delivered, failed or inside a live claim, a comment
+ * that is not an issue's, a comment whose stored author is not {@link TRACKER_OWNER}, or an issue
+ * number that does not name the comment's issue. The claim is a write: `claimed` moved the row to
+ * `claimed` under the attempt token the answer carries, and only that token may settle it.
+ */
+export type OwnerReplyClaimAnswer =
+  | { readonly state: "none" }
+  | {
+      readonly state: "claimed";
+      /** The claim token: `ownerReplySettle` accepts only this attempt. */
+      readonly attempt: number;
+      /** The project's current code, for the visible id in the message. */
+      readonly code: string;
+      readonly issue: {
+        readonly number: number;
+        readonly title: string;
+        readonly status: IssueStatus;
+      };
+      readonly comment: CommentRecord;
+    };
+
+/** Whether a settle call matched the row's current claim (a stale attempt changes nothing). */
+export type OwnerReplySettleAnswer = { readonly applied: boolean };
+
+/** The owner's Retry action re-armed one failed row: it is pending again and an alarm is set. */
+export type OwnerReplyRetryAnswer = {
+  readonly commentId: number;
+  readonly delivery: "pending";
+};
+
 export type EpicAnswer = { readonly epic: EpicRecord };
 
 export type EpicUpdateAnswer = {
@@ -866,7 +1014,8 @@ type StoredResponse =
   | CodeAnswer
   | EpicAnswer
   | EpicUpdateAnswer
-  | LinkedPullsAnswer;
+  | LinkedPullsAnswer
+  | OwnerReplyRetryAnswer;
 
 type Role = { readonly kind: "directory" } | { readonly kind: "project"; readonly code: string };
 
@@ -1352,6 +1501,144 @@ function insertComment(
   return { id: row.id, itemKind, itemNumber, body, author, authorTitle, createdAt: at };
 }
 
+/** One row of the project object's `owner_reply` outbox, as SQLite returns it. */
+type OwnerReplyRow = {
+  comment_id: number;
+  at: number;
+  attempts: number;
+  next_at: number;
+  state: "pending" | "claimed" | "delivered" | "failed";
+  reason: string | null;
+  claimed_at: number | null;
+  settled_at: number | null;
+};
+
+const OWNER_REPLY_COLUMNS =
+  "comment_id, at, attempts, next_at, state, reason, claimed_at, settled_at";
+
+/**
+ * Record that `commentId` is a wake the project owes its session. Called ONLY inside the transaction
+ * that wrote an owner-authored issue comment through `ownerReply`/`ownerUpdateIssue`; the tool's own
+ * `addComment`/`updateIssue` never calls this, so a comment an agent writes has no row at all.
+ */
+function insertOwnerReply(sql: SqlStorage, commentId: number, at: number): void {
+  sql.exec(
+    `INSERT OR IGNORE INTO owner_reply (comment_id, at, attempts, next_at, state)
+     VALUES (?, ?, 0, ?, ?)`,
+    commentId,
+    at,
+    at,
+    OWNER_REPLY_PENDING,
+  );
+}
+
+/** How long after a transient failure the next attempt is due, from the claim count so far. */
+function ownerReplyBackoff(attempts: number): number {
+  return OWNER_REPLY_BACKOFF[attempts - 1] ?? OWNER_REPLY_BACKOFF_MAX;
+}
+
+/** One struck claim's continuation: due now (pending) or after the backoff ladder. */
+function ownerReplyFailureTime(at: number, at0: number, attempts: number): number {
+  return Math.min(at + ownerReplyBackoff(attempts), at0 + OWNER_REPLY_GIVE_UP);
+}
+
+/** The delivery state of the comments one page of a thread holds, keyed by comment id. */
+function ownerReplyDeliveries(
+  sql: SqlStorage,
+  ids: readonly number[],
+): ReadonlyMap<number, OwnerReplyDelivery> {
+  const deliveries = new Map<number, OwnerReplyDelivery>();
+
+  if (ids.length === 0) return deliveries;
+
+  for (const row of sql
+    .exec<{ comment_id: number; reason: string | null }>(
+      `SELECT comment_id, reason FROM owner_reply
+       WHERE state = ? AND comment_id IN (${ids.map(() => "?").join(", ")})`,
+      OWNER_REPLY_FAILED,
+      ...ids,
+    )
+    .toArray()) {
+    if (
+      row.reason === OWNER_REPLY_UNASSIGNED ||
+      row.reason === OWNER_REPLY_MISSING ||
+      row.reason === OWNER_REPLY_GAVE_UP
+    )
+      deliveries.set(row.comment_id, row.reason);
+  }
+
+  return deliveries;
+}
+
+/** One outbox row joined to the comment it belongs to: what a claim and the alarm read. */
+type OwnerReplyWithComment = OwnerReplyRow & {
+  author: string;
+  author_title: string | null;
+  item_kind: "issue" | "epic";
+  item_number: number;
+  body: string;
+  created_at: number;
+};
+
+/** The outbox row for one comment with the comment's stored fields, or undefined. */
+function ownerReplyRow(sql: SqlStorage, commentId: number): OwnerReplyWithComment | undefined {
+  return sql
+    .exec<OwnerReplyWithComment>(
+      `SELECT ${OWNER_REPLY_COLUMNS}, c.author, c.author_title, c.item_kind, c.item_number,
+              c.body, c.created_at
+       FROM owner_reply r JOIN comment c ON c.id = r.comment_id
+       WHERE r.comment_id = ?`,
+      commentId,
+    )
+    .toArray()[0];
+}
+
+/** The alarm's due row: the outbox row plus the issue number its comment belongs to. */
+type OwnerReplyDueRow = OwnerReplyRow & { item_number: number };
+
+/** One word in `reason`: why this reply will never be delivered (S4's visible states). */
+const ONLY_FAILED_RETRY = "Only a reply whose delivery gave up can be retried";
+
+/** Terminal: this row will not be retried until the owner re-arms it. */
+function failOwnerReply(sql: SqlStorage, commentId: number, reason: string, at: number): void {
+  sql.exec(
+    `UPDATE owner_reply SET state = ?, reason = ?, claimed_at = NULL, settled_at = ?
+     WHERE comment_id = ?`,
+    OWNER_REPLY_FAILED,
+    reason,
+    at,
+    commentId,
+  );
+}
+
+/**
+ * Drop terminal rows past their retention: delivered after 7 days, failed after 30. A forged or
+ * very late `trackerReply` for a pruned comment finds no row and therefore delivers nothing, so
+ * pruning only bounds the table; it never re-opens a wake. At most {@link OWNER_REPLY_PRUNE_MAX}
+ * rows go per call, so one write's work is bounded.
+ */
+function pruneOwnerReplies(sql: SqlStorage, at: number): void {
+  sql.exec(
+    `DELETE FROM owner_reply WHERE comment_id IN (
+       SELECT comment_id FROM owner_reply
+       WHERE (state = ? AND settled_at IS NOT NULL AND settled_at < ?)
+          OR (state = ? AND settled_at IS NOT NULL AND settled_at < ?)
+       LIMIT ?
+     )`,
+    OWNER_REPLY_DELIVERED,
+    at - OWNER_REPLY_DELIVERED_KEPT,
+    OWNER_REPLY_FAILED,
+    at - OWNER_REPLY_FAILED_KEPT,
+    OWNER_REPLY_PRUNE_MAX,
+  );
+}
+
+/** A Retry answer as it was recorded, read back permissively like every stored answer. */
+const StoredRetryAnswer = Schema.Struct({
+  commentId: Schema.Finite,
+  delivery: Schema.Literals(["pending"]),
+});
+
 /** A page size a caller asked for, clamped to what one page may hold. */
 function pageLimit(limit: number | undefined): number {
   return Math.min(limit ?? DEFAULT_LIMIT, LIMIT_MAX);
@@ -1500,6 +1787,23 @@ export class Projects extends DurableObject<Env> {
       checked_at INTEGER,
       PRIMARY KEY(issue_number, repository, number)
     )`);
+
+    // Version 5: the owner-reply outbox. One row per owner-authored issue comment, never one per
+    // attempt: `attempts` is a counter, so the table's growth is bounded by the comments the person
+    // wrote, and terminal rows are pruned by age (see OWNER_REPLY_*). A row exists only while a wake
+    // is genuinely pending, claimed, delivered or failed; nothing an agent writes creates one.
+    sql.exec(`CREATE TABLE IF NOT EXISTS owner_reply (
+      comment_id INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','claimed','delivered','failed')),
+      reason TEXT,
+      claimed_at INTEGER,
+      settled_at INTEGER
+    )`);
+
+    sql.exec(`CREATE INDEX IF NOT EXISTS owner_reply_due ON owner_reply (state, next_at)`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS request (
       request_key TEXT PRIMARY KEY,
@@ -2864,6 +3168,17 @@ export class Projects extends DurableObject<Env> {
 
     const comments = rows.slice(0, limit).map(commentRecord);
 
+    const deliveries = ownerReplyDeliveries(
+      project.sql,
+      comments.map((comment) => comment.id),
+    );
+
+    const thread = comments.map((comment) => {
+      const delivery = deliveries.get(comment.id);
+
+      return delivery === undefined ? comment : { ...comment, delivery };
+    });
+
     const pulls = project.sql
       .exec<PullRow>(
         `SELECT repository, number, url, state, title, checked_at FROM issue_pull
@@ -2875,7 +3190,7 @@ export class Projects extends DurableObject<Env> {
 
     return {
       issue: issueRecord(row, project.code),
-      comments,
+      comments: thread,
       pulls,
       nextAfter: rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
     };
@@ -2979,8 +3294,49 @@ export class Projects extends DurableObject<Env> {
     if (Option.isNone(decoded))
       throw new Error(`${UPDATE_ISSUE_RULE} (failed: ${failedFields(UpdateIssue.fields, value)})`);
 
-    const input = decoded.value;
+    const result = this.issueWrite(project, decoded.value, at, false);
 
+    await this.pushProjectCounts(project.code, result.counts, at);
+
+    return result.answer;
+  }
+
+  /**
+   * The person's issue update, from the tracker's HTTP route: `updateIssue`'s write exactly, plus
+   * an `owner_reply` outbox row in the SAME transaction when this call wrote a comment and its
+   * stored author is {@link TRACKER_OWNER}. A PATCH that only moves the status or the fields writes
+   * no comment and so no row; a PATCH that carries a comment — with or without a status change —
+   * wakes the project's session once, exactly as `ownerReply` does for a plain comment.
+   *
+   * Arming and replay are `ownerReply`'s: one alarm set before the commit, one after, and a retried
+   * request id replays its stored answer with no second row.
+   */
+  async ownerUpdateIssue(now: number, value: typeof UpdateIssue.Type): Promise<IssueUpdateAnswer> {
+    const project = this.project("ownerUpdateIssue");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(UpdateIssue)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${UPDATE_ISSUE_RULE} (failed: ${failedFields(UpdateIssue.fields, value)})`);
+
+    await this.armOwnerReplyAt(at);
+
+    const result = this.issueWrite(project, decoded.value, at, true);
+
+    await this.armOwnerReplies();
+
+    await this.pushProjectCounts(project.code, result.counts, at);
+
+    return result.answer;
+  }
+
+  /** The one issue transaction both public update methods share. */
+  private issueWrite(
+    project: { code: string; sql: SqlStorage },
+    input: typeof UpdateIssue.Type,
+    at: number,
+    wake: boolean,
+  ): { answer: IssueUpdateAnswer; counts: ProjectStatusCounts } {
     const result = this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, UPDATE_ISSUE);
 
@@ -3074,14 +3430,20 @@ export class Projects extends DurableObject<Env> {
 
       const answer = { issue, comment };
 
+      // The same rule `ownerReply` applies: a PERSON'S comment on an ISSUE, in the transaction that
+      // wrote it. `by` (not `author`) is an issue update's writer; a tool's update passes its own
+      // session id, never TRACKER_OWNER, and writes no row.
+      if (wake && comment !== null && input.by === TRACKER_OWNER) {
+        insertOwnerReply(project.sql, comment.id, at);
+        pruneOwnerReplies(project.sql, at);
+      }
+
       this.record(project.sql, input.requestId, UPDATE_ISSUE, answer, at);
 
       return { answer, counts: projectStatusCounts(project.sql) };
     });
 
-    await this.pushProjectCounts(project.code, result.counts, at);
-
-    return result.answer;
+    return result;
   }
 
   /**
@@ -3141,6 +3503,9 @@ export class Projects extends DurableObject<Env> {
    * ordered by it; a clock behind the current value leaves it where it is). The item must exist:
    * an issue number and an epic number share one sequence, so the kind a caller names decides
    * which one it meant, and a missing one is that kind's "not found".
+   *
+   * This is the `issues` tool's path (and every other caller that is not the person's HTTP route):
+   * it writes NO owner-reply row, so a comment an agent writes can never wake a session.
    */
   async addComment(now: number, value: typeof AddComment.Type): Promise<CommentAnswer> {
     const project = this.project("addComment");
@@ -3150,8 +3515,44 @@ export class Projects extends DurableObject<Env> {
     if (Option.isNone(decoded))
       throw new Error(`${ADD_COMMENT_RULE} (failed: ${failedFields(AddComment.fields, value)})`);
 
-    const input = decoded.value;
+    return this.commentWrite(project, decoded.value, at, false);
+  }
 
+  /**
+   * The person's comment, from the tracker's HTTP route: the same write as `addComment`, and in the
+   * SAME transaction one `owner_reply` outbox row for an issue's comment whose stored author is
+   * {@link TRACKER_OWNER}. Epics never wake, and a comment written by a session's `issues` tool has
+   * no row whether it arrives here or through `addComment`, so the row's existence is the tracker's
+   * own proof that a genuinely pending human reply is waiting.
+   *
+   * The alarm is armed BEFORE the transaction commits (`armOwnerReply`): a crash between the commit
+   * and any later bookkeeping still leaves one alarm set, and an alarm that finds nothing is a
+   * no-op. After the write the alarm is pointed at the earliest due row.
+   */
+  async ownerReply(now: number, value: typeof AddComment.Type): Promise<CommentAnswer> {
+    const project = this.project("ownerReply");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(AddComment)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${ADD_COMMENT_RULE} (failed: ${failedFields(AddComment.fields, value)})`);
+
+    await this.armOwnerReplyAt(at);
+
+    const answer = this.commentWrite(project, decoded.value, at, true);
+
+    await this.armOwnerReplies();
+
+    return answer;
+  }
+
+  /** The one comment transaction both public comment methods share. */
+  private commentWrite(
+    project: { code: string; sql: SqlStorage },
+    input: typeof AddComment.Type,
+    at: number,
+    wake: boolean,
+  ): CommentAnswer {
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, ADD_COMMENT);
 
@@ -3188,6 +3589,13 @@ export class Projects extends DurableObject<Env> {
           at,
           input.itemNumber,
         );
+
+      // The wake is for a person's ISSUE comment only. The author is the stored field S1 turns on:
+      // a forged call to this method naming an agent's id writes the comment and no row.
+      if (wake && input.itemKind === "issue" && input.author === TRACKER_OWNER) {
+        insertOwnerReply(project.sql, comment.id, at);
+        pruneOwnerReplies(project.sql, at);
+      }
 
       const answer = { comment };
 
@@ -3540,5 +3948,410 @@ export class Projects extends DurableObject<Env> {
 
       return answer;
     });
+  }
+
+  /**
+   * Which session the tracker directory has assigned to one project OBJECT, and whether it is the
+   * general project. This is the one read `Agent.trackerReply` makes before it may deliver: the
+   * recipient comes from here, never from the caller, and a project object the directory has no row
+   * for answers `found: false` (a transient failure for `owner`, never "unassigned").
+   *
+   * The lookup is by the object's name (`object_name`, recorded for good at the first rename, and
+   * `project-<code>` while a project has never been renamed), which is the object's identity. The
+   * general project is recognised the same way: its object is `project-GEN` for good, even after a
+   * rename changes the code it displays.
+   */
+  async projectOwner(value: typeof ProjectOwner.Type): Promise<ProjectOwnerAnswer> {
+    const { sql } = this.directory("projectOwner");
+    const decoded = Schema.decodeUnknownOption(ProjectOwner)(value);
+
+    if (Option.isNone(decoded)) throw new Error("Expected { project: `project-<CODE>` }");
+
+    const match = PROJECT_NAME.exec(decoded.value.project);
+    const code = match?.[1];
+
+    if (code === undefined) throw new Error("Expected { project: `project-<CODE>` }");
+
+    const row = sql
+      .exec<ProjectRow>(
+        `SELECT ${PROJECT_COLUMNS} FROM project
+         WHERE object_name = ? OR (object_name IS NULL AND code = ?)
+         LIMIT 1`,
+        decoded.value.project,
+        code,
+      )
+      .toArray()[0];
+
+    if (row === undefined) return { found: false };
+
+    return {
+      found: true,
+      ownerSession: row.owner_session,
+      isGeneral: objectNameOf(row.code, row.object_name) === projectObjectName(GENERAL_CODE),
+    };
+  }
+
+  /**
+   * Claim one genuinely pending owner reply for `Agent.trackerReply`, and answer everything the
+   * message needs — the comment itself (with its STORED author), the issue's title and status, and
+   * the project's current code — or `none`.
+   *
+   * `none` is every case that must never become a prompt, and none of them writes a byte: no outbox
+   * row for this comment id, a row already delivered or failed, a live claim on it, a comment whose
+   * stored author is not {@link TRACKER_OWNER} (so a comment an agent's `issues` tool wrote can
+   * never be delivered even if someone calls the method), a comment on an epic, a comment whose issue
+   * number is not the one the caller named, and a row whose 24 h delivery window has run out (that
+   * one is marked `failed`/`gave-up` so the person sees it).
+   *
+   * A claim is pending → claimed with `attempts + 1` as its token, after {@link OWNER_REPLY_LEASE}
+   * of which an alarm may claim it again (the request id `Agent.trackerReply` derives is stable, so
+   * the prompt path dedupes the second attempt). The lease alarm is set BEFORE this transaction
+   * commits: a crash right after the claim still leaves one armed.
+   */
+  async ownerReplyClaim(
+    now: number,
+    value: typeof OwnerReplyRef.Type,
+  ): Promise<OwnerReplyClaimAnswer> {
+    const project = this.project("ownerReplyClaim");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(OwnerReplyRef)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `Expected { issue: positive integer, comment: positive integer } (failed: ${failedFields(OwnerReplyRef.fields, value)})`,
+      );
+
+    const { issue, comment } = decoded.value;
+
+    await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
+    const answer = this.ctx.storage.transactionSync((): OwnerReplyClaimAnswer => {
+      const row = ownerReplyRow(project.sql, comment);
+
+      if (row === undefined) return { state: "none" };
+
+      // S1's stored field, checked here and not by the caller: `author` is what the comment row says,
+      // and only the tracker's human-owner constant may be delivered. `item_kind`/`item_number` are
+      // what tie the comment to the issue the caller named.
+      if (row.author !== TRACKER_OWNER || row.item_kind !== "issue" || row.item_number !== issue)
+        return { state: "none" };
+
+      if (row.state === OWNER_REPLY_DELIVERED || row.state === OWNER_REPLY_FAILED)
+        return { state: "none" };
+
+      if (
+        row.state === OWNER_REPLY_CLAIMED &&
+        row.claimed_at !== null &&
+        row.claimed_at + OWNER_REPLY_LEASE > at
+      )
+        return { state: "none" };
+
+      if (at - row.at >= OWNER_REPLY_GIVE_UP) {
+        failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
+
+        return { state: "none" };
+      }
+
+      const attempt = row.attempts + 1;
+
+      project.sql.exec(
+        `UPDATE owner_reply SET state = ?, attempts = ?, claimed_at = ?, settled_at = NULL
+         WHERE comment_id = ?`,
+        OWNER_REPLY_CLAIMED,
+        attempt,
+        at,
+        comment,
+      );
+
+      const issueRowNow = issueRow(project.sql, issue);
+
+      if (issueRowNow === undefined) {
+        failOwnerReply(project.sql, comment, OWNER_REPLY_MISSING, at);
+
+        return { state: "none" };
+      }
+
+      return {
+        state: "claimed",
+        attempt,
+        code: project.code,
+        issue: {
+          number: issue,
+          title: issueRowNow.title,
+          status: issueRowNow.status,
+        },
+        comment: {
+          id: row.comment_id,
+          itemKind: "issue",
+          itemNumber: row.item_number,
+          body: row.body,
+          author: row.author,
+          authorTitle: row.author_title,
+          createdAt: row.created_at,
+        },
+      };
+    });
+
+    await this.armOwnerReplies();
+
+    return answer;
+  }
+
+  /**
+   * Mark the delivery attempt `attempt` of one owner reply finished. Only the CURRENT claim may
+   * settle a row: a stale or forged attempt (the token never came from this row's latest claim)
+   * changes nothing and answers `applied: false`. `delivered` and the two terminal failures are
+   * final; `transient` returns the row to `pending` at the backoff ladder's next instant, or fails
+   * it `gave-up` once the row's 24 h window is spent. The failure time is capped at the window's
+   * end, so an alarm always fires at the deadline that makes the give-up visible.
+   */
+  async ownerReplySettle(
+    now: number,
+    value: typeof SettleOwnerReply.Type,
+  ): Promise<OwnerReplySettleAnswer> {
+    const project = this.project("ownerReplySettle");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(SettleOwnerReply)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `Expected { comment: positive integer, attempt: positive integer, outcome: \`delivered\` | \`none\` | \`gone\` | \`transient\` } (failed: ${failedFields(SettleOwnerReply.fields, value)})`,
+      );
+
+    const { comment, attempt, outcome } = decoded.value;
+
+    await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
+    const applied = this.ctx.storage.transactionSync((): boolean => {
+      const row = ownerReplyRow(project.sql, comment);
+
+      if (row === undefined || row.state !== OWNER_REPLY_CLAIMED || row.attempts !== attempt)
+        return false;
+
+      if (outcome === "delivered") {
+        project.sql.exec(
+          `UPDATE owner_reply SET state = ?, reason = NULL, claimed_at = NULL, settled_at = ?
+           WHERE comment_id = ?`,
+          OWNER_REPLY_DELIVERED,
+          at,
+          comment,
+        );
+
+        return true;
+      }
+
+      if (outcome === "none" || outcome === "gone") {
+        failOwnerReply(
+          project.sql,
+          comment,
+          outcome === "none" ? OWNER_REPLY_UNASSIGNED : OWNER_REPLY_MISSING,
+          at,
+        );
+
+        return true;
+      }
+
+      if (at - row.at >= OWNER_REPLY_GIVE_UP)
+        failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
+      else
+        project.sql.exec(
+          `UPDATE owner_reply SET state = ?, claimed_at = NULL, next_at = ?, settled_at = NULL
+           WHERE comment_id = ?`,
+          OWNER_REPLY_PENDING,
+          ownerReplyFailureTime(at, row.at, row.attempts),
+          comment,
+        );
+
+      return true;
+    });
+
+    await this.armOwnerReplies();
+
+    return { applied };
+  }
+
+  /**
+   * Re-arm a reply whose delivery gave up: the owner's Retry action. Only a `failed` row can be
+   * re-armed (a delivered or in-flight one answers the route's 409), and re-arming starts a NEW 24 h
+   * window at `at` so a reply that failed once is not immediately given up again. The answer and the
+   * request id are one transaction, so a retried POST replays the first answer; a second retry after
+   * the reply was delivered again replays "pending" rather than turning into a 409.
+   */
+  async ownerReplyRetry(
+    now: number,
+    value: typeof RetryOwnerReply.Type,
+  ): Promise<OwnerReplyRetryAnswer> {
+    const project = this.project("ownerReplyRetry");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(RetryOwnerReply)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `Expected { issue: positive integer, comment: positive integer, requestId: UUID } (failed: ${failedFields(RetryOwnerReply.fields, value)})`,
+      );
+
+    const { issue, comment, requestId } = decoded.value;
+
+    await this.armOwnerReplyAt(at);
+
+    const answer = this.ctx.storage.transactionSync((): OwnerReplyRetryAnswer => {
+      const prior = this.priorAnswer(project.sql, requestId, RETRY_OWNER_REPLY);
+
+      if (prior !== undefined) return replay(StoredRetryAnswer, prior, requestId);
+
+      const row = ownerReplyRow(project.sql, comment);
+
+      if (row === undefined || row.item_kind !== "issue" || row.item_number !== issue)
+        throw new Error(`Reply \`${comment}\` was not found`);
+
+      if (row.state !== OWNER_REPLY_FAILED) throw new Error(ONLY_FAILED_RETRY);
+
+      project.sql.exec(
+        `UPDATE owner_reply
+         SET state = ?, at = ?, attempts = 0, next_at = ?, reason = NULL, claimed_at = NULL,
+             settled_at = NULL
+         WHERE comment_id = ?`,
+        OWNER_REPLY_PENDING,
+        at,
+        at,
+        comment,
+      );
+
+      const rearmed: OwnerReplyRetryAnswer = { commentId: comment, delivery: "pending" };
+
+      this.record(project.sql, requestId, RETRY_OWNER_REPLY, rearmed, at);
+
+      return rearmed;
+    });
+
+    await this.armOwnerReplies();
+
+    return answer;
+  }
+
+  /**
+   * The outbox's drain: the project object's only alarm. Each due row is one call to
+   * `owner.trackerReply({ project, issue, comment })` — identifiers only — and `owner` does the
+   * rest (directory, recipient, text, prompt, settle). At most {@link OWNER_REPLY_PER_ALARM} rows
+   * are drained per alarm, so one alarm's work is bounded; if more are due the next alarm is set a
+   * second later.
+   *
+   * A call that throws before `owner` claimed the row (an older `owner` without the method, a
+   * transport failure) is a transient failure recorded here, with the same ladder and the same 24 h
+   * give-up; a row already `claimed` is left to its lease, because `owner` may have sent the prompt
+   * and only failed to report the settle. Nothing here ever picks a recipient.
+   */
+  async alarm(): Promise<void> {
+    const project = this.project("alarm");
+    const sql = project.sql;
+    const name = this.ctx.id.name;
+
+    if (name === undefined) return;
+
+    const at = Date.now();
+
+    this.ctx.storage.transactionSync(() => pruneOwnerReplies(sql, at));
+
+    const rows = sql
+      .exec<OwnerReplyDueRow>(
+        `SELECT r.comment_id, r.at, r.attempts, r.next_at, r.state, r.reason, r.claimed_at,
+                r.settled_at, c.item_number
+         FROM owner_reply r JOIN comment c ON c.id = r.comment_id
+         WHERE (r.state = ? AND r.next_at <= ?)
+            OR (r.state = ? AND COALESCE(r.claimed_at, r.at) + ? <= ?)
+         ORDER BY r.next_at, r.comment_id
+         LIMIT ?`,
+        OWNER_REPLY_PENDING,
+        at,
+        OWNER_REPLY_CLAIMED,
+        OWNER_REPLY_LEASE,
+        at,
+        OWNER_REPLY_PER_ALARM + 1,
+      )
+      .toArray();
+
+    let drained = 0;
+
+    for (const row of rows) {
+      if (drained >= OWNER_REPLY_PER_ALARM) break;
+
+      drained += 1;
+
+      if (at - row.at >= OWNER_REPLY_GIVE_UP) {
+        this.ctx.storage.transactionSync(() =>
+          failOwnerReply(sql, row.comment_id, OWNER_REPLY_GAVE_UP, at),
+        );
+
+        continue;
+      }
+
+      try {
+        await this.env.AGENT.getByName("owner").trackerReply({
+          project: name,
+          issue: row.item_number,
+          comment: row.comment_id,
+        });
+      } catch (cause) {
+        console.warn("projects_owner_reply_failed", exceptionDetails(cause).message);
+
+        // Only a row that is STILL pending had its claim refused before it landed: settle the
+        // transient failure here. A claimed row may have prompted already; its lease retries it
+        // with the same derived request id, which the conversation dedupes.
+        this.ctx.storage.transactionSync(() => {
+          const current = ownerReplyRow(sql, row.comment_id);
+
+          if (current?.state !== OWNER_REPLY_PENDING) return;
+
+          const attempts = current.attempts + 1;
+
+          if (at - current.at >= OWNER_REPLY_GIVE_UP)
+            failOwnerReply(sql, row.comment_id, OWNER_REPLY_GAVE_UP, at);
+          else
+            sql.exec(
+              `UPDATE owner_reply SET attempts = ?, next_at = ? WHERE comment_id = ?`,
+              attempts,
+              ownerReplyFailureTime(at, current.at, attempts),
+              row.comment_id,
+            );
+        });
+      }
+    }
+
+    await this.armOwnerReplies();
+
+    // More rows may be due than one alarm drains: a second later is enough and keeps the wake near.
+    if (rows.length > OWNER_REPLY_PER_ALARM) await this.armOwnerReplyAt(at + 1_000);
+  }
+
+  /** Set the outbox's alarm to `when`, never moving an earlier one later. */
+  private async armOwnerReplyAt(when: number) {
+    const current = await this.ctx.storage.getAlarm();
+
+    if (current === null || when < current) await this.ctx.storage.setAlarm(when);
+  }
+
+  /** Point the alarm at the earliest open row, or clear it when the outbox has nothing open. */
+  private async armOwnerReplies() {
+    const due = this.nextOwnerReplyAt();
+
+    if (due === undefined) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(due);
+  }
+
+  /** The earliest instant an open row needs attention (a pending `next_at` or a claim's lease). */
+  private nextOwnerReplyAt(): number | undefined {
+    const row = this.ctx.storage.sql
+      .exec<{ due: number | null }>(
+        `SELECT MIN(CASE WHEN state = ? THEN next_at
+                         WHEN state = ? THEN COALESCE(claimed_at, at) + ?
+                    END) AS due
+         FROM owner_reply`,
+        OWNER_REPLY_PENDING,
+        OWNER_REPLY_CLAIMED,
+        OWNER_REPLY_LEASE,
+      )
+      .toArray()[0];
+
+    return row?.due ?? undefined;
   }
 }

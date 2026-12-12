@@ -11,6 +11,7 @@ import {
   GENERAL_OWNER_REFUSAL,
   isProjectCode,
   isProjectObjectName,
+  TRACKER_OWNER,
   type IssueStatus,
 } from "./projects";
 import type { Env } from "./env";
@@ -82,6 +83,8 @@ const CODE_RULE = "Expected a project code of 3 to 6 letters A-Z";
 
 const NUMBER_RULE = "Expected an issue number of 1 or more";
 
+const COMMENT_ID_RULE = "Expected a comment id of 1 or more";
+
 const CURSOR_RULE = "Expected a cursor this route answered";
 
 const STATUS_RULE = "Expected status=needs-you, in-review or done";
@@ -96,9 +99,11 @@ const UNAVAILABLE = "The issue tracker is unavailable right now";
 /**
  * The author — and the `by` of a status change — every write through these routes is attributed to:
  * the owner, from the web app. The object keeps the value opaquely and never authenticates it, so
- * the route is the only place that can say who wrote, and it never reads one from the body.
+ * the route is the only place that can say who wrote, and it never reads one from the body. It is
+ * the SAME constant the project object's outbox gates on (`TRACKER_OWNER` in src/projects.ts): one
+ * spelling decides both who wrote a comment and whether it may wake a session.
  */
-const OWNER = "owner";
+const OWNER = TRACKER_OWNER;
 
 /** The directory object: the one call every tracker request starts at. */
 const directory = (c: Context<{ Bindings: Env }>) => c.env.PROJECTS.getByName(DIRECTORY);
@@ -235,7 +240,7 @@ const INVALID_INPUT = /\(failed: | is a reserved project code$/;
  * route answers as a 409, again in the object's words.
  */
 const CONFLICT =
-  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;/;
+  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;|^Only a reply whose delivery gave up can be retried$/;
 
 /**
  * One write on a `Projects` object, classified. The classification is the one difference from
@@ -499,6 +504,13 @@ const AnsweredComment = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+  /**
+   * Present only when the tracker tried to wake a session for this owner comment and could not:
+   * `unassigned` (the project has no assigned session), `missing` (the assigned session does not
+   * exist) or `gave-up` (transient failures for 24 h). Absent for delivered replies and for every
+   * comment an agent wrote; additive, so an object one version behind answers none.
+   */
+  delivery: Schema.optional(Schema.Literals(["unassigned", "missing", "gave-up"])),
 });
 
 /** One pull request linked to an issue, as the last read of it left it. */
@@ -1573,7 +1585,12 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
  * when it is missing, so the rule exists in one place. The answer carries the issue and the comment
  * the call wrote, if it wrote one.
  *
- * Calls: two on the directory (the switch, the resolve) and one on the project object (`updateIssue`).
+ * This is the person's own update (`ownerUpdateIssue`): when it writes a comment, the object stores
+ * one `owner_reply` outbox row in the same transaction and the project's assigned session is woken
+ * once by the project object's alarm. A PATCH with no comment writes no comment and wakes nobody.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object
+ * (`ownerUpdateIssue`).
  */
 projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
   if (!(await trackerOn(c))) return c.notFound();
@@ -1597,7 +1614,7 @@ projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
   const write = await callWrite(
     "issues.update",
     () =>
-      c.env.PROJECTS.getByName(project.value.objectName).updateIssue(Date.now(), {
+      c.env.PROJECTS.getByName(project.value.objectName).ownerUpdateIssue(Date.now(), {
         number: issueNumber,
         ...(input.value.title !== undefined && { title: input.value.title }),
         ...(input.value.description !== undefined && { description: input.value.description }),
@@ -1629,9 +1646,15 @@ projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
  * `POST /api/projects/:code/issues/:number/comments`: say something on an issue, which also makes
  * the issue the most recently active in its project.
  *
- * The API's `text` is the object's `body`, and the author is the route's `OWNER`.
+ * The API's `text` is the object's `body`, and the author is the route's `OWNER`. This is the
+ * person's own comment, so the object writes one `owner_reply` outbox row in the SAME transaction
+ * (`ownerReply`): the project's assigned session is woken once, by `Agent.trackerReply`, when the
+ * project object's alarm drains the row. A comment an agent writes goes through the `issues` tool
+ * and the object's plain `addComment`, which writes no row at all.
  *
- * Calls: two on the directory (the switch, the resolve) and one on the project object (`addComment`).
+ * Calls: two on the directory (the switch, the resolve) and one on the project object (`ownerReply`).
+ * The wake itself is not on this request's path: it is the project object's own alarm, so no
+ * tracker request calls `owner`.
  */
 projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => {
   if (!(await trackerOn(c))) return c.notFound();
@@ -1655,7 +1678,7 @@ projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => 
   const write = await callWrite(
     "issues.comment",
     () =>
-      c.env.PROJECTS.getByName(project.value.objectName).addComment(Date.now(), {
+      c.env.PROJECTS.getByName(project.value.objectName).ownerReply(Date.now(), {
         itemKind: "issue",
         itemNumber: issueNumber,
         body: input.value.text,
@@ -1674,6 +1697,73 @@ projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => 
   announceProjects(c, [project.value.code]);
 
   return c.json({ code: project.value.code, comment: answer.value.comment }, 201);
+});
+
+/** The answer of the one retry action: the comment and the state it is in now. */
+const OwnerReplyRetryAnswer = Schema.Struct({
+  commentId: Schema.Finite,
+  delivery: Schema.Literals(["pending"]),
+});
+
+const REARM_RULE = "Expected { requestId: UUID }";
+
+/**
+ * `POST /api/projects/:code/issues/:number/comments/:comment/rearm`: the owner's Retry action for
+ * one comment whose wake gave up (or had no session, or a session that is gone). Only a `failed`
+ * outbox row can be re-armed; the object resets it to `pending` with a fresh 24 h window and sets
+ * its alarm, and the answer's `delivery: "pending"` is what the issue view shows until the alarm
+ * runs. The request id makes the action replayable, like every other write here.
+ *
+ * Calls: two on the directory (the switch, the resolve) and one on the project object
+ * (`ownerReplyRetry`). No `owner` call: the wake is the alarm's.
+ */
+projectsRoutes.post("/api/projects/:code/issues/:number/comments/:comment/rearm", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const issueNumber = issueNumberParam(c.req.param("number"));
+
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const comment = issueNumberParam(c.req.param("comment"));
+
+  if (comment === undefined) return c.json({ error: COMMENT_ID_RULE }, 400);
+
+  const input = await readBody(c, RequestBody);
+
+  if (Option.isNone(input)) return c.json({ error: REARM_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.comment.retry",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).ownerReplyRetry(Date.now(), {
+        issue: issueNumber,
+        comment,
+        requestId: input.value.requestId,
+      }),
+    "Reply not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(OwnerReplyRetryAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.comment.retry");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json({
+    code: project.value.code,
+    commentId: answer.value.commentId,
+    delivery: answer.value.delivery,
+  });
 });
 
 /** One epic as this API answers it: the object's record with its id under the current code. */
