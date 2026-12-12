@@ -37,6 +37,7 @@ const StoredSessionObjectsSetting = Schema.Struct({
   orchestrator: StoredKindSwitch,
   chief: StoredKindSwitch,
   automation: StoredKindSwitch,
+  github: StoredKindSwitch,
 });
 
 export const SessionObjectsSettingBody = Schema.Struct({
@@ -46,6 +47,7 @@ export const SessionObjectsSettingBody = Schema.Struct({
   orchestrator: PutKindSwitch,
   chief: PutKindSwitch,
   automation: PutKindSwitch,
+  github: PutKindSwitch,
 });
 
 export function sessionObjectParents(parents: readonly string[]): readonly string[] | undefined {
@@ -54,7 +56,7 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
   return Option.isNone(decoded) ? undefined : decoded.value;
 }
 
-export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automation";
+export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automation" | "github";
 
 export type SessionObjectsSetting = {
   enabled: boolean;
@@ -67,6 +69,7 @@ export type SessionObjectsSetting = {
   chief?: boolean;
 
   automation?: boolean;
+  github?: boolean;
 };
 
 export function sessionObjectKindEnabled(
@@ -99,6 +102,9 @@ export async function storedSessionObjects(
     ...(decoded.value.chief !== undefined && { chief: decoded.value.chief === true }),
     ...(decoded.value.automation !== undefined && {
       automation: decoded.value.automation === true,
+    }),
+    ...(decoded.value.github !== undefined && {
+      github: decoded.value.github === true,
     }),
   };
 }

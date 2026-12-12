@@ -31,6 +31,7 @@ type MalformedSwitchValue = {
   orchestrator: number;
   automation: number;
   chief: string;
+  github: string;
 };
 
 type LaterBuildValue = SessionObjectsSetting & { aFieldFromALaterBuild: string };
@@ -49,6 +50,7 @@ type SessionObjectsBody = {
   orchestrator?: unknown;
   automation?: unknown;
   chief?: unknown;
+  github?: unknown;
   extra?: unknown;
 };
 
@@ -204,6 +206,70 @@ function chiefSkewWrite(
   };
 }
 
+const GithubSkewStoredSetting = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Unknown),
+  orchestrator: Schema.optional(Schema.Unknown),
+  automation: Schema.optional(Schema.Unknown),
+  chief: Schema.optional(Schema.Unknown),
+});
+
+async function githubSkewSetting(stored: StoredValue): Promise<SessionObjectsSetting> {
+  if (stored === undefined) return { enabled: false };
+
+  if (Schema.is(Schema.Boolean)(stored)) return { enabled: stored };
+
+  const decoded = Schema.decodeUnknownOption(GithubSkewStoredSetting)(stored);
+
+  if (Option.isNone(decoded)) return { enabled: false };
+
+  return {
+    enabled: decoded.value.enabled,
+    ...(decoded.value.parents !== undefined && { parents: [...decoded.value.parents] }),
+    ...(decoded.value.web !== undefined && { web: decoded.value.web === true }),
+    ...(decoded.value.orchestrator !== undefined && {
+      orchestrator: decoded.value.orchestrator === true,
+    }),
+    ...(decoded.value.automation !== undefined && {
+      automation: decoded.value.automation === true,
+    }),
+    ...(decoded.value.chief !== undefined && { chief: decoded.value.chief === true }),
+  };
+}
+
+const GithubSkewBody = Schema.Struct({
+  enabled: Schema.Boolean,
+  parents: PreviousBuildParents,
+  web: Schema.optional(Schema.Boolean),
+  orchestrator: Schema.optional(Schema.Boolean),
+  automation: Schema.optional(Schema.Boolean),
+  chief: Schema.optional(Schema.Boolean),
+});
+
+function githubSkewBodyAccepts(body: string) {
+  return Option.isSome(
+    Schema.decodeUnknownOption(Schema.fromJsonString(GithubSkewBody), {
+      onExcessProperty: "error",
+    })(body),
+  );
+}
+
+function githubSkewWrite(
+  enabled: boolean,
+  parents: readonly string[] | undefined,
+  kinds: { web?: boolean; orchestrator?: boolean; automation?: boolean; chief?: boolean },
+): SessionObjectsSetting {
+  return {
+    enabled: enabled === true,
+    ...(parents !== undefined && { parents }),
+    ...(kinds.web !== undefined && { web: kinds.web === true }),
+    ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
+    ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
+    ...(kinds.chief !== undefined && { chief: kinds.chief === true }),
+  };
+}
+
 const URL_ID = "8c8f2f0a-3c1b-4a5e-9f0d-2d4a6b7c8e9f";
 const CONVERSATION_ID = "42";
 
@@ -263,6 +329,41 @@ describe("per-kind switches on the settings route", () => {
     expect(await (await get()).json()).toEqual({ enabled: false, chief: true });
     expect(await readRaw()).toEqual({ enabled: false, chief: true });
 
+    expect(await (await put({ enabled: false, github: true })).json()).toEqual({
+      enabled: false,
+      github: true,
+    });
+    expect(await (await get()).json()).toEqual({ enabled: false, github: true });
+    expect(await readRaw()).toEqual({ enabled: false, github: true });
+
+    expect(
+      await (
+        await put({
+          enabled: true,
+          web: true,
+          orchestrator: true,
+          automation: true,
+          chief: true,
+          github: true,
+        })
+      ).json(),
+    ).toEqual({
+      enabled: true,
+      web: true,
+      orchestrator: true,
+      automation: true,
+      chief: true,
+      github: true,
+    });
+    expect(await readRaw()).toEqual({
+      enabled: true,
+      web: true,
+      orchestrator: true,
+      automation: true,
+      chief: true,
+      github: true,
+    });
+
     expect(await (await put({ enabled: true, web: false })).json()).toEqual({
       enabled: true,
       web: false,
@@ -277,6 +378,8 @@ describe("per-kind switches on the settings route", () => {
     expect((await put({ enabled: true, automation: 1 })).status).toBe(400);
     expect((await put({ enabled: true, chief: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, chief: null })).status).toBe(400);
+    expect((await put({ enabled: true, github: "yes" })).status).toBe(400);
+    expect((await put({ enabled: true, github: 1 })).status).toBe(400);
     expect((await put({ enabled: true, web: true, extra: true })).status).toBe(400);
 
     expect(await readRaw()).toEqual({ enabled: true, web: false });
@@ -336,6 +439,19 @@ describe("per-kind switches on the settings route", () => {
       web: true,
     });
     expect(await readRaw()).toEqual({ enabled: true, web: true });
+
+    await put({ enabled: true, web: true, github: true });
+    expect(await (await put({ enabled: true, web: true, github: true })).json()).toEqual({
+      enabled: true,
+      web: true,
+      github: true,
+    });
+    expect(await (await put({ enabled: true, web: true })).json()).toEqual({
+      enabled: true,
+      web: true,
+    });
+    expect(await readRaw()).toEqual({ enabled: true, web: true });
+    expect(sessionObjectKindEnabled(await readSetting(), "github")).toBe(false);
   });
 });
 
@@ -454,6 +570,25 @@ describe("compatibility of the stored value", () => {
     });
     expect(sessionObjectKindEnabled(await readSetting(), "chief")).toBe(false);
 
+    expect(await githubSkewSetting({ ...withSwitches, chief: true, github: true })).toEqual({
+      ...withSwitches,
+      chief: true,
+    });
+    expect(await githubSkewSetting({ enabled: false, github: true })).toEqual({ enabled: false });
+
+    expect(githubSkewBodyAccepts(JSON.stringify({ enabled: true, github: true }))).toBe(false);
+    expect(githubSkewBodyAccepts(JSON.stringify({ enabled: true, web: true }))).toBe(true);
+
+    await store(githubSkewWrite(true, [URL_ID], { web: true, chief: true }));
+
+    expect(await readSetting()).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: true,
+      chief: true,
+    });
+    expect(sessionObjectKindEnabled(await readSetting(), "github")).toBe(false);
+
     await store(withSwitches);
     expect(await readSetting()).toEqual(withSwitches);
     expect(await readRaw()).toEqual(withSwitches);
@@ -470,6 +605,7 @@ describe("compatibility of the stored value", () => {
       orchestrator: 1,
       automation: 1,
       chief: "yes",
+      github: "yes",
     };
 
     await store(malformed);
@@ -481,6 +617,7 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
       automation: false,
       chief: false,
+      github: false,
     });
 
     expect(await baseBuildSetting(malformed)).toEqual({
@@ -498,11 +635,20 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
       automation: false,
     });
+    expect(await githubSkewSetting(malformed)).toEqual({
+      enabled: true,
+      parents: [URL_ID],
+      web: false,
+      orchestrator: false,
+      automation: false,
+      chief: false,
+    });
 
     expect((await put({ enabled: true, web: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
     expect((await put({ enabled: true, automation: "true" })).status).toBe(400);
     expect((await put({ enabled: true, chief: "true" })).status).toBe(400);
+    expect((await put({ enabled: true, github: "true" })).status).toBe(400);
 
     expect(await readRaw()).toEqual(malformed);
   });

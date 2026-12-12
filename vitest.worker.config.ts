@@ -31,6 +31,7 @@ export default defineConfig({
           SEARCH: { className: "TranscriptSearch", useSQLite: true },
           SANDBOX: { className: "Sandbox", useSQLite: true },
           CLAUDE_CODE: { className: "ClaudeCode", useSQLite: true },
+          GITHUB_INBOX: { className: "GitHubInbox", useSQLite: true },
         },
       },
     }),

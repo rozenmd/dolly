@@ -38,6 +38,11 @@ export type SessionDirRecord =
       kind: "automation";
 
       createdAt: number;
+    }
+  | {
+      home: SessionObjectHome;
+      kind: "github";
+      createdAt: number;
     };
 
 export type SessionDirEntry =
@@ -59,6 +64,11 @@ export type SessionDirEntry =
     }
   | {
       kind: "automation";
+      publicId: PublicSessionId;
+      createdAt: number;
+    }
+  | {
+      kind: "github";
       publicId: PublicSessionId;
       createdAt: number;
     };

@@ -10,12 +10,15 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GitHubThreads } from "../src/github-inbox";
+import { githubInboxName } from "../src/github-inbox-object";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
+import { ReviewHandoffs } from "../src/review-handoff";
 import { GitHubIngress } from "../src/github-ingress";
 import { OperationError } from "../src/operations";
 import { ingress } from "../src/ingress";
 import type { SavedSession } from "../src/session-contracts";
 import { headers, signIn } from "./session";
+import { sessionObjectNameOf } from "./session-id";
 import { mockFetch } from "./titles";
 import { PUBLIC_WRITE_RULE } from "../src/repository-privacy";
 
@@ -827,6 +830,132 @@ it("records a command's session starting on the owner's fallback, and returns it
   expect(await text()).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
 }, 25_000);
 
+it("records and returns a fallback for a session in its own object, as for one owner hosts", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+    await state.storage.put("credential:anthropic", {
+      type: "api_key",
+      key: `sk-ant-oat01-${"a".repeat(64)}`,
+    });
+
+    await agent.setSessionObjects(false, undefined, { github: true });
+  });
+
+  const hosts: string[] = [];
+  const github = vi.mocked(globalThis.fetch).getMockImplementation();
+
+  if (!github) throw new Error("The fetch fake is not installed");
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.github.com") return github(url, init);
+
+    hosts.push(parsed.hostname);
+
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_claude",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Answered by Opus" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+      { type: "message_stop" },
+    ];
+
+    return new Response(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+
+  expect(
+    (
+      await SELF.fetch("https://worker/api/settings/model", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          model: "gpt-6-sol",
+          fallbackModel: "claude-opus-5-5",
+          fallbackThinkingLevel: "low",
+        }),
+      })
+    ).status,
+  ).toBe(200);
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        issue: { ...payload.issue, number: 11 },
+        comment: { ...payload.comment, id: 1100 },
+      })
+    ).status,
+  ).toBe(202);
+
+  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+
+  const row = async () =>
+    (
+      await (
+        await SELF.fetch("https://worker/api/sessions", { headers })
+      ).json<{ id: string; model: string; thinkingLevel?: string; chief?: boolean }[]>()
+    ).find((session) => !session.chief);
+
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("claude-opus-5-5");
+
+  const session = (await row())!;
+
+  expect(session).toMatchObject({ model: "claude-opus-5-5", thinkingLevel: "low" });
+  expect(hosts.every((host) => host === "api.anthropic.com")).toBe(true);
+
+  const text = async () =>
+    (await SELF.fetch(`https://worker/api/sessions/${session.id}`, { headers })).text();
+
+  await expect
+    .poll(text, { timeout: 15_000 })
+    .toContain("Switched from gpt-6-sol to claude-opus-5-5");
+  expect(await text()).toContain("at low effort");
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  const later = Date.now() + 16 * 60_000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => later);
+
+  await runDurableObjectAlarm(env.AGENT.getByName(sessionObjectNameOf(session.id)));
+  now.mockRestore();
+
+  await expect.poll(async () => (await row())?.model, { timeout: 15_000 }).toBe("gpt-6-sol");
+  expect(await text()).toContain("Returned from claude-opus-5-5 to gpt-6-sol");
+}, 25_000);
+
 it("writes no fallback record when a later command reaches a pull request that already has a session", async () => {
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -1293,7 +1422,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     const state = await agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const reviewed = state?.threads[`review:example/project#8@${sha}`];
 
-    if (!reviewed) throw new Error("Expected a review session");
+    if (!reviewed?.id) throw new Error("Expected a review session");
 
     return {
       review: await agent["isReadOnly"](reviewed.id),
@@ -1449,6 +1578,398 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
       .status,
   ).toBe(202);
 }, 30_000);
+
+it("starts a /dolly command's session in an object of its own, and delivers it once", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+    await state.storage.put("github:connected", {
+      app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
+      repositories: ["example/project"],
+    });
+    await state.storage.put("github:repositories", [
+      { fullName: "example/project", defaultBranch: "main", private: true, description: null },
+    ]);
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.setSessionObjects(false, undefined, { github: true }),
+  );
+
+  const posted: string[] = [];
+  const reactions: string[] = [];
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.openai.com") {
+      const item = {
+        type: "message",
+        id: "msg_object",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "Read it.", annotations: [] }],
+      };
+
+      const events = [
+        {
+          type: "response.created",
+          response: { id: "resp_object", status: "in_progress", output: [] },
+        },
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_object",
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+          },
+        },
+      ];
+
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+
+    if (parsed.pathname === "/app")
+      return Response.json({
+        id: 42,
+        slug: "dolly-test",
+        permissions: { issues: "write", pull_requests: "write", contents: "read" },
+        events: ["issue_comment", "pull_request"],
+      });
+
+    if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
+
+    if (parsed.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (parsed.pathname === "/repos/example/project/pulls/3")
+      return Response.json({ head: { sha, ref: "feature" }, state: "open", base: { ref: "main" } });
+
+    if (parsed.pathname.endsWith("/reactions")) {
+      reactions.push(`${JSON.parse(String(init?.body)).content}:${parsed.pathname}`);
+
+      return Response.json({ id: 1 }, { status: 201 });
+    }
+
+    if (parsed.pathname === "/repos/example/project/issues/3/comments") {
+      if (init?.method === "GET") return Response.json([]);
+
+      posted.push(JSON.parse(String(init?.body)).body);
+
+      return Response.json({ id: 1 });
+    }
+
+    throw new Error(`Unexpected request to ${String(url)}`);
+  });
+
+  expect((await hook(payload)).status).toBe(202);
+
+  await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(1);
+  expect(posted[0]).toContain("Read it.");
+
+  const thread = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads["example/project#3"]),
+  );
+
+  expect(thread?.publicId).toHaveLength(16);
+  expect(thread?.id).toBeUndefined();
+
+  const inbox = (deliveryKey: string) =>
+    runInDurableObject(
+      env.GITHUB_INBOX.getByName(githubInboxName("example/project#3")),
+      (_, state) => state.storage.get(`seen:${deliveryKey}`),
+    );
+
+  expect(await inbox("123")).toBeGreaterThan(0);
+  expect(Object.keys(thread?.events ?? {})).toEqual([]);
+
+  expect((await hook(payload)).status).toBe(202);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(posted).toHaveLength(1);
+
+  expect(reactions.filter((reaction) => reaction.startsWith("eyes:"))).toHaveLength(1);
+  expect(reactions.filter((reaction) => reaction.startsWith("rocket:"))).toHaveLength(1);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.setSessionObjects(false, undefined, {}),
+  );
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        comment: { ...payload.comment, id: 124, body: "/dolly And the tests" },
+      })
+    ).status,
+  ).toBe(202);
+
+  await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(2);
+  expect(posted[1]).toContain("Read it.");
+
+  const hosted = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads["example/project#3"]),
+  );
+
+  expect(hosted?.publicId).toBe(thread?.publicId);
+  expect(await inbox("124")).toBeGreaterThan(0);
+  expect(Object.keys(hosted?.events ?? {})).toEqual([]);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads["example/project#3"] = { publicId: "not-a-session", events: {} };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(
+    (
+      await hook({
+        ...payload,
+        comment: { ...payload.comment, id: 125, body: "/dolly Recover the thread" },
+      })
+    ).status,
+  ).toBe(202);
+
+  await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(2);
+  expect(posted[1]).toContain("Read it.");
+
+  const recovered = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads["example/project#3"]),
+  );
+
+  expect(recovered?.id).toBeDefined();
+  expect(recovered?.publicId).toBeUndefined();
+  expect(Object.keys(recovered?.events ?? {})).toEqual(["125"]);
+}, 60_000);
+
+it("reviews a pull request from a session in its own object, prompt and hand-off in owner", async () => {
+  const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.delete("credential:anthropic");
+    await state.storage.put("github:connected", {
+      app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
+      repositories: ["example/project"],
+    });
+    await state.storage.put("github:repositories", [
+      { fullName: "example/project", defaultBranch: "main", private: true, description: null },
+    ]);
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+    agent.setSessionObjects(false, undefined, { github: true }),
+  );
+
+  const prompts: string[] = [];
+  const reviews: { number: number; body: { commit_id: string; body: string } }[] = [];
+
+  mockFetch(async (url, init) => {
+    const parsed = new URL(String(url));
+
+    if (parsed.hostname === "api.openai.com") {
+      prompts.push(String(init?.body));
+
+      const item = {
+        type: "message",
+        id: "msg_object_review",
+        role: "assistant",
+        status: "completed",
+        content: [
+          {
+            type: "output_text",
+            text: "Looks good to me\n\nVERDICT: verdict=approve blocking=0 findings=0 confidence=5",
+            annotations: [],
+          },
+        ],
+      };
+
+      const events = [
+        {
+          type: "response.created",
+          response: { id: "resp_object_review", status: "in_progress", output: [] },
+        },
+        { type: "response.output_item.done", output_index: 0, item },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_object_review",
+            status: "completed",
+            output: [item],
+            usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+          },
+        },
+      ];
+
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "Content-Type": "text/event-stream" } },
+      );
+    }
+
+    if (parsed.pathname === "/app")
+      return Response.json({
+        id: 42,
+        slug: "dolly-test",
+        permissions: { issues: "write", pull_requests: "write", contents: "read" },
+        events: ["issue_comment", "pull_request"],
+      });
+
+    if (parsed.pathname.endsWith("/installation")) return Response.json({ id: 7 });
+
+    if (parsed.pathname === "/repos/example/project")
+      return Response.json({ default_branch: "main", private: true });
+
+    if (parsed.pathname.endsWith("/access_tokens"))
+      return Response.json({
+        token: "private-installation-token",
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+
+    if (parsed.pathname === "/repos/example/project/pulls/8")
+      return Response.json({
+        state: "open",
+        head: { sha, ref: "feature", repo: { full_name: "example/project" } },
+      });
+
+    if (parsed.pathname === "/repos/example/project/pulls/8/files")
+      return Response.json([
+        { filename: "src/flag.ts", status: "added", additions: 1, deletions: 0, patch: "+x" },
+      ]);
+
+    if (parsed.pathname === "/graphql" && String(init?.body).includes("isDraft"))
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              state: "OPEN",
+              isDraft: false,
+              title: "Feature",
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+              headRefOid: sha,
+              mergeable: "MERGEABLE",
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: {
+                          checkRunCountsByState: [{ state: "SUCCESS", count: 1 }],
+                          statusContextCountsByState: [],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+              reviews: { nodes: [] },
+              reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          },
+        },
+      });
+
+    if (parsed.pathname === "/graphql")
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              title: "Feature",
+              body: "Adds the feature flag",
+              baseRefName: "main",
+              author: { login: "trusted", __typename: "User" },
+              comments: { nodes: [] },
+              reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              reviews: { nodes: [] },
+            },
+          },
+        },
+      });
+
+    const pull = parsed.pathname.match(/^\/repos\/example\/project\/pulls\/(\d+)\/reviews$/);
+
+    if (pull) {
+      if (init?.method === "GET") return Response.json([]);
+
+      reviews.push({ number: Number(pull[1]), body: JSON.parse(String(init?.body)) });
+
+      return Response.json({ id: 1 });
+    }
+
+    if (parsed.pathname.endsWith("/reactions")) return Response.json({ id: 1 }, { status: 201 });
+
+    throw new Error(`Unexpected request to ${String(url)}`);
+  });
+
+  const created = await automationApi("", "POST", {
+    name: "Review pull requests",
+    prompt: REVIEW_INSTRUCTIONS,
+    event: "pull_request",
+  });
+
+  expect(created.status).toBe(201);
+  expect((await hook(pullRequest, "pull_request")).status).toBe(202);
+
+  await expect.poll(() => reviews, { timeout: 30_000 }).toHaveLength(1);
+
+  expect(reviews[0]).toEqual({
+    number: 8,
+    body: {
+      commit_id: sha,
+      body: expect.stringContaining("Looks good to me"),
+      event: "COMMENT",
+      comments: [],
+    },
+  });
+  expect(reviews[0].body.body).not.toContain("VERDICT");
+
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain("rigorous, codebase-aware review");
+
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+          agent["harness"]
+            .snapshot(ReviewHandoffs, BACKGROUND_CONTEXT)
+            .then((state) => state?.pulls["example/project#8"]?.lastReview),
+        ),
+      { timeout: 15_000 },
+    )
+    .toMatchObject({ blocking: 0, findings: 0, confidence: 5, sha });
+}, 60_000);
 
 it("keeps one pull request automation, and makes the old Settings > GitHub switch into it", async () => {
   let events = ["issue_comment"];

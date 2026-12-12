@@ -1,6 +1,8 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { SESSION_DIR_PREFIX, sessionDirKey, type SessionDirRecord } from "../src/session-directory";
@@ -104,6 +106,20 @@ async function recordAutomationOrigin(
   automationId = crypto.randomUUID(),
 ) {
   const record = sessionOriginRecord({ kind: "automation", automationId, at: Date.now() });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [sessionOriginKey(publicId)]: record,
+      "homes:any": true,
+    }),
+  );
+
+  return record;
+}
+
+async function recordGitHubOrigin(publicId: PublicSessionId, review: boolean) {
+  const record = sessionOriginRecord({ kind: "github", review, at: Date.now() });
 
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
@@ -738,4 +754,149 @@ it("knows the automation kind a later creation will write, and still creates not
   expect(await push(other, 1, "worker")).toEqual({ stored: true, woke: true });
   expect(await stored<SessionFacts>("owner", remoteFactsKey(other))).not.toHaveProperty("kind");
   expect(await recordOf(other)).toMatchObject({ kind: "automation" });
+});
+
+it("accepts a github session's first push on its origin record and records the github kind", async () => {
+  const review = mintObjectSessionId();
+  const thread = mintObjectSessionId();
+
+  const recorded = await recordGitHubOrigin(review, true);
+
+  expect(recorded).toEqual({ kind: "github", review: true, at: expect.any(Number) });
+
+  expect(await push(review, 1, "github")).toEqual({ stored: true, woke: true });
+  expect(await stored<SessionFacts>("owner", remoteFactsKey(review))).toMatchObject({
+    kind: "github",
+  });
+  expect(await recordOf(review)).toEqual({
+    home: sessionObjectNameOf(review),
+    kind: "github",
+    createdAt: recorded.at,
+  });
+  expect((await owner().sessions()).find((row) => row.id === review)?.parentId).toBeUndefined();
+
+  await recordGitHubOrigin(thread, false);
+  expect(await push(thread, 1, "github")).toEqual({ stored: true, woke: true });
+  expect(await recordOf(thread)).toMatchObject({ kind: "github" });
+});
+
+it("answers a github session where it came from, with the flag its thread has (hostedFrom)", async () => {
+  const review = mintObjectSessionId();
+  const thread = mintObjectSessionId();
+
+  await recordGitHubOrigin(review, true);
+  await recordGitHubOrigin(thread, false);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](review))).toEqual({
+    origin: { kind: "github", review: true },
+  });
+  expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](thread))).toEqual({
+    origin: { kind: "github", review: false },
+  });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("mcp:servers", {
+      linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
+    }),
+  );
+
+  const borrowed = await owner().ownerMcp(review);
+
+  expect(borrowed.scope).toBe(false);
+  expect(borrowed.servers).toEqual({});
+
+  expect(
+    await owner().selfQueryFor({ caller: review, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await owner().selfQueryFor({ caller: thread, request: { action: "list_sessions" } }),
+  ).toMatchObject({ ok: false });
+});
+
+it("lets a web-rooted session message a github session in its own object (homedTarget, deliverFrom)", async () => {
+  const sender = await webSessionInObject();
+  const review = mintObjectSessionId();
+
+  await recordGitHubOrigin(review, true);
+
+  const adopted = await env.AGENT.getByName(sessionObjectNameOf(review)).adopt({
+    publicId: review,
+    spawnKey: crypto.randomUUID(),
+    model: MODEL,
+    kind: "github",
+  });
+
+  if ("error" in adopted) throw new Error(`the object refused the adoption: ${adopted.error}`);
+
+  await push(review, 1, "github");
+
+  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](review))).toBe(review);
+
+  mockFetch(async () => answer("Noted"));
+
+  expect(
+    await owner().deliverFrom(sender, review, {
+      requestId: crypto.randomUUID(),
+      content: "Hello from the web session",
+    }),
+  ).toMatchObject({ ok: true });
+}, 60_000);
+
+it("refuses the automations tool and the widest status reach for a github session (ownerAutomations, webRooted)", async () => {
+  const target = await webSessionInObject();
+  const review = mintObjectSessionId();
+
+  await recordGitHubOrigin(review, true);
+
+  expect(await owner().ownerAutomations(review, { action: "list" })).toMatchObject({
+    refused: expect.any(String),
+  });
+
+  expect(await owner().statusFrom(review, target, 5)).toEqual({
+    error: `\`${target}\` is not a task this session spawned or its parent.`,
+  });
+});
+
+it("accepts a github origin record by presence where the answer is not a permission (rowOrigin, depth, publish)", async () => {
+  const review = mintObjectSessionId();
+
+  await recordGitHubOrigin(review, true);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["rowOrigin"](review))).toEqual({
+    chiefChild: false,
+    ownWorkspace: true,
+  });
+
+  expect(await owner().createChildForSessionObject(childCreate(review, 1))).toEqual({
+    error: `A session in its own object spawns from at least one hop out, and one \`owner\` created itself with no parent spawns from the top. \`${review}\` is recorded at 0, so a create cannot claim 1.`,
+  });
+
+  await env.AGENT.getByName(sessionObjectNameOf(review)).adopt({
+    publicId: review,
+    spawnKey: crypto.randomUUID(),
+    model: MODEL,
+    kind: "github",
+  });
+
+  await expect(owner().publishRemote(review)).resolves.toBeUndefined();
+});
+
+const OlderStoredOrigin = Schema.Struct({ kind: Schema.Literal("web") });
+
+it("reads a github record as an unknown origin on a build one deploy behind (version skew)", async () => {
+  const review = mintObjectSessionId();
+  const record = await recordGitHubOrigin(review, true);
+
+  expect(record).toEqual({ kind: "github", review: true, at: expect.any(Number) });
+  expect(Option.isNone(Schema.decodeUnknownOption(OlderStoredOrigin)(record))).toBe(true);
+  expect(Option.isSome(Schema.decodeUnknownOption(OlderStoredOrigin)({ kind: "web", at: 1 }))).toBe(
+    true,
+  );
+
+  await push(review, 1, "github");
+
+  expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](review))).toBe(review);
+  expect(await owner().ownerAutomations(review, { action: "list" })).toMatchObject({
+    refused: expect.any(String),
+  });
 });

@@ -8,6 +8,7 @@ import type { Env } from "./env";
 
 export {
   Agent,
+  GitHubInbox,
   Auth,
   Projects,
   TranscriptSearch,

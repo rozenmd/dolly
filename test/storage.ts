@@ -10,6 +10,7 @@ export async function resetStorage() {
     env.SEARCH,
     env.SANDBOX,
     env.CLAUDE_CODE,
+    env.GITHUB_INBOX,
   ];
 
   resetAuthKeyCache();

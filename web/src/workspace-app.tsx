@@ -1925,6 +1925,7 @@ export function WorkspaceApp() {
                           <IssueDetail
                             key={issueKey}
                             issueKey={issueKey}
+                            projects={tracker.projects}
                             live={tracker.live}
                             onChanged={() => {
                               setIssuesRefresh((held) => held + 1);

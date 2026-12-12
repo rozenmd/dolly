@@ -1,4 +1,5 @@
 import type { Agent } from "./agent";
+import type { GitHubInbox } from "./github-inbox-object";
 import type { Auth } from "./auth";
 import type { Projects } from "./projects";
 import type { TranscriptSearch } from "./transcript-search";
@@ -20,6 +21,7 @@ export interface Env {
 
   DEV_SIGNED_IN?: string;
   AGENT: DurableObjectNamespace<Agent>;
+  GITHUB_INBOX: DurableObjectNamespace<GitHubInbox>;
   AUTH: DurableObjectNamespace<Auth>;
   PROJECTS: DurableObjectNamespace<Projects>;
   SEARCH: DurableObjectNamespace<TranscriptSearch>;

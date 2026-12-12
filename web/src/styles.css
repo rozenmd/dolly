@@ -2373,6 +2373,22 @@ code.summary-label {
 .issue-comment-box .primary-button {
   align-self: flex-end;
 }
+.issue-reply-notice {
+  margin: -2px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.issue-reply-delivery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.issue-reply-delivery .error-text {
+  font-size: 13px;
+}
 .issue-detail .inline-alert {
   margin: 0;
 }

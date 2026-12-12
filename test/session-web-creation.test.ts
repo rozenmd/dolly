@@ -122,7 +122,7 @@ function passesOf(spies: { list: { mock: { calls: readonly unknown[][] } } }) {
     // first argument is the options this test passed it.
     const options = call[0] as { prefix?: string; limit?: number } | undefined;
 
-    return options?.prefix === "create-open:" && options.limit === 8;
+    return options?.prefix === "create-open" && options.limit === 8;
   }).length;
 }
 
@@ -542,7 +542,7 @@ it("finishes a create that died after its claim, from its alarm, across a restar
   const repaired = await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
   expect(repaired).toEqual({ unfinished: 0, more: false });
-  expect(probesOf(puts, "create-open:")).toBe(1);
+  expect(probesOf(puts, "create-open")).toBe(1);
   expect(counted(puts)).toEqual({ get: 0, put: 0, list: 1, delete: 0 });
   expect(await conversationsOf(home)).toHaveLength(1);
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
@@ -784,13 +784,13 @@ it("costs owner one bounded list per instance start and nothing per alarm pass",
     await agent.alarm();
   });
 
-  expect(probesOf(every, "create-open:")).toBe(1);
+  expect(probesOf(every, "create-open")).toBe(1);
 
   await runInDurableObject(owner(), async (agent) => {
     await agent.alarm();
   });
 
-  expect(probesOf(every, "create-open:")).toBe(1);
+  expect(probesOf(every, "create-open")).toBe(1);
 
   await switchWebOn();
 
@@ -1062,7 +1062,7 @@ it("puts the repair deadline back when a pass throws, and a later pass repairs",
     const real = state.storage.list.bind(state.storage);
 
     vi.spyOn(state.storage, "list").mockImplementation((options?: { prefix?: string }) =>
-      options?.prefix === "create-open:"
+      options?.prefix === "create-open"
         ? Promise.reject(new Error("storage unavailable"))
         : // SAFETY: this branch is every other caller's own options object, passed straight through to
           // the storage API, which is what typed it.
@@ -1144,4 +1144,81 @@ it("never marks a web session's row as a kept worker, whatever its metadata says
 
   expect(row?.kept).toBeUndefined();
   expect((await owner().remoteSessionRow(publicId))?.kept).toBeUndefined();
+}, 60_000);
+
+it("skips an unknown creation marker even when its value names a readable claim", async () => {
+  await switchWebOn();
+
+  const adopt = vi.spyOn(Agent.prototype, "adopt").mockResolvedValueOnce({ error: "not ready" });
+  const requestId = crypto.randomUUID();
+
+  expect(await createWebSession({ requestId })).toEqual({ error: "not ready" });
+  adopt.mockRestore();
+
+  const unknown = "create-open+future:readable";
+  const claim = `create:${requestId}`;
+  const warn = vi.spyOn(console, "warn");
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    const marker = [...(await state.storage.list({ prefix: "create-open:" })).keys()][0];
+
+    if (marker === undefined) throw new Error("No open web creation");
+
+    expect(await state.storage.get(marker)).toBe(claim);
+    expect(await state.storage.get(claim)).toBeDefined();
+    await state.storage.put(unknown, claim);
+
+    const real = agent["finishOpenCreation"];
+    const finish = vi.fn(real.bind(agent));
+
+    agent["finishOpenCreation"] = finish;
+
+    try {
+      agent["webRepairAt"] = Date.now() - 1;
+      await agent.alarm();
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(await state.storage.get(marker)).toBeUndefined();
+      expect(await state.storage.get(unknown)).toBe(claim);
+
+      agent["webRepairAt"] = Date.now() - 1;
+      await agent.alarm();
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(await state.storage.get(unknown)).toBe(claim);
+    } finally {
+      agent["finishOpenCreation"] = real;
+    }
+  });
+  expect(warn.mock.calls.filter(([event]) => event === "web_creation_unreadable")).toHaveLength(1);
+}, 60_000);
+
+it("preflights known root kinds, not an unknown adopted kind", async () => {
+  await switchWebOn();
+
+  const id = created(await createWebSession({ requestId: crypto.randomUUID() }));
+  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+
+  await runInDurableObject(stub, async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("No adopted session");
+
+    const real = agent["deliverableModel"];
+    const preflight = vi.fn(async () => "Model unavailable");
+
+    agent["deliverableModel"] = preflight;
+
+    try {
+      const input = { requestId: crypto.randomUUID(), content: "Test preflight scope" };
+
+      expect(await agent.deliver(input)).toEqual({ ok: false, error: "Model unavailable" });
+      expect(preflight).toHaveBeenCalledTimes(1);
+
+      agent["adopted"] = Object.defineProperty({ ...adopted }, "kind", { value: "future" });
+      expect(await agent.deliver(input)).toMatchObject({ ok: true });
+      expect(preflight).toHaveBeenCalledTimes(1);
+    } finally {
+      agent["adopted"] = adopted;
+      agent["deliverableModel"] = real;
+    }
+  });
 }, 60_000);

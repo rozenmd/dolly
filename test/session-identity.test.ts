@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { OwnerServices } from "../src/owner-services";
 import { mintPublicId } from "../src/session-id";
+import { GitHubThreads, type GitHubThreadRecord } from "../src/github-inbox";
 import { IssuesToolInput } from "../src/issues-tool";
 import { Snapshot } from "../src/transcript";
 import { sessionObjectNameOf } from "./session-id";
@@ -69,6 +70,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "cancelFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
+  { rpc: "githubPrompt", caller: { at: "argument", index: 0 } },
+  { rpc: "githubHandoff", caller: { at: "argument", index: 0 } },
+  { rpc: "githubReviewEnded", caller: { at: "argument", index: 0 } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
   { rpc: "pullOwned", caller: { at: "field", field: "sessionPublicId" } },
 
@@ -113,6 +117,8 @@ const SEAM_CALLS = OWNER_CALLS.filter((call) => call.seam !== undefined);
 const SEAM_METHODS = SEAM_CALLS.map((call) => call.seam).sort();
 
 const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
+
+const GITHUB_ONLY = new Set(["githubPrompt", "githubHandoff", "githubReviewEnded"]);
 
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
   call.caller.at === "none" || call.slackOnly === true ? [] : [call.rpc],
@@ -183,6 +189,42 @@ it("refuses to adopt as a session the object is not, and writes nothing", async 
   ).toEqual({ error: `This object is ${name}, not session-not-an-id` });
   expect(await keys(name)).toEqual([]);
   expect(await conversations(name)).toEqual([]);
+});
+
+it("refuses a review end from a session object its thread record does not name", async () => {
+  const thread = `review:octo/app#7@${"a".repeat(40)}`;
+
+  const host = await adoptedSession();
+  const stranger = await adoptedSession();
+
+  await recordReviewThread(thread, host.publicId);
+
+  await recordReviewThread(`review:octo/app#7@${"b".repeat(40)}`, mintPublicId(), thread);
+
+  const rpc = vi.spyOn(Agent.prototype, "githubReviewEnded");
+  const nudged = vi.spyOn(Agent.prototype, "nudgeReview");
+
+  const strangerCaller = await runInDurableObject(stranger.stub, async (agent: Agent) => {
+    const own = agent["callerName"]();
+
+    return {
+      caller: own,
+      refused: await agent["env"].AGENT.getByName("owner").githubReviewEnded(own, thread),
+    };
+  });
+
+  expect(strangerCaller.refused).toEqual({ ok: false });
+  expect(nudged.mock.calls).toEqual([]);
+
+  const hostCaller = await runInDurableObject(host.stub, async (agent: Agent) => {
+    await agent["notifyReviewEnded"](thread, "identity-review-ended");
+
+    return agent["callerName"]();
+  });
+
+  expect(rpc.mock.calls.map(([caller]) => caller)).toEqual([strangerCaller.caller, hostCaller]);
+
+  expect(nudged.mock.calls).toHaveLength(1);
 });
 
 const DRIVE = "Identity drive: pass another session's id to every tool that takes one";
@@ -314,7 +356,7 @@ it(
 
     expect(observed.with(bId)).toEqual([]);
 
-    expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
+    expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
 
     for (const [rpc, seen] of Object.entries(observed.byRpc()))
       if (!CHILD_CALLS.has(rpc))
@@ -450,6 +492,9 @@ function watch() {
     statusFrom: vi.spyOn(Agent.prototype, "statusFrom"),
     waitFrom: vi.spyOn(Agent.prototype, "waitFrom"),
     cancelFrom: vi.spyOn(Agent.prototype, "cancelFrom"),
+    githubPrompt: vi.spyOn(Agent.prototype, "githubPrompt"),
+    githubHandoff: vi.spyOn(Agent.prototype, "githubHandoff"),
+    githubReviewEnded: vi.spyOn(Agent.prototype, "githubReviewEnded"),
   };
 
   const childReport = vi.spyOn(Agent.prototype, "childReport");
@@ -515,6 +560,29 @@ async function spawnedBy(stub: DurableObjectStub<Agent>) {
 
 function home(publicId: string) {
   return env.AGENT.getByName(sessionObjectNameOf(publicId));
+}
+
+async function adoptedSession() {
+  const publicId = mintPublicId();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+  const adopted = await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+
+  if ("error" in adopted) throw new Error(`adoption refused: ${adopted.error}`);
+
+  return { publicId, stub };
+}
+
+function recordReviewThread(thread: string, publicId: string, waitingOn?: string) {
+  return runInDurableObject(env.AGENT.getByName("owner"), (agent: Agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+      const record: GitHubThreadRecord = { publicId, events: {} };
+
+      if (waitingOn !== undefined) record.previous = waitingOn;
+
+      state.threads[thread] = record;
+    }, BACKGROUND_CONTEXT),
+  );
 }
 
 async function toolResults(stub: DurableObjectStub<Agent>, publicId: string) {

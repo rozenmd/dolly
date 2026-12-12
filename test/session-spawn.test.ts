@@ -1060,7 +1060,7 @@ it("delivers a worker's report to its parent once, and refuses any other session
 
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 10_000 })
-    .toContain(`No task/session with id \`${other}\``);
+    .toContain(`\`${other}\` is not a task this session spawned or its parent.`);
 
   const reports = async () =>
     (await parentUserTurns(parent)).filter((text) => text.startsWith("[Worker report"));

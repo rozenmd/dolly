@@ -789,21 +789,22 @@ async function reviewSandboxes(number: number, shas: string[]) {
     return Promise.all(
       shas.map(async (sha) => {
         const thread = threads?.threads[`review:${repository}#${number}@${sha}`];
+        const conversation = thread?.id;
 
-        if (!thread) return undefined;
+        if (conversation === undefined) return undefined;
 
         const workspace = await agent["harness"].snapshot(
           ConversationWorkspace,
-          thread.id,
+          conversation,
           BACKGROUND_CONTEXT,
         );
 
         const prepared = await runInDurableObject(
-          env.SANDBOX.getByName(`${thread.id}@${sha}`),
+          env.SANDBOX.getByName(`${conversation}@${sha}`),
           (_, state) => state.storage.get<{ ref: string; readOnly?: true }>("workspace"),
         );
 
-        return { id: String(thread.id), pin: workspace?.pin, prepared };
+        return { id: String(conversation), pin: workspace?.pin, prepared };
       }),
     );
   });

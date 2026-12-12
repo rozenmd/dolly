@@ -6,6 +6,8 @@ import type { SessionLineage, SessionListCounts } from "./session-list";
 import { sameCounts, type RowProjection } from "./session-list-updates";
 import type { ActivityChange } from "./sessions-feed";
 
+export type ReviewOutcome = { status: "succeeded" | "failed"; error?: string };
+
 export type SessionFacts = {
   publicId: string;
 
@@ -22,6 +24,8 @@ export type SessionFacts = {
   kind?: string;
 
   ownWorkspace?: true;
+  review?: true;
+  reviewOutcome?: ReviewOutcome;
 
   wakeAt?: number;
   wakeConversations?: readonly string[];
@@ -53,7 +57,7 @@ type Editable<Row> = { -readonly [Field in keyof Row]: Row[Field] };
 
 export type RowFacts = Pick<
   SessionFacts,
-  "publicId" | "row" | "running" | "activity" | "ownWorkspace"
+  "publicId" | "row" | "running" | "activity" | "ownWorkspace" | "review"
 >;
 
 export function remoteRow(facts: RowFacts, parentId?: string): SavedSession {
@@ -258,27 +262,29 @@ export function addCounts(base: SessionListCounts, extra: SessionListCounts): Se
   };
 }
 
-function inScope(row: SavedSession, scope: SessionScope | undefined) {
+function inScope(facts: RowFacts, scope: SessionScope | undefined) {
   if (scope === undefined || scope === "all") return true;
 
-  const archived = row.archived === true;
+  const archived = facts.row.archived === true;
+  const review = facts.review === true;
 
   switch (scope) {
     case "active":
-      return !archived;
+      return !archived && !review;
     case "archived":
-      return archived;
+      return archived && !review;
     case "reviews":
+      return review;
     case "pinned":
-      return false;
+      return review && !archived && facts.row.pinnedAt !== undefined;
   }
 }
 
-function countInto(counts: SessionListCounts, row: SavedSession, sign: 1 | -1) {
+function countInto(counts: SessionListCounts, facts: RowFacts, sign: 1 | -1) {
   counts.all += sign;
 
   for (const scope of ["active", "archived", "reviews", "pinned"] as const)
-    if (inScope(row, scope)) counts[scope] += sign;
+    if (inScope(facts, scope)) counts[scope] += sign;
 }
 
 export type RemoteRowOptions = {
@@ -381,7 +387,7 @@ function ownWorkspaceOf(facts: readonly SessionFacts[], publicId: string): strin
 }
 
 function orderScope(all: readonly SessionFacts[], scope: SessionScope) {
-  return all.filter((facts) => inScope(facts.row, scope)).sort(byRemoteOrder);
+  return all.filter((facts) => inScope(facts, scope)).sort(byRemoteOrder);
 }
 
 function selectScope(
@@ -393,7 +399,7 @@ function selectScope(
   if (only !== undefined) {
     const facts = all.find((held) => held.publicId === only);
 
-    return facts !== undefined && inScope(facts.row, scope) ? [facts] : NO_FACTS;
+    return facts !== undefined && inScope(facts, scope) ? [facts] : NO_FACTS;
   }
 
   const key = scope ?? "all";
@@ -429,7 +435,7 @@ export function remoteRows(
 
     const row = remoteRow(fact, remote.parents.get(fact.publicId));
 
-    if (!inScope(row, options.scope)) continue;
+    if (!inScope(fact, options.scope)) continue;
     added.push(row);
   }
 
@@ -545,12 +551,29 @@ export class RemoteFacts {
   async save(
     facts: SessionFacts,
     first?: { publicId: PublicSessionId; record: SessionDirRecord },
-  ): Promise<{ stored: boolean; counted: boolean }> {
+  ): Promise<{ stored: boolean; counted: boolean; reviewOutcome?: true }> {
     const stored =
       this.facts.get(facts.publicId) ??
       (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
 
-    if (!newer(facts, stored)) return { stored: false, counted: false };
+    const reviewOutcome = facts.reviewOutcome;
+
+    if (!newer(facts, stored)) {
+      if (reviewOutcome === undefined || stored === undefined)
+        return { stored: false, counted: false };
+
+      if (stored.reviewOutcome === undefined) {
+        const updated = { ...stored, reviewOutcome };
+
+        await this.storage.put(remoteFactsKey(facts.publicId), updated);
+        this.facts.set(facts.publicId, updated);
+      }
+
+      return { stored: false, counted: false, reviewOutcome: true };
+    }
+
+    if (facts.review === true && stored?.reviewOutcome !== undefined)
+      facts = { ...facts, reviewOutcome: stored.reviewOutcome };
 
     await this.storage.put({
       [remoteFactsKey(facts.publicId)]: facts,
@@ -564,7 +587,11 @@ export class RemoteFacts {
 
     this.remember(facts);
 
-    return { stored: true, counted: !sameCounts(counted, this.counted) };
+    return {
+      stored: true,
+      counted: !sameCounts(counted, this.counted),
+      ...(reviewOutcome !== undefined && { reviewOutcome: true as const }),
+    };
   }
 
   remember(facts: SessionFacts) {
@@ -585,9 +612,9 @@ export class RemoteFacts {
   }
 
   private recount(stored: SessionFacts | undefined, facts: SessionFacts) {
-    if (stored !== undefined) countInto(this.counted, stored.row, -1);
+    if (stored !== undefined) countInto(this.counted, stored, -1);
 
-    countInto(this.counted, facts.row, 1);
+    countInto(this.counted, facts, 1);
   }
 
   resetForTests() {
@@ -619,8 +646,8 @@ export class RemoteFacts {
     }
 
     for (const [scope, rows] of this.scopes) {
-      const was = inScope(stored.row, scope);
-      const is = inScope(facts.row, scope);
+      const was = inScope(stored, scope);
+      const is = inScope(facts, scope);
 
       if (was && is && stored.row.updatedAt === facts.row.updatedAt) {
         const index = lowerBound(rows, stored);
@@ -659,7 +686,7 @@ export class RemoteFacts {
     const scopes = new Map<SessionScope, SessionFacts[]>();
 
     for (const [scope, rows] of this.scopes) {
-      const touched = added.filter((facts) => inScope(facts.row, scope));
+      const touched = added.filter((facts) => inScope(facts, scope));
 
       if (touched.length === 0) {
         scopes.set(scope, rows);
