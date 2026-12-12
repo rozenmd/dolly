@@ -644,6 +644,17 @@ test("a refused sign-out everywhere keeps its confirmation and its message", asy
   expect(rects.action.map((button) => button.height)).toEqual([44, 44]);
   expect(rects.action.every((button) => button.width > 200)).toBe(true);
 
+  if (screens) {
+    // The confirmation and its message on a phone, where the row sits below the fold.
+    await page.locator(".device-confirm").evaluate((element) => {
+      element.scrollIntoView({ block: "center" });
+    });
+    await sleep(250);
+    await page.screenshot({ path: join(dir, "everywhere-failure-390-row.png") });
+    await crop(page, ".device-confirm", "everywhere-failure-390-row-2x");
+    await page.setViewportSize({ width: 1280, height: 900 });
+  }
+
   // The action answers now, and this browser goes with the rest.
   state.everywhereStatus = null;
   await page
