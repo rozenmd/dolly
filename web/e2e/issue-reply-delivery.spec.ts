@@ -1,31 +1,11 @@
 import { test } from "vite-plus/test";
+import { issueThread } from "../src/lib/issues";
 import { CdpConnection } from "./browser/cdp";
 import { expect } from "./browser/expect";
-import { Page, sleep } from "./browser/page";
+import { Page, sleep, type WebSocketRoute } from "./browser/page";
 import { startTestWorker } from "./browser/setup";
 import { captureState } from "./screens";
 import { apiRequest, stageReplyFixtures, type ReplyFixtures } from "./issue-reply-fixtures";
-
-/**
- * The reply-notification screens on a production build of the test Worker.
- *
- * Everything is staged through the real HTTP write API (one project assigned to the seeded session,
- * one with no session, one whose session does not exist, the general project, an epic), and the two
- * delivery states a running Worker can reach in a test are awaited on the real alarm: `unassigned`
- * (no owner) and `missing` (an owner id no session has). Retry of the `unassigned` reply is a real
- * `POST …/rearm` whose 200 the Worker answers, and a Retry of the issue's opening comment is its
- * real 404. Three states cannot be driven into a running Worker, so only the issue GET is staged
- * for them: `gave-up` (the alarm gives up after 24 h), `paused` (the project is archived or the
- * tracker turned off in the instant between the comment and its delivery) and a `delivery` value
- * this build does not know.
- * The project live socket is not connected, so a state is exactly what the action being tested
- * produced; every project, issue, comment and answer it reads is the Worker's own.
- *
- * The one write interception is the re-arm POST: held open once to observe "Retrying…" and then
- * forwarded to the real Worker, answered 409 once (no pending reply exists to answer 409 for real),
- * and recorded while forwarded for the two real 404 clicks. The two 409/404 states are named in the
- * report as simulated answers, never as real ones.
- */
 
 /** A request id the re-arm body must carry. */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -230,9 +210,13 @@ test(
 
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      // The live feed would reread a reply after its Retry, racing the state the click produced.
-      // This spec reads what each action shows; the Worker's answers are still its own.
-      await page.routeWebSocket("**/api/projects/events", () => {});
+      let projectSocket: WebSocketRoute | undefined;
+
+      const currentProjectSocket = () => projectSocket;
+
+      await page.routeWebSocket("**/api/projects/events", (socket) => {
+        projectSocket = socket;
+      });
 
       // 1. The sentence under the comment box, for each assignment.
       await open(page, issuePath(fixtures.owned.code, fixtures.owned.number), "#issue-comment");
@@ -341,6 +325,20 @@ test(
       await expect(page.locator(".issue-reply-delivery button")).toBeDisabled();
       await captureState(page, "reply-retrying", ".issue-comment:last-child", { crop: "element" });
 
+      const nonePath = `/projects/${fixtures.none.code}/issues/${fixtures.none.number}`;
+
+      await page.route(`**/api${nonePath}`, async (route) => {
+        const answer = issueThread(await request(nonePath));
+
+        await route.fulfill({
+          json: {
+            ...answer,
+            comments: answer.comments.map((entry) =>
+              entry.id === fixtures.none.comment ? { ...entry, delivery: undefined } : entry,
+            ),
+          },
+        });
+      });
       releaseRearm();
 
       await until(() => rearms.length === 1, "the Retry POST's answer");
@@ -356,6 +354,85 @@ test(
       expect(rearmed.requestId).toMatch(UUID);
 
       await page.unroute(REARM);
+      await page.unroute(`**/api${nonePath}`);
+
+      const raceLine = page.locator(".issue-comment:last-child .issue-reply-delivery");
+      const retryButton = page.locator(".issue-comment:last-child .issue-reply-delivery button");
+      let delivery = "missing";
+      let releasePost!: () => void;
+      let postStarted = false;
+      let holdRead = false;
+      let readHeld = false;
+      let releaseRead!: () => void;
+
+      const postGate = new Promise<void>((resolve) => {
+        releasePost = resolve;
+      });
+
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+
+      await page.route(gonePattern, async (route) => {
+        const answer = issueThread(
+          await request(`/projects/${fixtures.gone.code}/issues/${fixtures.gone.number}`),
+        );
+
+        if (holdRead) {
+          readHeld = true;
+          await readGate;
+        }
+
+        await route.fulfill({
+          json: {
+            ...answer,
+            comments: answer.comments.map((entry) =>
+              entry.id === fixtures.gone.comment ? { ...entry, delivery } : entry,
+            ),
+          },
+        });
+      });
+      await page.route(REARM, async (route) => {
+        postStarted = true;
+        await postGate;
+        await route.fulfill({
+          json: { code: fixtures.gone.code, commentId: fixtures.gone.comment, delivery: "pending" },
+        });
+      });
+
+      projectSocket = undefined;
+      await open(page, issuePath(fixtures.gone.code, fixtures.gone.number), "#issue-comment");
+      await expect(raceLine).toContainText(
+        "Not delivered: the project's session no longer exists.",
+      );
+      await until(() => projectSocket !== undefined, "the routed project socket");
+      await retryButton.click();
+      await until(() => postStarted, "the held retry POST");
+      await expect(retryButton).toHaveText("Retrying…");
+
+      delivery = "paused";
+      const failureLine = "Not delivered: the project is archived or the tracker is off.";
+
+      const socket = currentProjectSocket();
+
+      if (!socket) throw new Error("Project socket did not connect");
+
+      socket.send(JSON.stringify({ type: "projects", version: 1, codes: [fixtures.gone.code] }));
+      await expect(raceLine).toContainText(failureLine);
+      await expect(retryButton).toHaveText("Retrying…");
+
+      holdRead = true;
+      releasePost();
+      await until(() => readHeld, "the authoritative GET after the successful retry POST");
+      await expect(raceLine).toContainText(failureLine);
+      await expect(retryButton).toHaveText("Retrying…");
+      await expect(retryButton).toBeDisabled();
+
+      releaseRead();
+      await expect(retryButton).toHaveText("Retry");
+      await expect(raceLine).toContainText(failureLine);
+      await page.unroute(REARM);
+      await page.unroute(gonePattern);
 
       // 5. A 409: the reply was not in a failed state any more. No pending reply can be held still
       // in a running Worker, so this one answer is simulated; the refetch that follows is real.

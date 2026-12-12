@@ -138,6 +138,7 @@ export function IssueDetail({
   const pendingEpic = useRef<number | null | undefined>(undefined);
   const statusRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const commentRequest = useRef<{ key: string; id: string } | undefined>(undefined);
+  const retryRefresh = useRef(false);
   const retryRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const linkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const unlinkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
@@ -205,8 +206,15 @@ export function IssueDetail({
       setThread(null);
     }
 
+    const finishesRetry = retryRefresh.current;
+
     setError("");
-    void load(controller.signal);
+    void load(controller.signal).then(() => {
+      if (controller.signal.aborted || !finishesRetry) return;
+
+      retryRefresh.current = false;
+      setRetrying(null);
+    });
 
     return () => controller.abort();
   }, [load, reloadVersion, issueKey]);
@@ -351,24 +359,15 @@ export function IssueDetail({
       rearmIssueReply(parsed.code, parsed.number, entry.id, request.id),
     );
 
-    setRetrying(null);
-
     if (outcome === "pending") {
-      // Pending again: its line has nothing left to say.
       retryRequest.current = undefined;
-      setThread((held) =>
-        held
-          ? {
-              ...held,
-              comments: held.comments.map((comment) =>
-                comment.id === entry.id ? { ...comment, delivery: undefined } : comment,
-              ),
-            }
-          : held,
-      );
+      retryRefresh.current = true;
+      setReloadVersion((held) => held + 1);
 
       return;
     }
+
+    setRetrying(null);
 
     if (outcome === "refetch") {
       // Not in a failed state any more: reread and show what the issue says now.
