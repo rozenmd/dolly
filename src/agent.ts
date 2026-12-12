@@ -3474,6 +3474,7 @@ export class Agent extends DurableObject<Env> {
   private reviewDeliveryWatch: TaskId<null> | undefined;
   private reviewOutcome: ReviewOutcome | undefined;
   private reviewOutcomeSent = false;
+  private reviewOutcomeDeferred = false;
   /**
    * The exact push that said the session stopped running, kept until `owner` confirms the wake
    * its parent's `session_turn` wait is owed (`woke: true`). A resend carries the same `seq`, so
@@ -10824,14 +10825,17 @@ export class Agent extends DurableObject<Env> {
 
     const record = await this.harness.getTask(task, BACKGROUND_CONTEXT);
 
-    if (this.reviewDeliveryWatch !== undefined || record === undefined) return;
+    if (this.reviewDeliveryWatch !== undefined) return;
 
-    if (record.state.status === "terminal") this.rememberReviewOutcome(eventRunOutcome(record));
+    if (record === undefined || record.state.status === "terminal")
+      this.rememberReviewOutcome(eventRunOutcome(record));
     else this.watchReviewOutcome(key, task);
   }
 
   private reviewOutcomeReady() {
-    return this.reviewOutcome !== undefined && !this.reviewOutcomeSent;
+    return (
+      this.reviewOutcome !== undefined && !this.reviewOutcomeSent && !this.reviewOutcomeDeferred
+    );
   }
 
   /** A change to the row, running state or activity: fold it into the next push. */
@@ -10996,7 +11000,9 @@ export class Agent extends DurableObject<Env> {
       if (this.factsWakePending !== undefined) {
         this.factsWakeAttempts += 1;
 
-        if (!terminalRetry && this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+        if (this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+          if (terminalRetry) this.reviewOutcomeDeferred = true;
+
           this.factsWakePending = undefined;
           this.factsWakeAttempts = 0;
         }

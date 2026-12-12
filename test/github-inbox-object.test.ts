@@ -566,8 +566,6 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
   );
   await stuck(() => delver.mockRejectedValueOnce(new Error("the session object is unreachable")));
   await stuck(() => delver.mockResolvedValueOnce({ error: "The session is shutting down" }));
-  // An answer in a shape this build cannot read (`task` is not a string): what an object of another
-  // build could answer, and the inbox must retry rather than trust.
   // SAFETY: the RPC boundary carries whatever the object on the other side answered; this is that
   // value's shape, and the test asserts the inbox refuses it.
   await stuck(() => delver.mockResolvedValueOnce({ task: 7 } as never));

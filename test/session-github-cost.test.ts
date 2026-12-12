@@ -1566,7 +1566,6 @@ it("creates a thread's session through its inbox, and `owner` writes no key for 
   expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "seen:123", "taken:123"]);
   expect(await ownerKeysWithPrefix("create-open-github:")).toEqual([]);
 
-  // The creation began the one session, and the delivery is its one task.
   // SAFETY: a 202 GitHub admission names a public id it minted, which names its home.
   const publicId = id as PublicSessionId;
 
@@ -1772,6 +1771,48 @@ it("records one run and projects success with exactly one additional owner facts
     }),
   ).toMatchObject({ stored: true });
   expect((await ownerFacts(id))?.reviewOutcome).toEqual({ status: "succeeded" });
+}, 30_000);
+
+it("retries a lost outcome acknowledgement without writing the outcome twice", async () => {
+  const automation = await createReviewAutomation();
+  const prompt = vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
+
+  reviewMock([]);
+
+  const id = await deliverReview();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+
+  await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
+  await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
+
+  const spies = await instrumentAll(reviewKey);
+  const send = Agent.prototype.sessionFacts;
+  const sequences: number[] = [];
+
+  vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (this: Agent, facts) {
+    const result = await send.call(this, facts);
+
+    if (facts.reviewOutcome !== undefined) {
+      sequences.push(facts.seq);
+
+      if (sequences.length === 1) throw new Error("Lost facts acknowledgement");
+    }
+
+    return result;
+  });
+
+  prompt.mockResolvedValue({ skip: "stale" });
+  await stub.nudgeReview();
+  await expect.poll(() => runInDurableObject(stub, (agent) => agent["factsRetryAt"])).toBeDefined();
+  await runInDurableObject(stub, async (agent) => {
+    agent["factsRetryAt"] = Date.now() - 1;
+    await agent.alarm();
+  });
+  expect(sequences).toEqual([expect.any(Number), sequences[0]]);
+  expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
+  expect((await owner().automationRead(automation))?.runs).toMatchObject([
+    { status: "succeeded", sessionId: id },
+  ]);
 }, 30_000);
 
 it("accepts the webhook before creation and writes the run only after setup", async () => {

@@ -518,8 +518,6 @@ it("never says it ended from a read it could not make", async () => {
 
   silent.mockRestore();
 
-  // And an inbox answering a shape this build cannot read: the object says the task has ended, and
-  // that alone must not end the successor's wait either.
   // SAFETY: the RPC boundary carries whatever the object on the other side answered; this is that
   // value's shape, and the test asserts the join refuses it.
   const unreadable = vi

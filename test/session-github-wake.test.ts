@@ -550,10 +550,6 @@ it("a predecessor whose end is lost wakes the waiter on its own backstop, once p
   const nudged = vi.spyOn(Agent.prototype, "nudgeReview");
   const endsOf = (thread: string) => ended.mock.calls.filter(([, named]) => named === thread);
 
-  // The one end a `finally` cannot send: the process that would have told `owner` is gone. Only the
-  // PREDECESSOR's end is lost - the waiting review's own phase runs still report theirs - and an
-  // abort that does reach that `finally` notifies, which is why this removes the call rather than
-  // only killing the run.
   // SAFETY: the private method is this prototype's, and the replacement calls it with the same
   // receiver and arguments the deliver phase passes.
   const original = Agent.prototype["notifyReviewEnded"];
@@ -1055,9 +1051,6 @@ it("a sweep that nudges an awake waiter costs it no further backoff", async () =
   const ended = vi.spyOn(Agent.prototype, "githubReviewEnded");
   const endsOf = (thread: string) => ended.mock.calls.filter(([, named]) => named === thread);
 
-  // The one end a `finally` cannot send: the process that would have told `owner` is gone. An abort
-  // that does reach that `finally` notifies (case 3 above measures it), so the lost end is made by
-  // dropping the call for the predecessor's thread only.
   // SAFETY: the private method is this prototype's, and the replacement calls it with the same
   // receiver and arguments the deliver phase passes.
   const original = Agent.prototype["notifyReviewEnded"];
