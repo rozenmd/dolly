@@ -317,7 +317,9 @@ export class GitHubInbox extends DurableObject<Env> {
     // number of unreadable records can hide a readable delivery behind them.
     // Start past the last key an earlier run gave up on, so more unreadable records than one run
     // can page over still never hide a readable delivery: each run resumes where the last stopped.
-    const state = Option.getOrUndefined(Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)));
+    const state = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
+    );
 
     let cursor = state?.after;
     let pages = 0;
@@ -379,7 +381,9 @@ export class GitHubInbox extends DurableObject<Env> {
     }
 
     if (readable.length === 0 && cursor !== undefined) {
-      const now = Option.getOrUndefined(Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)));
+      const now = Option.getOrUndefined(
+        Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
+      );
 
       if (now !== undefined)
         await this.ctx.storage.put(DRAIN_KEY, { ...now, after: cursor } satisfies Drain);
