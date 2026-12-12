@@ -1,7 +1,6 @@
 import { env } from "cloudflare:workers";
 import {
   abortAllDurableObjects,
-  listDurableObjectIds,
   reset,
   runDurableObjectAlarm,
   runInDurableObject,
@@ -382,23 +381,8 @@ async function created(delivery: GitHubDelivery): Promise<PublicSessionId> {
   return answered.publicId;
 }
 
-/**
- * Empty every inbox object's storage: `test/storage.ts`'s `resetStorage` lists the namespaces it
- * clears and does not list `GITHUB_INBOX` yet, so an inbox stopped by `abortAllDurableObjects()`
- * keeps its keys (a `seen:` from an earlier test makes the next test's first delivery a duplicate).
- * Waking each one first is that helper's own remedy for a stopped object.
- */
-async function clearInboxes() {
-  for (const id of await listDurableObjectIds(env.GITHUB_INBOX))
-    await runInDurableObject(env.GITHUB_INBOX.get(id), async (_, state) => {
-      await state.storage.deleteAlarm();
-      await state.storage.deleteAll();
-    });
-}
-
 beforeEach(async () => {
   await reset();
-  await clearInboxes();
   await connectOpenAI();
   await seedOwner();
   githubMock();
@@ -849,13 +833,13 @@ it("delivers a delivery accepted while the alarm was disarmed once the next acce
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:101", "taken:102"]);
 }, 90_000);
 
-// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here):
-// `src/github-inbox-object.ts:305` lists `pending` with `limit: 1`, so every iteration of the drain
-// loop reads the same first key, and the unreadable branch's `continue` (`:329`) re-reads that key
-// ten times instead of moving past it. An unreadable pending record therefore WEDGES the inbox: the
-// records after it are never delivered. The test asserts the documented behaviour - left byte for
-// byte, logged once each, and the deliveries after them still taken - so it passes as soon as the
-// drain reads past an unreadable key (a cursor, or a skip set) instead of re-reading it.
+// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here): the drain's
+// `list({ prefix: PENDING_PREFIX, limit: 1 })` makes every loop iteration read the same first key,
+// and the unreadable branch's `continue` then re-reads that key for the rest of the run instead of
+// moving past it. An unreadable pending record therefore WEDGES the inbox: the records after it are
+// never delivered. The test asserts the documented behaviour - left byte for byte, logged once
+// each, and the deliveries after them still taken - so it passes as soon as the drain reads past an
+// unreadable key (a cursor, or a skip set) instead of re-reading it.
 it.fails("logs an unreadable pending record once, leaves it as it is, and still delivers the rest", async () => {
   await switchGitHubOn();
 
