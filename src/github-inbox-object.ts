@@ -333,10 +333,13 @@ export class GitHubInbox extends DurableObject<Env> {
 
       if (!answered) return false;
 
-      // One commit: the delivery is no longer pending and is recorded as taken, so the join's
-      // question (`pending`) answers "taken" from the same write that ends the wait.
-      await this.ctx.storage.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
-      await this.ctx.storage.delete(pendingKey);
+      // ONE transaction: the delivery stops being pending and becomes taken in the same commit, so
+      // the join's question (`pending`) can never see a delivery that is neither waiting nor taken,
+      // and a crash between the two writes is impossible.
+      await this.ctx.storage.transaction(async (tx) => {
+        await tx.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
+        await tx.delete(pendingKey);
+      });
     }
 
     return false;

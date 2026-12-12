@@ -182,7 +182,6 @@ import {
   GitHubDeliverySchema,
   GitHubDeliveries,
   GitHubThreads,
-  readGitHubDeliverAnswer,
   readGitHubDeliveryLiveAnswer,
   previousReviewOf,
   reviewThreadDeliveryKey,

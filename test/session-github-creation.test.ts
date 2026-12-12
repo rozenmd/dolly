@@ -16,7 +16,6 @@ import { sessionMetadataKey } from "../src/model-defaults";
 import { ConversationWorkspace, READ_ONLY_TOOLS } from "../src/workspace";
 import {
   GITHUB_CLAIM_PREFIX,
-  GitHubDeliveries,
   GitHubThreads,
   githubClaimKey,
   githubThreadKey,

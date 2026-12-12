@@ -238,6 +238,7 @@ export function reviewThreadDeliveryKey(key: string): string | undefined {
  * boundary that takes one, so a call carrying something else is refused before anything is read.
  */
 export const GitHubDeliverySchema = Schema.Union([GitHubEvent, GitHubReview]);
+
 /** The idempotency key a review's first prompt is submitted under: one per reviewed head. */
 export const reviewRequestId = (review: Review) =>
   `github:review:${review.repository}#${review.number}:${review.sha}`;
