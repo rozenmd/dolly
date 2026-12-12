@@ -5163,7 +5163,7 @@ it.for([
       });
 
       await alarmAt(next);
-      expect(scan.mock.calls.filter(([doc]) => doc === AutomationDoc)).toEqual([]);
+      expect(scan.mock.calls.filter(([doc]) => Object.is(doc, AutomationDoc))).toEqual([]);
       scan.mockRestore();
     }
 
