@@ -374,13 +374,18 @@ export function IssueFormModal({
         <label className="issue-field">
           <span>Description</span>
           <textarea
+            id="issue-description"
             className="input issue-description-input"
             maxLength={descriptionMax}
             value={description}
+            aria-describedby="issue-description-count"
             onChange={(event) => setDescription(event.target.value)}
           />
         </label>
-        <p className={`field-count ${description.length === descriptionMax ? "at-limit" : ""}`}>
+        <p
+          id="issue-description-count"
+          className={`field-count ${description.length === descriptionMax ? "at-limit" : ""}`}
+        >
           {description.length.toLocaleString()} / {descriptionMax.toLocaleString()}
         </p>
 
@@ -473,7 +478,7 @@ export function IssueFormModal({
         {form.kind === "project-manage" && form.code !== "GEN" && !confirmArchive && (
           <button
             type="button"
-            className="secondary-button error-text"
+            className="secondary-button error-text archive-button"
             disabled={busy}
             onClick={() => setConfirmArchive(true)}
           >
@@ -482,8 +487,8 @@ export function IssueFormModal({
         )}
 
         {confirmArchive && (
-          <div className="archive-confirm" role="alert">
-            <p>
+          <div className="archive-confirm" role="group" aria-labelledby="archive-confirm-title">
+            <p id="archive-confirm-title">
               Archive {form.kind === "project-manage" ? form.code : "this project"}? It will be
               hidden from the tracker until you unarchive it in Settings.
             </p>
@@ -498,7 +503,7 @@ export function IssueFormModal({
               </button>
               <button
                 type="button"
-                className="secondary-button error-text"
+                className="primary-button archive-confirm-yes"
                 disabled={busy}
                 onClick={() => void archive()}
               >
@@ -508,14 +513,16 @@ export function IssueFormModal({
           </div>
         )}
 
-        <div className="issue-form-actions">
-          <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="primary-button" disabled={busy}>
-            {busy ? "Saving…" : "Save"}
-          </button>
-        </div>
+        {!confirmArchive && (
+          <div className="issue-form-actions">
+            <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="primary-button" disabled={busy}>
+              {busy ? "Saving…" : "Save"}
+            </button>
+          </div>
+        )}
       </form>
     </Modal>
   );

@@ -363,9 +363,10 @@ test(
       });
       await open(page, "/settings/account", "#issue-tracker");
       await expect(
-        page.getByText("Projects and issues inside Dolly. On by default; turn it off here.", {
-          exact: true,
-        }),
+        page.getByText(
+          "Projects and issues inside Dolly. Turn it on to show Issues in the sidebar.",
+          { exact: true },
+        ),
       ).toBeVisible();
       const toggle = page.locator("#issue-tracker");
 
@@ -380,6 +381,11 @@ test(
       await toggle.click();
       await expect.poll(async () => (await setting()).enabled).toBe(true);
       await expect.poll(async () => await toggle.evaluate(toggleChecked)).toBe(true);
+      await expect(
+        page.getByText("Projects and issues inside Dolly. On by default; turn it off here.", {
+          exact: true,
+        }),
+      ).toBeVisible();
       await expect(page.locator("html")).toHaveAttribute("data-tracker-changed", "1");
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "settings-default-on-1440");
@@ -414,7 +420,6 @@ test(
       await issuesLink.click();
       await expect(page).toHaveURL(/\/issues$/);
       await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
-
       await dismissDialog(page);
 
       // The three sections, their whole-project counts, and the rows All projects merges.
@@ -480,7 +485,9 @@ test(
       await shot(page, "search-match-1440");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "search-match-390");
+      await shotClip(page, ".issues-inner", "search-match-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-inner", "search-match-1280-2x");
       await expect(page.getByText(acmeNeeds[0]!.title, { exact: true })).toBeVisible();
       await expect(page.getByText(acmeNeeds[1]!.title, { exact: true })).toHaveCount(0);
       await search.fill("");
@@ -493,7 +500,9 @@ test(
       await shot(page, "search-none-1440");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "search-none-390");
+      await shotClip(page, ".issues-inner", "search-none-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-inner", "search-none-1280-2x");
       await expect(page.locator(".issues-section")).toHaveCount(0);
       await page.getByRole("button", { name: "Clear search and epic", exact: true }).click();
       await expect(needsHeading).toHaveText("Needs you 2", { timeout: 15_000 });
@@ -533,6 +542,21 @@ test(
 
       await createProject(paging, "Paging");
 
+      // The empty tracker, before the paging fixtures fill it.
+      await page.reload();
+      await expect(page.locator(".issues-view")).toBeVisible({ timeout: 15_000 });
+      await dismissDialog(page);
+      await selectProject(page, `${paging} · Paging`);
+      await expect(page.getByText("No issues yet", { exact: true })).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "empty-tracker-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-inner", "empty-tracker-1280-2x");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "empty-tracker-390");
+      await shotClip(page, ".issues-inner", "empty-tracker-390-2x");
+      await page.setViewportSize({ width: 1280, height: 900 });
+
       for (let number = 0; number < 51; number += 1)
         await createIssue(paging, `Paged issue ${number + 1}`, "done");
 
@@ -549,8 +573,11 @@ test(
       await expect(pagedRows).toHaveCount(50);
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "done-expanded-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-inner", "done-expanded-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "done-expanded-390");
+      await shotClip(page, ".issues-inner", "done-expanded-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
 
       // A filter over a partly loaded section says the matches are loaded rows only.
@@ -560,17 +587,44 @@ test(
       await expect(page.getByText("Showing loaded matches.", { exact: true })).toBeVisible();
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "showing-loaded-matches-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-inner", "showing-loaded-matches-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "showing-loaded-matches-390");
+      await shotClip(page, ".issues-inner", "showing-loaded-matches-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
       await pagedSearch.fill("");
 
       const more = page.locator('section[aria-labelledby="issues-done"] .issues-more');
 
       await expect(more).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await more.evaluate((element) => element.scrollIntoView({ block: "center" }));
+      await sleep(350);
+      await shot(page, "done-more-390");
+      await shotClip(page, ".issues-more", "done-more-390-2x");
+      await page.setViewportSize({ width: 1280, height: 900 });
       await more.click();
       await expect(pagedRows).toHaveCount(51, { timeout: 10_000 });
       await expect(more).toHaveCount(0);
+
+      // A genuinely long title wraps in the row and the detail heading instead of overflowing.
+      const longTitle =
+        "A genuinely long issue title that keeps going across several lines so the layout has to wrap it cleanly on a phone";
+
+      await createIssue(paging, longTitle, "done");
+      await page.reload();
+      await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
+      await dismissDialog(page);
+      await selectProject(page, `${paging} · Paging`);
+      await page.locator('input[aria-label="Search issues by title"]').fill("genuinely long");
+      await expect(page.getByText(longTitle, { exact: true })).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "long-title-1440");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "long-title-390");
+      await shotClip(page, ".issues-inner", "long-title-390-2x");
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       // On a phone each row is at least 44px and stacks the title under the key and time.
       await page.setViewportSize({ width: 390, height: 844 });
@@ -985,10 +1039,21 @@ test(
       const unarchive = page.locator(`button[aria-label="Unarchive ${renamedProject}"]`);
 
       await expect(unarchive).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       await shot(page, "settings-archived-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issue-tracker-row", "settings-archived-1280-2x");
+      await shotClip(page, ".archived-projects", "settings-archived-list-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       await shot(page, "settings-archived-390");
+      await shotClip(page, ".issue-tracker-row", "settings-archived-390-2x");
+      await unarchive.evaluate((element) => element.scrollIntoView({ block: "center" }));
+      await sleep(350);
+      await shot(page, "settings-archived-390-list");
+      await shotClip(page, ".archived-projects", "settings-archived-list-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
       await unarchive.click();
       await expect(unarchive).toHaveCount(0, { timeout: 15_000 });
@@ -1023,8 +1088,10 @@ test(
       await expect(page.getByText("The move failed.", { exact: true })).toBeVisible();
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "error-status-rollback-1440");
+      await shotClip(page, ".issue-detail", "error-status-rollback-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "error-status-rollback-390");
+      await shotClip(page, ".issue-detail", "error-status-rollback-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
 
       // A detail whose read fails says so and offers Retry.
@@ -1036,8 +1103,10 @@ test(
       await expect(page.locator(".issue-detail .inline-alert .secondary-button")).toBeVisible();
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "error-detail-1440");
+      await shotClip(page, ".issue-detail", "error-detail-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "error-detail-390");
+      await shotClip(page, ".issue-detail", "error-detail-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
 
       // A failed list answers an alert with Retry; Retry asks again (two needs-you list hits), not
@@ -1060,8 +1129,11 @@ test(
       expect(listNeedsHits).toBe(2);
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "error-list-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-inner", "error-list-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "error-list-390");
+      await shotClip(page, ".issues-inner", "error-list-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
 
       // Off means the link is gone and the page says how to turn it back on.
@@ -1076,13 +1148,23 @@ test(
       await expect.poll(async () => (await setting()).enabled).toBe(false);
       await expect.poll(async () => await closing.evaluate(toggleChecked)).toBe(false);
       await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       await shot(page, "settings-off-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issue-tracker-row", "settings-off-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       await shot(page, "settings-off-390");
+      await shotClip(page, ".issue-tracker-row", "settings-off-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
 
       await open(page, "/", "#workspace-navigation");
       await sleep(1_000);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "tracker-off-app-1440");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "tracker-off-app-390");
+      await page.setViewportSize({ width: 1280, height: 900 });
       await expect(page.locator('a[href="/issues"]')).toHaveCount(0);
 
       await open(page, "/issues", ".empty-state");
@@ -1097,6 +1179,39 @@ test(
       await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".empty-state");
       await expect(page.getByText("The issue tracker is off", { exact: true })).toBeVisible();
       expect(detailFetches).toBe(0);
+
+      // Loading skeleton, staged last: hold the list reads, capture, then release and finish.
+      await setTracker(true);
+
+      let releaseLoading!: () => void;
+
+      const loadingGate = new Promise<void>((resolve) => {
+        releaseLoading = resolve;
+      });
+
+      await page.route("**/api/projects/*/issues?**", async (route) => {
+        await loadingGate;
+
+        const target = new URL(route.request().url());
+        const response = await fetch(new URL(`${target.pathname}${target.search}`, base));
+
+        return route.fulfill({
+          status: response.status,
+          headers: { "content-type": "application/json" },
+          body: await response.text(),
+        });
+      });
+      await page.goto("/issues");
+      await expect(page.locator(".issues-loading")).toBeVisible({ timeout: 15_000 });
+      await dismissDialog(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await shot(page, "loading-skeleton-1440");
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await shotClip(page, ".issues-loading", "loading-skeleton-1280-2x");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await shot(page, "loading-skeleton-390");
+      await shotClip(page, ".issues-loading", "loading-skeleton-390-2x");
+      releaseLoading();
     } finally {
       // Hide only this run's fixtures, then leave the switch off. Pre-existing projects stay as
       // they were; a second run over this store sees none of the first run's rows.

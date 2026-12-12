@@ -1987,6 +1987,7 @@ export function WorkspaceApp() {
                     issueOpen && tracker.enabled === true ? (
                       parseEpicKey(issueKey) ? (
                         <EpicDetail
+                          key={issueKey}
                           epicKey={issueKey}
                           live={tracker.live}
                           onChanged={() => {

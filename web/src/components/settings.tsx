@@ -321,11 +321,13 @@ function IssueTrackerSetting() {
 
   return (
     <>
-      <label className="connection-row">
+      <label className="connection-row issue-tracker-row">
         <span className="connection-label">
           Issue tracker
           <span className="muted">
-            Projects and issues inside Dolly. On by default; turn it off here.
+            {enabled === false
+              ? "Projects and issues inside Dolly. Turn it on to show Issues in the sidebar."
+              : "Projects and issues inside Dolly. On by default; turn it off here."}
           </span>
         </span>
         <input

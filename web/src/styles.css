@@ -2754,6 +2754,22 @@ code.summary-label {
   justify-content: flex-end;
   gap: 8px;
 }
+.archive-confirm-yes {
+  background: #b42318;
+  border-color: #b42318;
+  color: #fff;
+}
+.archive-confirm-yes:hover:not(:disabled) {
+  background: #912018;
+  border-color: #912018;
+}
+.issue-pull-form .input:disabled,
+.issue-pull-form .secondary-button:disabled {
+  opacity: 0.4;
+  background: #161616;
+  color: var(--faint);
+  cursor: not-allowed;
+}
 .archived-projects {
   display: flex;
   flex-direction: column;
@@ -2829,11 +2845,55 @@ code.summary-label {
   .issues-actions .secondary-button {
     min-height: 44px;
   }
-  .issue-detail .icon-button {
+  .issue-detail .icon-button,
+  .epic-detail .icon-button,
+  .modal .icon-button {
     width: 44px;
     height: 44px;
     min-width: 44px;
     min-height: 44px;
+  }
+  .issues-inner .empty-state .secondary-button,
+  .inline-alert .secondary-button,
+  .issue-form .archive-button,
+  .archive-confirm-actions button,
+  .archived-projects .secondary-button,
+  .connection-row:has(.chief-name-input) button[type="submit"] {
+    min-height: 44px;
+    height: 44px;
+  }
+  /* A 44x44 checkbox hit area; the 36x20 switch drawing sits centered inside it. */
+  .issue-tracker-row {
+    min-height: 44px;
+  }
+  .issue-tracker-row input.switch {
+    width: 44px;
+    height: 44px;
+    background: transparent;
+  }
+  .issue-tracker-row input.switch::before {
+    content: "";
+    position: absolute;
+    top: 12px;
+    left: 4px;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 14%);
+    transition: background 120ms ease;
+  }
+  .issue-tracker-row input.switch::after {
+    top: 14px;
+    left: 6px;
+  }
+  .issue-tracker-row input.switch:checked {
+    background: transparent;
+  }
+  .issue-tracker-row input.switch:checked::before {
+    background: var(--blue);
+  }
+  .issue-tracker-row input.switch:checked::after {
+    transform: translateX(16px);
   }
   .issues-actions .secondary-button,
   .issues-search {

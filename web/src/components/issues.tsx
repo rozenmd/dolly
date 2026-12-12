@@ -14,6 +14,7 @@ import {
   readNeedsYou,
   readProjects,
   epicDisplayKey,
+  liveCodesMatch,
   sectionFromPages,
   statusClass,
   statusTitle,
@@ -469,14 +470,24 @@ export function IssuesView({
       epicCache.current.clear();
     }
 
-    if (liveCodes && effective && !liveCodes.split(",").includes(effective)) return;
+    // Match the URL code and the loaded canonical code, as the issue panel does: a rename or a
+    // frame that spells a project differently must not leave the epic pills stale.
+    if (
+      liveCodes &&
+      !liveCodesMatch(
+        liveCodes.split(","),
+        selected,
+        projectsRef.current.find((project) => project.code === effective)?.code,
+      )
+    )
+      return;
 
     // A matching event can change an epic's derived counts and status; refetch the toolbar with
     // the rows rather than serving a stale cache hit.
     if (effective) epicCache.current.delete(effective);
 
     setReloadVersion((held) => held + 1);
-  }, [liveSequence, liveKind, liveCodes, effective]);
+  }, [liveSequence, liveKind, liveCodes, selected, effective]);
 
   async function showMore(status: IssueStatus) {
     if (view.phase !== "ready") return;
