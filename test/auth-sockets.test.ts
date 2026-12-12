@@ -12,7 +12,7 @@ import { Agent } from "../src/agent";
 import { DIRECTORY, Projects } from "../src/projects";
 import { SID_RECHECK_MS, socketHostForTests, type SocketAttachment } from "../src/socket-sign-in";
 import { sessionObjectNameOf } from "./session-id";
-import { headers, signIn, signInBrowser } from "./session";
+import { headers, signIn, signInBrowser, tokenHash } from "./session";
 import { mockFetch } from "./titles";
 
 /**
@@ -347,6 +347,93 @@ it("registers one socket per sign-in per host, and a second socket adds no regis
       first.socket.close();
       second.socket.close();
     }
+  }
+});
+
+it("signs one sign-in's sockets out with 4001 and leaves another sign-in streaming", async () => {
+  const { hosted, homed } = await sessions();
+
+  await env.PROJECTS.getByName(DIRECTORY).setSettings({ enabled: true });
+
+  const hosts = [
+    sessionsFeed(),
+    stream(hosted, "owner", mine.cookie),
+    stream(homed, sessionObjectNameOf(homed), mine.cookie),
+    projectsFeed(),
+  ];
+
+  for (const [index, host] of hosts.entries()) {
+    // One doomed browser per host: a revoked sign-in cannot open the next host's socket to check it.
+    const doomedBrowser = await signInBrowser(`doomed-browser-${index}`);
+    const doomed = await open(host.path, doomedBrowser.cookie);
+    const survives = await open(host.path, other.cookie);
+
+    try {
+      const revoked = await SELF.fetch(`${devices}/${doomedBrowser.sid}`, {
+        method: "DELETE",
+        headers: { Cookie: other.cookie },
+      });
+
+      expect(revoked.status).toBe(200);
+
+      // The host closes it through `auth`: the feed's last frame where the protocol has one, then
+      // the sign-out code every `SID` socket gets.
+      await expect
+        .poll(() => doomed.closed(), { timeout: 5_000 })
+        .toEqual({
+          code: SOCKET_SIGNED_OUT,
+          reason: SOCKET_SIGNED_OUT_REASON,
+        });
+
+      if (host.tag !== "stream")
+        expect(doomed.frames.at(-1)).toBe(JSON.stringify({ type: "auth", state: "revoked" }));
+
+      // Nothing of that sign-in's is left in the object, and the other browser is untouched.
+      expect(await host.sockets(doomedBrowser.sid)).toBe(0);
+      expect(survives.closed()).toBeUndefined();
+
+      const before = survives.frames.length;
+
+      await host.frame(other.cookie);
+      await expect.poll(() => survives.frames.length, { timeout: 5_000 }).toBeGreaterThan(before);
+    } finally {
+      doomed.socket.close();
+      survives.socket.close();
+    }
+  }
+});
+
+it("signs every sign-in out, closing each host's sockets", async () => {
+  const feed = sessionsFeed();
+  const firstFeed = await open(feed.path, mine.cookie);
+  const otherFeed = await open(feed.path, other.cookie);
+
+  try {
+    const revoked = await SELF.fetch(devices, {
+      method: "DELETE",
+      headers: { Cookie: mine.cookie },
+    });
+
+    expect(revoked.status).toBe(200);
+
+    await expect
+      .poll(() => firstFeed.closed(), { timeout: 5_000 })
+      .toEqual({
+        code: SOCKET_SIGNED_OUT,
+        reason: SOCKET_SIGNED_OUT_REASON,
+      });
+    await expect
+      .poll(() => otherFeed.closed(), { timeout: 5_000 })
+      .toEqual({
+        code: SOCKET_SIGNED_OUT,
+        reason: SOCKET_SIGNED_OUT_REASON,
+      });
+
+    expect(await feed.sockets(mine.sid)).toBe(0);
+    expect(await feed.sockets(other.sid)).toBe(0);
+  } finally {
+    firstFeed.socket.close();
+    otherFeed.socket.close();
   }
 });
 
@@ -727,4 +814,68 @@ it("costs exactly one Auth call per upgrade and none per message on an open stre
   } finally {
     socket.socket.close();
   }
+});
+
+it("closes a socket whose host failed once, on auth's own retry", async () => {
+  const feed = sessionsFeed();
+  const socket = await open(feed.path, mine.cookie);
+  const real = Agent.prototype.closeSocketsFor;
+  let attempts = 0;
+
+  // The first close is lost; the second is the alarm's retry, and it is answered.
+  Object.defineProperty(Agent.prototype, "closeSocketsFor", {
+    configurable: true,
+    value: async function (this: Agent, sid: string) {
+      attempts += 1;
+
+      if (attempts === 1) throw new Error("the socket host did not answer");
+
+      return real.call(this, sid);
+    },
+  });
+
+  try {
+    expect((await SELF.fetch(`${devices}/${mine.sid}`, { method: "DELETE", headers })).status).toBe(
+      200,
+    );
+    expect(socket.closed()).toBeUndefined();
+    expect(await registered(mine.sid)).toMatchObject({ pending: ["agent:owner"] });
+
+    expect(await env.AUTH.getByName("auth").retrySocketCloses(Date.now())).toEqual({ ok: true });
+
+    await expect
+      .poll(() => socket.closed(), { timeout: 5_000 })
+      .toEqual({
+        code: SOCKET_SIGNED_OUT,
+        reason: SOCKET_SIGNED_OUT_REASON,
+      });
+    expect(await registered(mine.sid)).toBeUndefined();
+  } finally {
+    Object.defineProperty(Agent.prototype, "closeSocketsFor", {
+      configurable: true,
+      value: real,
+    });
+    socket.socket.close();
+  }
+});
+
+it("refuses a socket for a sign-in whose renewal record is gone, though its cookie is still live", async () => {
+  const stale = await signInBrowser("expired-browser");
+
+  // Expired and pruned: the sign-in has no record left, and it was never revoked. The access cookie
+  // it still holds is valid for its remaining minutes, so only the `auth` question can refuse it.
+  const hash = await tokenHash("expired-browser");
+
+  await runInDurableObject(env.AUTH.getByName("auth"), (_, state) =>
+    state.storage.delete(`auth:renewal:${hash}`),
+  );
+
+  const feed = sessionsFeed();
+  const refused = await SELF.fetch(`${worker}${feed.path}`, {
+    headers: { Cookie: stale.cookie, Upgrade: "websocket", Origin: worker },
+  });
+
+  expect(refused.status).toBe(401);
+  expect(await refused.json()).toEqual(SIGNED_OUT_ELSEWHERE);
+  expect(await feed.sockets(stale.sid)).toBe(0);
 });
