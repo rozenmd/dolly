@@ -16,14 +16,12 @@ const ScheduledList = Schema.Struct({ scheduled: Schema.Array(ScheduledPrompt) }
 
 const path = (session: string) => `/sessions/${encodeURIComponent(session)}/scheduled`;
 
-/** The session's pending scheduled prompts, soonest first. */
 export async function scheduledPrompts(session: string, signal?: AbortSignal) {
   return Schema.decodeUnknownSync(Schema.fromJsonString(ScheduledList))(
     await request(path(session), undefined, signal),
   ).scheduled;
 }
 
-/** Sends `content` to the session at `at`, as if the owner typed it then. */
 export async function schedulePrompt(
   session: string,
   input: { content: string; at: Date; requestId: string },
@@ -39,7 +37,6 @@ export async function cancelScheduledPrompt(session: string, id: string) {
   await request(`${path(session)}/${encodeURIComponent(id)}`, undefined, undefined, "DELETE");
 }
 
-/** "in 45m", "in 3h", "in 2d": a short countdown to a future time. */
 export function untilLabel(at: number, now: number) {
   const ms = at - now;
 
@@ -54,10 +51,6 @@ export function untilLabel(at: number, now: number) {
 
 const time = (date: Date) => date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
-/**
- * Slack-style quick picks: later today, tomorrow morning and next Monday morning, local time,
- * keeping only those still ahead and within the server's 7-day limit.
- */
 export function quickPicks(now: Date) {
   const picks: { label: string; at: Date }[] = [];
   const limit = now.getTime() + 7 * 86_400_000;
@@ -90,7 +83,6 @@ export function quickPicks(now: Date) {
 
 const pad = (value: number) => String(value).padStart(2, "0");
 
-/** A local date as an `<input type="date">` value. */
 export function dateInput(date: Date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }

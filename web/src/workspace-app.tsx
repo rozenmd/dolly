@@ -82,21 +82,17 @@ import { useSessionSummary } from "./lib/session-summary";
 import { usePhone } from "./components/threads";
 import { workspaceMain, workspaceOf, workspaceRows, workspaceTabs } from "./lib/workspaces";
 
-/** A queued message taken back into the composer, as the owner typed it (unredacted). */
 const QueuedEdit = Schema.fromJsonString(Schema.Struct({ content: Schema.String }));
 
 const cacheStorageKey = "dolly.sessions.cache.v2";
 const legacyRowsKey = "dolly.sessions.cache.v1";
 const legacyVersionKey = "dolly.sessions.version.v1";
 
-// A versioned snapshot starts with exactly the Active response, in server order. All remaining
-// rows are other scopes. Only the server knows membership (a work session can look like a review).
 type ActiveProof = { version: number; activeCount: number };
 
 const decodeUpdate = Schema.decodeUnknownSync(Schema.fromJsonString(SessionUpdateResult));
 const decodeRename = Schema.decodeUnknownSync(Schema.fromJsonString(SessionRenameResult));
 
-/** Model settings the composer can change on a session; each applies from the next request. */
 type SessionChange = {
   model?: string;
   thinkingLevel?: string;
@@ -104,7 +100,6 @@ type SessionChange = {
   autoFallback?: boolean;
 } & WorkerChange;
 
-/** The model settings new sessions start with. */
 type DefaultSettings = Required<Omit<SessionChange, keyof WorkerChange>>;
 
 type ListScope = "archived" | "reviews" | "pinned";
@@ -122,14 +117,13 @@ export function WorkspaceApp() {
   const [setupError, setSetupError] = useState("");
   const [sessions, setSessions] = useState<readonly SavedSession[]>([]);
   const sessionListRef = useRef(sessions);
-  /** The server list version the held sessions describe; absent until a list has been received. */
+
   const sessionVersionRef = useRef<number | undefined>(undefined);
-  // Unlike the feed cursor, this is cleared when a local edit changes the held Active body.
+
   const activeProof = useRef<ActiveProof | undefined>(undefined);
-  /** Only the first successful list replaces the browser cache; later responses merge scopes. */
+
   const listReady = useRef(false);
-  // Archived and review rows load on demand; their ETags share the global version but not the
-  // active scope's in-flight refresh or its cached cache key.
+
   const scopeVersions = useRef(new Map<ListScope, number | undefined>());
   const scopeRequests = useRef(new Set<ListScope>());
   const staleScopes = useRef(new Set<ListScope>());
@@ -140,35 +134,31 @@ export function WorkspaceApp() {
   const visibleScope = useRef<"active" | "archived">("active");
   const [archivedCount, setArchivedCount] = useState(0);
 
-  // Titles saving now, by session: shown over the list until the server answers, never cached.
   const [pendingTitles, setPendingTitles] = useState<
     Readonly<Record<string, { title: string; attempt: number }>>
   >({});
 
   const renameAttempts = useRef(0);
-  // The latest settings edit of each session field (`<session>:<field>`), so a failed edit rolls
-  // back only the fields no newer edit has changed since.
+
   const settingEdits = useRef(new Map<string, number>());
   const settingEditCount = useRef(0);
   const [sessionsReady, setSessionsReady] = useState(false);
   const [listFailure, setListFailure] = useState<ListFailure>();
   const listWatcher = useRef<ReturnType<typeof watchSessionList>>(undefined);
-  // A session reopened from cache is provisional until the list confirms it.
+
   const [remembered, setRemembered] = useState("");
   const startupPrompted = useRef(false);
-  // The session the URL names: /workspace/<workspaceId>/session/<sessionId>, or /session/<sessionId>.
+
   const params = useParams({ strict: false });
-  // A deep link typed in another case is the same session: normalise before it becomes selection
-  // state, so the sidebar row, the API and the address all agree on one id.
+
   const routed = canonicalSessionId(params.sessionId ?? "");
-  // Undefined leaves the root undecided; an explicit choice (including nothing) wins over cache.
+
   const [chosen, setChosen] = useState<string | undefined>(routed || undefined);
   const [snapshot, setSnapshot] = useState<typeof Snapshot.Type | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
-  // The feed has its own URL, /feed, so it survives reloads and can be linked to. Read from the
-  // route match, not the location, so it changes in step with `params` on back/forward.
+
   const feed = Boolean(useMatch({ from: "/_app/feed", shouldThrow: false }));
-  // The Issues page has its own URL too, so the workspace behind it neither renders nor takes it.
+
   const issuesOpen = Boolean(useMatch({ from: "/_app/issues/", shouldThrow: false }));
   const issueMatch = useMatch({ from: "/_app/issues/$key", shouldThrow: false });
   const issueOpen = Boolean(issueMatch);
@@ -185,18 +175,17 @@ export function WorkspaceApp() {
     atRoot,
   );
 
-  // The open session now, for work that resumes after a request (an archive's fallback).
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
-  // The workspace a new session joins; undefined starts a new workspace.
+
   const [joining, setJoining] = useState<string>();
-  // The new session dialog opens as "New orchestrator" from the sidebar's Orchestrators section.
+
   const [newOrchestrator, setNewOrchestrator] = useState(false);
   const navigate = useNavigate();
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
   const [anthropic, setAnthropic] = useState(false);
-  // An OpenCode Go key (saved in Settings > Models) is a connected model too.
+
   const [opencodeGo, setOpenCodeGo] = useState(false);
   const otherModel = anthropic || opencodeGo;
   const [defaults, setDefaults] = useState<DefaultModel | null>(null);
@@ -205,17 +194,15 @@ export function WorkspaceApp() {
   const [streamError, setStreamError] = useState("");
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(false);
-  // Prompts sent and not yet in the conversation's own view, oldest first: the composer clears at
-  // once, and each leaves when its entry (or the running turn's queue) shows it.
+
   const [sendingPrompts, setSendingPrompts] = useState<readonly Sending[]>([]);
-  // Sends leave one at a time, so two prompts the owner submits in a row keep their order.
+
   const sendOrder = useRef<Promise<unknown>>(Promise.resolve());
   const [loading, setLoading] = useState(false);
-  // The `before` an older-history request is in flight for, so one scroll asks once.
+
   const [olderThrough, setOlderThrough] = useState<number>();
   const [olderError, setOlderError] = useState("");
 
-  // Rail marks for the prompts at or before `through`, so the rail reaches turns not loaded yet.
   const [railIndex, setRailIndex] = useState<{
     session: string;
     through: number;
@@ -225,9 +212,9 @@ export function WorkspaceApp() {
   const indexing = useRef<string>(undefined);
   const before = snapshot?.before;
   const connected = Boolean(auth?.user);
-  // The drawer's badge is only visible once it is open; a closed phone sidebar costs no counts.
+
   const phone = usePhone();
-  // The tracker's switch, projects and `needs you` count: what the sidebar link and badge need.
+
   const tracker = useIssueTracker(connected, !phone || mobileOpen);
   const [issuesRefresh, setIssuesRefresh] = useState(0);
   const issuesSearchProject = issuesSearch?.project ?? issueSearch?.project;
@@ -236,7 +223,6 @@ export function WorkspaceApp() {
     issuesSearchProject && tracker.projects.some((project) => project.code === issuesSearchProject)
       ? issuesSearchProject
       : "";
-  // Visiting the Issues page refreshes the count once, as the page's own rows load.
 
   const visitedIssues = useRef(issuesArea);
 
@@ -252,23 +238,21 @@ export function WorkspaceApp() {
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
   const summaryShown = Boolean(session && !feed && !issuesArea && summary.open);
-  // A thread opened beside the conversation, in the summary card, as { in: session, id: thread }.
+
   const [peek, setPeek] = useState<{ in: string; id: string }>();
   const peeking = summaryShown && !phone && peek?.in === selected ? peek.id : undefined;
   const running = Boolean(snapshot && liveFromSnapshot(snapshot)?.run);
   const turns = snapshot ? turnsFromSnapshot(snapshot) : [];
   const queue = snapshot ? queueFromSnapshot(snapshot) : [];
-  // Steers show in the conversation as they wait; the composer's queue holds the next turn's messages.
+
   const steering = queue.filter((item) => item.steering);
   const queued = queue.filter((item) => !item.steering);
-  // Prompts the composer has cleared for: shown at the end of the conversation until their own
-  // entries arrive, which is what removes them (pending-sends.ts).
+
   const sending = pendingSends(sendingPrompts, selected, turns, queue);
-  // What the conversation shows now, for work that resumes after a request (a failed send).
+
   const latestTranscript = useRef({ turns, queue });
   latestTranscript.current = { turns, queue };
-  // The pending sends as the reconciliation last left them: a stored send knows which entries
-  // earlier sends already took (`after`), which the closure that sent it does not.
+
   const latestSends = useRef(sendingPrompts);
   latestSends.current = sendingPrompts;
 
@@ -285,7 +269,7 @@ export function WorkspaceApp() {
             promptedAt: item.promptedAt,
             archived: item.archived,
             pinnedAt: item.pinnedAt,
-            // The open session streams live state; others rely on the polled list.
+
             running: item.id === selected ? selectedRunning : Boolean(item.running),
             pullRequest: item.pullRequest,
             attention: item.attention,
@@ -314,9 +298,6 @@ export function WorkspaceApp() {
 
   const workspace = session ? workspaceOf(sessions, session.id) : "";
 
-  // One row per workspace; spawned sessions live with their parent. A workspace of only automatic
-  // reviews is left out unless open; writable work started in one keeps it (lib/session-threads).
-  // A pinned one stays too: the owner asked to keep it in sight.
   const sidebarRows = useMemo(
     () =>
       workspaceRows(rows).filter(
@@ -332,7 +313,6 @@ export function WorkspaceApp() {
     ? sessions.find((item) => item.id === session.parentId)
     : undefined;
 
-  // Renaming the open session from the header; `renaming` is the session the editor opened on.
   const renaming = useRef("");
   const headerRenameButton = useRef<HTMLButtonElement>(null);
 
@@ -341,7 +321,6 @@ export function WorkspaceApp() {
     headerRenameButton,
   );
 
-  // Opening another session leaves an open rename behind.
   const headerEditing = session?.id === renaming.current ? headerRename.editing : null;
 
   async function loadAuth() {
@@ -355,7 +334,6 @@ export function WorkspaceApp() {
   }
 
   useEffect(() => {
-    // GitHub App setup returns here, with an error in the query when it failed.
     const url = new URL(window.location.href);
     const failed = url.searchParams.get("github");
 
@@ -368,15 +346,14 @@ export function WorkspaceApp() {
     try {
       const serialized = localStorage.getItem(cacheStorageKey);
       const entry = serialized === null ? undefined : readSessionCache(serialized);
-      // The two v1 keys could come from different writes or tabs. Keep only their provisional UI.
+
       const cached = entry?.rows ?? readSessions(localStorage.getItem(legacyRowsKey) ?? "[]");
       activeProof.current = entry?.proof;
       sessionVersionRef.current = entry?.proof?.version;
 
       sessionListRef.current = cached;
       setSessions(cached);
-      // A cache written before scopes existed holds every scope. Seed the IDs too, so a later
-      // active refresh does not treat its old active rows as another scope's rows.
+
       const count = entry?.proof?.activeCount;
       const other = count === undefined ? cached : cached.slice(count);
 
@@ -427,7 +404,6 @@ export function WorkspaceApp() {
     if (!connected) return;
     let active = true;
 
-    // Providers can be slow or unavailable; neither holds up the session list.
     void Promise.all([
       chatgptLogin().catch(() => null),
       anthropicStatus().catch(() => ({ connected: false })),
@@ -449,7 +425,6 @@ export function WorkspaceApp() {
     if (!connected || !sessionsReady || chatgpt === null || startupPrompted.current) return;
     startupPrompted.current = true;
 
-    // Never replace a dialog the user opened while startup was in flight.
     setModal(
       (current) =>
         current ?? (!chatgpt && !otherModel ? "chatgpt" : sessions.length ? null : "new"),
@@ -467,16 +442,14 @@ export function WorkspaceApp() {
 
         if (signal.aborted || listWatcher.current?.isRefused()) return;
 
-        // sessionsPage verified the 304 against what we offered. A transcript update or
-        // optimistic edit since dispatch can still have invalidated that exact Active body.
         if (page.notModified && !activeProof.current) {
-          listWatcher.current?.changed(); // No proof: coalesce one unconditional catch-up.
+          listWatcher.current?.changed();
 
           return;
         }
 
         const held = sessionVersionRef.current;
-        // A slower read cannot roll back a delta or a more recent on-demand scope body.
+
         const latest = latestListVersion();
 
         if (
@@ -494,8 +467,6 @@ export function WorkspaceApp() {
         if (!page.notModified) {
           const ids = new Set(page.sessions.map((item) => item.id));
 
-          // Cache hydration seeds ownership guesses. Drop only unconfirmed guesses on the
-          // first full read: Archived/Reviews/Pinned may have finished before Active.
           if (startup) {
             if (!scopeVersions.current.has("archived")) archivedIds.current.clear();
 
@@ -518,8 +489,6 @@ export function WorkspaceApp() {
                 ),
               ];
 
-              // Local sends/edits made while reading survive. But a newer server body already
-              // subsumes every delta since dispatch: never overlay those older server fields.
               return current !== before && held === requested
                 ? mergeStartupList(
                     before,
@@ -553,7 +522,6 @@ export function WorkspaceApp() {
 
         if (visibleScope.current === "archived") void loadScope("archived");
 
-        // An Active 304 confirms the prefix, not yesterday's pinned reviews in the cache tail.
         if (page.pinned > 0 || pinnedIds.current.size > 0 || staleScopes.current.has("pinned"))
           void loadScope("pinned");
 
@@ -565,8 +533,6 @@ export function WorkspaceApp() {
           setSessionsReady(true);
 
           if (wanted && !sessionListRef.current.some((row) => row.id === wanted)) {
-            // The row lives in a scope the active list deliberately omits, or in no loaded scope:
-            // load it directly rather than making the URL wait for Archived/Reviews to be opened.
             void loadRow(wanted);
             void loadScope("archived");
             void loadScope("reviews");
@@ -575,7 +541,6 @@ export function WorkspaceApp() {
       },
       setListFailure,
       (message?: SessionsMessage) => {
-        // The cache still needs its startup read (including counts and membership).
         const action = sessionsAction(
           listReady.current ? sessionVersionRef.current : undefined,
           message,
@@ -596,7 +561,6 @@ export function WorkspaceApp() {
 
               if (!replacement && !activity.has(row.id)) return row;
 
-              // An overlapping scope can have already read a future body for this row.
               if (
                 (archivedIds.current.has(row.id) &&
                   scopeAlreadyCovers("archived", message.version)) ||
@@ -616,7 +580,6 @@ export function WorkspaceApp() {
             });
 
             if (reorder) {
-              // advanceScopes reorders the server's Active body when a replacement moves a row.
               const count = activeProof.current?.activeCount ?? next.length;
 
               const active = next
@@ -675,8 +638,6 @@ export function WorkspaceApp() {
         setStreamError("");
         setLoading(false);
 
-        // Keeps the row's activity time current; the sidebar's order follows promptedAt instead,
-        // which schedules, CI wakes and workers' reports in this stream never move.
         const updatedAt = turnsFromSnapshot(value).reduce(
           (latest, turn) => Math.max(latest, turn.prompt?.at ?? 0),
           0,
@@ -700,8 +661,6 @@ export function WorkspaceApp() {
     );
   }, [selected, connected, session?.id]);
 
-  // Opening a session sees what needed the owner there (the server's attention.ts), for every tab
-  // and device: the dot goes at once, and the server keeps it gone. Its workers keep their own.
   const attentionAt = session?.attention?.at;
 
   useEffect(() => {
@@ -715,7 +674,7 @@ export function WorkspaceApp() {
         return rest;
       }),
     );
-    // The time of the attention shown, not now: a newer one the list hasn't fetched yet stays.
+
     request(
       `/sessions/${encodeURIComponent(selected)}`,
       { seen: attentionAt },
@@ -728,7 +687,6 @@ export function WorkspaceApp() {
     updateSessions(() => next);
   }
 
-  /** Merge one on-demand scope into the shared list, replacing only rows it still owns. */
   function mergeScope(scope: ListScope, rows: readonly SavedSession[]) {
     const ids = new Set(rows.map((row) => row.id));
 
@@ -738,8 +696,6 @@ export function WorkspaceApp() {
 
     if (scope === "reviews") previous = reviewIds.current;
 
-    // A row another scope currently owns (a just-restored Active session, say) must not be
-    // deleted by a slower response for the scope it left.
     const ownedElsewhere = (id: string) =>
       activeIds.current.has(id) ||
       (scope !== "archived" && archivedIds.current.has(id)) ||
@@ -767,8 +723,6 @@ export function WorkspaceApp() {
       (next, current) => {
         const proof = activeProof.current;
 
-        // Scope reads may append their own rows, but cannot certify a replacement or deletion
-        // inside the Active prefix. Comparing immutable rows catches field and order changes.
         return proof && current.slice(0, proof.activeCount).every((row, i) => next[i] === row)
           ? proof
           : undefined;
@@ -792,13 +746,10 @@ export function WorkspaceApp() {
     } else {
       pinnedIds.current = ids;
 
-      // A review that left Pinned but is still owned by Reviews needs its latest pin/archive
-      // state from the server; keeping the old shared row would leave it stuck in Pinned.
       if (unpinnedReviews.size > 0) {
         if (scopeRequests.current.has("reviews")) {
           staleScopes.current.add("reviews");
         } else if (scopeVersions.current.has("reviews")) void loadScope("reviews", true);
-        // A provisional cache tail alone must not load the entire Reviews scope at startup.
       }
     }
   }
@@ -808,15 +759,12 @@ export function WorkspaceApp() {
   }
 
   function latestListVersion() {
-    // Until confirmed, the cached validator is only an If-None-Match candidate: a reset
-    // server can legitimately start lower. Concurrent server scope reads still fence it.
     return Math.max(
       listReady.current ? (sessionVersionRef.current ?? -1) : -1,
       ...Array.from(scopeVersions.current.values(), (v) => v ?? -1),
     );
   }
 
-  /** Invalidate secondary scopes once the active read confirms a structural change. */
   function revalidateScopes() {
     for (const scope of ["archived", "reviews", "pinned"] as const) {
       if (
@@ -825,12 +773,11 @@ export function WorkspaceApp() {
           scopeVersions.current.get(scope) === sessionVersionRef.current)
       )
         continue;
-      // Retain the validator for lazy revalidation, even when the scope isn't visible.
+
       staleScopes.current.add(scope);
     }
   }
 
-  /** Load a scope the sidebar has not shown yet, once per version. A failed load retries later. */
   async function loadScope(scope: ListScope, force = false) {
     if (listWatcher.current?.isRefused() || scopeRequests.current.has(scope)) return;
 
@@ -845,8 +792,6 @@ export function WorkspaceApp() {
       const page = await sessionsPage(scope, scopeVersions.current.get(scope));
 
       if (listWatcher.current?.isRefused()) {
-        // A sibling was refused while this read was in flight. Recovery still owes this
-        // scope a conditional read; the discarded page confirmed nothing.
         staleScopes.current.add(scope);
 
         return;
@@ -859,8 +804,6 @@ export function WorkspaceApp() {
         (page.version === undefined &&
           (sessionVersionRef.current !== activeVersion || staleScopes.current.has(scope)))
       ) {
-        // An already-loaded body advanced by the same delta needs no second read. A first
-        // on-demand load may include previously unknown rows, so get their current bodies.
         retry =
           !scopeVersions.current.has(scope) ||
           scopeVersions.current.get(scope) !== latest ||
@@ -881,8 +824,6 @@ export function WorkspaceApp() {
 
       if (refused) listWatcher.current?.refuse();
 
-      // A hidden scope is an on-demand enrichment: failing it must not replace a usable list with
-      // a sync error. If the owner is looking at it, say why it is empty; opening it retries.
       if (refused || visibleScope.current === scope)
         setListFailure({
           message: `Could not load ${scope} sessions: ${cause instanceof Error ? cause.message : "Server unavailable"}`,
@@ -895,7 +836,6 @@ export function WorkspaceApp() {
     }
   }
 
-  /** A URL that names an archived, review-only or not-yet-loaded session still opens it. */
   async function loadRow(id: string) {
     if (sessionListRef.current.some((row) => row.id === id)) return;
 
@@ -906,9 +846,7 @@ export function WorkspaceApp() {
         updateSessions((current) =>
           current.some((item) => item.id === row.id) ? current : [...current, row],
         );
-    } catch {
-      // The open-session request reports its own error; a missing sidebar row must not hide it.
-    }
+    } catch {}
   }
 
   function onScope(scope: "active" | "archived" | "search") {
@@ -925,7 +863,6 @@ export function WorkspaceApp() {
       return;
     }
 
-    // Search covers every scope, so matching archived and review rows need loading too.
     void loadScope("archived");
     void loadScope("reviews");
   }
@@ -942,8 +879,7 @@ export function WorkspaceApp() {
 
     if (!proof && next === current) return;
     const held = activeProof.current;
-    // An ordinary local edit is provisional, never a new Active proof (even if it looks like
-    // a review). A list response, a contiguous delta, or a disjoint scope read can supply one.
+
     activeProof.current = proof?.(next, current);
 
     if (current === next && held?.version === activeProof.current?.version) return;
@@ -951,7 +887,6 @@ export function WorkspaceApp() {
     setSessions(next);
 
     try {
-      // One atomic value, not two writes that can tear across a quota failure or competing tabs.
       localStorage.setItem(cacheStorageKey, JSON.stringify({ rows: next, ...activeProof.current }));
       localStorage.removeItem(legacyRowsKey);
     } catch {
@@ -959,9 +894,7 @@ export function WorkspaceApp() {
 
       try {
         localStorage.removeItem(cacheStorageKey);
-      } catch {
-        // Storage may be inaccessible. Even the previous value is an intact body/version pair.
-      }
+      } catch {}
 
       setNotice(
         "Could not cache the session list in this browser. Your sessions are still on the server.",
@@ -969,8 +902,6 @@ export function WorkspaceApp() {
     }
   }
 
-  // Index the prompts before the window once per session, and again only if a reconnect leaves a gap
-  // between what was indexed and what is held. Older pages loading never need it again.
   useEffect(() => {
     if (!connected || before === undefined) return;
 
@@ -984,17 +915,13 @@ export function WorkspaceApp() {
 
     promptIndex(id, through)
       .then((prompts) => setRailIndex({ session: id, through, marks: indexedMarks(prompts) }))
-      // The rail still covers the loaded turns; reopening the session tries again.
+
       .catch(() => undefined)
       .finally(() => {
         if (indexing.current === id) indexing.current = undefined;
       });
   }, [connected, selected, before, railIndex]);
 
-  /**
-   * Fetches the page before the oldest held entry, as the reader scrolls back toward the first prompt, or
-   * every page back to `until` (an entry ID), for the rail jumping to a turn not loaded yet.
-   */
   async function loadOlder(until?: number) {
     const through = snapshot?.before;
 
@@ -1015,7 +942,6 @@ export function WorkspaceApp() {
 
       page = page.before === undefined ? { entries } : { entries, before: page.before };
 
-      // Entry IDs are unique per Dolly instance, so a page for another session never matches `before`.
       setSnapshot((held) => (held ? prependHistory(held, through, page) : held));
     } catch (cause) {
       setOlderError(cause instanceof Error ? cause.message : "Could not load earlier messages.");
@@ -1024,7 +950,6 @@ export function WorkspaceApp() {
     }
   }
 
-  /** Moves the address to `id`'s canonical URL, or the app root when nothing is open. */
   function route(id: string, list: readonly SavedSession[], replace: boolean) {
     if (!id) {
       if (routed || feed) void navigate({ to: "/", replace });
@@ -1043,15 +968,11 @@ export function WorkspaceApp() {
     });
   }
 
-  // Links, reloads and back/forward open the session the URL names.
   useEffect(() => {
     if (!routed) return;
     setChosen(routed);
   }, [routed]);
 
-  // A send the conversation now shows is settled, and what it settled is never a later send's:
-  // store the reconciled list back — pruned, and each remaining send's `after` moved past the
-  // entry an earlier send of the same words claimed.
   useEffect(() => {
     const held = sendingPrompts.filter((item) => item.session === selected);
 
@@ -1070,30 +991,22 @@ export function WorkspaceApp() {
     setSendingPrompts([...sendingPrompts.filter((item) => item.session !== selected), ...sending]);
   }, [sendingPrompts, sending, selected]);
 
-  // Keeps the address on the open session's canonical URL: a bare /session/<id> link, the root
-  // after a session is chosen for you, or a workspace that is not the session's root.
   useEffect(() => {
-    // Do not turn a provisional cache choice into an explicit session URL before revalidation.
     if (chosen === undefined && !sessionsReady) return;
 
-    // The URL moved first (a link or back/forward); the effect above catches the selection up.
     if (routed && routed !== selected) return;
 
-    // The feed keeps its own URL while a session stays selected behind it.
     if (feed) return;
 
-    // The Issues page keeps its URL too; the workspace does not render behind it.
     if (issuesArea) return;
 
     if (!selected || !sessions.some((item) => item.id === selected)) return;
 
-    // A workspace link waits for the effect below to open that workspace.
     if (!routed && params.workspaceId && workspaceOf(sessions, selected) !== params.workspaceId)
       return;
     route(selected, sessions, true);
   }, [routed, params.workspaceId, selected, sessions, feed, chosen, sessionsReady]);
 
-  // A workspace link (/workspace/<id>) opens the session that started it.
   useEffect(() => {
     if (routed || !params.workspaceId) return;
     const main = workspaceMain(sessions, params.workspaceId);
@@ -1101,16 +1014,12 @@ export function WorkspaceApp() {
     if (main) setChosen(main.id);
   }, [routed, params.workspaceId, sessions]);
 
-  // An automatic review that shares a workspace with writable work is absent from Active. A
-  // workspace URL should still show its review tab, whether it came from the sidebar or a link.
   useEffect(() => {
     if (!params.workspaceId || !sessionsReady) return;
 
     void loadRow(params.workspaceId);
   }, [params.workspaceId, sessionsReady]);
 
-  // A workspace-only link can name a workspace whose tabs are all archived or reviews. Active did
-  // not carry them, so fetch the small missing scopes before leaving the route empty.
   useEffect(() => {
     if (routed || !params.workspaceId || !sessionsReady) return;
 
@@ -1129,8 +1038,6 @@ export function WorkspaceApp() {
     const main = workspaceMain(sessions, id);
 
     if (main) {
-      // Active does not carry an automatic review that shares this workspace with writable work,
-      // but the workspace still needs its review tab. The root row is the workspace id.
       void loadRow(id);
       select(main.id);
 
@@ -1145,10 +1052,6 @@ export function WorkspaceApp() {
     });
   }
 
-  /**
-   * A thread opens beside the conversation, in the summary card; a phone, with no room beside it,
-   * opens it as its own page.
-   */
   function openThread(id: string) {
     if (phone) {
       select(id);
@@ -1190,15 +1093,12 @@ export function WorkspaceApp() {
       current.map((item) => (item.id === id ? { ...item, archived: !target.archived } : item)),
     );
 
-    // Only if it is still open: the owner may have moved on while the request was pending.
     if (!target.archived && selectedRef.current === id) selectAfterArchive([id]);
   }
 
-  /** After archiving the open session, stay in its workspace if any of it is left. */
   function selectAfterArchive(archived: readonly string[]) {
     const left = sessions.filter((item) => !archived.includes(item.id));
 
-    // Like the global fallback, never land on an automatic review.
     const sibling = workspaceTabs(left, workspaceOf(sessions, selected)).find(
       (item) => !item.archived && !automated(item),
     );
@@ -1210,7 +1110,6 @@ export function WorkspaceApp() {
     );
   }
 
-  /** Archives every session in a workspace, or restores them all. */
   async function toggleArchiveWorkspace(id: string) {
     const row = sidebarRows.find((item) => item.id === id);
 
@@ -1239,10 +1138,6 @@ export function WorkspaceApp() {
       selectAfterArchive(row.sessions.map((item) => item.id));
   }
 
-  /**
-   * Pins a workspace by its main session, or unpins it by every tab that holds a pin, so it
-   * leaves Pinned whichever session was pinned.
-   */
   async function togglePinWorkspace(id: string) {
     const row = sidebarRows.find((item) => item.id === id);
 
@@ -1253,7 +1148,6 @@ export function WorkspaceApp() {
       ? row.sessions.filter((item) => item.id === row.main)
       : row.sessions.filter((item) => item.pinnedAt);
 
-    // The server's pin times, so Pinned orders the same here as on every other device.
     const pinTimes = new Map<string, number>();
 
     try {
@@ -1287,7 +1181,6 @@ export function WorkspaceApp() {
     );
   }
 
-  /** Keeping a spawned session makes it a tab of its workspace. */
   async function toggleKept(id: string) {
     const target = sessions.find((item) => item.id === id);
 
@@ -1305,23 +1198,16 @@ export function WorkspaceApp() {
     updateSessions((current) => current.map((item) => (item.id === id ? { ...item, kept } : item)));
   }
 
-  /**
-   * Renames a session: the new title shows at once and goes away if the server refuses it.
-   * Resolves to the refusal for the editor to show inline, or undefined once saved or superseded.
-   */
   async function renameSession(id: string, title: string) {
     const confirmed = sessionListRef.current.find((item) => item.id === id)?.title;
 
     if (confirmed === undefined) return "Session not found";
 
-    // Shown trimmed, as the server saves it; the server alone decides what is allowed.
     const shown = title.trim();
     const attempt = ++renameAttempts.current;
 
-    // Shown from memory only: the cached list (localStorage) gets the server's redacted title.
     setPendingTitles((current) => ({ ...current, [id]: { title: shown, attempt } }));
 
-    // Only the latest rename of a session settles what it shows; an earlier one just saves.
     const settle = () =>
       setPendingTitles((current) => {
         if (current[id]?.attempt !== attempt) return current;
@@ -1335,7 +1221,6 @@ export function WorkspaceApp() {
         await request(`/sessions/${encodeURIComponent(id)}/title`, { title }, undefined, "PUT"),
       );
 
-      // The saved title can differ, with a secret redacted.
       updateSessions((current) =>
         current.map((item) => (item.id === id ? { ...item, title: saved.title } : item)),
       );
@@ -1343,21 +1228,18 @@ export function WorkspaceApp() {
 
       return undefined;
     } catch (cause) {
-      // Back to whatever the server last confirmed, never to another pending draft.
       settle();
 
       return cause instanceof Error ? cause.message : "Could not rename the session.";
     }
   }
 
-  /** A workspace row is named after its main session, so renaming the row renames that. */
   function renameWorkspace(id: string, title: string) {
     const row = sidebarRows.find((item) => item.id === id);
 
     return row ? renameSession(row.main, title) : Promise.resolve("Workspace not found");
   }
 
-  // What new sessions start with; also what "Reset to default" returns a session to.
   useEffect(() => {
     if (chatgpt === null) return;
     let active = true;
@@ -1373,7 +1255,6 @@ export function WorkspaceApp() {
     };
   }, [chatgpt, anthropic, opencodeGo]);
 
-  /** Changes the open session's model settings; they apply from the next model request. */
   async function configure(settings: SessionChange) {
     const id = selected;
     const previous = sessions.find((item) => item.id === id);
@@ -1390,11 +1271,9 @@ export function WorkspaceApp() {
 
     for (const field of fields) settingEdits.current.set(`${id}:${field}`, edit);
 
-    // A field this request changed that no later edit has changed again.
     const latest = (field: keyof SessionChange) =>
       fields.includes(field) && settingEdits.current.get(`${id}:${field}`) === edit;
 
-    // `null` clears a worker setting, which a saved session leaves out.
     apply(
       Object.fromEntries(
         Object.entries(settings).map(([field, value]) => [field, value ?? undefined]),
@@ -1425,7 +1304,6 @@ export function WorkspaceApp() {
     }
   }
 
-  /** Makes the open session's model settings the defaults for new sessions. */
   async function saveDefaults(settings: DefaultSettings) {
     try {
       setDefaults(await defaultModel(settings));
@@ -1434,10 +1312,6 @@ export function WorkspaceApp() {
     }
   }
 
-  /**
-   * The composer's model pill for the open session, with its defaults actions; on orchestrators
-   * and the chief of staff, also the settings for the new workers it spawns.
-   */
   function sessionModelControl(current: SavedSession) {
     const settings = {
       model: current.model,
@@ -1455,7 +1329,6 @@ export function WorkspaceApp() {
 
     return (
       <ModelControl
-        // A new session starts with the menu closed: its view and active row belong to the last one.
         key={current.id}
         id="session-model"
         model={settings.model}
@@ -1466,7 +1339,6 @@ export function WorkspaceApp() {
         isDefault={atDefault}
         atDefault={atDefault}
         onModel={(model) => {
-          // Keep the effort where the new model accepts it, as the server does.
           const level = normalizeEffort(model, settings.thinkingLevel);
 
           void configure(
@@ -1505,7 +1377,6 @@ export function WorkspaceApp() {
     );
   }
 
-  /** Starts a session in a new workspace, or in `workspace` when given. */
   function newSession(workspace?: string, orchestrator = false) {
     setMobileOpen(false);
     setJoining(workspace);
@@ -1513,7 +1384,6 @@ export function WorkspaceApp() {
     setModal(chatgpt === false && !otherModel ? "chatgpt" : "new");
   }
 
-  /** Sends now: while a run works, the message joins it at its next step (it never queues). */
   async function send(content: string, requestId: string, attachments: readonly Attachment[]) {
     const target = selected;
 
@@ -1522,11 +1392,10 @@ export function WorkspaceApp() {
       session: target,
       content,
       attachments,
-      // The newest entry now: the conversation's own copy of this message comes after it.
+
       after: snapshot?.entries.at(-1)?.id ?? 0,
     };
 
-    // On screen at once, before the server answers: the composer is already clear.
     setSendingPrompts((current) => [...current, message]);
     setError("");
 
@@ -1537,7 +1406,6 @@ export function WorkspaceApp() {
         ...attachmentsBody(attachments),
       });
 
-    // One at a time: a second send waits for the first, so the conversation keeps their order.
     const sent = sendOrder.current.then(post, post);
 
     sendOrder.current = sent.catch(() => undefined);
@@ -1545,7 +1413,6 @@ export function WorkspaceApp() {
     try {
       const response = await sent;
 
-      // The submission the server admitted (202): its queue item carries the same id.
       const ack = Schema.decodeUnknownOption(
         Schema.fromJsonString(
           Schema.Struct({
@@ -1555,7 +1422,6 @@ export function WorkspaceApp() {
         ),
       )(response);
 
-      // Acknowledged: it is no longer being sent, only not yet in the transcript.
       setSendingPrompts((current) =>
         current.map((item) =>
           item.requestId === requestId
@@ -1572,8 +1438,6 @@ export function WorkspaceApp() {
         ),
       );
 
-      // The owner's prompt is the one thing that moves a session up the sidebar, at the time the
-      // server recorded; a retry the server already had reports the original time.
       const promptedAt = ack.pipe(
         Option.flatMap((body) => Option.fromUndefinedOr(body.promptedAt)),
       );
@@ -1596,7 +1460,6 @@ export function WorkspaceApp() {
 
       return true;
     } catch (cause) {
-      // A lost response is not a lost message: when the conversation already has it, it landed.
       if (!stillSending(message)) {
         setSendingPrompts((current) => current.filter((item) => item.requestId !== requestId));
 
@@ -1614,10 +1477,6 @@ export function WorkspaceApp() {
     }
   }
 
-  /**
-   * Whether the conversation has yet to show a sent prompt: the server's view is the judge, and
-   * only a match it can be sure of counts, so a failure never drops the owner's draft.
-   */
   function stillSending(message: Sending) {
     const latest =
       latestSends.current.find((item) => item.requestId === message.requestId) ?? message;
@@ -1646,7 +1505,6 @@ export function WorkspaceApp() {
     }
   }
 
-  /** Interrupt and send now: stop the running turn and deliver this steer as the next one. */
   async function interruptSteer(submissionId: number) {
     setPending(true);
     setError("");
@@ -1695,7 +1553,6 @@ export function WorkspaceApp() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not edit the queued message.");
 
-      // A 4xx is the server's answer that nothing was withdrawn; anything else may have been.
       return cause instanceof RequestError && cause.status >= 400 && cause.status < 500
         ? ("refused" as const)
         : ("unknown" as const);
@@ -1734,9 +1591,7 @@ export function WorkspaceApp() {
   const showListRetry = !feed && !issuesArea && sessions.length === 0 && listFailure?.retrying;
   const sessionError = showListRetry ? "" : listFailure?.message;
   const feedback = error || streamError || sessionError || notice;
-  // The one answer that is a missing feature, not a failure: a route a session hosted by its own
-  // object does not serve yet (src/session-home.ts). It reads as a plain status — the transcript
-  // above it works — so the owner is not told to retry something that cannot succeed.
+
   const unavailableFeedback = error === SESSION_UNAVAILABLE && !streamError && !sessionError;
   const alertFeedback = Boolean((error || streamError || sessionError) && !unavailableFeedback);
 
@@ -1887,7 +1742,7 @@ export function WorkspaceApp() {
                 )
               ) : (
                 <>
-                  {/* The chief of staff is named in Settings > Account, so it has no Rename. */}
+                  {}
                   {session && !feed && !session.chief && !headerEditing && (
                     <IconButton
                       ref={headerRenameButton}
@@ -1946,7 +1801,6 @@ export function WorkspaceApp() {
               {session && !feed && !issuesArea && workspace && (
                 <nav className="workspace-tabs" aria-label="Workspace sessions">
                   {tabs.map((tab) => {
-                    // A spawned session open in the workspace lights the tab it was spawned from.
                     const active =
                       tab.id === session.id ||
                       (!tabs.some((item) => item.id === session.id) &&
@@ -2088,7 +1942,6 @@ export function WorkspaceApp() {
                 ) : null
               ) : (
                 <GetStarted
-                  // An unknown model state (still loading, or unreadable) does not nag.
                   modelConnected={chatgpt !== false || otherModel}
                   installUrl={auth.github.connected ? auth.github.installUrl : ""}
                   settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}

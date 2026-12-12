@@ -8,7 +8,6 @@ it("reads and runs commands during setup, joins once, and saves only the settled
   const config = workspaceConfig({ repository: "fixture/background" }, "background");
 
   try {
-    // Real live-container recovery boundary, without GitHub or provider calls.
     const seeded = await sandbox.run(`set -eu
 mkdir -p /workspace/repo/.agents
 cd /workspace/repo
@@ -44,7 +43,6 @@ touch /workspace/ready`);
       stdout: "404",
     });
 
-    // A second coordinator joins the same container-side attempt.
     const joined = runInDurableObject(sandbox, async (_, state) => {
       if (!state.container) throw new Error("Missing container");
 
@@ -64,7 +62,6 @@ touch /workspace/ready`);
       return status;
     });
 
-    // This command can still execute while a dependency-aware caller waits.
     expect(await sandbox.run("test ! -f installed.txt")).toMatchObject({ exitCode: 0 });
     expect(dependenciesDone).toBe(false);
 
@@ -75,7 +72,7 @@ touch /workspace/ready`);
         expect(await state.storage.get("snapshot:checkpoint")).toBeUndefined();
 
         if (!state.container) throw new Error("Missing container");
-        // Do not queue the release behind the checkpoint's foreground permit.
+
         const process = await state.container.exec(["touch", "/workspace/release"]);
         expect(await process.exitCode).toBe(0);
       });
@@ -95,7 +92,6 @@ touch /workspace/ready`);
       stdout: "403",
     });
 
-    // Simulate eviction before the completion status was durably acknowledged.
     await runInDurableObject(sandbox, async (_, state) => {
       await state.storage.put("workspace:setup", { state: "installing", updatedAt: Date.now() });
     });
@@ -119,7 +115,7 @@ touch /workspace/ready`);
 it("reports failed background setup and cancels a hung process tree on restart", async () => {
   for (const [hook, manifest] of [
     ["echo setup-failed >&2; exit 27", ""],
-    // The hook fails and so does the dependency install the manifest declares.
+
     ["echo setup-failed >&2; exit 27", '{"packageManager":"notapm@1.0.0"}'],
     ["sleep 600 & echo $! > /workspace/child; wait", ""],
   ]) {
@@ -144,7 +140,6 @@ touch /workspace/ready`),
       await sandbox.prepare(config);
 
       if (hook.includes("setup-failed")) {
-        // Only the repository's own hook failing leaves dependencies usable, and says so.
         expect(await sandbox.waitForDependencies()).toMatchObject({
           state: "warning",
           error: expect.stringContaining(manifest ? "notapm" : "setup-failed"),

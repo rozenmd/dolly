@@ -1,18 +1,12 @@
-/**
- * Presentation for tool results. Tools return JSON for the model, which reads
- * badly as a wall of escaped text, so the transcript renders the meaningful
- * parts: a command's stdout and stderr, a file's content, or a readable outline
- * of other results. The model's copy is never changed.
- */
 import { Option, Schema } from "effect";
 
 export type OutputSection = { kind: "stdout" | "stderr" | "text"; text: string };
 
 export type ToolOutput = {
   sections: OutputSection[];
-  /** Non-zero exit status of a command, shown beside the step name. */
+
   exitCode?: number;
-  /** The tool reported a failure in its own result envelope. */
+
   failed?: boolean;
 };
 
@@ -44,10 +38,8 @@ function decode<S extends Schema.Top & { readonly DecodingServices: never }>(
   return Option.getOrUndefined(Schema.decodeUnknownOption(schema)(value));
 }
 
-/** Keys that only exist for the model or bookkeeping and add noise to a transcript. */
 const HIDDEN = new Set(["workspaceSetup", "sha"]);
 
-/** A YAML-like outline: multi-line strings keep their line breaks instead of `\n` escapes. */
 export function outline(value: Schema.Json, indent = ""): string {
   if (Array.isArray(value)) {
     if (value.length === 0) return `${indent}[]`;
@@ -96,7 +88,6 @@ function section(kind: OutputSection["kind"], value: string): OutputSection[] {
   return trimmed ? [{ kind, text: trimmed }] : [];
 }
 
-/** Formats a tool result for display. Text that is not JSON is shown as-is. */
 export function formatToolOutput(raw: string): ToolOutput {
   const trimmed = raw.trim();
 
@@ -131,7 +122,6 @@ export function formatToolOutput(raw: string): ToolOutput {
   const success = decode(Success, value);
 
   if (success) {
-    // A file read shows the file, not its envelope.
     const file = decode(FileResult, success.result);
 
     if (file) return { sections: section("text", file.content) };
@@ -144,7 +134,6 @@ export function formatToolOutput(raw: string): ToolOutput {
   return { sections: section("text", outline(value)) };
 }
 
-/** A command or argument on one line, so a multi-line script still fits a row. */
 export function oneLine(value: string) {
   return value
     .split("\n")

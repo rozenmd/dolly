@@ -1,11 +1,6 @@
 import { expect, it } from "vite-plus/test";
 import { SlackChiefThreads } from "../src/slack-chief";
 
-/**
- * A document as version 1 stored it. `origins` held the live threads of a source (a list of
- * `channel:threadTs` keys), while `carried` already had the shape version 2 reads: a thread whose
- * run ended with no text, and the messages still waiting for its direct reply.
- */
 const versionOne = {
   threads: {
     "C1:1700000000.0001": { channel: "C1", threadTs: "1700000000.0001", at: 1_700_000_000_000 },

@@ -88,7 +88,6 @@ test("attaches files of any type by picker and drop, turns away oversized ones, 
 
   await page.goto("/", { waitUntil: "networkidle" });
 
-  // New session: a CSV goes with the task as a file, not an image or PDF.
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task", { exact: true }).fill("Chart this");
   await dialog.locator('input[type="file"]').setInputFiles({
@@ -104,7 +103,6 @@ test("attaches files of any type by picker and drop, turns away oversized ones, 
   expect(sent[0].content).toBe("Chart this");
   expect(sent[0].files).toEqual([{ name: "usage.csv", data: csv.toString("base64") }]);
 
-  // The transcript shows sent files as chips from the prompt's note, never the note itself.
   const bubble = page.locator(".prompt-bubble");
   await expect(bubble).toContainText("Why did usage drop?");
   await expect(bubble.getByRole("list", { name: "Attached files" })).toBeVisible();
@@ -118,10 +116,8 @@ test("attaches files of any type by picker and drop, turns away oversized ones, 
   const composer = page.locator("form.composer");
   const picker = composer.locator('input[type="file"]');
 
-  // The picker offers every type.
   expect(await picker.evaluate((element) => element.getAttribute("accept"))).toBeNull();
 
-  // A file past the limit is turned away with the reason, and nothing is attached.
   await picker.setInputFiles({
     name: "huge.bin",
     mimeType: "application/octet-stream",
@@ -130,7 +126,6 @@ test("attaches files of any type by picker and drop, turns away oversized ones, 
   await expect(page.getByText("huge.bin is too large: files can be at most 20 MB.")).toBeVisible();
   await expect(composer.locator(".file-chip")).toHaveCount(0);
 
-  // A dropped file of an unknown type is accepted; with no words, it is the message.
   await composer.evaluate((element) => {
     const dataTransfer = new DataTransfer();
     dataTransfer.items.add(new File([new Uint8Array([0, 1, 2, 255])], "capture.pcap"));

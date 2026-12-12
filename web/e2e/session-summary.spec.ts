@@ -78,7 +78,6 @@ test("summary card stands at the top right beside the conversation and follows e
 }) => {
   await workspace(page, 1440, 900);
 
-  // Open for anyone who has not closed it, with the pull request band first.
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
   await expect(summary(page)).toContainText("Pull request open");
   await expect(summary(page)).toContainText("#1379 Prepare teams and public IDs");
@@ -94,31 +93,26 @@ test("summary card stands at the top right beside the conversation and follows e
     `${pullRequest.url}/files`,
   );
 
-  // A floating card under the header at the window's right edge; the composer
-  // steps aside rather than running under it.
   const open = await layout(page);
   expect(open.top).toBe(open.headerBottom + 12);
   expect(open.right).toBe(1440 - 12);
   expect(open.composerRight).toBeLessThanOrEqual(open.left);
   await page.screenshot({ path: test.info().outputPath("desktop-open.png") });
 
-  // One preference for every session: another session shows it too, without a PR band.
   await page.locator(".workspace-row").filter({ hasText: "Plain task" }).click();
   await expect(page.getByRole("heading", { name: "Plain task", exact: true })).toBeVisible();
   await expect(summary(page)).toContainText("Idle");
   await expect(summary(page)).not.toContainText("Pull request");
 
-  // Closing it is remembered across reloads, and the conversation takes the room back.
   await toggle(page).click();
   await expect(summary(page)).toHaveCount(0);
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
   expect((await layout(page)).composerRight).toBeGreaterThan(open.composerRight);
-  // The reload reopens the session in the URL.
+
   await page.reload({ waitUntil: "networkidle" });
   await expect(page.getByRole("heading", { name: "Plain task", exact: true })).toBeVisible();
   await expect(summary(page)).toHaveCount(0);
 
-  // A standing card ignores clicks elsewhere and Escape.
   await toggle(page).click();
   await expect(summary(page)).toBeVisible();
   await page.getByRole("heading", { name: "Plain task", exact: true }).click();
@@ -131,7 +125,7 @@ for (const width of [900, 390]) {
     page,
   }) => {
     await workspace(page, width, 844);
-    // Too narrow to stand beside the transcript, so it waits to be asked for.
+
     await expect(summary(page)).toHaveCount(0);
     await toggle(page).click();
     await expect(summary(page)).toContainText("Pull request open");
@@ -155,7 +149,6 @@ for (const width of [900, 390]) {
     await page.locator(".composer textarea").click();
     await expect(summary(page)).toHaveCount(0);
 
-    // The overlay never became the stored preference: a wide window still shows the card.
     await page.setViewportSize({ width: 1440, height: 900 });
     await expect(summary(page)).toBeVisible();
   });

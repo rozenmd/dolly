@@ -33,11 +33,6 @@ function insertComment(comments: readonly IssueComment[], comment: IssueComment)
   return [...comments, comment].sort((left, right) => left.id - right.id);
 }
 
-/**
- * One epic as the panel: its title, description, derived status, its issues with their statuses, and
- * its own comments. The status is derived from the issues by the server on every read, so this panel
- * shows it and never offers to set it.
- */
 export function EpicDetail({
   epicKey,
   live,

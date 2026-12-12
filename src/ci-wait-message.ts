@@ -1,9 +1,3 @@
-/**
- * The message a finished wait arrives as: a CI wait, a session_turn wait on another session, or a
- * shell command that finished in the background. The label tells the model the turn is a background
- * wake-up, not something the owner typed; the web app reads it back to show the turn as a CI
- * notice instead of a user bubble. Shared by the Worker and the web app.
- */
 const LABEL = /^\[(CI wait|Session wait|Shell job) ([^\s:\]]+): ([^\n\]]+)\]\n\n/;
 
 const LABEL_KINDS = {
@@ -35,10 +29,6 @@ export function ciWaitMessage(
   ].join("\n\n");
 }
 
-/**
- * A session_turn wait's wake-up: the watched session's state and the tail of its last message,
- * which may run to several paragraphs, so it follows the trigger line rather than sitting in it.
- */
 export function sessionWaitMessage(
   id: string,
   wake: { outcome: CiWaitOutcome; headline: string; detail: string; prompt: string },
@@ -59,10 +49,6 @@ const SHELL_JOB_PREAMBLE =
 const SHELL_JOB_CLOSING =
   "Other background commands report separately when they finish. If this one leaves nothing to act on, reply in one short line and end your turn.";
 
-/**
- * A background shell command's notification: its outcome, then the end of its output, which runs
- * to many lines, so it follows the trigger line as the session wait's detail does.
- */
 export function shellJobMessage(
   id: string,
   wake: { outcome: CiWaitOutcome; headline: string; detail: string; prompt: string },
@@ -77,7 +63,6 @@ export function shellJobMessage(
   ].join("\n\n");
 }
 
-/** The wait behind a delivered message, or undefined for an ordinary one. */
 export function parseCiWaitMessage(text: string) {
   const match = LABEL.exec(text);
 
@@ -96,8 +81,6 @@ export function parseCiWaitMessage(text: string) {
 
   const kind = Object.entries(LABEL_KINDS).find(([prefix]) => prefix === match[1])?.[1] ?? "ci";
 
-  // A session wake's detail is the watched session's own text, and a shell job's is its output,
-  // so either is cut out by position.
   const start = sections.findIndex((section) => section.startsWith("Trigger: "));
   const end = sections.findLastIndex((section) => section.startsWith("Continue with: "));
 

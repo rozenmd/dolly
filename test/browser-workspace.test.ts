@@ -10,7 +10,6 @@ function browserBindingMock(value: Pick<BrowserRun, "launch"> & Partial<BrowserR
   return value as BrowserRun;
 }
 
-/** A Browser Run stand-in whose browser end of each socket the test can drive. */
 function fixture() {
   const browsers: WebSocket[] = [];
 
@@ -37,7 +36,6 @@ function fixture() {
   const open = new Set<string>();
   const pending: Promise<unknown>[] = [];
 
-  // Like ctx.waitUntil, keep cleanup alive after the relay returns; tests await it explicitly.
   const waitUntil = vi.fn((promise: Promise<unknown>) => {
     pending.push(promise);
   });
@@ -121,7 +119,7 @@ it("relays a fresh Browser Run session with clean upgrade headers and closes it 
   );
 
   expect(response.status).toBe(101);
-  // A relayed pair carries no upstream headers, so strict clients see one Upgrade header.
+
   expect([...response.headers.keys()]).toEqual([]);
   expect(launch).toHaveBeenCalledWith({
     keepAlive: 60_000,
@@ -145,7 +143,7 @@ it("relays a fresh Browser Run session with clean upgrade headers and closes it 
   expect(closeSession).not.toHaveBeenCalled();
   client.close(1000, "done");
   await closed;
-  // Cleanup outlives the relay through waitUntil rather than a dropped fire-and-forget call.
+
   await vi.waitFor(() => expect(waitUntil).toHaveBeenCalledTimes(1));
   await settled();
   expect(open.size).toBe(0);

@@ -11,7 +11,6 @@ export {
   parseFilesNote,
 } from "./attachment-files";
 
-/** Any other file attached to a prompt (see attachment-files.ts), as base64. */
 export const PromptFile = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
   data: Schema.String.check(
@@ -21,16 +20,10 @@ export const PromptFile = Schema.Struct({
 
 export type PromptFile = typeof PromptFile.Type;
 
-/** What the sandbox writes: the stored copy's R2 key, its size and where it goes. */
 export type StagedFile = { key: string; size: number; path: string };
 
-/** R2 keys of attached files, content-addressed like screenshots and PDFs. */
 export const FILE_KEY = /^attachments\/[a-f0-9]{64}$/;
 
-/**
- * Store each file in R2 under its SHA-256, so a retried prompt or the same file attached twice is
- * one object. Returns what the prompt's note lists and what the sandbox stages.
- */
 export async function storeFiles(bucket: R2Bucket, files: readonly PromptFile[]) {
   const listed: AttachedFile[] = [];
   const staged: StagedFile[] = [];
@@ -44,7 +37,6 @@ export async function storeFiles(bucket: R2Bucket, files: readonly PromptFile[])
     await bucket.put(key, bytes, { httpMetadata: { contentType: "application/octet-stream" } });
     listed.push({ name: displayName(file.name), size: bytes.length, path });
 
-    // The same file attached twice is written once.
     if (!staged.some((item) => item.path === path)) staged.push({ key, size: bytes.length, path });
   }
 

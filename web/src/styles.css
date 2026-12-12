@@ -108,7 +108,6 @@ code {
   color: #ff8a8e;
 }
 
-/* Shared controls */
 .icon-button {
   display: inline-grid;
   place-items: center;
@@ -149,7 +148,7 @@ code {
 .status-dot.idle {
   background: var(--green);
 }
-/* Needs the owner (sidebar RowStatus): a question, a pull request ready to merge, a failed run. */
+
 .status-dot.attention {
   background: var(--blue);
   box-shadow: 0 0 0 2px rgb(59 130 246 / 30%);
@@ -227,7 +226,6 @@ select.input {
   appearance: auto;
 }
 
-/* Layout */
 .app-shell {
   display: flex;
   height: 100dvh;
@@ -313,7 +311,7 @@ select.input {
   color: var(--faint);
   font-weight: 400;
 }
-/* A group heading that opens and closes its list, such as the chief of staff's workspaces. */
+
 .sidebar-group-toggle {
   display: flex;
   align-items: center;
@@ -368,7 +366,7 @@ select.input {
   text-align: left;
   width: 100%;
 }
-/* An orchestrator's chevron sits in its row's leading edge, as a sibling of the row button. */
+
 .workspace-workers-toggle {
   position: absolute;
   top: 50%;
@@ -393,11 +391,11 @@ select.input {
   width: 16px;
   height: 16px;
 }
-/* Orchestrator rows reserve the chevron's column, whether or not they have workers. */
+
 .workspace-row-orchestrator {
   padding-left: 30px;
 }
-/* The number of workers a collapsed orchestrator is hiding, after the title. */
+
 .workspace-worker-count {
   flex-shrink: 0;
   color: var(--faint);
@@ -413,7 +411,7 @@ select.input {
     padding-left: 34px;
   }
 }
-/* Spawned sessions under their workspace's row, like an orchestrator's workers. */
+
 .workspace-children {
   display: flex;
   flex-direction: column;
@@ -423,7 +421,7 @@ select.input {
   list-style: none;
   border-left: 1px solid var(--line);
 }
-/* The empty list stays mounted for the toggle's aria-controls; hidden, it takes no space. */
+
 .workspace-children[hidden] {
   display: none;
 }
@@ -487,7 +485,7 @@ select.input {
 .workspace-icon.pr-draft {
   color: var(--faint);
 }
-/* The chief of staff sits on its own above the workspaces. */
+
 .chief-list {
   margin-top: 12px;
 }
@@ -529,7 +527,7 @@ select.input {
   opacity: 0;
   pointer-events: none;
 }
-/* Shown actions take the time's place; with a pointer, the title also makes room for both. */
+
 @media (hover: hover) {
   .workspace-item:has(.workspace-actions):hover .workspace-time,
   .workspace-item:has(.workspace-actions):focus-within .workspace-time {
@@ -545,14 +543,14 @@ select.input {
   opacity: 1;
   pointer-events: auto;
 }
-/* An orchestrator row has Rename only, so its title makes room for one button, not three. */
+
 @media (hover: hover) {
   .workspace-item:has(.workspace-actions-orchestrator):hover .workspace-row,
   .workspace-item:has(.workspace-actions-orchestrator):focus-within .workspace-row {
     padding-right: 36px;
   }
 }
-/* Touch screens keep archive in reach, and pin and rename from the header, so titles keep their room. */
+
 @media (hover: none) {
   .workspace-rename,
   .workspace-pin {
@@ -562,12 +560,12 @@ select.input {
     opacity: 1;
     pointer-events: auto;
   }
-  /* Only a row with an Archive gives up its time for it; an orchestrator's row has none, so it keeps it. */
+
   .workspace-item:has(.workspace-archive) .workspace-time {
     opacity: 0;
   }
 }
-/* A worker row has only Archive: it takes the time's place, and the title makes room for it. */
+
 .workspace-children .workspace-item:hover .workspace-child {
   background: var(--surface);
 }
@@ -588,7 +586,6 @@ select.input {
   }
 }
 @media (max-width: 760px) {
-  /* As tall as the row, so neighbouring workers' buttons never overlap, with or without a pointer. */
   .workspace-children .workspace-archive {
     height: 28px;
   }
@@ -597,7 +594,7 @@ select.input {
     padding-right: 46px;
   }
 }
-/* Renaming in place (title-editor.tsx): the field takes the title's place in the row. */
+
 .title-editor {
   display: flex;
   flex: 1;
@@ -624,7 +621,7 @@ select.input {
 .workspace-row-editing > :not(.title-editor) {
   margin-top: 5px;
 }
-/* The header keeps its height: the message hangs below the field. */
+
 .header-title-editor {
   position: relative;
   max-width: 420px;
@@ -718,7 +715,6 @@ select.input {
   min-width: 0;
 }
 
-/* Conversation */
 .conversation-frame {
   position: relative;
   display: flex;
@@ -729,14 +725,10 @@ select.input {
 .conversation-scroll {
   flex: 1;
   overflow-y: auto;
-  /* The conversation keeps the reader's place itself when earlier messages load above. */
+
   overflow-anchor: none;
 }
-/*
- * Turn rail (components/turn-rail.tsx): ticks in the left gutter, one per prompt. The gutter is reserved by
- * the same static condition that shows the rail, never by whether a session has one yet, so the column
- * doesn't shift under the reader when a second prompt arrives. Both sides, so the column stays centred.
- */
+
 .turn-rail {
   position: absolute;
   top: 50%;
@@ -772,7 +764,7 @@ select.input {
     transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1),
     opacity 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
-/* A tick whose turn is still loading pulses until the rail lands there. */
+
 .turn-tick[data-seeking] {
   animation: turn-seek 700ms ease-in-out infinite alternate;
 }
@@ -889,7 +881,7 @@ select.input {
   color: var(--muted);
   font-size: 12px;
 }
-/* "From Slack · name · #channel": a long name or channel is cut short, never widening the row. */
+
 .prompt-meta {
   max-width: 100%;
 }
@@ -900,8 +892,6 @@ select.input {
   white-space: nowrap;
 }
 .prompt-bubble {
-  /* Right-aligned flex items size to their content, so a long unwrapped code line would push
-     the bubble out past the left edge. Cap it at the column; code blocks scroll instead. */
   max-width: 100%;
   min-width: 0;
   padding: 10px 16px;
@@ -1260,7 +1250,6 @@ select.input {
   font-size: 13px;
 }
 
-/* Composer */
 .composer-area {
   padding: 0 16px 16px;
 }
@@ -1376,12 +1365,12 @@ li.dragging .queue-handle {
   width: 16px;
   height: 16px;
 }
-/* A steer waiting for the running turn's next step: the owner's bubble, not yet delivered. */
+
 .prompt.pending .prompt-bubble,
 .prompt.pending .prompt-images {
   opacity: 0.6;
 }
-/* Interrupt and send now: stop the running turn rather than wait for its next step. */
+
 .steer-interrupt {
   display: inline-flex;
   align-items: center;
@@ -1408,7 +1397,7 @@ li.dragging .queue-handle {
   height: 14px;
   color: var(--amber);
 }
-/* The agent is waiting on CI (wait_for): above the composer, like queued messages. */
+
 .ci-wait-strip {
   display: flex;
   align-items: center;
@@ -1525,9 +1514,6 @@ li.dragging .queue-handle {
   height: 12px;
 }
 
-/* Session summary: a floating card at the top right of the conversation pane.
-   Where the pane has room it stands beside the transcript, which steps aside
-   for it; on a narrower pane it is an overlay. */
 .main-panel {
   position: relative;
 }
@@ -1553,7 +1539,7 @@ li.dragging .queue-handle {
     0 0 0 1px rgb(255 255 255 / 7%),
     0 4px 16px rgb(0 0 0 / 22%);
 }
-/* Over the transcript, the card needs a solid surface to stay legible. */
+
 .session-summary.overlay {
   background: color-mix(in srgb, #2a2a2a 97%, transparent);
   box-shadow:
@@ -1719,7 +1705,6 @@ code.summary-label {
   height: 15px;
 }
 
-/* Threads: spawned sessions, shown with their parent instead of in the sidebar */
 .thread-count {
   color: var(--faint);
   font-weight: 400;
@@ -1807,7 +1792,7 @@ code.summary-label {
 .thread-dot.shipped {
   background: #a371f7;
 }
-/* Under the turn that started them: one panel, a row per thread. */
+
 .thread-cards {
   display: flex;
   flex-direction: column;
@@ -1904,7 +1889,6 @@ code.summary-label {
   font-variant-numeric: tabular-nums;
 }
 
-/* A thread opened beside the conversation, inside the summary card */
 .session-summary.thread-open {
   width: 440px;
   height: calc(100% - 76px);
@@ -2061,7 +2045,6 @@ code.summary-label {
   height: 16px;
 }
 
-/* Empty and feed views */
 .empty-state {
   flex: 1;
   display: flex;
@@ -2135,7 +2118,6 @@ code.summary-label {
   white-space: nowrap;
 }
 
-/* Issues: the tracker's read-only list, one section per status and one row per issue. */
 .issues-view {
   display: flex;
   flex: 1;
@@ -2180,7 +2162,7 @@ code.summary-label {
 .issues-heading .thread-count {
   font-size: 12px;
 }
-/* The Done heading is its section's collapse control; the other two are plain headings. */
+
 .issues-collapse {
   width: 100%;
   padding: 0;
@@ -2193,7 +2175,7 @@ code.summary-label {
   padding: 0;
   list-style: none;
 }
-/* The list's own display would otherwise win over the hidden attribute while Done is collapsed. */
+
 .issues-list[hidden] {
   display: none;
 }
@@ -2213,7 +2195,7 @@ code.summary-label {
 .issues-row.active {
   background: var(--surface-hover);
 }
-/* The list and the detail panel share the width on a desktop, and the panel is the page below it. */
+
 .issues-view.issues-with-detail {
   flex-direction: row;
   padding: 0;
@@ -2834,11 +2816,11 @@ code.summary-label {
   .issues-view {
     padding: 24px;
   }
-  /* The Done caption is the section's control, so it keeps a full-height tap target. */
+
   .issues-collapse {
     min-height: 44px;
   }
-  /* Two lines: key and time first, then the title, with the whole row a 44px tap target. */
+
   .issues-row {
     grid-template-areas:
       "key project time"
@@ -2893,8 +2875,7 @@ code.summary-label {
     min-width: 44px;
     min-height: 44px;
   }
-  /* Every tracker control this PR adds or touches, including the dialog actions that do not
-     use .secondary-button. `height` is explicit so a more specific desktop rule cannot win. */
+
   .issues-view .secondary-button,
   .issues-view .primary-button,
   .issues-view .issues-search,
@@ -2930,7 +2911,7 @@ code.summary-label {
     justify-content: center;
     align-self: stretch;
   }
-  /* A 44x44 checkbox hit area; the 36x20 switch drawing sits centered inside it. */
+
   .issue-tracker-row {
     min-height: 44px;
   }
@@ -2990,7 +2971,6 @@ code.summary-label {
   }
 }
 
-/* Dialogs */
 .modal {
   width: calc(100% - 32px);
   max-width: 420px;
@@ -3044,7 +3024,7 @@ code.summary-label {
   border-color: rgb(255 255 255 / 9%);
   border-radius: 18px;
   box-shadow: 0 24px 64px rgb(0 0 0 / 55%);
-  /* Popovers must be able to extend past the card. */
+
   overflow: visible;
 }
 .new-session-modal::backdrop {
@@ -3139,7 +3119,6 @@ code.summary-label {
   opacity: 0.8;
 }
 
-/* Popover pickers */
 .picker {
   position: relative;
   min-width: 0;
@@ -3189,7 +3168,7 @@ code.summary-label {
   border-radius: 999px;
   background: rgb(255 255 255 / 4%);
 }
-/* One pill for the model and its effort: "Opus 5.5  Medium". */
+
 .model-control .picker-trigger {
   gap: 6px;
   padding: 0 12px 0 14px;
@@ -3204,7 +3183,7 @@ code.summary-label {
   color: var(--muted);
   font-weight: 400;
 }
-/* Orchestrators: what their new workers start on, after the session's own. Phones show an icon. */
+
 .model-control .model-control-workers {
   flex-shrink: 1;
   min-width: 0;
@@ -3228,8 +3207,7 @@ code.summary-label {
   .model-control .model-control-workers-icon {
     display: block;
   }
-  /* A conversation's menu hangs from the composer, as Send later does, so the pill's place in
-     the toolbar (Stop and Send beside it on a running session) can't push it off a phone. */
+
   .composer .picker.model-control {
     position: static;
   }
@@ -3240,7 +3218,7 @@ code.summary-label {
     max-width: none;
   }
 }
-/* The Workers view's one-line explanation, under its back row. */
+
 .model-control-note {
   padding: 2px 10px 6px;
   color: var(--muted);
@@ -3255,7 +3233,7 @@ code.summary-label {
   overflow-y: auto;
   outline: none;
 }
-/* Qualified so the generic .picker-option height later in the file doesn't win. */
+
 .picker-option.model-control-row {
   min-height: 40px;
 }
@@ -3539,7 +3517,6 @@ code.summary-label {
   }
 }
 
-/* Device and ChatGPT sign-in */
 .device-login {
   display: flex;
   flex-direction: column;
@@ -3672,7 +3649,6 @@ code.summary-label {
   font-weight: 400;
 }
 
-/* Setup and sign-in */
 .gate {
   display: grid;
   place-items: center;
@@ -3874,7 +3850,7 @@ code.summary-label {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* Interrupted on purpose ("Interrupt and send now"): a quiet note, not a warning. */
+
 .interrupted-notice {
   margin: 8px 0 0;
   padding: 0;
@@ -4096,7 +4072,6 @@ code.summary-label {
   }
 }
 
-/* Subscription usage limits */
 .usage {
   margin-top: 8px;
 }
@@ -4221,7 +4196,6 @@ code.summary-label {
   text-decoration: none;
 }
 
-/* An on/off setting drawn as a switch; still a native checkbox for keyboards and forms. */
 input.switch {
   position: relative;
   flex-shrink: 0;
@@ -4263,7 +4237,6 @@ label.connection-row {
   cursor: pointer;
 }
 
-/* Scheduled prompts: a delivered one reads as a notice, not the owner's bubble. */
 .scheduled-notice {
   display: flex;
   flex-direction: column;
@@ -4317,7 +4290,6 @@ label.connection-row {
   background: var(--surface);
 }
 
-/* A CI wait's wake-up: the same notice, tinted by what the checks did. */
 .ci-wait-notice > summary {
   max-width: 100%;
 }
@@ -4352,7 +4324,6 @@ label.connection-row {
   font-size: 13px;
 }
 
-/* A child session's report: the same notice, its reply first, then the computed facts. */
 .child-report-notice > summary {
   max-width: 100%;
 }
@@ -4412,7 +4383,6 @@ label.connection-row {
   background: var(--surface-hover);
 }
 
-/* "Send later" in the composer, anchored to the composer so it fits a phone too. */
 .composer {
   position: relative;
 }
@@ -4582,7 +4552,6 @@ label.connection-row {
   opacity: 0.6;
 }
 
-/* First-run checklist in place of the empty workspace */
 .get-started {
   display: flex;
   flex: 1;
@@ -4715,7 +4684,6 @@ label.connection-row {
   margin-left: 0;
 }
 
-/* Settings > Connections: MCP servers */
 .connections-header {
   display: flex;
   align-items: center;
@@ -4910,7 +4878,6 @@ label.connection-row {
   }
 }
 
-/* Settings > Automations */
 .workspace-automation {
   display: inline-flex;
   flex-shrink: 0;
@@ -5017,7 +4984,7 @@ label.connection-row {
   .automation-row .automation-head {
     flex-wrap: wrap;
   }
-  /* With no Run now button to wrap below, the row menu stays beside the text. */
+
   .automation-row .automation-head.no-run {
     flex-wrap: nowrap;
   }
@@ -5102,7 +5069,6 @@ label.connection-row {
   flex-shrink: 0;
 }
 
-/* Window-wide file drop zone */
 .drop-overlay {
   display: none;
   position: fixed;
@@ -5181,7 +5147,6 @@ label.connection-row {
   }
 }
 
-/* Image preview: the composer stays live above the layer */
 .image-preview {
   position: fixed;
   inset: 0;
@@ -5248,7 +5213,7 @@ label.connection-row {
   color: var(--text);
   font-size: 14px;
 }
-/* The composer for the current view sits above the backdrop and the image. */
+
 .composer-area.preview-live,
 .new-session-form.preview-live {
   position: relative;
@@ -5265,7 +5230,6 @@ label.connection-row {
   }
 }
 
-/* Attached images in composer trays */
 .attachment-image {
   display: block;
   padding: 0;
@@ -5281,7 +5245,7 @@ label.connection-row {
   height: 52px;
   object-fit: cover;
 }
-/* The owner's images above the message bubble: no container, the image carries the border. */
+
 .prompt-images {
   display: grid;
   gap: 8px;
@@ -5313,7 +5277,7 @@ label.connection-row {
   border: 1px solid var(--line);
   border-radius: 12px;
 }
-/* Use the supplied intrinsic size and aspect ratio even before the served bytes arrive. */
+
 @supports (contain-intrinsic-size: 1px 1px) {
   .prompt-image img[width][height] {
     contain: size;

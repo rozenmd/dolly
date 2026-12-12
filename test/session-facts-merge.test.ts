@@ -20,13 +20,6 @@ import { assembleServed } from "../src/session-list-store";
 import { advanceScopes, type ListBaselines } from "../src/session-list-updates";
 import type { SessionListCounts } from "../src/session-list";
 
-/**
- * The sidebar merge for sessions that run in their own Durable Object: the pure ordering, scope,
- * paging and nesting rules, then the cache that reads their pushed facts. The list and feed call
- * these helpers only behind a true `hasHomes()`, so the "nothing homed" cases here are the ones
- * that must cost nothing at all.
- */
-
 const row = (id: string, updatedAt: number, extra: Partial<SavedSession> = {}): SavedSession => ({
   id,
   model: "example",
@@ -79,7 +72,6 @@ describe("mergeRemoteRows", () => {
       "local-old",
     ]);
 
-    // The page is cut after ordering, so its first two rows are the same on every path.
     expect(mergeRemoteRows(local, remote, { limit: 2 }).rows.map(({ id }) => id)).toEqual([
       "remote-new",
       "local-new",
@@ -98,9 +90,9 @@ describe("mergeRemoteRows", () => {
     const active = mergeRemoteRows(local, remote, { scope: "active" });
 
     expect(active.rows.map(({ id }) => id)).toEqual(["active", "shared"]);
-    // The local row, not the newer remote one for the same id: one session is listed once.
+
     expect(active.rows.find(({ id }) => id === "shared")?.updatedAt).toBe(10);
-    // The local list a caller passes is already scoped; only the remote rows are filtered here.
+
     expect(mergeRemoteRows([], remote, { scope: "archived" }).rows.map(({ id }) => id)).toEqual([
       "archived",
     ]);
@@ -133,7 +125,7 @@ describe("mergeRemoteRows", () => {
 
     expect(child?.parentId).toBe("parent");
     expect(child?.workspaceId).toBe("parent-workspace");
-    // The parent is in the scope, so the sidebar nests under it directly.
+
     expect(child?.sidebarParentId).toBeUndefined();
     expect(child?.running).toBe(true);
     expect(child?.activity).toBe("Running tests");
@@ -159,9 +151,6 @@ describe("mergeRemoteRows", () => {
   });
 
   it("nests under the parent's row id, not the name owner recorded for it", () => {
-    // owner stores `child-parent:` as `addressOf` names the parent (its conversation id, "42"),
-    // while the sidebar lists that parent by its `session:` alias. Merging must be given the row id
-    // the caller resolved, and must never treat the raw value as one.
     const parent = row("uuid-parent", 100, { workspaceId: "parent-workspace" });
     const child = [facts("child", 1)];
 
@@ -174,8 +163,6 @@ describe("mergeRemoteRows", () => {
     expect(nested?.parentId).toBe("uuid-parent");
     expect(nested?.workspaceId).toBe("parent-workspace");
 
-    // Unresolved, "42" names no row here: the child is listed at the top level, never under a
-    // different session that happens to have that id.
     const raw = mergeRemoteRows([parent], view(child, [["child", "42"]]));
 
     const flat = withWorkspaces(raw.rows, undefined, raw.lineage).find(({ id }) => id === "child");
@@ -190,11 +177,10 @@ describe("mergeRemoteRows", () => {
     const listed = withWorkspaces(known.rows, undefined, known.lineage)[0];
 
     expect(listed?.parentId).toBe("ghost");
-    // Its own workspace root, and no ancestor to nest under: the row is listed at the top level.
+
     expect(listed?.workspaceId).toBe("orphan");
     expect(listed?.sidebarParentId).toBeUndefined();
 
-    // A facts push with no parent record at all: no edge, still a row of its own.
     const parentless = mergeRemoteRows([], view([facts("orphan", 1)]));
 
     expect(parentless.rows[0]?.parentId).toBeUndefined();
@@ -233,7 +219,6 @@ describe("session facts", () => {
     expect(merged.workspaceId).toBeUndefined();
     expect(merged.sidebarParentId).toBeUndefined();
 
-    // Settled: no dot and no line, even though the pushed row carried one.
     const settled = remoteRow({ ...pushed, running: false }, undefined);
 
     expect(settled.activity).toBeUndefined();
@@ -285,7 +270,6 @@ describe("the stored path", () => {
       expect(sessions[0]?.running).toBe(true);
       expect(sessions[0]?.activity).toBe("Reading");
 
-      // The same scope read with nothing homed is the same single SELECT it always was.
       const plain = agent["sessionList"].serve("all");
 
       expect(plain.remote).toBeUndefined();
@@ -323,7 +307,7 @@ describe("the feed's cached scopes", () => {
 
     expect(cached?.running).toBe(true);
     expect(cached?.activity).toBe("Running tests");
-    // The scope keeps deciding the grouping, so the row does not move workspaces on a dot change.
+
     expect(cached?.workspaceId).toBe("parent-workspace");
     expect(cached?.parentId).toBe("parent");
   });
@@ -336,7 +320,6 @@ describe("RemoteFacts", () => {
 
       remote.remember(facts("a", 1));
 
-      // The short-circuit precedes the cache and the prefix list: a populated cache is not a view.
       expect(await remote.view(false)).toBeUndefined();
       expect(await remote.one("a", false)).toBeUndefined();
     });
@@ -352,23 +335,21 @@ describe("RemoteFacts", () => {
         [remoteFactsKey("a")]: first,
         [remoteFactsKey("b")]: second,
         [remoteFactsKey("c")]: third,
-        // The recorded value is `addressOf`'s name for the parent, not the id its row is listed by.
+
         [remoteParentKey("a")]: "42",
       });
 
-      // Two keys a page: the third session is on the second page, not left out.
       const remote = new RemoteFacts(state.storage, 2);
       const listed = await remote.view(true);
 
       expect(listed?.facts.map(({ publicId }) => publicId).sort()).toEqual(["a", "b", "c"]);
-      // Raw: resolving "42" to the parent's sidebar alias is the caller's job (Agent.sidebarParentOf).
+
       expect(listed?.parents.get("a")).toBe("42");
       expect(listed?.parents.get("b")).toBeUndefined();
 
       expect(await remote.one("c", true)).toEqual(third);
       expect(await remote.one("c", false)).toBeUndefined();
 
-      // A kept push answers what moved: the running dot is not a count, so the badges stand.
       expect(await remote.save({ ...second, seq: 5, running: true })).toEqual({
         stored: true,
         counted: false,
@@ -385,10 +366,6 @@ describe("RemoteFacts", () => {
   it("counts the remote rows each scope holds, and moves a count with the push that moves a row", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put({
-        // Two active workers and one archived one, plus the `all` total the badges also show. A
-        // third row carries `automation: "review"` and a pin, which classification never takes as
-        // a review for a remote row (`inScope`): Reviews and Pinned stay at zero and it counts as
-        // the work session it is, while the row keeps the marker the web reads.
         [remoteFactsKey("active")]: facts("active", 1, { updatedAt: 10 }),
         [remoteFactsKey("archived")]: facts("archived", 1, {
           updatedAt: 20,
@@ -410,11 +387,9 @@ describe("RemoteFacts", () => {
         all: 3,
         pinned: 0,
       });
-      // The roll-up is the cache's own: nothing is scanned again for a second read.
+
       expect(remote.counts()).toEqual(listed?.counts);
 
-      // Archiving the active worker moves a badge: the push says so, which is what makes `owner`
-      // publish it as a membership change rather than patch rows under a stale count.
       const moved = await remote.save(
         facts("active", 2, { updatedAt: 40, row: { archived: true } }),
       );
@@ -423,7 +398,6 @@ describe("RemoteFacts", () => {
       expect(remote.counts()).toEqual({ active: 1, archived: 2, reviews: 0, all: 3, pinned: 0 });
       expect((await remote.view(true))?.counts).toEqual(remote.counts());
 
-      // A running dot is not a count: the badges stand and the push stays a row delta.
       const working = await remote.save(
         facts("read-only", 2, { running: true, activity: "Reading" }),
       );
@@ -443,19 +417,13 @@ describe("RemoteFacts", () => {
       expect(remoteRows(held, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["held"]);
       expect(held?.counts).toEqual({ active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 });
 
-      // A first push for a new session: its row waits for the next generation (a build in flight
-      // copied the parents it resolves and cannot hold a new row's edge), but the badge a rebuild
-      // would show moves now, so the counts a cached scope compares against never lag the row.
       const saved = await remote.save(facts("new", 1, { updatedAt: 20 }));
 
       expect(saved).toEqual({ stored: true, counted: true });
       expect(remote.counts()).toEqual({ active: 2, archived: 0, reviews: 0, all: 2, pinned: 0 });
 
-      // The view taken before the push is untouched: it still lists exactly the row it was given.
       expect(remoteRows(held, { scope: "active" }).rows.map(({ id }) => id)).toEqual(["held"]);
 
-      // The next view lists it, and its counts are exactly what it lists: nothing a rebuild would
-      // not give, so no cached scope can hold a badge the rows contradict.
       const next = await remote.view(true);
 
       expect(remoteRows(next, { scope: "active" }).rows.map(({ id }) => id)).toEqual([
@@ -472,7 +440,6 @@ describe("RemoteFacts", () => {
 
       const remote = new RemoteFacts(state.storage);
 
-      // The gate's answer is what every caller passes: false reads nothing, and adds nothing.
       expect(await remote.view(false)).toBeUndefined();
       expect(remote.counts()).toBeUndefined();
     });
@@ -480,10 +447,6 @@ describe("RemoteFacts", () => {
 
   it("reads a spawned worker's facts as work, never as an automatic review", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      // A read-only `ask` worker's own row carries `automation: "review"`: that is what its
-      // workspace is, and the web reads the marker to decide what is automated, so it stays. A
-      // review, though, is a GitHub thread `owner` holds, and a remote id never has one — so the
-      // row is classified, listed and counted as the work session it is.
       await state.storage.put(
         remoteFactsKey("ask"),
         facts("ask", 1, { updatedAt: 10, row: { automation: "review" } }),
@@ -497,7 +460,6 @@ describe("RemoteFacts", () => {
       expect(remoteRows(listed, { scope: "reviews" }).rows).toEqual([]);
       expect(listed?.counts).toEqual({ active: 1, archived: 0, reviews: 0, all: 1, pinned: 0 });
 
-      // Archiving it moves it to Archived, as it does for a local worker.
       const archived = await remote.save(
         facts("ask", 2, { updatedAt: 20, row: { automation: "review", archived: true } }),
       );

@@ -1,34 +1,27 @@
 import { Buffer } from "node:buffer";
 
-/** Default window, matching the read tool of pi and Open Session: 2,000 lines or 50 KiB. */
 export const READ_LINES = 2000;
 export const READ_BYTES = 50 * 1024;
 
 export type FileRange = { readonly offset?: number; readonly limit?: number };
 
 export type FileWindow = {
-  /** The selected lines, each with its original line ending. */
   readonly text: string;
   readonly startLine: number;
-  /** The last line included; startLine - 1 when the window is empty. */
+
   readonly endLine: number;
-  /** Where to continue reading, when lines remain past the window. */
+
   readonly nextOffset: number | undefined;
-  /** The single line in the window was longer than the byte budget and was cut. */
+
   readonly lineCut: boolean;
 };
 
-/**
- * Select a line range from incrementally decoded text, so large files are read
- * a window at a time rather than refused. Memory stays bounded by the byte budget,
- * including for a single enormous line.
- */
 export class LineWindow {
   private line = 1;
   private bytes = 0;
   private readonly lines: string[] = [];
   private partial = "";
-  /** An unterminated line before the window whose text was discarded. */
+
   private skipping = false;
   private lineCut = false;
   private nextOffset: number | undefined;
@@ -44,7 +37,6 @@ export class LineWindow {
     this.limit = Math.min(range.limit ?? READ_LINES, READ_LINES);
   }
 
-  /** Feed the next decoded chunk; returns true once the window is complete. */
   push(chunk: string) {
     if (this.done) return true;
     const text = this.partial + chunk;
@@ -61,7 +53,6 @@ export class LineWindow {
     this.partial = this.done ? "" : text.slice(start);
 
     if (!this.done) {
-      // Only newlines matter before the window; inside it, cap an unterminated line.
       if (this.line < this.offset) {
         this.skipping = this.skipping || this.partial !== "";
         this.partial = "";
@@ -86,7 +77,6 @@ export class LineWindow {
     };
   }
 
-  /** Lines seen so far; the total once the whole file has been fed. */
   get totalLines() {
     return this.line - 1 + (this.partial || this.skipping ? 1 : 0);
   }
@@ -103,7 +93,6 @@ export class LineWindow {
 
     if (this.lines.length >= this.limit || this.bytes + size > this.maxBytes) {
       if (this.lines.length === 0) {
-        // A single line larger than the budget: return its start rather than nothing.
         this.lines.push(Buffer.from(line).subarray(0, this.maxBytes).toString());
         this.lineCut = true;
         this.nextOffset = this.line + 1;
@@ -119,7 +108,6 @@ export class LineWindow {
   }
 }
 
-/** Window an already decoded file. */
 export function windowText(text: string, range: FileRange = {}) {
   const window = new LineWindow(range);
 
@@ -129,7 +117,6 @@ export function windowText(text: string, range: FileRange = {}) {
   return { ...window.finish(), totalLines: window.done ? undefined : total };
 }
 
-/** The window's text plus a continuation note, for model-facing tool output. */
 export function describeWindow(window: FileWindow, totalLines?: number) {
   const notes: string[] = [];
 

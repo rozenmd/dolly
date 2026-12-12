@@ -276,7 +276,7 @@ it("inherits Claude for child agents and redacts setup tokens from transcript an
   expect(await (await call(`/sessions/${parent.id}/children/${child.id}`)).text()).not.toContain(
     token,
   );
-  // The child reports with send_to_session itself; nothing of its answer leaks into the parent.
+
   expect(await (await call(`/sessions/${parent.id}`)).text()).not.toContain(token);
   expect(
     (
@@ -429,8 +429,6 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   for (const body of [{}, { model: "not-a-model" }, { model: 42 }])
     expect((await call("/settings/model", "PUT", body)).status).toBe(400);
 
-  // A Claude default without a Claude subscription is saved and reported unusable. With no
-  // fallback set, a new session on it is refused rather than moved onto another model.
   expect(await (await call("/settings/model", "PUT", { model: "claude-opus-5-5" })).json()).toEqual(
     {
       model: "claude-opus-5-5",
@@ -450,7 +448,7 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   expect(error).toContain("Connect your Claude subscription first");
 
   await call("/auth/anthropic", "PUT", { token });
-  // The setting survives Durable Object restarts.
+
   await abortAllDurableObjects();
   expect(await (await call("/settings/model")).json()).toEqual({
     model: "claude-opus-5-5",
@@ -460,7 +458,7 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
     model: "claude-opus-5-5",
   });
-  // An explicit model still overrides the default.
+
   expect(await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json()).toMatchObject({
     model: "gpt-6-sol",
   });

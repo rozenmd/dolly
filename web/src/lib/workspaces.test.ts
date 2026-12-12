@@ -13,7 +13,7 @@ const session = (id: string, fields: Record<string, string | number | boolean> =
 describe("workspaces", () => {
   const sessions = [
     session("chief", { chief: true, title: "Barbie", repository: "", workspaceId: "w-chief" }),
-    // The server names the workspace it starts; an older one said the chief's.
+
     session("delegated", { parentId: "chief", workspaceId: "w-delegated", running: true }),
     session("legacy", { parentId: "chief", workspaceId: "w-chief", updatedAt: 2 }),
     session("helper", { parentId: "delegated", workspaceId: "w-delegated" }),
@@ -25,7 +25,7 @@ describe("workspaces", () => {
   it("gives each session the chief spawns a workspace of its own", () => {
     expect(workspaceOf(sessions, "delegated")).toBe("w-delegated");
     expect(workspaceOf(sessions, "legacy")).toBe("legacy");
-    // Its own children, and other sessions' children, still join their root's.
+
     expect(workspaceOf(sessions, "helper")).toBe("w-delegated");
     expect(workspaceOf(sessions, "child")).toBe("w-work");
     expect(rootSession(sessions, "helper")).toBe("delegated");
@@ -53,8 +53,7 @@ describe("workspaces", () => {
   it("keeps the chief's session as the workspace's first tab when a newer tab joins", () => {
     const joined = [
       ...sessions,
-      // Joined later, then the chief's session was prompted again (sessions spawned before
-      // they recorded createdAt sort by their latest prompt).
+
       session("followup", { workspaceId: "w-delegated", createdAt: 5, updatedAt: 5 }),
     ].map((item) => (item.id === "delegated" ? { ...item, updatedAt: 10 } : item));
 
@@ -89,7 +88,6 @@ describe("workspaces", () => {
 
     const row = workspaceRows(tree).find((item) => item.id === "w");
 
-    // Archived ones are left out, a kept one is a tab instead, and the newest spawned is first.
     expect(row?.children.map((child) => [child.id, child.depth, child.running])).toEqual([
       ["b", 0, true],
       ["a", 0, false],
@@ -100,7 +98,7 @@ describe("workspaces", () => {
   it("orders workers by the owner's last prompt to each, not by their parent's messages", () => {
     const tree = [
       session("orch", { workspaceId: "w", createdAt: 1, promptedAt: 1 }),
-      // The orchestrator's messages and the workers' reports move updatedAt; they don't count.
+
       session("old", { parentId: "orch", workspaceId: "w", createdAt: 2, updatedAt: 50 }),
       session("prompted", { parentId: "orch", workspaceId: "w", createdAt: 3, promptedAt: 40 }),
       session("new", { parentId: "orch", workspaceId: "w", createdAt: 4, updatedAt: 60 }),
@@ -113,7 +111,7 @@ describe("workspaces", () => {
       ["new", 4],
       ["old", 2],
     ]);
-    // Nor do they move the workspace: only the owner's prompts to its tabs do.
+
     expect(row).toMatchObject({ promptedAt: 1, updatedAt: 1 });
   });
 

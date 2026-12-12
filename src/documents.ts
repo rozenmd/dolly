@@ -18,19 +18,10 @@ export {
   parseDocumentBlock,
 } from "./document-block";
 
-/**
- * PDFs attached to a prompt reach the model as the file itself, the way opencode sends them: an
- * Anthropic `document` block or a Responses `input_file` part. Pi's messages carry only text and
- * images, so the prompt keeps each PDF as a one-line `<document … ref="r2://documents/pdf/…" />`
- * text block naming its R2 copy; `resolveAttachments` (images.ts) budgets them for each request and
- * `attachDocuments` swaps each one for the provider's native block just before the request is sent.
- * The bytes never enter Pi's storage.
- */
 export const DocumentReference = Schema.String.check(
   Schema.isPattern(/^r2:\/\/documents\/pdf\/[a-f0-9]{64}$/),
 );
 
-/** Bytes of canonical, non-empty base64 of at most `maxBytes`, or undefined when it isn't. */
 export function decodeBase64(data: string, maxBytes: number) {
   if (!data.length || data.length > 4 * Math.ceil(maxBytes / 3) || data.length % 4 !== 0)
     return undefined;
@@ -42,7 +33,6 @@ export function decodeBase64(data: string, maxBytes: number) {
     : undefined;
 }
 
-/** What canonical base64 decodes to, in bytes, without decoding it. */
 export const base64Size = (data: string) =>
   (data.length / 4) * 3 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
 
@@ -51,7 +41,7 @@ const PDF_MAGIC = Buffer.from("%PDF-");
 export const PromptDocument = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
   mimeType: Schema.Literal(PDF_TYPE),
-  /** Counted by the browser, which opens the PDF first: requests are bounded by pages. */
+
   pages: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(MAX_DOCUMENT_PAGES)),
   data: Schema.String.check(
     Schema.makeFilter((data) => {
@@ -64,7 +54,6 @@ export const PromptDocument = Schema.Struct({
 
 export type PromptDocument = typeof PromptDocument.Type;
 
-/** Content-addressed like screenshots: retries are immutable and identical uploads deduplicate. */
 export async function storeDocuments(bucket: R2Bucket, documents: readonly PromptDocument[]) {
   const blocks: TextContent[] = [];
 
@@ -80,32 +69,22 @@ export async function storeDocuments(bucket: R2Bucket, documents: readonly Promp
   return blocks;
 }
 
-/** Stands in, for one request, for an older PDF past the request's attachment budget. */
 export const omittedDocument = (name: string) =>
   `[Earlier PDF omitted from this request to keep it within the size limit: ${name}]`;
 
-/** Stands in for a PDF whose stored copy is gone. */
 export const missingDocument = (name: string) => `[Attached PDF no longer available: ${name}]`;
 
-/** Pi hands provider hooks the request body untyped: JSON objects all the way down. */
 const Item = Schema.Record(Schema.String, Schema.Unknown);
 const Items = Schema.Array(Item);
 
 type Item = typeof Item.Type;
 
-/** APIs whose user messages sit in `input` as `input_text` parts. */
 const RESPONSES_APIS = new Set([
   "openai-responses",
   "openai-codex-responses",
   "azure-openai-responses",
 ]);
 
-/**
- * Swap each document block left in a provider payload's user messages for the PDF itself: an
- * Anthropic `document` block (which the Claude Code bridge forwards too) or a Responses
- * `input_file` part. Returns the new payload, or undefined when it holds no document block. A PDF
- * whose stored copy is gone becomes a note, so the request still goes out.
- */
 export async function attachDocuments(bucket: R2Bucket, api: string, payload: Item) {
   const anthropic = api === "anthropic-messages";
   const field = anthropic ? "messages" : RESPONSES_APIS.has(api) ? "input" : undefined;
@@ -138,7 +117,6 @@ export async function attachDocuments(bucket: R2Bucket, api: string, payload: It
 
     const source = { type: "base64", media_type: PDF_TYPE, data };
 
-    // Pi marks the last block of the conversation for prompt caching; the PDF keeps the mark.
     return block.cache_control === undefined
       ? { type: "document", source, title: document.name }
       : { type: "document", source, title: document.name, cache_control: block.cache_control };

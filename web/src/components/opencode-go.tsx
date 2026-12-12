@@ -17,10 +17,6 @@ const Probe = Schema.Struct({
   upstream: Schema.NullOr(Schema.Struct({ status: Schema.Number, contentType: Schema.String })),
 });
 
-/**
- * The OpenCode Go row in Settings > Models: paste a Console API key (checked against Go before
- * it is saved), see and refresh the models the account allows, run a live test, or disconnect.
- */
 export function OpenCodeGoConnection({
   onConnection,
 }: {
@@ -198,10 +194,6 @@ export function OpenCodeGoConnection({
   );
 }
 
-/**
- * The models the saved key may use. While Dolly has no list from the account it offers DeepSeek
- * alone, which serves only once the Go workspace allows it, so the card says how to enable it.
- */
 function GoModelList({
   status,
   pending,
