@@ -2339,6 +2339,19 @@ type RunMarker = {
   ownedBy?: ConversationId;
 };
 
+/** The marker's two shapes as stored: a legacy string or the take-over object. */
+type StoredRunMarker = string | { publicId: string; takeover?: true; ownedBy?: number };
+
+/** The marker's two shapes at the storage boundary: a legacy string or the take-over object. */
+const RunMarkerValue = Schema.Union([
+  Schema.String,
+  Schema.Struct({
+    publicId: Schema.String,
+    takeover: Schema.optional(Schema.Literal(true)),
+    ownedBy: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  }),
+]);
+
 /**
  * The most of a run's summary or error that is kept, matching what `AutomationRunTask` keeps for a
  * run hosted in `owner` (automations.ts's `SUMMARY_CHARS`): a run's own object states the end of its
@@ -11643,7 +11656,12 @@ export class Agent extends DurableObject<Env> {
     // same automation gets (`mcpScope`), read from `owner`'s own document — none listed means no
     // server at all, and a read-only automation lists none (`validate` refuses that combination), so
     // the read-only leg of the local rule cannot differ here. Widen nothing, narrow nothing.
-    if (host !== undefined && host.origin?.kind === "automation")
+    if (
+      host !== undefined &&
+      host.origin?.kind === "automation" &&
+      "automationId" in host.origin &&
+      host.origin.automationId !== undefined
+    )
       scope = await this.automationRunScope(
         host.origin.automationId,
         "root" in host && host.root !== undefined ? host.root : id,
@@ -18781,37 +18799,29 @@ export class Agent extends DurableObject<Env> {
    * take-over, an object carries the take-over flag and the hosted conversation. An unreadable value
    * is logged once and left exactly as it is; it is never begun and never deleted.
    */
-  private decodeRunMarker(value: unknown): RunMarker | "unreadable" | undefined {
+  private decodeRunMarker(
+    value: StoredRunMarker | undefined,
+  ): RunMarker | "unreadable" | undefined {
     if (value === undefined) return undefined;
 
-    if (typeof value === "string") {
-      const publicId = parsePublicId(value);
+    const decoded = Schema.decodeUnknownOption(RunMarkerValue)(value);
 
-      return publicId === undefined ? "unreadable" : { publicId };
-    }
+    if (Option.isNone(decoded)) return "unreadable";
 
-    if (typeof value !== "object" || value === null) return "unreadable";
-
-    const candidate = value as { publicId?: unknown; takeover?: unknown; ownedBy?: unknown };
-    const publicId =
-      typeof candidate.publicId === "string" ? parsePublicId(candidate.publicId) : undefined;
+    // SAFETY: the schema above decoded exactly this union.
+    const raw = decoded.value as StoredRunMarker;
+    const legacy = Schema.is(Schema.String)(raw);
+    const publicId = parsePublicId(legacy ? raw : raw.publicId);
 
     if (publicId === undefined) return "unreadable";
 
-    if (candidate.takeover !== undefined && candidate.takeover !== true) return "unreadable";
-
-    const ownedBy = candidate.ownedBy;
-
-    if (
-      ownedBy !== undefined &&
-      (typeof ownedBy !== "number" || !Number.isSafeInteger(ownedBy) || ownedBy < 0)
-    )
-      return "unreadable";
+    if (legacy) return { publicId };
 
     return {
       publicId,
-      ...(candidate.takeover === true && { takeover: true as const }),
-      ...(ownedBy !== undefined && { ownedBy: ownedBy as ConversationId }),
+      ...(raw.takeover === true && { takeover: true as const }),
+      // SAFETY: the schema checked `ownedBy` as a non-negative safe integer.
+      ...(raw.ownedBy !== undefined && { ownedBy: raw.ownedBy as ConversationId }),
     };
   }
 
@@ -18820,7 +18830,7 @@ export class Agent extends DurableObject<Env> {
     runKey: string,
   ): Promise<RunMarker | "unreadable" | undefined> {
     const key = runOpenKey(automationId, runKey);
-    const marker = this.decodeRunMarker(await this.ctx.storage.get<unknown>(key));
+    const marker = this.decodeRunMarker(await this.ctx.storage.get<StoredRunMarker>(key));
 
     if (marker === "unreadable") this.warnUnreadableMarker(automationId, runKey);
 
@@ -18850,7 +18860,7 @@ export class Agent extends DurableObject<Env> {
   private async markRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
     return await this.ctx.storage.transaction(async (tx) => {
       const key = runOpenKey(automationId, runKey);
-      const seen = this.decodeRunMarker(await tx.get<unknown>(key));
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
 
       if (
         seen === undefined ||
@@ -18875,7 +18885,7 @@ export class Agent extends DurableObject<Env> {
   ) {
     await this.ctx.storage.transaction(async (tx) => {
       const key = runOpenKey(automationId, runKey);
-      const seen = this.decodeRunMarker(await tx.get<unknown>(key));
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
 
       if (
         seen === undefined ||
@@ -18893,7 +18903,7 @@ export class Agent extends DurableObject<Env> {
   private async clearRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
     await this.ctx.storage.transaction(async (tx) => {
       const key = runOpenKey(automationId, runKey);
-      const seen = this.decodeRunMarker(await tx.get<unknown>(key));
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
 
       if (
         seen === undefined ||
@@ -19039,6 +19049,7 @@ export class Agent extends DurableObject<Env> {
       const origin = await this.ctx.storage.get<SessionOriginRecord>(
         sessionOriginKey(marker.publicId),
       );
+
       const age = origin === undefined ? undefined : Date.now() - origin.at;
 
       if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS)
@@ -19065,11 +19076,12 @@ export class Agent extends DurableObject<Env> {
       run.publicId !== undefined
         ? parsePublicId(run.publicId)
         : await this.ctx.storage.transaction(async (tx) => {
-            const seen = this.decodeRunMarker(await tx.get<unknown>(markerKey));
+            const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(markerKey));
 
             // Every shape reader goes through the decoder. An unreadable marker is never replaced,
             // begun or deleted; the caller already refused it before this transaction.
             if (seen === "unreadable") return undefined;
+
             if (seen !== undefined) return seen.publicId;
 
             const id = mintObjectSessionId();
@@ -19689,7 +19701,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async repairAutomationRunPage(): Promise<WebRepairPass> {
-    const open = await this.ctx.storage.list<string>({
+    const open = await this.ctx.storage.list<StoredRunMarker>({
       prefix: RUN_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
       ...(this.runRepairAfter !== undefined && { startAfter: this.runRepairAfter }),

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   AgentDoc,
+  type ConversationId,
   type JsonObject,
   type SessionDocFamilyToken,
   type SessionDocToken,
@@ -3322,11 +3323,14 @@ it("answers 202 when the adopt and the discard both never answer", async () => {
   const adopt = vi
     .spyOn(Agent.prototype, "adopt")
     .mockImplementation(async () => await new Promise<never>(() => {}));
+
   const discard = vi
     .spyOn(Agent.prototype, "discardStoredBegin")
     .mockImplementation(async () => await new Promise<never>(() => {}));
 
   const realSetTimeout = globalThis.setTimeout;
+
+  // SAFETY: the mock has the same signature as the global it replaces.
   const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
     handler: Parameters<typeof setTimeout>[0],
     ms?: number,
@@ -4176,10 +4180,14 @@ it("a hosted conversation survives the row and the automation, and its marker ne
   const hosted = answered.sessionId;
 
   if (hosted === undefined) throw new Error("the fall-back answered no hosted session");
+
   if (abandoned === undefined) throw new Error("the adoption was never called");
 
+  // SAFETY: the hosted id is the decimal conversation id the fall-back answered.
+  const hostedConversation = Number(hosted) as ConversationId;
+
   const conversation = await runInDurableObject(owner(), (agent) =>
-    agent["harness"].conversation(Number(hosted) as never, BACKGROUND_CONTEXT),
+    agent["harness"].conversation(hostedConversation, BACKGROUND_CONTEXT),
   );
 
   expect(conversation).toBeDefined();
@@ -4262,7 +4270,7 @@ it("a hosted conversation survives the row and the automation, and its marker ne
   expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
   expect(
     await runInDurableObject(owner(), (agent) =>
-      agent["harness"].conversation(Number(hosted) as never, BACKGROUND_CONTEXT),
+      agent["harness"].conversation(hostedConversation, BACKGROUND_CONTEXT),
     ),
   ).toBeDefined();
 
