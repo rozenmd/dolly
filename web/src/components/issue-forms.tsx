@@ -10,7 +10,10 @@ import {
   createProject,
   epicDisplayKey,
   overLimit,
+  ownerChoices,
+  readProjects,
   renameProject,
+  setProjectOwner,
   stableRequest,
   updateEpic,
   updateIssue,
@@ -18,8 +21,10 @@ import {
   type Epic,
   type Issue,
   type IssueStatus,
+  type OwnerChoice,
   type Project,
 } from "../lib/issues";
+import { RequestError } from "../lib/api";
 import { Modal } from "./ui";
 
 export type IssueForm =
@@ -35,7 +40,14 @@ export type IssueForm =
   | { kind: "epic-create"; code: string }
   | { kind: "epic-edit"; code: string; number: number; title: string; description: string }
   | { kind: "project-create" }
-  | { kind: "project-manage"; code: string; title: string; description: string };
+  | {
+      kind: "project-manage";
+      code: string;
+      title: string;
+      description: string;
+      ownerSession: string | null;
+      isGeneral: boolean;
+    };
 
 export type IssueFormResult =
   | { kind: "issue"; code: string; key: string }
@@ -54,12 +66,14 @@ export function IssueFormModal({
   form,
   projects,
   epics,
+  owners = [],
   onClose,
   onSaved,
 }: {
   form: IssueForm;
   projects: readonly Project[];
   epics: readonly Epic[];
+  owners?: readonly OwnerChoice[];
   onClose: () => void;
   onSaved: (result: IssueFormResult) => void;
 }) {
@@ -88,11 +102,28 @@ export function IssueFormModal({
 
   const [status, setStatus] = useState<IssueStatus>("needs you");
 
+  const [comment, setComment] = useState("");
+
   const [epic, setEpic] = useState(
     form.kind === "issue-edit" && form.epic !== null ? String(form.epic) : "",
   );
 
   const [code, setCode] = useState(form.kind === "project-create" ? "" : initialProject);
+
+  const [ownerSession, setOwnerSession] = useState(
+    form.kind === "project-manage" ? (form.ownerSession ?? "") : "",
+  );
+
+  const [savedOwner, setSavedOwner] = useState<string | null | undefined>(
+    form.kind === "project-manage" ? (form.ownerSession ?? null) : null,
+  );
+
+  const general = form.kind === "project-manage" && form.isGeneral;
+
+  const ownerOptions =
+    form.kind === "project-manage" ? ownerChoices(owners, form.ownerSession) : [];
+
+  const ownerLabel = ownerOptions.find((choice) => choice.value === ownerSession)?.label ?? "";
 
   const [newCode, setNewCode] = useState("");
   const [confirmArchive, setConfirmArchive] = useState(false);
@@ -122,6 +153,8 @@ export function IssueFormModal({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+
+    if (savedOwner === undefined) return;
 
     const cleanTitle = title.trim();
 
@@ -160,9 +193,12 @@ export function IssueFormModal({
             title: cleanTitle,
             ...(description.trim() && { description: description.trim() }),
             status,
+            ...(comment.trim() && { comment: comment.trim() }),
             ...(epic && { epic: Number(epic) }),
           },
-          idFor(`issue-create\0${project}\0${cleanTitle}\0${description}\0${status}\0${epic}`),
+          idFor(
+            `issue-create\0${project}\0${cleanTitle}\0${description}\0${status}\0${comment}\0${epic}`,
+          ),
         );
 
         done({ kind: "issue", code: project, key: created.key });
@@ -253,6 +289,8 @@ export function IssueFormModal({
         return;
       }
 
+      let targetCode = form.code;
+
       if (wanted) {
         const renamed = await renameProject(
           form.code,
@@ -260,14 +298,14 @@ export function IssueFormModal({
           idFor(`project-rename\0${form.code}\0${wanted}`),
         );
 
-        try {
-          const updated = await updateProject(
-            renamed.code,
-            { title: cleanTitle, description: description.trim() || null },
-            idFor(`project-update\0${renamed.code}\0${cleanTitle}\0${description}`),
-          );
+        targetCode = renamed.code;
 
-          done({ kind: "project", code: updated.code });
+        try {
+          await updateProject(
+            targetCode,
+            { title: cleanTitle, description: description.trim() || null },
+            idFor(`project-update\0${targetCode}\0${cleanTitle}\0${description}`),
+          );
         } catch (cause) {
           setError(
             `The code was renamed to ${renamed.code}, but the title and description were not saved. ${errorText(
@@ -275,18 +313,57 @@ export function IssueFormModal({
               "Save them again after closing this dialog.",
             )}`,
           );
-        }
 
-        return;
+          return;
+        }
+      } else {
+        await updateProject(
+          form.code,
+          { title: cleanTitle, description: description.trim() || null },
+          idFor(`project-update\0${form.code}\0${cleanTitle}\0${description}`),
+        );
       }
 
-      const updated = await updateProject(
-        form.code,
-        { title: cleanTitle, description: description.trim() || null },
-        idFor(`project-update\0${form.code}\0${cleanTitle}\0${description}`),
-      );
+      if (!general) {
+        const owner = ownerSession || null;
 
-      done({ kind: "project", code: updated.code });
+        if (owner !== savedOwner) {
+          try {
+            await setProjectOwner(
+              targetCode,
+              owner,
+              idFor(`project-owner\0${targetCode}\0${owner ?? ""}`),
+            );
+          } catch (cause) {
+            if (cause instanceof RequestError && [400, 404, 409].includes(cause.status)) {
+              setError(`The project was saved, but its owner was not changed. ${cause.message}`);
+
+              return;
+            }
+
+            const projects = await readProjects().catch(() => undefined);
+
+            const actual = projects?.enabled
+              ? projects.projects.find((entry) => entry.code === targetCode)?.ownerSession
+              : undefined;
+
+            if (actual !== owner) {
+              setSavedOwner(actual);
+              setError(
+                actual === undefined
+                  ? "The project was saved, but its owner could not be confirmed. Reload the page before trying again."
+                  : "The project was saved, but the requested owner is not set. Check the selection and save again.",
+              );
+
+              return;
+            }
+          }
+
+          setSavedOwner(owner);
+        }
+      }
+
+      done({ kind: "project", code: targetCode });
     } catch (cause) {
       setError(errorText(cause, "Could not save this."));
     } finally {
@@ -295,7 +372,7 @@ export function IssueFormModal({
   };
 
   const archive = async () => {
-    if (form.kind !== "project-manage" || form.code === "GEN") return;
+    if (form.kind !== "project-manage" || general) return;
 
     setBusy(true);
     setError("");
@@ -405,6 +482,23 @@ export function IssueFormModal({
                 ))}
               </select>
             </label>
+            <div className="issue-field">
+              <label htmlFor="issue-create-comment">Comment</label>
+              <textarea
+                id="issue-create-comment"
+                className="input issue-comment-input"
+                value={comment}
+                {...(status === "needs you" && {
+                  "aria-describedby": "issue-create-comment-hint",
+                })}
+                onChange={(event) => setComment(event.target.value)}
+              />
+              {status === "needs you" && (
+                <span id="issue-create-comment-hint" className="issue-field-hint">
+                  An issue that needs you says what needs doing.
+                </span>
+              )}
+            </div>
             {projectEpics.length > 0 && (
               <label className="issue-field">
                 <span>Epic</span>
@@ -448,6 +542,29 @@ export function IssueFormModal({
           </label>
         )}
 
+        {form.kind === "project-manage" && !general && (
+          <div className="issue-field">
+            <label htmlFor="project-owner">Owner session</label>
+            <select
+              id="project-owner"
+              className="input issue-owner-select"
+              value={ownerSession}
+              title={ownerLabel}
+              aria-describedby="project-owner-hint"
+              onChange={(event) => setOwnerSession(event.target.value)}
+            >
+              {ownerOptions.map((choice) => (
+                <option key={choice.value || "none"} value={choice.value}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+            <span id="project-owner-hint" className="issue-field-hint issue-owner-hint">
+              This session and the workers it starts file issues here.
+            </span>
+          </div>
+        )}
+
         {form.kind === "project-manage" && (
           <label className="issue-field">
             <span>New code</span>
@@ -467,11 +584,9 @@ export function IssueFormModal({
           </p>
         )}
 
-        {form.kind === "project-manage" && form.code === "GEN" && (
-          <p className="muted">The general project cannot be archived.</p>
-        )}
+        {general && <p className="muted">The general project cannot be archived.</p>}
 
-        {form.kind === "project-manage" && form.code !== "GEN" && !confirmArchive && (
+        {form.kind === "project-manage" && !general && !confirmArchive && (
           <button
             type="button"
             className="secondary-button error-text archive-button"
@@ -521,7 +636,11 @@ export function IssueFormModal({
             <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="primary-button" disabled={busy}>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={busy || savedOwner === undefined}
+            >
               {busy ? "Saving…" : "Save"}
             </button>
           </div>

@@ -1,10 +1,12 @@
 import { env } from "cloudflare:workers";
+import { olderProjectCreates } from "./older-project";
+import { transferBeforeProjectWrite } from "./project-owner-gate";
 import { Agent } from "../src/agent";
 import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
-import { expect, it, vi } from "vite-plus/test";
+import { beforeEach, expect, it, vi } from "vite-plus/test";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { issuesOtherProjectRefusal } from "../src/issues-tool";
 import { GitHubThreads } from "../src/github-inbox";
@@ -17,6 +19,13 @@ import { remoteParentKey } from "../src/session-facts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers } from "./session";
 import { forEachHome, Home, prepare, scripted, type ToolArguments } from "./parity";
+import "./meta";
+
+beforeEach(async (context) => {
+  if (context.task.meta.prepared === true) return;
+
+  await prepare(context.task.meta.home === "session-object" ? "session-object" : "owner");
+});
 
 const uuid = () => crypto.randomUUID();
 
@@ -242,8 +251,6 @@ forEachHome(
 );
 
 it("the chief may write GEN by default and ACME by name", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -301,8 +308,6 @@ it("the chief may write GEN by default and ACME by name", async () => {
 });
 
 it("refuses a non-chief naming another project, before any tracker write", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -360,110 +365,112 @@ it("refuses a non-chief naming another project, before any tracker write", async
   }
 });
 
-it("does not treat a worker of the chief as the chief", async () => {
-  await prepare("session-object");
+it(
+  "does not treat a worker of the chief as the chief",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      await home.start("Wait for the project", { answer: "Ready" });
+      await trackerOn();
+      await newProject("OTHER");
 
-    await home.start("Wait for the project", { answer: "Ready" });
-    await trackerOn();
-    await newProject("OTHER");
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        await state.storage.put(CHIEF_KEY, { session: home.parent } satisfies ChiefRecord);
+      });
 
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put(CHIEF_KEY, { session: home.parent } satisfies ChiefRecord);
-    });
+      home.script(
+        issueCall(
+          { action: "create", project: "OTHER", title: "Not the chief", requestId: uuid() },
+          "Refused",
+        ),
+      );
 
-    home.script(
-      issueCall(
-        { action: "create", project: "OTHER", title: "Not the chief", requestId: uuid() },
-        "Refused",
-      ),
-    );
+      await home.prompt("File it elsewhere", { answer: "Refused" });
 
-    await home.prompt("File it elsewhere", { answer: "Refused" });
+      const result = await issueResult(home);
 
-    const result = await issueResult(home);
+      expect(result.isError).toBe(true);
+      expect(result.text).toBe(issuesOtherProjectRefusal("GEN"));
+      expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
-    expect(result.isError).toBe(true);
-    expect(result.text).toBe(issuesOtherProjectRefusal("GEN"));
-    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+it(
+  "a chief in its own object may name a project, but a stale chief answer is never cached",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-it("a chief in its own object may name a project, but a stale chief answer is never cached", async () => {
-  await prepare("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  const home = new Home("session-object");
+      await home.start("Wait for the project", { answer: "Ready" });
+      await trackerOn();
+      await newProject("ACME");
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        await state.storage.put(CHIEF_KEY, { session: home.publicId } satisfies ChiefRecord);
+      });
 
-    await home.start("Wait for the project", { answer: "Ready" });
-    await trackerOn();
-    await newProject("ACME");
+      const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
 
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put(CHIEF_KEY, { session: home.publicId } satisfies ChiefRecord);
-    });
+      home.script(
+        issueCall(
+          { action: "create", project: "ACME", title: "From the chief object", requestId: uuid() },
+          "Made",
+        ),
+      );
 
-    const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
+      await home.prompt("File it in ACME", { answer: "Made" });
 
-    home.script(
-      issueCall(
-        { action: "create", project: "ACME", title: "From the chief object", requestId: uuid() },
-        "Made",
-      ),
-    );
+      const made = await issueResult(home);
 
-    await home.prompt("File it in ACME", { answer: "Made" });
+      expect(made.isError).toBe(false);
+      expect(made.body.project).toBe("ACME");
+      expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
 
-    const made = await issueResult(home);
+      expect(
+        await runInDurableObject(home.stub, (agent) => agent["issuesActorCache"]),
+      ).toBeUndefined();
 
-    expect(made.isError).toBe(false);
-    expect(made.body.project).toBe("ACME");
-    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
+      const successor = mintPublicId();
 
-    expect(
-      await runInDurableObject(home.stub, (agent) => agent["issuesActorCache"]),
-    ).toBeUndefined();
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        await state.storage.put(CHIEF_KEY, { session: successor } satisfies ChiefRecord);
+      });
 
-    const successor = mintPublicId();
+      home.script(
+        issueCall(
+          { action: "create", project: "ACME", title: "After replacement", requestId: uuid() },
+          "Refused",
+        ),
+      );
 
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put(CHIEF_KEY, { session: successor } satisfies ChiefRecord);
-    });
+      await home.prompt("File it after replacement", { answer: "Refused" });
 
-    home.script(
-      issueCall(
-        { action: "create", project: "ACME", title: "After replacement", requestId: uuid() },
-        "Refused",
-      ),
-    );
+      const refused = await issueResult(home);
 
-    await home.prompt("File it after replacement", { answer: "Refused" });
-
-    const refused = await issueResult(home);
-
-    expect(refused.isError).toBe(true);
-    expect(refused.text).toBe(issuesOtherProjectRefusal("GEN"));
-    expect(origin).toHaveBeenCalledTimes(2);
-    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
-    expect(await members()).toEqual([]);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toBe(issuesOtherProjectRefusal("GEN"));
+      expect(origin).toHaveBeenCalledTimes(2);
+      expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
+      expect(await members()).toEqual([]);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("lets a chief created in its own object write another project", async () => {
-  await prepare("owner");
-
   try {
     await trackerOn();
     await newProject("ACME");
@@ -510,8 +517,6 @@ it("lets a chief created in its own object write another project", async () => {
 });
 
 it("accepts an older directory's resolve answer without an archive field", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -562,8 +567,6 @@ it("accepts an older directory's resolve answer without an archive field", async
 });
 
 it("refuses a chief's archived target even when GEN is also archived", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -612,8 +615,6 @@ it("refuses a chief's archived target even when GEN is also archived", async () 
 });
 
 it("treats a non-chief's named own project exactly like an unnamed write", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -657,8 +658,6 @@ it("treats a non-chief's named own project exactly like an unnamed write", async
 });
 
 it("masks a new project refusal with the current secrets", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "ABCDEF";
 
@@ -697,8 +696,6 @@ it("masks a new project refusal with the current secrets", async () => {
 });
 
 it("refuses a read-only chief before any tracker call", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -752,8 +749,6 @@ it("refuses a read-only chief before any tracker call", async () => {
 });
 
 it("refuses a chief's archived or unknown project name and resolves renamed aliases", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -826,9 +821,44 @@ it("refuses a chief's archived or unknown project name and resolves renamed alia
   }
 });
 
-it("refuses a GitHub-started session with no tracker call at all", async () => {
-  await prepare("owner");
+it.each(["ACME", "ZENO"])(
+  "refuses a write to %s if ownership moves before authorization",
+  async (code) => {
+    const home = new Home("owner");
 
+    home.script(scripted([{ say: "Ready" }]));
+    await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
+    await trackerOn();
+    await newProject("ACME", home.parent);
+    await directory().renameProjectCode(Date.now(), {
+      code: "ACME",
+      newCode: "ZENO",
+      requestId: uuid(),
+    });
+
+    const access = transferBeforeProjectWrite("ZENO", mintPublicId());
+
+    home.script(
+      issueCall(
+        { action: "create", project: code, title: "Not filed", requestId: uuid() },
+        "Checked",
+      ),
+    );
+
+    await home.prompt("File it", { answer: "Checked" });
+
+    expect(access.mock.calls.map(([call]) => call.write)).toEqual([false, true]);
+    access.mockRestore();
+    expect(await issueResult(home)).toMatchObject({
+      isError: true,
+      text: issuesOtherProjectRefusal("GEN"),
+    });
+    expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+    expect((await projectObject("GEN").listIssues({})).issues).toEqual([]);
+  },
+);
+
+it("refuses a GitHub-started session with no tracker call at all", async () => {
   const home = new Home("owner");
 
   try {
@@ -866,96 +896,96 @@ it("refuses a GitHub-started session with no tracker call at all", async () => {
   }
 });
 
-it("lets an automation run use the tracker, and a read-only automation read but not write", async () => {
-  await prepare("session-object");
+it(
+  "lets an automation run use the tracker, and a read-only automation read but not write",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      await home.startWeb("Ready?", { answer: "Ready" });
+      await trackerOn();
 
-    await home.startWeb("Ready?", { answer: "Ready" });
-    await trackerOn();
-
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_agent, state) => {
-      // SAFETY: `home.publicId` is the public id the web start decoded from the create answer.
-      await state.storage.put(sessionOriginKey(home.publicId as PublicSessionId), {
-        kind: "automation",
-        automationId: "nightly",
-        at: Date.now(),
-      });
-    });
-
-    const worker = mintPublicId();
-
-    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
-      state.storage.put(remoteParentKey(worker), home.publicId),
-    );
-
-    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
-      canRead: true,
-      ancestors: [worker, home.publicId],
-    });
-
-    home.script(issueCall({ action: "projects" }, "Listed"));
-    await home.prompt("Projects?", { answer: "Listed" });
-
-    const read = await issueResult(home);
-
-    expect(read.isError).toBe(false);
-    expect(read.body.projects).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
-    );
-
-    home.script(
-      issueCall({ action: "create", title: "From automation", requestId: uuid() }, "Wrote"),
-    );
-    await home.prompt("File it", { answer: "Wrote" });
-
-    const write = await issueResult(home);
-
-    expect(write.isError).toBe(false);
-    expect(write.body.project).toBe("GEN");
-    expect((await projectObject("GEN").listIssues({})).issues).toHaveLength(1);
-
-    await runInDurableObject(home.stub, async (agent) => {
-      await agent["harness"].commit(async (tx) => {
-        // SAFETY: `localId` is the conversation id the object hosting this session adopted.
-        const id = Number(home.localId) as ConversationId;
-        const state = await tx.doc(ConversationWorkspace, id);
-
-        state.config = workspaceConfig({ repository: "rozenmd/dolly" }, String(id), {
-          readOnly: true,
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_agent, state) => {
+        // SAFETY: `home.publicId` is the public id the web start decoded from the create answer.
+        await state.storage.put(sessionOriginKey(home.publicId as PublicSessionId), {
+          kind: "automation",
+          automationId: "nightly",
+          at: Date.now(),
         });
-      }, BACKGROUND_CONTEXT);
-    });
+      });
 
-    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+      const worker = mintPublicId();
 
-    home.script(issueCall({ action: "list", project: "GEN" }, "Still read"));
-    await home.prompt("Read it", { answer: "Still read" });
+      await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+        state.storage.put(remoteParentKey(worker), home.publicId),
+      );
 
-    const readOnlyRead = await issueResult(home);
+      await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+        canRead: true,
+        ancestors: [worker, home.publicId],
+      });
 
-    expect(readOnlyRead.isError).toBe(false);
+      home.script(issueCall({ action: "projects" }, "Listed"));
+      await home.prompt("Projects?", { answer: "Listed" });
 
-    home.script(issueCall({ action: "create", title: "No", requestId: uuid() }, "Refused"));
-    await home.prompt("Write it", { answer: "Refused" });
+      const read = await issueResult(home);
 
-    const readOnlyWrite = await issueResult(home);
+      expect(read.isError).toBe(false);
+      expect(read.body.projects).toEqual(
+        expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
+      );
 
-    expect(readOnlyWrite.isError).toBe(true);
-    expect(readOnlyWrite.text).toContain("read-only");
-    expect(access).toHaveBeenCalledTimes(1);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      home.script(
+        issueCall({ action: "create", title: "From automation", requestId: uuid() }, "Wrote"),
+      );
+      await home.prompt("File it", { answer: "Wrote" });
+
+      const write = await issueResult(home);
+
+      expect(write.isError).toBe(false);
+      expect(write.body.project).toBe("GEN");
+      expect((await projectObject("GEN").listIssues({})).issues).toHaveLength(1);
+
+      await runInDurableObject(home.stub, async (agent) => {
+        await agent["harness"].commit(async (tx) => {
+          // SAFETY: `localId` is the conversation id the object hosting this session adopted.
+          const id = Number(home.localId) as ConversationId;
+          const state = await tx.doc(ConversationWorkspace, id);
+
+          state.config = workspaceConfig({ repository: "rozenmd/dolly" }, String(id), {
+            readOnly: true,
+          });
+        }, BACKGROUND_CONTEXT);
+      });
+
+      const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+      home.script(issueCall({ action: "list", project: "GEN" }, "Still read"));
+      await home.prompt("Read it", { answer: "Still read" });
+
+      const readOnlyRead = await issueResult(home);
+
+      expect(readOnlyRead.isError).toBe(false);
+
+      home.script(issueCall({ action: "create", title: "No", requestId: uuid() }, "Refused"));
+      await home.prompt("Write it", { answer: "Refused" });
+
+      const readOnlyWrite = await issueResult(home);
+
+      expect(readOnlyWrite.isError).toBe(true);
+      expect(readOnlyWrite.text).toContain("read-only");
+      expect(access).toHaveBeenCalledTimes(1);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("refuses a worker spawned from a GitHub, Slack or review root", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1010,8 +1040,6 @@ it("refuses a worker spawned from a GitHub, Slack or review root", async () => {
 });
 
 it("refuses a Slack-started session with no tracker call", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1049,8 +1077,6 @@ it("refuses a Slack-started session with no tracker call", async () => {
 });
 
 it("refuses an automatic review for reads and writes with no tracker call", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1130,9 +1156,261 @@ it("resolves an owned project before a member row written under GEN", async () =
   expect(await members()).toEqual([{ public_id: worker, project: "GEN", via: "general" }]);
 });
 
-it("resolves a depth-2 worker through its stored family chain, not through tool input", async () => {
-  await prepare("owner");
+forEachHome(
+  "a session made owner over HTTP files its next issue there, and its worker follows it",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
 
+    await home.startWeb("Own the area", { orchestrator: true, answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    home.script(issueCall({ action: "create", title: "Before", requestId: uuid() }, "Made"));
+    await home.prompt("File it", { answer: "Made" });
+
+    const before = await issueResult(home);
+
+    const owned = await SELF.fetch("https://worker/api/projects/ACME/owner", {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ session: home.publicId, requestId: uuid() }),
+    });
+
+    // SAFETY: the successful owner route returns the project with its owner.
+    const ownerAnswer = (await owned.json()) as {
+      project: { code: string; ownerSession: string | null };
+    };
+
+    home.script(issueCall({ action: "create", title: "After", requestId: uuid() }, "Made after"));
+    await home.prompt("File it again", { answer: "Made after" });
+
+    const after = await issueResult(home);
+
+    home.script(
+      issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Filed"),
+    );
+
+    const spawned = await home.route("POST", `/api/sessions/${home.publicId}/children`, {
+      content: "File it",
+      requestId: uuid(),
+    });
+
+    // SAFETY: the successful spawn route returns the child ID.
+    const spawnedBody = (await spawned.json()) as { id?: string };
+    const worker = spawnedBody.id ?? "";
+
+    await expect
+      .poll(
+        async () =>
+          (await projectObject("ACME").listIssues({})).issues.map((issue) => [
+            issue.title,
+            issue.author,
+          ]),
+        { timeout: 30_000 },
+      )
+      .toContainEqual(["From the worker", worker]);
+
+    return {
+      ownerStatus: owned.status,
+      ownerCode: ownerAnswer.project.code,
+      ownerIsSelf: ownerAnswer.project.ownerSession === home.publicId,
+      before: before.body.project,
+      after: after.body.project,
+      members: (await members())
+        .map((row) => ({ project: row.project, via: row.via }))
+        .sort((left, right) =>
+          left.project === right.project
+            ? left.via.localeCompare(right.via)
+            : left.project.localeCompare(right.project),
+        ),
+      gen: (await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title),
+      acme: (await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title).sort(),
+      spawned: spawned.status,
+      workerWrote: worker.length > 0,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        ownerStatus: 200,
+        ownerCode: "ACME",
+        ownerIsSelf: true,
+        before: "GEN",
+        after: "ACME",
+        members: [
+          { project: "ACME", via: "parent" },
+          { project: "GEN", via: "general" },
+        ],
+        gen: ["Before"],
+        acme: ["After", "From the worker"],
+        spawned: 202,
+        workerWrote: true,
+      });
+    },
+  },
+);
+
+forEachHome(
+  "keeps the comment given on create for every status, and requires one for needs you",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("File work", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    const cases: {
+      status: string;
+      comment: boolean;
+      isError: boolean;
+      comments: number;
+      refusal: string;
+    }[] = [];
+
+    for (const status of ["needs you", "in review", "done"] as const)
+      for (const withComment of [false, true]) {
+        const label = `${status} ${withComment ? "with a comment" : "with none"}`;
+
+        home.script(
+          issueCall(
+            {
+              action: "create",
+              title: label,
+              status,
+              ...(withComment && { comment: "What needs doing" }),
+              requestId: uuid(),
+            },
+            `Made ${label}`,
+          ),
+        );
+        await home.prompt("File it", { answer: `Made ${label}` });
+
+        const created = await issueResult(home);
+        // SAFETY: the create tool returns the issue record, or omits it on refusal.
+        const number = (created.body.issue as { number?: number } | undefined)?.number;
+        let comments = -1;
+
+        if (number !== undefined) {
+          home.script(issueCall({ action: "get", number }, `Got ${label}`));
+          await home.prompt("Get it", { answer: `Got ${label}` });
+
+          const got = await issueResult(home);
+
+          // SAFETY: the get tool returns the comment records under `comments`.
+          comments = (got.body.comments as unknown[] | undefined)?.length ?? 0;
+        }
+
+        const at = created.text.indexOf("(failed:");
+
+        cases.push({
+          status,
+          comment: withComment,
+          isError: created.isError,
+          comments,
+          refusal: at === -1 ? "" : created.text.slice(at),
+        });
+      }
+
+    const requestId = uuid();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      home.script(
+        issueCall(
+          {
+            action: "create",
+            title: "Retried",
+            comment: "Said once",
+            requestId,
+          },
+          `Made the retry ${attempt}`,
+        ),
+      );
+      await home.prompt("File it again", { answer: `Made the retry ${attempt}` });
+    }
+
+    const retried = await issueResult(home);
+    // SAFETY: the retried create returns the original issue record.
+    const retriedNumber = (retried.body.issue as { number?: number } | undefined)?.number;
+
+    home.script(issueCall({ action: "get", number: retriedNumber ?? 0 }, "Got the retry"));
+    await home.prompt("Get the retry", { answer: "Got the retry" });
+
+    const retriedGet = await issueResult(home);
+
+    // SAFETY: the get tool returns the comment records under `comments`.
+    const retryComments = (retriedGet.body.comments as unknown[] | undefined)?.length ?? 0;
+
+    return {
+      cases,
+      retryComments,
+      issues: (await projectObject("ACME").listIssues({})).issues.length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        cases: [
+          {
+            status: "needs you",
+            comment: false,
+            isError: true,
+            comments: -1,
+            refusal:
+              "(failed: comment): creating a `needs you` issue needs a comment in the same call",
+          },
+          { status: "needs you", comment: true, isError: false, comments: 1, refusal: "" },
+          { status: "in review", comment: false, isError: false, comments: 0, refusal: "" },
+          { status: "in review", comment: true, isError: false, comments: 1, refusal: "" },
+          { status: "done", comment: false, isError: false, comments: 0, refusal: "" },
+          { status: "done", comment: true, isError: false, comments: 1, refusal: "" },
+        ],
+        retryComments: 1,
+        issues: 6,
+      });
+    },
+  },
+);
+
+it("refuses a non-chief's write to a project another session owns", async () => {
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    await newProject("OTHER");
+    await newProject("MINE", home.publicId);
+
+    const owned = await SELF.fetch("https://worker/api/projects/OTHER/owner", {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ session: mintPublicId(), requestId: uuid() }),
+    });
+
+    expect(owned.status).toBe(200);
+
+    const create = vi.spyOn(Projects.prototype, "createIssue");
+
+    home.script(
+      issueCall({ action: "create", project: "OTHER", title: "Not mine", requestId: uuid() }, "No"),
+    );
+    await home.prompt("File it there", { answer: "No" });
+
+    const refused = await issueResult(home);
+
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe(issuesOtherProjectRefusal("MINE"));
+    expect(create).not.toHaveBeenCalled();
+    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
+it("resolves a depth-2 worker through its stored family chain, not through tool input", async () => {
   try {
     await trackerOn();
 
@@ -1172,8 +1450,6 @@ it("resolves a depth-2 worker through its stored family chain, not through tool 
 });
 
 it("refuses one sentence when the directory is older and has no issuesAccess", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1201,8 +1477,6 @@ it("refuses one sentence when the directory is older and has no issuesAccess", a
 });
 
 it("stops a family walk at an older session object that has no adoptedParent", async () => {
-  await prepare("owner");
-
   try {
     const worker = mintPublicId();
 
@@ -1224,8 +1498,6 @@ it("stops a family walk at an older session object that has no adoptedParent", a
 });
 
 it("refuses a bounded family walk that did not reach a parentless root", async () => {
-  await prepare("owner");
-
   try {
     const ids = Array.from({ length: 10 }, () => mintPublicId());
 
@@ -1248,8 +1520,6 @@ it("refuses a bounded family walk that did not reach a parentless root", async (
 });
 
 it("refuses a family gate whose thread records cannot be read", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1278,44 +1548,44 @@ it("refuses a family gate whose thread records cannot be read", async () => {
   }
 });
 
-it("re-asks a refused family answer and caches only a positive one", async () => {
-  await prepare("session-object");
+it(
+  "re-asks a refused family answer and caches only a positive one",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
+      await home.startWeb("Ready?", { answer: "Ready" });
+      await trackerOn();
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
-    await home.startWeb("Ready?", { answer: "Ready" });
-    await trackerOn();
+      const origin = vi
+        .spyOn(Agent.prototype, "issuesOrigin")
+        .mockResolvedValueOnce({ canRead: false, ancestors: [home.publicId], chief: false });
 
-    const origin = vi
-      .spyOn(Agent.prototype, "issuesOrigin")
-      .mockResolvedValueOnce({ canRead: false, ancestors: [home.publicId], chief: false });
+      home.script(issueCall({ action: "projects" }, "Refused"));
+      await home.prompt("First", { answer: "Refused" });
 
-    home.script(issueCall({ action: "projects" }, "Refused"));
-    await home.prompt("First", { answer: "Refused" });
+      const refused = await issueResult(home);
 
-    const refused = await issueResult(home);
+      expect(refused.isError).toBe(true);
+      expect(origin).toHaveBeenCalledTimes(1);
 
-    expect(refused.isError).toBe(true);
-    expect(origin).toHaveBeenCalledTimes(1);
+      home.script(issueCall({ action: "projects" }, "Allowed"));
+      await home.prompt("Second", { answer: "Allowed" });
 
-    home.script(issueCall({ action: "projects" }, "Allowed"));
-    await home.prompt("Second", { answer: "Allowed" });
+      const allowed = await issueResult(home);
 
-    const allowed = await issueResult(home);
-
-    expect(allowed.isError).toBe(false);
-    expect(origin).toHaveBeenCalledTimes(2);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      expect(allowed.isError).toBe(false);
+      expect(origin).toHaveBeenCalledTimes(2);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("refuses while the tracker is off, with the one directory call that says so", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1344,8 +1614,6 @@ it("refuses while the tracker is off, with the one directory call that says so",
 });
 
 it("redacts a configured secret before it reaches a project object", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "sk-ant-issues-secret-0123456789";
 
@@ -1384,8 +1652,6 @@ it("redacts a configured secret before it reaches a project object", async () =>
 });
 
 it("masks every string in every tool answer, including text stored over HTTP", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "sk-ant-answer-secret-0123456789";
 
@@ -1479,8 +1745,6 @@ it("masks every string in every tool answer, including text stored over HTTP", a
 });
 
 it("pages list with the answer's own nextAfter and clips descriptions after masking", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1537,8 +1801,6 @@ it("pages list with the answer's own nextAfter and clips descriptions after mask
 });
 
 it("writes one member row per session and one issue per requestId, announcing the project", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1581,39 +1843,41 @@ it("writes one member row per session and one issue per requestId, announcing th
   }
 });
 
-it("asks owner for a session object's family once per object instance", async () => {
-  await prepare("session-object");
+it(
+  "asks owner for a session object's family once per object instance",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
+      await trackerOn();
+      await newProject("ACME", home.parent);
 
-    await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
-    await trackerOn();
-    await newProject("ACME", home.parent);
+      const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
 
-    const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
+      home.script(issueCall({ action: "projects" }, "Listed"));
+      await home.prompt("What is there?", { answer: "Listed" });
 
-    home.script(issueCall({ action: "projects" }, "Listed"));
-    await home.prompt("What is there?", { answer: "Listed" });
+      home.script(
+        issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Made"),
+      );
+      await home.prompt("File it", { answer: "Made" });
 
-    home.script(
-      issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Made"),
-    );
-    await home.prompt("File it", { answer: "Made" });
-
-    expect(origin).toHaveBeenCalledTimes(1);
-    expect(await members()).toEqual([{ public_id: home.publicId, project: "ACME", via: "parent" }]);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      expect(origin).toHaveBeenCalledTimes(1);
+      expect(await members()).toEqual([
+        { public_id: home.publicId, project: "ACME", via: "parent" },
+      ]);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("adds the tool to an existing conversation through the migration block", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1660,3 +1924,212 @@ it("adds the tool to an existing conversation through the migration block", asyn
     vi.restoreAllMocks();
   }
 });
+
+forEachHome(
+  "keeps a create's comment when an older project object drops the field",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("File work", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    const older = olderProjectCreates();
+
+    home.script(
+      issueCall(
+        {
+          action: "create",
+          title: "Opened by an older object",
+          comment: "Kept anyway",
+          requestId: uuid(),
+        },
+        "Opened it",
+      ),
+    );
+    await home.prompt("Open it", { answer: "Opened it" });
+
+    older.issue.mockRestore();
+    older.epic.mockRestore();
+
+    const created = await issueResult(home);
+    expect(created.body.comment).toMatchObject({
+      body: "Kept anyway",
+      author: home.publicId,
+      authorTitle: null,
+    });
+    // SAFETY: the create tool returns the new issue under `issue`.
+    const number = (created.body.issue as { number?: number } | undefined)?.number ?? 0;
+
+    home.script(issueCall({ action: "get", number }, "Got it"));
+    await home.prompt("Get it", { answer: "Got it" });
+
+    const got = await issueResult(home);
+
+    return {
+      // SAFETY: the get tool returns comment records with their text under `body`.
+      comments: ((got.body.comments as { body: string }[] | undefined) ?? []).map(
+        (entry) => entry.body,
+      ),
+      issues: (await projectObject("ACME").listIssues({})).issues.length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({ comments: ["Kept anyway"], issues: 1 });
+    },
+  },
+);
+
+forEachHome(
+  "keeps the comment an epic is created with, and a replay adds no second",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("File work", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    const requestId = uuid();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      home.script(
+        issueCall(
+          {
+            action: "epic_create",
+            title: "An epic with a comment",
+            comment: "Said once",
+            requestId,
+          },
+          `Opened the epic ${attempt}`,
+        ),
+      );
+      await home.prompt("Open the epic", { answer: `Opened the epic ${attempt}` });
+    }
+
+    const created = await issueResult(home);
+    // SAFETY: the epic create tool returns the new epic under `epic`.
+    const number = (created.body.epic as { number?: number } | undefined)?.number ?? 0;
+    const thread = await projectObject("ACME").getEpic({ number });
+
+    return {
+      number,
+      comments: thread.comments.map((comment) => comment.body),
+      epics: (await projectObject("ACME").listEpics({})).epics.length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({ number: 1, comments: ["Said once"], epics: 1 });
+    },
+  },
+);
+
+it("does not publish changed-payload retries or send invalid creates to an older object", async () => {
+  const home = new Home("owner");
+
+  home.script(scripted([{ say: "Ready" }]));
+  await home.startWeb("File work", { answer: "Ready" });
+  await trackerOn();
+  await newProject("ACME", home.publicId);
+
+  const run = async (input: Parameters<typeof issueCall>[0], answer: string) => {
+    home.script(issueCall(input, answer));
+    await home.prompt(answer, { answer });
+
+    return issueResult(home);
+  };
+
+  for (const action of ["create", "epic_create"] as const) {
+    const original = { action, title: "No comment", requestId: uuid() };
+    const created = await run(original, `Opened ${action}`);
+    const replayed = await run({ ...original, comment: "Do not publish" }, `Retried ${action}`);
+
+    expect(created.isError).toBe(false);
+    expect(created.body.comment).toBeNull();
+    expect(replayed).toEqual(created);
+  }
+
+  expect((await projectObject("ACME").getIssue({ number: 1 })).comments).toEqual([]);
+  expect((await projectObject("ACME").getEpic({ number: 2 })).comments).toEqual([]);
+
+  const older = olderProjectCreates();
+
+  for (const action of ["create", "epic_create"] as const) {
+    const missing = await run(
+      { action, title: "Missing comment", status: "needs you", requestId: uuid() },
+      `Refused missing ${action}`,
+    );
+
+    const invalid = await run(
+      { action, title: "Invalid comment", comment: "a".repeat(20_001), requestId: uuid() },
+      `Refused invalid ${action}`,
+    );
+
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain(
+      "(failed: comment): creating a `needs you` issue needs a comment in the same call",
+    );
+    expect(invalid.isError).toBe(true);
+    expect(invalid.text).toContain("1 to 20,000 characters");
+  }
+
+  expect(older.issue).not.toHaveBeenCalled();
+  expect(older.epic).not.toHaveBeenCalled();
+});
+
+forEachHome(
+  "stops a cleared owner resolving there through the tool, and leaves what it filed",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Own the area", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    home.script(
+      issueCall(
+        { action: "create", title: "While owning", requestId: uuid() },
+        "Filed while owning",
+      ),
+    );
+    await home.prompt("File it", { answer: "Filed while owning" });
+
+    const owned = await issueResult(home);
+
+    const cleared = await SELF.fetch("https://worker/api/projects/ACME/owner", {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ session: null, requestId: uuid() }),
+    });
+
+    home.script(
+      issueCall(
+        { action: "create", title: "After clearing", requestId: uuid() },
+        "Filed after clearing",
+      ),
+    );
+    await home.prompt("File it again", { answer: "Filed after clearing" });
+
+    const after = await issueResult(home);
+
+    return {
+      clearedStatus: cleared.status,
+      ownedIn: owned.body.project,
+      afterIn: after.body.project,
+      acme: (await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title),
+      members: (await members()).map((row) => ({ project: row.project, via: row.via })),
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        clearedStatus: 200,
+        ownedIn: "ACME",
+        afterIn: "GEN",
+        acme: ["While owning"],
+        members: [{ project: "GEN", via: "general" }],
+      });
+    },
+  },
+);

@@ -14,6 +14,7 @@ import {
   readNeedsYou,
   readProjects,
   epicDisplayKey,
+  isGeneralProject,
   liveCodesMatch,
   sectionFromPages,
   statusClass,
@@ -21,6 +22,7 @@ import {
   type Epic,
   type Issue,
   type IssueStatus,
+  type OwnerChoice,
   type Project,
   type Section,
 } from "../lib/issues";
@@ -285,12 +287,14 @@ export function IssuesView({
   selected,
   activeKey = "",
   refreshKey = 0,
+  owners = [],
   detail,
   onRetry,
 }: {
   tracker: IssueTracker;
 
   selected: string;
+  owners?: readonly OwnerChoice[];
 
   activeKey?: string;
 
@@ -584,6 +588,7 @@ export function IssuesView({
       form={form}
       projects={projects}
       epics={epics}
+      owners={owners}
       onClose={() => setForm(null)}
       onSaved={saved}
     />
@@ -653,6 +658,8 @@ export function IssuesView({
                   code: emptyProject.code,
                   title: emptyProject.title,
                   description: emptyProject.description ?? "",
+                  ownerSession: emptyProject.ownerSession ?? null,
+                  isGeneral: isGeneralProject(emptyProject),
                 })
               }
             >
@@ -874,6 +881,8 @@ export function IssuesView({
                 code: project.code,
                 title: project.title,
                 description: project.description ?? "",
+                ownerSession: project.ownerSession ?? null,
+                isGeneral: isGeneralProject(project),
               })
             }
           >

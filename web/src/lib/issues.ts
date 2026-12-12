@@ -27,6 +27,8 @@ const ProjectRecord = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
+  ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
+  isGeneral: Schema.optional(Schema.Boolean),
   archived: Schema.Boolean,
   createdAt: Schema.Finite,
   counts: Schema.optional(ProjectCounts),
@@ -157,6 +159,27 @@ export function projectChoices(projects: readonly Project[]): ProjectChoice[] {
   ];
 }
 
+export type OwnerChoice = { readonly id: string; readonly title: string };
+
+export function ownerChoices(
+  owners: readonly OwnerChoice[],
+  current?: string | null,
+): ProjectChoice[] {
+  const listed = [...owners].sort((left, right) =>
+    left.title.localeCompare(right.title, undefined, { sensitivity: "base" }),
+  );
+
+  const choices = [
+    { value: "", label: "No owner" },
+    ...listed.map((owner) => ({ value: owner.id, label: owner.title })),
+  ];
+
+  if (current && !listed.some((owner) => owner.id === current))
+    choices.push({ value: current, label: `Session ${current}` });
+
+  return choices;
+}
+
 export function projectNeedsYou(projects: readonly Project[]): number | null {
   let total = 0;
 
@@ -167,6 +190,10 @@ export function projectNeedsYou(projects: readonly Project[]): number | null {
   }
 
   return total;
+}
+
+export function isGeneralProject(project: Pick<Project, "code" | "isGeneral">): boolean {
+  return project.isGeneral ?? project.code === "GEN";
 }
 
 export function projectName(projects: readonly Project[], code: string): string {
@@ -556,7 +583,41 @@ export async function unarchiveProject(
   ).project;
 }
 
-const CreatedIssueAnswer = Schema.Struct({ issue: IssueRecord });
+export async function setProjectOwner(
+  code: string,
+  session: string | null,
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/owner`,
+      { session, requestId },
+      undefined,
+      "PUT",
+    ),
+  ).project;
+}
+
+const CreatedIssueAnswer = Schema.Struct({
+  issue: IssueRecord,
+  comment: Schema.optional(Schema.NullOr(CommentRecord)),
+});
+
+async function commentRequestIdFor(requestId: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`create-comment:${requestId}`),
+  );
+
+  const bytes = new Uint8Array(digest).subarray(0, 16);
+
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 export async function createIssue(
   code: string,
@@ -564,13 +625,34 @@ export async function createIssue(
     readonly title: string;
     readonly description?: string;
     readonly status?: IssueStatus;
+    readonly comment?: string;
     readonly epic?: number;
   },
   requestId: string = crypto.randomUUID(),
 ): Promise<Issue> {
-  return Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssueAnswer))(
-    await request(`/projects/${encodeURIComponent(code)}/issues`, { ...fields, requestId }),
-  ).issue;
+  const comment = fields.comment?.trim();
+
+  if (
+    comment !== undefined &&
+    (comment.length === 0 || comment.length > 20_000 || !comment.isWellFormed())
+  )
+    throw new Error("Expected a comment of 1 to 20,000 characters, with well-formed text");
+
+  if (fields.status === "needs you" && comment === undefined)
+    throw new Error("Creating a `needs you` issue needs a comment in the same call");
+
+  const answer = Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssueAnswer))(
+    await request(`/projects/${encodeURIComponent(code)}/issues`, {
+      ...fields,
+      comment,
+      requestId,
+    }),
+  );
+
+  if (comment !== undefined && answer.comment === undefined)
+    await addIssueComment(code, answer.issue.number, comment, await commentRequestIdFor(requestId));
+
+  return answer.issue;
 }
 
 export async function updateIssue(

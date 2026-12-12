@@ -771,6 +771,133 @@ it("requires a non-empty comment to move an issue to needs you", async () => {
   ).resolves.toMatchObject({ issue: { status: "in review" }, comment: null });
 });
 
+it("stores the comment an issue or an epic is created with, in the same transaction", async () => {
+  const requestId = uuid();
+
+  const first = await projectObject("ACME").createIssue(NOW, {
+    title: "With a comment",
+    comment: "What needs doing",
+    author: "owner",
+    requestId,
+  });
+
+  await expect(
+    projectObject("ACME").getIssue({ number: first.issue.number }),
+  ).resolves.toMatchObject({
+    comments: [
+      {
+        id: expect.any(Number),
+        itemKind: "issue",
+        itemNumber: first.issue.number,
+        body: "What needs doing",
+        author: "owner",
+        authorTitle: null,
+        createdAt: NOW,
+      },
+    ],
+  });
+
+  expect(first.comment).toMatchObject({
+    body: "What needs doing",
+    itemKind: "issue",
+    itemNumber: first.issue.number,
+  });
+
+  await expect(
+    projectObject("ACME").createIssue(LATER, {
+      title: "Ignored on replay",
+      comment: "Ignored on replay",
+      author: "owner",
+      requestId,
+    }),
+  ).resolves.toEqual(first);
+
+  expect(
+    (await projectObject("ACME").getIssue({ number: first.issue.number })).comments,
+  ).toHaveLength(1);
+
+  const written = () =>
+    inObject(projectObjectName("ACME"), (sql) => ({
+      issues: count(sql, "issue"),
+      comments: count(sql, "comment"),
+      requests: count(sql, "request"),
+      sequence: sql
+        .exec<{ value: number }>("SELECT value FROM seq WHERE name = 'item'")
+        .toArray()[0]?.value,
+    }));
+
+  const before = await written();
+
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.createIssue(NOW, {
+        title: "Needs the owner",
+        status: "needs you",
+        author: "owner",
+        requestId: uuid(),
+      }),
+    ),
+  ).rejects.toThrow(
+    "(failed: comment): creating a `needs you` issue needs a comment in the same call",
+  );
+  expect(await written()).toEqual(before);
+
+  const needs = await projectObject("ACME").createIssue(NOW, {
+    title: "Needs the owner",
+    status: "needs you",
+    comment: "Say what needs doing",
+    author: "owner",
+    requestId: uuid(),
+  });
+
+  await expect(
+    projectObject("ACME").getIssue({ number: needs.issue.number }),
+  ).resolves.toMatchObject({
+    issue: { status: "needs you" },
+    comments: [{ body: "Say what needs doing", author: "owner" }],
+  });
+
+  const afterNeeds = await written();
+
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.createIssue(NOW, {
+        title: "Too much",
+        comment: "x".repeat(20_001),
+        author: "owner",
+        requestId: uuid(),
+      }),
+    ),
+  ).rejects.toThrow(/failed: comment/);
+  expect(await written()).toEqual(afterNeeds);
+
+  const epicRequest = uuid();
+
+  const epic = await projectObject("ACME").createEpic(NOW, {
+    title: "An epic with a plan",
+    comment: "The plan",
+    author: "owner",
+    requestId: epicRequest,
+  });
+
+  await expect(projectObject("ACME").getEpic({ number: epic.epic.number })).resolves.toMatchObject({
+    comments: [{ itemKind: "epic", itemNumber: epic.epic.number, body: "The plan" }],
+  });
+
+  await expect(
+    projectObject("ACME").createEpic(LATER, {
+      title: "Ignored on replay",
+      comment: "Ignored on replay",
+      author: "owner",
+      requestId: epicRequest,
+    }),
+  ).resolves.toEqual(epic);
+
+  expect((await projectObject("ACME").getEpic({ number: epic.epic.number })).comments).toHaveLength(
+    1,
+  );
+});
+
 it("treats a comment as activity even when no field changed, and a no-op as an answer", async () => {
   const { issue } = await newIssue("ACME", "Nothing to change", NOW);
 
@@ -979,6 +1106,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
     title: "General",
     description: null,
     ownerSession: "session-1",
+    isGeneral: true,
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-GEN",
@@ -1031,7 +1159,9 @@ it("creates the general project once and keeps GEN reserved", async () => {
 
   await expect(
     directory().ensureGeneralProject(LATER + 2, { requestId: uuid() }),
-  ).resolves.toMatchObject({ project: { code: "TEAM", objectName: "project-GEN" } });
+  ).resolves.toMatchObject({
+    project: { code: "TEAM", objectName: "project-GEN", isGeneral: true },
+  });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 });
 
@@ -1107,6 +1237,7 @@ it("renames a project's title, clears its description and refuses a reused reque
     title: "Acme product",
     description: "The launch",
     ownerSession: null,
+    isGeneral: false,
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-ACME",
@@ -1188,6 +1319,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     title: "Acme work",
     description: null,
     ownerSession: null,
+    isGeneral: false,
     createdAt: NOW,
     archivedAt: null,
 
@@ -1449,6 +1581,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
         title: "Acme work",
         description: "The launch",
         ownerSession: null,
+        isGeneral: false,
         createdAt: NOW,
         archivedAt: null,
         objectName: "project-ACME",
@@ -1464,6 +1597,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
       title: "Acme work",
       description: "The launch",
       ownerSession: null,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
