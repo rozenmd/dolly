@@ -1165,7 +1165,7 @@ test(
       await shotClip(page, ".archived-projects", "settings-archived-list-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await page.evaluate(() => window.scrollTo(0, 0));
-      await measureControl(page, "Issue tracker switch", page.locator("#issue-tracker"));
+      await measureControl(page, "Issue tracker switch", page.locator("#issue-tracker"), true);
       await measureControl(
         page,
         "Settings Save",

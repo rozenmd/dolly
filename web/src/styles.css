@@ -2572,6 +2572,10 @@ code.summary-label {
   gap: 10px;
 }
 .issue-pull-link {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-self: stretch;
   min-width: 0;
 }
 .issue-pull-unlink {

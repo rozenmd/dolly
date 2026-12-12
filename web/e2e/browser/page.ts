@@ -466,11 +466,10 @@ export class Page {
     this.routes.push({ pattern, match: globMatcher(pattern), handler });
   }
 
-  /** Remove a route installed with `route`, so a later request cannot keep waiting on it. */
+  /** Remove every route installed with `route`, so a later request cannot keep waiting on one. */
   async unroute(pattern: Glob) {
-    const index = this.routes.findIndex((entry) => entry.pattern === pattern);
-
-    if (index !== -1) this.routes.splice(index, 1);
+    for (let index = this.routes.length - 1; index >= 0; index -= 1)
+      if (this.routes[index]!.pattern === pattern) this.routes.splice(index, 1);
   }
 
   async routeWebSocket(pattern: Glob, handler: SocketHandler) {
