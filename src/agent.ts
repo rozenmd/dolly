@@ -2857,6 +2857,17 @@ export class Agent extends DurableObject<Env> {
    * a session in its own object calls, so the two run the same code with the same records.
    */
   private readonly githubHandoffDeps: HandoffDeps = {
+    // The predecessor's own object keeps the wait, and `owner` writes nothing: it resolves the
+    // object from its own thread record and hands the waiter over.
+    waitForReview: async (previous, waiter) => {
+      const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+      const recorded = threads?.threads[previous]?.publicId;
+      const publicId = recorded === undefined ? undefined : parsePublicId(recorded);
+
+      if (publicId === undefined) return;
+
+      await this.env.AGENT.getByName(sessionObjectName(publicId)).githubWaitForReview(waiter);
+    },
     // Only the automation the review was admitted for, while it is enabled: a replacement
     // made meanwhile ran none of the admission (model, run history), so it doesn't take over.
     reviewer: (review) =>
@@ -6393,7 +6404,10 @@ export class Agent extends DurableObject<Env> {
 
   /** Replace one of `owner`'s own sleeping delivery tasks with one carrying the same input. */
   private async nudgeOwnTask(taskId: TaskId<null>) {
-    const record = await this.harness.commit(async (tx) => (await tx.task(taskId)) ?? undefined, BACKGROUND_CONTEXT);
+    const record = await this.harness.commit(
+      async (tx) => (await tx.task(taskId)) ?? undefined,
+      BACKGROUND_CONTEXT,
+    );
 
     if (record === undefined) return;
 
@@ -15524,7 +15538,9 @@ export class Agent extends DurableObject<Env> {
         );
 
         const host = enabled
-          ? yield* attempt("github.host", () => this.githubObjectHost(githubThreadKey(delivery), enabled))
+          ? yield* attempt("github.host", () =>
+              this.githubObjectHost(githubThreadKey(delivery), enabled),
+            )
           : {};
 
         if (host.inbox === true || host.publicId !== undefined) {

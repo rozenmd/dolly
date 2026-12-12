@@ -533,6 +533,12 @@ export type HandoffDeps = {
   ) => Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
   /** Runs a handoff turn in a Slack-owned session and posts its answer in the thread. */
   slackNotice: ReturnType<typeof slackNotice>;
+  /**
+   * Registers a review's thread on the object that hosts the review it waits on, so that object can
+   * wake it when it ends (`githubReviewEnded`). Best effort: the waiting task's own slow sleep is
+   * the backstop. Absent only in a build that predates the notification.
+   */
+  waitForReview?: (previous: string, waiter: string) => Promise<void>;
   /** Posts a comment on the PR. */
   comment: (review: Review, body: string) => Effect.Effect<void, OperationError>;
   /**
@@ -656,64 +662,182 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
       deliver: async (task, runtime, context) => {
         try {
           await Effect.runPromise(
-          Effect.gen(function* () {
-            const conversation = yield* attempt("github.conversation", () =>
-              runtime.conversation(task.conversationId, context),
-            );
+            Effect.gen(function* () {
+              const conversation = yield* attempt("github.conversation", () =>
+                runtime.conversation(task.conversationId, context),
+              );
 
-            if (!conversation) return yield* Effect.die("GitHub conversation missing");
+              if (!conversation) return yield* Effect.die("GitHub conversation missing");
 
-            const event = task.input;
+              const event = task.input;
 
-            let content: string;
-            let requestId: string;
+              let content: string;
+              let requestId: string;
 
-            if (remote) {
-              // A session in an object of its own: `owner` decides the prompt, this object pins its
-              // own checkout, and the hand-off is `owner`'s call later. The join within a pull
-              // request is `owner`'s too: it answers "not yet" while the previous review of the pull
-              // request is still live, and this task waits with its own backoff — 5 s doubling to a
-              // 60 s ceiling, so one `owner` call a minute per waiting review, and only while two
-              // reviews of one pull request overlap. Main waits on the previous review's task with no
-              // bound, and so does this: after a day it logs `github_review_join_slow` once and asks at
-              // a 5-minute ceiling, and it never ends the delivery by itself.
-              if ("kind" in event) {
-                const review = event;
+              if (remote) {
+                // A session in an object of its own: `owner` decides the prompt, this object pins its
+                // own checkout, and the hand-off is `owner`'s call later. The join within a pull
+                // request is `owner`'s too: it answers "not yet" while the previous review of the pull
+                // request is still live, and this task waits with its own backoff — 5 s doubling to a
+                // 60 s ceiling, so one `owner` call a minute per waiting review, and only while two
+                // reviews of one pull request overlap. Main waits on the previous review's task with no
+                // bound, and so does this: after a day it logs `github_review_join_slow` once and asks at
+                // a 5-minute ceiling, and it never ends the delivery by itself.
+                if ("kind" in event) {
+                  const review = event;
 
-                const decision = yield* remote.review(review).pipe(
-                  // An `owner` that cannot answer (a restart, an older build without the method) is
-                  // "not yet": the review has not run, and the next attempt asks again.
-                  Effect.catchTag("OperationError", () =>
-                    Effect.succeed({ notYet: true as const }),
-                  ),
-                );
-
-                if ("notYet" in decision) {
-                  const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
-                  const slow = task.state.checkpoint.slow === true || attempts > JOIN_ATTEMPTS_MAX;
-
-                  // One log when the wait passes its fast phase, and never a stop: the delivery ends
-                  // when the previous review ends, the automation is off, or the head moved on.
-                  if (slow && task.state.checkpoint.slow !== true)
-                    yield* Effect.logWarning({
-                      event: "github_review_join_slow",
-                      pull: `${review.repository}#${review.number}`,
-                      sha: review.sha,
-                      attempts,
-                      everyMs: JOIN_SLOW_MS,
-                    });
-
-                  return yield* attempt("github.join", () =>
-                    runtime.sleepUntil(
-                      Date.now() +
-                        (slow
-                          ? JOIN_SLOW_MS
-                          : Math.min(2 ** (attempts - 1) * 5_000, JOIN_BACKOFF_MAX_MS)),
-                      { phase: "deliver", attempts, ...(slow && { slow: true }) },
-                      context,
+                  const decision = yield* remote.review(review).pipe(
+                    // An `owner` that cannot answer (a restart, an older build without the method) is
+                    // "not yet": the review has not run, and the next attempt asks again.
+                    Effect.catchTag("OperationError", () =>
+                      Effect.succeed({ notYet: true as const }),
                     ),
                   );
+
+                  if ("notYet" in decision) {
+                    const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+                    const slow =
+                      task.state.checkpoint.slow === true || attempts > JOIN_ATTEMPTS_MAX;
+
+                    // One log when the wait passes its fast phase, and never a stop: the delivery ends
+                    // when the previous review ends, the automation is off, or the head moved on.
+                    if (slow && task.state.checkpoint.slow !== true)
+                      yield* Effect.logWarning({
+                        event: "github_review_join_slow",
+                        pull: `${review.repository}#${review.number}`,
+                        sha: review.sha,
+                        attempts,
+                        everyMs: JOIN_SLOW_MS,
+                      });
+
+                    return yield* attempt("github.join", () =>
+                      runtime.sleepUntil(
+                        Date.now() +
+                          (slow
+                            ? JOIN_SLOW_MS
+                            : Math.min(2 ** (attempts - 1) * 5_000, JOIN_BACKOFF_MAX_MS)),
+                        { phase: "deliver", attempts, ...(slow && { slow: true }) },
+                        context,
+                      ),
+                    );
+                  }
+
+                  if ("skip" in decision)
+                    return yield* attempt("github.skipped", () =>
+                      runtime.commit(
+                        () => ({
+                          status: "terminal",
+                          outcome: { status: "completed", result: null },
+                        }),
+                        context,
+                      ),
+                    );
+
+                  yield* remote.pin(review, task.conversationId);
+
+                  content = decision.content;
+                  requestId = decision.requestId;
+                } else {
+                  content = commentPrompt(event);
+                  requestId = commentRequestId(event);
                 }
+              } else if ("kind" in event) {
+                // A thread this object hosts has owner's own reads (the factory's union says so):
+                // without them this review cannot be built, and guessing would post the wrong prompt.
+                if (handoff === undefined)
+                  return yield* Effect.die("GitHub review without hand-off deps");
+
+                const local = handoff;
+                const review = event;
+
+                let after: TaskId<null> | undefined;
+                let previous: string | undefined;
+
+                yield* attempt("github.after", () =>
+                  runtime.commit(async (tx) => {
+                    const thread = (await tx.doc(GitHubThreads)).threads[reviewThreadKey(review)];
+
+                    after = thread?.after;
+                    previous = thread?.previous;
+
+                    return undefined;
+                  }, context),
+                );
+
+                if (after) {
+                  const task = after;
+                  yield* attempt("github.after.wait", () => runtime.waitForTask(task, context));
+                }
+
+                // The previous review of this pull request may live in an object of its own: its task
+                // is that object's, so `owner` asks it, with the same backoff. THIS half still stops
+                // after a day and ends the delivery with nothing posted (a lost delivery, listed in the
+                // pull request), which is why it is the one join still waiting on its own redesign: an
+                // endless poll on `owner`'s alarm is what the redesign is there to avoid.
+                if (previous !== undefined && handoff.previousLive !== undefined) {
+                  const thread = previous;
+                  const ask = handoff.previousLive;
+
+                  // The predecessor's own object tells `owner` when it ends (`githubReviewEnded`),
+                  // which wakes this task at once. This is the backstop: ONE sleep per wake, a
+                  // quarter of an hour apart, and nothing here ends the delivery - only the
+                  // predecessor saying it ended (or the automation being off) moves on.
+                  // Register once, before the first sleep: the predecessor's object calls
+                  // `owner.githubReviewEnded` when it ends, which wakes this task at once.
+                  const register = handoff.waitForReview;
+
+                  if (register !== undefined)
+                    yield* attempt("github.after.previous.register", () =>
+                      register(thread, reviewThreadKey(review)),
+                    ).pipe(Effect.catchTag("OperationError", () => Effect.void));
+
+                  while (true) {
+                    if ((yield* ask(thread)) === false) break;
+
+                    yield* attempt("github.after.previous", () =>
+                      runtime.sleepUntil(
+                        Date.now() + JOIN_BACKSTOP_MS,
+                        { phase: "deliver" },
+                        context,
+                      ),
+                    );
+                  }
+                }
+
+                const decision = yield* reviewDelivery(
+                  {
+                    reviewer: local.reviewer,
+                    head: local.head,
+                    pull: local.pull,
+                    // Main's pin commit, unchanged: this session's own checkout, and the PR's last
+                    // review for the prompt.
+                    pin: () => {
+                      let lastReview: LastReview | undefined;
+
+                      return attempt("github.pin", () =>
+                        runtime.commit(async (tx) => {
+                          pinReviewWorkspace(
+                            await tx.doc(ConversationWorkspace, task.conversationId),
+                            review.repository,
+                            review.number,
+                            review.sha,
+                            String(task.conversationId),
+                          );
+
+                          const found = (await tx.doc(ReviewHandoffs)).pulls[
+                            handoffKey(review.repository, review.number)
+                          ]?.lastReview;
+
+                          // A copy: the document is only readable inside this transaction.
+                          if (found) lastReview = { ...found };
+
+                          return undefined;
+                        }, context),
+                      ).pipe(Effect.map(() => lastReview));
+                    },
+                  },
+                  review,
+                );
 
                 if ("skip" in decision)
                   return yield* attempt("github.skipped", () =>
@@ -726,167 +850,70 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
                     ),
                   );
 
-                yield* remote.pin(review, task.conversationId);
-
                 content = decision.content;
                 requestId = decision.requestId;
               } else {
                 content = commentPrompt(event);
                 requestId = commentRequestId(event);
               }
-            } else if ("kind" in event) {
-              // A thread this object hosts has owner's own reads (the factory's union says so):
-              // without them this review cannot be built, and guessing would post the wrong prompt.
-              if (handoff === undefined)
-                return yield* Effect.die("GitHub review without hand-off deps");
 
-              const local = handoff;
-              const review = event;
+              const submission = yield* attempt("github.submit", () =>
+                conversation.submit(
+                  {
+                    type: "input",
+                    content,
+                    requestId,
+                    whenBusy: "followUp",
+                  },
+                  context,
+                ),
+              );
 
-              let after: TaskId<null> | undefined;
-              let previous: string | undefined;
-
-              yield* attempt("github.after", () =>
+              const settled = yield* attempt("github.wait", () => submission.wait(context));
+              yield* attempt("github.checkpoint", () =>
                 runtime.commit(async (tx) => {
-                  const thread = (await tx.doc(GitHubThreads)).threads[reviewThreadKey(review)];
+                  if (settled.status === "unanswered" || settled.type !== "input")
+                    return {
+                      status: "terminal",
+                      outcome: {
+                        status: "failed",
+                        error: { message: "GitHub request ended without an answer" },
+                      },
+                    };
+                  const entry = await tx.entry(AssistantEntry, settled.answer);
 
-                  after = thread?.after;
-                  previous = thread?.previous;
+                  const text = (entry?.model ?? [])
+                    .flatMap((message) =>
+                      message.role === "assistant"
+                        ? message.content.flatMap((part) =>
+                            part.type === "text" ? [part.text] : [],
+                          )
+                        : [],
+                    )
+                    .join("\n");
 
-                  return undefined;
+                  // A review's verdict line is for the loop, not for people reading the review.
+                  const verdict = "kind" in task.input ? parseVerdict(text) : undefined;
+                  const shown = ("kind" in task.input ? stripVerdict(text) : text).slice(0, 16_384);
+
+                  const checkpoint: Checkpoint = {
+                    phase: "reply",
+                    text: shown || "The agent completed without a text response.",
+                    attempts: 0,
+                  };
+
+                  if (verdict) checkpoint.verdict = verdict;
+
+                  return { status: "running", checkpoint };
                 }, context),
               );
-
-              if (after) {
-                const task = after;
-                yield* attempt("github.after.wait", () => runtime.waitForTask(task, context));
-              }
-
-              // The previous review of this pull request may live in an object of its own: its task
-              // is that object's, so `owner` asks it, with the same backoff. THIS half still stops
-              // after a day and ends the delivery with nothing posted (a lost delivery, listed in the
-              // pull request), which is why it is the one join still waiting on its own redesign: an
-              // endless poll on `owner`'s alarm is what the redesign is there to avoid.
-              if (previous !== undefined && handoff.previousLive !== undefined) {
-                const thread = previous;
-                const ask = handoff.previousLive;
-
-                // The predecessor's own object tells `owner` when it ends (`githubReviewEnded`),
-                // which wakes this task at once. This is the backstop: ONE sleep per wake, a
-                // quarter of an hour apart, and nothing here ends the delivery - only the
-                // predecessor saying it ended (or the automation being off) moves on.
-                while (true) {
-                  if ((yield* ask(thread)) === false) break;
-
-                  yield* attempt("github.after.previous", () =>
-                    runtime.sleepUntil(Date.now() + JOIN_BACKSTOP_MS, { phase: "deliver" }, context),
-                  );
-                }
-              }
-
-              const decision = yield* reviewDelivery(
-                {
-                  reviewer: local.reviewer,
-                  head: local.head,
-                  pull: local.pull,
-                  // Main's pin commit, unchanged: this session's own checkout, and the PR's last
-                  // review for the prompt.
-                  pin: () => {
-                    let lastReview: LastReview | undefined;
-
-                    return attempt("github.pin", () =>
-                      runtime.commit(async (tx) => {
-                        pinReviewWorkspace(
-                          await tx.doc(ConversationWorkspace, task.conversationId),
-                          review.repository,
-                          review.number,
-                          review.sha,
-                          String(task.conversationId),
-                        );
-
-                        const found = (await tx.doc(ReviewHandoffs)).pulls[
-                          handoffKey(review.repository, review.number)
-                        ]?.lastReview;
-
-                        // A copy: the document is only readable inside this transaction.
-                        if (found) lastReview = { ...found };
-
-                        return undefined;
-                      }, context),
-                    ).pipe(Effect.map(() => lastReview));
-                  },
-                },
-                review,
-              );
-
-              if ("skip" in decision)
-                return yield* attempt("github.skipped", () =>
-                  runtime.commit(
-                    () => ({ status: "terminal", outcome: { status: "completed", result: null } }),
-                    context,
-                  ),
-                );
-
-              content = decision.content;
-              requestId = decision.requestId;
-            } else {
-              content = commentPrompt(event);
-              requestId = commentRequestId(event);
-            }
-
-            const submission = yield* attempt("github.submit", () =>
-              conversation.submit(
-                {
-                  type: "input",
-                  content,
-                  requestId,
-                  whenBusy: "followUp",
-                },
-                context,
-              ),
-            );
-
-            const settled = yield* attempt("github.wait", () => submission.wait(context));
-            yield* attempt("github.checkpoint", () =>
-              runtime.commit(async (tx) => {
-                if (settled.status === "unanswered" || settled.type !== "input")
-                  return {
-                    status: "terminal",
-                    outcome: {
-                      status: "failed",
-                      error: { message: "GitHub request ended without an answer" },
-                    },
-                  };
-                const entry = await tx.entry(AssistantEntry, settled.answer);
-
-                const text = (entry?.model ?? [])
-                  .flatMap((message) =>
-                    message.role === "assistant"
-                      ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
-                      : [],
-                  )
-                  .join("\n");
-
-                // A review's verdict line is for the loop, not for people reading the review.
-                const verdict = "kind" in task.input ? parseVerdict(text) : undefined;
-                const shown = ("kind" in task.input ? stripVerdict(text) : text).slice(0, 16_384);
-
-                const checkpoint: Checkpoint = {
-                  phase: "reply",
-                  text: shown || "The agent completed without a text response.",
-                  attempts: 0,
-                };
-
-                if (verdict) checkpoint.verdict = verdict;
-
-                return { status: "running", checkpoint };
-              }, context),
-            );
-          }),
-          { signal: context.abortSignal },
-        );
+            }),
+            { signal: context.abortSignal },
+          );
         } finally {
-          await ended?.(githubThreadKey(task.input), deliveryKey(task.input)).catch(() => undefined);
+          await ended?.(githubThreadKey(task.input), deliveryKey(task.input)).catch(
+            () => undefined,
+          );
         }
       },
       reply: (task, runtime, context) =>
