@@ -1800,72 +1800,60 @@ function storedRuns(id: string) {
 
 it("records one run and projects success with exactly one additional owner facts write", async () => {
   const automation = await createReviewAutomation();
-  const posting = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<Response>();
+  const prompt = vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
 
-  reviewMock([], [], () => {
-    posting.resolve();
+  reviewMock([]);
 
-    return release.promise;
+  const id = await deliverReview();
+
+  await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
+  await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
+
+  const row = {
+    trigger: "pull_request",
+    summary: `example/project#8 at ${sha.slice(0, 7)}`,
+    at: (await threadsOf())?.threads[reviewKey]?.at,
+    status: "running",
+  };
+  const stored = { ...row, key: `pull_request:example/project#8@${sha}`, publicId: id };
+
+  expect(await storedRuns(automation)).toEqual([stored]);
+  expect((await owner().automationRead(automation))?.runs).toEqual([{ ...row, sessionId: id }]);
+  expect((await ownerFacts(id))?.reviewOutcome).toBeUndefined();
+
+  const spies = await instrumentAll(reviewKey);
+  const sends = vi.spyOn(Agent.prototype, "sessionFacts");
+
+  prompt.mockResolvedValue({ skip: "stale" });
+  await env.AGENT.getByName(sessionObjectNameOf(id)).nudgeReview();
+  await expect.poll(() => ownerFacts(id)).toMatchObject({ reviewOutcome: { status: "succeeded" } });
+  expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
+  expect(sends.mock.calls.map(([fact]) => fact.reviewOutcome)).toEqual([{ status: "succeeded" }]);
+  expect((await owner().automationRead(automation))?.runs).toEqual([
+    { ...row, sessionId: id, status: "succeeded" },
+  ]);
+
+  expect((await hook(reviewPayload, "pull_request")).status).toBe(202);
+  await runInboxAlarm(reviewKey);
+  expect(await storedRuns(automation)).toEqual([stored]);
+
+  const facts = await ownerFacts(id);
+
+  if (facts === undefined) throw new Error("No review facts");
+
+  const { reviewOutcome: _outcome, ...legacy } = facts;
+
+  expect(await owner().sessionFacts({ ...legacy, seq: facts.seq + 10 })).toMatchObject({
+    stored: true,
   });
-
-  try {
-    const id = await deliverReview();
-
-    await posting.promise;
-    // The stopped model turn has reported, but GitHub has not accepted the review yet.
-    await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
-
-    const row = {
-      trigger: "pull_request",
-      summary: `example/project#8 at ${sha.slice(0, 7)}`,
-      at: (await threadsOf())?.threads[reviewKey]?.at,
-      status: "running",
-    };
-    const stored = { ...row, key: `pull_request:example/project#8@${sha}`, publicId: id };
-
-    expect(await storedRuns(automation)).toEqual([stored]);
-    expect((await owner().automationRead(automation))?.runs).toEqual([{ ...row, sessionId: id }]);
-    expect((await ownerFacts(id))?.reviewOutcome).toBeUndefined();
-
-    const spies = await instrumentAll(reviewKey);
-    const sends = vi.spyOn(Agent.prototype, "sessionFacts");
-
-    clearAll(spies);
-    release.resolve(Response.json({ id: 1 }));
-    await expect
-      .poll(() => ownerFacts(id))
-      .toMatchObject({ reviewOutcome: { status: "succeeded" } });
-    expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
-    expect(sends.mock.calls.map(([fact]) => fact.reviewOutcome)).toEqual([{ status: "succeeded" }]);
-    expect((await owner().automationRead(automation))?.runs).toEqual([
-      { ...row, sessionId: id, status: "succeeded" },
-    ]);
-
-    expect((await hook(reviewPayload, "pull_request")).status).toBe(202);
-    await runInboxAlarm(reviewKey);
-    expect(await storedRuns(automation)).toEqual([stored]);
-
-    const facts = await ownerFacts(id);
-
-    if (facts === undefined) throw new Error("No review facts");
-
-    const { reviewOutcome: _outcome, ...legacy } = facts;
-
-    expect(await owner().sessionFacts({ ...legacy, seq: facts.seq + 10 })).toMatchObject({
-      stored: true,
-    });
-    expect(
-      await owner().sessionFacts({
-        ...legacy,
-        seq: facts.seq + 11,
-        reviewOutcome: { status: "failed", error: "Stopped" },
-      }),
-    ).toMatchObject({ stored: true });
-    expect((await ownerFacts(id))?.reviewOutcome).toEqual({ status: "succeeded" });
-  } finally {
-    release.resolve(Response.json({ id: 1 }));
-  }
+  expect(
+    await owner().sessionFacts({
+      ...legacy,
+      seq: facts.seq + 11,
+      reviewOutcome: { status: "failed", error: "Stopped" },
+    }),
+  ).toMatchObject({ stored: true });
+  expect((await ownerFacts(id))?.reviewOutcome).toEqual({ status: "succeeded" });
 }, 30_000);
 
 it("projects a real failed delivery after its posting retries", async () => {
