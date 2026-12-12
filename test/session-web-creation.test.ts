@@ -1065,7 +1065,7 @@ it("puts the repair deadline back when a pass throws, and a later pass repairs",
       options?.prefix === "create-open:"
         ? Promise.reject(new Error("storage unavailable"))
         : // SAFETY: this branch is every other caller's own options object, passed straight through to
-          // the storage API, which is what typed it.
+
           real(options as never),
     );
 
