@@ -868,6 +868,7 @@ async function admit(
       }
 
       const observed = runtime.objectLive.get(run.key);
+
       const dead =
         observed?.live === false && observed.at === run.at && observed.publicId === run.publicId;
 
@@ -1295,6 +1296,7 @@ export class Automations {
 
     for (const run of state.runs) {
       if (run.status !== "running" || run.taskId !== undefined) continue;
+
       const recordLive = (answer: boolean) =>
         live.set(run.key, { at: run.at, publicId: run.publicId, live: answer });
 

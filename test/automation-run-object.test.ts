@@ -1817,6 +1817,7 @@ it("does not acknowledge a stop whose settle did not land, and settles it on the
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
 
   const storage = await countStorage();
+
   const repeated = await runInDurableObject(owner(), (agent) =>
     vi.spyOn(agent["harness"], "commit"),
   );
@@ -5323,11 +5324,13 @@ it.for([false, true])(
   async (lateClaim) => {
     const requests = model(() => answer("Never admitted"));
     await switchOn();
+
     const automation = await create({
       name: "Webhook repair race",
       prompt: "Triage",
       webhook: true,
     });
+
     const delivery = "repair-race";
     const key = `webhook:${delivery}`;
     const marker = `create-open:run:${automation.id}:${key}`;
@@ -5336,6 +5339,7 @@ it.for([false, true])(
 
     await runInDurableObject(owner(), async (agent, state) => {
       const host = agent["automations"]["host"];
+
       const plant = async () => {
         await agent["harness"].commit(async (tx) => {
           const current = (await tx.doc(AutomationDoc, automation.id, null)).state;
@@ -5466,6 +5470,7 @@ it("retires an aged markerless schedule on its next admission after restart", as
   model(() => answer("New admission"));
   await switchOn();
   const due = Date.now() + 120_000;
+
   const automation = await create({
     name: "Aged one-off",
     prompt: "Triage",

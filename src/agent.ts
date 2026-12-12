@@ -4051,6 +4051,7 @@ export class Agent extends DurableObject<Env> {
       const read = await this.automationStateForRepair(automationId);
 
       if (read.fault) return false;
+
       if (!read.state?.runs.some((run) => run.publicId === publicId && run.status === "running"))
         return true;
 
