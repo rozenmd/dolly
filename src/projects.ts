@@ -1,8 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SOCKET_SIGNED_OUT, SOCKET_SIGNED_OUT_REASON, SID } from "./auth-contract";
 import { exceptionDetails } from "./diagnostics";
 import type { Env } from "./env";
+import {
+  REVOKED_FRAME,
+  SignInGuard,
+  closeSignInSockets,
+  signInFields,
+  signInOfRequest,
+  sidTag,
+  socketTags,
+} from "./socket-sign-in";
 
 /**
  * Dolly's issue tracker, stored in objects of its own.
@@ -1629,10 +1639,37 @@ export class Projects extends DurableObject<Env> {
     if (this.ctx.getWebSockets(FEED_TAG).length >= FEED_MAX)
       return new Response("Too many tracker connections", { status: 429 });
 
+    // The Worker registered this upgrade for one sign-in and named it here (the tag is how a
+    // sign-out finds the socket); a request from an older Worker carries none and is served as before.
+    const sid = signInOfRequest(request);
     const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server, [FEED_TAG]);
+    this.ctx.acceptWebSocket(server, socketTags(FEED_TAG, sid));
+    server.serializeAttachment(signInFields({}, sid, Date.now()));
 
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /**
+   * Sign-out's socket half, called by `auth` on this object for each sign-in it holds a feed socket
+   * of: every socket tagged for that sign-in gets the tracker feed's last frame and is closed. A
+   * hibernated socket is found by its tag, so nothing here keeps a list. Answers how many it closed.
+   */
+  async closeSocketsFor(sid: string): Promise<number> {
+    if (this.role?.kind !== "directory" || !SID.test(sid)) return 0;
+
+    return closeSignInSockets(
+      this.ctx.getWebSockets(sidTag(sid)),
+      SOCKET_SIGNED_OUT,
+      SOCKET_SIGNED_OUT_REASON,
+      REVOKED_FRAME,
+    );
+  }
+
+  /** The send-side sign-in guard of this object's feed (socket-sign-in.ts), built on first use. */
+  private signIns: SignInGuard | undefined;
+
+  private get feedSignIns() {
+    return (this.signIns ??= new SignInGuard(this.ctx, this.env, "projects"));
   }
 
   /**
@@ -1671,13 +1708,9 @@ export class Projects extends DurableObject<Env> {
   private sendToFeed(event: ProjectsEvent) {
     const body = JSON.stringify(event);
 
-    for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
-      try {
-        socket.send(body);
-      } catch {
-        // A socket closing as we send; hibernation drops it from the list itself.
-      }
-    }
+    // Through the guard: a frame only reaches a socket whose sign-in this object confirmed inside
+    // its re-check window (a revoked one is closed here instead, with the feed's last frame).
+    this.feedSignIns.send(this.ctx.getWebSockets(FEED_TAG), body, { frame: true });
   }
 
   /** Close every feed socket: the tracker was turned off, or this object no longer serves it. */

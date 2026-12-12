@@ -2,6 +2,9 @@ import { Hono, type Context } from "hono";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SIGNED_OUT_ELSEWHERE, SID, SID_HEADER } from "./auth-contract";
+import { resolveSignIn } from "./auth-request";
+import { checkSocketHost, socketHostName } from "./socket-sign-in";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
 import {
@@ -1047,9 +1050,26 @@ projectsRoutes.get("/api/projects/events", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
+  // The feed's own sign-in check: the request's resolved identity (already paid by the `/api/*`
+  // middleware, so this reads that answer), never a header from the browser. A sign-in the `auth`
+  // object refuses never opens a socket; one it cannot answer is a 503 the client retries.
+  const resolved = await resolveSignIn(c.req.raw, c.env);
+  const signedIn = resolved.state === "signed-in" || resolved.state === "renewed";
+  const sid = signedIn && SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;
+
+  if (sid !== undefined) {
+    const answer = await checkSocketHost(c.env, sid, socketHostName("projects", DIRECTORY) ?? "");
+
+    if (answer === "refused") return c.json(SIGNED_OUT_ELSEWHERE, 401);
+
+    if (answer === "unavailable") return c.json({ error: "Sign-in check failed; retry" }, 503);
+  }
+
   try {
     return await c.env.PROJECTS.getByName(DIRECTORY).fetch(
-      new Request("https://projects/events", { headers: { Upgrade: "websocket" } }),
+      new Request("https://projects/events", {
+        headers: { Upgrade: "websocket", ...(sid !== undefined && { [SID_HEADER]: sid }) },
+      }),
     );
   } catch (cause) {
     // An object from the build before this feed existed has no fetch handler for it: a client
