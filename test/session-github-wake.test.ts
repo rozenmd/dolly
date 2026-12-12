@@ -1162,7 +1162,7 @@ it("a review that is still joining announces nothing and wakes nobody until it h
 }, 240_000);
 
 it("a sweep that nudges an awake waiter costs it no further backoff", async () => {
-  const { posted, prompts } = fixture();
+  const { posted, prompts, state } = fixture();
 
   const first = review(shaA);
   const second = review(shaB);
@@ -1195,6 +1195,12 @@ it("a sweep that nudges an awake waiter costs it no further backoff", async () =
   expect(await session(previous).githubDeliver(first)).toEqual({ task: expect.any(String) });
 
   await expect.poll(() => prompts.length, { timeout: 30_000 }).toBe(1);
+
+  // The pull request is on the newer head now: the waiting review is the current one, so the pass
+  // this case measures ends in its post and nothing else. (A fixture still on the older head would
+  // make the review stale, and a stale review is skipped without a post - which would look like the
+  // extra backoff this case is about, while proving nothing.)
+  state.head = shaB;
 
   await session(waiting).githubDeliver(second);
 
