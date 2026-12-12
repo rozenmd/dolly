@@ -58,6 +58,14 @@ const REPOSITORY = "octo/dolly";
  */
 const DELIVERY_TASK = "app.github-delivery-object";
 
+/**
+ * `src/github-inbox-object.ts`'s drain shape: `PENDING_PER_DRAIN` keys per page, and `PENDING_PER_DRAIN`
+ * pages one run takes (`PAGES_PER_DRAIN`). A run pages past what it cannot read, so these two are what
+ * bound how far one run can look.
+ */
+const DRAIN_PAGE = 10;
+const DRAIN_PAGES = 5;
+
 /** A `/dolly` comment's delivery: one thread per pull request, shared by its comments. */
 function comment(commentId = 11, number = 7): GitHubDelivery {
   return {
@@ -281,7 +289,7 @@ async function seedOwner() {
 
 /** The GitHub hosts a webhook, a delivery's turn and its reaction read. */
 function githubMock() {
-  return mockFetch(async (url) => {
+  return mockFetch(async (url, init) => {
     const parsed = new URL(String(url));
 
     if (parsed.hostname === "api.openai.com") {
@@ -335,6 +343,11 @@ function githubMock() {
       });
 
     if (parsed.pathname.endsWith("/reactions")) return Response.json({ id: 1 }, { status: 201 });
+
+    // A delivery's reply lists the thread's comments before it posts its own: the list is a JSON
+    // array (the reply decodes it), the post only needs a 2xx.
+    if (/^\/repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/.test(parsed.pathname))
+      return (init?.method ?? "GET") === "GET" ? Response.json([]) : Response.json({ id: 1 });
 
     return Response.json({});
   });
@@ -629,7 +642,7 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
     // Armed for that moment: `alarm` stamps `nextAt` and then arms with its own `Date.now()`, so the
     // two can differ by a millisecond or two.
     expect(alarm).toBeGreaterThan(now);
-    expect(Math.abs((alarm ?? 0) - drain.nextAt)).toBeLessThan(1_000);
+    expect(Math.abs((alarm ?? 0) - drain.nextAt)).toBeLessThan(100);
 
     runs.push(drain.attempts);
   };
@@ -662,9 +675,8 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
   expect(await tasksOf(publicId)).toHaveLength(1);
   expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:13"]);
-  // A drain run that takes everything on its page still answers "not drained" (it cannot know the
-  // page was the whole queue), so the next run clears the bookkeeping and the backoff.
-  await held.drain(inbox);
+  // A run that took everything answers "drained" at once: the bookkeeping and the backoff are gone
+  // without another alarm.
   expect(await inboxValue(inbox, "inbox:drain")).toBeUndefined();
 }, 90_000);
 
@@ -901,11 +913,8 @@ it("logs an unreadable pending record once, leaves it as it is, and still delive
 // the documented behaviour - every unreadable record left alone and logged once, and the readable
 // delivery behind a full page still taken, in this run or a later one - so it passes once the drain
 // pages past what it cannot read (a cursor/`startAfter` over the skipped keys).
-it.fails("delivers the delivery behind a full page of unreadable pending records", async () => {
+it("delivers the delivery behind a full page of unreadable pending records", async () => {
   await switchGitHubOn();
-
-  // `src/github-inbox-object.ts`'s `PENDING_PER_DRAIN`, the page one drain run reads.
-  const PAGE = 10;
 
   const held = holdAlarm();
   const inbox = inboxOf(threadKey());
@@ -913,7 +922,7 @@ it.fails("delivers the delivery behind a full page of unreadable pending records
 
   // A full page of records this build cannot read, plus one, all older than the delivery behind them.
   const unreadable = Array.from(
-    { length: PAGE + 1 },
+    { length: DRAIN_PAGE + 1 },
     (_, index) => `pending:${String(index + 1).padStart(15, "0")}:junk${index}`,
   );
 
@@ -952,6 +961,68 @@ it.fails("delivers the delivery behind a full page of unreadable pending records
 
   expect(logged).toHaveLength(unreadable.length);
 }, 90_000);
+
+// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here): the resume cursor
+// the drain keeps in `inbox:drain` never survives a run. `drain()` writes it only when `inbox:drain`
+// already holds a decodable value (`src/github-inbox-object.ts:381-386`, `if (now !== undefined)`),
+// and on the first failing run that key does not exist yet - `alarm()` writes it after the drain
+// returns. And `alarm()` then puts its own record over it (`:271-276`, no `after` field), so even a
+// cursor that was written is erased. A run looks at most `PAGES_PER_DRAIN` pages (`:319`,
+// `PAGES_PER_DRAIN = 5` at `:58`), so more than `PAGES_PER_DRAIN * PENDING_PER_DRAIN` unreadable
+// records hide every delivery behind them for ever - the opposite of what the drain's own comment
+// promises ("no number of unreadable records can hide a readable delivery behind them"). The test
+// asserts that promise with 51 of them: every record left byte for byte and logged once, and the
+// delivery behind them taken - so it passes once the cursor is written on the first failing run and
+// `alarm()` carries it forward (or once one run keeps paging until it finds a readable record or the
+// list ends).
+it.fails("delivers the delivery behind more unreadable records than one run can page past", async () => {
+  await switchGitHubOn();
+
+  const held = holdAlarm();
+  const inbox = inboxOf(threadKey());
+  const { order } = recordDeliveries();
+
+  // More unreadable records than one run can look at: five full pages, plus one.
+  const unreadable = Array.from(
+    { length: DRAIN_PAGES * DRAIN_PAGE + 1 },
+    (_, index) => `pending:${String(index + 1).padStart(15, "0")}:junk${index}`,
+  );
+
+  const junk = { not: "a delivery" };
+
+  await runInDurableObject(inbox, (_, state) =>
+    state.storage.put(Object.fromEntries(unreadable.map((key) => [key, junk]))),
+  );
+
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  expect(await inbox.accept(threadKey(), comment(103))).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+
+  // One run looks at five pages; the delivery sits behind all of them, so a later run has to resume
+  // past what the previous one already looked at.
+  await held.drain(inbox);
+  await held.drain(inbox);
+  await held.drain(inbox);
+
+  // Every unreadable record is still there, byte for byte.
+  for (const key of unreadable) expect(await inboxValue(inbox, key)).toEqual(junk);
+
+  // The delivery behind them is taken, once, by whichever run finally reaches it.
+  expect(order).toEqual(["103"]);
+
+  const publicId = await hostedSession(threadKey());
+
+  expect(await tasksOf(publicId)).toHaveLength(1);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:103"]);
+
+  // Each unreadable record is logged once, not once per run.
+  const logged = warnings.mock.calls.filter((call) => call[0] === "github_inbox_unreadable");
+
+  expect(logged).toHaveLength(unreadable.length);
+}, 120_000);
 
 it("goes through the inbox with the switch off, for a thread already hosted in its own object", async () => {
   await switchGitHubOn();
