@@ -1,4 +1,7 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SOCKET_SIGNED_OUT } from "../../../src/auth-contract";
+import { reportSignedOut } from "./auth-state";
 import { SavedSession, Snapshot } from "./api";
 
 /** Each connection starts with a fresh snapshot; timers only retry dropped sockets. */
@@ -34,8 +37,18 @@ export function watchSession(
       socket.close();
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event?: { code?: number }) => {
       if (stopped) return;
+
+      // The server closed this socket because the sign-in was revoked (src/auth-contract.ts): the
+      // page is about to show the gate, so reconnecting would only be refused again.
+      if (event?.code === SOCKET_SIGNED_OUT) {
+        stopped = true;
+        reportSignedOut();
+
+        return;
+      }
+
       onError("Session connection lost. Reconnecting…");
       timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));
     };
@@ -68,6 +81,14 @@ const SessionsMessageSchema = Schema.Struct({
 });
 
 export type SessionsMessage = typeof SessionsMessageSchema.Type;
+
+/** The frame a revoked sessions feed sends before it closes (src/auth-contract.ts's AuthFeedFrame). */
+const AuthFrame = Schema.Struct({ type: Schema.Literal("auth"), state: Schema.Literal("revoked") });
+
+/** Whether one feed frame says this browser's sign-in was revoked. */
+export function revokedFrame(text: string) {
+  return Option.isSome(Schema.decodeUnknownOption(Schema.fromJsonString(AuthFrame))(text));
+}
 
 /** What a tab should do with one feed message, given the list version it holds. */
 export type SessionsAction = "ignore" | "apply-activity" | "apply-rows" | "refresh";
@@ -116,6 +137,14 @@ export function watchSessions(onChange: (message?: SessionsMessage) => void) {
     socket.onmessage = (event) => {
       if (stopped) return;
 
+      // A revoked feed says so before it closes (src/auth-contract.ts's AuthFeedFrame), so a page
+      // that misses the close code still learns its sign-in is gone.
+      if (revokedFrame(String(event.data))) {
+        reportSignedOut();
+
+        return;
+      }
+
       try {
         const message = Schema.decodeUnknownSync(Schema.fromJsonString(SessionsMessageSchema))(
           String(event.data),
@@ -128,8 +157,17 @@ export function watchSessions(onChange: (message?: SessionsMessage) => void) {
     };
 
     socket.onerror = () => socket.close();
-    socket.onclose = () => {
-      if (!stopped) timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));
+    socket.onclose = (event?: { code?: number }) => {
+      if (stopped) return;
+
+      if (event?.code === SOCKET_SIGNED_OUT) {
+        stopped = true;
+        reportSignedOut();
+
+        return;
+      }
+
+      timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));
     };
   }
 
