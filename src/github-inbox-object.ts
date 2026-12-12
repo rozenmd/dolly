@@ -217,8 +217,12 @@ export class GitHubInbox extends DurableObject<Env> {
 
     if (stored !== undefined && stored !== threadKey) return { pending: true };
 
+    // A delivery this inbox never accepted is not waiting here: it was taken before the inbox
+    // existed (an older build's receipt), or it belongs to another thread. Only a delivery that was
+    // accepted and not yet taken is pending - `seen` is written in the same transaction as
+    // `pending`, so there is no window in which an accepted delivery looks unknown.
     if ((await this.ctx.storage.get(`${SEEN_PREFIX}${deliveryKey}`)) === undefined)
-      return { pending: true };
+      return { pending: false };
 
     return { pending: (await this.ctx.storage.get(`${TAKEN_PREFIX}${deliveryKey}`)) === undefined };
   }
