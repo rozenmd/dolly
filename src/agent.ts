@@ -576,6 +576,7 @@ import {
   REVOKED_FRAME,
   SignInGuard,
   closeSignInSockets,
+  closeUnverifiedSockets,
   signInFields,
   seededUpgrade,
   signInOfRequest,
@@ -663,12 +664,7 @@ import {
   type SessionMetadata,
   FALLBACK_ENTRY,
 } from "./model-defaults";
-import {
-  BorrowedCredentials,
-  NOT_IN_A_SESSION,
-  type OwnerDefaults,
-  type OwnerServices,
-} from "./owner-services";
+import { BorrowedCredentials, type OwnerDefaults, type OwnerServices } from "./owner-services";
 import { credentialRejected, refreshStoredCredential } from "./credential-refresh";
 import { BorrowedGitHubState, readGitHubAppState } from "./github-borrowed";
 import {
@@ -2517,6 +2513,8 @@ export class Agent extends DurableObject<Env> {
   private reviewStartup = false;
 
   private factsWakePending: SessionFacts | undefined;
+  private factsAck: string | undefined;
+  private factsRevision = 0;
 
   private runEnd: SessionFacts["runEnd"];
 
@@ -2587,6 +2585,41 @@ export class Agent extends DurableObject<Env> {
 
   private searchStatsUnavailable = false;
 
+  private async draftAvailability(
+    id: ConversationId,
+    pull: { repository: string; number: number },
+  ) {
+    const meta = await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(id));
+
+    if (meta?.archived || (await this.isReadOnly(id))) return "unavailable";
+    const status = await this.ctx.storage.get<SessionStatus>(sessionStatusKey(id));
+
+    if (status?.ask && status.at >= (meta?.promptedAt ?? 0)) return "question";
+
+    return (await this.ciWaiter.watchingPull(id, pull.repository, pull.number))
+      ? "busy"
+      : "available";
+  }
+
+  async draftWatchAvailability(pull: { repository: string; number: number }) {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return "unavailable";
+
+    const availability = await this.draftAvailability(adopted.conversation, pull);
+
+    if (availability !== "available") return availability;
+
+    return (await this.harness.commit(
+      (tx) => isWorking(tx, adopted.conversation),
+      BACKGROUND_CONTEXT,
+    ))
+      ? "busy"
+      : "available";
+  }
+
   private draftWatch() {
     return new DraftWatch(
       this.harness,
@@ -2600,18 +2633,7 @@ export class Agent extends DurableObject<Env> {
           ).pipe(Effect.provide(this.services)),
         );
       },
-      async (id, pull) => {
-        const meta = await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(id));
-
-        if (meta?.archived || (await this.isReadOnly(id))) return "unavailable";
-        const status = await this.ctx.storage.get<SessionStatus>(sessionStatusKey(id));
-
-        if (status?.ask && status.at >= (meta?.promptedAt ?? 0)) return "question";
-
-        return (await this.ciWaiter.watchingPull(id, pull.repository, pull.number))
-          ? "busy"
-          : "available";
-      },
+      (id, pull) => this.draftAvailability(id, pull),
       {
         parent: async (publicId) => {
           const parent = await this.ctx.storage.get<string>(remoteParentKey(publicId));
@@ -2627,17 +2649,17 @@ export class Agent extends DurableObject<Env> {
 
           return id === undefined ? undefined : { kind: "remote" as const, publicId: id };
         },
-        available: async (publicId) => {
+        available: async (publicId, pull) => {
           const stub = await this.homeStub(publicId);
 
           if (!stub) return "unavailable";
 
           try {
-            const status = await stub.status(1, true);
+            const availability = await stub.draftWatchAvailability(pull);
 
             this.unreadableStatus.delete(publicId);
 
-            return status.state === "running" ? "busy" : "available";
+            return availability;
           } catch {
             const misses = (this.unreadableStatus.get(publicId) ?? 0) + 1;
 
@@ -2804,7 +2826,7 @@ export class Agent extends DurableObject<Env> {
     }),
     stopped: (id) => this.noteStop(id),
     link: async (id) => {
-      const base = await Effect.runPromise(readPublicBaseUrl(this.ctx.storage)).catch(() => null);
+      const base = await this.spawnLinkBase().catch(() => null);
 
       return `${base?.replace(/\/+$/, "") ?? ""}/session/${encodeURIComponent(id)}`;
     },
@@ -3003,12 +3025,6 @@ export class Agent extends DurableObject<Env> {
     if (this.role === "owner") return;
 
     throw new Error("owner only");
-  }
-
-  private toolsHere(tools: readonly ToolRegistration[]) {
-    if (this.role === "owner") return [...tools];
-
-    return tools.filter((tool) => tool.name !== CONNECTIONS_TOOL_NAME);
   }
 
   private sessionOnly() {
@@ -4651,18 +4667,20 @@ export class Agent extends DurableObject<Env> {
 
   private createSessionObject(
     creation: SessionCreation,
+    access?: Effect.Success<Agent["modelAccess"]>,
   ): Promise<CreatedObjectSession | { error: string }> {
     this.ownerOnly();
 
     const { permit, done } = this.remoteCreatePermit(creation.claimKey);
 
     return Effect.runPromise(
-      permit.withPermit(Effect.promise(() => this.createSessionObjectNow(creation))),
+      permit.withPermit(Effect.promise(() => this.createSessionObjectNow(creation, access))),
     ).finally(done);
   }
 
   private async createSessionObjectNow(
     creation: SessionCreation,
+    access?: Effect.Success<Agent["modelAccess"]>,
   ): Promise<CreatedObjectSession | { error: string }> {
     if (creation.kind === "github") return await this.createGitHubSessionNow(creation);
 
@@ -4711,7 +4729,7 @@ export class Agent extends DurableObject<Env> {
         if (plan.startedOn !== undefined && plan.startedOn.to !== modelId)
           return { error: "A fallback start has to end on the session's own model." };
 
-        const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+        const { connected, goModels } = access ?? (await Effect.runPromise(this.modelAccess));
         const unavailable = modelUnavailable(modelId, connected, goModels);
 
         if (unavailable) return { error: unavailable };
@@ -4740,7 +4758,7 @@ export class Agent extends DurableObject<Env> {
 
       await this.armWebCreationRepair();
 
-      if (recorded === undefined)
+      if (recorded === undefined) {
         await this.ctx.storage.put({
           [plan.claimKey]: {
             ...plan.claim(publicId),
@@ -4760,8 +4778,11 @@ export class Agent extends DurableObject<Env> {
           }),
 
           [webOpenKey(publicId)]: plan.claimKey,
-          [HOMES_KEY]: true,
+          ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
         });
+
+        if (plan.chief === true) this.chiefRecordCache = { session: publicId };
+      }
 
       this.homesRecorded = true;
 
@@ -4787,7 +4808,7 @@ export class Agent extends DurableObject<Env> {
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: plan.parent,
       [childBranchKey(publicId)]: branchesOf(publicId, config),
-      [HOMES_KEY]: true,
+      ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
     });
 
     this.homesRecorded = true;
@@ -5375,7 +5396,7 @@ export class Agent extends DurableObject<Env> {
             review: claim.review === true,
             at: claim.at,
           }),
-          [HOMES_KEY]: true,
+          ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
         });
 
         return claim;
@@ -5655,8 +5676,13 @@ export class Agent extends DurableObject<Env> {
     return "error" in answered ? answered : { publicId: answered.publicId };
   }
 
-  async createWebSession(
+  createWebSession(input: CreateWebSession) {
+    return this.createWebSessionWithAccess(input);
+  }
+
+  private async createWebSessionWithAccess(
     input: CreateWebSession,
+    access?: Effect.Success<Agent["modelAccess"]>,
   ): Promise<
     { publicId: PublicSessionId; workspaceId: string; finished: boolean } | { error: string }
   > {
@@ -5679,7 +5705,7 @@ export class Agent extends DurableObject<Env> {
       };
 
     const creation = webCreation(input);
-    const answered = await this.createSessionObject(creation);
+    const answered = await this.createSessionObject(creation, access);
 
     if ("error" in answered) return answered;
 
@@ -5722,6 +5748,7 @@ export class Agent extends DurableObject<Env> {
       homeKey(publicId),
       remoteParentKey(publicId),
       sessionOriginKey(publicId),
+      remoteFactsKey(publicId),
     ]);
 
     const home = recorded.get(homeKey(publicId));
@@ -5733,8 +5760,12 @@ export class Agent extends DurableObject<Env> {
       ),
     );
 
-    if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
-      return undefined;
+    const known =
+      parent === undefined
+        ? origin !== undefined
+        : Schema.is(Schema.String)(parent) && recorded.has(remoteFactsKey(publicId));
+
+    if (home !== sessionObjectName(publicId) || !known) return undefined;
 
     return publicId;
   }
@@ -6041,6 +6072,7 @@ export class Agent extends DurableObject<Env> {
       homeKey(publicId),
       remoteParentKey(publicId),
       sessionOriginKey(publicId),
+      remoteFactsKey(publicId),
     ]);
 
     const home = recorded.get(homeKey(publicId));
@@ -6055,7 +6087,13 @@ export class Agent extends DurableObject<Env> {
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || edges.parent;
 
-    if (home !== sessionObjectName(publicId) || (!created && !edge))
+    const publishedWorker =
+      web &&
+      !readOnly &&
+      Schema.is(Schema.String)(parent) &&
+      recorded.has(remoteFactsKey(publicId));
+
+    if (home !== sessionObjectName(publicId) || (!created && !edge && !publishedWorker))
       return { ok: false, error: noSuchSession(String(toId)) };
 
     const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
@@ -7893,11 +7931,14 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
+    if (!initial) this.invalidateFactsAck();
+
     if (!initial || !this.reviewStartup) this.remoteFactsChanged();
   }
 
   refreshSidebarFacts() {
     this.sessionOnly();
+    this.invalidateFactsAck();
     this.remoteFactsChanged();
 
     return { ok: true as const };
@@ -8062,6 +8103,11 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  private invalidateFactsAck() {
+    this.factsAck = undefined;
+    this.factsRevision += 1;
+  }
+
   private remoteFactsChanged() {
     if (this.role !== "session" || this.adopted?.begun !== true) return;
 
@@ -8130,6 +8176,7 @@ export class Agent extends DurableObject<Env> {
 
       this.factsSeq ??= (await this.ctx.storage.get<number>(REMOTE_FACTS_SEQ_KEY)) ?? 0;
 
+      const revision = this.factsRevision;
       const facts = await this.buildRemoteFacts(adopted);
 
       if (facts === undefined) {
@@ -8146,6 +8193,14 @@ export class Agent extends DurableObject<Env> {
         return;
       }
 
+      const { at: _at, ...effective } = facts;
+      const payload = JSON.stringify(effective);
+      const waiters = facts.running ? [] : await this.storedWaiters();
+
+      if (payload === this.factsAck && waiters.length === 0 && !this.reviewOutcomeReady()) return;
+
+      this.factsAck = undefined;
+
       const outcome =
         this.reviewFactsReplay === undefined && this.reviewOutcomeReady() && this.reviewOutcome
           ? await this.maskedReviewOutcome(this.reviewOutcome).catch(() => {
@@ -8161,7 +8216,6 @@ export class Agent extends DurableObject<Env> {
         this.factsSeq = seq;
       }
 
-      const waiters = facts.running ? [] : await this.storedWaiters();
       const pushed = { ...facts, seq, ...(waiters.length > 0 && { waiters }) };
 
       if (!pushed.running) {
@@ -8182,6 +8236,9 @@ export class Agent extends DurableObject<Env> {
 
         return;
       }
+
+      if ((pushed.running || answer.woke === true) && revision === this.factsRevision)
+        this.factsAck = payload;
 
       if (pushed.running) {
         this.factsWakePending = undefined;
@@ -9274,6 +9331,35 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
+  private resolvePapercuts(
+    parsed: Extract<typeof PapercutRequest.Type, { action: "resolve" | "resolve_stale" }>,
+  ) {
+    if (parsed.action === "resolve_stale") return this.papercuts.resolveStale(parsed);
+
+    const { action: _, before, ...options } = parsed;
+
+    return this.papercuts.resolve({
+      ...options,
+      ...(before !== undefined && { before: parseTime(before) }),
+    });
+  }
+
+  async ownerResolvePapercuts(
+    caller: string,
+    input: Extract<typeof PapercutRequest.Type, { action: "resolve" | "resolve_stale" }>,
+  ) {
+    this.ownerOnly();
+
+    if (parsePublicId(caller) === undefined) return { error: "Session not found" };
+
+    const parsed = Schema.decodeUnknownSync(PapercutRequest)(input);
+
+    if (parsed.action !== "resolve" && parsed.action !== "resolve_stale")
+      return { error: "Expected a papercut resolution" };
+
+    return this.resolvePapercuts(parsed);
+  }
+
   async ownerPapercut(call: PapercutCall): Promise<PapercutResult> {
     this.ownerOnly();
     this.rows.count("ownerServices.papercut");
@@ -10089,14 +10175,27 @@ export class Agent extends DurableObject<Env> {
       execute: async (input: typeof PapercutRequest.Type, api) => {
         const parsed = Schema.decodeUnknownSync(PapercutRequest)(input);
 
-        if (this.role === "session" && parsed.action !== "log") {
-          if (parsed.action === "resolve" || parsed.action === "resolve_stale")
+        if (parsed.action === "resolve" || parsed.action === "resolve_stale") {
+          if (await this.isReadOnly(api.conversationId))
             throw new OperationError({
-              operation: "papercuts.refused",
-              message: NOT_IN_A_SESSION,
+              operation: "session.read_only",
+              message:
+                "Read-only sessions can list and read papercuts but not resolve them: report what should be resolved instead.",
               details: null,
             });
 
+          const result =
+            this.role === "session"
+              ? await this.env.AGENT.getByName("owner").ownerResolvePapercuts(
+                  this.callerName(),
+                  parsed,
+                )
+              : this.resolvePapercuts(parsed);
+
+          return { output: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        }
+
+        if (this.role === "session" && parsed.action !== "log") {
           const owner = this.env.AGENT.getByName("owner");
 
           if (parsed.action === "list") {
@@ -10150,24 +10249,6 @@ export class Agent extends DurableObject<Env> {
         } else if (parsed.action === "tool_failures") {
           const { action: _, ...options } = parsed;
           result = this.papercuts.toolFailures(options);
-        } else if (
-          (parsed.action === "resolve" || parsed.action === "resolve_stale") &&
-          (await this.isReadOnly(api.conversationId))
-        ) {
-          throw new OperationError({
-            operation: "session.read_only",
-            message:
-              "Read-only sessions can list and read papercuts but not resolve them: report what should be resolved instead.",
-            details: null,
-          });
-        } else if (parsed.action === "resolve") {
-          const { action: _, before, ...options } = parsed;
-          result = this.papercuts.resolve({
-            ...options,
-            ...(before !== undefined && { before: parseTime(before) }),
-          });
-        } else if (parsed.action === "resolve_stale") {
-          result = this.papercuts.resolveStale(parsed);
         } else {
           const state = await this.harness.snapshot(
             ConversationWorkspace,
@@ -10348,13 +10429,6 @@ export class Agent extends DurableObject<Env> {
       execute: async (input: ConnectionsToolInput, api) => {
         const parsed = Schema.decodeUnknownSync(ConnectionsToolInput)(input);
 
-        if (this.role === "session")
-          throw new OperationError({
-            operation: "connections.refused",
-            message: NOT_IN_A_SESSION,
-            details: null,
-          });
-
         if (!(await this.automationsAllowed(api.conversationId)))
           throw new OperationError({
             operation: "connections.refused",
@@ -10371,11 +10445,18 @@ export class Agent extends DurableObject<Env> {
             details: null,
           });
 
-        return {
-          output: [
-            { type: "text", text: JSON.stringify(await this.connectionsAction(parsed, typed)) },
-          ],
-        };
+        const refused =
+          parsed.action === "add" && parsed.name && parsed.url
+            ? chatUrlProblem(parsed.url.trim(), typed)
+            : undefined;
+
+        const result = refused
+          ? { error: refused }
+          : this.role === "session"
+            ? await this.env.AGENT.getByName("owner").ownerConnections(this.callerName(), parsed)
+            : await this.connectionsAction(parsed);
+
+        return { output: [{ type: "text", text: JSON.stringify(result) }] };
       },
     } satisfies ToolRegistration;
 
@@ -10516,7 +10597,7 @@ export class Agent extends DurableObject<Env> {
 
     const extension = defineExtension({
       name: "sandbox",
-      tools: this.toolsHere(meteredTools),
+      tools: meteredTools,
       tasks: [
         ...coordination.tasks,
         ...scheduleTasks,
@@ -10822,7 +10903,7 @@ export class Agent extends DurableObject<Env> {
                 modelId,
                 defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
               ),
-              tools: this.toolsHere(tools),
+              tools,
             });
           },
           onWake: (wake) => {
@@ -11335,7 +11416,11 @@ export class Agent extends DurableObject<Env> {
               attempt("alarm.prearm", async () => {
                 const current = await this.ctx.storage.getAlarm();
 
-                if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+                if (current === null || current > at) {
+                  this.armedAt = undefined;
+                  await this.ctx.storage.setAlarm(at);
+                  this.armedAt = at;
+                }
               }),
             ),
           );
@@ -11868,6 +11953,8 @@ export class Agent extends DurableObject<Env> {
     return this.writePapercut({ action: "recordToolFailure", input });
   }
 
+  private armedAt: number | undefined;
+
   private arm = Effect.fn("Agent.arm")(function* (this: Agent, wake: Wake) {
     yield* this.alarmPermit.withPermit(
       Effect.gen({ self: this }, function* () {
@@ -11922,14 +12009,20 @@ export class Agent extends DurableObject<Env> {
           this.role === "owner" ? this.draftWatchAt : Infinity,
         );
 
+        if (at === this.armedAt) return;
+
+        this.armedAt = undefined;
         yield* at === Infinity
           ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
           : attempt("alarm.write", () => this.ctx.storage.setAlarm(at));
+        this.armedAt = at;
       }),
     );
   });
 
   override alarm() {
+    this.armedAt = undefined;
+
     return this.rows.scope("alarm", () =>
       Effect.runPromise(
         Effect.gen({ self: this }, function* () {
@@ -13188,6 +13281,31 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
+  private borrowedPublicBase?: { at: number; value: Promise<string | null> };
+
+  private spawnLinkBase() {
+    if (this.role === "owner") return Effect.runPromise(readPublicBaseUrl(this.ctx.storage));
+    const cached = this.borrowedPublicBase;
+
+    if (cached !== undefined && Date.now() - cached.at < BORROWED_DEFAULTS_MS) return cached.value;
+
+    const value = this.env.AGENT.getByName("owner").ownerPublicBaseUrl(this.callerName());
+    this.borrowedPublicBase = { at: Date.now(), value };
+    void value.catch(() => {
+      if (this.borrowedPublicBase?.value === value) this.borrowedPublicBase = undefined;
+    });
+
+    return value;
+  }
+
+  async ownerPublicBaseUrl(caller: string) {
+    this.ownerOnly();
+
+    return isObjectSessionId(caller)
+      ? Effect.runPromise(readPublicBaseUrl(this.ctx.storage))
+      : null;
+  }
+
   slackStatus(publicBaseUrl: string) {
     return this.githubRun(
       Effect.gen({ self: this }, function* () {
@@ -14161,7 +14279,7 @@ export class Agent extends DurableObject<Env> {
       const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
       const active = activeWorkspace(state, this.workspaceNameOf(id));
 
-      if (input.action === "restart" && this.role === "session" && state?.sharedWith !== undefined)
+      if (input.action === "restart" && state?.sharedWith !== undefined)
         return {
           error:
             "This session works in another session's checkout; restart that session's workspace instead",
@@ -14292,12 +14410,6 @@ export class Agent extends DurableObject<Env> {
     const conversation = await Effect.runPromise(this.conversation(id));
 
     if (Option.isNone(conversation)) return { error: "Session not found" };
-
-    if (this.role === "session" && input.action === "open_pull_request")
-      return {
-        error:
-          "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
-      };
 
     return this.runWorkspace(conversation.value.id, input);
   }
@@ -15656,6 +15768,7 @@ export class Agent extends DurableObject<Env> {
                 ...(startedOn !== undefined && { startedOn }),
                 worker,
               }),
+              { connected, goModels },
             ),
           );
 
@@ -15672,22 +15785,25 @@ export class Agent extends DurableObject<Env> {
           )
         ) {
           const created = yield* attempt("session.create.web", () =>
-            this.createWebSession({
-              ...(input.requestId !== undefined && { requestId: input.requestId }),
-              model: modelId,
-              thinkingLevel,
-              speed,
-              autoFallback,
+            this.createWebSessionWithAccess(
+              {
+                ...(input.requestId !== undefined && { requestId: input.requestId }),
+                model: modelId,
+                thinkingLevel,
+                speed,
+                autoFallback,
 
-              ...(input.orchestrator === true && { orchestrator: true }),
+                ...(input.orchestrator === true && { orchestrator: true }),
 
-              workspaceId,
-              ...(workspace !== undefined && { workspace }),
+                workspaceId,
+                ...(workspace !== undefined && { workspace }),
 
-              ...(!joined && { workspaceSource: workspaceSourceRecord(workspace) }),
-              worker,
-              ...(startedOn !== undefined && { startedOn }),
-            }),
+                ...(!joined && { workspaceSource: workspaceSourceRecord(workspace) }),
+                worker,
+                ...(startedOn !== undefined && { startedOn }),
+              },
+              { connected, goModels },
+            ),
           );
 
           if ("error" in created) return created;
@@ -16314,7 +16430,7 @@ export class Agent extends DurableObject<Env> {
                 at: run.at,
               }),
               [markerKey]: id,
-              [HOMES_KEY]: true,
+              ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
             });
 
             minted = true;
@@ -17728,14 +17844,25 @@ export class Agent extends DurableObject<Env> {
     return owned ? inputs.map((entry) => texts.get(entry) ?? "") : undefined;
   }
 
-  private async connectionsAction(input: ConnectionsToolInput, typed: readonly string[]) {
+  async ownerConnections(caller: string, input: ConnectionsToolInput) {
+    this.ownerOnly();
+
+    if ((await this.ownedOrigin(caller))?.kind !== "web")
+      return { error: CONNECTIONS_TOOL_REFUSAL };
+
+    const parsed = Schema.decodeUnknownSync(ConnectionsToolInput)(input);
+
+    return this.connectionsAction(parsed);
+  }
+
+  private async connectionsAction(input: ConnectionsToolInput) {
     switch (input.action) {
       case "list":
         return { mcpServers: await this.mcp.connections(true) };
       case "add": {
         if (!input.name || !input.url) return { error: "add needs a name and an https url" };
         const url = input.url.trim();
-        const refused = chatUrlProblem(url, typed);
+        const refused = chatUrlProblem(url, [url]);
 
         if (refused) return { error: refused };
         const name = input.name.trim();
@@ -17953,12 +18080,24 @@ export class Agent extends DurableObject<Env> {
   }
 
   private chiefCreation?: Promise<ChiefRecord | undefined>;
+  private chiefRecordCache: ChiefRecord | null | undefined;
+  private readonly chiefNamePermit = Semaphore.makeUnsafe(1);
+  private chiefNameNotified: { home: string; name: string } | undefined;
+
+  private async chiefRecord(): Promise<ChiefRecord | undefined> {
+    if (this.chiefRecordCache === undefined) {
+      const read = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+      this.chiefRecordCache ??= read ?? null;
+    }
+
+    return this.chiefRecordCache ?? undefined;
+  }
 
   private ensureChief() {
     if (this.role === "session") return Promise.resolve(undefined);
 
     this.chiefCreation ??= (async () => {
-      const existing = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+      const existing = await this.chiefRecord();
 
       if (existing) return existing;
 
@@ -17968,7 +18107,7 @@ export class Agent extends DurableObject<Env> {
         );
 
         if ("error" in created) {
-          return await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+          return await this.chiefRecord();
         }
 
         return { session: created.id } satisfies ChiefRecord;
@@ -17984,6 +18123,7 @@ export class Agent extends DurableObject<Env> {
 
       const record: ChiefRecord = { session: created.id, conversation };
       await this.ctx.storage.put(CHIEF_KEY, record);
+      this.chiefRecordCache = record;
 
       return record;
     })().finally(() => {
@@ -17997,30 +18137,47 @@ export class Agent extends DurableObject<Env> {
     return { name: storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)) };
   }
 
-  private async tellChiefName(home: string, name: string) {
-    await this.env.AGENT.getByName(home)
-      .chiefNameChanged(name)
-      .catch(() => undefined);
-  }
-
   async setChiefName(input: string) {
     const name = chiefName(input);
 
     if (name === undefined) return undefined;
 
-    await this.ctx.storage.put(CHIEF_NAME_KEY, name);
+    return Effect.runPromise(
+      this.chiefNamePermit.withPermit(
+        Effect.promise(async () => {
+          const changed = (await this.chiefSettings()).name !== name;
 
-    const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+          if (changed) {
+            await this.ctx.storage.put(CHIEF_NAME_KEY, name);
+            this.chiefNameNotified = undefined;
+          }
 
-    if (chief !== undefined && chief.conversation === undefined) {
-      const home = await this.homeOf(chief.session);
+          const chief = await this.chiefRecord();
 
-      if (home !== undefined) await this.tellChiefName(home, name);
-    }
+          if (chief !== undefined && chief.conversation === undefined) {
+            const home = await this.homeOf(chief.session);
 
-    this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
+            if (
+              home !== undefined &&
+              (this.chiefNameNotified?.home !== home || this.chiefNameNotified.name !== name)
+            ) {
+              const notified = await this.env.AGENT.getByName(home)
+                .chiefNameChanged(name)
+                .then(
+                  () => true,
+                  () => false,
+                );
 
-    return { name };
+              if (notified) this.chiefNameNotified = { home, name };
+            }
+          }
+
+          if (changed) this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
+
+          return { name };
+        }),
+      ),
+    );
   }
 
   async preferences() {
@@ -20732,6 +20889,15 @@ export class Agent extends DurableObject<Env> {
 
             const fresh = quietRetry ? !retry : !owner.submissions.includes(id);
 
+            if (fresh && !quietRetry && this.adopted?.kind === "web") {
+              const agent = await tx.doc(AgentDoc, target.id);
+
+              if (Array.isArray(agent.tools) && agent.tools.includes("write_file"))
+                for (const names of [agent.tools, agent.modelTools])
+                  if (Array.isArray(names) && !names.includes(CONNECTIONS_TOOL_NAME))
+                    names.push(CONNECTIONS_TOOL_NAME);
+            }
+
             if (fresh) owner.submissions.push(id);
             owner.submissions.splice(0, Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT));
 
@@ -21284,10 +21450,12 @@ export class Agent extends DurableObject<Env> {
     closeSocket(socket, 1011, "Session stream failed");
   }
 
-  async closeSocketsFor(sid: string): Promise<number> {
+  async closeSocketsFor(sid: string, evicted?: true): Promise<number> {
     if (!SID.test(sid)) return 0;
 
     const sockets = this.ctx.getWebSockets(sidTag(sid));
+
+    if (evicted === true) return closeUnverifiedSockets(sockets);
     const feeds = sockets.filter((socket) => this.sessionsFeed.isFeed(socket));
 
     return (

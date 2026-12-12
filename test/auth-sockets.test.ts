@@ -15,6 +15,7 @@ import {
   SOCKET_SIGNED_OUT,
   SOCKET_SIGNED_OUT_REASON,
 } from "../src/auth-contract";
+import { mintObjectSessionId } from "../src/session-id";
 import { Agent } from "../src/agent";
 import {
   beforeSocketCloseForTests,
@@ -332,6 +333,39 @@ it("registers one socket per sign-in per host, and a second socket adds no regis
     }
   }
 });
+
+it("closes an active host before evicting it from the 64-host registration", async () => {
+  const { hosted } = await sessions();
+  const live = await open(stream(hosted, "owner", mine.cookie).path, mine.cookie);
+  const auth = env.AUTH.getByName("auth");
+
+  try {
+    for (let n = 0; n < 63; n++) {
+      const host = `agent:${sessionObjectNameOf(mintObjectSessionId())}`;
+      expect(await auth.socketHost(Date.now(), mine.sid, host)).toEqual({ state: "ok" });
+    }
+
+    const extra = `agent:${sessionObjectNameOf(mintObjectSessionId())}`;
+    socketCloseForTests(async () => {
+      throw new Error("Close could not reach the host");
+    });
+    expect(await auth.socketHost(Date.now(), mine.sid, extra)).toEqual({ state: "unavailable" });
+    expect((await registered(mine.sid))?.hosts[0]).toBe("agent:owner");
+    expect(live.closed()).toBeUndefined();
+    socketCloseForTests();
+
+    expect(await auth.socketHost(Date.now(), mine.sid, extra)).toEqual({ state: "ok" });
+    expect((await registered(mine.sid))?.hosts).toHaveLength(64);
+    expect((await registered(mine.sid))?.hosts).not.toContain("agent:owner");
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "recheck")).toEqual({
+      state: "unavailable",
+    });
+    expect(await auth.socketHost(Date.now(), mine.sid, extra, "recheck")).toEqual({ state: "ok" });
+    await expect.poll(() => live.closed(), { timeout: 5_000 }).toMatchObject({ code: 1001 });
+  } finally {
+    live.socket.close();
+  }
+}, 30_000);
 
 it("signs one sign-in's sockets out with 4001 and leaves another sign-in streaming", async () => {
   const { hosted, homed } = await sessions();
@@ -671,8 +705,9 @@ it("withholds a protected payload at 60 seconds after revoke when immediate clos
     await frames(live);
     expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(checkedAt);
 
-    for (let index = 0; index < 64; index += 1)
-      await env.AUTH.getByName("auth").socketHost(Date.now(), mine.sid, `agent:session-${index}`);
+    socketCloseForTests(async () => {
+      throw new Error("Close could not reach the host");
+    });
 
     expect(await env.AUTH.getByName("auth").revokeSid(Date.now(), mine.sid)).toEqual({
       state: "ok",

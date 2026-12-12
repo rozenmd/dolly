@@ -1024,10 +1024,6 @@ it("creates a new chief in an object of its own, in one claim put, behind the `c
     ],
 
     CHIEF_KEY,
-    "credential:openai",
-    "credential:anthropic",
-    "credential:opencode-go",
-    "opencode-go:models",
     "search-shard:current",
     [
       "settings:default-model",
@@ -1045,7 +1041,7 @@ it("creates a new chief in an object of its own, in one claim put, behind the `c
     sessionOriginKey(asPublicId(record!.session)),
     homeKey(asPublicId(record!.session)),
   ]);
-  expect(counted(puts)).toEqual({ get: 16, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toEqual({ get: 12, put: 1, list: 0, delete: 1 });
 
   // SAFETY: a chief's id is minted by `createSessionObjectNow` (`mintObjectSessionId`), so it is a
   // public id; `homeKey` and `sessionObjectNameOf` are what take one, and `record` is `{session}`.
@@ -1102,7 +1098,7 @@ it("answers a repeat with the record it wrote, and writes nothing again", async 
 
   expect(await ensureChief()).toEqual(first);
 
-  expect(counted(puts)).toEqual({ get: 1, put: 0, list: 0, delete: 0 });
+  expect(counted(puts)).toEqual({ get: 0, put: 0, list: 0, delete: 0 });
   expect(await keysOf("owner")).not.toContain(`create-open:${first!.session}`);
 });
 
@@ -1145,7 +1141,7 @@ it("keeps main's path, and one cached setting read, when the `chief` switch is o
   puts.put.mockClear();
 
   expect(await ensureChief()).toEqual(record);
-  expect(getKeysOf(puts).filter((key) => key === CHIEF_KEY)).toHaveLength(1);
+  expect(getKeysOf(puts).filter((key) => key === CHIEF_KEY)).toHaveLength(0);
   expect(getKeysOf(puts).filter((key) => key === "settings:session-objects")).toEqual([]);
   expect(puts.put.mock.calls.map(putKeys).flat()).not.toContain(CHIEF_KEY);
 }, 60_000);
@@ -1347,6 +1343,29 @@ it("names the chief the moment it is renamed, in the sidebar and in its next bri
   expect(next[0]).toContain("You are Grace, the owner's chief of staff.");
 }, 90_000);
 
+it("retries an undelivered chief name without another setting write or list bump", async () => {
+  await switchChiefOn();
+  const record = await ensureChief();
+  const id = asPublicId(record!.session);
+  await chiefRow(id);
+
+  const tell = vi
+    .spyOn(Agent.prototype, "chiefNameChanged")
+    .mockRejectedValueOnce(new Error("RPC unavailable"));
+
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+  expect((await chiefRow(id))?.title).toBe("Grace");
+
+  const spies = await countStorage();
+  expect(await ensureChief()).toEqual(record);
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+  expect(await rename("Grace")).toMatchObject({ status: 200 });
+
+  expect(tell).toHaveBeenCalledTimes(2);
+  expect(getKeysOf(spies)).not.toContain(CHIEF_KEY);
+  expect(spies.put.mock.calls.map(putKeys).flat()).not.toContain("settings:chief-name");
+}, 90_000);
+
 it("renames a chief whose object cannot be told, and retitles its row anyway", async () => {
   await switchChiefOn();
 
@@ -1470,11 +1489,12 @@ it("creates nothing beside a record an older owner wrote, and nothing when a ses
   const puts = await countStorage();
 
   expect(await ensureChief()).toEqual({ session: first!.session });
-  expect(counted(puts)).toEqual({ get: 1, put: 0, list: 0, delete: 0 });
+  expect(counted(puts)).toEqual({ get: 0, put: 0, list: 0, delete: 0 });
   expect(await stored("owner", `create-open:${first!.session}`)).toBeUndefined();
 
   await owner().setSessionObjects(false);
   await runInDurableObject(owner(), (_, state) => state.storage.delete(CHIEF_KEY));
+  await abortAllDurableObjects();
   await switchChiefOn();
 
   const older = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async function (

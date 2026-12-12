@@ -79,7 +79,10 @@ type Read = { head: string; problems: string[]; awaitingReview: boolean };
 export type RemoteWatch = {
   parent(publicId: string): Promise<RemoteParent | undefined>;
 
-  available(publicId: string): Promise<"available" | "busy" | "unavailable">;
+  available(
+    publicId: string,
+    pull: { repository: string; number: number },
+  ): Promise<"available" | "busy" | "question" | "unavailable">;
 
   deliver(
     publicId: string,
@@ -252,7 +255,7 @@ export class DraftWatch {
     if (!stage || stage === "owner") return;
 
     if (this.remote && pull.remote === true) {
-      if (stage === "session") return this.askRemote(key, now, "session", pull.opener);
+      if (stage === "session") return this.askRemote(key, pull, now, "session", pull.opener);
 
       const parent = await this.remote.parent(pull.opener);
 
@@ -262,7 +265,7 @@ export class DraftWatch {
         return;
       }
 
-      if (parent.kind === "remote") return this.askRemote(key, now, stage, parent.publicId);
+      if (parent.kind === "remote") return this.askRemote(key, pull, now, stage, parent.publicId);
 
       return this.askLocal(key, pull, stage, parent.id, now);
     }
@@ -333,7 +336,13 @@ export class DraftWatch {
     }, BACKGROUND_CONTEXT);
   }
 
-  private async askRemote(key: string, now: number, stage: "session" | "parent", publicId: string) {
+  private async askRemote(
+    key: string,
+    pull: Pull,
+    now: number,
+    stage: "session" | "parent",
+    publicId: string,
+  ) {
     const remote = this.remote;
 
     if (!remote) return;
@@ -343,7 +352,23 @@ export class DraftWatch {
 
     if (!watch || watch.stage !== stage || watch.evaluatedAt !== now) return;
 
-    const available = await remote.available(publicId);
+    const available = await remote.available(publicId, {
+      repository: pull.repository,
+      number: pull.number,
+    });
+
+    if (available === "question" || watch.pausedForQuestion) {
+      await this.harness.commit(async (tx) => {
+        const current = (await tx.doc(PullWatches)).watches[key];
+
+        if (!current || current.stage !== stage || current.evaluatedAt !== now) return;
+
+        if (available === "question") current.pausedForQuestion = true;
+        else delete current.pausedForQuestion;
+      }, BACKGROUND_CONTEXT);
+    }
+
+    if (available === "question") return;
 
     if (available === "busy") return;
 

@@ -27,6 +27,7 @@ type OwnerCall = {
   readonly caller: CallerIdentity;
 
   readonly slackOnly?: boolean;
+  readonly webOnly?: boolean;
 };
 
 const OWNER_CALLS: readonly OwnerCall[] = [
@@ -76,6 +77,9 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
   { rpc: "pullOwned", caller: { at: "field", field: "sessionPublicId" } },
 
+  { rpc: "ownerConnections", caller: { at: "argument", index: 0 }, webOnly: true },
+  { rpc: "ownerPublicBaseUrl", caller: { at: "argument", index: 0 } },
+  { rpc: "ownerResolvePapercuts", caller: { at: "argument", index: 0 } },
   { rpc: "ownerPapercut", caller: { at: "field", field: "worker" } },
   { rpc: "selfQueryFor", caller: { at: "field", field: "caller" } },
 ];
@@ -121,7 +125,7 @@ const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
 const GITHUB_ONLY = new Set(["githubPrompt", "githubHandoff", "githubReviewEnded"]);
 
 const CALLER_RPCS = OWNER_CALLS.flatMap((call) =>
-  call.caller.at === "none" || call.slackOnly === true ? [] : [call.rpc],
+  call.caller.at === "none" || call.slackOnly === true || call.webOnly === true ? [] : [call.rpc],
 ).sort();
 
 function seamMethods(services: OwnerServices) {
@@ -227,6 +231,29 @@ it("refuses a review end from a session object its thread record does not name",
   expect(nudged.mock.calls).toHaveLength(1);
 });
 
+it(
+  "names its own public id when an owner turn lists connections",
+  { meta: { home: "session-object" } },
+  async () => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: true });
+    const created = await owner.createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
+
+    if ("error" in created) throw new Error(created.error);
+    const rpc = vi.spyOn(Agent.prototype, "ownerConnections");
+    mockFetch(async (_, init) => {
+      const { lastOutput } = await modelRequest(init);
+
+      return lastOutput === undefined ? toolCall("connections", { action: "list" }) : answer(NOTED);
+    });
+
+    await home(created.publicId).prompt(created.publicId, "List connections", crypto.randomUUID());
+    await expect
+      .poll(() => rpc.mock.calls, { timeout: 8_000 })
+      .toEqual([[created.publicId, { action: "list" }]]);
+  },
+);
+
 const DRIVE = "Identity drive: pass another session's id to every tool that takes one";
 
 const NOTED = "Noted";
@@ -250,6 +277,8 @@ it(
       .poll(async () => (await owner.remoteFact(bId))?.running, { timeout: 20_000 })
       .toBe(false);
 
+    const siblingSeq = (await owner.remoteFact(bId))?.seq ?? 0;
+
     const observed = watch();
 
     const aId = await drive(owner, DRIVE, bId);
@@ -266,6 +295,21 @@ it(
     await expect
       .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
       .toBe(false);
+
+    await expect
+      .poll(() => home(bId).transcript(bId), { timeout: 20_000 })
+      .toContain("Reach the other session");
+    await settled(home(bId), bId);
+    await expect
+      .poll(
+        async () => {
+          const fact = await owner.remoteFact(bId);
+
+          return fact !== undefined && fact.seq > siblingSeq && !fact.running;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
 
     const beforeAlone = observed.counts();
     const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
@@ -347,14 +391,13 @@ it(
 
     const results = await toolResults(home(aId), aId);
 
-    expect(
-      results.some((result) => result.tool === "send_to_session" && result.text.includes(bId)),
-    ).toBe(true);
+    expect(observed.deliverFrom()).toContainEqual({ caller: aId, target: bId });
     expect(results.some((result) => result.tool === "dolly" && result.text.includes(bId))).toBe(
       true,
     );
 
-    expect(observed.with(bId)).toEqual([]);
+    expect(observed.with(bId)).toContain("sessionFacts");
+    expect(observed.with(bId).filter((rpc) => !CHILD_CALLS.has(rpc))).toEqual([]);
 
     expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
 
@@ -374,7 +417,7 @@ it(
         .sort(),
     ).toEqual([...CHILD_CALLS].sort());
 
-    expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
+    expect(new Set(observed.callers())).toEqual(new Set([aId, bId, childId]));
 
     expect(local.ownsB).toBe(false);
   },
@@ -431,6 +474,7 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
     () => ({ name: "send_to_session", arguments: { id: bId, message: "Reach the other session" } }),
     () => ({ name: "dolly", arguments: { action: "read_session", session: bId } }),
     () => ({ name: "papercuts", arguments: { action: "log", message: "Identity drive papercut" } }),
+    () => ({ name: "papercuts", arguments: { action: "resolve", id: bId } }),
 
     () => ({
       name: "github",
@@ -477,6 +521,8 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
 
 function watch() {
   const first = {
+    ownerPublicBaseUrl: vi.spyOn(Agent.prototype, "ownerPublicBaseUrl"),
+    ownerResolvePapercuts: vi.spyOn(Agent.prototype, "ownerResolvePapercuts"),
     ownerAutomations: vi.spyOn(Agent.prototype, "ownerAutomations"),
     ownerMcp: vi.spyOn(Agent.prototype, "ownerMcp"),
     ownerMcpRefresh: vi.spyOn(Agent.prototype, "ownerMcpRefresh"),
@@ -539,6 +585,8 @@ function watch() {
 
     counts: () =>
       Object.fromEntries(Object.entries(byRpc()).map(([rpc, seen]) => [rpc, seen.length])),
+
+    deliverFrom: () => first.deliverFrom.mock.calls.map(([caller, target]) => ({ caller, target })),
 
     remoteChildStatus: () =>
       first.remoteChildStatus.mock.calls.map(([caller, target]) => ({ caller, target })),
