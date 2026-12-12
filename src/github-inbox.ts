@@ -771,10 +771,11 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
                 }
 
                 // The previous review of this pull request may live in an object of its own: its task
-                // is that object's, so `owner` asks it, with the same backoff. THIS half still stops
-                // after a day and ends the delivery with nothing posted (a lost delivery, listed in the
-                // pull request), which is why it is the one join still waiting on its own redesign: an
-                // endless poll on `owner`'s alarm is what the redesign is there to avoid.
+                // is that object's, so `owner` asks it, with the same backoff. Nothing here ends the
+                // delivery and nothing here gives up: the answer is the delivery's own record - its
+                // inbox (accepted, not yet taken) and the object's task (`previousLive`) - so a
+                // predecessor that has ended releases this one, and only one still coming (or one
+                // `owner` cannot see) keeps the wait running.
                 if (previous !== undefined && handoff.previousLive !== undefined) {
                   const thread = previous;
                   const ask = handoff.previousLive;

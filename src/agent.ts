@@ -206,6 +206,7 @@ import {
 } from "./github-inbox";
 import {
   GitHubAcceptAnswer,
+  GitHubPendingAnswer,
   githubInboxName,
   type GitHubCreateForAnswer,
   type GitHubThreadHostAnswer,
@@ -3017,7 +3018,10 @@ export class Agent extends DurableObject<Env> {
       this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
     // A review that follows one whose session lives in an object of its own: `owner` asks that
     // object whether its delivery is still running, exactly as it asks the object that asked for a
-    // prompt. A record with no receipt yet is the creation window: still coming.
+    // prompt. An object-hosted thread has no receipt here (`admitGitHub` hands its delivery to the
+    // thread's inbox and returns before writing one), so a missing receipt says nothing about
+    // whether the review ended: the answer comes from the records that do exist - the inbox and the
+    // object itself (`remoteReviewComing`).
     previousLive: (thread) =>
       Effect.promise(async () => {
         const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
@@ -3031,9 +3035,12 @@ export class Agent extends DurableObject<Env> {
 
         if (publicId === undefined || delivery === undefined) return false;
 
-        if (record.events[delivery] === undefined) return true;
+        // A thread `owner` hosted wrote this receipt when it admitted the delivery: that task is
+        // `owner`'s own, and the object answers whether it is still running.
+        if (record.events[delivery] !== undefined)
+          return await this.remoteDeliveryLive(publicId, delivery);
 
-        return await this.remoteDeliveryLive(publicId, delivery);
+        return await this.remoteReviewComing(thread, publicId, delivery);
       }),
     slackNotice: this.slackNoticeTask,
     comment: (review, body) =>
@@ -6379,6 +6386,17 @@ export class Agent extends DurableObject<Env> {
   /** The `github-notified:<deliveryKey>` markers: one wake per delivery, whoever sends it. */
   private static readonly GITHUB_NOTIFIED_PREFIX = "github-notified:";
 
+  /**
+   * How many new markers this instance writes between prunes. A prune applies the reply cache's own
+   * rule (`GITHUB_DELIVERY_REPLY_MS`, `GITHUB_DELIVERY_KEYS_MAX`) to the whole prefix, so at most one
+   * cap of markers that the rule would drop sits past it between two prunes - and no delivery pays
+   * for a list of the prefix, which is what pruning on every write would cost this object.
+   */
+  private static readonly GITHUB_NOTIFIED_PRUNE_EVERY = GITHUB_DELIVERY_KEYS_MAX;
+
+  /** New markers this instance has written: the prune runs every full cap of them. */
+  private notifiedWrites = 0;
+
   /** One delivery's wake, marked before the call so the sweep and the `finally` send it once. */
   private async notifyReviewEnded(threadKey: string, delivery: string): Promise<void> {
     if (this.role !== "session") return;
@@ -6387,10 +6405,54 @@ export class Agent extends DurableObject<Env> {
 
     if ((await this.ctx.storage.get(marker)) !== undefined) return;
 
-    await this.ctx.storage.put(marker, Date.now());
+    await this.markNotified(marker);
     await this.env.AGENT.getByName("owner")
       .githubReviewEnded(this.callerName(), threadKey)
       .catch(() => undefined);
+  }
+
+  /**
+   * Mark one delivery's wake as sent, and keep the markers within the reply cache's rule every full
+   * cap of new ones: the record is one key per delivery, and without this it would grow with every
+   * delivery the thread ever takes.
+   */
+  private async markNotified(marker: string): Promise<void> {
+    await this.ctx.storage.put(marker, Date.now());
+
+    this.notifiedWrites += 1;
+
+    if (this.notifiedWrites % Agent.GITHUB_NOTIFIED_PRUNE_EVERY === 0) await this.pruneNotified();
+  }
+
+  /**
+   * Every marker younger than the reply window, and at most `GITHUB_DELIVERY_KEYS_MAX` older ones:
+   * the rule `githubDeliver` applies to its own reply cache (`app.github-deliveries`), over the keys
+   * this object holds. A marker whose value is not a stamp is dropped as an old one - the value is
+   * only ever `Date.now()`, so a shape this build cannot read is a marker from a build that wrote
+   * something else, and keeping it for ever is the unbounded growth this prune exists to stop.
+   */
+  private async pruneNotified(): Promise<void> {
+    const markers = await this.ctx.storage.list<unknown>({
+      prefix: Agent.GITHUB_NOTIFIED_PREFIX,
+    });
+
+    const now = Date.now();
+    const older: [string, number][] = [];
+
+    for (const [marker, value] of markers.entries()) {
+      const at = Schema.is(Schema.Number)(value) ? value : 0;
+
+      if (now - at < GITHUB_DELIVERY_REPLY_MS) continue;
+
+      older.push([marker, at]);
+    }
+
+    // Newest first, so what the cap keeps is the newest of the old ones.
+    older.sort(([, left], [, right]) => right - left);
+
+    const drop = older.slice(GITHUB_DELIVERY_KEYS_MAX).map(([marker]) => marker);
+
+    if (drop.length > 0) await this.ctx.storage.delete(drop);
   }
 
   /**
@@ -6434,7 +6496,7 @@ export class Agent extends DurableObject<Env> {
 
       if (input === undefined) continue;
 
-      await this.ctx.storage.put(marker, Date.now());
+      await this.markNotified(marker);
       await this.env.AGENT.getByName("owner")
         .githubReviewEnded(this.callerName(), githubThreadKey(input))
         .catch(() => undefined);
@@ -15343,8 +15405,10 @@ export class Agent extends DurableObject<Env> {
    *
    * Read from this object's own record and the task's own state, with the same notion of live
    * `owner` uses for a task it hosts: pending, running, waiting, sleeping or completing. A delivery
-   * this object has no record of (a key pruned from the newest 256, or a delivery it never took) is
-   * not live: nothing runs for it here, and waiting on it would hold the pull request for ever.
+   * this object has no record of (a key dropped from the reply cache, which keeps everything younger
+   * than `GITHUB_DELIVERY_REPLY_MS` and at most `GITHUB_DELIVERY_KEYS_MAX` older ones, or a delivery
+   * it never took) is not live: nothing runs for it here, and waiting on it would hold the pull
+   * request for ever.
    */
   async githubDeliveryLive(key: string): Promise<GitHubDeliveryLiveAnswer> {
     if (this.role !== "session") return { live: false };
@@ -15658,6 +15722,56 @@ export class Agent extends DurableObject<Env> {
 
       return undefined;
     }
+  }
+
+  /**
+   * Whether a review that lives in an object of its own is still coming, read from the two records
+   * that hold it: its thread's inbox (`pending`, which is `seen` written and `taken` not yet) and the
+   * object itself (`githubDeliveryLive`, the task that delivery started).
+   *
+   * `owner` writes nothing new to answer this, and could not: `admitGitHub` hands an object-hosted
+   * thread's delivery to its inbox and returns before it writes a receipt, so `events` is empty for
+   * ever for one of those threads. A missing receipt is a fact about where the thread lives, not
+   * about the review still coming - which is why this asks the two records that exist instead.
+   *
+   * `undefined` when either read failed (an unreachable inbox or object, a build without the
+   * method): the join treats that as "still coming", because a predecessor `owner` cannot see must
+   * never end the successor's delivery unposted. `false` only when both answered: the inbox has
+   * taken the delivery and the object says its task is no longer live - the review has ended.
+   */
+  private async remoteReviewComing(
+    thread: string,
+    publicId: PublicSessionId,
+    delivery: string,
+  ): Promise<boolean | undefined> {
+    let pending: boolean;
+
+    try {
+      const answer = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubPendingAnswer)(
+          await this.env.GITHUB_INBOX.getByName(githubInboxName(thread)).pending(thread, delivery),
+        ),
+      );
+
+      // An inbox this build cannot read has not answered: still coming.
+      if (answer === undefined) return undefined;
+
+      pending = answer.pending;
+    } catch (error) {
+      console.warn("github_inbox_pending_failed", {
+        event: "github_inbox_pending_failed",
+        thread,
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+
+    // Accepted and not taken yet: the delivery is on its way to the object (the creation window
+    // included), so the review has not run.
+    if (pending) return true;
+
+    return await this.remoteDeliveryLive(publicId, delivery);
   }
 
   /**

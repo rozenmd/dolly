@@ -126,6 +126,11 @@ export const GitHubAcceptAnswer = Schema.Union([
 
 export type GitHubAcceptAnswer = typeof GitHubAcceptAnswer.Type;
 
+/** What `pending` answers `owner`: the delivery is still waiting in this inbox, or it is not. */
+export const GitHubPendingAnswer = Schema.Struct({ pending: Schema.Boolean });
+
+export type GitHubPendingAnswer = typeof GitHubPendingAnswer.Type;
+
 /**
  * What `owner.githubThreadHost` answers this object: the session that hosts the thread, `{ none }`
  * for a thread that has no session yet (the drain then asks `owner.githubCreateFor`), or a refusal
@@ -218,7 +223,7 @@ export class GitHubInbox extends DurableObject<Env> {
    * safe answer for a delivery this inbox never accepted, and for an inbox that belongs to another
    * thread (which cannot happen without a hash collision, and is then not this thread's delivery).
    */
-  async pending(threadKey: string, deliveryKey: string): Promise<{ pending: boolean }> {
+  async pending(threadKey: string, deliveryKey: string): Promise<GitHubPendingAnswer> {
     const stored = await this.ctx.storage.get<string>(THREAD_KEY);
 
     if (stored !== undefined && stored !== threadKey) return { pending: true };
