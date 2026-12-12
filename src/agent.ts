@@ -121,6 +121,7 @@ import {
   AutomationPatch,
   AutomationRunDoc,
   AutomationRunTask,
+  clearAutomationRepair,
   failRun,
   eventRunOutcome,
   inheritAutomationRun,
@@ -11755,14 +11756,23 @@ export class Agent extends DurableObject<Env> {
     this.automationWake =
       this.role === "owner"
         ? yield* attempt("automations.wake", () =>
-            this.automations.nextWake((id, claimedAt, claimAlarmAt) => {
-              const now = Date.now();
+            this.automations.nextWake(
+              (id, claimedAt, claimAlarmAt) => {
+                const now = Date.now();
 
-              if (now - claimedAt < SCHEDULED_REPAIR_HORIZON_MS)
-                this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now);
-              else if (claimAlarmAt !== undefined)
-                (this.lateScheduledRepair ??= new Map()).set(id, claimAlarmAt);
-            }),
+                if (now - claimedAt < SCHEDULED_REPAIR_HORIZON_MS)
+                  this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now);
+                else if (claimAlarmAt !== undefined)
+                  (this.lateScheduledRepair ??= new Map()).set(id, claimAlarmAt);
+              },
+              (at) => {
+                this.reconcileIndexedRepairs = true;
+                this.restoredIndexedRepairAt = Math.min(
+                  this.restoredIndexedRepairAt ?? Infinity,
+                  at,
+                );
+              },
+            ),
           )
         : undefined;
 
@@ -11776,13 +11786,22 @@ export class Agent extends DurableObject<Env> {
       ),
     );
 
-    if (this.lateScheduledRepair !== undefined && this.webRepairAt === undefined) {
+    if (
+      this.restoredIndexedRepairAt !== undefined ||
+      (this.lateScheduledRepair !== undefined && this.webRepairAt === undefined)
+    ) {
       const alarm = yield* attempt("alarm.restore", () => this.ctx.storage.getAlarm());
+
+      if (this.restoredIndexedRepairAt !== undefined)
+        this.indexedRepairAt = Math.max(
+          this.restoredIndexedRepairAt,
+          alarm ?? Date.now() + WEB_CREATION_REPAIR_MS,
+        );
 
       if (alarm !== null) {
         this.matchLateScheduleAlarm(alarm, false);
 
-        if (this.lateScheduleAlarmAt !== undefined) {
+        if (this.lateScheduleAlarmAt !== undefined || this.indexedRepairAt !== undefined) {
           this.armedAt = alarm;
           this.restoredScheduleAlarmAt = alarm;
         }
@@ -12289,6 +12308,10 @@ export class Agent extends DurableObject<Env> {
   private armedAt: number | undefined;
   private restoringOwnerAlarm = true;
   private restoredScheduleAlarmAt?: number;
+  private restoredIndexedRepairAt?: number;
+  private reconcileIndexedRepairs = false;
+  private indexedRepairAt?: number;
+  private indexedRepairRetryAt?: number;
   private lateScheduledRepair?: Map<string, number>;
   private lateScheduleAlarmAt?: number;
 
@@ -12362,6 +12385,7 @@ export class Agent extends DurableObject<Env> {
           webCreationAt,
           this.restoredScheduleAlarmAt ?? Infinity,
           this.lateScheduleAlarmAt ?? Infinity,
+          this.indexedRepairAt ?? Infinity,
 
           this.role === "owner" ? this.draftWatchAt : Infinity,
         );
@@ -12382,6 +12406,19 @@ export class Agent extends DurableObject<Env> {
 
     const lateScheduledRepair =
       firedAt === undefined ? undefined : this.matchLateScheduleAlarm(firedAt, true);
+
+    const indexedDue =
+      (firedAt ?? Date.now()) >= (this.indexedRepairAt ?? Infinity) ||
+      (firedAt !== undefined &&
+        (firedAt === this.indexedRepairRetryAt ||
+          firedAt >= (this.restoredIndexedRepairAt ?? Infinity)));
+
+    const reconcileIndexed = indexedDue && this.reconcileIndexedRepairs;
+
+    if (indexedDue) {
+      this.indexedRepairRetryAt = firedAt;
+      this.indexedRepairAt = undefined;
+    }
 
     this.armedAt = undefined;
     this.restoredScheduleAlarmAt = undefined;
@@ -12475,7 +12512,7 @@ export class Agent extends DurableObject<Env> {
 
             const webRepairDue = this.webRepairAt !== undefined && this.webRepairAt <= now;
 
-            if (webRepairDue || lateScheduledRepair !== undefined) {
+            if (webRepairDue || indexedDue || lateScheduledRepair !== undefined) {
               if (webRepairDue) this.webRepairAt = undefined;
 
               const pass = webRepairDue
@@ -12486,7 +12523,12 @@ export class Agent extends DurableObject<Env> {
 
               const runs = yield* Effect.promise(() =>
                 this.rows.scope("alarm:automation_runs", () =>
-                  this.repairAutomationAlarm(lateScheduledRepair, webRepairDue),
+                  this.repairAutomationAlarm(
+                    lateScheduledRepair,
+                    webRepairDue,
+                    indexedDue,
+                    reconcileIndexed,
+                  ),
                 ),
               );
 
@@ -12497,7 +12539,7 @@ export class Agent extends DurableObject<Env> {
               }
 
               const webOpen = pass !== undefined && (pass.unfinished > 0 || pass.more);
-              const runOpen = runs.unfinished > 0 || runs.more;
+              const runOpen = indexedDue ? runs.markedOpen : runs.unfinished > 0 || runs.more;
 
               let stage = 0;
 
@@ -12508,6 +12550,18 @@ export class Agent extends DurableObject<Env> {
                   break;
                 }
 
+              const completed = Math.min(stage, 6);
+
+              const delay =
+                completed === 0
+                  ? WEB_CREATION_REPAIR_MS
+                  : Math.min(WEB_CREATION_REPAIR_MS * 2 ** (completed - 1), 15 * 60_000);
+
+              if (indexedDue) {
+                if (runs.indexedComplete) this.reconcileIndexedRepairs = false;
+                else this.indexedRepairAt = Math.min(this.indexedRepairAt ?? Infinity, now + delay);
+              }
+
               if (webOpen) {
                 for (let seen = 0; seen <= 6; seen += 1)
                   this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
@@ -12516,20 +12570,17 @@ export class Agent extends DurableObject<Env> {
                   this.webRepairAt ?? Infinity,
                   now + WEB_CREATION_REPAIR_MS,
                 );
-              } else if (runOpen) {
-                const completed = Math.min(stage, 6);
-
-                const delay =
-                  completed === 0
-                    ? WEB_CREATION_REPAIR_MS
-                    : Math.min(WEB_CREATION_REPAIR_MS * 2 ** (completed - 1), 15 * 60_000);
-
+              } else if (runOpen)
                 this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now + delay);
-              }
             }
           }
 
           yield* this.arm(this.harness.wake());
+
+          if (indexedDue) {
+            this.indexedRepairRetryAt = undefined;
+            this.restoredIndexedRepairAt = undefined;
+          }
 
           if (this.role === "owner") this.ctx.waitUntil(this.advanceSearchShard());
 
@@ -16403,10 +16454,10 @@ export class Agent extends DurableObject<Env> {
     return this.webRepairAt;
   }
 
-  private readonly scheduledPlacementPermit = Semaphore.makeUnsafe(1);
+  private readonly runPlacementPermit = Semaphore.makeUnsafe(1);
 
-  private fenceScheduledPlacement<T>(work: () => Promise<T>): Promise<T> {
-    return Effect.runPromise(this.scheduledPlacementPermit.withPermit(Effect.promise(work)));
+  private fenceRunPlacement<T>(work: () => Promise<T>): Promise<T> {
+    return Effect.runPromise(this.runPlacementPermit.withPermit(Effect.promise(work)));
   }
 
   private automationObjectRuns(): AutomationObjectRuns {
@@ -16414,9 +16465,14 @@ export class Agent extends DurableObject<Env> {
       enabled: async () =>
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
       scheduledRepairHorizonMs: SCHEDULED_REPAIR_HORIZON_MS,
-      fenceScheduledPlacement: (work) => this.fenceScheduledPlacement(work),
-      prearmScheduled: async () => {
-        const alarm = this.queueAutomationRunRepair();
+      fenceRunPlacement: (work) => this.fenceRunPlacement(work),
+      prearmRunRepair: async () => {
+        const alarm = Math.min(
+          this.indexedRepairAt ?? Infinity,
+          Date.now() + WEB_CREATION_REPAIR_MS,
+        );
+
+        this.indexedRepairAt = alarm;
         await Effect.runPromise(this.arm({ active: true }));
 
         return alarm;
@@ -16739,9 +16795,7 @@ export class Agent extends DurableObject<Env> {
     const startedAt = Date.now();
     const place = () => this.placeAutomationRun(request, startedAt);
 
-    const placement = request.runKey.startsWith("schedule:")
-      ? await this.fenceScheduledPlacement(place)
-      : await place();
+    const placement = await this.fenceRunPlacement(place);
 
     if (!("plan" in placement)) return placement;
 
@@ -16803,9 +16857,6 @@ export class Agent extends DurableObject<Env> {
           ? { pending: true }
           : { error: "This run is still being taken over" };
     }
-
-    if (run.publicId === undefined && run.trigger !== "schedule" && request.repair !== true)
-      await this.armWebCreationRepair();
 
     let minted = false;
 
@@ -16994,6 +17045,7 @@ export class Agent extends DurableObject<Env> {
 
             row.conversationId = conversation.id;
             row.taskId = taskId;
+            clearAutomationRepair(index, automationId, state.runs);
 
             const request = Object.hasOwn(state.requests, runKey)
               ? state.requests[runKey]
@@ -17396,11 +17448,18 @@ export class Agent extends DurableObject<Env> {
   private async repairIndexedAutomationRuns(
     limit: number,
     only?: ReadonlySet<string>,
+    durable = false,
+    reconcile = false,
   ): Promise<WebRepairPass> {
     const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
 
-    const ids = Object.keys(index?.automations ?? {})
-      .filter((id) => only === undefined || only.has(id))
+    const ids = Object.entries(index?.automations ?? {})
+      .filter(([id, entry]) =>
+        durable
+          ? entry.repairAt !== undefined || only?.has(id) === true
+          : only === undefined || only.has(id),
+      )
+      .map(([id]) => id)
       .sort()
       .slice(0, MAX_AUTOMATIONS + 1);
 
@@ -17418,9 +17477,42 @@ export class Agent extends DurableObject<Env> {
             run.taskId === undefined &&
             run.conversationId === undefined &&
             run.trigger !== "pull_request" &&
-            (run.publicId !== undefined || run.trigger === "schedule"),
+            (durable || run.publicId !== undefined || run.trigger === "schedule"),
         )
         .sort((a, b) => (a.key < b.key ? -1 : a.key === b.key ? 0 : 1));
+
+      if (durable && index?.automations[automationId]?.repairAt !== undefined) {
+        if (state === undefined) this.indexedRunCycleOpen++;
+        else if (reconcile && runs.length === 0) {
+          const cursor = `${automationId}:`;
+
+          if (this.indexedRunRepairAfter !== undefined && cursor <= this.indexedRunRepairAfter)
+            continue;
+
+          if (checked >= limit) {
+            this.indexedRunRepairAfter = last;
+
+            return { unfinished: this.indexedRunCycleOpen, more: true };
+          }
+
+          checked++;
+          last = cursor;
+
+          const open = await this.harness.commit(async (tx) => {
+            const current = await tx.doc(AutomationIndex);
+
+            if (current.automations[automationId]?.repairAt === undefined) return false;
+
+            const fresh = (await tx.doc(AutomationDoc, automationId, null)).state;
+
+            if (fresh) clearAutomationRepair(current, automationId, fresh.runs);
+
+            return current.automations[automationId]?.repairAt !== undefined;
+          }, BACKGROUND_CONTEXT);
+
+          if (open) this.indexedRunCycleOpen++;
+        }
+      }
 
       for (const row of runs) {
         const cursor = `${automationId}:${row.key}`;
@@ -17437,10 +17529,23 @@ export class Agent extends DurableObject<Env> {
         checked++;
         last = cursor;
 
-        if ((await this.runMarker(automationId, row.key)) !== undefined) continue;
-
         try {
+          const marker = await this.runMarker(automationId, row.key);
+
+          if (marker !== undefined && (!durable || row.publicId === undefined)) {
+            if (durable) this.indexedRunCycleOpen++;
+
+            continue;
+          }
+
           if (row.publicId === undefined) {
+            if (row.trigger === "webhook") {
+              if (!(await this.failInterruptedWebhook(automationId, row.key, row.at)))
+                this.indexedRunCycleOpen++;
+
+              continue;
+            }
+
             const result = await this.startAutomationRun({
               automationId,
               runKey: row.key,
@@ -17475,6 +17580,13 @@ export class Agent extends DurableObject<Env> {
             !(await this.settleRunFromPush(automationId, publicId, end, await this.titleSecrets()))
           )
             this.indexedRunCycleOpen++;
+          else if (marker !== undefined && marker !== "unreadable" && marker.publicId === publicId)
+            await this.fenceRunPlacement(async () => {
+              const current = await this.runMarker(automationId, row.key);
+
+              if (current !== "unreadable" && current?.publicId === publicId)
+                await this.abandonRunMarker(automationId, row.key);
+            });
         } catch {
           this.indexedRunCycleOpen++;
         }
@@ -17488,22 +17600,61 @@ export class Agent extends DurableObject<Env> {
     return { unfinished, more: false };
   }
 
+  private async failInterruptedWebhook(automationId: string, key: string, at: number) {
+    if (Date.now() - at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return false;
+
+    return this.fenceRunPlacement(async () => {
+      if ((await this.runMarker(automationId, key)) !== undefined) return false;
+
+      return this.harness.commit(async (tx) => {
+        const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+        const run = state?.runs.find((entry) => entry.key === key);
+
+        if (
+          run?.status !== "running" ||
+          run.at !== at ||
+          run.publicId !== undefined ||
+          run.conversationId !== undefined ||
+          run.taskId !== undefined
+        )
+          return false;
+
+        await failRun(
+          tx,
+          automationId,
+          key,
+          "webhook",
+          "This delivery was interrupted before its body could be stored",
+          Date.now(),
+        );
+
+        return true;
+      }, BACKGROUND_CONTEXT);
+    });
+  }
+
   private async repairAutomationAlarm(
     matching: ReadonlySet<string> | undefined,
     webRepairDue: boolean,
-  ): Promise<WebRepairPass & { indexedComplete: boolean }> {
-    const reserved = matching === undefined ? 0 : 1;
+    durable: boolean,
+    reconcile: boolean,
+  ): Promise<WebRepairPass & { indexedComplete: boolean; markedOpen: boolean }> {
+    const reserved = matching === undefined && !durable ? 0 : 1;
     let available = reserved;
 
     const marked = await this.repairAutomationRuns((checked) => {
       available = WEB_CREATION_REPAIR_CLAIMS - checked;
     }, WEB_CREATION_REPAIR_CLAIMS - reserved);
 
-    if (available === 0) return { ...marked, indexedComplete: false };
+    const markedOpen = marked.unfinished > 0 || marked.more;
+
+    if (available === 0) return { ...marked, indexedComplete: false, markedOpen };
 
     const indexed = await this.repairIndexedAutomationRuns(
       available,
-      webRepairDue ? undefined : matching,
+      webRepairDue && !durable ? undefined : matching,
+      durable,
+      reconcile,
     ).catch(() => {
       this.indexedRunRepairAfter = undefined;
       this.indexedRunCycleOpen = 0;
@@ -17515,6 +17666,7 @@ export class Agent extends DurableObject<Env> {
       unfinished: indexed.unfinished + marked.unfinished,
       more: indexed.more || marked.more,
       indexedComplete: !indexed.more && indexed.unfinished === 0,
+      markedOpen,
     };
   }
 

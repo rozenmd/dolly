@@ -180,7 +180,15 @@ export const AutomationDoc = defineDocFamily<{ state: State | null }, null>({
 });
 
 type Index = {
-  automations: Record<string, { nextRunAt?: number; claimedAt?: number; claimAlarmAt?: number }>;
+  automations: Record<
+    string,
+    {
+      nextRunAt?: number;
+      claimedAt?: number;
+      claimAlarmAt?: number;
+      repairAt?: number;
+    }
+  >;
 };
 
 export const AutomationIndex = defineDoc<Index>({
@@ -396,6 +404,27 @@ export type RunInput = {
   content: string;
 };
 
+export function clearAutomationRepair(index: Index, id: string, runs: readonly AutomationRun[]) {
+  const entry = index.automations[id];
+
+  if (entry?.repairAt === undefined) return;
+
+  if (
+    runs.some(
+      (run) =>
+        run.status === "running" &&
+        run.taskId === undefined &&
+        run.conversationId === undefined &&
+        (run.trigger === "schedule" || run.trigger === "manual" || run.trigger === "webhook"),
+    )
+  )
+    return;
+
+  delete entry.repairAt;
+  delete entry.claimedAt;
+  delete entry.claimAlarmAt;
+}
+
 async function settle(
   tx: Tx,
   automationId: string,
@@ -403,9 +432,14 @@ async function settle(
   outcome: Pick<AutomationRun, "status" | "summary" | "error">,
   at: number,
 ) {
-  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const index = await tx.doc(AutomationIndex);
+
+  if (!Object.hasOwn(index.automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-  const run = state?.runs.find((entry) => entry.key === key);
+
+  if (!state) return;
+
+  const run = state.runs.find((entry) => entry.key === key);
 
   if (!run || run.status !== "running") return;
   run.status = outcome.status;
@@ -414,6 +448,8 @@ async function settle(
   if (outcome.summary) run.summary = outcome.summary;
 
   if (outcome.error) run.error = outcome.error;
+
+  clearAutomationRepair(index, automationId, state.runs);
 }
 
 export async function settleRunBySession(
@@ -423,9 +459,14 @@ export async function settleRunBySession(
   outcome: Pick<AutomationRun, "status" | "summary" | "error">,
   at: number,
 ) {
-  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const index = await tx.doc(AutomationIndex);
+
+  if (!Object.hasOwn(index.automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-  const run = state?.runs.find((entry) => entry.publicId === publicId);
+
+  if (!state) return;
+
+  const run = state.runs.find((entry) => entry.publicId === publicId);
 
   if (!run || run.status !== "running") return;
   run.status = outcome.status;
@@ -434,6 +475,8 @@ export async function settleRunBySession(
   if (outcome.summary) run.summary = outcome.summary;
 
   if (outcome.error) run.error = outcome.error;
+
+  clearAutomationRepair(index, automationId, state.runs);
 }
 
 export async function recordRunSession(
@@ -553,7 +596,9 @@ export async function failRun(
   error: string,
   at: number,
 ) {
-  if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
+  const index = await tx.doc(AutomationIndex);
+
+  if (!Object.hasOwn(index.automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
 
   if (!state) return;
@@ -571,6 +616,8 @@ export async function failRun(
     const request = Object.hasOwn(state.requests, key) ? state.requests[key] : undefined;
 
     if (request !== undefined) delete request.publicId;
+
+    clearAutomationRepair(index, automationId, state.runs);
 
     return;
   }
@@ -748,8 +795,8 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
-  prearmScheduled: () => Promise<number | undefined>;
-  fenceScheduledPlacement: <T>(work: () => Promise<T>) => Promise<T>;
+  prearmRunRepair: () => Promise<number | undefined>;
+  fenceRunPlacement: <T>(work: () => Promise<T>) => Promise<T>;
   scheduledRepairHorizonMs: number;
 
   start: (request: {
@@ -815,8 +862,7 @@ async function admit(
 
   const objectRuns = await runtime.objectRuns.enabled();
 
-  const claimAlarmAt =
-    objectRuns && due !== undefined ? await runtime.objectRuns.prearmScheduled() : undefined;
+  const claimAlarmAt = objectRuns ? await runtime.objectRuns.prearmRunRepair() : undefined;
 
   const retiringSchedule = [...runtime.objectLive].some(
     ([runKey, observed]) =>
@@ -829,7 +875,7 @@ async function admit(
   const commitClaim = (work: (tx: Tx) => Promise<Claim>) => {
     const commit = () => harness.commit(work, BACKGROUND_CONTEXT);
 
-    return retiringSchedule ? runtime.objectRuns.fenceScheduledPlacement(commit) : commit();
+    return retiringSchedule ? runtime.objectRuns.fenceRunPlacement(commit) : commit();
   };
 
   const claim = await commitClaim(async (tx): Promise<Claim> => {
@@ -921,6 +967,8 @@ async function admit(
       }
     }
 
+    clearAutomationRepair(index, id, state.runs);
+
     const limit = running.every((run) => run.trigger === trigger) ? concurrency : 1;
 
     if (running.length >= limit) {
@@ -937,6 +985,8 @@ async function admit(
         if (state.runs[index]?.key === key) state.runs.splice(index, 1);
 
       record(state, { key, trigger, at, status: "running" });
+
+      if (claimAlarmAt !== undefined) indexed.repairAt ??= claimAlarmAt;
 
       if (due === undefined) remember(state, key, at);
       else {
@@ -1452,9 +1502,13 @@ export class Automations {
     return { error: "Run not started; try again" };
   }
 
-  async nextWake(onClaimed?: (id: string, at: number, alarm: number | undefined) => void) {
+  async nextWake(
+    onClaimed?: (id: string, at: number, alarm: number | undefined) => void,
+    onOutstanding?: (at: number) => void,
+  ) {
     const times = Object.entries(await this.index()).flatMap(([id, entry]) => {
-      if (entry.claimedAt !== undefined) onClaimed?.(id, entry.claimedAt, entry.claimAlarmAt);
+      if (entry.repairAt !== undefined) onOutstanding?.(entry.repairAt);
+      else if (entry.claimedAt !== undefined) onClaimed?.(id, entry.claimedAt, entry.claimAlarmAt);
 
       return entry.nextRunAt === undefined ? [] : [entry.nextRunAt];
     });

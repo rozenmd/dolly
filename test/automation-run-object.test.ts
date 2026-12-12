@@ -30,7 +30,13 @@ import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
 import { AutomationIngress } from "../src/automation-ingress";
 import ingress from "../src/ingress";
-import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
+import {
+  AutomationDoc,
+  AutomationIndex,
+  failRun,
+  recordRunSession,
+  settleRunBySession,
+} from "../src/automations";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
 import {
   Agent,
@@ -5090,6 +5096,8 @@ it.for([
   { rollback: true, delay: 511_000, earlier: false, interruption: "cold" },
   { rollback: false, delay: 511_000, earlier: false, interruption: "budget" },
   { rollback: true, delay: 511_000, earlier: false, interruption: "budget" },
+  { rollback: false, delay: 511_000, earlier: false, interruption: "legacy" },
+  { rollback: true, delay: 511_000, earlier: false, interruption: "legacy" },
 ])(
   "repairs a one-off before its marker (rollback: $rollback; delay: $delay; earlier: $earlier; interruption: $interruption)",
   async ({ rollback, delay, earlier, interruption }) => {
@@ -5133,13 +5141,22 @@ it.for([
     const alarm = await runInDurableObject(owner(), async (agent, state) => {
       const pending = await state.storage.getAlarm();
 
-      expect(pending).toBe(agent["webRepairAt"]);
+      expect(pending).toBe(agent["indexedRepairAt"]);
 
       return pending;
     });
 
     if (alarm === null) throw new Error("the claim did not pre-arm repair");
     const pending = earlier ? alarm - 1_000 : alarm;
+
+    if (interruption === "legacy")
+      await runInDurableObject(owner(), (agent) =>
+        agent["harness"].commit(async (tx) => {
+          const index = await tx.doc(AutomationIndex);
+
+          delete index.automations[automation.id]?.repairAt;
+        }, BACKGROUND_CONTEXT),
+      );
 
     if (earlier) await runInDurableObject(owner(), (_, state) => state.storage.setAlarm(pending));
 
@@ -5165,7 +5182,7 @@ it.for([
 
     let remainingMarkers: number | undefined;
 
-    if (interruption === "none") await alarmAt(fired + delay);
+    if (interruption === "none" || interruption === "legacy") await alarmAt(fired + delay);
     else {
       await runInDurableObject(owner(), async (agent, state) => {
         const first = { scheduledTime: alarm, isRetry: false, retryCount: 0 };
@@ -5443,6 +5460,378 @@ it("reconciles an explicitly gone run home on its owner alarm but not a transien
     error: "The run ended without reporting back",
   });
 });
+
+it.for(["manual", "webhook"] as const)(
+  "bounds the durable wake cost at admission and settlement for %s",
+  async (origin) => {
+    model(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 650));
+
+      return answer("Wake cost");
+    });
+    await switchOn();
+
+    const automation = await create({
+      name: "Wake cost",
+      prompt: "Do the thing",
+      ...(origin === "webhook" && { webhook: true }),
+    });
+
+    const count = await runInDurableObject(owner(), (agent, state) => {
+      const harness = agent["harness"];
+      const actual = harness.commit.bind(harness);
+      const snapshot = vi.spyOn(harness, "snapshot");
+      const get = vi.spyOn(state.storage, "get");
+      const put = vi.spyOn(state.storage, "put");
+      const sql = vi.spyOn(Object.getPrototypeOf(state.storage.sql), "exec");
+      let commits = 0;
+      let settled = false;
+
+      harness.commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) => {
+        commits++;
+        const result = await actual(work, context);
+
+        if (String(work).includes("settleRunBySession")) settled = true;
+
+        return result;
+      };
+
+      return () => ({
+        get: get.mock.calls.length,
+        put: put.mock.calls.length,
+        snapshot: snapshot.mock.calls.length,
+        commit: commits,
+        rows: sql.mock.results.reduce((rows, result) => rows + (result.value?.rowsWritten ?? 0), 0),
+        settled,
+      });
+    });
+
+    const result =
+      origin === "manual"
+        ? await runByHand(automation.id)
+        : await deliver(
+            automation.id,
+            secretOf(automation.webhookPath),
+            "Original body",
+            "wake-cost",
+          );
+
+    expect(result.status).toBe(202);
+    expect(count()).toEqual({ get: 13, put: 0, snapshot: 3, commit: 2, rows: 227, settled: false });
+    await expect.poll(() => count().settled).toBe(true);
+    expect(count()).toEqual({ get: 19, put: 4, snapshot: 6, commit: 3, rows: 324, settled: true });
+  },
+);
+
+it("coalesces overlapping webhook wakes through interleaved admission and settlement", async () => {
+  model((_, request) => hang(request));
+  await switchOn();
+
+  const automation = await create({
+    name: "Coalesced wakes",
+    prompt: "Do the thing",
+    webhook: true,
+  });
+
+  const secret = secretOf(automation.webhookPath);
+
+  const hook = async (delivery: string) => {
+    const response = await deliver(automation.id, secret, "Original body", delivery);
+
+    expect(response.status).toBe(202);
+
+    if (response.sessionId === undefined) throw new Error("missing session");
+
+    return response.sessionId;
+  };
+
+  const repairAt = () =>
+    runInDurableObject(
+      owner(),
+      async (agent) =>
+        (await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT))?.automations[
+          automation.id
+        ]?.repairAt,
+    );
+
+  const finish = (id: string) =>
+    runInDurableObject(owner(), (agent) =>
+      agent["harness"].commit(
+        (tx) => settleRunBySession(tx, automation.id, id, { status: "succeeded" }, Date.now()),
+        BACKGROUND_CONTEXT,
+      ),
+    );
+
+  const first = await hook("first");
+  const obligation = await repairAt();
+
+  expect(obligation).toEqual(expect.any(Number));
+
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now + 1_000);
+
+  const second = await hook("second");
+  const third = await hook("third");
+
+  expect(await repairAt()).toBe(obligation);
+  await finish(first);
+  expect(await repairAt()).toBe(obligation);
+  await finish(second);
+  expect(await repairAt()).toBe(obligation);
+
+  const [fourth] = await Promise.all([hook("fourth"), finish(third)]);
+
+  expect(await repairAt()).toEqual(expect.any(Number));
+  expect((await runsOf(automation.id)).filter((run) => run.status === "running")).toEqual([
+    expect.objectContaining({ sessionId: fourth }),
+  ]);
+  await finish(fourth);
+  expect(await repairAt()).toBeUndefined();
+});
+
+it("clears a stale obligation left by an old-build settlement on a cold wake exactly once", async () => {
+  model((_, request) => hang(request));
+  await switchOn();
+
+  const automation = await create({ name: "Mixed-build wake", prompt: "Do the thing" });
+  const response = await runByHand(automation.id);
+
+  expect(response.status).toBe(202);
+
+  const alarm = await runInDurableObject(owner(), async (agent, state) => {
+    await agent["harness"].commit(async (tx) => {
+      const legacy: { automations: Record<string, { nextRunAt?: number }> } =
+        await tx.doc(AutomationIndex);
+
+      const row = (await tx.doc(AutomationDoc, automation.id, null)).state?.runs[0];
+
+      expect(legacy.automations[automation.id]?.nextRunAt).toBeUndefined();
+
+      if (row === undefined) throw new Error("missing active row");
+
+      row.status = "succeeded";
+      row.finishedAt = Date.now();
+    }, BACKGROUND_CONTEXT);
+
+    const index = await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+    expect(index?.automations[automation.id]?.repairAt).toEqual(expect.any(Number));
+
+    return await state.storage.getAlarm();
+  });
+
+  if (alarm === null) throw new Error("missing wake");
+
+  const fireCold = async (scheduledTime: number) => {
+    await abortAllDurableObjects();
+    vi.spyOn(Date, "now").mockReturnValue(scheduledTime);
+
+    return await runInDurableObject(owner(), async (agent) => {
+      const snapshot = vi.spyOn(agent["harness"], "snapshot");
+      const commit = vi.spyOn(agent["harness"], "commit");
+
+      await agent.alarm({ scheduledTime, isRetry: false, retryCount: 0 });
+
+      const scans = snapshot.mock.calls.filter(([token]) => Object.is(token, AutomationDoc)).length;
+
+      const writes = commit.mock.calls.filter(([work]) =>
+        String(work).includes("clearAutomationRepair"),
+      ).length;
+
+      snapshot.mockRestore();
+      commit.mockRestore();
+
+      return { scans, writes };
+    });
+  };
+
+  expect(await fireCold(alarm)).toEqual({ scans: 1, writes: 1 });
+  const next = alarm + 60_000;
+  await runInDurableObject(owner(), async (agent, state) => {
+    const index = await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+    expect(index?.automations[automation.id]?.repairAt).toBeUndefined();
+    await state.storage.setAlarm(next);
+  });
+  expect(await fireCold(next)).toEqual({ scans: 0, writes: 0 });
+});
+
+const recoveryOrigins = ["manual", "webhook", "one-off", "recurring"] as const;
+
+it.for(
+  [false, true].flatMap((rollback) =>
+    recoveryOrigins.flatMap((origin) =>
+      (origin === "manual" || origin === "webhook"
+        ? (["marker", "home", "placement", "continuation"] as const)
+        : (["marker", "home", "continuation"] as const)
+      ).map((fault) => ({ rollback, origin, fault })),
+    ),
+  ),
+)(
+  "recovers an outstanding $origin run across eviction (rollback: $rollback; fault: $fault)",
+  async ({ rollback, origin, fault }) => {
+    const requests = model((_, request) =>
+      fault === "placement" || fault === "marker" ? answer("Recovered run") : hang(request),
+    );
+
+    if (fault === "marker") {
+      const push = Agent.prototype.sessionFacts;
+
+      vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (
+        this: Agent,
+        input,
+      ) {
+        return input.runEnd ? { stored: false, woke: false } : await push.call(this, input);
+      });
+    }
+
+    await switchOn();
+
+    const automation = await create({
+      name: "Outstanding run",
+      prompt: "Do the thing",
+      ...(origin === "webhook" && { webhook: true }),
+      ...(origin === "one-off" && { runAt: new Date(Date.now() + 120_000).toISOString() }),
+      ...(origin === "recurring" && { schedule: "*/10 * * * *" }),
+    });
+
+    const before = await runInDurableObject(owner(), async (agent) => {
+      const due = agent["automationWake"];
+
+      return due === undefined ? Date.now() : due;
+    });
+
+    vi.spyOn(Date, "now").mockReturnValue(before);
+
+    const run = () =>
+      runInDurableObject(owner(), async (agent) => {
+        if (origin === "manual") await agent.automationRun(automation.id, "eviction-fixture");
+        else if (origin === "webhook")
+          await agent.automationWebhook(
+            automation.id,
+            secretOf(automation.webhookPath),
+            "Original body",
+            "eviction-fixture",
+          );
+        else {
+          await Effect.runPromise(agent["fireAutomations"]());
+          await Effect.runPromise(agent["arm"]({ active: true }));
+        }
+      });
+
+    if (fault === "marker") {
+      const keep = await runInDurableObject(owner(), (agent) =>
+        vi.spyOn(agent, "abandonRunMarker").mockResolvedValue(undefined),
+      );
+
+      try {
+        await run();
+        expect(keep).toHaveBeenCalled();
+      } finally {
+        keep.mockRestore();
+      }
+    } else if (fault === "placement") {
+      const stop = await runInDurableObject(owner(), (agent) =>
+        vi
+          .spyOn(agent, "startAutomationRun")
+          .mockRejectedValueOnce(new Error("owner interrupted before placement")),
+      );
+
+      try {
+        await expect(run()).rejects.toThrow("owner interrupted before placement");
+      } finally {
+        stop.mockRestore();
+      }
+    } else await run();
+
+    const [row] = await runsOf(automation.id);
+
+    expect(row?.status).toBe("running");
+
+    const keys = (await keysOf("owner")).filter((key) =>
+      key.startsWith(`create-open:run:${automation.id}:`),
+    );
+
+    expect(keys).toHaveLength(fault === "marker" ? 1 : 0);
+
+    const id = row?.sessionId;
+
+    if (fault !== "placement") {
+      if (id === undefined) throw new Error("missing recorded session");
+
+      const key =
+        origin === "manual" || origin === "webhook"
+          ? `${origin}:eviction-fixture`
+          : `schedule:${before}`;
+
+      await expect
+        .poll(() => object(id).automationBeginState(`automation:${automation.id}:${key}`))
+        .toBe("begun");
+
+      if (fault === "marker")
+        await expect
+          .poll(() => object(id).automationRepairOutcome(id))
+          .toMatchObject({ end: { status: "succeeded" } });
+      else await runInDurableObject(owner(), (_, state) => state.storage.delete(homeKey(id)));
+    } else expect(id).toBeUndefined();
+
+    if (rollback) await switchOff();
+
+    const alarm = async () => {
+      const pending = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+      if (pending === null) throw new Error("outstanding run has no stored alarm");
+
+      return pending;
+    };
+
+    const wake = async (scheduledTime: number) => {
+      vi.spyOn(Date, "now").mockReturnValue(Math.max(scheduledTime, before + 511_000));
+      await runInDurableObject(owner(), async (agent) => {
+        const defer =
+          fault === "marker"
+            ? vi.spyOn(agent, "runCreationAnswer").mockResolvedValue({ unknown: "timeout" })
+            : undefined;
+
+        try {
+          await agent.alarm({ scheduledTime, isRetry: false, retryCount: 0 });
+        } finally {
+          defer?.mockRestore();
+        }
+      });
+    };
+
+    if (fault === "continuation") {
+      const lookup = await runInDurableObject(owner(), (agent) =>
+        vi.spyOn(agent, "homeStub").mockRejectedValueOnce(new Error("home temporarily unreadable")),
+      );
+
+      try {
+        await wake(await alarm());
+        expect(lookup).toHaveBeenCalledWith(id);
+        expect((await runsOf(automation.id))[0]?.status).toBe("running");
+      } finally {
+        lookup.mockRestore();
+      }
+    }
+
+    const scheduledTime = await alarm();
+    await abortAllDurableObjects();
+    await wake(scheduledTime);
+
+    await expect
+      .poll(async () => (await runsOf(automation.id))[0]?.status)
+      .toBe(
+        fault === "marker" || (fault === "placement" && origin === "manual")
+          ? "succeeded"
+          : "failed",
+      );
+    expect(await runsOf(automation.id)).toHaveLength(1);
+    expect(requests.length).toBeLessThanOrEqual(
+      fault === "placement" && origin === "webhook" ? 0 : 1,
+    );
+  },
+);
 
 it.for([false, true])(
   "does not acknowledge a webhook cleared during the marker read (claim reread: %s)",
