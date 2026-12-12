@@ -5163,16 +5163,24 @@ it.for([
       await abortAllDurableObjects();
     }
 
+    let remainingMarkers: number | undefined;
+
     if (interruption === "none") await alarmAt(fired + delay);
     else {
       await runInDurableObject(owner(), async (agent, state) => {
         const first = { scheduledTime: alarm, isRetry: false, retryCount: 0 };
 
         if (interruption === "budget") {
-          const keys = Array.from({ length: 8 }, (_, i) => `create-open:run:budget-${i}`);
-          await state.storage.put(Object.fromEntries(keys.map((key) => [key, true])));
+          const keys = Array.from(
+            { length: 8 },
+            (_, i) => `create-open:run:${automation.id}:webhook:budget-${i}`,
+          );
+
+          await state.storage.put(
+            Object.fromEntries(keys.map((key) => [key, { publicId: minted(), takeover: true }])),
+          );
           await agent.alarm(first);
-          expect(await state.storage.delete(keys)).toBe(keys.length);
+          remainingMarkers = (await state.storage.get(keys)).size;
         } else {
           const fail = vi
             .spyOn(state.storage, "setAlarm")
@@ -5188,16 +5196,31 @@ it.for([
         }
       });
 
-      expect((await runsOf(automation.id))[0]?.status).toBe("running");
+      if (interruption === "budget") {
+        const continuation = await runInDurableObject(owner(), (_, state) =>
+          state.storage.getAlarm(),
+        );
 
-      if (interruption === "cold") await abortAllDurableObjects();
+        if (continuation === null) throw new Error("marker repair did not schedule a continuation");
+        await abortAllDurableObjects();
+        vi.spyOn(Date, "now").mockReturnValue(continuation);
+        await runInDurableObject(owner(), (agent) =>
+          agent.alarm({ scheduledTime: continuation, isRetry: false, retryCount: 0 }),
+        );
+      } else {
+        expect((await runsOf(automation.id))[0]?.status).toBe("running");
 
-      await runInDurableObject(owner(), (agent) =>
-        agent.alarm({ scheduledTime: alarm, isRetry: true, retryCount: 1 }),
-      );
+        if (interruption === "cold") await abortAllDurableObjects();
+
+        await runInDurableObject(owner(), (agent) =>
+          agent.alarm({ scheduledTime: alarm, isRetry: true, retryCount: 1 }),
+        );
+      }
     }
 
     await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+    if (interruption === "budget") expect(remainingMarkers).toBe(1);
 
     const rows = await runInDurableObject(
       owner(),

@@ -12486,7 +12486,7 @@ export class Agent extends DurableObject<Env> {
 
               const runs = yield* Effect.promise(() =>
                 this.rows.scope("alarm:automation_runs", () =>
-                  this.repairAutomationAlarm(webRepairDue ? undefined : lateScheduledRepair),
+                  this.repairAutomationAlarm(lateScheduledRepair, webRepairDue),
                 ),
               );
 
@@ -17489,17 +17489,22 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async repairAutomationAlarm(
-    only?: ReadonlySet<string>,
+    matching: ReadonlySet<string> | undefined,
+    webRepairDue: boolean,
   ): Promise<WebRepairPass & { indexedComplete: boolean }> {
-    let available = 0;
+    const reserved = matching === undefined ? 0 : 1;
+    let available = reserved;
 
     const marked = await this.repairAutomationRuns((checked) => {
       available = WEB_CREATION_REPAIR_CLAIMS - checked;
-    });
+    }, WEB_CREATION_REPAIR_CLAIMS - reserved);
 
     if (available === 0) return { ...marked, indexedComplete: false };
 
-    const indexed = await this.repairIndexedAutomationRuns(available, only).catch(() => {
+    const indexed = await this.repairIndexedAutomationRuns(
+      available,
+      webRepairDue ? undefined : matching,
+    ).catch(() => {
       this.indexedRunRepairAfter = undefined;
       this.indexedRunCycleOpen = 0;
 
@@ -17513,9 +17518,12 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
-  private async repairAutomationRuns(onPage?: (checked: number) => void): Promise<WebRepairPass> {
+  private async repairAutomationRuns(
+    onPage?: (checked: number) => void,
+    limit = WEB_CREATION_REPAIR_CLAIMS,
+  ): Promise<WebRepairPass> {
     try {
-      return await this.repairAutomationRunPage(onPage);
+      return await this.repairAutomationRunPage(limit, onPage);
     } catch (error) {
       console.warn("automation_run_repair_failed", {
         event: "automation_run_repair_failed",
@@ -17546,6 +17554,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async repairAutomationRunPage(
+    limit: number,
     onPage?: (checked: number) => void,
   ): Promise<WebRepairPass> {
     if (this.runRepairAfter === undefined) {
@@ -17564,13 +17573,13 @@ export class Agent extends DurableObject<Env> {
 
     const open = await this.ctx.storage.list<StoredRunMarker>({
       prefix: RUN_OPEN_PREFIX,
-      limit: WEB_CREATION_REPAIR_CLAIMS,
+      limit,
       ...(this.runRepairAfter !== undefined && { startAfter: this.runRepairAfter }),
     });
 
     onPage?.(open.size);
 
-    const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
+    const more = open.size === limit;
     const openKeys: string[] = [];
     let onlyStuckAgedBare = true;
     let sawNewMarker = false;
