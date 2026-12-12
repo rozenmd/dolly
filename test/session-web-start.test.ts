@@ -932,23 +932,29 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
 it("spawns a worker into an object of its own and keeps ask_owner", async () => {
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
-  mockFetch(
-    scripted([
-      {
-        call: {
-          name: "spawn_task",
-          arguments: () => ({ prompt: "Read the API's billing module", mode: "ask" }),
-        },
+  const orchestrator = scripted([
+    {
+      call: {
+        name: "spawn_task",
+        arguments: () => ({ prompt: "Read the API's billing module", mode: "ask" }),
       },
-      {
-        call: {
-          name: "ask_owner",
-          arguments: () => ({ question: "Should the API stay on one workspace?" }),
-        },
+    },
+    {
+      call: {
+        name: "ask_owner",
+        arguments: () => ({ question: "Should the API stay on one workspace?" }),
       },
-      { say: "Spawned, and asked" },
-    ]),
-  );
+    },
+    { say: "Spawned, and asked" },
+  ]);
+
+  const worker = scripted([{ say: "Read the billing module" }]);
+
+  mockFetch(async (input, init) => {
+    const body = await new Response(init?.body).text();
+
+    return (body.includes("You are an orchestrator") ? orchestrator : worker)(input, init);
+  });
 
   const before = new Set(await keysOf("owner"));
   const id = started(await start({ orchestrator: true }));

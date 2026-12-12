@@ -149,8 +149,11 @@ export function closeSignInSockets(
   return closed;
 }
 
-export function closeUnverifiedSockets(sockets: readonly WebSocket[]) {
-  return closeSignInSockets(sockets, UNVERIFIED_CODE, UNVERIFIED_REASON);
+export function closeEvictedSockets(sockets: readonly WebSocket[]) {
+  const live = sockets.filter((socket) => socket.readyState === WebSocket.OPEN);
+  const closed = closeSignInSockets(live, UNVERIFIED_CODE, UNVERIFIED_REASON);
+
+  return closed === live.length;
 }
 
 type Verdict = "ok" | "refused" | "unknown";

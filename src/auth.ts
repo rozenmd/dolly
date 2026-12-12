@@ -174,12 +174,22 @@ async function closeOnHost(env: Env, host: string, sid: string, evicted?: true) 
 
   if (name === undefined) throw new Error("The socket host has no object name");
 
+  if (evicted === true) {
+    if (
+      namespace !== "agent" ||
+      (await env.AGENT.getByName(name).closeSocketsFor(sid, true)) !== true
+    )
+      throw new Error("Invalid socket eviction confirmation");
+
+    return;
+  }
+
   const count =
     namespace === "projects"
       ? await env.PROJECTS.getByName(name).closeSocketsFor(sid)
-      : await env.AGENT.getByName(name).closeSocketsFor(sid, evicted);
+      : await env.AGENT.getByName(name).closeSocketsFor(sid);
 
-  if (!Number.isSafeInteger(count) || count < 0)
+  if (count === true || count === false || !Number.isSafeInteger(count) || count < 0)
     throw new Error("Invalid socket close confirmation");
 }
 
