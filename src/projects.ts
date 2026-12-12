@@ -1,9 +1,21 @@
 import { DurableObject } from "cloudflare:workers";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SOCKET_SIGNED_OUT, SOCKET_SIGNED_OUT_REASON, SID } from "./auth-contract";
 import { exceptionDetails } from "./diagnostics";
 import type { Env } from "./env";
 import { parsePublicId } from "./session-id";
+import {
+  REVOKED_FRAME,
+  SignInGuard,
+  closeSignInSockets,
+  signInFields,
+  seededUpgrade,
+  signInOfRequest,
+  untaggedRefusal,
+  sidTag,
+  socketTags,
+} from "./socket-sign-in";
 
 export const DIRECTORY = "projects";
 
@@ -1608,10 +1620,33 @@ export class Projects extends DurableObject<Env> {
     if (this.ctx.getWebSockets(FEED_TAG).length >= FEED_MAX)
       return new Response("Too many tracker connections", { status: 429 });
 
+    const sid = signInOfRequest(request);
+    const untagged = untaggedRefusal(this.env, sid, seededUpgrade(request));
+
+    if (untagged !== undefined) return untagged;
+
     const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server, [FEED_TAG]);
+    this.ctx.acceptWebSocket(server, socketTags(FEED_TAG, sid));
+    server.serializeAttachment(signInFields({}, sid, seededUpgrade(request)));
 
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async closeSocketsFor(sid: string): Promise<number> {
+    if (this.role?.kind !== "directory" || !SID.test(sid)) return 0;
+
+    return closeSignInSockets(
+      this.ctx.getWebSockets(sidTag(sid)),
+      SOCKET_SIGNED_OUT,
+      SOCKET_SIGNED_OUT_REASON,
+      REVOKED_FRAME,
+    );
+  }
+
+  private signIns: SignInGuard | undefined;
+
+  private get feedSignIns() {
+    return (this.signIns ??= new SignInGuard(this.ctx, this.env, "projects"));
   }
 
   async announceProjects(value: typeof AnnounceProjects.Type = {}): Promise<void> {
@@ -1639,11 +1674,7 @@ export class Projects extends DurableObject<Env> {
   private sendToFeed(event: ProjectsEvent) {
     const body = JSON.stringify(event);
 
-    for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
-      try {
-        socket.send(body);
-      } catch {}
-    }
+    this.feedSignIns.send(this.ctx.getWebSockets(FEED_TAG), body, { frame: true });
   }
 
   private closeFeed(reason: string) {

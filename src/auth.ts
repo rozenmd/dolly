@@ -10,6 +10,15 @@ import {
   signAccess,
   type SigningKeyList,
 } from "./auth-cookie";
+import {
+  REVOKED_SID_TTL_MS,
+  SID,
+  SOCKET_HOST,
+  type AuthDevice,
+  type AuthDeviceList,
+  type AuthLegacyCursor,
+  type SocketHostPurpose,
+} from "./auth-contract";
 import { signingKeyRing, type SigningKeyPolicy } from "./signing-keys";
 
 const OWNER_KEY = "auth:owner";
@@ -17,6 +26,14 @@ const OWNER_KEY = "auth:owner";
 const RENEWAL_PREFIX = "auth:renewal:";
 
 const REVOKED_PREFIX = "auth:revoked:";
+
+const REVOKED_SID_PREFIX = "auth:revoked-sid:";
+
+const REVOKED_ALL_KEY = "auth:revoked-all";
+
+const SOCKETS_PREFIX = "auth:sockets:";
+
+const PRUNED_KEY = "auth:pruned";
 
 const AUTH_KEYS: SigningKeyPolicy = {
   prefix: "auth:signing:",
@@ -29,6 +46,8 @@ const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
 
 const Token = Schema.String.check(Schema.isPattern(TOKEN));
 
+const LABEL_MAX = 120;
+
 const Owner = Schema.Struct({
   id: Schema.Finite.check(Schema.isInt(), Schema.isGreaterThan(0)),
   login: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/)),
@@ -40,16 +59,70 @@ const Tombstone = Schema.Struct({
 });
 
 const Renewal = Schema.Struct({
-  signInId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{22}$/)),
+  signInId: Schema.String.check(Schema.isPattern(SID)),
   ownerId: Owner.fields.id,
   expires: Instant,
   createdAt: Instant,
+  label: Schema.optional(Schema.String),
+  country: Schema.optional(Schema.String),
+  lastUsedAt: Schema.optional(Instant),
+  adopted: Schema.optional(Schema.Boolean),
 });
+
+const RevokedSid = Schema.Struct({
+  until: Instant,
+});
+
+const SOCKET_HOSTS_MAX = 64;
+
+const Sockets = Schema.Struct({
+  hosts: Schema.Array(Schema.String),
+  until: Instant,
+  record: Schema.optional(Schema.String),
+  pending: Schema.optional(Schema.Array(Schema.String)),
+  deferred: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  attempts: Schema.optional(Schema.Finite),
+  nextAt: Schema.optional(Instant),
+});
+
+const Pruned = Schema.Struct({
+  at: Instant,
+  legacy: Schema.optional(
+    Schema.Struct({
+      session: Schema.optional(Schema.String),
+      device: Schema.optional(Schema.String),
+    }),
+  ),
+});
+
+const PRUNE_INTERVAL_MS = 60 * 60_000;
+
+const PRUNE_DELETIONS = 32;
+
+const LEGACY_PRUNE_TIMEOUT_MS = 5_000;
+
+const LAST_USED_INTERVAL_MS = 60 * 60_000;
+
+const SOCKET_RETRY_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 15 * 60_000];
+
+const SOCKET_RETRY_SIDS = 15;
+const SOCKET_RETRY_CALLS = 30;
+
+export const SOCKET_CLOSE_TIMEOUT_MS = 2_000;
+
+function retryDelay(attempts: number) {
+  const step =
+    SOCKET_RETRY_STEPS_MS[Math.min(Math.max(attempts, 1) - 1, SOCKET_RETRY_STEPS_MS.length - 1)];
+
+  return step ?? 15 * 60_000;
+}
 
 const Registration = Schema.Struct({
   token: Token,
   ownerId: Owner.fields.id,
   login: Owner.fields.login,
+  label: Schema.optional(Schema.String),
+  country: Schema.optional(Schema.String),
 });
 
 function failedFields(value: Partial<typeof Registration.Encoded>) {
@@ -70,6 +143,14 @@ type Renewal = typeof Renewal.Type;
 
 type Tombstone = typeof Tombstone.Type;
 
+type RevokedSid = typeof RevokedSid.Type;
+
+type Sockets = typeof Sockets.Type;
+
+type AuthStorage = Pick<DurableObjectStorage, "get" | "put" | "list">;
+
+type Pruned = typeof Pruned.Type;
+
 export type Renewed =
   | {
       readonly state: "ok";
@@ -82,6 +163,42 @@ export type Renewed =
   | { readonly state: "none" }
   | { readonly state: "owner-mismatch" }
   | { readonly state: "unavailable" };
+
+export type SocketClose = (host: string, sid: string) => Promise<void>;
+
+async function closeOnHost(env: Env, host: string, sid: string) {
+  if (!SOCKET_HOST.test(host))
+    throw new Error("The socket host is not an object this build addresses");
+
+  const [namespace, name] = host.split(":");
+
+  if (name === undefined) throw new Error("The socket host has no object name");
+
+  const stub = namespace === "projects" ? env.PROJECTS.getByName(name) : env.AGENT.getByName(name);
+
+  const count = await stub.closeSocketsFor(sid);
+
+  if (!Number.isSafeInteger(count) || count < 0)
+    throw new Error("Invalid socket close confirmation");
+}
+
+let socketCloseOverride: SocketClose | undefined;
+
+export const socketCloseForTests = (next?: SocketClose) => {
+  socketCloseOverride = next;
+};
+
+let beforeSocketClose: (() => void) | undefined;
+
+export const beforeSocketCloseForTests = (next?: () => void) => {
+  beforeSocketClose = next;
+};
+
+function socketCloser(env: Env): SocketClose {
+  const override = env.DOLLY_TEST === "1" ? socketCloseOverride : undefined;
+
+  return override ?? ((host, sid) => closeOnHost(env, host, sid));
+}
 
 function base64url(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes))
@@ -104,25 +221,54 @@ function instant(now: number) {
   return decoded.value;
 }
 
+function cleanLabel(value: string | undefined) {
+  if (value === undefined) return undefined;
+
+  const text = value
+    .replace(/\p{Cc}/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, LABEL_MAX);
+
+  return text.length > 0 ? text : undefined;
+}
+
+function cleanCountry(value: string | undefined) {
+  if (value === undefined) return undefined;
+
+  const country = value.trim().toUpperCase();
+
+  return /^[A-Z]{2}$/.test(country) ? country : undefined;
+}
+
 export class Auth extends DurableObject<Env> {
   private async ring(now: number) {
     const ring = await signingKeyRing(this.ctx.storage, AUTH_KEYS, now);
 
     if (ring.rotated)
-      for (const [key] of await this.ctx.storage.list({ prefix: REVOKED_PREFIX })) {
-        const tombstone = Schema.decodeUnknownOption(Tombstone)(await this.ctx.storage.get(key));
+      await this.ctx.storage.transaction(async (tx) => {
+        const at = Date.now();
 
-        if (Option.isSome(tombstone) && tombstone.value.expires <= now)
-          await this.ctx.storage.delete(key);
-      }
+        for (const [key, raw] of await tx.list({ prefix: REVOKED_PREFIX })) {
+          const tombstone = Schema.decodeUnknownOption(Tombstone)(raw);
+
+          if (Option.isSome(tombstone) && tombstone.value.expires <= at) await tx.delete(key);
+        }
+      });
 
     return ring;
   }
 
   async keyList(now: number): Promise<SigningKeyList> {
-    const at = instant(now);
+    instant(now);
+
+    const at = Date.now();
+
+    await this.maintain(at);
+
     const ring = await this.ring(at);
     const owner = await this.ownerCopy();
+    const revoked = await this.revokedSids(at);
 
     return {
       current: ring.current.kid,
@@ -132,7 +278,146 @@ export class Auth extends DurableObject<Env> {
         secret: key.secret,
         verifyUntil: key.verifyUntil,
       })),
+      revoked,
     };
+  }
+
+  private async revokedSids(now: number) {
+    const revoked: string[] = [];
+
+    for (const [key, raw] of await this.ctx.storage.list({ prefix: REVOKED_SID_PREFIX })) {
+      const record = Schema.decodeUnknownOption(RevokedSid)(raw);
+      const sid = key.slice(REVOKED_SID_PREFIX.length);
+
+      if (Option.isSome(record) && record.value.until > now && SID.test(sid)) revoked.push(sid);
+    }
+
+    return revoked;
+  }
+
+  private async maintain(now: number) {
+    const stamp = Schema.decodeUnknownOption(Pruned)(await this.ctx.storage.get(PRUNED_KEY));
+
+    if (Option.isSome(stamp) && now - stamp.value.at < PRUNE_INTERVAL_MS) return;
+
+    await this.ctx.storage.put(PRUNED_KEY, {
+      at: now,
+      legacy: Option.isSome(stamp) ? stamp.value.legacy : undefined,
+    } satisfies Pruned);
+
+    try {
+      await this.ctx.storage.transaction(async (tx) => {
+        const live = new Set<string>();
+        let unreadable = 0;
+
+        for (const [key, raw] of await tx.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
+          const record = Schema.decodeUnknownOption(Renewal)(raw);
+
+          if (Option.isNone(record)) {
+            unreadable += 1;
+            continue;
+          }
+
+          if (record.value.expires <= now) await tx.delete(key);
+          else live.add(record.value.signInId);
+        }
+
+        if (unreadable > 0)
+          console.error(
+            JSON.stringify({
+              event: "auth_prune_unreadable_renewal",
+              operation: "auth.maintain",
+              prefix: RENEWAL_PREFIX,
+              records: unreadable,
+            }),
+          );
+
+        const sweep = async <A, I>(
+          prefix: string,
+          schema: Schema.Codec<A, I>,
+          over: (value: A) => boolean,
+        ) => {
+          let deleted = 0;
+
+          for (const [key, raw] of await tx.list({
+            prefix,
+            limit: PRUNE_DELETIONS,
+          })) {
+            const value = Schema.decodeUnknownOption(schema)(raw);
+
+            if (deleted >= PRUNE_DELETIONS) break;
+
+            if (Option.isSome(value) && over(value.value)) {
+              await tx.delete(key);
+              deleted += 1;
+            }
+          }
+
+          return deleted;
+        };
+
+        await sweep(REVOKED_PREFIX, Tombstone, (tombstone) => tombstone.expires <= now);
+        await sweep(REVOKED_SID_PREFIX, RevokedSid, (record) => record.until <= now);
+        let socketDeletes = await sweep(SOCKETS_PREFIX, Sockets, (entry) => entry.until <= now);
+
+        for (const [key, raw] of await tx.list({ prefix: SOCKETS_PREFIX })) {
+          if (socketDeletes >= PRUNE_DELETIONS) break;
+
+          const entry = Schema.decodeUnknownOption(Sockets)(raw);
+
+          if (Option.isNone(entry)) continue;
+
+          if ((entry.value.pending ?? []).length > 0) continue;
+
+          if (entry.value.until > now && !live.has(key.slice(SOCKETS_PREFIX.length))) {
+            await tx.delete(key);
+            socketDeletes += 1;
+          }
+        }
+      });
+    } catch (cause) {
+      console.error(
+        JSON.stringify({
+          event: "auth_prune_failed",
+          operation: "auth.maintain",
+          error: cause instanceof Error ? cause.message : String(cause),
+        }),
+      );
+    }
+
+    this.ctx.waitUntil(
+      this.pruneLegacy(now, Option.isSome(stamp) ? stamp.value.legacy : undefined),
+    );
+  }
+
+  private async pruneLegacy(now: number, cursor: AuthLegacyCursor | undefined) {
+    try {
+      const expiry = AbortSignal.timeout(LEGACY_PRUNE_TIMEOUT_MS);
+
+      const expired = new Promise<never>((_, reject) =>
+        expiry.addEventListener("abort", () =>
+          reject(new Error("The owner object did not answer in time")),
+        ),
+      );
+
+      const pruned = await Promise.race([
+        this.env.AGENT.getByName("owner").authPruneLegacy(cursor),
+        expired,
+      ]);
+
+      await this.ctx.storage.put(PRUNED_KEY, {
+        at: now,
+        legacy: pruned.next ?? undefined,
+      } satisfies Pruned);
+    } catch (cause) {
+      console.error(
+        JSON.stringify({
+          event: "auth_legacy_prune_failed",
+          operation: "auth.authPruneLegacy",
+          error: cause instanceof Error ? cause.message : String(cause),
+        }),
+      );
+    }
   }
 
   private async ownerCopy(): Promise<Owner | null> {
@@ -198,7 +483,9 @@ export class Auth extends DurableObject<Env> {
   }
 
   async register(now: number, value: typeof Registration.Type) {
-    const at = instant(now);
+    instant(now);
+
+    const at = Date.now();
     const input = Schema.decodeUnknownOption(Registration)(value);
 
     if (Option.isNone(input)) throw new Error(`Invalid sign-in (${failedFields(value)})`);
@@ -217,56 +504,110 @@ export class Auth extends DurableObject<Env> {
       ownerId: input.value.ownerId,
       expires: at + RENEWAL_TTL_MS,
       createdAt: at,
+      label: cleanLabel(input.value.label),
+      country: cleanCountry(input.value.country),
+      lastUsedAt: at,
     };
 
-    await this.ctx.storage.put(`${RENEWAL_PREFIX}${hash}`, renewal);
-    await this.ctx.storage.delete(`${REVOKED_PREFIX}${hash}`);
+    const recorded = await this.ctx.storage.transaction(async (tx) => {
+      if (await this.tokenRevoked(tx, hash, Date.now())) return false;
 
-    return this.issue(at, renewal, input.value.login);
+      await tx.put(`${RENEWAL_PREFIX}${hash}`, renewal);
+
+      return true;
+    });
+
+    if (!recorded) return { state: "refused" as const };
+
+    const issued = await this.finishRenewal(hash, renewal, input.value.login);
+
+    return issued.state === "none" ? { state: "refused" as const } : issued;
   }
 
   async renew(now: number, value: string): Promise<Renewed> {
-    const at = instant(now);
+    instant(now);
+
     const token = Schema.decodeUnknownOption(Token)(value);
 
     if (Option.isNone(token)) return { state: "none" };
 
     const hash = await tokenHash(token.value);
+    const key = `${RENEWAL_PREFIX}${hash}`;
 
-    const tombstone = await this.ctx.storage.get(`${REVOKED_PREFIX}${hash}`);
+    const stored = await this.ctx.storage.transaction(async (tx) => {
+      const at = Date.now();
+      const tombstone = await tx.get(`${REVOKED_PREFIX}${hash}`);
 
-    if (tombstone !== undefined) {
-      const revoked = Schema.decodeUnknownOption(Tombstone)(tombstone);
+      if (tombstone !== undefined) {
+        const revoked = Schema.decodeUnknownOption(Tombstone)(tombstone);
 
-      if (Option.isSome(revoked) && revoked.value.expires <= at)
-        await this.ctx.storage.delete(`${REVOKED_PREFIX}${hash}`);
-      else return { state: "none" };
-    }
+        if (Option.isNone(revoked) || revoked.value.expires > at) return null;
 
-    const stored = Schema.decodeUnknownOption(Renewal)(
-      await this.ctx.storage.get(`${RENEWAL_PREFIX}${hash}`),
-    );
-
-    if (Option.isSome(stored)) {
-      if (stored.value.expires <= at) {
-        await this.ctx.storage.delete(`${RENEWAL_PREFIX}${hash}`);
-
-        return { state: "none" };
+        await tx.delete(`${REVOKED_PREFIX}${hash}`);
       }
 
-      const owner = await this.ownerCopy();
+      const current = Schema.decodeUnknownOption(Renewal)(await tx.get(key));
 
-      if (!owner) throw new Error("The owner object has no owner record");
+      if (Option.isNone(current)) return undefined;
 
-      if (owner.id !== stored.value.ownerId) return { state: "none" };
+      if (current.value.expires > at) return current.value;
 
-      return this.issue(at, stored.value, owner.login);
-    }
+      await tx.delete(key);
 
-    return this.adopt(at, token.value, hash);
+      return null;
+    });
+
+    if (stored === null) return { state: "none" };
+
+    if (stored === undefined) return this.adopt(token.value, hash);
+
+    const owner = await this.ownerCopy();
+
+    if (!owner) throw new Error("The owner object has no owner record");
+
+    if (owner.id !== stored.ownerId) return { state: "none" };
+
+    return this.finishRenewal(hash, stored, owner.login);
   }
 
-  private async adopt(now: number, token: string, hash: string): Promise<Renewed> {
+  private async finishRenewal(hash: string, stored: Renewal, login: string) {
+    const key = `${RENEWAL_PREFIX}${hash}`;
+    const issued = await this.issue(Date.now(), stored, login);
+
+    const live = await this.ctx.storage.transaction(async (tx) => {
+      const at = Date.now();
+      const current = Schema.decodeUnknownOption(Renewal)(await tx.get(key));
+
+      if (
+        Option.isNone(current) ||
+        current.value.signInId !== stored.signInId ||
+        current.value.expires <= at ||
+        (await this.tokenRevoked(tx, hash, at))
+      )
+        return false;
+
+      if (at - (current.value.lastUsedAt ?? 0) >= LAST_USED_INTERVAL_MS)
+        await tx.put(key, { ...current.value, lastUsedAt: at } satisfies Renewal);
+
+      return true;
+    });
+
+    return live ? issued : { state: "none" as const };
+  }
+
+  private async tokenRevoked(storage: AuthStorage, hash: string, at: number) {
+    const raw = await storage.get(`${REVOKED_PREFIX}${hash}`);
+
+    if (raw === undefined) return false;
+
+    const revoked = Schema.decodeUnknownOption(Tombstone)(raw);
+
+    return Option.isNone(revoked) || revoked.value.expires > at;
+  }
+
+  private async adopt(token: string, hash: string): Promise<Renewed> {
+    if ((await this.ctx.storage.get(REVOKED_ALL_KEY)) !== undefined) return { state: "none" };
+
     const raw = await this.env.AGENT.getByName("owner").authSession(token);
 
     if (raw === null) return { state: "none" };
@@ -281,7 +622,7 @@ export class Auth extends DurableObject<Env> {
 
     if (Option.isNone(legacy)) return { state: "unavailable" };
 
-    if (legacy.value.expires <= now) return { state: "none" };
+    if (legacy.value.expires <= Date.now()) return { state: "none" };
 
     const remembered = await this.rememberOwner({
       id: legacy.value.ownerId,
@@ -290,33 +631,520 @@ export class Auth extends DurableObject<Env> {
 
     if (remembered.state !== "ok") return remembered;
 
-    const renewal: Renewal = {
-      signInId: base64url(crypto.getRandomValues(new Uint8Array(16))),
-      ownerId: legacy.value.ownerId,
-      expires: legacy.value.expires,
-      createdAt: now,
-    };
+    const record = await this.ctx.storage.transaction(async (tx) => {
+      const at = Date.now();
 
-    await this.ctx.storage.put(`${RENEWAL_PREFIX}${hash}`, renewal);
+      if (
+        legacy.value.expires <= at ||
+        (await tx.get(REVOKED_ALL_KEY)) !== undefined ||
+        (await this.tokenRevoked(tx, hash, at))
+      )
+        return undefined;
 
-    return this.issue(now, renewal, legacy.value.login);
+      const key = `${RENEWAL_PREFIX}${hash}`;
+      const existing = Schema.decodeUnknownOption(Renewal)(await tx.get(key));
+
+      if (Option.isSome(existing))
+        return existing.value.ownerId === legacy.value.ownerId && existing.value.expires > at
+          ? existing.value
+          : undefined;
+
+      const renewal: Renewal = {
+        signInId: base64url(crypto.getRandomValues(new Uint8Array(16))),
+        ownerId: legacy.value.ownerId,
+        expires: legacy.value.expires,
+        createdAt: at,
+        lastUsedAt: at,
+        adopted: true,
+      };
+
+      await tx.put(key, renewal);
+
+      return renewal;
+    });
+
+    return record ? this.finishRenewal(hash, record, legacy.value.login) : { state: "none" };
   }
 
   async signOut(now: number, value: string) {
-    const at = instant(now);
+    instant(now);
+
     const token = Schema.decodeUnknownOption(Token)(value);
 
     if (Option.isSome(token)) {
       const hash = await tokenHash(token.value);
 
-      await this.ctx.storage.put(`${REVOKED_PREFIX}${hash}`, {
-        at,
-        expires: at + RENEWAL_TTL_MS,
-      } satisfies Tombstone);
-      await this.ctx.storage.delete(`${RENEWAL_PREFIX}${hash}`);
+      const sid = await this.ctx.storage.transaction(async (tx) => {
+        const at = Date.now();
+
+        const stored = Schema.decodeUnknownOption(Renewal)(
+          await tx.get(`${RENEWAL_PREFIX}${hash}`),
+        );
+
+        await tx.put(`${REVOKED_PREFIX}${hash}`, {
+          at,
+          expires: at + RENEWAL_TTL_MS,
+        } satisfies Tombstone);
+        await tx.delete(`${RENEWAL_PREFIX}${hash}`);
+
+        if (Option.isNone(stored)) return undefined;
+
+        const sid = stored.value.signInId;
+
+        if (await this.revokeSockets(tx, sid, at)) await this.armSocketCloses(tx);
+
+        return sid;
+      });
+
+      if (sid !== undefined) await this.closeImmediately([sid]);
+
       await this.env.AGENT.getByName("owner").authSignOut(token.value);
     }
 
     return { signedIn: false };
+  }
+
+  async listDevices(now: number, currentSid: string): Promise<AuthDeviceList> {
+    instant(now);
+
+    const at = Date.now();
+    const devices: AuthDevice[] = [];
+
+    for (const [, raw] of await this.ctx.storage.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
+      const decoded = Schema.decodeUnknownOption(Renewal)(raw);
+
+      if (Option.isNone(decoded) || decoded.value.expires <= at) continue;
+
+      const record = decoded.value;
+
+      devices.push({
+        id: record.signInId,
+        label: cleanLabel(record.label) ?? "",
+        country: cleanCountry(record.country) ?? null,
+        createdAt: record.createdAt,
+        lastUsedAt: record.lastUsedAt ?? record.createdAt,
+        adopted: record.adopted === true,
+        current: record.signInId === currentSid,
+      });
+    }
+
+    devices.sort((left, right) =>
+      right.createdAt === left.createdAt
+        ? left.id < right.id
+          ? -1
+          : 1
+        : right.createdAt - left.createdAt,
+    );
+
+    return { devices };
+  }
+
+  async revokeSid(now: number, sid: string) {
+    instant(now);
+
+    const at = Date.now();
+
+    if (!SID.test(sid)) return { state: "unknown" as const };
+
+    const revoked = await this.ctx.storage.transaction(async (tx) => {
+      const records = await tx.list<Renewal>({ prefix: RENEWAL_PREFIX });
+
+      const own = [...records].filter(([, record]) =>
+        Schema.decodeUnknownOption(Renewal)(record).pipe(
+          Option.map((decoded) => decoded.signInId === sid),
+          Option.getOrElse(() => false),
+        ),
+      );
+
+      if (own.length === 0) return false;
+
+      for (const [key] of own) {
+        await tx.put(`${REVOKED_PREFIX}${key.slice(RENEWAL_PREFIX.length)}`, {
+          at,
+          expires: at + RENEWAL_TTL_MS,
+        } satisfies Tombstone);
+        await tx.delete(key);
+      }
+
+      if (await this.revokeSockets(tx, sid, at)) await this.armSocketCloses(tx);
+
+      return true;
+    });
+
+    if (!revoked) return { state: "unknown" as const };
+
+    await this.closeImmediately([sid]);
+
+    return { state: "ok" as const };
+  }
+
+  async revokeAll(now: number) {
+    instant(now);
+
+    const at = Date.now();
+
+    const sids = await this.ctx.storage.transaction(async (tx) => {
+      const revoked: string[] = [];
+
+      await tx.put(REVOKED_ALL_KEY, { at });
+
+      for (const [key, raw] of await tx.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
+        const decoded = Schema.decodeUnknownOption(Renewal)(raw);
+
+        await tx.put(`${REVOKED_PREFIX}${key.slice(RENEWAL_PREFIX.length)}`, {
+          at,
+          expires: at + RENEWAL_TTL_MS,
+        } satisfies Tombstone);
+        await tx.delete(key);
+
+        if (Option.isSome(decoded)) revoked.push(decoded.value.signInId);
+      }
+
+      for (const [key] of await tx.list({ prefix: SOCKETS_PREFIX }))
+        revoked.push(key.slice(SOCKETS_PREFIX.length));
+
+      const sids = [...new Set(revoked)].filter((sid) => SID.test(sid));
+      let owed = false;
+
+      for (const sid of sids) if (await this.revokeSockets(tx, sid, at)) owed = true;
+
+      if (owed) await this.armSocketCloses(tx);
+
+      return sids;
+    });
+
+    await this.closeImmediately(sids);
+
+    return { state: "ok" as const, revoked: sids.length };
+  }
+
+  async socketHost(now: number, sid: string, host: string, purpose: SocketHostPurpose = "upgrade") {
+    instant(now);
+
+    if (!SID.test(sid)) return { state: "refused" as const };
+
+    if (!SOCKET_HOST.test(host))
+      throw new Error("The socket host is not an object this build addresses");
+
+    const check = (storage: AuthStorage) =>
+      this.checkSocketRegistration(storage, sid, host, purpose);
+
+    return purpose === "upgrade" ? this.ctx.storage.transaction(check) : check(this.ctx.storage);
+  }
+
+  private async checkSocketRegistration(
+    storage: AuthStorage,
+    sid: string,
+    host: string,
+    purpose: SocketHostPurpose,
+  ) {
+    const at = Date.now();
+
+    const revoked = Schema.decodeUnknownOption(RevokedSid)(
+      await storage.get(`${REVOKED_SID_PREFIX}${sid}`),
+    );
+
+    if (Option.isSome(revoked) && revoked.value.until > at) return { state: "refused" as const };
+
+    const key = `${SOCKETS_PREFIX}${sid}`;
+    const existing = Schema.decodeUnknownOption(Sockets)(await storage.get(key));
+
+    if (purpose === "recheck" && Option.isSome(existing) && existing.value.record !== undefined) {
+      if (!(await this.liveRecord(storage, existing.value.record, sid, at)))
+        return { state: "refused" as const };
+
+      return { state: "ok" as const };
+    }
+
+    const found = await this.signInRecord(storage, sid, at);
+
+    if (found === undefined) return { state: "refused" as const };
+
+    if (purpose === "recheck") return { state: "ok" as const };
+
+    if (Option.isSome(existing) && existing.value.hosts.includes(host)) {
+      const position = existing.value.hosts.indexOf(host);
+      const newest = position === existing.value.hosts.length - 1;
+
+      if (newest) return { state: "ok" as const };
+
+      const hosts = [
+        ...existing.value.hosts.slice(0, position),
+        ...existing.value.hosts.slice(position + 1),
+        host,
+      ];
+
+      await storage.put(key, {
+        ...existing.value,
+        hosts,
+        record: found.key,
+      } satisfies Sockets);
+
+      return { state: "ok" as const };
+    }
+
+    const registered = Option.isSome(existing) ? [...existing.value.hosts, host] : [host];
+    const owed = new Set(Option.isSome(existing) ? (existing.value.pending ?? []) : []);
+
+    while (registered.length > SOCKET_HOSTS_MAX) {
+      const oldest = registered.findIndex((name) => name !== host && !owed.has(name));
+
+      if (oldest === -1) break;
+
+      registered.splice(oldest, 1);
+    }
+
+    await storage.put(key, {
+      hosts: registered,
+      until: at + RENEWAL_TTL_MS,
+      record: found.key,
+      attempts: Option.isSome(existing) ? existing.value.attempts : undefined,
+      deferred: Option.isSome(existing) ? existing.value.deferred : undefined,
+      pending: Option.isSome(existing) ? existing.value.pending : undefined,
+      nextAt: Option.isSome(existing) ? existing.value.nextAt : undefined,
+    } satisfies Sockets);
+
+    return { state: "ok" as const };
+  }
+
+  private async signInRecord(storage: AuthStorage, sid: string, now: number) {
+    for (const [key, raw] of await storage.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
+      const record = Schema.decodeUnknownOption(Renewal)(raw);
+
+      if (Option.isNone(record) || record.value.signInId !== sid || record.value.expires <= now)
+        continue;
+
+      if (await this.tokenRevoked(storage, key.slice(RENEWAL_PREFIX.length), now)) continue;
+
+      return { key, record: record.value };
+    }
+
+    return undefined;
+  }
+
+  private async liveRecord(storage: AuthStorage, key: string, sid: string, now: number) {
+    const record = Schema.decodeUnknownOption(Renewal)(await storage.get(key));
+
+    if (Option.isNone(record) || record.value.signInId !== sid || record.value.expires <= now)
+      return false;
+
+    return !(await this.tokenRevoked(storage, key.slice(RENEWAL_PREFIX.length), now));
+  }
+
+  private async revokeSockets(tx: DurableObjectTransaction, sid: string, at: number) {
+    await tx.put(`${REVOKED_SID_PREFIX}${sid}`, {
+      until: at + REVOKED_SID_TTL_MS,
+    } satisfies RevokedSid);
+
+    const key = `${SOCKETS_PREFIX}${sid}`;
+    const entry = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+    if (Option.isNone(entry) || entry.value.until <= at || entry.value.hosts.length === 0)
+      return false;
+
+    const pending = [...new Set([...(entry.value.pending ?? []), ...entry.value.hosts])];
+
+    if (pending.length !== (entry.value.pending?.length ?? 0))
+      await tx.put(key, {
+        ...entry.value,
+        pending,
+        attempts: entry.value.attempts ?? 1,
+        deferred: undefined,
+        nextAt: Math.min(entry.value.nextAt ?? Infinity, at + retryDelay(1)),
+      } satisfies Sockets);
+
+    return true;
+  }
+
+  private async trySocketClose(host: string, sid: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const call = socketCloser(this.env)(host, sid).then(
+        () => true,
+        () => false,
+      );
+
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), SOCKET_CLOSE_TIMEOUT_MS);
+      });
+
+      return await Promise.race([call, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async confirmSocketClose(key: string, host: string) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const decoded = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+      if (Option.isNone(decoded)) return;
+
+      const entry = decoded.value;
+      const pending = entry.pending ?? [];
+      const index = pending.indexOf(host);
+
+      if (index === -1) return;
+
+      const hosts = entry.hosts.filter((name) => name !== host);
+
+      if (hosts.length === 0 && pending.length === 1) {
+        await tx.delete(key);
+
+        return;
+      }
+
+      await tx.put(key, {
+        ...entry,
+        hosts,
+        pending: pending.filter((name) => name !== host),
+        deferred:
+          entry.deferred !== undefined && index < entry.deferred
+            ? entry.deferred - 1
+            : entry.deferred,
+      } satisfies Sockets);
+    });
+  }
+
+  private async closeImmediately(sids: readonly string[]) {
+    if (sids.length === 0) return;
+
+    if (this.env.DOLLY_TEST === "1") beforeSocketClose?.();
+
+    for (const sid of sids) {
+      const key = `${SOCKETS_PREFIX}${sid}`;
+      const entry = Schema.decodeUnknownOption(Sockets)(await this.ctx.storage.get(key));
+
+      if (Option.isNone(entry) || entry.value.until <= Date.now()) continue;
+
+      let failed = 0;
+
+      for (const host of entry.value.pending ?? []) {
+        if (await this.trySocketClose(host, sid)) await this.confirmSocketClose(key, host);
+        else failed += 1;
+      }
+
+      if (failed > 0)
+        console.error(
+          JSON.stringify({
+            event: "auth_socket_close_failed",
+            operation: "auth.closeSocketsFor",
+            hosts: failed,
+          }),
+        );
+    }
+  }
+
+  private async armSocketCloses(tx: DurableObjectTransaction) {
+    const now = Date.now();
+    let earliest: number | undefined;
+
+    for (const raw of (await tx.list({ prefix: SOCKETS_PREFIX })).values()) {
+      const decoded = Schema.decodeUnknownOption(Sockets)(raw);
+
+      if (Option.isNone(decoded) || !decoded.value.pending?.length) continue;
+
+      const due = Math.max(now, Math.min(decoded.value.nextAt ?? now, decoded.value.until));
+
+      earliest = earliest === undefined ? due : Math.min(earliest, due);
+    }
+
+    if (earliest === undefined) return;
+
+    const armed = await tx.getAlarm();
+
+    if (armed === null || earliest < armed) await tx.setAlarm(earliest);
+  }
+
+  private socketRetry: Promise<void> | undefined;
+
+  async retrySocketCloses(now: number) {
+    instant(now);
+
+    this.socketRetry ??= this.retryDueSocketCloses().finally(() => {
+      this.socketRetry = undefined;
+    });
+    await this.socketRetry;
+    await this.ctx.storage.transaction((tx) => this.armSocketCloses(tx));
+
+    return { ok: true };
+  }
+
+  private async retryDueSocketCloses() {
+    const at = Date.now();
+    const due: [string, Sockets, number][] = [];
+    const attempted: { key: string; entry: Sockets; unreached: string[] }[] = [];
+    let calls = 0;
+
+    for (const [key, raw] of await this.ctx.storage.list({ prefix: SOCKETS_PREFIX })) {
+      const decoded = Schema.decodeUnknownOption(Sockets)(raw);
+
+      if (Option.isNone(decoded) || !decoded.value.pending?.length) continue;
+
+      const entry = decoded.value;
+      const nextAt = Math.min(entry.until, entry.nextAt ?? 0);
+
+      if (nextAt <= at) due.push([key, entry, nextAt]);
+    }
+
+    due.sort((left, right) => left[2] - right[2]);
+
+    for (const [key, entry] of due.slice(0, SOCKET_RETRY_SIDS)) {
+      if (calls >= SOCKET_RETRY_CALLS) break;
+
+      if (entry.until <= Date.now()) {
+        await this.ctx.storage.transaction(async (tx) => {
+          const current = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+          if (Option.isSome(current) && current.value.until <= Date.now()) await tx.delete(key);
+        });
+
+        continue;
+      }
+
+      const pending = entry.pending ?? [];
+      const unattempted = pending.slice(0, entry.deferred ?? pending.length);
+      const batch = unattempted.splice(0, SOCKET_RETRY_CALLS - calls);
+
+      for (const host of batch) {
+        calls += 1;
+
+        if (await this.trySocketClose(host, key.slice(SOCKETS_PREFIX.length)))
+          await this.confirmSocketClose(key, host);
+      }
+
+      attempted.push({ key, entry, unreached: unattempted });
+    }
+
+    await this.ctx.storage.transaction(async (tx) => {
+      const completedAt = Date.now();
+
+      for (const { key, entry, unreached } of attempted) {
+        const current = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+        if (Option.isNone(current) || !current.value.pending?.length) continue;
+
+        const pending = new Set(current.value.pending);
+        const deferredHosts = unreached.filter((host) => pending.delete(host));
+        const deferred = deferredHosts.length || undefined;
+        const attempts = (entry.attempts ?? 0) + (deferred === undefined ? 1 : 0);
+
+        await tx.put(key, {
+          ...current.value,
+          pending: [...deferredHosts, ...pending],
+          attempts,
+          deferred,
+          nextAt:
+            deferred === undefined ? completedAt + retryDelay(attempts) : (entry.nextAt ?? at),
+        } satisfies Sockets);
+      }
+
+      await this.armSocketCloses(tx);
+    });
+  }
+
+  async alarm() {
+    await this.retrySocketCloses(Date.now());
   }
 }

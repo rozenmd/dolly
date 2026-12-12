@@ -8,6 +8,7 @@ import {
 import type { SavedSession } from "./session-contracts";
 import { exceptionDetails } from "./diagnostics";
 import { liveStepKey, sessionActivity } from "./session-activity";
+import { SignInGuard, signInFields, socketTags } from "./socket-sign-in";
 
 const TAG = "sessions";
 
@@ -67,6 +68,7 @@ export class SessionsFeed {
 
   constructor(
     private readonly ctx: DurableObjectState,
+    private readonly signIns: SignInGuard,
     private readonly harness: () => Harness,
 
     private readonly changed: (
@@ -81,9 +83,10 @@ export class SessionsFeed {
     private readonly runningChanged: (ids: readonly string[]) => void,
   ) {}
 
-  accept() {
+  accept(sid?: string, devSeed = false) {
     const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server, [TAG]);
+    this.ctx.acceptWebSocket(server, socketTags(TAG, sid));
+    server.serializeAttachment(signInFields({}, sid, devSeed));
     this.resume();
 
     return new Response(null, { status: 101, webSocket: client });
@@ -205,11 +208,7 @@ export class SessionsFeed {
         (batch.rows.size ? { activities: activity } : { sessions: activity })),
     });
 
-    for (const socket of this.ctx.getWebSockets(TAG)) {
-      try {
-        socket.send(body);
-      } catch {}
-    }
+    this.signIns.send(this.ctx.getWebSockets(TAG), body, { frame: true });
   }
 
   listening() {

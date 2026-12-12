@@ -78,43 +78,80 @@ async function verifyingKeys(storage: DurableObjectStorage, policy: SigningKeyPo
   return keys;
 }
 
+type CachedList<T> = { readonly value: T; readonly loadedAt: number };
+
 export type KeyListCache<T, C> = {
-  read(context: C, now: number, refresh?: boolean): Promise<T | undefined>;
+  read(context: C, now: number, refresh?: boolean): Promise<CachedList<T> | undefined>;
+  isUsable(list: CachedList<T>, now: number): boolean;
 
   reset(): void;
 };
 
 export function keyListCache<T, C>(
   load: (context: C, now: number) => Promise<T | undefined>,
-  floorMs: number,
+  maxAgeMs: number,
 ): KeyListCache<T, C> {
-  let cached: T | undefined;
-  let loading: Promise<T | undefined> | undefined;
-  let attemptedAt = 0;
+  let cached: CachedList<T> | undefined;
+  let observedAt = Number.NEGATIVE_INFINITY;
+  let generation = 0;
+  let attemptedAt = Number.NEGATIVE_INFINITY;
+  let loading: Promise<void> | undefined;
+
+  function usable(now: number) {
+    if (now < observedAt) {
+      cached = undefined;
+      generation += 1;
+      attemptedAt = Math.min(attemptedAt, now);
+    }
+
+    observedAt = now;
+
+    if (cached && now - cached.loadedAt >= maxAgeMs) cached = undefined;
+
+    return cached;
+  }
 
   return {
     async read(context, now, refresh = false) {
-      if (cached !== undefined && !refresh) return cached;
+      const current = usable(now);
+
+      if (current && !refresh && now - current.loadedAt < maxAgeMs) return current;
 
       if (loading === undefined) {
-        if (now - attemptedAt < floorMs) return cached;
+        if (now - attemptedAt < maxAgeMs) return current;
 
         attemptedAt = now;
-        loading = load(context, now).finally(() => {
-          loading = undefined;
-        });
+        const startedIn = generation;
+
+        const pending = load(context, now)
+          .then((loaded) => {
+            const at = Date.now();
+
+            usable(at);
+
+            if (loaded !== undefined && generation === startedIn && at - now < maxAgeMs)
+              cached = { value: loaded, loadedAt: now };
+          })
+          .finally(() => {
+            if (loading === pending) loading = undefined;
+          });
+
+        loading = pending;
       }
 
-      const loaded = await loading;
+      await loading;
 
-      if (loaded !== undefined) cached = loaded;
-
-      return loaded ?? cached;
+      return usable(Date.now());
+    },
+    isUsable(list, now) {
+      return usable(now) === list;
     },
     reset() {
       cached = undefined;
+      observedAt = Number.NEGATIVE_INFINITY;
+      generation += 1;
+      attemptedAt = Number.NEGATIVE_INFINITY;
       loading = undefined;
-      attemptedAt = 0;
     },
   };
 }

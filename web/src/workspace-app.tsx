@@ -48,6 +48,8 @@ import {
   SESSION_UNAVAILABLE,
   sessionsPage,
   RequestError,
+  authRevoked,
+  sessionRevoked,
   SavedSession,
   SessionRenameResult,
   SessionUpdateResult,
@@ -60,6 +62,8 @@ import {
   type DefaultModel,
 } from "./lib/api";
 import { ago } from "./lib/time";
+import { authNotice, onBuildChanged, onSignedOut } from "./lib/auth-state";
+import { AuthBanner } from "./components/auth-banner";
 import { sessionsAction, watchSession, type SessionsMessage } from "./lib/session-stream";
 import { extendTranscript, prependHistory } from "./lib/transcript-history";
 import { indexedMarks, type RailMark } from "./lib/turn-rail";
@@ -114,6 +118,9 @@ const WORKER_FIELDS = [
 export function WorkspaceApp() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [authError, setAuthError] = useState("");
+  const [buildChanged, setBuildChanged] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
+  const rechecking = useRef(false);
   const [setupError, setSetupError] = useState("");
   const [sessions, setSessions] = useState<readonly SavedSession[]>([]);
   const sessionListRef = useRef(sessions);
@@ -327,11 +334,50 @@ export function WorkspaceApp() {
     setAuthError("");
 
     try {
-      setAuth(await authState());
+      const state = await authState();
+
+      setAuth(state);
+
+      if (authRevoked(state)) setSignedOut(true);
     } catch (cause) {
+      if (cause instanceof Error && sessionRevoked(cause)) setSignedOut(true);
+
       setAuthError(cause instanceof Error ? cause.message : "Could not reach dolly.");
     }
   }
+
+  useEffect(() => onBuildChanged(() => setBuildChanged(true)), []);
+
+  useEffect(
+    () =>
+      onSignedOut(() => {
+        if (rechecking.current) return;
+
+        rechecking.current = true;
+
+        const done = () => {
+          rechecking.current = false;
+        };
+
+        authState().then(
+          (next) => {
+            done();
+            setAuth(next);
+
+            if (!next.user) setSignedOut(true);
+          },
+          (cause) => {
+            done();
+
+            if (cause instanceof Error && sessionRevoked(cause)) {
+              setAuth((held) => held && { ...held, user: null });
+              setSignedOut(true);
+            }
+          },
+        );
+      }),
+    [],
+  );
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -1594,6 +1640,7 @@ export function WorkspaceApp() {
 
   const unavailableFeedback = error === SESSION_UNAVAILABLE && !streamError && !sessionError;
   const alertFeedback = Boolean((error || streamError || sessionError) && !unavailableFeedback);
+  const banner = authNotice({ buildChanged, signedOut });
 
   if (!auth?.user)
     return (
@@ -1605,12 +1652,16 @@ export function WorkspaceApp() {
           {!auth ? (
             authError ? (
               <>
-                <h1>Can't reach dolly</h1>
-                <p role="alert" className="error-text">
-                  {authError}
-                </p>
+                <h1>{signedOut ? "Sign in to dolly" : "Can't reach dolly"}</h1>
+                {signedOut ? (
+                  <AuthBanner notice={banner} />
+                ) : (
+                  <p role="alert" className="error-text">
+                    {authError}
+                  </p>
+                )}
                 <button type="button" className="primary-button" onClick={() => void loadAuth()}>
-                  Try again
+                  {signedOut ? "Sign in again" : "Try again"}
                 </button>
               </>
             ) : (
@@ -1626,10 +1677,14 @@ export function WorkspaceApp() {
           ) : (
             <>
               <h1>Sign in to dolly</h1>
+              <AuthBanner notice={banner} />
               <GitHubSignIn
                 settingsUrl={auth.github.settingsUrl}
                 firstRun={!auth.ownerClaimed}
-                onSignedIn={(login) => setAuth({ ...auth, ownerClaimed: true, user: { login } })}
+                onSignedIn={(login) => {
+                  setAuth({ ...auth, ownerClaimed: true, user: { login } });
+                  void loadAuth();
+                }}
               />
             </>
           )}
@@ -1639,420 +1694,427 @@ export function WorkspaceApp() {
 
   return (
     <>
-      <div className="app-shell">
-        <a href="#main-content" className="skip-link">
-          Skip to conversation
-        </a>
-        <Sidebar
-          rows={sidebarRows}
-          selected={workspace}
-          session={selected}
-          connected={connected}
-          loading={waitingForList}
-          open={mobileOpen}
-          feed={feed}
-          issuesOpen={issuesArea}
-          issues={tracker.enabled ? { count: tracker.count } : undefined}
-          onSelect={openWorkspace}
-          onOpen={select}
-          onArchive={(id) => void toggleArchiveWorkspace(id)}
-          onArchiveSession={(id) => void toggleArchive(id)}
-          onPin={(id) => void togglePinWorkspace(id)}
-          onRename={renameWorkspace}
-          onNew={() => newSession()}
-          onNewOrchestrator={() => newSession(undefined, true)}
-          onSettings={() => {
-            setMobileOpen(false);
-            void navigate({ to: "/settings" });
-          }}
-          onClose={() => setMobileOpen(false)}
-          onFeed={() => setMobileOpen(false)}
-          onIssues={() => setMobileOpen(false)}
-          onScope={onScope}
-          archivedCount={archivedCount}
-        />
-        <main
-          id="main-content"
-          ref={summary.paneRef}
-          className={`main-panel ${summaryShown && summary.standing ? "summary-standing" : ""} ${peeking ? "thread-peeking" : ""}`}
-        >
-          <header className="workspace-header">
-            <div className="breadcrumb">
-              <IconButton
-                label="Open navigation"
-                aria-controls="workspace-navigation"
-                aria-expanded={mobileOpen}
-                className="mobile-only"
-                onClick={() => setMobileOpen(true)}
-              >
-                <Bars3Icon />
-              </IconButton>
-              {session && !feed && !issuesArea && session.repository && (
-                <>
-                  <RepoBadge repository={session.repository} />
-                  <span className="breadcrumb-repo">{session.repository}</span>
-                  <ChevronRightIcon className="breadcrumb-chevron" />
-                </>
-              )}
-              {session && !feed && !issuesArea && parent && (
-                <>
-                  <button
-                    type="button"
-                    className="breadcrumb-parent"
-                    title={`Spawned by ${shownTitle(parent) || "Untitled session"}`}
-                    onClick={() => select(parent.id)}
-                  >
-                    {shownTitle(parent) || "Untitled session"}
-                  </button>
-                  <ChevronRightIcon className="breadcrumb-chevron" />
-                </>
-              )}
-              {headerEditing && session && !feed && !issuesArea ? (
-                <TitleEditor
-                  key={session.id}
-                  className="header-title-editor"
-                  draft={headerEditing.draft}
-                  error={headerEditing.error}
-                  label="Session title"
-                  onSave={(title) => void headerRename.commit(title)}
-                  onCancel={headerRename.cancel}
-                />
-              ) : (
-                <h1>
-                  {issuesArea
-                    ? "Issues"
-                    : feed
-                      ? "Feed"
-                      : session
-                        ? shownTitle(session) || "Untitled session"
-                        : "dolly"}
-                </h1>
-              )}
-            </div>
-            <div className="header-actions">
-              {issuesArea ? (
-                tracker.enabled === true && (
-                  <IssueProjectPicker
-                    projects={tracker.projects}
-                    selected={issuesProject}
-                    onSelect={(code) =>
-                      void navigate({ to: "/issues", search: code ? { project: code } : {} })
-                    }
+      <div className="app-frame">
+        <AuthBanner notice={banner} />
+        <div className="app-shell">
+          <a href="#main-content" className="skip-link">
+            Skip to conversation
+          </a>
+          <Sidebar
+            rows={sidebarRows}
+            selected={workspace}
+            session={selected}
+            connected={connected}
+            loading={waitingForList}
+            open={mobileOpen}
+            feed={feed}
+            issuesOpen={issuesArea}
+            issues={tracker.enabled ? { count: tracker.count } : undefined}
+            onSelect={openWorkspace}
+            onOpen={select}
+            onArchive={(id) => void toggleArchiveWorkspace(id)}
+            onArchiveSession={(id) => void toggleArchive(id)}
+            onPin={(id) => void togglePinWorkspace(id)}
+            onRename={renameWorkspace}
+            onNew={() => newSession()}
+            onNewOrchestrator={() => newSession(undefined, true)}
+            onSettings={() => {
+              setMobileOpen(false);
+              void navigate({ to: "/settings" });
+            }}
+            onClose={() => setMobileOpen(false)}
+            onFeed={() => setMobileOpen(false)}
+            onIssues={() => setMobileOpen(false)}
+            onScope={onScope}
+            archivedCount={archivedCount}
+          />
+          <main
+            id="main-content"
+            ref={summary.paneRef}
+            className={`main-panel ${summaryShown && summary.standing ? "summary-standing" : ""} ${peeking ? "thread-peeking" : ""}`}
+          >
+            <header className="workspace-header">
+              <div className="breadcrumb">
+                <IconButton
+                  label="Open navigation"
+                  aria-controls="workspace-navigation"
+                  aria-expanded={mobileOpen}
+                  className="mobile-only"
+                  onClick={() => setMobileOpen(true)}
+                >
+                  <Bars3Icon />
+                </IconButton>
+                {session && !feed && !issuesArea && session.repository && (
+                  <>
+                    <RepoBadge repository={session.repository} />
+                    <span className="breadcrumb-repo">{session.repository}</span>
+                    <ChevronRightIcon className="breadcrumb-chevron" />
+                  </>
+                )}
+                {session && !feed && !issuesArea && parent && (
+                  <>
+                    <button
+                      type="button"
+                      className="breadcrumb-parent"
+                      title={`Spawned by ${shownTitle(parent) || "Untitled session"}`}
+                      onClick={() => select(parent.id)}
+                    >
+                      {shownTitle(parent) || "Untitled session"}
+                    </button>
+                    <ChevronRightIcon className="breadcrumb-chevron" />
+                  </>
+                )}
+                {headerEditing && session && !feed && !issuesArea ? (
+                  <TitleEditor
+                    key={session.id}
+                    className="header-title-editor"
+                    draft={headerEditing.draft}
+                    error={headerEditing.error}
+                    label="Session title"
+                    onSave={(title) => void headerRename.commit(title)}
+                    onCancel={headerRename.cancel}
                   />
-                )
-              ) : (
-                <>
-                  {}
-                  {session && !feed && !session.chief && !headerEditing && (
-                    <IconButton
-                      ref={headerRenameButton}
-                      label="Rename session"
-                      onClick={() => {
-                        renaming.current = session.id;
-                        headerRename.start(shownTitle(session));
-                      }}
-                    >
-                      <PencilSquareIcon />
-                    </IconButton>
-                  )}
-                  {session && !feed && session.parentId && !parent?.chief && (
-                    <IconButton
-                      label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
-                      aria-pressed={Boolean(session.kept)}
-                      className={session.kept ? "pressed" : ""}
-                      onClick={() => void toggleKept(session.id)}
-                    >
-                      <InboxArrowDownIcon />
-                    </IconButton>
-                  )}
-                  {session &&
-                    !feed &&
-                    workspaceRow &&
-                    !workspaceRow.archived &&
-                    !workspaceRow.chief &&
-                    !workspaceRow.orchestrator && (
+                ) : (
+                  <h1>
+                    {issuesArea
+                      ? "Issues"
+                      : feed
+                        ? "Feed"
+                        : session
+                          ? shownTitle(session) || "Untitled session"
+                          : "dolly"}
+                  </h1>
+                )}
+              </div>
+              <div className="header-actions">
+                {issuesArea ? (
+                  tracker.enabled === true && (
+                    <IssueProjectPicker
+                      projects={tracker.projects}
+                      selected={issuesProject}
+                      onSelect={(code) =>
+                        void navigate({ to: "/issues", search: code ? { project: code } : {} })
+                      }
+                    />
+                  )
+                ) : (
+                  <>
+                    {}
+                    {session && !feed && !session.chief && !headerEditing && (
                       <IconButton
-                        label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
-                        aria-pressed={Boolean(workspaceRow.pinnedAt)}
-                        className={workspaceRow.pinnedAt ? "pressed" : ""}
-                        onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                        ref={headerRenameButton}
+                        label="Rename session"
+                        onClick={() => {
+                          renaming.current = session.id;
+                          headerRename.start(shownTitle(session));
+                        }}
                       >
-                        <PinIcon />
+                        <PencilSquareIcon />
                       </IconButton>
                     )}
-                  {session && !feed && !session.chief && (
-                    <IconButton
-                      label={session.archived ? "Restore session" : "Archive session"}
-                      onClick={() => toggleArchive(session.id)}
-                    >
-                      {session.archived ? <ArrowUturnLeftIcon /> : <ArchiveBoxIcon />}
-                    </IconButton>
-                  )}
-                  <IconButton label="New session" onClick={() => newSession()}>
-                    <PlusIcon />
-                  </IconButton>
-                  {session && !feed && <SessionSummaryToggle summary={summary} />}
-                </>
-              )}
-            </div>
-          </header>
-          <div className="content-layout">
-            <div className="conversation-panel">
-              {session && !feed && !issuesArea && workspace && (
-                <nav className="workspace-tabs" aria-label="Workspace sessions">
-                  {tabs.map((tab) => {
-                    const active =
-                      tab.id === session.id ||
-                      (!tabs.some((item) => item.id === session.id) &&
-                        tab.id === rootSession(rows, session.id));
-
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        className={`workspace-tab ${active ? "active" : ""} ${tab.archived ? "archived" : ""}`}
-                        aria-current={active ? "page" : undefined}
-                        title={tab.archived ? `${tab.title} (archived)` : tab.title}
-                        onClick={() => select(tab.id)}
+                    {session && !feed && session.parentId && !parent?.chief && (
+                      <IconButton
+                        label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
+                        aria-pressed={Boolean(session.kept)}
+                        className={session.kept ? "pressed" : ""}
+                        onClick={() => void toggleKept(session.id)}
                       >
-                        {tab.running && (
-                          <span className="status-dot working pulse" aria-hidden="true" />
-                        )}
-                        <span>{tab.title}</span>
-                      </button>
-                    );
-                  })}
-                  <IconButton
-                    label="New session in this workspace"
-                    className="workspace-tab-new"
-                    onClick={() => newSession(workspace)}
+                        <InboxArrowDownIcon />
+                      </IconButton>
+                    )}
+                    {session &&
+                      !feed &&
+                      workspaceRow &&
+                      !workspaceRow.archived &&
+                      !workspaceRow.chief &&
+                      !workspaceRow.orchestrator && (
+                        <IconButton
+                          label={workspaceRow.pinnedAt ? "Unpin workspace" : "Pin workspace"}
+                          aria-pressed={Boolean(workspaceRow.pinnedAt)}
+                          className={workspaceRow.pinnedAt ? "pressed" : ""}
+                          onClick={() => void togglePinWorkspace(workspaceRow.id)}
+                        >
+                          <PinIcon />
+                        </IconButton>
+                      )}
+                    {session && !feed && !session.chief && (
+                      <IconButton
+                        label={session.archived ? "Restore session" : "Archive session"}
+                        onClick={() => toggleArchive(session.id)}
+                      >
+                        {session.archived ? <ArrowUturnLeftIcon /> : <ArchiveBoxIcon />}
+                      </IconButton>
+                    )}
+                    <IconButton label="New session" onClick={() => newSession()}>
+                      <PlusIcon />
+                    </IconButton>
+                    {session && !feed && <SessionSummaryToggle summary={summary} />}
+                  </>
+                )}
+              </div>
+            </header>
+            <div className="content-layout">
+              <div className="conversation-panel">
+                {session && !feed && !issuesArea && workspace && (
+                  <nav className="workspace-tabs" aria-label="Workspace sessions">
+                    {tabs.map((tab) => {
+                      const active =
+                        tab.id === session.id ||
+                        (!tabs.some((item) => item.id === session.id) &&
+                          tab.id === rootSession(rows, session.id));
+
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          className={`workspace-tab ${active ? "active" : ""} ${tab.archived ? "archived" : ""}`}
+                          aria-current={active ? "page" : undefined}
+                          title={tab.archived ? `${tab.title} (archived)` : tab.title}
+                          onClick={() => select(tab.id)}
+                        >
+                          {tab.running && (
+                            <span className="status-dot working pulse" aria-hidden="true" />
+                          )}
+                          <span>{tab.title}</span>
+                        </button>
+                      );
+                    })}
+                    <IconButton
+                      label="New session in this workspace"
+                      className="workspace-tab-new"
+                      onClick={() => newSession(workspace)}
+                    >
+                      <PlusIcon />
+                    </IconButton>
+                  </nav>
+                )}
+                {!issuesArea && feedback && (
+                  <p
+                    className={`feedback ${alertFeedback ? "error-text" : ""}`}
+                    role={alertFeedback ? "alert" : "status"}
                   >
-                    <PlusIcon />
-                  </IconButton>
-                </nav>
-              )}
-              {!issuesArea && feedback && (
-                <p
-                  className={`feedback ${alertFeedback ? "error-text" : ""}`}
-                  role={alertFeedback ? "alert" : "status"}
-                >
-                  {feedback}
-                </p>
-              )}
-              {issuesArea ? (
-                <IssuesView
-                  tracker={tracker}
-                  selected={issuesProject}
-                  activeKey={issueOpen ? issueKey : ""}
-                  refreshKey={issuesRefresh}
-                  owners={issueOwners}
-                  detail={
-                    issueOpen && tracker.enabled === true ? (
-                      parseEpicKey(issueKey) ? (
-                        <EpicDetail
-                          key={issueKey}
-                          epicKey={issueKey}
-                          live={tracker.live}
-                          onChanged={() => {
-                            setIssuesRefresh((held) => held + 1);
-                            tracker.reload();
-                          }}
-                          onClose={() =>
-                            void navigate({
-                              to: "/issues",
-                              search: issuesProject ? { project: issuesProject } : {},
-                            })
-                          }
-                        />
-                      ) : (
-                        <IssueDetail
-                          key={issueKey}
-                          issueKey={issueKey}
-                          projects={tracker.projects}
-                          live={tracker.live}
-                          onChanged={() => {
-                            setIssuesRefresh((held) => held + 1);
-                            tracker.reload();
-                          }}
-                          onClose={() =>
-                            void navigate({
-                              to: "/issues",
-                              search: issuesProject ? { project: issuesProject } : {},
-                            })
-                          }
-                        />
-                      )
-                    ) : undefined
-                  }
-                  onRetry={tracker.reload}
-                />
-              ) : feed ? (
-                <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
-              ) : session ? (
+                    {feedback}
+                  </p>
+                )}
+                {issuesArea ? (
+                  <IssuesView
+                    tracker={tracker}
+                    selected={issuesProject}
+                    activeKey={issueOpen ? issueKey : ""}
+                    refreshKey={issuesRefresh}
+                    owners={issueOwners}
+                    detail={
+                      issueOpen && tracker.enabled === true ? (
+                        parseEpicKey(issueKey) ? (
+                          <EpicDetail
+                            key={issueKey}
+                            epicKey={issueKey}
+                            live={tracker.live}
+                            onChanged={() => {
+                              setIssuesRefresh((held) => held + 1);
+                              tracker.reload();
+                            }}
+                            onClose={() =>
+                              void navigate({
+                                to: "/issues",
+                                search: issuesProject ? { project: issuesProject } : {},
+                              })
+                            }
+                          />
+                        ) : (
+                          <IssueDetail
+                            key={issueKey}
+                            issueKey={issueKey}
+                            projects={tracker.projects}
+                            live={tracker.live}
+                            onChanged={() => {
+                              setIssuesRefresh((held) => held + 1);
+                              tracker.reload();
+                            }}
+                            onClose={() =>
+                              void navigate({
+                                to: "/issues",
+                                search: issuesProject ? { project: issuesProject } : {},
+                              })
+                            }
+                          />
+                        )
+                      ) : undefined
+                    }
+                    onRetry={tracker.reload}
+                  />
+                ) : feed ? (
+                  <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
+                ) : session ? (
+                  <>
+                    <Conversation
+                      turns={turns}
+                      steering={steering}
+                      sending={sending}
+                      onInterrupt={(id) => void interruptSteer(id)}
+                      interrupting={pending}
+                      sessionId={session.id}
+                      loading={loading}
+                      older={{
+                        before: snapshot?.before,
+                        loading: olderThrough !== undefined,
+                        error: olderError,
+                        load: (until) => void loadOlder(until),
+                        index: railIndex?.session === session.id ? railIndex.marks : undefined,
+                      }}
+                      thread={(id) => rows.find((row) => row.id === id)}
+                      onOpenThread={openThread}
+                    />
+                    <Composer
+                      draftKey={selected}
+                      onSend={send}
+                      onStop={() => void stop()}
+                      pending={pending}
+                      running={running}
+                      queued={queued}
+                      onSteerQueued={(id) => void steerQueued(id)}
+                      onEditQueued={editQueued}
+                      onDeleteQueued={(id) => void deleteQueued(id)}
+                      onReorderQueue={reorderQueue}
+                      activity={snapshot?.entries.at(-1)?.id ?? 0}
+                      modelControl={sessionModelControl(session)}
+                    />
+                  </>
+                ) : showListRetry ? (
+                  <div className="empty-state">
+                    <p role="alert">Couldn't load your sessions. Retrying…</p>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => listWatcher.current?.now()}
+                    >
+                      Retry now
+                    </button>
+                  </div>
+                ) : !sessionsReady ? (
+                  !listFailure || listFailure.retrying ? (
+                    <p className="conversation-status" role="status">
+                      {routed ? "Loading conversation…" : "Loading sessions…"}
+                    </p>
+                  ) : null
+                ) : (
+                  <GetStarted
+                    modelConnected={chatgpt !== false || otherModel}
+                    installUrl={auth.github.connected ? auth.github.installUrl : ""}
+                    settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}
+                    onConnectModel={() => setModal("chatgpt")}
+                    onNewSession={() => newSession()}
+                    fallback={
+                      <div className="empty-state">
+                        <span className="brand-mark large" aria-hidden="true">
+                          D
+                        </span>
+                        <h2>
+                          {chatgpt === false && !otherModel
+                            ? "Connect a model"
+                            : "No workspace selected"}
+                        </h2>
+                        <button
+                          type="button"
+                          className="primary-button"
+                          onClick={() => newSession()}
+                        >
+                          {chatgpt === false && !otherModel ? "Connect a model" : "New session"}
+                        </button>
+                      </div>
+                    }
+                  />
+                )}
+              </div>
+            </div>
+            {session && summaryShown && (
+              <SessionSummaryCard
+                summary={summary}
+                session={session}
+                running={running}
+                failure={turns.at(-1)?.failure?.reason}
+                threads={sessionThreads(
+                  rows.filter((row) => !row.archived),
+                  session.id,
+                )}
+                onOpenThread={select}
+                peek={peeking}
+                onPeek={(id) => (id ? openThread(id) : setPeek(undefined))}
+                lookup={(id) => rows.find((row) => row.id === id)}
+              />
+            )}
+          </main>
+          {modal === "chatgpt" && (
+            <Modal title="Connect a model" onClose={() => setModal(null)}>
+              <h3>ChatGPT subscription</h3>
+              <ChatGPTLogin
+                onConnected={() => {
+                  setChatGPT(true);
+                  setModal(sessions.length ? null : "new");
+                }}
+                onCancel={() => {
+                  setChatGPT(false);
+                  setModal(null);
+                }}
+              />
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => setShowClaude(!showClaude)}
+              >
+                Use Claude instead
+              </button>
+              {showClaude && (
                 <>
-                  <Conversation
-                    turns={turns}
-                    steering={steering}
-                    sending={sending}
-                    onInterrupt={(id) => void interruptSteer(id)}
-                    interrupting={pending}
-                    sessionId={session.id}
-                    loading={loading}
-                    older={{
-                      before: snapshot?.before,
-                      loading: olderThrough !== undefined,
-                      error: olderError,
-                      load: (until) => void loadOlder(until),
-                      index: railIndex?.session === session.id ? railIndex.marks : undefined,
-                    }}
-                    thread={(id) => rows.find((row) => row.id === id)}
-                    onOpenThread={openThread}
-                  />
-                  <Composer
-                    draftKey={selected}
-                    onSend={send}
-                    onStop={() => void stop()}
-                    pending={pending}
-                    running={running}
-                    queued={queued}
-                    onSteerQueued={(id) => void steerQueued(id)}
-                    onEditQueued={editQueued}
-                    onDeleteQueued={(id) => void deleteQueued(id)}
-                    onReorderQueue={reorderQueue}
-                    activity={snapshot?.entries.at(-1)?.id ?? 0}
-                    modelControl={sessionModelControl(session)}
-                  />
-                </>
-              ) : showListRetry ? (
-                <div className="empty-state">
-                  <p role="alert">Couldn't load your sessions. Retrying…</p>
+                  <AnthropicConnection onConnection={setAnthropic} />
                   <button
                     type="button"
-                    className="secondary-button"
-                    onClick={() => listWatcher.current?.now()}
+                    className="primary-button"
+                    disabled={!anthropic}
+                    onClick={() => setModal("new")}
                   >
-                    Retry now
+                    Continue with Claude
                   </button>
-                </div>
-              ) : !sessionsReady ? (
-                !listFailure || listFailure.retrying ? (
-                  <p className="conversation-status" role="status">
-                    {routed ? "Loading conversation…" : "Loading sessions…"}
-                  </p>
-                ) : null
-              ) : (
-                <GetStarted
-                  modelConnected={chatgpt !== false || otherModel}
-                  installUrl={auth.github.connected ? auth.github.installUrl : ""}
-                  settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}
-                  onConnectModel={() => setModal("chatgpt")}
-                  onNewSession={() => newSession()}
-                  fallback={
-                    <div className="empty-state">
-                      <span className="brand-mark large" aria-hidden="true">
-                        D
-                      </span>
-                      <h2>
-                        {chatgpt === false && !otherModel
-                          ? "Connect a model"
-                          : "No workspace selected"}
-                      </h2>
-                      <button type="button" className="primary-button" onClick={() => newSession()}>
-                        {chatgpt === false && !otherModel ? "Connect a model" : "New session"}
-                      </button>
-                    </div>
-                  }
-                />
+                </>
               )}
-            </div>
-          </div>
-          {session && summaryShown && (
-            <SessionSummaryCard
-              summary={summary}
-              session={session}
-              running={running}
-              failure={turns.at(-1)?.failure?.reason}
-              threads={sessionThreads(
-                rows.filter((row) => !row.archived),
-                session.id,
-              )}
-              onOpenThread={select}
-              peek={peeking}
-              onPeek={(id) => (id ? openThread(id) : setPeek(undefined))}
-              lookup={(id) => rows.find((row) => row.id === id)}
-            />
+            </Modal>
           )}
-        </main>
-        {modal === "chatgpt" && (
-          <Modal title="Connect a model" onClose={() => setModal(null)}>
-            <h3>ChatGPT subscription</h3>
-            <ChatGPTLogin
-              onConnected={() => {
-                setChatGPT(true);
-                setModal(sessions.length ? null : "new");
-              }}
-              onCancel={() => {
-                setChatGPT(false);
+          {modal === "new" && (
+            <NewSessionComposer
+              initial={session ? sessionBody(session, snapshot) : {}}
+              orchestrator={newOrchestrator}
+              workspace={
+                joining
+                  ? {
+                      id: joining,
+                      title: sidebarRows.find((row) => row.id === joining)?.title ?? "",
+                    }
+                  : undefined
+              }
+              onClose={() => setModal(null)}
+              onImport={() => setModal("import")}
+              onSaved={(value) => save([value, ...sessions.filter((item) => item.id !== value.id)])}
+              onCreated={(value) => {
+                const next = [value, ...sessions.filter((item) => item.id !== value.id)];
+                save(next);
+                select(value.id, next);
                 setModal(null);
               }}
             />
-            <button
-              type="button"
-              className="ghost-button"
-              onClick={() => setShowClaude(!showClaude)}
-            >
-              Use Claude instead
-            </button>
-            {showClaude && (
-              <>
-                <AnthropicConnection onConnection={setAnthropic} />
-                <button
-                  type="button"
-                  className="primary-button"
-                  disabled={!anthropic}
-                  onClick={() => setModal("new")}
-                >
-                  Continue with Claude
-                </button>
-              </>
-            )}
-          </Modal>
-        )}
-        {modal === "new" && (
-          <NewSessionComposer
-            initial={session ? sessionBody(session, snapshot) : {}}
-            orchestrator={newOrchestrator}
-            workspace={
-              joining
-                ? {
-                    id: joining,
-                    title: sidebarRows.find((row) => row.id === joining)?.title ?? "",
-                  }
-                : undefined
-            }
-            onClose={() => setModal(null)}
-            onImport={() => setModal("import")}
-            onSaved={(value) => save([value, ...sessions.filter((item) => item.id !== value.id)])}
-            onCreated={(value) => {
-              const next = [value, ...sessions.filter((item) => item.id !== value.id)];
-              save(next);
-              select(value.id, next);
-              setModal(null);
-            }}
-          />
-        )}
-        {modal === "import" && (
-          <SessionModal
-            onClose={() => setModal(null)}
-            onNew={() => setModal("new")}
-            onCreated={(value) => {
-              const next = [value, ...sessions.filter((item) => item.id !== value.id)];
-              save(next);
-              select(value.id, next);
-              setModal(null);
-            }}
-          />
-        )}
+          )}
+          {modal === "import" && (
+            <SessionModal
+              onClose={() => setModal(null)}
+              onNew={() => setModal("new")}
+              onCreated={(value) => {
+                const next = [value, ...sessions.filter((item) => item.id !== value.id)];
+                save(next);
+                select(value.id, next);
+                setModal(null);
+              }}
+            />
+          )}
+        </div>
       </div>
       {!feed && !issuesArea && session && <SessionImagePreview />}
     </>

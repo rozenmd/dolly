@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowTopRightOnSquareIcon } from "@heroicons/react/16/solid";
 import * as Schema from "effect/Schema";
-import { githubSignIn, request, RequestError, type GitHubSignIn as SignInStatus } from "../lib/api";
+import {
+  authState,
+  githubSignIn,
+  request,
+  RequestError,
+  type GitHubSignIn as SignInStatus,
+} from "../lib/api";
+import { pollSignIn } from "../lib/auth-state";
 import { duration } from "../lib/time";
 import { DeviceCode, Input } from "./ui";
-
-const maxPollFailures = 5;
 
 export function ingressHook(value: string) {
   const base = value
@@ -136,24 +141,59 @@ export function GitHubSignIn({
   const [pending, setPending] = useState(false);
   const [paused, setPaused] = useState(false);
   const [deviceFlowOff, setDeviceFlowOff] = useState(false);
-  const failures = useRef(0);
+  const polling = useRef<{ stop(): void } | null>(null);
 
   const attempt = useRef(0);
   const signedIn = useRef(onSignedIn);
   signedIn.current = onSignedIn;
 
+  function stopPolling() {
+    polling.current?.stop();
+    polling.current = null;
+  }
+
+  useEffect(() => stopPolling, []);
+
   function apply(next: SignInStatus, id: number) {
     if (id !== attempt.current) return;
 
-    failures.current = 0;
     setStatus(next);
     setError("");
 
     if (next.state === "signed_in") signedIn.current(next.login);
+
+    if (next.state === "awaiting_code") follow(next, id);
+  }
+
+  function follow(awaiting: Extract<SignInStatus, { state: "awaiting_code" }>, id: number) {
+    stopPolling();
+    polling.current = pollSignIn({
+      pollAfterSeconds: awaiting.pollAfterSeconds,
+      check: () => githubSignIn(),
+      signedIn: async () => (await authState()).user?.login ?? null,
+      status: (cause) => (cause instanceof RequestError ? cause.status : undefined),
+      emit: (event) => {
+        if (id !== attempt.current) return;
+
+        if (event.type === "signed-in") {
+          setError("");
+          setStatus({ state: "signed_in", login: event.login });
+          signedIn.current(event.login);
+        } else if (event.type === "ended") {
+          setPaused(false);
+          setStatus(null);
+          setError(event.message);
+        } else {
+          setPaused(true);
+          setError(event.message);
+        }
+      },
+    });
   }
 
   async function start() {
     const id = ++attempt.current;
+    stopPolling();
     setPending(true);
     setError("");
     setPaused(false);
@@ -173,40 +213,13 @@ export function GitHubSignIn({
 
   function cancel() {
     attempt.current += 1;
+    stopPolling();
     setStatus(null);
     setError("");
     setPaused(false);
   }
 
   const awaiting = status?.state === "awaiting_code" ? status : null;
-
-  useEffect(() => {
-    if (!awaiting || paused) return;
-
-    const id = attempt.current;
-    const delay = Math.min(30, Math.max(1, awaiting.pollAfterSeconds)) * 1000;
-
-    const timer = setTimeout(() => {
-      githubSignIn().then(
-        (next) => apply(next, id),
-        (cause) => {
-          if (id !== attempt.current) return;
-
-          failures.current += 1;
-
-          if (cause instanceof RequestError && cause.status === 403) {
-            setStatus(null);
-            setError(cause.message);
-          } else if (failures.current >= maxPollFailures) {
-            setPaused(true);
-            setError(cause instanceof Error ? cause.message : "Could not check GitHub sign-in.");
-          } else setStatus({ ...awaiting });
-        },
-      );
-    }, delay);
-
-    return () => clearTimeout(timer);
-  }, [awaiting, paused]);
 
   if (awaiting)
     return (
@@ -236,7 +249,14 @@ export function GitHubSignIn({
         )}
         <div className="device-waiting">
           {paused ? (
-            <button type="button" className="secondary-button" onClick={() => setPaused(false)}>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                setPaused(false);
+                follow(awaiting, attempt.current);
+              }}
+            >
               Check again
             </button>
           ) : (

@@ -1146,6 +1146,7 @@ test("first run creates the GitHub App from dolly with the ingress URL filled in
 
 test("GitHub device sign-in claims dolly, then continues to ChatGPT", async ({ page }) => {
   let polls = 0;
+  let approved = false;
 
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -1154,7 +1155,9 @@ test("GitHub device sign-in claims dolly, then continues to ChatGPT", async ({ p
     if (path === "/api/sessions") return route.fulfill({ json: [] });
 
     if (path === "/api/auth")
-      return route.fulfill({ json: { github: app, ownerClaimed: false, user: null } });
+      return route.fulfill({
+        json: approved ? signedIn : { github: app, ownerClaimed: false, user: null },
+      });
 
     if (path === "/api/auth/github" && method === "POST")
       return route.fulfill({
@@ -1172,6 +1175,8 @@ test("GitHub device sign-in claims dolly, then continues to ChatGPT", async ({ p
 
       if (polls === 1)
         return route.fulfill({ status: 502, json: { error: "Request failed; check Worker logs" } });
+
+      approved = true;
 
       return route.fulfill({ json: { state: "signed_in", login: "octocat" } });
     }

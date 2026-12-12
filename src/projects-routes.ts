@@ -2,6 +2,10 @@ import { Hono, type Context } from "hono";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { DEV_SEED_HEADER, SIGNED_OUT_ELSEWHERE, SID, SID_HEADER } from "./auth-contract";
+import { resolveSignIn } from "./auth-request";
+import { checkSocketHost, socketHostName } from "./socket-sign-in";
+import { devSignedIn } from "./dev-seed";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
 import {
@@ -751,9 +755,27 @@ projectsRoutes.get("/api/projects/events", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
+  const resolved = await resolveSignIn(c.req.raw, c.env);
+  const signedIn = resolved.state === "signed-in" || resolved.state === "renewed";
+  const sid = signedIn && SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;
+
+  if (sid !== undefined) {
+    const answer = await checkSocketHost(c.env, sid, socketHostName("projects", DIRECTORY) ?? "");
+
+    if (answer === "refused") return c.json(SIGNED_OUT_ELSEWHERE, 401);
+
+    if (answer === "unavailable") return c.json({ error: "Sign-in check failed; retry" }, 503);
+  }
+
   try {
     return await c.env.PROJECTS.getByName(DIRECTORY).fetch(
-      new Request("https://projects/events", { headers: { Upgrade: "websocket" } }),
+      new Request("https://projects/events", {
+        headers: {
+          Upgrade: "websocket",
+          ...(sid !== undefined && { [SID_HEADER]: sid }),
+          ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
+        },
+      }),
     );
   } catch (cause) {
     console.error("projects_feed_failed", exceptionDetails(cause).message);

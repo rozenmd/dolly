@@ -1,8 +1,10 @@
 import { defineConfig, lazyPlugins } from "vite-plus";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { webPlugins } from "./web/vite.config.ts";
+import { buildId } from "./scripts/build-id.ts";
 
 export default defineConfig({
+  define: { __DOLLY_BUILD__: JSON.stringify(buildId()) },
   lint: {
     ignorePatterns: [
       ".agent/**",

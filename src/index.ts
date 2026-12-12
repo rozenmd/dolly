@@ -22,6 +22,16 @@ import {
   renewalCookieHeader,
 } from "./auth-cookie";
 import { resolveSignIn, sameOrigin } from "./auth-request";
+import { authRoutes, deviceLabel, requestCountry } from "./auth-routes";
+import { BUILD } from "./build";
+import {
+  BUILD_HEADER,
+  DEV_SEED_HEADER,
+  SIGNED_OUT_ELSEWHERE,
+  SID,
+  SID_HEADER,
+} from "./auth-contract";
+import { checkSocketHost, socketHostName, type UpgradeAnswer } from "./socket-sign-in";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import {
@@ -157,6 +167,8 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
+
+  if (BUILD !== undefined) c.header(BUILD_HEADER, BUILD);
   await next();
 });
 
@@ -210,6 +222,12 @@ app.use("/api/*", async (c, next) => {
 
   if (signedIn.state === "failed")
     return c.json({ error: "Request failed; check Worker logs" }, 502);
+
+  if (signedIn.state === "revoked") {
+    for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
+
+    return c.json(SIGNED_OUT_ELSEWHERE, 401);
+  }
 
   if (signedIn.state === "signed-out") return c.json({ error: "Sign in with GitHub" }, 401);
 
@@ -267,15 +285,29 @@ app.get("/api/auth", async (c) => {
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
 
-  const user =
-    signedIn.state === "signed-in" || signedIn.state === "renewed"
-      ? { login: signedIn.identity.login }
-      : null;
+  if (signedIn.state === "revoked") {
+    for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
+
+    return c.json({
+      ...state,
+      user: null,
+      build: BUILD ?? null,
+      sid: null,
+      ...SIGNED_OUT_ELSEWHERE,
+    });
+  }
+
+  const identity =
+    signedIn.state === "signed-in" || signedIn.state === "renewed" ? signedIn.identity : null;
+
+  const user = identity ? { login: identity.login } : null;
+
+  const page = { build: BUILD ?? null, sid: identity?.sid ?? null };
 
   if (devSignedIn(c.env) && !state.github.connected)
-    return c.json({ ...state, github: DEV_GITHUB_APP, ownerClaimed: true, user });
+    return c.json({ ...state, github: DEV_GITHUB_APP, ownerClaimed: true, user, ...page });
 
-  return c.json({ ...state, user });
+  return c.json({ ...state, user, ...page });
 });
 
 app.post("/api/auth/github", async (c) => {
@@ -322,6 +354,8 @@ app.get("/api/auth/github", async (c) => {
       token: result.session,
       ownerId: result.ownerId,
       login: result.login,
+      label: deviceLabel(c.req.header("User-Agent")),
+      country: requestCountry(c.req.raw),
     });
   } catch (cause) {
     console.error(
@@ -339,6 +373,8 @@ app.get("/api/auth/github", async (c) => {
   }
 
   if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);
+
+  if (registered.state === "refused") return c.json({ error: "Sign-in refused" }, 403);
 
   c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
   c.header("Set-Cookie", accessCookieHeader(registered.access), { append: true });
@@ -367,6 +403,8 @@ app.delete("/api/auth/session", async (c) => {
 
   return c.json({ signedIn: false });
 });
+
+app.route("/", authRoutes);
 
 app.post("/api/auth/chatgpt", (c) =>
   handle(
@@ -1032,7 +1070,30 @@ app.get("/api/sessions/:id/children/:childId", (c) =>
   ),
 );
 
-app.get("/api/events", (c) => {
+async function upgradeSid(c: Context<{ Bindings: Env }>) {
+  const resolved = await session(c);
+
+  if (resolved.state !== "signed-in" && resolved.state !== "renewed") return undefined;
+
+  return SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;
+}
+
+async function socketRefusal(
+  c: Context<{ Bindings: Env }>,
+  sid: string,
+  host: string | undefined,
+): Promise<Response | undefined> {
+  const answer: UpgradeAnswer =
+    host === undefined ? "unavailable" : await checkSocketHost(c.env, sid, host);
+
+  if (answer === "ok") return undefined;
+
+  return answer === "refused"
+    ? c.json(SIGNED_OUT_ELSEWHERE, 401)
+    : c.json({ error: "Sign-in check failed; retry" }, 503);
+}
+
+app.get("/api/events", async (c) => {
   const origin = c.req.header("Origin");
 
   if (origin && origin !== new URL(c.req.url).origin)
@@ -1041,8 +1102,21 @@ app.get("/api/events", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
+  const sid = await upgradeSid(c);
+
+  const refused =
+    sid === undefined ? undefined : await socketRefusal(c, sid, socketHostName("agent", "owner"));
+
+  if (refused !== undefined) return refused;
+
   return owner(c).fetch(
-    new Request("https://agent/sessions", { headers: { Upgrade: "websocket" } }),
+    new Request("https://agent/sessions", {
+      headers: {
+        Upgrade: "websocket",
+        ...(sid !== undefined && { [SID_HEADER]: sid }),
+        ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
+      },
+    }),
   );
 });
 
@@ -1059,9 +1133,45 @@ app.get("/api/sessions/:id/events", async (c) => {
   const url = new URL("https://agent/");
   url.searchParams.set("session", id);
 
-  return routedStream(c.env, id, (session) =>
-    session.fetch(new Request(url, { headers: { Upgrade: "websocket" } })),
-  );
+  const sid = await upgradeSid(c);
+
+  const checks = new Map<string, Promise<UpgradeAnswer>>();
+
+  const check = (host: string) => {
+    const running = checks.get(host);
+
+    if (running !== undefined) return running;
+
+    const asked = checkSocketHost(c.env, sid ?? "", host);
+
+    checks.set(host, asked);
+
+    return asked;
+  };
+
+  return routedStream(c.env, id, async (agent) => {
+    if (sid !== undefined) {
+      const host = socketHostName("agent", agent.id.name);
+
+      if (host === undefined) return c.json({ error: "Sign-in check failed; retry" }, 503);
+
+      const answer = await check(host);
+
+      if (answer === "refused") return c.json(SIGNED_OUT_ELSEWHERE, 401);
+
+      if (answer === "unavailable") return c.json({ error: "Sign-in check failed; retry" }, 503);
+    }
+
+    return agent.fetch(
+      new Request(url, {
+        headers: {
+          Upgrade: "websocket",
+          ...(sid !== undefined && { [SID_HEADER]: sid }),
+          ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
+        },
+      }),
+    );
+  });
 });
 
 const HistoryQuery = Schema.Struct({

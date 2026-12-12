@@ -3,7 +3,18 @@ import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "../session";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../../src/auth-cookie";
+import { BUILD_HEADER } from "../../src/auth-contract";
 import { chatgptProvider } from "../../src/chatgpt-login";
+
+async function ownerSnapshot() {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const entries: [string, unknown][] = [];
+
+    for (const [key, value] of await state.storage.list()) entries.push([key, value]);
+
+    return entries.sort(([left], [right]) => (left < right ? -1 : 1));
+  });
+}
 
 it("serves the rendered workspace at the Worker root and its real bundled assets", async () => {
   const response = await SELF.fetch("https://worker/");
@@ -19,6 +30,69 @@ it("serves the rendered workspace at the Worker root and its real bundled assets
   const asset = await SELF.fetch(new URL(stylesheet[1], "https://worker"));
   expect(asset.status).toBe(200);
   expect(asset.headers.get("content-type")).toContain("text/css");
+});
+
+it("carries the build stamp on every API answer, and reports it from /api/auth", async () => {
+  const health = await SELF.fetch("https://worker/api/health");
+  const stamp = health.headers.get(BUILD_HEADER);
+
+  expect(stamp === null || /^[0-9a-f]{4,40}$/.test(stamp)).toBe(true);
+  expect(stamp).not.toBe("unknown");
+  expect(await health.json()).toEqual({ ok: true });
+
+  await signIn();
+
+  const answered = await SELF.fetch("https://worker/api/auth", { headers });
+
+  expect(answered.headers.get(BUILD_HEADER)).toBe(stamp);
+  expect(await answered.clone().json()).toMatchObject({ build: stamp, sid: expect.any(String) });
+
+  const denied = await SELF.fetch("https://worker/api/sessions");
+
+  expect(denied.status).toBe(401);
+  expect(denied.headers.get(BUILD_HEADER)).toBe(stamp);
+
+  const missing = await SELF.fetch("https://worker/api/missing", { headers });
+
+  expect(missing.status).toBe(404);
+  expect(missing.headers.get(BUILD_HEADER)).toBe(stamp);
+
+  const listed = await SELF.fetch("https://worker/api/sessions", { headers });
+
+  expect(listed.headers.get(BUILD_HEADER)).toBe(stamp);
+});
+
+it("refuses a replayed MCP connect callback without touching the owner", async () => {
+  await signIn();
+
+  const state = "s".repeat(43);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state_) => {
+    await state_.storage.put(`mcp:pending:${state}`, {
+      name: "fixture",
+      serverId: "fixture",
+      epoch: 1,
+      verifier: "v".repeat(43),
+      redirectUri: "https://worker/api/connections/mcp-oauth/callback",
+      createdAt: Date.now(),
+    });
+  });
+
+  const callback = () =>
+    SELF.fetch(
+      `https://worker/api/connections/mcp-oauth/callback?state=${state}&code=${"a".repeat(20)}`,
+      { headers },
+    );
+
+  const first = await callback();
+  expect(first.status).toBe(400);
+
+  const after = await ownerSnapshot();
+  const replay = await callback();
+
+  expect(replay.status).toBe(400);
+  expect(await replay.text()).toContain("expired");
+  expect(await ownerSnapshot()).toEqual(after);
 });
 
 it("renews a page load's access cookie and asks for none on an asset", async () => {
@@ -289,4 +363,38 @@ it("does not expose backend handlers outside /api", async () => {
     const response = await SELF.fetch(`https://worker${path}`);
     expect(response.status).toBe(404);
   }
+});
+
+it("refuses a replayed GitHub App setup callback without touching the owner", async () => {
+  await reset();
+
+  const started = await SELF.fetch("https://worker/api/integrations/github/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      owner: "example",
+      ownerType: "personal",
+      ingress: "https://ingress.example/hooks/github",
+    }),
+  });
+
+  const { setupUrl } = await started.json<{ setupUrl: string }>();
+  const state = new URL(setupUrl).pathname.split("/").pop() ?? "";
+
+  const callback = (value: string) =>
+    SELF.fetch(`https://worker/api/setup/github/callback?state=${value}&code=${"a".repeat(20)}`, {
+      redirect: "manual",
+    });
+
+  const first = await callback(state);
+
+  expect(first.status).toBe(303);
+  expect(first.headers.get("Location")).toContain("github=");
+
+  const after = await ownerSnapshot();
+  const replay = await callback(state);
+
+  expect(replay.status).toBe(303);
+  expect(replay.headers.get("Location")).toContain("github=");
+  expect(await ownerSnapshot()).toEqual(after);
 });

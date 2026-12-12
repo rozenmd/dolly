@@ -20,6 +20,13 @@ import { stepDetail } from "../../../src/tool-activity";
 import { compactionSummary } from "../../../src/compaction-summary";
 import { ASK_OWNER_TOOL_NAME } from "../../../src/attention";
 import { interrupts, stripInterruptNote } from "../../../src/interrupt-message";
+import {
+  AUTH_DEVICES_PATH,
+  BUILD_HEADER,
+  SIGNED_OUT_ELSEWHERE,
+  type AuthDeviceList,
+} from "../../../src/auth-contract";
+import { reportBuild, reportSignedOut } from "./auth-state";
 
 export { Snapshot } from "../../../src/transcript";
 
@@ -927,6 +934,10 @@ export const AuthState = Schema.Struct({
   github: GitHubApp,
   ownerClaimed: Schema.Boolean,
   user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
+  build: Schema.optional(Schema.NullOr(Schema.String)),
+  sid: Schema.optional(Schema.NullOr(Schema.String)),
+  error: Schema.optional(Schema.String),
+  code: Schema.optional(Schema.String),
 });
 
 export type AuthState = typeof AuthState.Type;
@@ -952,7 +963,38 @@ export async function promptIndex(session: string, through: number, signal?: Abo
 }
 
 export async function authState() {
-  return Schema.decodeUnknownSync(Schema.fromJsonString(AuthState))(await request("/auth"));
+  const state = Schema.decodeUnknownSync(Schema.fromJsonString(AuthState))(await request("/auth"));
+  reportBuild(state.build);
+
+  return state;
+}
+
+const AuthDeviceBody = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  country: Schema.NullOr(Schema.String),
+  createdAt: Schema.Number,
+  lastUsedAt: Schema.Number,
+  adopted: Schema.Boolean,
+  current: Schema.Boolean,
+});
+
+const AuthDeviceListBody = Schema.Struct({ devices: Schema.Array(AuthDeviceBody) });
+
+const DEVICES = AUTH_DEVICES_PATH.replace(/^\/api/, "");
+
+export async function authDevices(signal?: AbortSignal): Promise<AuthDeviceList> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(AuthDeviceListBody))(
+    await request(DEVICES, undefined, signal),
+  );
+}
+
+export async function signOutDevice(id: string) {
+  await request(`${DEVICES}/${encodeURIComponent(id)}`, undefined, undefined, "DELETE");
+}
+
+export async function signOutEverywhere() {
+  await request(DEVICES, undefined, undefined, "DELETE");
 }
 
 export const GitHubSignIn = Schema.Union([
@@ -975,10 +1017,23 @@ export async function githubSignIn(method: "GET" | "POST" = "GET") {
   return Schema.decodeUnknownSync(Schema.fromJsonString(GitHubSignIn))(text);
 }
 
+export function sessionRevoked(cause: Error) {
+  return (
+    cause instanceof RequestError &&
+    cause.status === 401 &&
+    cause.code === SIGNED_OUT_ELSEWHERE.code
+  );
+}
+
+export function authRevoked(state: AuthState) {
+  return state.user === null && state.code === SIGNED_OUT_ELSEWHERE.code;
+}
+
 export class RequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -1006,6 +1061,8 @@ export async function request(
 
   const response = await fetch(`/api${path}`, init);
 
+  reportBuild(response.headers.get(BUILD_HEADER));
+
   const text = await response.text();
 
   if (response.ok && !response.headers.get("content-type")?.includes("application/json")) {
@@ -1013,19 +1070,29 @@ export async function request(
   }
 
   if (!response.ok) {
-    const error = Schema.decodeUnknownOption(
-      Schema.fromJsonString(
-        Schema.Union([
-          Schema.Struct({ error: Schema.String }),
-          Schema.Struct({ message: Schema.String }),
-        ]),
-      ),
-    )(text).pipe(Option.map((value) => ("error" in value ? value.error : value.message)));
-
-    throw new RequestError(
-      Option.getOrElse(error, () => `Request failed (${response.status}). Check your connection.`),
-      response.status,
+    const failure = Option.getOrNull(
+      Schema.decodeUnknownOption(
+        Schema.fromJsonString(
+          Schema.Union([
+            Schema.Struct({ error: Schema.String, code: Schema.optional(Schema.String) }),
+            Schema.Struct({ message: Schema.String, code: Schema.optional(Schema.String) }),
+          ]),
+        ),
+      )(text),
     );
+
+    const message = failure && ("error" in failure ? failure.error : failure.message);
+    const code = failure?.code;
+
+    const error = new RequestError(
+      message ?? `Request failed (${response.status}). Check your connection.`,
+      response.status,
+      code,
+    );
+
+    if (sessionRevoked(error)) reportSignedOut();
+
+    throw error;
   }
 
   return text;

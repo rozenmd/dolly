@@ -7,6 +7,7 @@ import { headers as signedIn, signIn } from "./session";
 import { Agent } from "../src/agent";
 import { Auth } from "../src/auth";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
+import type { AuthDeviceList } from "../src/auth-contract";
 import { DEVICE_FLOW_DISABLED } from "../src/github-auth";
 
 const keys = await crypto.subtle.generateKey(
@@ -64,6 +65,16 @@ async function connectApp() {
   });
 }
 
+async function ownerSnapshot() {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const entries: [string, unknown][] = [];
+
+    for (const [key, value] of await state.storage.list()) entries.push([key, value]);
+
+    return entries.sort(([left], [right]) => (left < right ? -1 : 1));
+  });
+}
+
 async function due() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     for (const [key, value] of await state.storage.list<object>({ prefix: "auth:device:" }))
@@ -71,7 +82,12 @@ async function due() {
   });
 }
 
-async function signInAs(user: { id: number; login: string }, beforeResult?: () => void) {
+async function signInAs(
+  user: { id: number; login: string },
+  beforeResult?: () => void,
+  requestHeaders: Record<string, string> = {},
+  accessToken = "private-user-token",
+) {
   let fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://github.com/login/device/code");
     expect(init?.redirect).toBe("manual");
@@ -80,7 +96,11 @@ async function signInAs(user: { id: number; login: string }, beforeResult?: () =
     return json(deviceCode);
   });
 
-  const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+  const start = await SELF.fetch("https://worker/api/auth/github", {
+    method: "POST",
+    headers: requestHeaders,
+  });
+
   expect(await start.json()).toMatchObject({ state: "awaiting_code", userCode: "WDJB-MJHT" });
   const device = cookie(start, "__Host-dolly-github-device");
   expect(device).toBeDefined();
@@ -88,7 +108,10 @@ async function signInAs(user: { id: number; login: string }, beforeResult?: () =
   fetch.mockRestore();
 
   const poll = () =>
-    SELF.fetch("https://worker/api/auth/github", { headers: { Cookie: device ?? "" } });
+    SELF.fetch("https://worker/api/auth/github", {
+      headers: { ...requestHeaders, Cookie: device ?? "" },
+      cf: { country: "NZ" },
+    });
 
   fetch = vi.spyOn(globalThis, "fetch");
   expect(await (await poll()).json()).toMatchObject({ state: "awaiting_code" });
@@ -102,12 +125,12 @@ async function signInAs(user: { id: number; login: string }, beforeResult?: () =
     expect(init?.redirect).toBe("manual");
     expect(String(init?.body)).toContain("device_code=private-device-code");
 
-    return json({ access_token: "private-user-token", token_type: "bearer" });
+    return json({ access_token: accessToken, token_type: "bearer" });
   });
   fetch.mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://api.github.com/user");
     expect(init?.redirect).toBe("manual");
-    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer private-user-token");
+    expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${accessToken}`);
 
     return json(user);
   });
@@ -130,6 +153,76 @@ afterEach(() => {
 });
 
 describe("GitHub sign-in", () => {
+  it("refuses a replayed sign-in flow and touches nothing", async () => {
+    await connectApp();
+
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () => json(deviceCode));
+
+    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    const device = cookie(start, "__Host-dolly-github-device");
+
+    expect(device).toBeDefined();
+    await due();
+
+    fetch.mockImplementationOnce(async () =>
+      json({ access_token: "private-user-token", token_type: "bearer" }),
+    );
+    fetch.mockImplementationOnce(async () => json({ id: 1, login: "octocat" }));
+
+    const finished = await SELF.fetch("https://worker/api/auth/github", {
+      headers: { Cookie: device ?? "" },
+    });
+
+    expect(await finished.clone().json()).toMatchObject({ state: "signed_in" });
+    fetch.mockRestore();
+
+    const before = await ownerSnapshot();
+
+    const replay = await SELF.fetch("https://worker/api/auth/github", {
+      headers: { Cookie: device ?? "" },
+    });
+
+    expect(await replay.clone().json()).toEqual({ state: "expired" });
+    expect(
+      replay.headers.getSetCookie().filter((value) => value.startsWith(`${RENEWAL_COOKIE}=`)),
+    ).toEqual([]);
+    expect(await ownerSnapshot()).toEqual(before);
+  });
+
+  it("ends signed in, and records the browser the sign-in came from", async () => {
+    await connectApp();
+
+    const result = await signInAs({ id: 1, login: "octocat" }, undefined, {
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    });
+
+    expect(await result.clone().json()).toMatchObject({ state: "signed_in", login: "octocat" });
+
+    const renewal = cookie(result, RENEWAL_COOKIE);
+
+    expect(renewal).toBeDefined();
+
+    const answer = await SELF.fetch("https://worker/api/auth/devices", {
+      headers: { Cookie: renewal ?? "" },
+    });
+
+    expect(answer.status).toBe(200);
+
+    const body = await answer.json<AuthDeviceList>();
+
+    expect(body.devices).toHaveLength(1);
+    expect(body.devices[0]).toMatchObject({
+      label: "Chrome on macOS",
+      country: "NZ",
+      current: true,
+      adopted: false,
+    });
+    expect(body.devices[0]?.id).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  });
+
   it("rejects a redirected device-code response even when its JSON looks valid", async () => {
     await connectApp();
 
@@ -158,7 +251,10 @@ describe("GitHub sign-in", () => {
         .spyOn(globalThis, "fetch")
         .mockImplementationOnce(async () => json(deviceCode));
 
-      const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+      const start = await SELF.fetch("https://worker/api/auth/github", {
+        method: "POST",
+      });
+
       const device = cookie(start, "__Host-dolly-github-device");
       expect(device).toBeDefined();
       await due();
@@ -263,17 +359,23 @@ describe("GitHub sign-in", () => {
 
     const access = cookie(result, ACCESS_COOKIE) ?? "";
 
-    const replay = await SELF.fetch("https://worker/api/sessions/missing", {
-      headers: { Cookie: access },
+    const copied = () =>
+      SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+
+    const replay = await copied();
+
+    expect(replay.status).toBe(401);
+    expect(await replay.clone().json()).toEqual({
+      error: "Signed out on another device",
+      code: "session_revoked",
     });
 
-    expect(replay.status).toBe(404);
-    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(Date.now() + 10 * 60_000 + 1));
-    expect(
-      (await SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } }))
-        .status,
-    ).toBe(401);
+
+    expect((await copied()).status).toBe(401);
     vi.useRealTimers();
   });
 
@@ -325,7 +427,10 @@ describe("GitHub sign-in", () => {
       json({ error: "device_flow_disabled" }, 400),
     );
 
-    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    const start = await SELF.fetch("https://worker/api/auth/github", {
+      method: "POST",
+    });
+
     expect(start.status).toBe(409);
     expect(await start.json()).toEqual({ error: DEVICE_FLOW_DISABLED });
   });
@@ -463,7 +568,10 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
   async function startFlow() {
     vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => json(deviceCode));
 
-    const start = await SELF.fetch("https://worker/api/auth/github", { method: "POST" });
+    const start = await SELF.fetch("https://worker/api/auth/github", {
+      method: "POST",
+    });
+
     vi.restoreAllMocks();
 
     const value = cookie(start, "__Host-dolly-github-device");
@@ -565,4 +673,48 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
     expect(afterDeploy.status).toBe(200);
     expect(await afterDeploy.json()).toMatchObject({ user: { login: "octocat" } });
   });
+});
+
+it("lets a fresh GitHub sign-in through after signing out everywhere", async () => {
+  await connectApp();
+
+  const first = await signInAs({ id: 7, login: "octocat" });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put(`auth:session:${"l".repeat(43)}`, {
+      ownerId: 7,
+      expires: Date.now() + 86_400_000,
+    });
+  });
+
+  const signedOut = await SELF.fetch("https://worker/api/auth/devices", {
+    method: "DELETE",
+    headers: { Cookie: cookie(first, RENEWAL_COOKIE) ?? "" },
+  });
+
+  expect(signedOut.status).toBe(200);
+
+  const again = await signInAs({ id: 7, login: "octocat" }, undefined, {}, "fresh-user-token");
+
+  expect(await again.clone().json()).toEqual({ state: "signed_in", login: "octocat" });
+
+  const access = cookie(again, ACCESS_COOKIE) ?? "";
+
+  expect(
+    (await SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } }))
+      .status,
+  ).toBe(404);
+
+  const upgrade = await SELF.fetch("https://worker/api/events", {
+    headers: { Cookie: access, Upgrade: "websocket", Origin: "https://worker" },
+  });
+
+  expect(upgrade.status).toBe(101);
+
+  const socket = upgrade.webSocket;
+
+  if (socket !== null) {
+    socket.accept();
+    socket.close();
+  }
 });

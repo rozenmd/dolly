@@ -12,16 +12,22 @@ import {
   UserIcon,
 } from "@heroicons/react/24/outline";
 import {
+  authDevices,
   authState,
   chatgptLogin,
   chiefSettings,
   defaultModel,
   request,
+  signOutDevice,
+  signOutEverywhere,
+  RequestError,
   type ApiBody,
   type AuthState,
   type DefaultModel,
   type DefaultModelChange,
 } from "../lib/api";
+import type { AuthDevice } from "../../../src/auth-contract";
+import { devicesView } from "../lib/auth-state";
 import { AnthropicConnection } from "./anthropic";
 import { ChatGPTLogin } from "./chatgpt-login";
 import { OpenCodeGoConnection } from "./opencode-go";
@@ -50,6 +56,7 @@ type Settings = {
   github: Connected;
   update: (github: Connected) => void;
   signOut: () => void;
+  sid: string | null | undefined;
 };
 
 const SettingsContext = createContext<Settings | null>(null);
@@ -116,6 +123,7 @@ export function SettingsLayout() {
             value={{
               login: user.login,
               github,
+              sid: auth?.sid,
               update: (next) => setAuth({ ...auth, github: next }),
               signOut: () => void navigate({ to: "/" }),
             }}
@@ -173,7 +181,7 @@ function useAction() {
 }
 
 export function AccountSettings() {
-  const { login, signOut } = useSettings();
+  const { login, signOut, sid } = useSettings();
   const { pending, run, alert } = useAction();
 
   return (
@@ -181,7 +189,7 @@ export function AccountSettings() {
       title="Account"
       description="Who you are signed in to dolly as, who answers you, and how your messages are sent."
     >
-      <div className="connection-row">
+      <div className="connection-row account-row">
         <span className="status-dot idle" />
         <span className="connection-label">
           GitHub
@@ -202,9 +210,195 @@ export function AccountSettings() {
         </button>
       </div>
       {alert}
+      <SignedInBrowsers hasSid={Boolean(sid)} onSignedOut={signOut} />
       <ChiefName />
       <IssueTrackerSetting />
     </Section>
+  );
+}
+
+function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOut: () => void }) {
+  const [devices, setDevices] = useState<readonly AuthDevice[] | null>(null);
+  const [failure, setFailure] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [pending, setPending] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [now] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasSid) return;
+
+    const controller = new AbortController();
+
+    setLoading(true);
+
+    authDevices(controller.signal).then(
+      (list) => {
+        if (controller.signal.aborted) return;
+
+        setDevices(list.devices);
+        setFailure(null);
+        setLoading(false);
+      },
+      (cause) => {
+        if (controller.signal.aborted) return;
+
+        setFailure(cause instanceof RequestError ? cause.status : 0);
+        setLoading(false);
+      },
+    );
+
+    return () => controller.abort();
+  }, [hasSid, attempt]);
+
+  async function signOutOne(id: string) {
+    setPending(id);
+    setFailed(null);
+
+    try {
+      await signOutDevice(id);
+      setDevices((held) => held?.filter((device) => device.id !== id) ?? held);
+    } catch {
+      setFailed(id);
+    } finally {
+      setPending(null);
+    }
+  }
+
+  async function signOutAll() {
+    setPending("everywhere");
+    setFailed(null);
+
+    try {
+      await signOutEverywhere();
+      onSignedOut();
+    } catch {
+      setFailed("everywhere");
+    } finally {
+      setPending(null);
+    }
+  }
+
+  const view = devicesView({
+    hasSid,
+    loading,
+    failure,
+    devices,
+    pending,
+    failed,
+    confirming,
+    now,
+  });
+
+  return (
+    <section className="signed-in-browsers" aria-labelledby="signed-in-browsers-heading">
+      <h2 id="signed-in-browsers-heading" className="settings-step">
+        Browsers signed in
+      </h2>
+      {view.kind === "unsupported" && <p className="muted">Not available on this version.</p>}
+      {view.kind === "loading" && (
+        <>
+          <p className="muted" role="status">
+            Loading devices…
+          </p>
+          <div className="device-skeleton" aria-hidden="true">
+            <span className="connection-row" />
+            <span className="connection-row" />
+          </div>
+        </>
+      )}
+      {view.kind === "error" && (
+        <div className="connection-row device-error" role="alert">
+          <span className="connection-label">Couldn't load your devices. Try again.</span>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setAttempt((held) => held + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {view.kind === "ready" && (
+        <>
+          {view.rows.length === 0 ? (
+            <p className="muted">No browsers are signed in.</p>
+          ) : (
+            <ul className="device-list">
+              {view.rows.map((row) => (
+                <li key={row.id} className="connection-row device-row">
+                  <span className="connection-label">
+                    <span className="device-name">
+                      {row.label}
+                      {row.current && <span className="device-current">This browser</span>}
+                    </span>
+                    <span className="muted">{row.detail}</span>
+                    {row.state === "failed" && (
+                      <span role="alert" className="error-text">
+                        Could not sign out that device.
+                      </span>
+                    )}
+                  </span>
+                  {!row.current && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={row.state === "pending"}
+                      onClick={() => void signOutOne(row.id)}
+                    >
+                      {row.state === "pending" ? "Signing out…" : "Sign out"}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {view.confirming ? (
+            <div className="connection-row device-confirm">
+              <span className="connection-label">
+                Sign out of every browser, including this one?
+                {view.everywhereFailed && (
+                  <span role="alert" className="error-text">
+                    Could not sign out every browser.
+                  </span>
+                )}
+              </span>
+              <span className="device-confirm-actions">
+                <button
+                  type="button"
+                  className="danger-button"
+                  disabled={pending === "everywhere"}
+                  onClick={() => void signOutAll()}
+                >
+                  {pending === "everywhere" ? "Signing out…" : "Sign out everywhere"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={pending === "everywhere"}
+                  onClick={() => {
+                    setConfirming(false);
+                    setFailed(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="secondary-button device-everywhere"
+              onClick={() => setConfirming(true)}
+            >
+              Sign out everywhere
+            </button>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 

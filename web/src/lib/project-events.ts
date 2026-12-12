@@ -1,5 +1,7 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SOCKET_SIGNED_OUT } from "../../../src/auth-contract";
+import { reportSignedOut } from "./auth-state";
 
 const ProjectsEventSchema = Schema.Struct({
   type: Schema.Literal("projects"),
@@ -57,6 +59,13 @@ export function watchProjects(
       if (stopped) return;
 
       onClose?.(event?.code);
+
+      if (event?.code === SOCKET_SIGNED_OUT) {
+        stopped = true;
+        reportSignedOut();
+
+        return;
+      }
 
       if (event?.code !== 1000)
         timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));

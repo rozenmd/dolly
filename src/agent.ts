@@ -43,6 +43,13 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
+import {
+  SID,
+  SOCKET_SIGNED_OUT,
+  SOCKET_SIGNED_OUT_REASON,
+  type AuthLegacyCursor,
+  type AuthLegacyPrune,
+} from "./auth-contract";
 import { compactionSettings } from "./compaction";
 import {
   Children,
@@ -564,6 +571,17 @@ import {
 } from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
 import {
+  REVOKED_FRAME,
+  SignInGuard,
+  closeSignInSockets,
+  signInFields,
+  seededUpgrade,
+  signInOfRequest,
+  untaggedRefusal,
+  sidTag,
+  socketTags,
+} from "./socket-sign-in";
+import {
   RowsMeter,
   addTotals,
   reportTotals,
@@ -707,6 +725,13 @@ import {
   type RowOrigin,
   type SessionFacts,
 } from "./session-facts";
+
+const LEGACY_PRUNE_PAGE = 16;
+
+const LegacyRecordExpiry = Schema.Struct({
+  expires: Schema.optional(Schema.Finite),
+  expiresAt: Schema.optional(Schema.Finite),
+});
 
 const WORKER_SCOPES_MAX = 256;
 
@@ -2150,7 +2175,11 @@ const EVIDENCE_SCAN_ENTRIES = 2_000;
 const SHELL_STEER_NOTE =
   "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
 
-const StreamAttachment = Schema.Struct({ session: Schema.String });
+const StreamAttachment = Schema.Struct({
+  session: Schema.String,
+  sid: Schema.optional(Schema.String),
+  checkedAt: Schema.optional(Schema.Finite),
+});
 
 type StreamConversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
@@ -2428,6 +2457,7 @@ export class Agent extends DurableObject<Env> {
     | undefined;
 
   private readonly sessionsFeed: SessionsFeed;
+  private readonly signIns: SignInGuard;
 
   private readonly sessionList: SessionListStore;
 
@@ -2866,8 +2896,10 @@ export class Agent extends DurableObject<Env> {
                   : await this.ownerServices.mcpRefresh(name, binding),
             ),
           );
+    this.signIns = new SignInGuard(ctx, env, "agent");
     this.sessionsFeed = new SessionsFeed(
       ctx,
+      this.signIns,
       () => this.harness,
       (ids, activity) => this.sessionsChanged("writer:activity", ids, activity),
       () => this.titleSecrets(),
@@ -12217,6 +12249,60 @@ export class Agent extends DurableObject<Env> {
   authSignOut(token: string) {
     return this.githubRun(Effect.flatMap(GitHubAuth, (auth) => auth.signOut(token)));
   }
+
+  async authPruneLegacy(cursor?: AuthLegacyCursor): Promise<AuthLegacyPrune> {
+    const now = Date.now();
+    let deleted = 0;
+
+    const sweep = async (prefix: string, field: "expires" | "expiresAt", after?: string) => {
+      let last: string | undefined;
+      let examined = 0;
+      let unreadable = 0;
+
+      const page: DurableObjectListOptions = {
+        prefix,
+        limit: LEGACY_PRUNE_PAGE,
+        ...(after === undefined ? { startAfter: undefined } : { startAfter: after }),
+      };
+
+      for (const [key, raw] of await this.ctx.storage.list(page)) {
+        last = key;
+        examined += 1;
+
+        const record = Schema.decodeUnknownOption(LegacyRecordExpiry)(raw);
+        const expiry = Option.isSome(record) ? record.value[field] : undefined;
+
+        if (expiry === undefined) {
+          unreadable += 1;
+          continue;
+        }
+
+        if (expiry <= now) {
+          await this.ctx.storage.delete(key);
+          deleted += 1;
+        }
+      }
+
+      if (unreadable > 0)
+        console.error(
+          JSON.stringify({
+            event: "auth_legacy_prune_unreadable",
+            operation: "auth.authPruneLegacy",
+            prefix,
+            records: unreadable,
+          }),
+        );
+
+      return examined === LEGACY_PRUNE_PAGE ? last : undefined;
+    };
+
+    const session = await sweep("auth:session:", "expires", cursor?.session);
+    const device = await sweep("auth:device:", "expiresAt", cursor?.device);
+
+    return session === undefined && device === undefined
+      ? { deleted, next: null }
+      : { deleted, next: { session, device } };
+  }
   githubConfigureIngress(url: string) {
     this.ownerOnly();
 
@@ -20744,7 +20830,13 @@ export class Agent extends DurableObject<Env> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
 
-    if (new URL(request.url).pathname === "/sessions") return this.sessionsFeed.accept();
+    const sid = signInOfRequest(request);
+    const untagged = untaggedRefusal(this.env, sid, seededUpgrade(request));
+
+    if (untagged !== undefined) return untagged;
+
+    if (new URL(request.url).pathname === "/sessions")
+      return this.sessionsFeed.accept(sid, seededUpgrade(request));
 
     const id = new URL(request.url).searchParams.get("session") ?? "";
     const conversation = await Effect.runPromise(this.conversation(id));
@@ -20753,8 +20845,14 @@ export class Agent extends DurableObject<Env> {
 
     const { 0: client, 1: server } = new WebSocketPair();
 
-    this.ctx.acceptWebSocket(server, [STREAM_TAG]);
-    server.serializeAttachment({ session: id } satisfies typeof StreamAttachment.Type);
+    this.ctx.acceptWebSocket(server, socketTags(STREAM_TAG, sid));
+    server.serializeAttachment(
+      signInFields(
+        { session: id } satisfies typeof StreamAttachment.Type,
+        sid,
+        seededUpgrade(request),
+      ),
+    );
 
     try {
       await this.stream(server, conversation.value);
@@ -20790,7 +20888,7 @@ export class Agent extends DurableObject<Env> {
         this.serializeTranscript(await this.withQueueOwners(conversation.id, value)),
       );
 
-      if (!stopped) socket.send(text);
+      if (!stopped) this.signIns.send([socket], text);
     };
 
     this.streams.get(socket)?.();
@@ -20863,6 +20961,22 @@ export class Agent extends DurableObject<Env> {
     }
 
     closeSocket(socket, 1011, "Session stream failed");
+  }
+
+  async closeSocketsFor(sid: string): Promise<number> {
+    if (!SID.test(sid)) return 0;
+
+    const sockets = this.ctx.getWebSockets(sidTag(sid));
+    const feeds = sockets.filter((socket) => this.sessionsFeed.isFeed(socket));
+
+    return (
+      closeSignInSockets(feeds, SOCKET_SIGNED_OUT, SOCKET_SIGNED_OUT_REASON, REVOKED_FRAME) +
+      closeSignInSockets(
+        sockets.filter((socket) => !this.sessionsFeed.isFeed(socket)),
+        SOCKET_SIGNED_OUT,
+        SOCKET_SIGNED_OUT_REASON,
+      )
+    );
   }
 
   rowsReport(hours: number) {

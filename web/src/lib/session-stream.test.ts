@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { sessionsAction, watchSession } from "./session-stream";
+import { onSignedOut } from "./auth-state";
+import { sessionsAction, watchSession, watchSessions } from "./session-stream";
 
 class Socket {
   static instances: Socket[] = [];
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code?: number }) => void) | null = null;
   close = vi.fn();
   constructor(readonly url: URL) {
     Socket.instances.push(this);
@@ -120,5 +121,45 @@ it("rejects malformed snapshots", () => {
   expect(update).not.toHaveBeenCalled();
   expect(error).toHaveBeenCalled();
   expect(Socket.instances[0].close).toHaveBeenCalled();
+  stop();
+});
+
+it("stops a revoked session socket: reported as a sign-out, with no retry", () => {
+  const signedOut = vi.fn();
+  const stopSignedOut = onSignedOut(signedOut);
+  const { error, stop } = setup();
+
+  Socket.instances[0].onclose!({ code: 4001 });
+
+  expect(signedOut).toHaveBeenCalledTimes(1);
+  expect(error).not.toHaveBeenCalled();
+
+  vi.advanceTimersByTime(60_000);
+  expect(Socket.instances).toHaveLength(1);
+  expect(signedOut).toHaveBeenCalledTimes(1);
+
+  stopSignedOut();
+  stop();
+});
+
+it("reads a revoked feed frame, and a 4001 close, as the same sign-out", () => {
+  const signedOut = vi.fn();
+  const stopSignedOut = onSignedOut(signedOut);
+  vi.useFakeTimers();
+  vi.stubGlobal("window", { location: { href: "https://dolly.example/" } });
+  vi.stubGlobal("WebSocket", Socket);
+  const change = vi.fn();
+  const stop = watchSessions(change);
+
+  Socket.instances[0].onmessage!({ data: JSON.stringify({ type: "auth", state: "revoked" }) });
+  expect(signedOut).toHaveBeenCalledTimes(1);
+  expect(change).not.toHaveBeenCalled();
+
+  Socket.instances[0].onclose!({ code: 4001 });
+  expect(signedOut).toHaveBeenCalledTimes(2);
+  vi.advanceTimersByTime(60_000);
+  expect(Socket.instances).toHaveLength(1);
+
+  stopSignedOut();
   stop();
 });
