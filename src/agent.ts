@@ -4,6 +4,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import {
   configure,
   AgentDoc,
+  AssistantEntry,
   createRegistry,
   defineExtension,
   InboxDoc,
@@ -103,14 +104,23 @@ import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
+  AutomationDoc,
+  AutomationIndex,
   AutomationPatch,
   AutomationRunDoc,
   AutomationRunTask,
-  Automations,
+  failRun,
   inheritAutomationRun,
   NewAutomation,
   recordEventRun,
+  recordRunSession,
+  runPrompt,
+  settleRunBySession,
+  Automations,
   type Automation,
+  type AutomationObjectRuns,
+  type AutomationProvenance,
+  type Trigger,
 } from "./automations";
 import { REVIEW_INSTRUCTIONS } from "./review-instructions";
 import {
@@ -120,6 +130,7 @@ import {
   activeWorkspace,
   isReadOnly,
   READ_ONLY_GITHUB_ACTIONS,
+  READ_ONLY_TOOLS,
   READ_ONLY_REFUSAL,
   reviewWriteRefusal,
   READ_ONLY_WORKSPACE_ACTIONS,
@@ -647,7 +658,20 @@ type SessionOrigin =
   | { kind: "web" }
   | { kind: "automation" }
   | { kind: "github"; review: boolean }
-  | { kind: "slack"; thread: { channel: string; threadTs: string } };
+  | { kind: "slack"; thread: { channel: string; threadTs: string } }
+  /**
+   * A run of an automation in an object of its own, from `owner`'s `session-origin:` record with
+   * `kind: "automation"` (session-origin.ts): the automation whose run this session is, never a
+   * conversation. It is deliberately not `web`, and the readers that decide a permission answer it
+   * exactly as they answer a run `owner` hosts: on main such a run is an ownerless conversation with
+   * no GitHub or Slack thread, so `sessionOrigin` reads it as web-started, and every permission
+   * reader accepts this origin where it accepts that one: the `dolly` tool's session reads
+   * (`originMayReadSessions`), the message reach (`deliverFrom`'s sender leg), a non-family sender's
+   * reach to it (`homedTarget`, `deliverFrom`'s target leg) and `task_status`/`wait_for`'s widest leg
+   * (`webRooted`). The readers that decide what a run may use accept it too (`workerScope` reads the
+   * automation's own servers), and every one of them reads `owner`'s own record, never the caller.
+   */
+  | { kind: "automation"; automationId: string };
 
 /**
  * The part of the `session-origin:` value (`session-origin.ts`) this check reads: `owner`'s own web
@@ -658,6 +682,21 @@ type SessionOrigin =
 const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
 
 /**
+ * The `session-origin:` values that say `owner` created this session itself, with no parent, as the
+ * two target checks read them (`homedTarget`, `deliverFrom`'s target leg): a web start, and a run of
+ * an automation. On main both are sessions a web-rooted session may message — the run is an
+ * ownerless conversation there, and its own conversation reads as web-started — so both records are
+ * one home here, decided from `owner`'s own storage and never from the sender.
+ *
+ * `ownerAutomations` keeps the narrower `StoredSessionOrigin` (`kind: "web"` alone): the
+ * `automations` tool is still refused to a run, as it is to any session of a kind that tool does not
+ * serve, and this decoder must not widen it by accident.
+ */
+const StoredCreatedSessionOrigin = Schema.Struct({
+  kind: Schema.Literals(["web", "automation"]),
+});
+
+/**
  * A forwarded `automations` call `owner` would not act on: the public id the caller claimed is not
  * one of its own web session objects. It is a tag rather than a thrown error, so the refusal
  * crosses the RPC as a value and the session object raises the tool's own error for it there.
@@ -666,11 +705,22 @@ const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 /**
  * Whether a session started this way may read other sessions' history (the `dolly` tool's session
- * actions): one started from the web app, or an automatic pull request review, which is read-only
- * and whose thread no one else writes in. Everything else, and an unknown origin, refuses.
+ * actions): one started from the web app, an automatic pull request review (read-only by design,
+ * whose thread no one else writes in), or a run of an automation. Everything else, and an unknown
+ * origin, refuses.
+ *
+ * A run is accepted because on main it is an ownerless conversation with no GitHub or Slack thread,
+ * so `sessionOrigin` reads it as web-started and `mayReadSessions` lets it read — read-only or not
+ * (`dolly` is in `READ_ONLY_TOOLS` and this check has no read-only leg). A run in an object of its
+ * own gets the same answer from `owner`'s own `session-origin:` record; nothing here reads a kind
+ * the caller states.
  */
 function originMayReadSessions(origin: SessionOrigin | undefined) {
-  return origin?.kind === "web" || (origin?.kind === "github" && origin.review === true);
+  return (
+    origin?.kind === "web" ||
+    origin?.kind === "automation" ||
+    (origin?.kind === "github" && origin.review === true)
+  );
 }
 
 /**
@@ -685,25 +735,33 @@ function originMayUseTracker(origin: SessionOrigin | undefined) {
 
 /**
  * The origin one of `owner`'s own `session-origin:` records (`session-origin.ts`) names, for the way
- * `hostedFrom` reports where a parentless session came from: the web origin, and nothing else.
+ * `hostedFrom` reports where a parentless session came from: the web origin, or a run of an
+ * automation.
  *
- * A record of a kind this build writes no session with yet — `automation`, the vocabulary this
- * change adds — answers undefined, exactly as a value this build cannot read does, so every caller
- * that refuses on an unknown origin refuses on it: the MCP scope (not `web`, so none), the `dolly`
- * tool's session reads (`originMayReadSessions`), the message reach of a web-started session, and
- * `statusFrom`'s widest leg (`webRooted`, so a caller with such a record reads its own family and
- * nothing else). The calls that decode the record themselves (`homedTarget`, `deliverFrom`,
- * `ownerAutomations`) are refused by `StoredSessionOrigin`, which still accepts `kind: "web"` alone.
- * The creation that writes an `automation` record is the change that widens them, one answer at a
- * time, and none of those moves before then.
+ * The readers split by what they decide, and each was moved by the change that first writes an
+ * `automation` record:
+ *
+ * - the MCP scope accepts it (`workerScope`, which reads the automation's own `mcpServers` from
+ *   `owner`'s `AutomationDoc`, so a run in an object of its own gets exactly the servers an
+ *   `owner`-hosted run of the same automation gets);
+ * - every permission reader accepts it, each where it accepts the web origin a run `owner` hosts
+ *   reads as on main: `originMayReadSessions` (the `dolly` tool's session reads), `webRooted`
+ *   (`statusFrom`/`waitFrom`'s widest leg), `deliverFrom`'s sender leg, and `homedTarget` and
+ *   `deliverFrom`'s target leg (which decode the record themselves, through
+ *   `StoredCreatedSessionOrigin`). `ownerAutomations` keeps the narrower `StoredSessionOrigin`
+ *   (`kind: "web"` alone), so the `automations` tool is still refused to a run.
  *
  * The readers that only test the record for presence — `sessionFacts`, `publishRemote`, `rowOrigin`,
- * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind today, so an
- * `automation` one is accepted there as an unknown value is; session-origin.ts lists them and what
- * the change that writes one has to decide about each.
+ * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind, so an
+ * `automation` one is accepted there as an unknown value is: its row states its own workspace, its
+ * creator publishes it, and it spawns at the top of a tree of its own (depth 0).
  */
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
-  return record?.kind === "web" ? { kind: "web" } : undefined;
+  if (record?.kind === "web") return { kind: "web" };
+
+  return record?.kind === "automation"
+    ? { kind: "automation", automationId: record.automationId }
+    : undefined;
 }
 
 /**
@@ -813,6 +871,21 @@ export type AdoptInput = {
    * never fail a spawn with one.
    */
   searchShard?: string;
+  /**
+   * A webhook run's first prompt, kept in this object from the adoption on: the delivery's body is
+   * the one thing `owner` cannot rebuild, so it is handed over before `owner` can answer the sender.
+   * Written write-if-absent in the same transaction as the adoption (and on a repeated adoption,
+   * before answering); the object answers `pending: true` only once it is stored. An object that
+   * does not know this field ignores it and answers without `pending`, which is how `owner` knows to
+   * use the inline begin an older object needs.
+   */
+  pendingBegin?: {
+    requestId: string;
+    prompt: string;
+    at: number;
+    deadlineAt?: number;
+    config: RunBeginConfig;
+  };
 };
 
 /**
@@ -847,6 +920,49 @@ export type BeginInput =
       /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
       spawnKey: string;
       config: WebBeginConfig;
+    }
+  | {
+      /**
+       * A run of an automation's begin: a web creation's own setup plus the first prompt a worker is
+       * given, because a run is both — `owner` decides when it starts and what it says, and nobody
+       * types in it. An `owner` built before this kind existed reads it as a worker (`kind` is not
+       * `"web"` there) and writes the same workspace, tools, title and first prompt, which is why the
+       * config carries those fields as well as its own meta.
+       */
+      kind: "automation";
+      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+      spawnKey: string;
+      /** The run's first prompt, idempotency key `automation:<automation id>:<run key>`. */
+      requestId: string;
+      prompt: string;
+      /**
+       * Epoch ms, on `owner`'s clock, past which this begin must not admit its prompt: the run's
+       * creation window (`at` + `RUN_CREATION_WINDOW_MS`). `owner` passes it for a webhook run,
+       * whose body a sender's retry could otherwise run again: a begin whose commit lands after the
+       * deadline refuses instead of submitting, so an RPC that stays in flight past the repair's
+       * release cannot admit a body the repair has already given up on. Optional in both directions
+       * of a rolling deploy: an older `owner` sends none, and an object built before this field
+       * ignores it and behaves exactly as it did.
+       */
+      deadline?: number;
+      config: RunBeginConfig;
+    }
+  | {
+      /**
+       * An automation run's begin from the prompt its own object already stores (`pending-begin:`):
+       * no prompt and no config cross the RPC again, because the object kept both when it adopted
+       * the run. A webhook creation with this build's object uses it, and so does the repair, which
+       * can therefore admit the body after the request that carried it is gone — also past the
+       * creation window. The request id still deduplicates: a submission already committed is not
+       * submitted again.
+       */
+      kind: "automation";
+      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
+      spawnKey: string;
+      /** The run's first prompt, idempotency key `automation:<automation id>:<run key>`. */
+      requestId: string;
+      /** The object uses the copy it stored at adoption, not a prompt sent here. */
+      stored: true;
     };
 
 /**
@@ -863,11 +979,57 @@ export type WebBeginConfig = {
 };
 
 /**
+ * What an automation run's begin writes into its own object: the workspace `owner` built from the
+ * automation's definition, the tools it may use (a read-only automation's allowlist), its title
+ * (the automation's name), the worker settings it starts with, and its own record of what it is a
+ * run of — the local equivalent of `AutomationRunDoc`, written here because `owner` has no
+ * conversation to keep it for.
+ *
+ * The fields a worker's begin takes are the same ones, so an object running a build that does not
+ * know this kind yet treats it as the worker it looks like. No field is a credential: a session
+ * object keeps no secret.
+ */
+export type RunBeginConfig = {
+  /** Its workspace document, its branch already named after the id it was minted. */
+  workspace?: WorkspaceState;
+  /** The tools it may use: a read-only automation's allowlist. Absent keeps every tool. */
+  tools?: readonly string[];
+  /** It keeps ask_owner: a run has no parent to ask, and the owner may answer it. */
+  keepsAskOwner: boolean;
+  /** The worker settings it starts with (speed, auto-fallback, a recorded fallback start). */
+  start: ChildStart;
+  /** Its title: the automation's name, so a sidebar row names what started it. */
+  title: string;
+  /** What it is a run of, written into its own `AutomationRunDoc` for its own row and title. */
+  run: AutomationProvenance;
+  /** The run's own meta, written under `session-meta:<conversation>` in this object, once. */
+  meta: RunSessionMeta;
+};
+
+/**
+ * The meta a run writes into its own object: the fields a sidebar row is built from that `owner`
+ * decides for it. `workspaceId` is absent for an automation with no checkout — a run reads a
+ * repository because the automation says so, and one that says nothing has no workspace of its own.
+ */
+export type RunSessionMeta = {
+  createdAt: number;
+  workspaceId?: string;
+};
+
+/**
  * A session object's own push sequence, in its own storage: a restart must not reuse a number
  * `owner` already dropped as stale. Written just before each push; only a session object ever
  * writes it.
  */
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
+
+/**
+ * `session-run-end:<conversation>` → the end of the last turn of this object's run of an automation
+ * (`SessionFacts.runEnd`), in this object's own storage: written once the turn ends and read back at
+ * a start, so a restart before the push that carries it still settles the run's row in `owner`.
+ * Nothing else is kept for it, and `owner` keeps none of this.
+ */
+const RUN_END_KEY = (conversationId: ConversationId) => `session-run-end:${conversationId}`;
 
 /**
  * The longest `area` `owner` keeps from a facts push. An area is the first line of the owner's
@@ -927,6 +1089,23 @@ const SessionFactsInput = Schema.Struct({
    * `Unknown` so a value of any type costs the push nothing, and never read below.
    */
   pullClaimed: Schema.optional(Schema.Unknown),
+  /**
+   * How the last turn of a run of an automation ended, for the row `owner` settles from it. Decoded
+   * as `Unknown` and narrowed below (`AutomationRunEndSchema`), so a value of any type — or one a
+   * later build sends — costs the push nothing but the field.
+   */
+  runEnd: Schema.optional(Schema.Unknown),
+});
+
+/**
+ * What a run of an automation's object states about the end of its turn: the same fields
+ * `AutomationRunTask` settles a run hosted in `owner` with, from the same entry. `owner` bounds and
+ * masks both strings before it stores them.
+ */
+const AutomationRunEndSchema = Schema.Struct({
+  status: Schema.Literals(["succeeded", "failed"]),
+  summary: Schema.optional(Schema.String),
+  error: Schema.optional(Schema.String),
 });
 
 /**
@@ -1792,6 +1971,27 @@ const ADOPTED_KEY = "session-home:adopted";
 const ADOPTING_KEY = "session-home:adopting";
 
 /**
+ * A run's first prompt, kept in the run's own object from the instant it is adopted: the one part of
+ * a webhook run's begin that cannot be rebuilt from `owner`'s records (the body), so the object can
+ * admit it after the request that carried it is gone. Written only for a webhook run, whether the
+ * adoption is new or was already made; write-if-absent, so the first accepted body for one request id
+ * is the one that runs. It is deleted once the submission commits.
+ */
+const STORED_BEGIN_PREFIX = "pending-begin:";
+const storedBeginKey = (requestId: string) => `${STORED_BEGIN_PREFIX}${requestId}`;
+
+type StoredBegin = {
+  /** The fully rendered first prompt: the automation's own text and the delivery's body. */
+  prompt: string;
+  /** The run's origin instant, from `owner`'s clock. */
+  at: number;
+  /** The inline begin's deadline for an older object; the stored begin needs none. */
+  deadlineAt?: number;
+  /** The setup the begin writes before its prompt: no secret, only names and paths. */
+  config: RunBeginConfig;
+};
+
+/**
  * This session's spawn depth, in its own storage: one hop further out than its parent. Written once,
  * with the adoption record, and read by the loop guard a later change adds before a session object
  * may spawn: this PR still refuses `spawn_task` in one.
@@ -2113,6 +2313,72 @@ const webClaimKey = (requestId?: string) =>
 const WEB_OPEN_PREFIX = "create-open:";
 
 const webOpenKey = (publicId: string) => `${WEB_OPEN_PREFIX}${publicId}`;
+
+/**
+ * `create-open:run:<automation id>:<run key>` → the public id `owner` minted for a run of an
+ * automation that lives in an object of its own: a run exists and is not published yet. Written in
+ * the same put as its home and its `session-origin:` record, and deleted once the run is published —
+ * the same shape of marker a web creation keeps, and the one piece of state a run's creation has
+ * beside its own row (`AutomationRun.publicId`).
+ *
+ * It sits under `create-open:` on purpose: `owner`'s existing repair probe (`list({prefix:
+ * "create-open:", limit: 1})`) finds it, so a run's creation arms the alarm it already runs. Its
+ * value is a public id, not a claim key, so a build that predates it reads the marker, finds no
+ * claim under that value, and skips it without touching it — which is exactly what its own repair
+ * does with a marker it cannot read.
+ */
+const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
+
+const runOpenKey = (automationId: string, runKey: string) =>
+  `${RUN_OPEN_PREFIX}${automationId}:${runKey}`;
+
+/** A run's open marker: a legacy value is the bare `publicId`; a fall-back adds its take-over. */
+type RunMarker = {
+  publicId: PublicSessionId;
+  takeover?: true;
+  ownedBy?: ConversationId;
+};
+
+/** The marker's two shapes as stored: a legacy string or the take-over object. */
+type StoredRunMarker = string | { publicId: string; takeover?: true; ownedBy?: number };
+
+/** The marker's two shapes at the storage boundary: a legacy string or the take-over object. */
+const RunMarkerValue = Schema.Union([
+  Schema.String,
+  Schema.Struct({
+    publicId: Schema.String,
+    takeover: Schema.optional(Schema.Literal(true)),
+    ownedBy: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  }),
+]);
+
+/**
+ * The most of a run's summary or error that is kept, matching what `AutomationRunTask` keeps for a
+ * run hosted in `owner` (automations.ts's `SUMMARY_CHARS`): a run's own object states the end of its
+ * turn in a facts push, and `owner` bounds what an unauthenticated push can store.
+ */
+const RUN_SUMMARY_CHARS = 1_000;
+
+/**
+ * Newest entries scanned for a run's final answer when its end was never written (a crash between
+ * the answer and the write): the answer is the newest assistant entry, and a boundary can place a
+ * queued input or a bookkeeping entry after it, so a few are looked at rather than only the newest.
+ */
+const RUN_END_SCAN_ENTRIES = 20;
+
+/** The two halves of a run marker's key, or undefined for a marker this build cannot read. */
+function openedRun(marker: string): { automationId: string; runKey: string } | undefined {
+  if (!marker.startsWith(RUN_OPEN_PREFIX)) return undefined;
+
+  const rest = marker.slice(RUN_OPEN_PREFIX.length);
+  const split = rest.indexOf(":");
+
+  // An automation's id is a UUID, which carries no colon: the first one ends it, and the run key is
+  // everything after it (`schedule:<due>`, `manual:<request>`, `webhook:<delivery>`).
+  if (split <= 0 || split === rest.length - 1) return undefined;
+
+  return { automationId: rest.slice(0, split), runKey: rest.slice(split + 1) };
+}
 
 /**
  * `workspace-source:<workspace id>` → the checkout a workspace was created on, written by the web
@@ -2536,6 +2802,40 @@ const PRESENCE_INTERVAL_MS = 30_000;
 const WEB_CREATION_REPAIR_MS = 30_000;
 
 /**
+ * How long a webhook creation may be in flight before it must give up instead of beginning. Its own
+ * elapsed time is measured in memory, so nothing is stored; a creation slower than this answers its
+ * sender as a delivery that has not run (503, retry) and leaves its marker, because between its
+ * record commit and its `begin` the repair cannot tell whether it is still alive.
+ *
+ * One repair pass (`WEB_CREATION_REPAIR_MS`) and half the liveness grace
+ * (`OBJECT_RUN_LIVENESS_GRACE_MS`), so a stalled creation always gives up before either the repair's
+ * window or a retry's liveness check can settle its row.
+ */
+export const RUN_CREATION_STALL_MS = 30_000;
+
+/**
+ * How old a run's creation may be before it gives up on age, and — plus one stall — before the repair
+ * may release its marker. The marker's time is the `session-origin` record's `at`, from `owner`'s
+ * clock, written in the same put that made the session exist; a creation that passed this age must
+ * not begin either, so a retry that resumes it cannot admit a body the repair is about to release.
+ *
+ * Four repair passes, long enough that a slow object is never mistaken for a dead one; the repair
+ * waits one stall more, so a begin that passed the age check is visible to `sessionBegun` before the
+ * marker is released.
+ */
+export const RUN_CREATION_WINDOW_MS = 120_000;
+
+/**
+ * How long the repair keeps asking a session object that never answers `sessionBegun` (wedged, not
+ * slow) before it leaves the marker alone: four creation windows, eight minutes. The marker is never
+ * released on that unknown — the first prompt may already have committed, and releasing would let a
+ * sender's retry run the body again — but past this age it stops being counted, so the alarm stops
+ * asking instead of waking every window for ever. A later create or an instance start probes the
+ * prefix again, and the row is released then if the object answers "not begun".
+ */
+export const RUN_CREATION_UNANSWERED_MS = 4 * RUN_CREATION_WINDOW_MS;
+
+/**
  * How many `create:` claims one repair pass reads and finishes. A pass continues where the last one
  * stopped and wraps at the end, so a session created long after the first is still probed.
  */
@@ -2802,8 +3102,8 @@ export class Agent extends DurableObject<Env> {
    * A chief answer is never cached. `CHIEF_KEY` can move to a new session, and a cached `chief:
    * true` would keep cross-project write rights for the session that is no longer the chief. A
    * cached non-chief answer can only deny cross-project rights if `CHIEF_KEY` later names that
-   * session, never grant them. Nothing on this branch writes an automation origin record yet; that
-   * arrives with the automation-runs pull request.
+   * session, never grant them. An automation run in its own object writes such an origin record, so
+   * the tracker reads it through this same path.
    */
   private issuesActorCache?:
     | {
@@ -2882,6 +3182,20 @@ export class Agent extends DurableObject<Env> {
    * `owner` stores nothing again; any newer change waits behind it.
    */
   private factsWakePending: SessionFacts | undefined;
+  /**
+   * A run of an automation's last turn, as its facts push states it (`SessionFacts.runEnd`): read
+   * back from this object's own storage at a start (`restoreRunEnd`) and recorded when a turn ends
+   * (`recordRunEnd`), so a restart between the turn and the push that carries it loses nothing.
+   */
+  private runEnd: SessionFacts["runEnd"];
+  /**
+   * Whether this instance has recorded the current turn's end: `afterRun` does that for a run that
+   * answered (now inside the generation's durable `finish` phase), the stop paths for one that
+   * stopped, and the lost-end path for one whose write never happened. Cleared when the next turn
+   * starts, so the task graph's end-of-run reading only reads the conversation when an end is
+   * really missing.
+   */
+  private runEndRecorded = false;
   /** Resends of `factsWakePending` so far; bounded so a wake that never lands frees the row. */
   private factsWakeAttempts = 0;
   private factsSeq: number | undefined;
@@ -2948,7 +3262,12 @@ export class Agent extends DurableObject<Env> {
   /** The registrations already read back on this instance: a start reads the prefix once. */
   private pullOwnedRecovered = false;
   private draftWatchAt = Infinity;
-  /** The open markers this instance could not read, so it says so once and not every window. */
+  /**
+   * Marker keys this instance has already seen or logged: the open markers it could not read (said
+   * once, not every window), the run markers whose repair it has already counted, and the run markers
+   * whose repair backoff has reached its cap. The run entries are prefixed so the unreadable check,
+   * which uses the raw key, is untouched; an eviction starts this set empty again.
+   */
   private readonly unreadableWebClaims = new Set<string>();
   /** Where the last repair pass stopped in the marker list, so a page that never drains is still walked. */
   private webRepairAfter: string | undefined;
@@ -2960,6 +3279,14 @@ export class Agent extends DurableObject<Env> {
   private webCycleOpen = 0;
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
+  /**
+   * The open run markers this repair cycle has found across all its pages. It is cumulative until a
+   * short page ends the cycle, then reset: the last page must still report an earlier page's stuck
+   * run, or a later full page would disarm the retry. The backoff stage is in the existing marker-seen
+   * set, not here, so this count and the stage cannot overwrite each other.
+   */
+  private runCycleOpen = 0;
+  private runRepairAfter: string | undefined;
   /**
    * `search-shard:current` as this instance read it (search-assignment.ts), as one shared promise: two
    * concurrent first creations read the key once, and every later creation takes the value it
@@ -4271,8 +4598,16 @@ export class Agent extends DurableObject<Env> {
     // build knows (`web` or `worker`), and no kind's name is secret text. A pushed `pullClaimed` is
     // dropped the same way: `owner` writes that one from its own claim record below. The waiters a
     // stop names are dropped from the stored value too: they are the target's own registrations,
-    // acted on below and never a fact `owner` keeps.
-    const { kind: stated, pullClaimed: _pushedClaim, waiters: pushedWaiters, ...rest } = pushed;
+    // acted on below and never a fact `owner` keeps. `runEnd` is read where it is used, and stored
+    // nowhere: it is what settles a run's row (`settleRunFromPush`), not a fact about the session
+    // the sidebar serves.
+    const {
+      kind: stated,
+      pullClaimed: _pushedClaim,
+      waiters: pushedWaiters,
+      runEnd: _pushedRunEnd,
+      ...rest
+    } = pushed;
 
     // The sessions waiting on this one, as its own object named them: a push is unauthenticated, so
     // each entry is decoded before it can wake anything — an id a waiter could be (session-waiters)
@@ -4438,6 +4773,26 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
+    // A run of an automation in an object of its own ends here: its object states the outcome of its
+    // last turn in the push it already sends, and `owner` settles the run's row from its own records —
+    // the automation its `session-origin:` record names (read above, in the same batched get) and the
+    // row that recorded this session's id — never from anything the push says about which run it is.
+    // A stopped push, and a resend of one, so a settle that was cut off is repeated rather than lost;
+    // the settle itself is idempotent and a settled row is left alone. A settle that did not land is
+    // not acknowledged: the object resends this push until `owner` has stored the run's outcome, so a
+    // run that ended cannot stay `running` just because its one push was dropped.
+    if (
+      recordedOrigin?.kind === "automation" &&
+      facts.running !== true &&
+      !(await this.settleRunFromPush(
+        recordedOrigin.automationId,
+        publicId,
+        Option.getOrUndefined(Schema.decodeUnknownOption(AutomationRunEndSchema)(pushed.runEnd)),
+        secrets,
+      ))
+    )
+      return { stored: saved.stored, woke: false };
+
     // A push that says the child stopped running is the one signal a parent gets that a remote
     // child's turn ended, so it is where a `session_turn` wait its parent registered on that child
     // wakes. Every push that says so is handed over, whatever the last one said: a start and an
@@ -4483,6 +4838,74 @@ export class Agent extends DurableObject<Env> {
     if (waiters.length) await this.wakeWaiters(publicId, current.wakeAt, waiters);
 
     return { stored: saved.stored, woke };
+  }
+
+  /**
+   * Settle a run of an automation in an object of its own from the end its object states in a push
+   * (`settleRunBySession`): one commit on the automation's document, made only by the object that
+   * hosts its session, and only while the row is still `running`.
+   *
+   * The strings are the push's, so they are masked with the same secrets the row is and bounded to
+   * the length a run settled here gets (`RUN_SUMMARY_CHARS`): a summary is a model's answer, and a
+   * secret saved since the object's own borrow must not reach a stored run.
+   *
+   * Nothing in the push says who sent it — Durable Object RPC carries no caller identity — so what
+   * bounds this is the run's own id, not the sender: only a row whose `publicId` is the pushed id and
+   * which is still `running` can be settled, and it is settled once. A push for any other session, or
+   * for a row already settled, writes nothing.
+   *
+   * A failure is logged and never throws: the facts are already stored, and the answer says the
+   * settle did not land, so the object's own resend path retries the push (and this commit) instead
+   * of treating the stop as acknowledged.
+   *
+   * Answers whether nothing is left unsettled: `true` when there is no run end to store, the row is
+   * already settled, or this commit landed; `false` only when the commit that stores the outcome
+   * failed.
+   */
+  private async settleRunFromPush(
+    automationId: string,
+    publicId: string,
+    parsed: typeof AutomationRunEndSchema.Type | undefined,
+    secrets: readonly string[],
+  ): Promise<boolean> {
+    if (parsed === undefined) return true;
+
+    // One read first, so a repeated stopped push for a run that is already settled commits nothing:
+    // every push after the end carries the same outcome, and only the first may write it.
+    const state = await this.automationState(automationId);
+
+    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running"))
+      return true;
+
+    const text = (value: string | undefined) =>
+      value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
+
+    try {
+      await this.harness.commit(
+        (tx) =>
+          settleRunBySession(
+            tx,
+            automationId,
+            publicId,
+            {
+              status: parsed.status,
+              ...(parsed.summary !== undefined && { summary: text(parsed.summary) ?? "" }),
+              ...(parsed.error !== undefined && { error: text(parsed.error) ?? "" }),
+            },
+            Date.now(),
+          ),
+        BACKGROUND_CONTEXT,
+      );
+
+      return true;
+    } catch (error) {
+      console.warn("automation_run_settle_failed", {
+        event: "automation_run_settle_failed",
+        ...exceptionDetails(error),
+      });
+
+      return false;
+    }
   }
 
   /**
@@ -5305,6 +5728,11 @@ export class Agent extends DurableObject<Env> {
         : await this.ctx.storage.get<ClaimRead>([...open.values()]);
 
     for (const [marker, claimKey] of open) {
+      // A run of an automation's marker (`create-open:run:`) is its own creation's: its value is a
+      // public id rather than a claim key, and `repairAutomationRuns` finishes it in this same
+      // window. Left exactly as it is here, and counted for nobody.
+      if (marker.startsWith(RUN_OPEN_PREFIX)) continue;
+
       const outcome = await this.finishOpenCreation(claimKey, recorded.get(claimKey));
 
       if (outcome === "unreadable") {
@@ -5423,6 +5851,14 @@ export class Agent extends DurableObject<Env> {
    * it while it is set — including the one at the end of the alarm pass that ran the repair.
    */
   private async armWebCreationRepair() {
+    // A creation, a progress path or a different open creation is activity on the main cadence: it
+    // resets the run repair's in-memory backoff. A repair's own failed attempt deliberately does not
+    // call this, so its consecutive no-progress stage survives to the end of the alarm and chooses the
+    // next delay. The cycle's cumulative open count is left alone: an arm outside the repair must not
+    // make a full page forget the pages after it.
+    for (let stage = 0; stage <= 6; stage += 1)
+      this.unreadableWebClaims.delete(`run-backoff-stage:${stage}`);
+
     // Never later than it already is: a marker a start probe found is due now, and a create must not push
     // that repair a window out from under it.
     this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
@@ -5909,10 +6345,11 @@ export class Agent extends DurableObject<Env> {
    * The search object a new parentless session takes: the current number, read from `owner`'s own
    * small key at most once per instance.
    *
-   * It is read only by a creation that is about to assign — `createSessionObjectNow`, on the branch
-   * that writes the claim — so a deployment that creates no session in an object of its own (the
-   * setting off, every session `owner` hosts) never reads it, and the alarm's fullness check never has
-   * a number to check. A session that inherits its parent's object never reads it either, and neither
+   * It is read only by a creation that is about to assign — `createSessionObjectNow` (a web start),
+   * on the branch that writes its claim, and `finishAutomationRun` for a run of an automation, both
+   * right before the write that brings the session into being — so a deployment that creates no
+   * session in an object of its own (the setting off, every session `owner` hosts) never reads it,
+   * and the alarm's fullness check never has a number to check. A session that inherits its parent's object never reads it either, and neither
    * does a retry: both have their name already.
    *
    * Absent is SEARCH_SHARD_FIRST, and so is a stored value this build cannot decode: the key is
@@ -6275,13 +6712,17 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId));
 
     const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+      Schema.decodeUnknownOption(StoredCreatedSessionOrigin)(
+        recorded.get(sessionOriginKey(publicId)),
+      ),
     );
 
-    // Both legs are required, as `ownerAutomations` requires them: a web creation writes no parent
-    // record and a spawned worker writes no web origin, so either alone would refuse this; both
+    // Both legs are required, as `ownerAutomations` requires them: a creation writes no parent
+    // record and a spawned worker writes no origin, so either alone would refuse this; both
     // together mean a later creation path that gains one record without the other still cannot pass.
     // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
+    // Either kind of record `owner` created itself is one — a web start and a run of an automation —
+    // because a run `owner` hosts is a session any web-rooted session may message on main.
     if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
       return undefined;
 
@@ -6371,7 +6812,8 @@ export class Agent extends DurableObject<Env> {
    *
    * `owner` decides, from its own records, whether this session may read the target at all — the
    * family edges `child-parent:`, then the read-only veto, then the widest leg (its root is the web
-   * app) — and answers the target's state with `stateOnly`. Only a running target is registered,
+   * app, or a run of an automation, which the permission readers treat as web-started) — and answers the target's
+   * state with `stateOnly`. Only a running target is registered,
    * and the registration is a write in the TARGET's own object (`registerWaiter`), named by the
    * waiter `owner` can reach: the calling object's own stored identity in a session object, and the
    * caller's address here. `owner` stores nothing of it, and this method writes nothing itself.
@@ -6662,8 +7104,9 @@ export class Agent extends DurableObject<Env> {
    * itself exactly as on every call it makes (`this.callerName()`); nothing in the message says who
    * sent it, and nothing the sender claims about itself is read beyond that id.
    *
-   * Allowed: a sender whose root origin `owner` recorded as the web app's — the same walk a hosted
-   * session's reach takes (`hostedFrom`) — and a sender `owner` recorded as the target's parent or
+   * Allowed: a sender whose root origin `owner` recorded as the web app's, or as a run of an
+   * automation (which reads as web-started on main) — the same walk a hosted session's reach takes
+   * (`hostedFrom`) — and a sender `owner` recorded as the target's parent or
    * child (`child-parent:`, in either direction). That edge is `owner`'s own record and needs no
    * children document: once `pruneChildren` forgets an entry, main's `hostedChild` stops answering
    * it, while this rung still reaches the child the record names. Any other root (a GitHub or
@@ -6718,10 +7161,11 @@ export class Agent extends DurableObject<Env> {
     const related = edges.parent || edges.child;
 
     // What a web-started session may message is what it could message if `owner` hosted it: any
-    // session here, and any session `owner` created itself in an object of its own. An automation
-    // run under a web root changes nothing: `startedFromWeb` never reads the run, so a session
-    // `owner` hosts under one reaches every session, and so does this one.
-    const web = sender?.origin?.kind === "web";
+    // session here, and any session `owner` created itself in an object of its own. A run of an
+    // automation is one of those senders: `owner`-hosted it is an ownerless conversation with no
+    // thread, so `startedFromWeb` reads it as web-started and it reaches every session on main; its
+    // own record says so here, and the origin is `owner`'s, never the caller's claim.
+    const web = sender?.origin?.kind === "web" || sender?.origin?.kind === "automation";
 
     // A read-only session stays within its own family, as `reach`'s rule says. `owner` can read the
     // workspace of a session it hosts; a session in an object of its own keeps its own, and narrows
@@ -6750,12 +7194,15 @@ export class Agent extends DurableObject<Env> {
     const parent = recorded.get(remoteParentKey(publicId));
 
     const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredSessionOrigin)(recorded.get(sessionOriginKey(publicId))),
+      Schema.decodeUnknownOption(StoredCreatedSessionOrigin)(
+        recorded.get(sessionOriginKey(publicId)),
+      ),
     );
 
     // The home has to name this very object, as `homedTarget` requires. Then either a session
-    // `owner` created itself with no parent — a web start, the one such creation path — or one of
-    // the edges above; a session another session spawned is its parent's, never a web session's.
+    // `owner` created itself with no parent — a web start or a run of an automation, both sessions a
+    // web-rooted session may message on main — or one of the edges above; a session another session
+    // spawned is its parent's, never a web session's.
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || edges.parent;
 
@@ -7021,10 +7468,11 @@ export class Agent extends DurableObject<Env> {
    * `owner` is the only object that keeps the records saying who may read whom, so it decides here
    * exactly as it does for `task_status` (`statusInHomedObject`, `statusInHostedConversation`: the
    * two family edges, then the read-only veto, then the widest leg — the caller's root is the web
-   * app), and answers the target's state. Only a running target is registered as a waiter, and that
-   * is a write in the TARGET's own object (`registerWaiter`), named by the caller's own stored
-   * identity; `owner` stores nothing of it, and there is no second rule anywhere: a wait is allowed
-   * exactly where a status read is.
+   * app, or a run of an automation, which the permission readers treat as web-started) — and answers the
+   * target's state. Only a running target is registered as a waiter, and that is a write in the
+   * TARGET's own object (`registerWaiter`), named by the caller's own stored identity; `owner`
+   * stores nothing of it, and there is no second rule anywhere: a wait is allowed exactly where a
+   * status read is.
    *
    * A target `owner` hosts as a conversation has no object of its own to register in, and `owner`
    * keeps no wait state: the answer says `registered: false` and nothing is written anywhere, so
@@ -7237,9 +7685,11 @@ export class Agent extends DurableObject<Env> {
 
   /**
    * Whether a session in an object of its own may reach every session, from `owner`'s own records:
-   * the origin the walk through `hostedFrom` ends at is the web app, and a chain ending at a
-   * conversation here is not read-only (a read-only root's workers inherit that, `childWorkspace`,
-   * so this refuses exactly what main's own read-only leg refuses).
+   * the origin the walk through `hostedFrom` ends at is the web app or a run of an automation (on
+   * main such a run is an ownerless conversation with no thread, so it reads as web-started and
+   * reaches every session), and a chain ending at a conversation here is not read-only (a read-only
+   * root's workers inherit that, `childWorkspace`, so this refuses exactly what main's own read-only
+   * leg refuses).
    *
    * The caller's own answer is never asked: inside a session object every adopted conversation is
    * `ownerless` with no thread, so `startedFromWeb` there says yes for a spawned worker too.
@@ -7247,7 +7697,13 @@ export class Agent extends DurableObject<Env> {
   private async webRooted(from: PublicSessionId) {
     const host = await this.hostedFrom(from);
 
-    if (host === undefined || host.origin?.kind !== "web") return false;
+    // A run of an automation is web-rooted for the same reason a run `owner` hosts is: on main its
+    // own conversation is `ownerless` with no thread, so `startedFromWeb` (and with it `reachesAll`)
+    // answers true. The read-only veto is not repeated here: it is the caller's own workspace, which
+    // a session object applies before it asks (`statusFrom`/`waitFrom`'s `readOnly`), exactly as
+    // main's `reach` reads it in the object hosting the caller.
+    if (host === undefined || (host.origin?.kind !== "web" && host.origin?.kind !== "automation"))
+      return false;
 
     return !(
       "parent" in host &&
@@ -7486,6 +7942,119 @@ export class Agent extends DurableObject<Env> {
    * belongs to a later turn and a resend of this stop must not complete it. Absent on a stop stored
    * before `owner` recorded one, which wakes whoever waits now.
    */
+  /**
+   * The MCP servers this run was admitted with, from the `AutomationRunDoc` its own begin wrote: a
+   * run `owner` hosts is scoped from exactly that copy (`mcpScope`), so a run in an object of its own
+   * is too. `owner` asks the object that hosts the run, because the answer is what the run started
+   * with — never what the automation's definition says now. Undefined when this object hosts no run.
+   */
+  /**
+   * Whether this run's first prompt is committed, from the submission the library keeps for its
+   * request id: `owner` asks before it settles a creation it could not finish, so a run whose first
+   * prompt was admitted is published and kept rather than released and started again. The adoption
+   * record's `begun` is the publication mark and is false in exactly that window, so it is not read
+   * here. No write.
+   */
+  async sessionBegun(requestId: string): Promise<boolean> {
+    this.sessionOnly();
+
+    const conversation = this.adopted?.conversation;
+    const request = canonicalSessionId(requestId.trim());
+
+    // The bound `startAutomationRun` itself allows: `automation:<automationId>:<runKey>`, with an
+    // automation id up to 64 characters and a run key up to 400 (`webhook:<delivery>`, whose delivery
+    // id may be 200). A shorter bound here would answer "not begun" without reading storage for a
+    // long webhook delivery, and `owner` would release an id whose prompt it had admitted.
+    if (conversation === undefined || request.length === 0 || request.length > 500) return false;
+
+    // The committed submission itself: `begin` submits the run's first prompt under
+    // `automation:<automationId>:<runKey>`, and the library keeps one record per request id, so this
+    // says exactly "the prompt is in the conversation" — not "the publication ran" (which is what
+    // the adoption record's `begun` says, and which is false in the very window `owner` asks about).
+    return await this.submissionCommitted(conversation, request);
+  }
+
+  /**
+   * Finish a webhook run's creation from the prompt this object stored at adoption: `owner` calls it
+   * when the request that carried the body is gone (a retry, or the repair), so the body runs once
+   * without the sender. `begun: true` means the submission is committed (just now, or already);
+   * `begun: false` means there is neither a stored copy nor a committed submission, the only answer
+   * that lets `owner` release the run after its window. A throw is an object that cannot say.
+   *
+   * A stored copy is always begun, whatever its age: the body is durable, and the request id means a
+   * concurrent begin cannot admit it twice. The copy is deleted after the submission commits; a crash
+   * between the two leaves it, and the committed submission makes the next call submit nothing.
+   */
+  async finishStoredBegin(requestId: string): Promise<{ begun: boolean }> {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+    const request = canonicalSessionId(requestId.trim());
+
+    if (adopted === undefined || request.length === 0 || request.length > 500)
+      return { begun: false };
+
+    const key = storedBeginKey(request);
+    const stored = await this.ctx.storage.get<StoredBegin>(key);
+
+    if (stored === undefined)
+      return { begun: await this.submissionCommitted(adopted.conversation, request) };
+
+    const answer = await this.begin({
+      kind: "automation",
+      spawnKey: adopted.spawnKey,
+      requestId: request,
+      stored: true,
+    });
+
+    if ("error" in answer) {
+      // A concurrent begin may have submitted and deleted the copy between this call's read and its
+      // own: the committed submission is the same answer, and a retry must not be an unknown.
+      if (await this.submissionCommitted(adopted.conversation, request)) return { begun: true };
+
+      throw new Error(answer.error);
+    }
+
+    await this.ctx.storage.delete(key);
+
+    return { begun: true };
+  }
+
+  /** Drop a stored first prompt without beginning it: part 3's fallback, not used by this build. */
+  async discardStoredBegin(requestId: string): Promise<void> {
+    this.sessionOnly();
+
+    const request = canonicalSessionId(requestId.trim());
+
+    if (request.length === 0 || request.length > 500) return;
+
+    await this.ctx.storage.delete(storedBeginKey(request));
+  }
+
+  /** Whether this object's conversation already holds the submission for `request`. */
+  private async submissionCommitted(
+    conversation: AdoptedSession["conversation"],
+    request: string,
+  ): Promise<boolean> {
+    const submission = await this.harness.commit(
+      async (tx) => await tx.submissionByRequest(conversation, request),
+      BACKGROUND_CONTEXT,
+    );
+
+    return submission !== undefined;
+  }
+
+  async automationRunServers(): Promise<readonly string[] | undefined> {
+    this.sessionOnly();
+
+    const conversation = this.adopted?.conversation;
+
+    if (conversation === undefined) return undefined;
+
+    return (await this.harness.snapshot(AutomationRunDoc, conversation, BACKGROUND_CONTEXT))?.run
+      ?.mcpServers;
+  }
+
   async childTurnEnded(childPublicId: string, cutoff?: number) {
     this.sessionOnly();
 
@@ -7940,6 +8509,54 @@ export class Agent extends DurableObject<Env> {
    * after it, so a retried or interrupted adoption still ends with exactly one conversation.
    * Idempotent on `spawnKey`: a second call answers with the same conversation and creates nothing.
    */
+  /** The validated record a hand-off stores, or undefined when it names no request id. */
+  private pendingBeginRecord(
+    pending: AdoptInput["pendingBegin"],
+  ): { requestId: string; record: StoredBegin } | undefined {
+    if (pending === undefined) return undefined;
+
+    const requestId = canonicalSessionId(pending.requestId.trim());
+
+    if (requestId.length === 0 || requestId.length > 500) return undefined;
+
+    return {
+      requestId,
+      record: {
+        prompt: pending.prompt,
+        at: pending.at,
+        ...(pending.deadlineAt !== undefined && { deadlineAt: pending.deadlineAt }),
+        config: pending.config,
+      },
+    };
+  }
+
+  /**
+   * Store a hand-off on an already adopted object, write-if-absent. A copy that is already there is
+   * `stored`; a new one past its deadline is `refused` and not written (the object's clock is the
+   * one that decides, so a request that lands after the repair's release cannot leave an orphan);
+   * no hand-off at all is `skipped`.
+   */
+  private async storePendingBegin(
+    pending: AdoptInput["pendingBegin"],
+  ): Promise<"stored" | "refused" | "skipped"> {
+    const prepared = this.pendingBeginRecord(pending);
+
+    if (prepared === undefined) return "skipped";
+
+    return await this.ctx.storage.transaction(async (tx) => {
+      const key = storedBeginKey(prepared.requestId);
+
+      if ((await tx.get<StoredBegin>(key)) !== undefined) return "stored";
+
+      if (prepared.record.deadlineAt !== undefined && Date.now() > prepared.record.deadlineAt)
+        return "refused";
+
+      await tx.put(key, prepared.record);
+
+      return "stored";
+    });
+  }
+
   adopt(input: AdoptInput) {
     // Serialised: a second call (a retry, or a concurrent spawn) waits for the first, then finds
     // its completed record rather than creating a conversation of its own.
@@ -7975,9 +8592,33 @@ export class Agent extends DurableObject<Env> {
             // it for good, so a retry cannot rename what the session is. An object first adopted by
             // a build that predates the field has none, and it is a worker — the only kind there was
             // (session-directory.ts).
-            return recorded.spawnKey === input.spawnKey
-              ? { publicId: recorded.publicId, conversationId: String(recorded.conversation) }
-              : { error: `This object already hosts ${recorded.publicId}` };
+            if (recorded.spawnKey !== input.spawnKey)
+              return { error: `This object already hosts ${recorded.publicId}` };
+
+            // A webhook retry hands its body again: it is stored if the first attempt did not get
+            // that far, and the answer says so before `owner` may acknowledge the sender.
+            const pending = yield* attempt("session.adopt.pending", () =>
+              this.storePendingBegin(input.pendingBegin),
+            );
+
+            if (pending === "stored")
+              return {
+                publicId: recorded.publicId,
+                conversationId: String(recorded.conversation),
+                pending: true as const,
+              };
+
+            if (pending === "refused")
+              return {
+                publicId: recorded.publicId,
+                conversationId: String(recorded.conversation),
+                refused: true as const,
+              };
+
+            return {
+              publicId: recorded.publicId,
+              conversationId: String(recorded.conversation),
+            };
           }
 
           // An adoption interrupted between recording the intent and recording the conversation: the
@@ -8049,6 +8690,14 @@ export class Agent extends DurableObject<Env> {
               isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
           };
 
+          // A webhook run's body is written with the adoption, in the same transaction that makes
+          // this object host the session: after that commit the prompt has a durable copy, so
+          // `owner` may acknowledge the sender even if the request that carried it dies. A copy that
+          // would land past its deadline is refused here, on this object's clock, and never written.
+          const pendingBegin = this.pendingBeginRecord(input.pendingBegin);
+          let pendingStored: boolean = false;
+          let pendingRefused: boolean = false;
+
           // The completed record replaces the intent in one write: an object either hosts a session
           // or is adopting one, never both, and a second start reads the same record back. Its depth
           // (one hop further out than its parent) lands in that same write and nowhere else, so no
@@ -8059,6 +8708,25 @@ export class Agent extends DurableObject<Env> {
               await tx.delete(ADOPTING_KEY);
 
               if (input.parentDepth !== undefined) await tx.put(DEPTH_KEY, input.parentDepth + 1);
+
+              if (pendingBegin !== undefined) {
+                const key = storedBeginKey(pendingBegin.requestId);
+                const existing = await tx.get<StoredBegin>(key);
+
+                if (existing !== undefined) {
+                  // Write-if-absent: the first body accepted for this request id is the one that
+                  // runs, whatever a later hand-off for the same delivery says.
+                  pendingStored = true;
+                } else if (
+                  pendingBegin.record.deadlineAt !== undefined &&
+                  Date.now() > pendingBegin.record.deadlineAt
+                ) {
+                  pendingRefused = true;
+                } else {
+                  await tx.put(key, pendingBegin.record);
+                  pendingStored = true;
+                }
+              }
             }),
           );
 
@@ -8066,7 +8734,24 @@ export class Agent extends DurableObject<Env> {
           // children registry holds it, so an object that only adopts cannot show a row.
           this.adopted = record;
 
-          return { publicId: record.publicId, conversationId: String(conversation.id) };
+          if (pendingStored)
+            return {
+              publicId: record.publicId,
+              conversationId: String(conversation.id),
+              pending: true as const,
+            };
+
+          if (pendingRefused)
+            return {
+              publicId: record.publicId,
+              conversationId: String(conversation.id),
+              refused: true as const,
+            };
+
+          return {
+            publicId: record.publicId,
+            conversationId: String(conversation.id),
+          };
         }),
       ),
     );
@@ -8232,6 +8917,153 @@ export class Agent extends DurableObject<Env> {
           this.watchOwnRunsOnce();
 
           return { ok: true, publicId: adopted.publicId, ...(chief && { chief: true as const }) };
+        }
+
+        // A run of an automation's begin: its own checkout, the tools it may use, its title and its
+        // own record of what it is a run of, then the first prompt `owner` wrote for it. Nothing in
+        // any of it waits for an answer the way `owner`'s task would: the run *is* this session, and
+        // its object settles its row by the facts it already pushes when its turn ends.
+        if (input.kind === "automation") {
+          // A webhook run's begin may come from the copy its object stored at adoption: no prompt
+          // and no config cross the RPC again, and the copy is deleted once the submission commits.
+          // An older `owner` sends the prompt itself, exactly as before.
+          let prompt: string;
+          let deadline: number | undefined;
+          let config: RunBeginConfig;
+          let storedKey: string | undefined;
+
+          if ("stored" in input && input.stored === true) {
+            const key = storedBeginKey(input.requestId);
+
+            const stored = yield* attempt("session.begin.stored", () =>
+              this.ctx.storage.get<StoredBegin>(key),
+            );
+
+            if (stored === undefined) return { error: "This run's stored first prompt is gone" };
+
+            prompt = stored.prompt;
+            // A stored body is already durable: it is admitted whatever the clock says, and its
+            // request id means no concurrent begin can submit it twice. The copy's `deadlineAt` is
+            // only for the inline path an older object uses.
+            deadline = undefined;
+            config = stored.config;
+            storedKey = key;
+          } else if ("prompt" in input) {
+            prompt = input.prompt;
+            deadline = input.deadline;
+            config = input.config;
+          } else return { error: "This begin names no prompt" };
+
+          const { workspace, tools, keepsAskOwner, start, title, run, meta } = config;
+
+          // One commit: where it works, the tools it may use, whether it keeps ask_owner, and the
+          // record its own row and title are built from (`AutomationRunDoc` — the same document
+          // `owner` writes for a run it hosts, so `session-list.ts` needs to know nothing new).
+          // Writing the same values again is the retry, and a run's record is never rewritten.
+          yield* attempt("session.begin.run", () =>
+            this.harness.commit(async (tx) => {
+              const id = adopted.conversation;
+
+              if (workspace) {
+                const state = await tx.doc(ConversationWorkspace, id);
+
+                // Its setup is already written: a repeated begin writes nothing.
+                if (state.config === null) Object.assign(state, workspace);
+              }
+
+              const doc = await tx.doc(AgentDoc, id);
+
+              if (tools) doc.tools = [...tools];
+
+              if (!keepsAskOwner) doc.modelTools = { remove: [ASK_OWNER_TOOL_NAME] };
+
+              const record = await tx.doc(AutomationRunDoc, id);
+
+              if (!record.run)
+                record.run = {
+                  automationId: run.automationId,
+                  name: run.name,
+                  trigger: run.trigger,
+                  mcpServers: [...run.mcpServers],
+                };
+            }, BACKGROUND_CONTEXT),
+          );
+
+          // Its title is the automation's name: written once, and never over one the session has
+          // set for itself since. Its record above is what keeps a model call from titling it,
+          // exactly as it does for a run `owner` hosts (`autoTitle`).
+          yield* attempt("session.begin.run.title", async () => {
+            const key = sessionMetadataKey(adopted.conversation);
+            const existing = await this.ctx.storage.get<SessionMetadata>(key);
+
+            if (existing?.title !== undefined) return;
+
+            await this.ctx.storage.put(key, { ...existing, title } satisfies SessionMetadata);
+          });
+
+          // Its own meta, written once: when `owner` created it and — for an automation with a
+          // checkout — the workspace its row belongs to. A field already there is one the session
+          // has since chosen for itself, and a repeat finds every field present.
+          yield* attempt("session.begin.run.meta", () =>
+            this.ctx.storage.transaction(async (tx) => {
+              const key = sessionMetadataKey(adopted.conversation);
+              const existing = await tx.get<SessionMetadata>(key);
+
+              const patch: SessionMetadata = {
+                ...(existing?.createdAt === undefined && { createdAt: meta.createdAt }),
+                ...(existing?.workspaceId === undefined &&
+                  meta.workspaceId !== undefined && { workspaceId: meta.workspaceId }),
+              };
+
+              if (!Object.keys(patch).length) return;
+
+              await tx.put(key, { ...existing, ...patch });
+            }),
+          );
+
+          // The worker start a local spawn records, through the same code: speed, auto-fallback and
+          // — when its model can't run — the fallback it starts on, which is what a run `owner` hosts
+          // gets from `automationStarted`.
+          yield* attempt("session.begin.run.start", () =>
+            this.recordChildStart(
+              adopted.conversation,
+              { spawned: false, ...start },
+              meta.createdAt,
+            ),
+          );
+
+          // The first prompt: one input per request id, so a retried create starts one turn and a
+          // repair never starts a second one. The deadline is checked inside this commit, on this
+          // object's own clock: past it the repair may already have released the run, and submitting
+          // would admit the body a sender's retry then runs a second time. A refusal writes nothing,
+          // so the row and marker stay for the repair.
+          const admitted = yield* attempt("session.begin.run.prompt", () =>
+            conversation.commit(async (tx) => {
+              if (deadline !== undefined && Date.now() > deadline) return false;
+
+              await conversation.submit(tx, {
+                type: "input",
+                content: prompt,
+                requestId: input.requestId,
+                whenBusy: "steer",
+              });
+
+              return true;
+            }, BACKGROUND_CONTEXT),
+          );
+
+          if (!admitted)
+            return { error: "The run's creation deadline passed before its first prompt" };
+
+          // The submission is committed: the stored copy has done its job. A crash between the two
+          // leaves it, and the submission check means the next begin submits nothing.
+          if (storedKey !== undefined)
+            yield* attempt("session.begin.stored.delete", () => this.ctx.storage.delete(storedKey));
+
+          // Watch its runs from the first prompt, before `owner` publishes it.
+          this.watchOwnRunsOnce();
+
+          return { ok: true, publicId: adopted.publicId };
         }
 
         const { workspace, tools, keepsAskOwner, start, title } = input.config;
@@ -8602,6 +9434,11 @@ export class Agent extends DurableObject<Env> {
             conversation.abort(BACKGROUND_CONTEXT, { background: true }),
           );
 
+          // A cancel reaches the session the same way the web's Stop does, so a run here records
+          // its end the same way: `failed`/"Stopped", as `AutomationRunTask.abort` settles one
+          // `owner` hosts.
+          yield* Effect.promise(() => this.recordStoppedRunEnd(adopted.conversation));
+
           stopped = true;
         }
 
@@ -8745,6 +9582,10 @@ export class Agent extends DurableObject<Env> {
     // builds the facts now and only a newer `seq` is stored at the other end.
     this.remoteFactsChanged();
 
+    // A run whose turn ended before an eviction still owes `owner` its end, which this object keeps
+    // in its own storage: one read per instance, and the push that carries it is armed here.
+    if (this.adopted.kind === "automation") void this.restoreRunEnd().catch(() => undefined);
+
     // A run that failed before an eviction still owes `owner` its notice: the record is read back
     // and resent once per instance, with the run key it was queued under.
     void this.recoverRunFailures().catch(() => undefined);
@@ -8857,14 +9698,28 @@ export class Agent extends DurableObject<Env> {
     const ended = this.factsRunning === true;
     this.factsRunning = running;
 
-    if (running) this.watchOwnActivity(id);
-    else {
+    if (running) {
+      // A new run: whatever ended before is no longer "the current interrupt", and the previous
+      // turn's end is not this one's.
+      this.interruptedRun = undefined;
+      this.runEndRecorded = false;
+      this.watchOwnActivity(id);
+    } else {
       this.stopOwnActivity();
 
       // A run that actually ended without this session having published: the registry commit
       // precedes the publication, so `owner` can say by now whether the spawn's record landed.
       // The watcher's first reading of an idle graph is not an end and asks nothing.
-      if (ended) void this.healPublication();
+      if (ended) {
+        void this.healPublication();
+
+        // And a run of an automation that ended must have its end recorded: `afterRun` does it for
+        // an answer (inside the generation's durable finish phase), the stop paths for a stop, so
+        // this reads the conversation only when none of them did — a failed turn, or a write that
+        // never landed. Guarded by the kind before any call, so every other session pays nothing.
+        if (this.adopted?.kind === "automation" && !this.runEndRecorded)
+          this.ctx.waitUntil(this.recordLostRunEnd(id));
+      }
     }
 
     this.remoteFactsChanged();
@@ -9882,6 +10737,217 @@ export class Agent extends DurableObject<Env> {
   }
 
   /** This session's own row, built by the same builder as a local one, with its public id. */
+  /**
+   * Record how a run of an automation's turn ended, in this object's own storage and for the facts
+   * push that follows: the same reading of the answer `AutomationRunTask` makes for a run `owner`
+   * hosts — the assistant messages' text, the last one's stop reason and its error.
+   *
+   * Only a run has any use for it; every other session returns before reading anything. The write is
+   * one key, and the push it arms states it (`SessionFacts.runEnd`); `owner` settles the run's row
+   * from it, using its own records to find which run that is.
+   */
+  private async recordRunEnd(conversationId: ConversationId, answer: EntryId) {
+    if (this.adopted?.kind !== "automation") return;
+
+    const entry = await this.harness.commit(
+      (tx) => tx.entry(AssistantEntry, answer),
+      BACKGROUND_CONTEXT,
+    );
+
+    const messages = (entry?.model ?? []).filter((message) => message.role === "assistant");
+
+    const text = messages
+      .flatMap((message) =>
+        message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+      )
+      .join("\n")
+      .trim();
+
+    const last = messages.at(-1);
+
+    const end: NonNullable<SessionFacts["runEnd"]> =
+      last?.stopReason === "error" || last?.stopReason === "aborted"
+        ? {
+            status: "failed",
+            error:
+              last.stopReason === "aborted"
+                ? "Stopped"
+                : (last.errorMessage ?? "Model request failed").slice(0, RUN_SUMMARY_CHARS),
+          }
+        : { status: "succeeded", summary: text.slice(0, RUN_SUMMARY_CHARS) };
+
+    await this.writeRunEnd(conversationId, end);
+  }
+
+  /**
+   * Store one turn's end and arm the push that states it (`SessionFacts.runEnd`): the one write
+   * every end path makes, so a start can read it back (`restoreRunEnd`) and `owner` settles the
+   * row once from it. `runEndRecorded` is the instance's answer for the task graph, which must not
+   * read the conversation again for an end that is already here.
+   */
+  private async writeRunEnd(
+    conversationId: ConversationId,
+    end: NonNullable<SessionFacts["runEnd"]>,
+  ) {
+    await this.ctx.storage.put(RUN_END_KEY(conversationId), end);
+
+    this.runEnd = end;
+    this.runEndRecorded = true;
+    this.remoteFactsChanged();
+  }
+
+  /**
+   * The end of a run's turn that stopped without an answer, as the task that would have hosted it
+   * states it: `AutomationRunTask`'s abort handler settles `failed`/`Stopped`, and its deliver
+   * phase settles every other unanswered end — a model error, a turn limit, a run whose restarts
+   * ran out — `failed` with "The run ended without an answer".
+   *
+   * `interrupted` is "Interrupt and send now" (`finishInterrupt`): that stops only the generation,
+   * and a run `owner` hosts is not its task's abort then but its deliver phase, reading the
+   * submission's unanswered settlement, so its text is the deliver phase's.
+   */
+  private stoppedRunEnd(reason: string, interrupted: boolean): NonNullable<SessionFacts["runEnd"]> {
+    return {
+      status: "failed",
+      error: reason === "aborted" && !interrupted ? "Stopped" : "The run ended without an answer",
+    };
+  }
+
+  /**
+   * Record the end of an automation run's turn that ended without an answer — the end `afterRun`
+   * never sees, since Pi runs it only for a run that answered — in this object's own storage and
+   * the facts push that follows, exactly as `recordRunEnd` records an answered one.
+   *
+   * Pi's live document says why the run ended (`runFailure`). None means the run answered, or none
+   * ended: an answered run holds `afterRun` from its answer's own commit, so an abort cannot mark it
+   * failed, and its `afterRun` records its own end. Every path that can end a turn unanswered calls
+   * this: a stop (`abort`, the object's `stop` for a cancel), the task graph seeing a run fail, and
+   * a start that finds the end was never written (a restart between the end and the push). `owner`
+   * settles the row once however often this records the same end.
+   */
+  private async recordStoppedRunEnd(
+    conversationId: ConversationId,
+    interrupted = this.interruptedRun === conversationId,
+  ) {
+    if (this.adopted?.kind !== "automation") return false;
+
+    try {
+      const live = await this.harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT);
+
+      if (live?.runFailure === undefined) return false;
+
+      const end = this.stoppedRunEnd(live.runFailure.reason, interrupted);
+
+      await this.writeRunEnd(conversationId, end);
+
+      return true;
+    } catch (error) {
+      // Best effort, like every other end-of-turn record: the next start reads the live document
+      // again and the settle it owes `owner` is not lost by a failed write or read here.
+      console.warn("automation_run_end_failed", {
+        event: "automation_run_end_failed",
+        ...exceptionDetails(error),
+      });
+
+      return false;
+    }
+  }
+
+  /**
+   * The newest committed assistant entry of a conversation, when a run's end is missing: the entry
+   * `afterRun` would have been handed as the run's answer, read back from what the conversation
+   * durably holds. Undefined for a run that never answered.
+   */
+  private async lastAnswerEntry(conversationId: ConversationId): Promise<EntryId | undefined> {
+    const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+
+    if (!conversation) return undefined;
+
+    const page = await conversation.entries(
+      { order: "descending" },
+      RUN_END_SCAN_ENTRIES,
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+
+    for (const entry of page.items)
+      if (entry.model?.some((message) => message.role === "assistant")) return entry.id;
+
+    return undefined;
+  }
+
+  /**
+   * Record the end of an automation run whose own object never wrote one, from what the conversation
+   * durably holds: a live turn means its end is still to come; `runFailure` says why one ended
+   * unanswered (the stop and failure paths of `recordStoppedRunEnd`); with neither, the newest
+   * assistant entry is the answer `afterRun` would have read, and `recordRunEnd` builds exactly the
+   * same summary from it. So a crash between an answer and the write `afterRun` makes — or a hook
+   * that failed — cannot leave the row `running`.
+   *
+   * Runs at a start (`restoreRunEnd`) and when the task graph sees the run end; `runEndRecorded`
+   * keeps the normal answer path from reading the conversation again.
+   */
+  private async recordLostRunEnd(conversationId: ConversationId): Promise<boolean> {
+    if (this.adopted?.kind !== "automation") return false;
+
+    try {
+      const live = await this.harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT);
+
+      if (live?.run !== undefined) return false;
+
+      if (live?.runFailure !== undefined)
+        return await this.recordStoppedRunEnd(
+          conversationId,
+          this.interruptedRun === conversationId ||
+            (await this.ctx.storage.get<boolean>(interruptKey(conversationId))) === true,
+        );
+
+      const answer = await this.lastAnswerEntry(conversationId);
+
+      if (answer === undefined) return false;
+
+      await this.recordRunEnd(conversationId, answer);
+
+      return true;
+    } catch (error) {
+      console.warn("automation_run_end_failed", {
+        event: "automation_run_end_failed",
+        ...exceptionDetails(error),
+      });
+
+      return false;
+    }
+  }
+
+  /**
+   * Read back the end of a run's last turn, once per instance: a turn that ended before an eviction
+   * still owes `owner` the settle, and the push that carries it is armed here.
+   */
+  private async restoreRunEnd() {
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.kind !== "automation") return;
+
+    const stored = await this.ctx.storage.get<NonNullable<SessionFacts["runEnd"]>>(
+      RUN_END_KEY(adopted.conversation),
+    );
+
+    if (stored !== undefined) {
+      this.runEnd = stored;
+      this.runEndRecorded = true;
+      this.remoteFactsChanged();
+
+      return;
+    }
+
+    // No end is stored: a turn may still be live, or one ended and the write never happened (a
+    // restart between the end and the push). The live document and the conversation's own answer
+    // tell the two apart, so the end a run `owner` hosts would already have settled is recorded
+    // here; a run that answered has its final assistant entry, and a failed or stopped one its
+    // `runFailure`.
+    await this.recordLostRunEnd(adopted.conversation);
+  }
+
   private async buildRemoteFacts(
     adopted: AdoptedSession,
     /**
@@ -9950,6 +11016,9 @@ export class Agent extends DurableObject<Env> {
       // costs no storage operation more than it did (session-directory.ts). An object that adopted
       // before the kind travelled states none, and `owner` reads that as the worker it is.
       ...(adopted.kind !== undefined && { kind: adopted.kind }),
+      // A run of an automation: how its last turn ended, for the row `owner` settles (see
+      // `recordRunEnd`). One field of the value the push already stores.
+      ...(adopted.kind === "automation" && this.runEnd !== undefined && { runEnd: this.runEnd }),
     };
 
     if (built.row.running === true && built.row.activity !== undefined)
@@ -10477,6 +11546,111 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
+   * The MCP servers an automation's run may use: the servers the run was admitted with, and only
+   * those — the admitted list is never intersected with the automation's definition today. A run
+   * `owner` hosts is scoped from the copy the start wrote into its `AutomationRunDoc`; a run in an
+   * object of its own is scoped from the same copy, which its own begin wrote, and which `owner`
+   * asks that object for. `publicId` is the *run's* id, never a descendant's: a worker spawned by a
+   * run takes the run's copy, exactly as a worker of a run `owner` hosts is scoped from its
+   * parent's `AutomationRunDoc`.
+   *
+   * The copy is the whole answer, as it is for a run `owner` hosts: the start writes the list once
+   * and nothing narrows or widens it later, so an edit to the automation neither adds a server to a
+   * live run nor takes one away — it decides the next run. An automation that is gone allows none.
+   *
+   * A run whose object cannot answer — an object still on a previous build, or an RPC fault — gets
+   * **no** borrowed servers for that call rather than the definition: the definition may hold a
+   * server added after the run began, which is wider than the copy the run was admitted with. A
+   * refusal is one call, and the next call gets past it once the object answers.
+   */
+  private async automationRunScope(
+    automationId: string,
+    publicId: PublicSessionId,
+  ): Promise<InheritedMcpScope> {
+    const automation = (await this.automationState(automationId))?.automation;
+
+    if (automation === undefined) return false;
+
+    const admitted = await this.admittedServers(publicId);
+
+    if (admitted === undefined) return false;
+
+    return admitted.length ? { allow: [...admitted] } : false;
+  }
+
+  /**
+   * Whether the session behind `publicId` records that `owner` committed it, or why its object could
+   * not say: `unsupported` when it does not implement `sessionBegun` at all (a previous build, which
+   * therefore also ignores the begin deadline), `unreachable` for any other fault (an object that has
+   * the method but did not answer). An unknown is never read as "not begun": nothing is released on
+   * it without the age bound `abandonAutomationRun` applies.
+   */
+  private async runSessionBegun(
+    publicId: PublicSessionId,
+    requestId: string,
+  ): Promise<{ begun: boolean } | { unknown: "unsupported" | "unreachable" }> {
+    try {
+      return {
+        begun: await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId),
+      };
+    } catch (error) {
+      // Only the runtime's own "does not implement" rejection means the method is absent (a previous
+      // build): the current text is `The RPC receiver does not implement "sessionBegun".`, and an
+      // older one says `does not implement the method "...".` A TypeError thrown from inside the
+      // method is an object that has it but did not answer, exactly like any other fault.
+      return {
+        unknown: error instanceof Error && this.isMissingRpc(error) ? "unsupported" : "unreachable",
+      };
+    }
+  }
+
+  /** Whether a rejection is the runtime's own "this object does not implement that method". */
+  private isMissingRpc(error: Error): boolean {
+    return (
+      error instanceof TypeError &&
+      (error.message.includes("does not implement the method") ||
+        error.message.includes('does not implement "'))
+    );
+  }
+
+  /**
+   * Whether a run's object records its first prompt, or keeps one to admit: `finishStoredBegin`
+   * begins a stored copy (and deletes it once the submission commits), and answers begun for a
+   * submission already there. `none` is the only answer that lets `owner` release the run, and only
+   * after its window. An object of a previous build has no such method: its `sessionBegun` answer is
+   * used instead, since it has no stored copies. Any other failure is an unknown, never released.
+   */
+  private async runCreationAnswer(
+    publicId: PublicSessionId,
+    requestId: string,
+  ): Promise<{ begun: true } | { none: true } | { unknown: "unsupported" | "unreachable" }> {
+    try {
+      const answer = await this.env.AGENT.getByName(sessionObjectName(publicId)).finishStoredBegin(
+        requestId,
+      );
+
+      return answer.begun ? { begun: true } : { none: true };
+    } catch (error) {
+      if (!(error instanceof Error && this.isMissingRpc(error))) return { unknown: "unreachable" };
+
+      const old = await this.runSessionBegun(publicId, requestId);
+
+      if ("unknown" in old) return old;
+
+      return old.begun ? { begun: true } : { none: true };
+    }
+  }
+
+  /** The servers the run's own object recorded at its begin, or undefined when it cannot answer. */
+  private async admittedServers(publicId: PublicSessionId) {
+    try {
+      return await this.env.AGENT.getByName(sessionObjectName(publicId)).automationRunServers();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * What a session object may use of the owner's MCP servers, resolved here and failing closed: a
    * session object has no origin and no automation run of its own (`sessionOrigin` there always
    * reads "web" and `AutomationRunDoc` is never written), so the answer comes from what `owner`
@@ -10492,12 +11666,27 @@ export class Agent extends DurableObject<Env> {
     const host = await this.hostedFrom(id);
     let scope: InheritedMcpScope = false;
 
+    // A run of an automation in an object of its own: the very servers a run `owner` hosts of the
+    // same automation gets (`mcpScope`), read from `owner`'s own document — none listed means no
+    // server at all, and a read-only automation lists none (`validate` refuses that combination), so
+    // the read-only leg of the local rule cannot differ here. Widen nothing, narrow nothing.
+    if (
+      host !== undefined &&
+      host.origin?.kind === "automation" &&
+      "automationId" in host.origin &&
+      host.origin.automationId !== undefined
+    )
+      scope = await this.automationRunScope(
+        host.origin.automationId,
+        "root" in host && host.root !== undefined ? host.root : id,
+      );
+
     // Only a session the owner starts from the web app gets MCP: a GitHub- or Slack-started parent
     // can be steered by other people, and a review is read-only. Its automation run, when it has
     // one, decides which servers. A run belongs to a conversation here, and a session `owner`
     // created in its own object has none, so it is scoped as a web-started session with no run: every
     // server.
-    if (host !== undefined && host.origin?.kind === "web") {
+    else if (host !== undefined && host.origin?.kind === "web") {
       const run =
         "parent" in host
           ? (await this.harness.snapshot(AutomationRunDoc, host.parent, BACKGROUND_CONTEXT))?.run
@@ -10570,10 +11759,11 @@ export class Agent extends DurableObject<Env> {
    * Undefined for an id that is not a public id, an object `owner` did not create, or a parent that
    * is gone: every caller refuses on that rather than defaulting to anything.
    */
-  private async hostedFrom(
-    publicId: string,
-  ): Promise<
-    { parent: ConversationId; origin?: SessionOrigin } | { origin: SessionOrigin } | undefined
+  private async hostedFrom(publicId: string): Promise<
+    | { parent: ConversationId; origin?: SessionOrigin }
+    /** `root` names the session `owner` created itself that the chain ends at, when it has one. */
+    | { origin: SessionOrigin; root?: PublicSessionId }
+    | undefined
   > {
     const id = parsePublicId(publicId);
 
@@ -10621,8 +11811,13 @@ export class Agent extends DurableObject<Env> {
       // origin, and the caller refuses as it always has.
       if (next === undefined) {
         const origin = originFromRecord(await this.ownedOrigin(root));
+        const rootId = parsePublicId(root);
 
-        return origin === undefined ? undefined : { origin };
+        // The id the chain ends at, for the callers that must read *that* session's own records: a
+        // run's workers take their MCP scope from the run they descend from, not from themselves.
+        return origin === undefined
+          ? undefined
+          : { origin, ...(rootId !== undefined && { root: rootId }) };
       }
 
       root = next;
@@ -11690,6 +12885,18 @@ export class Agent extends DurableObject<Env> {
             this.ctx.waitUntil(this.autoTitle(api.conversationId, isReadOnly(state)));
             // Also outside the run: a status line for listings, from state Dolly already keeps.
             this.ctx.waitUntil(this.recordStatus(api.conversationId, run));
+            // And, for a run of an automation, how its turn ended: the row `owner` settles from it
+            // (`SessionFacts.runEnd`). Every other session returns before reading anything. Awaited,
+            // not a `waitUntil`: this hook runs inside the generation's durable `finish` phase, so a
+            // crash before the write makes Pi ask the hook again — main's durability, where a run
+            // `owner` hosts settles from its durable `AutomationRunTask`. A write that still fails
+            // leaves the end for the task graph's end-of-run reading (`recordLostRunEnd`).
+            await this.recordRunEnd(api.conversationId, run.answer).catch((error) =>
+              console.warn("automation_run_end_failed", {
+                event: "automation_run_end_failed",
+                ...exceptionDetails(error),
+              }),
+            );
             // And the run's new entries into transcript search, from the conversation's watermark.
             // A session object that was given a search shard then feeds those parts to it, in this
             // same chain, once the local pass has written them. Every other object does exactly
@@ -12558,6 +13765,10 @@ export class Agent extends DurableObject<Env> {
         await Effect.runPromise(this.arm(this.harness.wake()));
       },
       now: () => Date.now(),
+      // The `automation` switch: a run whose switch is on is a session in an object of its own,
+      // created by this object from its own records, and one whose switch is off is a conversation
+      // here, exactly as it always was.
+      objectRuns: this.automationObjectRuns(),
     });
     // Automations belong to `owner`, which fires every run from its own alarm: a session object
     // holds none, so it never reads a next wake.
@@ -12965,6 +14176,14 @@ export class Agent extends DurableObject<Env> {
    * labels the calls it cuts off itself.
    */
   private readonly stops = new Map<string, { at: number; calls: Set<string> }>();
+  /**
+   * The conversation whose current run "Interrupt and send now" is stopping (`finishInterrupt`).
+   * That stops only the generation, so the run ends without an answer as far as Pi is concerned,
+   * but a run `owner` hosts is settled by its deliver phase then, not by its task's abort handler:
+   * this is what tells the end-of-run paths here to record the deliver phase's text rather than
+   * "Stopped". Cleared when the next run starts, so it only ever names one turn.
+   */
+  private interruptedRun: ConversationId | undefined;
 
   /**
    * Move `conversationId`'s running foreground shell commands to the background, so an owner's
@@ -13374,15 +14593,53 @@ export class Agent extends DurableObject<Env> {
                 this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
               );
 
+              // A run of an automation that lives in an object of its own is finished in the same
+              // window, and shares this deadline: its markers sit under the same `create-open:`
+              // prefix, so one probe finds either kind and one window retries both.
+              const runs = yield* Effect.promise(() =>
+                this.rows.scope("alarm:automation_runs", () => this.repairAutomationRuns()),
+              );
+
               // A pass never clears the deadline at its end: it takes it at its start (above) and, when
               // its cycle is not finished or not clean, only arms it — `min`, so a create or a probe that
               // armed it while the pass was awaiting its RPCs keeps the deadline it set. A clean cycle
               // therefore leaves whatever was armed during it alone, and an untouched one stays cleared.
-              if (pass.unfinished > 0 || pass.more)
+              //
+              // Web, chief and GitHub creations always keep main's 30 s cadence. Only a run pass whose
+              // ceiling is a sequence of no-progress aged-bare take-overs backs off; any other open
+              // creation, or any progress/new marker, resets that sequence to 30 s. `runCycleOpen` is
+              // the run cycle's cumulative open count and is never cleared here; the backoff stage is
+              // the separate in-memory sentinel.
+              const webOpen = pass.unfinished > 0 || pass.more;
+              const runOpen = runs.unfinished > 0 || runs.more;
+
+              let stage = 0;
+
+              for (let seen = 6; seen >= 0; seen -= 1)
+                if (this.unreadableWebClaims.has(`run-backoff-stage:${seen}`)) {
+                  stage = seen;
+
+                  break;
+                }
+
+              if (webOpen) {
+                for (let seen = 0; seen <= 6; seen += 1)
+                  this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
+
                 this.webRepairAt = Math.min(
                   this.webRepairAt ?? Infinity,
                   now + WEB_CREATION_REPAIR_MS,
                 );
+              } else if (runOpen) {
+                const completed = Math.min(stage, 6);
+
+                const delay =
+                  completed === 0
+                    ? WEB_CREATION_REPAIR_MS
+                    : Math.min(WEB_CREATION_REPAIR_MS * 2 ** (completed - 1), 15 * 60_000);
+
+                this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now + delay);
+              }
             }
           }
 
@@ -17383,6 +18640,1645 @@ export class Agent extends DurableObject<Env> {
       );
   }
 
+  // ── An automation run in an object of its own (the `automation` switch) ──
+
+  /**
+   * `owner`'s half of `settings:session-objects`'s `automation` switch (automations.ts's
+   * `AutomationObjectRuns`): a run whose switch is on is a session in an object of its own, created
+   * here from `owner`'s own records; a run whose switch is off is a conversation here, exactly as it
+   * always was, and nothing in this region runs for it.
+   */
+  private automationObjectRuns(): AutomationObjectRuns {
+    return {
+      // One cached answer per instance (`sessionObjectsSetting`), never a storage read per run.
+      enabled: async () =>
+        sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
+      start: (request) => this.startAutomationRun(request),
+      marker: (automationId, runKey) =>
+        this.runMarker(automationId, runKey).then((marker) =>
+          marker === undefined || marker === "unreadable" ? undefined : marker.publicId,
+        ),
+      abandon: (automationId, runKey) => this.releaseRun(automationId, runKey),
+      live: (publicId) => this.objectRunLive(publicId),
+    };
+  }
+
+  /**
+   * What to do with a creation `owner` could not finish, decided from the run's own object: a
+   * creation whose session recorded that `owner` committed it (`begun`) admitted its first prompt, so
+   * it is published and kept — releasing its id would run that prompt a second time. One that never
+   * began is released as before. An object that cannot answer (a previous build, an RPC fault) is
+   * left exactly as it is, marker and all, for the next pass to decide: nothing is ever released on
+   * an unknown.
+   */
+  private async releaseRun(
+    automationId: string,
+    runKey: string,
+  ): Promise<"released" | "kept" | "unknown" | "open"> {
+    const marker = await this.runMarker(automationId, runKey);
+
+    if (marker === "unreadable") return "open";
+
+    if (marker === undefined) {
+      await this.abandonRunMarker(automationId, runKey);
+
+      return "released";
+    }
+
+    const publicId = marker.publicId;
+    const state = await this.automationState(automationId);
+    const row = state?.runs.find((entry) => entry.key === runKey);
+    const requestId = `automation:${automationId}:${runKey}`;
+
+    // A fall-back hosted this run in `owner`: the hosted task owns the outcome, so this path only
+    // discards a copy the abandoned object may have stored and removes its marker. The marker goes
+    // whether or not the object can answer: no later path may begin that copy.
+    if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+      // The hosted task owns the run. The marker goes first and never waits on the object: after it
+      // is gone, no begin route remains (the stored begin is reachable only through
+      // `finishStoredBegin`, which no hosted row and no marker can reach). The copy is dropped
+      // best-effort in the background; if the object never answers, the copy stays and is never
+      // begun.
+      await this.abandonRunMarker(automationId, runKey);
+
+      this.ctx.waitUntil(
+        this.env.AGENT.getByName(sessionObjectName(publicId))
+          .discardStoredBegin(requestId)
+          .catch(() => {}),
+      );
+
+      return "kept";
+    }
+
+    // A take-over marker reads by the row that exists, never by the flag alone. A hosted row was
+    // handled above; a bare row is left open before the bound and never begun here at any age; a
+    // gone row never begins without `ownedBy`, and with `ownedBy` never begins when that
+    // conversation still exists.
+    if (row === undefined && marker.takeover === true) {
+      if (marker.ownedBy === undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "released";
+      }
+
+      const exists = await this.hostedConversationExists(marker.ownedBy);
+
+      if (exists === true) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "kept";
+      }
+
+      if (exists === undefined) return "open";
+    }
+
+    if (row !== undefined && row.publicId === undefined && marker.takeover === true) {
+      if (marker.ownedBy !== undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "kept";
+      }
+
+      const age = await this.runOriginAge(publicId);
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+    }
+
+    // A row that is not running cannot be begun: this path never begins a stored copy for a run
+    // nothing can list, and never releases one. A row that does not yet name this session is the
+    // normal repair's to record first: the mutating begun check must not submit a body before the
+    // row names the session it would settle. That includes an aged bare take-over; the repair's
+    // `startAutomationRun` records it and only then begins.
+    if (row?.status !== "running" || row.publicId !== publicId) return "open";
+
+    const answer = await this.runCreationAnswer(publicId, requestId);
+
+    if ("unknown" in answer) return "unknown";
+
+    if ("begun" in answer) {
+      await this.publishRemote(publicId);
+      await this.abandonRunMarker(automationId, runKey);
+
+      return "kept";
+    }
+
+    // Only an explicit "no stored copy and no submission" releases, and only once every creation
+    // that could still begin has given up. A younger marker stays: the delivery's body is stored,
+    // and a release now would let a retry start a second run beside a begin still in flight.
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+
+    if (
+      origin === undefined ||
+      Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
+    )
+      return "open";
+
+    await this.abandonRunMarker(automationId, runKey);
+
+    return "released";
+  }
+
+  /** The automation's document, or undefined when it is gone: a read that cannot fail a caller. */
+  private async automationState(id: string) {
+    try {
+      return (
+        (await this.harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state ?? undefined
+      );
+    } catch {
+      // A retired document (`Automations.remove`) is not readable any more, which is exactly "gone".
+      return undefined;
+    }
+  }
+
+  /**
+   * The automation's document for the repair, with the difference the release branch needs: a
+   * snapshot that throws is a failed read, not a deleted automation, and nothing is released on an
+   * unknown. `fault` is that difference; `state` is undefined only when the document is really gone.
+   */
+  private async automationStateForRepair(
+    id: string,
+  ): Promise<{ state: Awaited<ReturnType<Agent["automationState"]>>; fault: boolean }> {
+    try {
+      return {
+        state:
+          (await this.harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state ?? undefined,
+        fault: false,
+      };
+    } catch {
+      // A retired document and a failed read both throw. The index is the authority on "gone": the
+      // same commit that retires a document removes its id, so an id the index still names is a
+      // failed read (leave it), and one it does not is really gone.
+      try {
+        const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+        if (index !== undefined && !Object.hasOwn(index.automations, id))
+          return { state: undefined, fault: false };
+      } catch {
+        // The index could not be read either: still unknown.
+      }
+
+      return { state: undefined, fault: true };
+    }
+  }
+
+  /**
+   * Drop a run's open marker: its row was settled failed, so the repair must not finish (or publish)
+   * the session its creation was making. One delete of a key that is usually already gone.
+   */
+  private async abandonRunMarker(automationId: string, runKey: string) {
+    const marker = await this.runMarker(automationId, runKey);
+    const key = runOpenKey(automationId, runKey);
+
+    // An unreadable value is never deleted; an absent one is already gone, but its seen entry goes so
+    // a later marker under the same key is new again.
+    if (marker === "unreadable") return;
+
+    if (marker === undefined) {
+      this.unreadableWebClaims.delete(`run-seen:${key}`);
+      this.unreadableWebClaims.delete(`run-backoff:${key}`);
+
+      return;
+    }
+
+    await this.ctx.storage.delete(key);
+    this.unreadableWebClaims.delete(`run-seen:${key}`);
+    this.unreadableWebClaims.delete(`run-backoff:${key}`);
+  }
+
+  /** The public id a run's open marker names, or undefined when its creation minted none yet. */
+  /**
+   * The value of a run's open marker, decoded once for every reader: a legacy string is a run with no
+   * take-over, an object carries the take-over flag and the hosted conversation. An unreadable value
+   * is logged once and left exactly as it is; it is never begun and never deleted.
+   */
+  private decodeRunMarker(
+    value: StoredRunMarker | undefined,
+  ): RunMarker | "unreadable" | undefined {
+    if (value === undefined) return undefined;
+
+    const decoded = Schema.decodeUnknownOption(RunMarkerValue)(value);
+
+    if (Option.isNone(decoded)) return "unreadable";
+
+    // SAFETY: the schema above decoded exactly this union.
+    const raw = decoded.value as StoredRunMarker;
+    const legacy = Schema.is(Schema.String)(raw);
+    const publicId = parsePublicId(legacy ? raw : raw.publicId);
+
+    if (publicId === undefined) return "unreadable";
+
+    if (legacy) return { publicId };
+
+    return {
+      publicId,
+      ...(raw.takeover === true && { takeover: true as const }),
+      // SAFETY: the schema checked `ownedBy` as a non-negative safe integer.
+      ...(raw.ownedBy !== undefined && { ownedBy: raw.ownedBy as ConversationId }),
+    };
+  }
+
+  private async runMarker(
+    automationId: string,
+    runKey: string,
+  ): Promise<RunMarker | "unreadable" | undefined> {
+    const key = runOpenKey(automationId, runKey);
+    const marker = this.decodeRunMarker(await this.ctx.storage.get<StoredRunMarker>(key));
+
+    if (marker === "unreadable") this.warnUnreadableMarker(automationId, runKey);
+
+    return marker;
+  }
+
+  private warnUnreadableMarker(automationId: string, runKey: string) {
+    const key = runOpenKey(automationId, runKey);
+
+    if (this.unreadableWebClaims.has(key)) return;
+
+    this.unreadableWebClaims.add(key);
+    console.warn("automation_run_marker_unreadable", {
+      event: "automation_run_marker_unreadable",
+      automationId,
+      runKey,
+    });
+  }
+
+  private async runOriginAge(publicId: PublicSessionId): Promise<number | undefined> {
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+
+    return origin === undefined ? undefined : Date.now() - origin.at;
+  }
+
+  /** (a) Mark a bare run's marker as taken over before the hosted commit. */
+  private async markRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
+    return await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.ownedBy !== undefined
+      )
+        return false;
+
+      await tx.put(key, { publicId, takeover: true } satisfies RunMarker);
+
+      return true;
+    });
+  }
+
+  /** (b2) Add the hosted conversation to a marker that is already taken over. */
+  private async addRunOwner(
+    automationId: string,
+    runKey: string,
+    publicId: PublicSessionId,
+    ownedBy: ConversationId,
+  ) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.takeover !== true
+      )
+        return;
+
+      await tx.put(key, { publicId, takeover: true, ownedBy } satisfies RunMarker);
+    });
+  }
+
+  /** The take-over lost to a record: make the marker bare again for the recorded recovery. */
+  private async clearRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.takeover !== true ||
+        seen.ownedBy !== undefined
+      )
+        return;
+
+      await tx.put(key, { publicId } satisfies RunMarker);
+    });
+  }
+
+  /** Delete a readable marker; an unreadable value is never deleted. */
+  private async deleteRunMarker(automationId: string, runKey: string) {
+    const marker = await this.runMarker(automationId, runKey);
+    const key = runOpenKey(automationId, runKey);
+
+    if (marker === "unreadable") return;
+
+    if (marker === undefined) {
+      this.unreadableWebClaims.delete(`run-seen:${key}`);
+      this.unreadableWebClaims.delete(`run-backoff:${key}`);
+
+      return;
+    }
+
+    await this.ctx.storage.delete(key);
+    this.unreadableWebClaims.delete(`run-seen:${key}`);
+    this.unreadableWebClaims.delete(`run-backoff:${key}`);
+  }
+
+  /** Whether a hosted run's conversation still exists in `owner`'s storage. */
+  private async hostedConversationExists(id: ConversationId): Promise<boolean | undefined> {
+    try {
+      return (await this.harness.conversation(id, BACKGROUND_CONTEXT)) !== undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether the session behind a run's public id is still running, or undefined when its object
+   * cannot be asked: the existing remote status path (`status` with `stateOnly`), which is the same
+   * liveness a child's `task_status` reads. Nothing is stored for the answer.
+   */
+  private async objectRunLive(publicId: string) {
+    try {
+      const status = await this.remoteStatus(publicId, 1, { stateOnly: true });
+
+      return status.state === "running";
+    } catch {
+      // An unreachable object leaves its run live: a second run beside it is worse than a wait.
+      return undefined;
+    }
+  }
+
+  /**
+   * Create — or finish creating — the session a claimed run lives in, and answer its public id: the
+   * steps after `Automations`'s claim (the run's row, written before anything else), for the
+   * `automation` switch.
+   *
+   * Everything is rebuilt from `owner`'s own records, so a repeat of the same run and a repair of one
+   * that died converge on the one session:
+   *
+   * 1. the run's row (`AutomationRun`) in the automation's document says what it is: its trigger and
+   *    when it was admitted. A row that is gone, an automation that is gone, and a webhook run of an
+   *    object that stores no copy of its body, are refusals;
+   * 2. the public id: the row's own `publicId` (recorded below, step 4) or the open marker's value
+   *    (step 3), and a freshly minted 16-character id when neither exists. Two creates for one run
+   *    therefore mint one session, whatever they interleave on;
+   * 3. one storage put — the session exists after it: `home:<public id>` naming its object,
+   *    `session-origin:<public id>` (`{kind: "automation", automationId, at}`, the record its push,
+   *    its publication and its row origin are checked on), the open marker
+   *    `create-open:run:<automationId>:<runKey>` → the id, and `homes:any`;
+   * 4. `adopt` in `session-<public id>`, which creates the one conversation there;
+   * 5. the row gains `publicId`: the session is recorded before anything about it is visible;
+   * 6. `begin`: its workspace, its tools, its title, its own record of what it is a run of, its start
+   *    record and its first prompt, under the request id `automation:<automation id>:<run key>`;
+   * 7. `publishRemote` and then the marker's removal. Nothing lists the session before this, and a
+   *    creation that dies at any step is finished by `owner`'s own alarm (`repairAutomationRuns`).
+   *
+   * No failure here deletes the session or its records: a run that could not be finished is settled
+   * by its caller or the repair, and the keys `home:`/`session-origin:` stay as long as the session
+   * can be opened.
+   */
+  private async startAutomationRun(request: {
+    automationId: string;
+    runKey: string;
+    /** A webhook request's body, when this request is the one that has it. */
+    payload?: string;
+    /** The model this run starts on, when the caller already chose it. */
+    agent?: IntakeAgent;
+    /** Set by the repair, which has no request in hand: a webhook run's body cannot be rebuilt. */
+    repair?: true;
+  }): Promise<
+    | { publicId: string }
+    | { conversationId: ConversationId }
+    | { error: string; recorded?: true }
+    | { pending: true }
+  > {
+    this.ownerOnly();
+
+    // The creating path's own clock, kept in memory only: a creation that spends too long before its
+    // `begin` gives up rather than admit a body the repair may already have released.
+    const startedAt = Date.now();
+
+    const { automationId, runKey } = request;
+    const markerKey = runOpenKey(automationId, runKey);
+
+    // `owner` wrote both halves of this key; the bound is only so a caller cannot name an unbounded
+    // one. An automation id is a UUID, and a run key is one of the three forms `Automations` makes.
+    if (automationId.length === 0 || automationId.length > 64 || runKey.length > 400)
+      return { error: "This is not a run an automation makes" };
+
+    const state = await this.automationState(automationId);
+
+    if (state === undefined) return { error: "Automation not found" };
+
+    const run = state.runs.find((entry) => entry.key === runKey);
+
+    if (run === undefined) return { error: "This run is no longer recorded" };
+
+    // A run whose row is settled is finished: a creation (or a repair) that ran after it was settled
+    // would begin and publish a session for a run that already has an outcome, and `owner` would
+    // never settle it again. The marker is dropped by whoever settled it.
+    if (run.status !== "running") return { error: "This run is no longer running" };
+
+    // A fall-back hosted this run in `owner`: its session is a conversation here, and no object
+    // creation may begin, publish or record a second one on the same row.
+    if (run.conversationId !== undefined || run.taskId !== undefined)
+      return { error: "This run is hosted here" };
+
+    const marker = await this.runMarker(automationId, runKey);
+
+    // An unreadable value is never begun and never deleted: the sender is not answered as a run,
+    // and the repair leaves the marker exactly as it is.
+    if (marker === "unreadable")
+      return run.trigger === "webhook"
+        ? { pending: true }
+        : { error: "This run's marker cannot be read" };
+
+    // A take-over marker on a bare claim means the fall-back's hosted commit did not land. It is
+    // never begun before the release bound: the sender is told to retry (and gets the same answer),
+    // and the repair leaves the marker open until 150 s. At the bound the repair's start path records
+    // the row first and only then begins; this path never begins from a bare row. An `ownedBy`
+    // marker on a bare row is inconsistent and never begins.
+    if (run.publicId === undefined && marker?.takeover === true) {
+      if (marker.ownedBy !== undefined)
+        return run.trigger === "webhook" ? { pending: true } : { error: "This run was taken over" };
+
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(
+        sessionOriginKey(marker.publicId),
+      );
+
+      const age = origin === undefined ? undefined : Date.now() - origin.at;
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS)
+        return run.trigger === "webhook"
+          ? { pending: true }
+          : { error: "This run is still being taken over" };
+    }
+
+    // Armed before the put: after it the session exists, and a crash before anything else runs no
+    // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
+    // is the one that finishes it (they share the `create-open:` prefix on purpose).
+    if (run.publicId === undefined && request.repair !== true) await this.armWebCreationRepair();
+
+    /** Whether this call is the one that minted the id and wrote the four keys. */
+    let minted = false;
+
+    // The id this run already has — from its row, or from the creation that got there first — and,
+    // when it has none, the mint and the put that brings the session into being. Both happen inside
+    // one storage transaction, with nothing between the marker's read and the four keys' write but
+    // storage operations: two creations of the same run key cannot both mint, because the second
+    // reads the first one's marker and adopts its id. `owner` decides this atomically; no id is
+    // minted in the claim's commit, so a record never precedes the session it describes.
+    const publicId =
+      run.publicId !== undefined
+        ? parsePublicId(run.publicId)
+        : await this.ctx.storage.transaction(async (tx) => {
+            const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(markerKey));
+
+            // Every shape reader goes through the decoder. An unreadable marker is never replaced,
+            // begun or deleted; the caller already refused it before this transaction.
+            if (seen === "unreadable") return undefined;
+
+            if (seen !== undefined) return seen.publicId;
+
+            const id = mintObjectSessionId();
+
+            await tx.put({
+              [homeKey(id)]: sessionObjectName(id),
+              [sessionOriginKey(id)]: sessionOriginRecord({
+                kind: "automation",
+                automationId,
+                at: run.at,
+              }),
+              [markerKey]: id,
+              [HOMES_KEY]: true,
+            });
+
+            minted = true;
+
+            return id;
+          });
+
+    if (publicId === undefined)
+      return { error: "The run's recorded session id is not a public id" };
+
+    if (minted) {
+      this.homesRecorded = true;
+
+      // Again once the marker is on disk: the arm above happened before the put, so a pass that
+      // listed the prefix in between would miss it.
+      await this.armWebCreationRepair();
+    }
+
+    // The run's origin instant: the row's first `at`, from the `session-origin` record written with
+    // the session, not the `at` a re-claimed row got. A creation that passed the creation window
+    // must not begin, and the deadline a webhook run carries is measured from here.
+    const origin =
+      minted || run.trigger !== "webhook"
+        ? run.at
+        : ((await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId)))?.at ??
+          run.at);
+
+    return this.finishAutomationRun({
+      ...request,
+      publicId,
+      automation: state.automation,
+      trigger: run.trigger,
+      at: origin,
+      startedAt,
+      ...(run.publicId !== undefined && { recorded: true as const }),
+    });
+  }
+
+  /** Steps 4–7 of `startAutomationRun`: adopt, record, begin, publish, and remove the marker. */
+  private async finishAutomationRun(plan: {
+    publicId: PublicSessionId;
+    automationId: string;
+    runKey: string;
+    trigger: Trigger;
+    at: number;
+    /** When this creation attempt started, from `owner`'s clock: in memory, never stored. */
+    startedAt: number;
+    automation: Automation;
+    payload?: string;
+    agent?: IntakeAgent;
+    /** Set by the repair, which has no request in hand: a webhook run's body is only in its copy. */
+    repair?: true;
+    /** The run's row already names this session (a retry of a recorded delivery). */
+    recorded?: true;
+  }): Promise<
+    | { publicId: string }
+    | { conversationId: ConversationId }
+    | { error: string; recorded?: true }
+    | { pending: true }
+  > {
+    const { publicId, automationId, runKey, trigger, at, automation } = plan;
+    const requestId = `automation:${automationId}:${runKey}`;
+
+    // A late retry of an already recorded webhook delivery: the row names this session, so finish
+    // the copy it stored (or a submission already there) instead of asking for a new body. This is
+    // recovery, not a new adoption — no prompt is written — and a genuinely unadopted request (no
+    // copy, no submission) still gives up below.
+    if (plan.repair !== true && trigger === "webhook" && plan.recorded === true) {
+      const answer = await this.runCreationAnswer(publicId, requestId);
+
+      if ("unknown" in answer) return { pending: true };
+
+      if ("begun" in answer) {
+        await this.publishRemote(publicId);
+        await this.abandonRunMarker(automationId, runKey);
+
+        return { publicId };
+      }
+    }
+
+    // A repair has no caller: the model is the one this automation would start on now, chosen by the
+    // same code a fire goes through.
+    const agent = plan.agent ?? (await this.automationAgent(automation));
+
+    if ("error" in agent) return { error: agent.error };
+
+    // One adoption per run, whatever created it and however often: the object hosts one session, and
+    // a repeat of this key answers the conversation it already made.
+    const spawnKey = `automation-run:${automationId}:${runKey}`;
+    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+
+    /**
+     * Host this one webhook delivery in `owner`, exactly as the switch-off path would, when the run's
+     * own object could not confirm that it stored the body. The run row decides: only the bare claim
+     * may become hosted, in one commit, so this and `recordRunSession` serialize and whichever lands
+     * first wins. The abandoned object's marker goes immediately and its copy is discarded
+     * best-effort, so no later repair can begin it — even if the automation is deleted.
+     */
+    const hostFallback = async (): Promise<
+      { conversationId: ConversationId } | { publicId: string } | undefined
+    > => {
+      if (plan.repair === true || plan.payload === undefined) return undefined;
+
+      const before = await this.runMarker(automationId, runKey);
+
+      // An unreadable value is never touched, hosted or begun. A marker already owned by a hosted
+      // conversation, or naming another run, is not this bare claim's to take over.
+      if (
+        before === "unreadable" ||
+        (before !== undefined && (before.ownedBy !== undefined || before.publicId !== publicId))
+      )
+        return undefined;
+
+      // (a) The marker is taken over BEFORE the hosted commit: a crash from here leaves a bare row
+      // and a flagged marker, never a hosted row whose marker was never written. If the marker is
+      // already gone, the hosted commit may still be safe (there is nothing left to begin) and no
+      // take-over write is made.
+      try {
+        if (before !== undefined && !(await this.markRunTakeover(automationId, runKey, publicId)))
+          return undefined;
+      } catch {
+        return undefined;
+      }
+
+      // (b) The hosted row, task, conversation and request are one `owner` commit; the row's ids
+      // and the request's `conversationId` are what later readers use as the hosted evidence.
+      let hosted: { conversationId: ConversationId } | undefined;
+
+      try {
+        hosted = await this.harness.commit(async (tx) => {
+          const index = await tx.doc(AutomationIndex);
+
+          if (!Object.hasOwn(index.automations, automationId)) return undefined;
+          const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+          const row = state?.runs.find((entry) => entry.key === runKey);
+
+          if (
+            !state ||
+            !row ||
+            row.status !== "running" ||
+            row.publicId !== undefined ||
+            row.conversationId !== undefined ||
+            row.taskId !== undefined
+          )
+            return undefined;
+
+          const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          await configure(tx, conversation.id, agent);
+
+          if (automation.readOnly)
+            (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+
+          if (automation.workspace)
+            (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+              automation.workspace,
+              String(conversation.id),
+              { readOnly: automation.readOnly },
+            );
+
+          (await tx.doc(AutomationRunDoc, conversation.id)).run = {
+            automationId,
+            name: automation.name,
+            trigger,
+            mcpServers: [...automation.mcpServers],
+          };
+
+          const taskId = await tx.createTask(
+            AutomationRunTask,
+            {
+              automationId,
+              key: runKey,
+              content: runPrompt(automation, trigger, row.at, plan.payload),
+            },
+            {
+              conversationId: conversation.id,
+              ownership: { kind: "conversation" },
+              background: true,
+            },
+          );
+
+          row.conversationId = conversation.id;
+          row.taskId = taskId;
+
+          const request = Object.hasOwn(state.requests, runKey)
+            ? state.requests[runKey]
+            : undefined;
+
+          if (request !== undefined) {
+            delete request.publicId;
+            request.conversationId = conversation.id;
+          } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
+
+          return { conversationId: conversation.id };
+        }, BACKGROUND_CONTEXT);
+      } catch {
+        // The commit may have landed before its answer was lost; the row read below decides.
+        hosted = undefined;
+      }
+
+      if (hosted === undefined) {
+        // Lost the bare-row race. A hosted row is another fall-back's, and is safe to answer. A
+        // recorded public id is answered only when the object confirms `begun`; a row with an id
+        // but neither is not a run. A bare row keeps the take-over marker for the repair's age
+        // bound; a gone row deletes it and never begins the copy.
+        const after = (await this.automationState(automationId))?.runs.find(
+          (entry) => entry.key === runKey,
+        );
+
+        if (after?.conversationId !== undefined) {
+          await this.abandonRunMarker(automationId, runKey);
+          this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
+
+          return { conversationId: after.conversationId };
+        }
+
+        if (after?.publicId !== undefined) {
+          const afterId = parsePublicId(after.publicId);
+
+          if (afterId !== undefined) {
+            await this.clearRunTakeover(automationId, runKey, afterId);
+
+            const answer = await this.runCreationAnswer(afterId, requestId);
+
+            if ("begun" in answer) {
+              await this.publishRemote(afterId);
+              await this.abandonRunMarker(automationId, runKey);
+
+              return { publicId: after.publicId };
+            }
+          }
+
+          return undefined;
+        }
+
+        if (after === undefined) await this.abandonRunMarker(automationId, runKey);
+
+        return undefined;
+      }
+
+      // (b2) The conversation exists in `owner`'s storage; the marker records that fact for the
+      // row-gone reader. A failed write is harmless: the row's ids remain the primary evidence, and
+      // its repair deletes the marker.
+      if (before !== undefined) {
+        try {
+          await this.addRunOwner(automationId, runKey, publicId, hosted.conversationId);
+        } catch {
+          console.warn("automation_run_marker_owner_failed", {
+            event: "automation_run_marker_owner_failed",
+            automationId,
+            runKey,
+          });
+        }
+      }
+
+      // (c) The marker goes before any object call; an unreadable marker is never deleted.
+      try {
+        await this.abandonRunMarker(automationId, runKey);
+      } catch {
+        console.warn("automation_run_marker_delete_failed", {
+          event: "automation_run_marker_delete_failed",
+          automationId,
+          runKey,
+        });
+      }
+
+      // (d) Answer 202, then (e) drop the copy without ever awaiting the object.
+      this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
+
+      return hosted;
+    };
+
+    // A webhook creation that spent its window before its own adoption has nothing safe to store: the
+    // repair may already have released the row (it found no copy and no submission), and writing the
+    // copy now would leave one nothing ever begins. Give up before the adopt, as the inline path
+    // does; the sender is told the delivery has not run and may retry, and the row, marker and any
+    // copy are the repair's to settle.
+    if (plan.repair !== true && trigger === "webhook" && Date.now() - at > RUN_CREATION_WINDOW_MS) {
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
+      return { pending: true };
+    }
+
+    // Everything the begin writes, built before the adoption: for a webhook run the prompt (the
+    // body) and its setup are handed over with the adoption, so the sender may be answered before
+    // the begin happens and the repair can admit the body without the request that carried it.
+    const prompt = runPrompt(automation, trigger, at, plan.payload);
+
+    const config: RunBeginConfig = {
+      ...(automation.workspace !== undefined && {
+        workspace: {
+          config: workspaceConfig(automation.workspace, publicId, {
+            readOnly: automation.readOnly,
+          }),
+        },
+      }),
+      ...(automation.readOnly && { tools: [...READ_ONLY_TOOLS] }),
+      // A run has no parent to report to: it keeps ask_owner, which is what a session `owner` starts
+      // has, and the owner may answer it.
+      keepsAskOwner: true,
+      start: {
+        spawned: false,
+        ...(agent.startedOn !== undefined && {
+          startedOn: agent.startedOn,
+          fallbackTarget: {
+            model: agent.startedOn.to,
+            speed: agent.startedOn.speed,
+          },
+        }),
+      },
+      title: automation.name,
+      run: {
+        automationId,
+        name: automation.name,
+        trigger,
+        mcpServers: [...automation.mcpServers],
+      },
+      // The run's own instant, from the row the claim wrote: a repair writes the same one, so a
+      // third repeat of `begin` finds every field present and the sidebar's row cannot move.
+      meta: {
+        createdAt: at,
+        ...(automation.workspace !== undefined && { workspaceId: crypto.randomUUID() }),
+      },
+    };
+
+    // The inline begin's deadline, on `owner`'s clock, measured from the run's origin: a webhook
+    // body a retry could run again must not be admitted after the creation window. A stored begin
+    // needs none — its body is already durable, and the repair may admit it late.
+    const deadlineAt = trigger === "webhook" ? at + RUN_CREATION_WINDOW_MS : undefined;
+
+    const pendingBegin =
+      trigger === "webhook" && plan.payload !== undefined
+        ? { requestId, prompt, at, ...(deadlineAt !== undefined && { deadlineAt }), config }
+        : undefined;
+
+    let adopted: Awaited<ReturnType<typeof stub.adopt>> | "timeout";
+    let adoptTimer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      adopted = await Promise.race([
+        stub.adopt({
+          publicId,
+          spawnKey,
+          model: agent.model.modelId,
+          thinkingLevel: agent.thinkingLevel,
+          kind: "automation",
+          // Its search object, exactly as a parentless web session's creation takes one: the name is
+          // kept in the session's own adopted record (nothing new in `owner`, and no `owner` record
+          // precedes the session), and a retry or the repair that finds the adoption already made
+          // leaves it alone.
+          searchShard: await this.currentSearchShard(),
+          ...(pendingBegin !== undefined && { pendingBegin }),
+        }),
+        new Promise<"timeout">((resolve) => {
+          adoptTimer = setTimeout(() => resolve("timeout"), RUN_CREATION_STALL_MS);
+        }),
+      ]);
+    } catch (error) {
+      // An adoption that threw may still have committed the copy (the throw can come after the
+      // transaction): the marker stays so a retry or the repair can finish it. Never a 500.
+      console.warn("automation_run_adopt_failed", {
+        event: "automation_run_adopt_failed",
+        automationId,
+        runKey,
+        ...exceptionDetails(error),
+      });
+
+      if (plan.repair !== true) await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
+      return { error: "The session object could not adopt the run" };
+    } finally {
+      if (adoptTimer !== undefined) clearTimeout(adoptTimer);
+    }
+
+    if (adopted === "timeout") {
+      // The RPC may still land and store a copy: the marker stays, and a fall-back hosts the run
+      // only if the row is still the bare claim; the repair discards any late copy.
+      console.warn("automation_run_adopt_timeout", {
+        event: "automation_run_adopt_timeout",
+        automationId,
+        runKey,
+      });
+
+      if (plan.repair !== true) await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
+      return { error: "The session object did not answer the adoption" };
+    }
+
+    if ("error" in adopted) {
+      if (plan.repair !== true) await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
+      return { error: adopted.error ?? "The session object refused the adoption" };
+    }
+
+    // The object refused the hand-off because its own clock is past the deadline: no copy was
+    // written, and the delivery must not be acknowledged. The marker stays for the repair, which
+    // releases the row; a retry then starts the run again.
+    if (adopted.refused === true) {
+      if (plan.repair !== true) await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
+      return { pending: true };
+    }
+
+    // Only this build's object answers `pending`: it stored the body before answering, so the
+    // delivery is safe from here. An older object answers without it and keeps the inline path.
+    const stored = adopted.pending === true;
+
+    let recorded: boolean;
+
+    try {
+      // The row records the session before anything is visible: every later step reads the id from
+      // here, so a crash after this point is finished rather than started again. A row that went
+      // away (a deletion, history that moved on) means nothing will ever list this session.
+      recorded = await this.harness.commit(
+        (tx) => recordRunSession(tx, automationId, runKey, publicId),
+        BACKGROUND_CONTEXT,
+      );
+    } catch (error) {
+      // The commit may have landed before its answer was lost: read the row back, and a record that
+      // names this session is a success — the delivery is safe and must not be answered as failed.
+      const after = await this.automationState(automationId);
+      const row = after?.runs.find((entry) => entry.key === runKey);
+
+      if (row?.publicId !== publicId) {
+        console.warn("automation_run_record_failed", {
+          event: "automation_run_record_failed",
+          automationId,
+          runKey,
+          ...exceptionDetails(error),
+        });
+
+        if (plan.repair !== true) await this.armWebCreationRepair();
+
+        return { error: "The run's record could not be written" };
+      }
+
+      recorded = true;
+    }
+
+    if (!recorded) {
+      // A fall-back won this run's bare-row race while this creation was adopting: the row now
+      // names a hosted conversation and the hosted task already has the body. Answer that run as
+      // main answers a running duplicate, without another object call. The marker was deleted with
+      // the hosted row; a stored copy is discarded best-effort and is never begun.
+      const row = (await this.automationState(automationId))?.runs.find(
+        (entry) => entry.key === runKey,
+      );
+
+      if (row?.conversationId !== undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        if (stored) this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
+
+        return { conversationId: row.conversationId };
+      }
+
+      // The row is gone or already settled: nothing will list this session, so nothing may begin or
+      // publish it. A stored copy is never silently dropped: it stays with its marker, which the
+      // repair leaves; an older object's marker goes as before.
+      if (!stored) await this.abandonRunMarker(automationId, runKey);
+
+      return { error: "The automation no longer records this run" };
+    }
+
+    // A repair of a webhook run cannot use a request's body: the object's copy is the body. Ask the
+    // object to admit it (also past the window); "none" is the only answer that lets the caller
+    // release, and `abandonAutomationRun` still applies the age bound before it does.
+    if (plan.repair === true && trigger === "webhook") {
+      const answer = await this.runCreationAnswer(publicId, requestId);
+
+      if ("unknown" in answer)
+        return {
+          error: "The run's object could not say whether its body was admitted",
+          recorded: true,
+        };
+
+      if ("none" in answer)
+        return {
+          error: "A webhook run's creation cannot be finished without its body",
+          recorded: true,
+        };
+
+      await this.publishRemote(publicId);
+      await this.abandonRunMarker(automationId, runKey);
+
+      return { publicId };
+    }
+
+    // This build's object stored the body with the adoption: from here the delivery is safe, so it
+    // is answered as admitted even if the begin cannot finish. The repair begins it from the copy.
+    if (stored) {
+      try {
+        const begun = await stub.begin({ kind: "automation", spawnKey, requestId, stored: true });
+
+        if (!("error" in begun)) {
+          await this.publishRemote(publicId);
+          await this.abandonRunMarker(automationId, runKey);
+
+          return { publicId };
+        }
+
+        console.warn("automation_run_stored_begin_failed", {
+          event: "automation_run_stored_begin_failed",
+          automationId,
+          runKey,
+          error: begun.error,
+        });
+      } catch (error) {
+        console.warn("automation_run_stored_begin_failed", {
+          event: "automation_run_stored_begin_failed",
+          automationId,
+          runKey,
+          ...exceptionDetails(error),
+        });
+      }
+
+      if (plan.repair !== true) await this.armWebCreationRepair();
+
+      return { publicId };
+    }
+
+    // A webhook creation of an older object (no `pending` answer) has no stored body: the inline
+    // begin and its deadline are all it has. The pre-adopt guard caught one that was already late;
+    // this one catches a record commit that took it past the window while it was in flight. A manual
+    // or scheduled run needs no such guard: its prompt is rebuilt under the same request id, so a
+    // repeat admits one turn and never a second.
+    if (
+      trigger === "webhook" &&
+      (Date.now() - plan.startedAt > RUN_CREATION_STALL_MS ||
+        Date.now() - at > RUN_CREATION_WINDOW_MS)
+    )
+      return { pending: true };
+
+    const begun = await stub.begin({
+      kind: "automation",
+      spawnKey,
+      requestId,
+      prompt,
+      ...(deadlineAt !== undefined && { deadline: deadlineAt }),
+      config,
+    });
+
+    if ("error" in begun) {
+      if (plan.repair !== true) await this.armWebCreationRepair();
+
+      return {
+        error: begun.error ?? "The session object refused its first prompt",
+        recorded: true,
+      };
+    }
+
+    // Published: the creator is the evidence (`publishRemote` accepts it on its origin record), and
+    // the marker goes once the publication has landed. A crash between the two costs one idempotent
+    // repair pass, which publishes again rather than starting a second session.
+    await this.publishRemote(publicId);
+
+    await this.abandonRunMarker(automationId, runKey);
+
+    return { publicId };
+  }
+
+  /**
+   * Finish the runs `owner`'s alarm finds open, beside `repairWebCreations` and sharing its deadline:
+   * `create-open:run:<automation id>:<run key>` markers are creations that died between the put that
+   * made the session exist and the publication that lists it. Each is finished from `owner`'s own
+   * records (the automation's document and its run row), which is why a repair needs nothing from the
+   * request that died.
+   *
+   * A creation that cannot be finished at all is settled and its marker removed, never left to keep
+   * the alarm armed: the automation is gone, the run has left the history, or — for a webhook run, the
+   * only trigger whose prompt is not rebuildable — its begin never happened because nothing stores
+   * the body. The sender was never acknowledged, so its retry starts the run it asked for. A marker
+   * younger than the creation window is not settled yet: its creation may still be in flight, and a
+   * later pass (once the marker is old enough) gives up on it then.
+   *
+   * One bounded list per pass, in cycles like the web repair's: a page that never drains cannot starve
+   * a marker past it, and a pass that ends its cycle clean leaves the deadline to whoever armed it.
+   */
+  private async repairAutomationRuns(): Promise<WebRepairPass> {
+    try {
+      return await this.repairAutomationRunPage();
+    } catch (error) {
+      console.warn("automation_run_repair_failed", {
+        event: "automation_run_repair_failed",
+        ...exceptionDetails(error),
+      });
+
+      this.runRepairAfter = undefined;
+      this.runCycleOpen = 0;
+
+      let stage = 0;
+
+      for (let seen = 6; seen >= 0; seen -= 1)
+        if (this.unreadableWebClaims.has(`run-backoff-stage:${seen}`)) {
+          stage = seen;
+
+          break;
+        }
+
+      stage = Math.min(stage + 1, 6);
+
+      for (let seen = 0; seen <= 6; seen += 1)
+        this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
+
+      if (stage > 0) this.unreadableWebClaims.add(`run-backoff-stage:${stage}`);
+
+      return { unfinished: 1, more: true };
+    }
+  }
+
+  private async repairAutomationRunPage(): Promise<WebRepairPass> {
+    // A short page ends a cycle and resets the cumulative count; a full page continues it, so the
+    // last page reports every open marker found by the earlier pages too.
+    if (this.runRepairAfter === undefined) {
+      this.runCycleOpen = 0;
+      this.unreadableWebClaims.delete("run-backoff-non-stuck");
+    }
+
+    let stage = 0;
+
+    for (let seen = 6; seen >= 0; seen -= 1)
+      if (this.unreadableWebClaims.has(`run-backoff-stage:${seen}`)) {
+        stage = seen;
+
+        break;
+      }
+
+    const open = await this.ctx.storage.list<StoredRunMarker>({
+      prefix: RUN_OPEN_PREFIX,
+      limit: WEB_CREATION_REPAIR_CLAIMS,
+      ...(this.runRepairAfter !== undefined && { startAfter: this.runRepairAfter }),
+    });
+
+    const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
+    const openKeys: string[] = [];
+    let onlyStuckAgedBare = true;
+    let sawNewMarker = false;
+    let progress = false;
+
+    const countOpen = (marker: string, stuckBare: boolean) => {
+      openKeys.push(marker);
+      this.runCycleOpen += 1;
+
+      if (!stuckBare) {
+        onlyStuckAgedBare = false;
+        this.unreadableWebClaims.add("run-backoff-non-stuck");
+      }
+    };
+
+    for (const marker of open.keys()) {
+      const run = openedRun(marker);
+
+      // Not a key this build writes: left exactly as it is, and counted for nobody.
+      if (run === undefined) continue;
+
+      // A key this instance has not seen before is new activity, even before a row read: it resets
+      // the run repair's backoff. The set is in memory only, so an eviction starts it empty.
+      const seenKey = `run-seen:${marker}`;
+
+      if (!this.unreadableWebClaims.has(seenKey)) {
+        this.unreadableWebClaims.add(seenKey);
+        sawNewMarker = true;
+      }
+
+      // The list is only a key inventory. Every decision is made from a fresh read: the marker may
+      // have been deleted or rewritten by a fall-back, a record or another repair since the list.
+      let decoded: RunMarker | "unreadable" | undefined;
+
+      try {
+        decoded = await this.runMarker(run.automationId, run.runKey);
+      } catch {
+        countOpen(marker, false);
+
+        continue;
+      }
+
+      // An unreadable value is logged once, left exactly as it is, never begun and never deleted.
+      // It is not counted open: the alarm must not spin on a value no pass can settle.
+      if (decoded === "unreadable") {
+        this.warnUnreadableMarker(run.automationId, run.runKey);
+
+        continue;
+      }
+
+      // Gone since the list: there is no marker left to repair.
+      if (decoded === undefined) continue;
+
+      // Whether this marker is the one case that may back off: a bare aged take-over whose start
+      // keeps failing before it records. Any other open run marker keeps the main cadence.
+      let stuckBare = false;
+
+      try {
+        const read = await this.automationStateForRepair(run.automationId);
+
+        // A failed read is not a deleted automation: leave the marker for a later pass.
+        if (read.fault) {
+          countOpen(marker, false);
+
+          continue;
+        }
+
+        const row = read.state?.runs.find((entry) => entry.key === run.runKey);
+
+        // A hosted row owns the body: the hosted task runs it once. The marker goes before any
+        // object call, and the copy is discarded without being awaited.
+        if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+          await this.abandonRunMarker(run.automationId, run.runKey);
+          progress = true;
+
+          this.ctx.waitUntil(
+            this.env.AGENT.getByName(sessionObjectName(decoded.publicId))
+              .discardStoredBegin(`automation:${run.automationId}:${run.runKey}`)
+              .catch(() => {}),
+          );
+
+          continue;
+        }
+
+        // A take-over on a bare claim is not hosted: before the release bound it is left open (no
+        // begin), and at the bound the stored copy is begun as today. An `ownedBy` on a bare row is
+        // inconsistent and never begins.
+        if (row !== undefined && row.publicId === undefined && decoded.takeover === true) {
+          if (decoded.ownedBy !== undefined) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+            progress = true;
+
+            continue;
+          }
+
+          const age = await this.runOriginAge(decoded.publicId);
+
+          if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) {
+            countOpen(marker, false);
+
+            continue;
+          }
+
+          // At the bound the repair is the record-first path; only this case may back off when its
+          // start repeatedly fails without recording anything.
+          stuckBare = true;
+        }
+
+        // A row that is gone is the release branch's to decide: `ownedBy` proves a hosted
+        // conversation exists (never begin), its absence falls through to the stored copy, and a
+        // flag without `ownedBy` never begins.
+        if (row === undefined && decoded.takeover === true) {
+          if (decoded.ownedBy === undefined) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+            progress = true;
+
+            continue;
+          }
+
+          const exists = await this.hostedConversationExists(decoded.ownedBy);
+
+          if (exists === true) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+            progress = true;
+
+            continue;
+          }
+
+          if (exists === undefined) {
+            countOpen(marker, false);
+
+            continue;
+          }
+        }
+
+        const answered = await this.startAutomationRun({
+          automationId: run.automationId,
+          runKey: run.runKey,
+          repair: true,
+        });
+
+        if ("pending" in answered) {
+          countOpen(marker, stuckBare);
+
+          continue;
+        }
+
+        if ("error" in answered) {
+          const outcome = await this.abandonAutomationRun(run, decoded, answered.error);
+
+          if (outcome === "open") countOpen(marker, stuckBare);
+          else if (outcome === "settled" || answered.recorded === true) progress = true;
+
+          continue;
+        }
+
+        // A public id means the copy was begun and published; a hosted conversation is the
+        // duplicate answer. Either one is progress, never a marker to count open.
+        progress = true;
+      } catch (error) {
+        // An object that cannot answer stays open for the next window: nothing here can make a
+        // session visible wrongly, and a wedged object is retried rather than lost.
+        countOpen(marker, stuckBare);
+
+        console.warn("automation_run_repair_failed", {
+          event: "automation_run_repair_failed",
+          ...exceptionDetails(error),
+        });
+      }
+    }
+
+    // The pass's own outcome: progress or a new marker resets the sequence; no open marker at all
+    // clears it; only a pass whose every open marker is the aged-bare take-over advances it. Six
+    // completed no-progress passes put the next arm at the 15 min cap.
+    if (sawNewMarker) stage = 0;
+
+    const onlyStuckCycle =
+      onlyStuckAgedBare && !this.unreadableWebClaims.has("run-backoff-non-stuck");
+
+    if (progress || this.runCycleOpen === 0 || !onlyStuckCycle) stage = 0;
+    else stage = Math.min(stage + 1, 6);
+
+    for (let seen = 0; seen <= 6; seen += 1)
+      this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
+
+    if (stage > 0) this.unreadableWebClaims.add(`run-backoff-stage:${stage}`);
+
+    if (stage === 6 && onlyStuckCycle) {
+      for (const marker of openKeys) {
+        const logged = `run-backoff:${marker}`;
+
+        if (this.unreadableWebClaims.has(logged)) continue;
+
+        this.unreadableWebClaims.add(logged);
+
+        const run = openedRun(marker);
+
+        if (run === undefined) continue;
+
+        console.warn("automation_run_repair_backoff_capped", {
+          event: "automation_run_repair_backoff_capped",
+          automationId: run.automationId,
+          runKey: run.runKey,
+          delayMs: 15 * 60_000,
+        });
+      }
+    }
+
+    if (more) {
+      this.runRepairAfter = [...open.keys()].at(-1);
+
+      return { unfinished: this.runCycleOpen, more: true };
+    }
+
+    this.runRepairAfter = undefined;
+    this.unreadableWebClaims.delete("run-backoff-non-stuck");
+
+    const unfinished = this.runCycleOpen;
+
+    this.runCycleOpen = 0;
+
+    return { unfinished, more: false };
+  }
+
+  /**
+   * Give up on one run's creation: settle its row as failed and remove the marker, but only when the
+   * run's own object says there is neither a stored copy of its first prompt nor a committed
+   * submission — the one answer that makes a release safe — and only once every creation that could
+   * still begin has given up (the window and one stall). A stored copy is never released: it is
+   * begun, also past the window, so the delivery's body runs once without its sender. A row that is
+   * no longer running cannot begin anything: a submission already committed is published, but a
+   * stored copy is left alone, never begun for a run whose settled row it would contradict. A row
+   * that is **gone** (the automation was deleted, or history moved on) is main's accepted task
+   * without a definition: its stored copy is still begun and its session published, because on main
+   * a task that was accepted runs whether or not its automation still exists; nothing can settle it.
+   *
+   * `settled` answers a marker removed; `open` one left for a later pass and counted as unfinished,
+   * so the repair's alarm comes back; `left` one this build leaves for good — a value it cannot name,
+   * an object that does not implement the begun answers (a previous build, which will not answer
+   * until it is upgraded), an object that has them but has not answered once the marker is past
+   * RUN_CREATION_UNANSWERED_MS, or a marker with no origin record to age it by. A `left` marker is
+   * kept and its row stays as it is until that object answers; the alarm stops asking for it, and a
+   * later creation's probe looks again.
+   *
+   * An unknown is never released: the first prompt may already have committed, and releasing the row
+   * would let the sender's retry start a second run and submit the body again. Only an explicit
+   * "nothing stored and nothing submitted" releases. The marker's time is its own, from the
+   * `session-origin` record written with it, on `owner`'s clock.
+   */
+  /**
+   * An object that could not answer an own-object run's creation question: never released. A method
+   * the object does not have is a previous build and is left at once (a later creation probes again);
+   * one that has the method but did not answer is asked until the unanswered bound and left then.
+   */
+  private async leaveAutomationRun(
+    run: { automationId: string; runKey: string },
+    publicId: string,
+    answered: PublicSessionId,
+    reason: "unsupported" | "unreachable",
+  ): Promise<"open" | "left"> {
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+    const age = origin === undefined ? undefined : Date.now() - origin.at;
+
+    if (reason === "unreachable" && age !== undefined && age < RUN_CREATION_UNANSWERED_MS)
+      return "open";
+
+    console.warn("automation_run_unanswered", {
+      event: "automation_run_unanswered",
+      automationId: run.automationId,
+      runKey: run.runKey,
+      publicId,
+      age,
+      reason,
+    });
+
+    return "left";
+  }
+
+  private async abandonAutomationRun(
+    run: { automationId: string; runKey: string },
+    marker: RunMarker,
+    error: string,
+  ): Promise<"settled" | "open" | "left"> {
+    // The caller's marker is the page's listed snapshot, not the marker now. Re-read it before any
+    // release or begin: a fall-back may have deleted it (c), a record may have cleared it, or a
+    // take-over may have completed between the list and here. An absent marker never begins; an
+    // unreadable or failed read is open, never absent.
+    let current: RunMarker | "unreadable" | undefined;
+
+    try {
+      current = await this.runMarker(run.automationId, run.runKey);
+    } catch {
+      return "open";
+    }
+
+    if (current === "unreadable") return "open";
+
+    if (current === undefined) return "settled";
+
+    marker = current;
+
+    const answered = marker.publicId;
+    const publicId = answered;
+    const requestId = `automation:${run.automationId}:${run.runKey}`;
+    const read = await this.automationStateForRepair(run.automationId);
+
+    // A failed read is not a deleted automation: leave the marker for a later pass, never release it
+    // on an unknown.
+    if (read.fault) return "open";
+
+    const state = read.state;
+    const row = state?.runs.find((entry) => entry.key === run.runKey);
+
+    // A fall-back hosted this run in `owner`. The marker goes first and never waits on the object:
+    // after it is gone, no begin route remains (the stored begin is reachable only through
+    // `finishStoredBegin`, which no hosted row and no marker can reach). The copy is dropped
+    // best-effort in the background; if the object never answers, the copy stays and is never begun.
+    // The `home:`/`session-origin:` stay, and the never-published object session is not listed.
+    if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+      await this.abandonRunMarker(run.automationId, run.runKey);
+
+      this.ctx.waitUntil(
+        this.env.AGENT.getByName(sessionObjectName(answered))
+          .discardStoredBegin(requestId)
+          .catch(() => {}),
+      );
+
+      return "settled";
+    }
+
+    // The automation (or the run's row) is gone: on main the task an accepted delivery created still
+    // runs after its definition is deleted, and nothing settles. The stored copy is this run's task,
+    // so it is begun and its session published; an object that cannot answer is left, never released.
+    // The same age bound as every other release keeps a creation still inside its window alive: the
+    // creating path can still store its copy (its hand-off deadline is the window), and releasing the
+    // marker first would orphan it.
+    if (row === undefined) {
+      // A take-over marker whose row is gone: `ownedBy` naming a conversation that still exists is
+      // proof the hosted task exists, so the copy is never begun. Its absence falls through to the
+      // stored copy; the flag without `ownedBy` never begins (the hosted commit never ran).
+      if (marker.takeover === true) {
+        if (marker.ownedBy !== undefined) {
+          const exists = await this.hostedConversationExists(marker.ownedBy);
+
+          if (exists === true) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            return "settled";
+          }
+
+          if (exists === undefined) return "open";
+        } else {
+          await this.abandonRunMarker(run.automationId, run.runKey);
+
+          return "settled";
+        }
+      }
+
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+
+      // No origin: this build's mint writes it with the marker in one transaction, so a marker without
+      // one has no age to bound a release. Leave it rather than open the alarm every 30 s for ever;
+      // the marker is kept and a later creation or an instance start looks again. Nothing is released
+      // or begun on an age it cannot prove.
+      if (origin === undefined) {
+        console.warn("automation_run_origin_missing", {
+          event: "automation_run_origin_missing",
+          automationId: run.automationId,
+          runKey: run.runKey,
+          publicId,
+        });
+
+        return "left";
+      }
+
+      if (Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+
+      const answer = await this.runCreationAnswer(answered, requestId);
+
+      if ("unknown" in answer)
+        return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
+
+      if ("begun" in answer) {
+        await this.publishRemote(answered);
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
+
+      // The object explicitly says there is nothing stored and nothing submitted, and there is no
+      // row left to run it: release the marker rather than leave one list entry and one call per
+      // pass for ever. An unknown above still leaves it.
+      await this.abandonRunMarker(run.automationId, run.runKey);
+
+      return "settled";
+    }
+
+    // A settled row cannot begin anything: a prompt already committed is published (the body ran); a
+    // stored copy is left exactly where it is — never begun for a run whose settled row it would
+    // contradict, never released.
+    if (row.status !== "running") {
+      const begun = await this.runSessionBegun(answered, requestId);
+
+      if (!("unknown" in begun) && begun.begun) {
+        await this.publishRemote(answered);
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
+
+      return "left";
+    }
+
+    // A take-over on a bare claim is not hosted. This release path never begins from a bare row:
+    // the repair's `startAutomationRun` records the row first and only then begins, so a fall-back's
+    // hosted commit still wins. An `ownedBy` on a bare row is inconsistent and never begins.
+    if (marker.takeover === true && row.publicId === undefined) {
+      if (marker.ownedBy !== undefined) {
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
+
+      const age = await this.runOriginAge(answered);
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+    }
+
+    // A running row that does not yet name this session is the normal repair's to record first: the
+    // mutating begun check must not submit a body before the row names the session it would settle.
+    // Counted open, so the next pass runs the record-first path. This includes an aged bare
+    // take-over: the repair's `startAutomationRun` records it and only then begins.
+    if (row.publicId !== publicId) return "open";
+
+    const answer = await this.runCreationAnswer(answered, requestId);
+
+    if ("unknown" in answer)
+      return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
+
+    if ("begun" in answer) {
+      await this.publishRemote(answered);
+      await this.abandonRunMarker(run.automationId, run.runKey);
+
+      return "settled";
+    }
+
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+
+    if (
+      origin === undefined ||
+      Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS
+    )
+      return "open";
+
+    // Past the window and one stall no creation that could still begin is left, and the object says
+    // nothing is stored and nothing was submitted: settle the row and drop the marker.
+    const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
+
+    if (!published) {
+      if (row.status === "running")
+        await this.harness.commit(
+          (tx) => failRun(tx, run.automationId, run.runKey, row.trigger, error, Date.now()),
+          BACKGROUND_CONTEXT,
+        );
+    }
+
+    await this.abandonRunMarker(run.automationId, run.runKey);
+
+    return "settled";
+  }
+
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
     yield* attempt("automations.fire", () => this.automations.fireDue()).pipe(
       Effect.andThen(
@@ -20109,7 +23005,7 @@ export class Agent extends DurableObject<Env> {
     // An automation object's own record is not an origin `hostedFrom` walks to (the other security
     // readers keep refusing it), so the tracker reads the root's raw record here: the run and its
     // workers keep the tracker, while `originMayReadSessions` still refuses them other sessions.
-    // Nothing on this branch writes such a record yet; the automation-runs pull request will.
+    // An automation run in its own object writes exactly this origin record (`startAutomationRun`).
     if (!canRead) {
       const root = ancestors.at(-1);
       const recorded = root === undefined ? undefined : await this.ownedOrigin(root);
@@ -21486,9 +24382,17 @@ export class Agent extends DurableObject<Env> {
 
     if (running !== undefined) {
       await this.noteStop(conversationId);
+      // Until the next run starts, every end-of-run path here knows this one was interrupted, not
+      // stopped: the watcher may see the run end before the record below runs.
+      this.interruptedRun = conversationId;
       // The run and the work it owns: running tools are signalled, not waited out.
       await this.harness.abortTask(running, BACKGROUND_CONTEXT);
       await this.harness.waitForTask(running, BACKGROUND_CONTEXT);
+
+      // An interrupt stops only the generation, so a run here ends without Pi's `afterRun` too. A
+      // run `owner` hosts is not aborted as a task by an interrupt: its deliver phase settles the
+      // unanswered submission, which is why this records that phase's text.
+      await this.recordStoppedRunEnd(conversationId, true);
     }
 
     await conversation?.commit(async (tx) => {
@@ -22433,6 +25337,12 @@ export class Agent extends DurableObject<Env> {
         yield* attempt("pi.abort", () =>
           conversation.value.abort(BACKGROUND_CONTEXT, { background: true }),
         );
+
+        // A run of an automation in its own object ends here without Pi's `afterRun` (it runs only
+        // for a run that answered). Its own object records the end the facts push carries, so
+        // `owner` settles the row `failed`/"Stopped" — what `AutomationRunTask.abort` settles for a
+        // run it hosts — instead of leaving the automation's overlap check held for ever.
+        yield* Effect.promise(() => this.recordStoppedRunEnd(conversation.value.id));
 
         return { state: "aborted" };
       }),

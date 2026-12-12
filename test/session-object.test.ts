@@ -457,6 +457,8 @@ it("adopts exactly one conversation, idempotent on its spawn key", async () => {
 
   const adopted = await stub.adopt({ publicId, spawnKey, model: MODEL });
 
+  if ("error" in adopted) throw new Error(adopted.error);
+
   expect(adopted).toEqual({ publicId, conversationId: expect.any(String) });
   expect(await conversations(name)).toHaveLength(1);
 
