@@ -29,6 +29,7 @@ import {
   type ToolHookCall,
   type ToolRegistration,
   type Wake,
+  type TaskId,
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -110,6 +111,7 @@ import {
   AutomationRunDoc,
   AutomationRunTask,
   failRun,
+  eventRunOutcome,
   inheritAutomationRun,
   NewAutomation,
   recordEventRun,
@@ -134,6 +136,7 @@ import {
   READ_ONLY_REFUSAL,
   reviewWriteRefusal,
   READ_ONLY_WORKSPACE_ACTIONS,
+  pinReviewWorkspace,
   selectRepository,
   workspaceSandboxes,
   workspacePrompt,
@@ -151,7 +154,15 @@ import {
 } from "./repository-privacy";
 import type { GitFactsResult, GitGrantResult, GitPolicyResult, GitRefusal } from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
-import { pullRequestChanges, WebhookProfile, WebhookSetup, type CiEvent } from "./github-webhook";
+import {
+  deliveryKey,
+  GitHubReview,
+  pullRequestChanges,
+  WebhookProfile,
+  WebhookSetup,
+  type CiEvent,
+  type GitHubDelivery,
+} from "./github-webhook";
 import { STEER_TOOL_SKIP, SteerInterrupts, steerInterrupts, steerQueued } from "./steer-interrupt";
 import {
   copyInboxItem,
@@ -171,7 +182,46 @@ import {
   SHELL_JOB_TOOL_NAMES,
 } from "./shell-job";
 import { followShellJob, shellJobWaitTask } from "./shell-job-wait";
-import { admitGitHub, githubDelivery, GitHubThreads, type HandoffOwner } from "./github-inbox";
+import {
+  admitGitHub,
+  claimedGitHubSession,
+  GITHUB_CLAIM_PREFIX,
+  githubClaimKey,
+  githubDelivery,
+  githubThreadKey,
+  commentPrompt,
+  commentRequestId,
+  GitHubDeliverySchema,
+  GitHubDeliveries,
+  GitHubThreads,
+  readGitHubDeliveryLiveAnswer,
+  previousReviewOf,
+  reviewThreadDeliveryKey,
+  GITHUB_DELIVERY_KEYS_MAX,
+  GITHUB_DELIVERY_REPLY_MS,
+  readGitHubHandoffAnswer,
+  REMOTE_HANDOFF_ATTEMPTS,
+  readGitHubPromptAnswer,
+  reviewDelivery,
+  reviewHandoff,
+  type GitHubDeliverAnswer,
+  type GitHubDeliveryDecision,
+  type GitHubDeliveryLiveAnswer,
+  type GitHubHandoffAnswer,
+  type GitHubPromptAnswer,
+  type GitHubFallbackStart,
+  type GitHubSessionClaim,
+  type HandoffDeps,
+  type HandoffOwner,
+  type HandoffTask,
+} from "./github-inbox";
+import {
+  GitHubAcceptAnswer,
+  GitHubPendingAnswer,
+  githubInboxName,
+  type GitHubCreateForAnswer,
+  type GitHubThreadHostAnswer,
+} from "./github-inbox-object";
 import {
   admitSlack,
   admitSlackToChief,
@@ -237,6 +287,12 @@ import {
   MAX_REVIEW_BODY,
 } from "./github-contracts";
 import { reviewBody, stampAutomaticReview } from "./github-review";
+import {
+  handoffKey,
+  ReviewHandoffs,
+  ReviewVerdictSchema,
+  type ReviewVerdict,
+} from "./review-handoff";
 import {
   ChildRequest,
   ChildMessage,
@@ -549,6 +605,7 @@ import {
   fallbackEffort,
   modelError,
   normalizeEffort,
+  SPEEDS,
   ultrafastPlan,
   type Effort,
 } from "./model-capabilities";
@@ -645,6 +702,7 @@ import {
   remoteRow,
   remoteRowAtOrigin,
   type RemoteSessionsView,
+  type ReviewOutcome,
   type RowFacts,
   type RowOrigin,
   type SessionFacts,
@@ -665,9 +723,10 @@ type SessionOrigin =
 
 const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
 
-const StoredCreatedSessionOrigin = Schema.Struct({
-  kind: Schema.Literals(["web", "automation"]),
-});
+const StoredCreatedSessionOrigin = Schema.Union([
+  Schema.Struct({ kind: Schema.Literals(["web", "automation"]) }),
+  Schema.Struct({ kind: Schema.Literal("github"), review: Schema.Boolean }),
+]);
 
 const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
@@ -685,6 +744,8 @@ function originMayUseTracker(origin: SessionOrigin | undefined) {
 
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
   if (record?.kind === "web") return { kind: "web" };
+
+  if (record?.kind === "github") return { kind: "github", review: record.review === true };
 
   return record?.kind === "automation"
     ? { kind: "automation", automationId: record.automationId }
@@ -719,6 +780,7 @@ type AdoptedSession = {
   begun?: boolean;
 
   shard?: string;
+  thread?: string;
 };
 
 export type AdoptInput = {
@@ -733,6 +795,7 @@ export type AdoptInput = {
   parentDepth?: number;
 
   searchShard?: string;
+  thread?: string;
 
   pendingBegin?: {
     requestId: string;
@@ -758,6 +821,11 @@ export type BeginInput =
 
       spawnKey: string;
       config: WebBeginConfig;
+    }
+  | {
+      kind: "github";
+      spawnKey: string;
+      config: GitHubBeginConfig;
     }
   | {
       kind: "automation";
@@ -788,6 +856,13 @@ export type WebBeginConfig = {
   meta: WebSessionMeta;
 };
 
+export type GitHubBeginConfig = {
+  workspace?: WorkspaceState;
+  tools?: readonly string[];
+  startedOn?: GitHubFallbackStart;
+  thinkingLevel?: Effort;
+};
+
 export type RunBeginConfig = {
   workspace?: WorkspaceState;
 
@@ -810,12 +885,20 @@ export type RunSessionMeta = {
 };
 
 const REMOTE_FACTS_SEQ_KEY = "session-facts:seq";
+const REVIEW_FACTS_REPLAY_KEY = "session-facts:review-replay";
+
+type ReviewFactsReplay = { seq: number; outcome: ReviewOutcome; attempts: number; retryAt: number };
 
 const RUN_END_KEY = (conversationId: ConversationId) => `session-run-end:${conversationId}`;
 
 const AREA_CHARS = 80;
 
-type SessionFactsAnswer = { stored: boolean; woke?: boolean };
+type SessionFactsAnswer = {
+  stored: boolean;
+  woke?: boolean;
+  reviewOutcome?: true;
+  reviewRowCurrent?: true;
+};
 
 const SessionFactsInput = Schema.Struct({
   publicId: Schema.String,
@@ -834,7 +917,15 @@ const SessionFactsInput = Schema.Struct({
   pullClaimed: Schema.optional(Schema.Unknown),
 
   runEnd: Schema.optional(Schema.Unknown),
+  reviewOutcome: Schema.optional(Schema.Unknown),
 });
+
+const ReviewOutcomeSchema = Schema.Struct({
+  status: Schema.Literals(["succeeded", "failed"]),
+  error: Schema.optional(Schema.String),
+});
+
+const REVIEW_OUTCOME_ERROR_CHARS = 200;
 
 const AutomationRunEndSchema = Schema.Struct({
   status: Schema.Literals(["succeeded", "failed"]),
@@ -976,8 +1067,6 @@ export type SessionCreation = SessionCreationJob &
 
         contentDigest?: string;
 
-        resume?: (recorded: SessionClaim) => WorkerSessionCreation;
-
         searchShard?: string;
       }
     | {
@@ -993,11 +1082,20 @@ export type SessionCreation = SessionCreationJob &
 
         workspaceSource?: WorkspaceSourceRecord;
       }
+    | {
+        kind: "github";
+        delivery: GitHubDelivery;
+        review: boolean;
+        startedOn?: GitHubFallbackStart;
+        workspace: WorkspaceState;
+      }
   );
 
 type WorkerSessionCreation = Extract<SessionCreation, { kind: "worker" }>;
 
 type WebSessionCreation = Extract<SessionCreation, { kind: "web" }>;
+
+type GitHubSessionCreation = Extract<SessionCreation, { kind: "github" }>;
 
 function branchesOf(publicId: PublicSessionId, config: RemoteChildConfig): string[] {
   return [
@@ -1485,6 +1583,7 @@ const SESSION_OBJECT_KINDS = {
   web: true,
   worker: true,
   automation: true,
+  github: true,
 } as const satisfies Readonly<Record<SessionObjectKind, true>>;
 
 function statedSessionKind(kind: string | undefined): SessionObjectKind | undefined {
@@ -1562,6 +1661,16 @@ const webClaimKey = (requestId?: string) =>
 const WEB_OPEN_PREFIX = "create-open:";
 
 const webOpenKey = (publicId: string) => `${WEB_OPEN_PREFIX}${publicId}`;
+
+const isWebOpenKey = (key: string) => {
+  if (!key.startsWith(WEB_OPEN_PREFIX)) return false;
+
+  const id = key.slice(WEB_OPEN_PREFIX.length);
+
+  return parsePublicId(id) === id;
+};
+
+const CREATION_MARKER_PREFIX = "create-open";
 
 const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
 
@@ -1806,6 +1915,117 @@ function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
   };
 }
 
+function githubWorkspace(
+  delivery: Pick<GitHubDelivery, "repository" | "number">,
+  review: boolean,
+): WorkspaceState {
+  return {
+    config: workspaceConfig(
+      { repository: delivery.repository, ref: `refs/pull/${delivery.number}/head` },
+      REMOTE_CHILD_PLACEHOLDER,
+      { readOnly: review },
+    ),
+  };
+}
+
+function githubSessionCreation(
+  delivery: GitHubDelivery,
+  agent: IntakeAgent,
+): GitHubSessionCreation {
+  const review = "kind" in delivery;
+  const claimKey = githubClaimKey(githubThreadKey(delivery), deliveryKey(delivery));
+
+  return {
+    kind: "github",
+    spawnKey: claimKey,
+    claimKey,
+    claim: (publicId) => githubClaim(githubCreationParts(delivery, agent), publicId),
+    model: agent.model.modelId,
+    thinkingLevel: agent.thinkingLevel,
+    delivery,
+    review,
+    ...(agent.startedOn !== undefined && {
+      startedOn: {
+        from: agent.startedOn.from,
+        to: agent.startedOn.to,
+        returnThinkingLevel: agent.startedOn.returnThinkingLevel,
+        ...(agent.startedOn.speed !== undefined && { speed: agent.startedOn.speed }),
+      },
+    }),
+    workspace: githubWorkspace(delivery, review),
+  };
+}
+
+function githubCreationParts(delivery: GitHubDelivery, agent: IntakeAgent) {
+  return {
+    delivery,
+    model: agent.model.modelId,
+    thinkingLevel: agent.thinkingLevel,
+    review: "kind" in delivery,
+    ...(agent.startedOn !== undefined && {
+      startedOn: {
+        from: agent.startedOn.from,
+        to: agent.startedOn.to,
+        returnThinkingLevel: agent.startedOn.returnThinkingLevel,
+        ...(agent.startedOn.speed !== undefined && { speed: agent.startedOn.speed }),
+      },
+    }),
+  };
+}
+
+function githubClaim(
+  parts: {
+    delivery: GitHubDelivery;
+    model: string;
+    thinkingLevel?: string;
+    review: boolean;
+    startedOn?: GitHubFallbackStart;
+  },
+  publicId: PublicSessionId,
+  at = Date.now(),
+  searchShard?: string,
+): GitHubSessionClaim {
+  return {
+    publicId,
+    delivery: parts.delivery,
+    model: parts.model,
+    ...(parts.thinkingLevel !== undefined && { thinkingLevel: parts.thinkingLevel }),
+    review: parts.review === true,
+    ...(parts.startedOn !== undefined && { startedOn: parts.startedOn }),
+    ...(searchShard !== undefined && { searchShard }),
+    at,
+  };
+}
+
+function claimedGitHubCreation(claimKey: string, claim: GitHubSessionClaim): GitHubSessionCreation {
+  return {
+    kind: "github",
+    spawnKey: claimKey,
+    claimKey,
+    claim: () => claim,
+    model: claim.model,
+    ...(claim.thinkingLevel !== undefined && { thinkingLevel: claim.thinkingLevel }),
+    delivery: claim.delivery,
+    review: claim.review === true,
+    ...(claim.startedOn !== undefined && { startedOn: claim.startedOn }),
+    workspace: githubWorkspace(claim.delivery, claim.review === true),
+  };
+}
+
+function githubBeginConfig(
+  plan: GitHubSessionCreation,
+  publicId: PublicSessionId,
+): GitHubBeginConfig {
+  return {
+    workspace: resolveWorkspaceIds(plan.workspace, publicId),
+    ...(plan.review && { tools: [...READ_ONLY_TOOLS] }),
+    ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
+    ...(plan.thinkingLevel !== undefined && {
+      thinkingLevel: normalizeEffort(plan.model, plan.thinkingLevel),
+    }),
+  };
+}
+
 function chiefSessionCreation(input: {
   model: string;
   thinkingLevel?: string;
@@ -1991,6 +2211,148 @@ export class Agent extends DurableObject<Env> {
         Effect.provide(this.slackHost()),
       ),
   });
+  private readonly githubHandoffDeps: HandoffDeps = {
+    waitForReview: async (previous, waiter) => {
+      const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+      const recorded = threads?.threads[previous]?.publicId;
+      const publicId = recorded === undefined ? undefined : parsePublicId(recorded);
+
+      if (publicId === undefined) return;
+
+      await this.env.AGENT.getByName(sessionObjectName(publicId)).githubWaitForReview(waiter);
+    },
+
+    reviewer: (review) =>
+      attempt("github.reviewer", () => this.reviewAutomation()).pipe(
+        Effect.map((automation) =>
+          automation && (review.automation === undefined || review.automation === automation.id)
+            ? { prompt: automation.prompt }
+            : undefined,
+        ),
+      ),
+    head: (review) =>
+      Effect.flatMap(GitHub, (github) => github.pullHead(review.repository, review.number)).pipe(
+        Effect.provide(this.services),
+      ),
+    pull: (review) =>
+      Effect.flatMap(GitHub, (github) => github.pullReview(review.repository, review.number)).pipe(
+        Effect.provide(this.services),
+      ),
+    owner: (review) => this.pullOwner(review.repository, review.number),
+
+    remote: (publicId, message) =>
+      this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
+    previousLive: (thread) =>
+      Effect.promise(async () => {
+        const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+        const record = threads?.threads[thread];
+
+        if (record === undefined) return false;
+
+        const publicId = parsePublicId(record.publicId ?? "");
+        const delivery = reviewThreadDeliveryKey(thread);
+
+        if (publicId === undefined || delivery === undefined) return false;
+
+        if (record.events[delivery] !== undefined)
+          return await this.remoteDeliveryLive(publicId, delivery);
+
+        return await this.remoteReviewComing(thread, publicId, delivery);
+      }),
+    slackNotice: this.slackNoticeTask,
+    comment: (review, body) =>
+      Effect.flatMap(GitHub, (github) =>
+        github.comment(review.repository, review.number, body),
+      ).pipe(Effect.provide(this.services)),
+  };
+  private readonly sessionGithubTask = githubDelivery({
+    ended: async (threadKey, deliveryKey) => {
+      await this.notifyReviewEnded(threadKey, deliveryKey).catch(() => undefined);
+    },
+    name: "app.github-delivery-object",
+    reply: (event, text) =>
+      Effect.succeed("kind" in event ? reviewBody(text) : text).pipe(
+        Effect.flatMap((body) =>
+          Effect.flatMap(GitHub, (github) => github.reply(event, body)).pipe(
+            Effect.provide(this.services),
+          ),
+        ),
+      ),
+    finished: (event) =>
+      Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
+        Effect.provide(this.services),
+      ),
+    remote: {
+      review: (review) =>
+        Effect.tryPromise({
+          try: async (): Promise<GitHubDeliveryDecision | { notYet: true }> => {
+            const answer = await this.env.AGENT.getByName("owner").githubPrompt(
+              this.callerName(),
+              review,
+            );
+
+            const decoded = readGitHubPromptAnswer(answer);
+
+            return decoded === undefined || "error" in decoded ? { notYet: true } : decoded;
+          },
+          catch: (error) =>
+            new OperationError({
+              operation: "github.prompt",
+              message: "owner could not be asked for this review's prompt",
+              details: exceptionDetails(error),
+            }),
+        }),
+      pin: (review, conversationId) =>
+        Effect.tryPromise({
+          try: () =>
+            this.harness
+              .commit(async (tx) => {
+                pinReviewWorkspace(
+                  await tx.doc(ConversationWorkspace, conversationId),
+                  review.repository,
+                  review.number,
+                  review.sha,
+                  String(conversationId),
+                );
+
+                return undefined;
+              }, BACKGROUND_CONTEXT)
+              .then(() => undefined),
+          catch: (error) =>
+            new OperationError({
+              operation: "github.pin",
+              message: "this session's checkout could not be pinned to the review's head",
+              details: exceptionDetails(error),
+            }),
+        }),
+      handoff: (review, verdict) =>
+        Effect.tryPromise({
+          try: async () => {
+            const answer = await this.env.AGENT.getByName("owner").githubHandoff(
+              this.callerName(),
+              review,
+              verdict,
+            );
+
+            const decoded = readGitHubHandoffAnswer(answer);
+
+            if (decoded === undefined || !decoded.ok)
+              throw new Error(
+                decoded === undefined
+                  ? "owner answered a hand-off this build cannot read"
+                  : decoded.error,
+              );
+          },
+          catch: (error) =>
+            new OperationError({
+              operation: "github.handoff",
+              message: "the review's hand-off could not run in owner",
+              details: exceptionDetails(error),
+            }),
+        }),
+    },
+  });
   private readonly githubTask = githubDelivery({
     reply: (event, text) =>
       Effect.succeed("kind" in event ? reviewBody(text) : text).pipe(
@@ -2004,33 +2366,7 @@ export class Agent extends DurableObject<Env> {
       Effect.flatMap(GitHub, (github) => github.react(event, "rocket")).pipe(
         Effect.provide(this.services),
       ),
-    handoff: {
-      reviewer: (review) =>
-        attempt("github.reviewer", () => this.reviewAutomation()).pipe(
-          Effect.map((automation) =>
-            automation && (review.automation === undefined || review.automation === automation.id)
-              ? { prompt: automation.prompt }
-              : undefined,
-          ),
-        ),
-      head: (review) =>
-        Effect.flatMap(GitHub, (github) => github.pullHead(review.repository, review.number)).pipe(
-          Effect.provide(this.services),
-        ),
-      pull: (review) =>
-        Effect.flatMap(GitHub, (github) =>
-          github.pullReview(review.repository, review.number),
-        ).pipe(Effect.provide(this.services)),
-      owner: (review) => this.pullOwner(review.repository, review.number),
-
-      remote: (publicId, message) =>
-        this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
-      slackNotice: this.slackNoticeTask,
-      comment: (review, body) =>
-        Effect.flatMap(GitHub, (github) =>
-          github.comment(review.repository, review.number, body),
-        ).pipe(Effect.provide(this.services)),
-    },
+    handoff: this.githubHandoffDeps,
   });
 
   private readonly slackTask = slackDelivery({
@@ -2115,6 +2451,7 @@ export class Agent extends DurableObject<Env> {
   private listGenerationReady = false;
   private readonly sessionsCache: ListBaselines = new Map();
   private readonly pendingRowReads = new PendingRowReads();
+  private readonly unreadableGitHubThreads = new Set<string>();
 
   private nextListExpiry = Infinity;
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
@@ -2137,6 +2474,13 @@ export class Agent extends DurableObject<Env> {
   private factsTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsSending = false;
   private factsPending = false;
+  private reviewDeliveryWatch: TaskId<null> | undefined;
+  private reviewOutcome: ReviewOutcome | undefined;
+  private reviewOutcomeSent = false;
+  private reviewOutcomeDeferred = false;
+  private reviewFactsReplay: ReviewFactsReplay | undefined;
+  private reviewFactsRetryAt: number | undefined;
+  private reviewStartup = false;
 
   private factsWakePending: SessionFacts | undefined;
 
@@ -3192,6 +3536,7 @@ export class Agent extends DurableObject<Env> {
       ...(kinds.orchestrator !== undefined && { orchestrator: kinds.orchestrator === true }),
       ...(kinds.chief !== undefined && { chief: kinds.chief === true }),
       ...(kinds.automation !== undefined && { automation: kinds.automation === true }),
+      ...(kinds.github !== undefined && { github: kinds.github === true }),
     };
 
     await this.ctx.storage.put(SESSION_OBJECTS_KEY, value);
@@ -3379,6 +3724,7 @@ export class Agent extends DurableObject<Env> {
       pullClaimed: _pushedClaim,
       waiters: pushedWaiters,
       runEnd: _pushedRunEnd,
+      reviewOutcome: pushedReviewOutcome,
       ...rest
     } = pushed;
 
@@ -3421,6 +3767,12 @@ export class Agent extends DurableObject<Env> {
       ...(selfChief && { chief: true as const }),
     };
 
+    const review = recordedOrigin?.kind === "github" && recordedOrigin.review === true;
+
+    const outcome = review
+      ? Option.getOrUndefined(Schema.decodeUnknownOption(ReviewOutcomeSchema)(pushedReviewOutcome))
+      : undefined;
+
     const facts = this.redactFacts(
       {
         ...rest,
@@ -3428,6 +3780,16 @@ export class Agent extends DurableObject<Env> {
         ...(kind !== undefined && { kind }),
 
         ...(rest.seenAt !== undefined && Number.isFinite(rest.seenAt) && { seenAt: rest.seenAt }),
+        ...(review && { review: true as const }),
+        ...(outcome !== undefined && {
+          reviewOutcome: {
+            status: outcome.status,
+            ...(outcome.status === "failed" &&
+              outcome.error !== undefined && {
+                error: redact(outcome.error, secrets).slice(0, REVIEW_OUTCOME_ERROR_CHARS),
+              }),
+          },
+        }),
 
         ...(pullClaimed && { pullClaimed: true as const }),
       },
@@ -3459,7 +3821,26 @@ export class Agent extends DurableObject<Env> {
 
     const saved = await this.remoteFacts.save(canonical, directory);
 
-    if (saved.stored) {
+    const outcomeOnly =
+      canonical.reviewOutcome !== undefined &&
+      known?.review === true &&
+      known.kind === canonical.kind &&
+      known.ownWorkspace === canonical.ownWorkspace &&
+      known.pullClaimed === canonical.pullClaimed &&
+      known.running === canonical.running &&
+      known.activity === canonical.activity &&
+      JSON.stringify(known.row) === JSON.stringify(canonical.row);
+
+    const answer = {
+      stored: saved.stored,
+      ...(saved.reviewOutcome && { reviewOutcome: true as const }),
+      ...(saved.reviewOutcome &&
+        (saved.stored || (outcomeOnly && known.seenAt === canonical.seenAt)) && {
+          reviewRowCurrent: true as const,
+        }),
+    };
+
+    if (saved.stored && !outcomeOnly) {
       this.homesRecorded = true;
 
       if (known === undefined || saved.counted) {
@@ -3490,12 +3871,11 @@ export class Agent extends DurableObject<Env> {
         secrets,
       ))
     )
-      return { stored: saved.stored, woke: false };
+      return { ...answer, woke: false };
 
     const current = saved.stored ? canonical : known;
 
-    if (facts.running || current === undefined || current.seq !== facts.seq)
-      return { stored: saved.stored };
+    if (facts.running || current === undefined || current.seq !== facts.seq) return answer;
 
     let woke = true;
 
@@ -3512,7 +3892,7 @@ export class Agent extends DurableObject<Env> {
 
     if (waiters.length) await this.wakeWaiters(publicId, current.wakeAt, waiters);
 
-    return { stored: saved.stored, woke };
+    return { ...answer, woke };
   }
 
   private async settleRunFromPush(
@@ -4022,30 +4402,48 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async repairWebCreationPage(): Promise<WebRepairPass> {
-    const open = await this.ctx.storage.list<string>({
-      prefix: WEB_OPEN_PREFIX,
+    const open = await this.ctx.storage.list<string | GitHubSessionClaim | StoredRunMarker>({
+      prefix: CREATION_MARKER_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
       ...(this.webRepairAfter !== undefined && { startAfter: this.webRepairAfter }),
     });
 
     const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
 
-    const recorded =
-      open.size === 0
-        ? new Map<string, ClaimRead>()
-        : await this.ctx.storage.get<ClaimRead>([...open.values()]);
+    const claimKeys = [...open].flatMap(([marker, value]) =>
+      isWebOpenKey(marker) && Predicate.isString(value) ? [value] : [],
+    );
 
-    for (const [marker, claimKey] of open) {
+    const recorded =
+      claimKeys.length === 0
+        ? new Map<string, ClaimRead>()
+        : await this.ctx.storage.get<ClaimRead>(claimKeys);
+
+    for (const [marker, value] of open) {
       if (marker.startsWith(RUN_OPEN_PREFIX)) continue;
 
-      const outcome = await this.finishOpenCreation(claimKey, recorded.get(claimKey));
+      if (marker.startsWith(GITHUB_CLAIM_PREFIX)) {
+        const claim =
+          Predicate.isObject(value) && "delivery" in value
+            ? claimedGitHubSession(value)
+            : undefined;
+
+        await this.repairGitHubCreation(marker, claim);
+
+        continue;
+      }
+
+      const outcome =
+        isWebOpenKey(marker) && Predicate.isString(value)
+          ? await this.finishOpenCreation(value, recorded.get(value))
+          : "unreadable";
 
       if (outcome === "unreadable") {
         if (!this.unreadableWebClaims.has(marker)) {
           this.unreadableWebClaims.add(marker);
           console.warn("web_creation_unreadable", {
             event: "web_creation_unreadable",
-            claim: claimKey,
+            marker,
           });
         }
 
@@ -4068,6 +4466,36 @@ export class Agent extends DurableObject<Env> {
     this.webCycleOpen = 0;
 
     return { unfinished, more: false };
+  }
+
+  private async repairGitHubCreation(
+    marker: string,
+    claim: GitHubSessionClaim | undefined,
+  ): Promise<void> {
+    if (claim === undefined) {
+      if (!this.unreadableWebClaims.has(marker)) {
+        this.unreadableWebClaims.add(marker);
+        console.warn("web_creation_unreadable", {
+          event: "web_creation_unreadable",
+          claim: marker,
+        });
+      }
+
+      return;
+    }
+
+    try {
+      const answered = await this.createSessionObject(claimedGitHubCreation(marker, claim));
+
+      if ("error" in answered) this.webCycleOpen += 1;
+    } catch (error) {
+      this.webCycleOpen += 1;
+
+      console.warn("web_creation_repair_failed", {
+        event: "web_creation_repair_failed",
+        ...exceptionDetails(error),
+      });
+    }
   }
 
   private async finishOpenCreation(
@@ -4205,6 +4633,8 @@ export class Agent extends DurableObject<Env> {
   private async createSessionObjectNow(
     creation: SessionCreation,
   ): Promise<CreatedObjectSession | { error: string }> {
+    if (creation.kind === "github") return await this.createGitHubSessionNow(creation);
+
     const claimed = await this.ctx.storage.get<ClaimRead>(creation.claimKey);
 
     const recorded = claimedSession(claimed);
@@ -4227,7 +4657,8 @@ export class Agent extends DurableObject<Env> {
         };
     }
 
-    let plan = recorded !== undefined && creation.resume ? creation.resume(recorded) : creation;
+    let plan =
+      creation.kind === "web" && recorded !== undefined ? creation.resume(recorded) : creation;
 
     if (
       plan.kind === "worker" &&
@@ -4360,6 +4791,631 @@ export class Agent extends DurableObject<Env> {
       return { error: begun.error ?? "The session object refused its first prompt" };
 
     return { publicId, finished: true };
+  }
+
+  private githubInbox(key: string) {
+    return this.env.GITHUB_INBOX.getByName(githubInboxName(key));
+  }
+
+  private async acceptInbox(key: string, delivery: GitHubDelivery) {
+    try {
+      return Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubAcceptAnswer)(
+          await this.githubInbox(key).accept(key, delivery),
+        ),
+      );
+    } catch (error) {
+      console.warn("github_inbox_accept_failed", {
+        event: "github_inbox_accept_failed",
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+  }
+
+  private async githubObjectHost(
+    key: string,
+    enabled: boolean,
+  ): Promise<{ publicId?: string; inbox?: true }> {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[key];
+
+    if (thread?.id !== undefined) return {};
+
+    if (thread?.publicId !== undefined) {
+      const publicId = parsePublicId(thread.publicId);
+
+      return publicId === undefined ? {} : { publicId };
+    }
+
+    return enabled ? { inbox: true } : {};
+  }
+
+  private static readonly GITHUB_NOTIFIED_PREFIX = "github-notified:";
+
+  private static readonly GITHUB_NOTIFIED_PRUNE_EVERY = GITHUB_DELIVERY_KEYS_MAX;
+
+  private notifiedWrites = 0;
+
+  private async notifyReviewEnded(threadKey: string, delivery: string): Promise<void> {
+    if (this.role !== "session") return;
+
+    const marker = `${Agent.GITHUB_NOTIFIED_PREFIX}${delivery}`;
+
+    if ((await this.ctx.storage.get(marker)) !== undefined) return;
+
+    await this.markNotified(marker);
+    await this.env.AGENT.getByName("owner")
+      .githubReviewEnded(this.callerName(), threadKey)
+      .catch(() => undefined);
+  }
+
+  private async markNotified(marker: string): Promise<void> {
+    await this.ctx.storage.put(marker, Date.now());
+
+    this.notifiedWrites += 1;
+
+    if (this.notifiedWrites % Agent.GITHUB_NOTIFIED_PRUNE_EVERY === 0) await this.pruneNotified();
+  }
+
+  private async pruneNotified(): Promise<void> {
+    const markers = await this.ctx.storage.list<unknown>({
+      prefix: Agent.GITHUB_NOTIFIED_PREFIX,
+    });
+
+    const now = Date.now();
+    const older: [string, number][] = [];
+
+    for (const [marker, value] of markers.entries()) {
+      const at = Schema.is(Schema.Number)(value) ? value : 0;
+
+      if (now - at < GITHUB_DELIVERY_REPLY_MS) continue;
+
+      older.push([marker, at]);
+    }
+
+    older.sort(([, left], [, right]) => right - left);
+
+    const drop = older.slice(GITHUB_DELIVERY_KEYS_MAX).map(([marker]) => marker);
+
+    if (drop.length > 0) await this.ctx.storage.delete(drop);
+  }
+
+  private async sweepEndedReviews(): Promise<string[]> {
+    if (this.role !== "session") return [];
+
+    const announced: string[] = [];
+    const state = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    for (const [key, entry] of Object.entries(state?.deliveries ?? {})) {
+      const marker = `${Agent.GITHUB_NOTIFIED_PREFIX}${key}`;
+
+      if ((await this.ctx.storage.get(marker)) !== undefined) continue;
+
+      const task = await this.harness.commit(
+        async (tx) => (await tx.task(entry.task)) ?? undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      if (task === undefined) continue;
+
+      const status = task.state.status;
+
+      if (
+        status === "pending" ||
+        status === "running" ||
+        status === "waiting" ||
+        status === "sleeping" ||
+        status === "completing"
+      )
+        continue;
+
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(task.input),
+      );
+
+      if (input === undefined) continue;
+
+      await this.markNotified(marker);
+      await this.env.AGENT.getByName("owner")
+        .githubReviewEnded(this.callerName(), githubThreadKey(input))
+        .catch(() => undefined);
+
+      announced.push(key);
+    }
+
+    return announced;
+  }
+
+  private static readonly GITHUB_WAITERS_KEY = "github-waiters";
+
+  private static readonly GITHUB_WAITERS_MAX = 32;
+  private static readonly GITHUB_WAITERS_TTL_MS = 7 * 24 * 60 * 60_000;
+
+  async githubWaitForReview(waiter: string): Promise<{ waiting: true; ended?: true }> {
+    const now = Date.now();
+
+    const announced = await this.sweepEndedReviews().catch(() => []);
+
+    await this.ctx.storage.transaction(async (tx) => {
+      const stored = await tx.get<{ threads: string[]; at: number }>(Agent.GITHUB_WAITERS_KEY);
+
+      const live = (stored?.threads ?? []).filter(
+        (thread) => now - (stored?.at ?? 0) < Agent.GITHUB_WAITERS_TTL_MS && thread !== undefined,
+      );
+
+      if (live.includes(waiter)) return;
+
+      await tx.put(Agent.GITHUB_WAITERS_KEY, {
+        threads: [...live, waiter].slice(-Agent.GITHUB_WAITERS_MAX),
+        at: now,
+      });
+    });
+
+    return { waiting: true, ...(announced.length > 0 && { ended: true as const }) };
+  }
+
+  async nudgeReview(): Promise<{ nudged: boolean }> {
+    if (this.role !== "session") return { nudged: false };
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { nudged: false };
+
+    const state = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    for (const entry of Object.values(state?.deliveries ?? {})) {
+      // SAFETY: `tx.task` answers the record this object wrote for that id, which `githubDeliver`
+      // stored with the delivery as its input.
+      const task = await this.harness.commit(
+        async (tx) => (await tx.task(entry.task)) ?? undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      if (task === undefined) continue;
+
+      const status = task.state.status;
+
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(task.input),
+      );
+
+      if (status !== "sleeping" && status !== "waiting") continue;
+
+      if (input === undefined) continue;
+
+      const key = deliveryKey(input);
+
+      const created = await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(GitHubDeliveries);
+
+        if (doc.deliveries[key]?.task !== entry.task) return undefined;
+
+        const replacement: TaskId<null> = await tx.createTask(this.sessionGithubTask, input, {
+          conversationId: adopted.conversation,
+          ownership: { kind: "conversation" },
+          background: true,
+        });
+
+        doc.deliveries[key] = { task: replacement, at: Date.now() };
+
+        return replacement;
+      }, BACKGROUND_CONTEXT);
+
+      if (created === undefined) continue;
+
+      if ("kind" in input) this.watchReviewOutcome(key, created);
+
+      await this.harness.abortTask(entry.task, BACKGROUND_CONTEXT).catch(() => undefined);
+
+      await this.arm({ active: true });
+
+      return { nudged: true };
+    }
+
+    return { nudged: false };
+  }
+
+  async githubReviewEnded(caller: string, threadKey: string): Promise<{ ok: boolean }> {
+    this.ownerOnly();
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const recorded = threads?.threads[threadKey]?.publicId;
+    const publicId = recorded === undefined ? undefined : parsePublicId(recorded);
+
+    if (publicId === undefined || publicId !== caller) return { ok: false };
+
+    for (const [key, thread] of Object.entries(threads?.threads ?? {})) {
+      if (thread.previous !== threadKey) continue;
+
+      const waiting = thread.publicId === undefined ? undefined : parsePublicId(thread.publicId);
+
+      if (waiting !== undefined) {
+        await this.env.AGENT.getByName(sessionObjectName(waiting))
+          .nudgeReview()
+          .catch(() => undefined);
+
+        continue;
+      }
+
+      const delivery = reviewThreadDeliveryKey(key);
+      const task = delivery === undefined ? undefined : thread.events[delivery];
+
+      if (task !== undefined) await this.nudgeOwnTask(task).catch(() => undefined);
+    }
+
+    return { ok: true };
+  }
+
+  private async nudgeOwnTask(taskId: TaskId<null>) {
+    const replacement = await this.harness.commit(async (tx) => {
+      const record = await tx.task(taskId);
+
+      if (record?.state.status !== "sleeping" && record?.state.status !== "waiting")
+        return undefined;
+
+      const checkpoint = record.state.checkpoint;
+
+      if (!Predicate.hasProperty(checkpoint, "phase") || checkpoint.phase !== "deliver")
+        return undefined;
+
+      if (record.abortRequested || record.conversationId === undefined) return undefined;
+
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(record.input),
+      );
+
+      if (input === undefined || !("kind" in input)) return undefined;
+
+      const state = await tx.doc(GitHubThreads);
+      const thread = state.threads[githubThreadKey(input)];
+      const key = deliveryKey(input);
+
+      if (thread?.events[key] !== taskId) return undefined;
+
+      const task = await tx.createTask(this.githubTask, input, {
+        conversationId: record.conversationId,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
+
+      thread.events[key] = task;
+
+      const pull = `${input.repository}#${input.number}`;
+
+      if (state.latestReview?.[pull] === taskId) state.latestReview[pull] = task;
+
+      for (const waiter of Object.values(state.threads)) {
+        if (waiter.after === taskId) waiter.after = task;
+      }
+
+      if (input.automation !== undefined) {
+        const automation = (await tx.doc(AutomationDoc, input.automation, null)).state;
+        const run = automation?.runs.find((row) => row.taskId === taskId);
+
+        if (run !== undefined) run.taskId = task;
+      }
+
+      return task;
+    }, BACKGROUND_CONTEXT);
+
+    if (replacement === undefined) return;
+
+    await this.harness.abortTask(taskId, BACKGROUND_CONTEXT).catch(() => undefined);
+    await this.arm({ active: true });
+  }
+
+  async githubThreadHost(key: string, event: GitHubDelivery): Promise<GitHubThreadHostAnswer> {
+    this.ownerOnly();
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (githubThreadKey(delivery) !== key)
+      return { error: "This delivery belongs to another thread." };
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[key];
+
+    if (thread?.id !== undefined) return { error: "This thread is hosted in owner." };
+
+    if (thread?.publicId === undefined) return { none: true };
+
+    const publicId = parsePublicId(thread.publicId);
+
+    return publicId === undefined
+      ? { error: `The thread records \`${thread.publicId}\`, which is not a public session id` }
+      : { publicId };
+  }
+
+  async githubCreateFor(key: string, event: GitHubDelivery): Promise<GitHubCreateForAnswer> {
+    this.ownerOnly();
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (githubThreadKey(delivery) !== key)
+      return { error: "This delivery belongs to another thread." };
+
+    const access = await Effect.runPromise(this.modelAccess);
+
+    if (!Object.values(access.connected).some(Boolean))
+      return { error: "No model provider is connected." };
+
+    const reviewer = "kind" in delivery ? await this.reviewAutomation() : undefined;
+
+    const built =
+      reviewer === undefined ? this.intakeAgent(access) : this.automationAgent(reviewer);
+
+    const agent = Effect.isEffect(built) ? await Effect.runPromise(built) : await built;
+
+    if ("error" in agent) return { error: agent.error };
+
+    await this.arm({ active: true });
+
+    const created = await this.createGitHubSession(delivery, agent);
+
+    return "error" in created ? created : { publicId: created.publicId };
+  }
+
+  private async createGitHubSession(
+    delivery: GitHubDelivery,
+    agent: IntakeAgent,
+  ): Promise<{ publicId: PublicSessionId; finished: boolean } | { error: string }> {
+    if (!sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github"))
+      return {
+        error: "A GitHub session cannot be started in its own object: that switch is off.",
+      };
+
+    const answered = await this.createSessionObject(githubSessionCreation(delivery, agent));
+
+    return "error" in answered
+      ? answered
+      : { publicId: answered.publicId, finished: answered.finished };
+  }
+
+  private async createGitHubSessionNow(
+    plan: GitHubSessionCreation,
+  ): Promise<CreatedObjectSession | { error: string }> {
+    const opened = await this.openGitHubSession(plan);
+
+    if ("error" in opened) return opened;
+
+    if (opened.claim === undefined) return { publicId: opened.publicId, finished: false };
+
+    const reviewRun =
+      "kind" in opened.claim.delivery && opened.claim.delivery.automation !== undefined;
+
+    if (reviewRun) {
+      const begun = await this.beginGitHubCreation(plan, opened.claim);
+
+      if ("error" in begun) return begun;
+    }
+
+    const holder = await this.recordGitHubThread(plan, opened.claim);
+
+    if (holder !== opened.claim.publicId) {
+      const existing = parsePublicId(holder);
+
+      if (existing === undefined)
+        return { error: `The thread records \`${holder}\`, which is not a public session id` };
+
+      await this.dropGitHubCreation(plan, opened.claim);
+
+      return { publicId: existing, finished: false };
+    }
+
+    if (!reviewRun) {
+      const begun = await this.beginGitHubCreation(plan, opened.claim);
+
+      if ("error" in begun) return begun;
+    }
+
+    await this.publishGitHubCreation(plan, opened.claim);
+
+    return { publicId: opened.claim.publicId, finished: true };
+  }
+
+  private async recordGitHubThread(
+    plan: GitHubSessionCreation,
+    claim: GitHubSessionClaim,
+  ): Promise<string> {
+    const key = githubThreadKey(plan.delivery);
+
+    return await this.harness.commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+      const thread = state.threads[key];
+
+      if (thread?.publicId !== undefined) return thread.publicId;
+
+      const order =
+        "kind" in claim.delivery
+          ? previousReviewOf(
+              state.threads,
+              state.latestReview,
+              `${claim.delivery.repository}#${claim.delivery.number}`,
+              key,
+            )
+          : {};
+
+      const at = Date.now();
+
+      state.threads[key] = {
+        ...thread,
+        publicId: claim.publicId,
+        events: thread?.events ?? {},
+        ...("kind" in claim.delivery && { at }),
+        ...(order.after !== undefined && { after: order.after }),
+        ...(order.previous !== undefined && { previous: order.previous }),
+      };
+
+      const review = claim.delivery;
+
+      if ("kind" in review && review.automation !== undefined)
+        await recordEventRun(tx, review.automation, {
+          key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
+          trigger: "pull_request",
+          at,
+          summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
+          publicId: claim.publicId,
+        });
+
+      return claim.publicId;
+    }, BACKGROUND_CONTEXT);
+  }
+
+  private async openGitHubSession(
+    plan: GitHubSessionCreation,
+  ): Promise<{ publicId: PublicSessionId; claim?: GitHubSessionClaim } | { error: string }> {
+    const recorded = await this.ctx.storage.get<string | GitHubSessionClaim>(plan.claimKey);
+    const settled = claimedGitHubSession(recorded);
+
+    if (settled !== undefined) return { publicId: settled.publicId, claim: settled };
+
+    if (recorded !== undefined)
+      return {
+        error: `The marker at \`${plan.claimKey}\` is not a GitHub creation this build can read`,
+      };
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[githubThreadKey(plan.delivery)];
+
+    if (thread?.publicId !== undefined) {
+      const recorded = parsePublicId(thread.publicId);
+
+      return recorded === undefined
+        ? { error: `The thread records \`${thread.publicId}\`, which is not a public session id` }
+        : { publicId: recorded };
+    }
+
+    if (thread !== undefined)
+      return {
+        error: `\`${githubThreadKey(plan.delivery)}\` is hosted in \`owner\`, so it is not a GitHub creation`,
+      };
+
+    const searchShard = await this.currentSearchShard();
+
+    await this.armWebCreationRepair();
+
+    const answer = await this.ctx.storage.transaction(
+      async (tx): Promise<GitHubSessionClaim | { error: string }> => {
+        const recorded = await tx.get<string | GitHubSessionClaim>(plan.claimKey);
+        const raced = claimedGitHubSession(recorded);
+
+        if (raced !== undefined) return raced;
+
+        if (recorded !== undefined)
+          return {
+            error: `The marker at \`${plan.claimKey}\` is not a GitHub creation this build can read`,
+          };
+
+        const creating = await tx.list<string | GitHubSessionClaim>({
+          prefix: `${GITHUB_CLAIM_PREFIX}${githubThreadKey(plan.delivery)}:`,
+          limit: 1,
+        });
+
+        const other = claimedGitHubSession([...creating.values()][0]);
+
+        if (other !== undefined) return other;
+
+        const publicId = mintObjectSessionId();
+
+        const claim = githubClaim(
+          {
+            delivery: plan.delivery,
+            model: plan.model,
+            ...(plan.thinkingLevel !== undefined && { thinkingLevel: plan.thinkingLevel }),
+            review: plan.review,
+            ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
+          },
+          publicId,
+          Date.now(),
+          searchShard,
+        );
+
+        await tx.put({
+          [plan.claimKey]: claim,
+          [homeKey(publicId)]: sessionObjectName(publicId),
+          [sessionOriginKey(publicId)]: sessionOriginRecord({
+            kind: "github",
+            review: claim.review === true,
+            at: claim.at,
+          }),
+          [HOMES_KEY]: true,
+        });
+
+        return claim;
+      },
+    );
+
+    if (!("publicId" in answer)) return answer;
+
+    this.homesRecorded = true;
+
+    await this.armWebCreationRepair();
+
+    return { publicId: answer.publicId, claim: answer };
+  }
+
+  private async dropGitHubCreation(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
+    await this.ctx.storage.transaction(async (tx) => {
+      await tx.delete([plan.claimKey, homeKey(claim.publicId), sessionOriginKey(claim.publicId)]);
+    });
+  }
+
+  private async beginGitHubCreation(
+    plan: GitHubSessionCreation,
+    claim: GitHubSessionClaim,
+  ): Promise<{ publicId: PublicSessionId } | { error: string }> {
+    const spawnKey = githubClaimKey(githubThreadKey(claim.delivery), deliveryKey(claim.delivery));
+
+    const publicId = parsePublicId(claim.publicId);
+
+    if (publicId === undefined)
+      return { error: `\`${claim.publicId}\` is not a public session id` };
+
+    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+
+    const adopted = await stub.adopt({
+      publicId,
+      spawnKey,
+      model: claim.model,
+      ...(claim.thinkingLevel !== undefined && {
+        thinkingLevel: normalizeEffort(claim.model, claim.thinkingLevel),
+      }),
+      kind: "github",
+      thread: githubThreadKey(claim.delivery),
+      ...(claim.searchShard !== undefined && { searchShard: claim.searchShard }),
+    });
+
+    if ("error" in adopted) {
+      await this.armWebCreationRepair();
+
+      return { error: adopted.error ?? "The session object refused the adoption" };
+    }
+
+    const begun = await stub.begin({
+      kind: "github",
+      spawnKey,
+      config: githubBeginConfig(plan, publicId),
+    });
+
+    if ("error" in begun) {
+      await this.armWebCreationRepair();
+
+      return { error: begun.error ?? "The session object refused its setup" };
+    }
+
+    return { publicId };
+  }
+
+  private async publishGitHubCreation(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
+    await this.publishRemote(claim.publicId);
+
+    await this.ctx.storage.delete(plan.claimKey);
   }
 
   private async finishWebCreation(
@@ -4935,9 +5991,13 @@ export class Agent extends DurableObject<Env> {
 
     const readOnly = web && (await this.senderReadOnly(from));
 
-    if ((!web || readOnly) && !related) return { ok: false, error: noSuchSession(String(toId)) };
-
     const target = await this.conversationOf(to);
+
+    if ((!web || readOnly) && !related)
+      return {
+        ok: false,
+        error: target === undefined ? noSuchSession(String(toId)) : notOwnTask(String(toId)),
+      };
 
     if (target !== undefined) return await this.deliverLocallyTo(target, String(toId), decoded);
 
@@ -5977,6 +7037,7 @@ export class Agent extends DurableObject<Env> {
 
             ...(input.searchShard !== undefined &&
               isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
+            ...(Schema.is(Schema.NonEmptyString)(input.thread) && { thread: input.thread }),
           };
 
           const pendingBegin = this.pendingBeginRecord(input.pendingBegin);
@@ -6144,6 +7205,60 @@ export class Agent extends DurableObject<Env> {
           this.watchOwnRunsOnce();
 
           return { ok: true, publicId: adopted.publicId, ...(chief && { chief: true as const }) };
+        }
+
+        if (input.kind === "github") {
+          const { workspace, tools, startedOn } = input.config;
+
+          yield* attempt("session.begin.github", () =>
+            this.harness.commit(async (tx) => {
+              const id = adopted.conversation;
+
+              if (workspace) {
+                const state = await tx.doc(ConversationWorkspace, id);
+
+                if (state.config === null) Object.assign(state, workspace);
+              }
+
+              if (tools) (await tx.doc(AgentDoc, id)).tools = [...tools];
+            }, BACKGROUND_CONTEXT),
+          );
+
+          if (startedOn)
+            yield* attempt("session.begin.github.start", () =>
+              this.recordChildStart(
+                adopted.conversation,
+                {
+                  spawned: false,
+                  startedOn: {
+                    from: startedOn.from,
+                    to: startedOn.to,
+                    returnThinkingLevel: normalizeEffort(
+                      startedOn.from,
+                      startedOn.returnThinkingLevel,
+                    ),
+                  },
+                  fallbackTarget: {
+                    model: startedOn.to,
+                    ...(input.config.thinkingLevel !== undefined && {
+                      thinkingLevel: input.config.thinkingLevel,
+                    }),
+                    ...(startedOn.speed !== undefined && {
+                      // SAFETY: the claim's `speed` is `FallbackState.speed`, written by the admission
+                      // as one of `SPEEDS`; a value outside them is dropped rather than asserted.
+                      speed: (SPEEDS as readonly string[]).includes(startedOn.speed)
+                        ? (startedOn.speed as Speed)
+                        : undefined,
+                    }),
+                  },
+                },
+                Date.now(),
+              ),
+            );
+
+          this.watchOwnRunsOnce();
+
+          return { ok: true, publicId: adopted.publicId };
         }
 
         if (input.kind === "automation") {
@@ -6373,7 +7488,7 @@ export class Agent extends DurableObject<Env> {
         if (!conversation) return { ok: false as const, error: "The adopted conversation is gone" };
 
         if (
-          adopted.kind === "web" &&
+          (adopted.kind === "web" || adopted.kind === "github") &&
           adopted.parentPublicId === undefined &&
           input.automated !== true
         ) {
@@ -6638,7 +7753,8 @@ export class Agent extends DurableObject<Env> {
       return;
     }
 
-    this.remoteFactsChanged();
+    if (this.reviewStartup) this.queueRemoteFacts();
+    else this.remoteFactsChanged();
 
     if (this.adopted.kind === "automation") void this.restoreRunEnd().catch(() => undefined);
 
@@ -6727,6 +7843,7 @@ export class Agent extends DurableObject<Env> {
   private setRemoteRunning(id: ConversationId, running: boolean) {
     if (this.factsRunning === running) return;
 
+    const initial = this.factsRunning === undefined;
     const ended = this.factsRunning === true;
     this.factsRunning = running;
 
@@ -6745,7 +7862,7 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
-    this.remoteFactsChanged();
+    if (!initial || !this.reviewStartup) this.remoteFactsChanged();
   }
 
   refreshSidebarFacts() {
@@ -6755,12 +7872,181 @@ export class Agent extends DurableObject<Env> {
     return { ok: true as const };
   }
 
+  private watchReviewOutcome(key: string, task: TaskId<null>) {
+    if (this.reviewOutcome !== undefined || this.reviewDeliveryWatch === task) return;
+
+    this.reviewDeliveryWatch = task;
+    void (async () => {
+      const ended = await this.harness.waitForTask(task, BACKGROUND_CONTEXT);
+      const receipts = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+      if (this.reviewDeliveryWatch !== task) return;
+
+      const current = receipts?.deliveries[key]?.task;
+
+      if (current !== undefined && current !== task) {
+        this.watchReviewOutcome(key, current);
+
+        return;
+      }
+
+      if (current === task) this.rememberReviewOutcome(eventRunOutcome(ended));
+
+      this.reviewDeliveryWatch = undefined;
+      this.queueRemoteFacts();
+    })().catch(() => {
+      if (this.reviewDeliveryWatch === task) this.reviewDeliveryWatch = undefined;
+    });
+  }
+
+  private rememberReviewOutcome(outcome: ReturnType<typeof eventRunOutcome>) {
+    if (outcome.status === "succeeded" || outcome.status === "failed")
+      this.reviewOutcome ??= { ...outcome, status: outcome.status };
+  }
+
+  private async restoreReviewFactsReplay() {
+    const thread = this.adopted?.thread;
+
+    if (this.adopted?.kind !== "github" || thread === undefined) return;
+
+    if (reviewThreadDeliveryKey(thread) === undefined) return;
+
+    const replay = await this.ctx.storage.get<ReviewFactsReplay | "acknowledged">(
+      REVIEW_FACTS_REPLAY_KEY,
+    );
+
+    if (replay === "acknowledged") {
+      this.reviewOutcomeSent = true;
+
+      return;
+    }
+
+    if (replay?.outcome === undefined) return;
+
+    this.reviewOutcome = replay.outcome;
+    this.reviewFactsReplay = replay;
+    this.reviewStartup = true;
+    this.reviewFactsRetryAt = replay.retryAt;
+  }
+
+  private async prepareReviewFacts(seq: number, outcome: ReviewOutcome) {
+    const prior = this.reviewFactsReplay?.attempts ?? 0;
+    const attempts = prior >= REMOTE_FACTS_WAKE_ATTEMPTS ? 1 : prior + 1;
+    const replay = { seq, outcome, attempts, retryAt: Date.now() + REMOTE_FACTS_RETRY_MS };
+
+    if (this.reviewFactsReplay === undefined) {
+      await this.ctx.storage.put({
+        [REMOTE_FACTS_SEQ_KEY]: seq,
+        [REVIEW_FACTS_REPLAY_KEY]: replay,
+      });
+      this.factsSeq = seq;
+    } else await this.ctx.storage.put(REVIEW_FACTS_REPLAY_KEY, replay);
+
+    this.reviewFactsReplay = replay;
+    this.reviewOutcomeDeferred = attempts >= REMOTE_FACTS_WAKE_ATTEMPTS;
+    this.reviewFactsRetryAt = this.reviewOutcomeDeferred ? undefined : replay.retryAt;
+  }
+
+  private async maskedReviewOutcome(outcome: ReviewOutcome): Promise<ReviewOutcome> {
+    if (outcome.error === undefined) return { status: outcome.status };
+
+    const secrets = await this.titleSecrets();
+
+    return {
+      status: outcome.status,
+      error: redact(outcome.error, secrets).slice(0, REVIEW_OUTCOME_ERROR_CHARS),
+    };
+  }
+
+  private async acknowledgeReviewFacts(answer: SessionFactsAnswer | undefined) {
+    if (answer?.reviewOutcome) {
+      await this.ctx.storage.put(REVIEW_FACTS_REPLAY_KEY, "acknowledged");
+      this.reviewFactsReplay = undefined;
+      this.reviewOutcomeSent = true;
+      this.reviewFactsRetryAt = undefined;
+    }
+
+    if (this.reviewStartup) {
+      this.reviewStartup = false;
+
+      if (!answer?.reviewRowCurrent || (await this.storedWaiters()).length > 0)
+        this.factsPending = true;
+    }
+  }
+
+  private async pushReviewFacts(facts: Omit<SessionFacts, "seq">, nextSeq: number) {
+    const pending = this.reviewFactsReplay;
+
+    const outcome =
+      pending?.outcome ??
+      (this.reviewOutcome && (await this.maskedReviewOutcome(this.reviewOutcome)));
+
+    if (outcome === undefined) return;
+
+    const seq = pending?.seq ?? nextSeq;
+
+    await this.prepareReviewFacts(seq, outcome);
+
+    const answer = await this.sendRemoteFacts({ ...facts, seq, reviewOutcome: outcome }).catch(
+      () => undefined,
+    );
+
+    await this.acknowledgeReviewFacts(answer);
+  }
+
+  private async restoreReviewOutcome(adopted: AdoptedSession) {
+    if (
+      this.reviewOutcomeSent ||
+      this.reviewOutcome !== undefined ||
+      this.reviewDeliveryWatch !== undefined
+    )
+      return;
+
+    if (adopted.kind !== "github" || adopted.thread === undefined) return;
+
+    const key = reviewThreadDeliveryKey(adopted.thread);
+
+    if (key === undefined) return;
+
+    const receipts = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+    const task = receipts?.deliveries[key]?.task;
+
+    if (task === undefined || this.reviewDeliveryWatch !== undefined) return;
+
+    const record = await this.harness.getTask(task, BACKGROUND_CONTEXT);
+
+    if (this.reviewDeliveryWatch !== undefined) return;
+
+    if (record === undefined || record.state.status === "terminal")
+      this.rememberReviewOutcome(eventRunOutcome(record));
+    else this.watchReviewOutcome(key, task);
+  }
+
+  private reviewOutcomeReady() {
+    return (
+      this.reviewOutcome !== undefined &&
+      !this.reviewOutcomeSent &&
+      !this.reviewOutcomeDeferred &&
+      (this.reviewFactsRetryAt ?? 0) <= Date.now()
+    );
+  }
+
   private remoteFactsChanged() {
     if (this.role !== "session" || this.adopted?.begun !== true) return;
 
     this.factsPending = true;
+    this.reviewStartup = false;
+    this.queueRemoteFacts();
+  }
 
-    if (this.factsRetryAt !== undefined) return;
+  private ordinaryFactsReady() {
+    return (
+      this.factsRetryAt === undefined && (this.factsPending || this.factsWakePending !== undefined)
+    );
+  }
+
+  private queueRemoteFacts() {
+    if (!this.ordinaryFactsReady() && !this.reviewOutcomeReady()) return;
 
     if (this.factsTimer !== undefined || this.factsSending) return;
 
@@ -6771,15 +8057,16 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async flushRemoteFacts() {
-    const resend = this.factsWakePending;
+    const ordinary = this.ordinaryFactsReady();
+    const resend = ordinary ? this.factsWakePending : undefined;
 
-    if (this.factsSending || (resend === undefined && !this.factsPending)) return;
+    if (this.factsSending || (!ordinary && !this.reviewOutcomeReady())) return;
 
     const adopted = this.adopted;
 
     if (this.role !== "session" || adopted === undefined || adopted.begun !== true) return;
 
-    if (resend === undefined) this.factsPending = false;
+    if (ordinary && resend === undefined) this.factsPending = false;
 
     this.factsSending = true;
 
@@ -6814,12 +8101,34 @@ export class Agent extends DurableObject<Env> {
 
       const facts = await this.buildRemoteFacts(adopted);
 
-      if (facts === undefined) return;
+      if (facts === undefined) {
+        if (this.reviewOutcomeReady()) this.reviewFactsRetryAt = undefined;
+
+        return;
+      }
 
       const seq = this.factsSeq + 1;
 
-      await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
-      this.factsSeq = seq;
+      if (!ordinary) {
+        await this.pushReviewFacts(facts, seq);
+
+        return;
+      }
+
+      const outcome =
+        this.reviewFactsReplay === undefined && this.reviewOutcomeReady() && this.reviewOutcome
+          ? await this.maskedReviewOutcome(this.reviewOutcome).catch(() => {
+              this.reviewFactsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
+
+              return undefined;
+            })
+          : undefined;
+
+      if (outcome !== undefined) await this.prepareReviewFacts(seq, outcome);
+      else {
+        await this.ctx.storage.put(REMOTE_FACTS_SEQ_KEY, seq);
+        this.factsSeq = seq;
+      }
 
       const waiters = facts.running ? [] : await this.storedWaiters();
       const pushed = { ...facts, seq, ...(waiters.length > 0 && { waiters }) };
@@ -6829,7 +8138,12 @@ export class Agent extends DurableObject<Env> {
         this.factsWakeAttempts = 1;
       }
 
-      const answer = await this.sendRemoteFacts(pushed);
+      const answer = await this.sendRemoteFacts({
+        ...pushed,
+        ...(outcome && { reviewOutcome: outcome }),
+      });
+
+      if (outcome !== undefined) await this.acknowledgeReviewFacts(answer);
 
       if (answer.stored === false) {
         this.factsWakePending = undefined;
@@ -6838,7 +8152,12 @@ export class Agent extends DurableObject<Env> {
         return;
       }
 
-      if (pushed.running) return;
+      if (pushed.running) {
+        this.factsWakePending = undefined;
+        this.factsWakeAttempts = 0;
+
+        return;
+      }
 
       if (answer.woke === true) {
         this.factsWakePending = undefined;
@@ -6846,8 +8165,10 @@ export class Agent extends DurableObject<Env> {
         await this.settleWaiters(pushed);
       } else retry = true;
     } catch {
-      retry = true;
-      this.factsPending = true;
+      retry = ordinary;
+
+      if (!ordinary && !this.reviewOutcomeDeferred)
+        this.reviewFactsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
 
       if (this.factsWakePending !== undefined) {
         this.factsWakeAttempts += 1;
@@ -6857,15 +8178,22 @@ export class Agent extends DurableObject<Env> {
           this.factsWakeAttempts = 0;
         }
       }
+
+      if (ordinary && this.factsWakePending === undefined) this.factsPending = true;
     } finally {
       this.factsSending = false;
 
       if (retry) {
         this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
-        await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
-      } else if (this.factsPending) {
-        this.remoteFactsChanged();
       }
+
+      if (retry || this.reviewFactsRetryAt !== undefined) {
+        await Effect.runPromise(Effect.suspend(() => this.arm(this.harness.wake()))).catch(
+          () => undefined,
+        );
+      }
+
+      this.queueRemoteFacts();
     }
   }
 
@@ -7654,6 +8982,8 @@ export class Agent extends DurableObject<Env> {
         ? { ...built.row, title: await this.chiefName() }
         : built.row;
 
+    if (adopted.kind === "github") await this.restoreReviewOutcome(adopted).catch(() => undefined);
+
     const facts: Omit<SessionFacts, "seq"> = {
       publicId: adopted.publicId,
       row,
@@ -8223,6 +9553,8 @@ export class Agent extends DurableObject<Env> {
         this.ctx.storage.get<AdoptedSession>(ADOPTED_KEY),
       );
 
+      yield* attempt("session.review_facts.restore", () => this.restoreReviewFactsReplay());
+
       this.hasWaiters = yield* attempt("session.waiters.restore", async () =>
         hasWaiters(await readWaiters(this.ctx.storage), Date.now()),
       );
@@ -8243,7 +9575,7 @@ export class Agent extends DurableObject<Env> {
 
     if (this.role === "owner") {
       const open = yield* attempt("web.creation.probe", () =>
-        this.ctx.storage.list({ prefix: WEB_OPEN_PREFIX, limit: 1 }),
+        this.ctx.storage.list({ prefix: CREATION_MARKER_PREFIX, limit: 1 }),
       );
 
       if (open.size > 0) this.webRepairAt = Date.now();
@@ -9149,6 +10481,7 @@ export class Agent extends DurableObject<Env> {
         this.ciWaiter.sessionTask,
         this.shellJobTask,
         this.githubTask,
+        this.sessionGithubTask,
         this.slackTask,
         this.slackReplyTask,
         this.slackRelayTask,
@@ -9977,6 +11310,7 @@ export class Agent extends DurableObject<Env> {
       now: () => Date.now(),
 
       objectRuns: this.automationObjectRuns(),
+      reviewOutcome: async (id) => (await this.remoteFacts.one(id, true))?.reviewOutcome,
     });
 
     this.automationWake =
@@ -10516,6 +11850,12 @@ export class Agent extends DurableObject<Env> {
 
         const factsAt = this.role === "session" ? (this.factsRetryAt ?? Infinity) : Infinity;
 
+        const reviewAt =
+          (this.factsSending ? undefined : this.reviewFactsRetryAt) ??
+          (this.reviewDeliveryWatch !== undefined || this.reviewOutcomeReady()
+            ? now + 60_000
+            : Infinity);
+
         const failedAt = this.role === "session" ? (this.failedRetryAt ?? Infinity) : Infinity;
 
         const pullOwnedAt =
@@ -10529,6 +11869,7 @@ export class Agent extends DurableObject<Env> {
           sessionListAt,
           fallbackAt,
           factsAt,
+          reviewAt,
           failedAt,
           pullOwnedAt,
           feedAt,
@@ -10571,6 +11912,8 @@ export class Agent extends DurableObject<Env> {
               this.rows.scope("alarm:remote_facts", () => this.flushRemoteFacts()),
             );
           }
+
+          if (this.reviewOutcomeReady()) yield* Effect.promise(() => this.flushRemoteFacts());
 
           if (
             this.role === "session" &&
@@ -11178,6 +12521,337 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  async githubDeliver(event: GitHubDelivery): Promise<GitHubDeliverAnswer> {
+    if (this.role !== "session")
+      return { error: "A GitHub delivery goes to a session object, not to owner." };
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined || adopted.begun !== true) return { notYet: true };
+
+    const thread = adopted.thread;
+
+    if (thread !== undefined && githubThreadKey(delivery) !== thread) {
+      console.warn("github_deliver_foreign_thread", {
+        event: "github_deliver_foreign_thread",
+        session: adopted.publicId,
+        thread: githubThreadKey(delivery),
+      });
+
+      return { error: "This GitHub delivery belongs to another thread." };
+    }
+
+    const key = deliveryKey(delivery);
+
+    const task = await this.harness.commit(async (tx) => {
+      const state = await tx.doc(GitHubDeliveries);
+      const known = state.deliveries[key];
+
+      if (known !== undefined) return known.task;
+
+      const created: TaskId<null> = await tx.createTask(this.sessionGithubTask, delivery, {
+        conversationId: adopted.conversation,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
+
+      const at = Date.now();
+
+      const entries = Object.entries({ ...state.deliveries, [key]: { task: created, at } }).sort(
+        ([, left], [, right]) => right.at - left.at,
+      );
+
+      const fresh = entries.filter(([, entry]) => at - entry.at < GITHUB_DELIVERY_REPLY_MS);
+
+      const older = entries
+        .filter(([, entry]) => at - entry.at >= GITHUB_DELIVERY_REPLY_MS)
+        .slice(0, GITHUB_DELIVERY_KEYS_MAX);
+
+      state.deliveries = Object.fromEntries([...fresh, ...older]);
+
+      return created;
+    }, BACKGROUND_CONTEXT);
+
+    if ("kind" in delivery) this.watchReviewOutcome(key, task);
+
+    await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
+    await this.sweepEndedReviews().catch(() => undefined);
+
+    return { task: String(task) };
+  }
+
+  async githubDeliveryLive(key: string): Promise<GitHubDeliveryLiveAnswer> {
+    if (this.role !== "session") return { live: false };
+
+    const known = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    const task = known?.deliveries[key]?.task;
+
+    if (task === undefined) return { live: false };
+
+    const record = await this.harness.commit(
+      async (tx) => (await tx.task(task)) ?? undefined,
+      BACKGROUND_CONTEXT,
+    );
+
+    const status = record?.state.status;
+
+    return {
+      live:
+        status === "pending" ||
+        status === "running" ||
+        status === "waiting" ||
+        status === "sleeping" ||
+        status === "completing",
+    };
+  }
+
+  async githubPrompt(fromPublicId: string, event: GitHubDelivery): Promise<GitHubPromptAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (from === undefined || !(await this.ownsGitHubThread(from, delivery)))
+      return { error: `${fromPublicId} is not the session of this GitHub thread.` };
+
+    if (!("kind" in delivery))
+      return { content: commentPrompt(delivery), requestId: commentRequestId(delivery) };
+
+    const review = delivery;
+
+    if (await this.previousReviewTaskLive(review)) return { notYet: true };
+
+    const inObject = await this.previousReviewObject(review);
+
+    const live =
+      inObject === undefined || !inObject.delivered
+        ? undefined
+        : await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey);
+
+    if (inObject !== undefined && (!inObject.delivered || live !== false)) {
+      const registered = await this.env.AGENT.getByName(sessionObjectName(inObject.publicId))
+        .githubWaitForReview(githubThreadKey(review))
+        .catch(() => undefined);
+
+      if (!inObject.delivered || registered?.ended !== true) return { notYet: true };
+    }
+
+    return await Effect.runPromise(
+      reviewDelivery(
+        {
+          reviewer: this.githubHandoffDeps.reviewer,
+          head: this.githubHandoffDeps.head,
+          pull: this.githubHandoffDeps.pull,
+          pin: () =>
+            Effect.promise(async () => {
+              const state = await this.harness.snapshot(ReviewHandoffs, BACKGROUND_CONTEXT);
+
+              return state?.pulls[handoffKey(review.repository, review.number)]?.lastReview;
+            }),
+        },
+        review,
+      ).pipe(
+        Effect.catchTag("OperationError", (error) =>
+          Effect.logWarning({
+            event: "github_prompt_unavailable",
+            pull: `${review.repository}#${review.number}`,
+            error: exceptionDetails(error),
+          }).pipe(Effect.as({ notYet: true as const })),
+        ),
+      ),
+    );
+  }
+
+  async githubHandoff(
+    fromPublicId: string,
+    event: GitHubDelivery,
+    verdict: ReviewVerdict,
+  ): Promise<GitHubHandoffAnswer> {
+    this.ownerOnly();
+
+    const from = parsePublicId(fromPublicId);
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+    const decided = Option.getOrUndefined(Schema.decodeUnknownOption(ReviewVerdictSchema)(verdict));
+
+    if (delivery === undefined || !("kind" in delivery) || decided === undefined)
+      return { ok: false, error: "A GitHub review and its verdict are needed for a hand-off." };
+
+    if (from === undefined || !(await this.ownsGitHubThread(from, delivery)))
+      return { ok: false, error: `${fromPublicId} is not the session of this GitHub thread.` };
+
+    try {
+      let checkpoint: HandoffTask["state"]["checkpoint"] = {
+        phase: "handoff",
+        text: "",
+        verdict: decided,
+      };
+
+      for (let pass = 0; pass <= REMOTE_HANDOFF_ATTEMPTS; pass += 1) {
+        let again: HandoffTask["state"]["checkpoint"] | undefined;
+
+        await Effect.runPromise(
+          reviewHandoff(
+            { input: delivery, state: { checkpoint } },
+            {
+              commit: async (work) => {
+                await this.harness.commit(async (tx) => {
+                  const next = await work(tx);
+
+                  if (
+                    next !== undefined &&
+                    "checkpoint" in next &&
+                    next.checkpoint?.phase === "handoff"
+                  )
+                    checkpoint = next.checkpoint;
+                }, BACKGROUND_CONTEXT);
+              },
+              conversation: async (id) =>
+                Option.getOrUndefined(await Effect.runPromise(this.conversation(String(id)))),
+              sleepUntil: async (_until, next) => {
+                if (next.phase === "handoff") again = next;
+              },
+              now: () => Date.now(),
+            },
+            BACKGROUND_CONTEXT,
+            this.githubHandoffDeps,
+          ),
+        );
+
+        if (again === undefined) return { ok: true };
+
+        checkpoint = again;
+      }
+
+      return { ok: false, error: "The hand-off asked for another attempt after its last one." };
+    } catch (error) {
+      console.warn("github_handoff_failed", {
+        event: "github_handoff_failed",
+        ...exceptionDetails(error),
+      });
+
+      return { ok: false, error: "The hand-off could not run in owner." };
+    }
+  }
+
+  private async ownsGitHubThread(publicId: PublicSessionId, event: GitHubDelivery) {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    return threads?.threads[githubThreadKey(event)]?.publicId === publicId;
+  }
+
+  private async previousReviewTaskLive(review: typeof GitHubReview.Type) {
+    const key = githubThreadKey(review);
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    if (threads?.threads[key]?.after === undefined) return false;
+
+    return await this.harness.commit(async (tx) => {
+      const previous = (await tx.doc(GitHubThreads)).threads[key]?.after;
+
+      if (previous === undefined) return false;
+
+      const status = (await tx.task(previous))?.state.status;
+
+      return status !== undefined && status !== "terminal";
+    }, BACKGROUND_CONTEXT);
+  }
+
+  private async previousReviewObject(review: typeof GitHubReview.Type) {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+    const key = threads?.threads[githubThreadKey(review)]?.previous;
+
+    if (key === undefined) return undefined;
+
+    const recorded = threads?.threads[key]?.publicId;
+
+    if (recorded === undefined) return undefined;
+
+    const publicId = parsePublicId(recorded);
+
+    const delivery = reviewThreadDeliveryKey(key);
+
+    if (publicId === undefined || delivery === undefined) return undefined;
+
+    let delivered = false;
+
+    try {
+      const pending = await this.env.GITHUB_INBOX.getByName(githubInboxName(key)).pending(
+        key,
+        delivery,
+      );
+
+      delivered = pending.pending === false;
+    } catch (error) {
+      console.warn("github_inbox_pending_failed", {
+        event: "github_inbox_pending_failed",
+        ...exceptionDetails(error),
+      });
+    }
+
+    return { publicId, deliveryKey: delivery, delivered };
+  }
+
+  private async remoteDeliveryLive(
+    publicId: PublicSessionId,
+    key: string,
+  ): Promise<boolean | undefined> {
+    try {
+      const answer = await this.env.AGENT.getByName(sessionObjectName(publicId)).githubDeliveryLive(
+        key,
+      );
+
+      return readGitHubDeliveryLiveAnswer(answer)?.live;
+    } catch (error) {
+      console.warn("github_delivery_live_failed", {
+        event: "github_delivery_live_failed",
+        session: publicId,
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+  }
+
+  private async remoteReviewComing(
+    thread: string,
+    publicId: PublicSessionId,
+    delivery: string,
+  ): Promise<boolean | undefined> {
+    let pending: boolean;
+
+    try {
+      const answer = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubPendingAnswer)(
+          await this.env.GITHUB_INBOX.getByName(githubInboxName(thread)).pending(thread, delivery),
+        ),
+      );
+
+      if (answer === undefined) return undefined;
+
+      pending = answer.pending;
+    } catch (error) {
+      console.warn("github_inbox_pending_failed", {
+        event: "github_inbox_pending_failed",
+        thread,
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+
+    if (pending) return true;
+
+    return await this.remoteDeliveryLive(publicId, delivery);
+  }
+
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
     return this.rows.scope("webhook:github", () =>
       this.verifyGithubWebhook(body, signature, event),
@@ -11245,6 +12919,41 @@ export class Agent extends DurableObject<Env> {
             ? { ...verified.review, ...(automation && { automation: automation.id }) }
             : verified.event;
 
+        const enabled = sessionObjectKindEnabled(
+          yield* attempt("github.switch", () => this.sessionObjectsSetting()),
+          "github",
+        );
+
+        const host = enabled
+          ? yield* attempt("github.host", () =>
+              this.githubObjectHost(githubThreadKey(delivery), enabled),
+            )
+          : {};
+
+        const acknowledge = Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
+          Effect.catchTag("OperationError", (error) =>
+            Effect.logError({
+              event: "github_reaction_failed",
+              reaction: "eyes",
+              error: exceptionDetails(error),
+              details: error.details,
+            }),
+          ),
+        );
+
+        const accept = Effect.gen({ self: this }, function* () {
+          const key = githubThreadKey(delivery);
+          const accepted = yield* attempt("github.inbox", () => this.acceptInbox(key, delivery));
+
+          if (accepted === undefined || "error" in accepted) return { status: 503 as const };
+
+          if (!accepted.duplicate) yield* acknowledge;
+
+          return { status: 202 as const };
+        });
+
+        if (host.inbox === true || host.publicId !== undefined) return yield* accept;
+
         const admitted = yield* admitGitHub(
           this.harness,
           this.githubTask,
@@ -11263,30 +12972,25 @@ export class Agent extends DurableObject<Env> {
               })),
         );
 
-        if (!admitted.duplicate) this.sessionsChanged("writer:github", [admitted.id]);
+        if ("error" in admitted) return { status: 503 as const };
 
-        const startedOn = admitted.created ? agent.startedOn : undefined;
+        if ("hostedElsewhere" in admitted) return yield* accept;
 
-        if (startedOn)
+        const delivered = admitted;
+
+        if (!delivered.duplicate) this.sessionsChanged("writer:github", [String(delivered.id)]);
+
+        const startedOn = delivered.created ? agent.startedOn : undefined;
+        const started = "conversation" in delivered ? delivered.conversation : undefined;
+
+        if (startedOn && started !== undefined)
           yield* attempt("session.fallback.start", () =>
-            Effect.runPromise(
-              this.startOnFallback(admitted.conversation, startedOn, agent.thinkingLevel),
-            ),
+            Effect.runPromise(this.startOnFallback(started, startedOn, agent.thinkingLevel)),
           );
 
-        if (!admitted.duplicate)
-          yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
-            Effect.catchTag("OperationError", (error) =>
-              Effect.logError({
-                event: "github_reaction_failed",
-                reaction: "eyes",
-                error: exceptionDetails(error),
-                details: error.details,
-              }),
-            ),
-          );
+        if (!delivered.duplicate) yield* acknowledge;
 
-        return admitted;
+        return delivered;
       }).pipe(
         Effect.provide(this.services),
         Effect.catchTag("OperationError", (error) =>
@@ -17484,6 +19188,15 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
 
     if (root === undefined) return undefined;
+
+    if (root === this.adopted?.conversation && this.adopted.kind === "github") {
+      const readOnly = await this.harness.commit(
+        async (tx) => (await tx.doc(ConversationWorkspace, root)).config?.readOnly === true,
+        BACKGROUND_CONTEXT,
+      );
+
+      return { kind: "github", review: readOnly };
+    }
 
     const [github, slack] = await Promise.all([
       this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT),

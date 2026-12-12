@@ -9,7 +9,7 @@ import {
   type Harness,
 } from "@earendil-works/pi-durable";
 import { sessionAttention } from "./attention";
-import { ConversationWorkspace, isReadOnly } from "./workspace";
+import { ConversationWorkspace, isReadOnly, type WorkspaceState } from "./workspace";
 import { redact } from "./diagnostics";
 import type { PullRequestState, SavedSession, SessionScope } from "./session-contracts";
 import { SessionIndex } from "./coordination";
@@ -31,13 +31,23 @@ type PullRequestRef = { repository: string; number: number; url: string };
 
 const REVIEW_THREAD = /^review:([\w.-]+\/[\w.-]+)#(\d+)(?:@([0-9a-f]+))?$/i;
 
-export function reviewTitles(threads: Readonly<Record<string, { id: ConversationId }>> = {}) {
+function reviewTitleOf(workspace: WorkspaceState | null | undefined) {
+  const target = workspace?.reviewTarget;
+
+  return target === undefined
+    ? undefined
+    : `Review ${target.repository}#${target.number} at ${target.sha.slice(0, 7)}`;
+}
+
+export function reviewTitles(threads: Readonly<Record<string, { id?: ConversationId }>> = {}) {
   const titles = new Map<string, string>();
 
   for (const [key, thread] of Object.entries(threads)) {
     const match = REVIEW_THREAD.exec(key);
 
     if (!match) continue;
+
+    if (thread.id === undefined) continue;
     const [, repository, number, sha] = match;
     titles.set(
       String(thread.id),
@@ -516,6 +526,7 @@ export async function buildSessionRow(
     title:
       (metadata?.title && redact(metadata.title, secrets)) ||
       ctx.reviews.get(String(conversationId)) ||
+      reviewTitleOf(workspace) ||
       transcript?.title ||
       "Untitled session",
     repository: workspace?.config?.repository ?? "",

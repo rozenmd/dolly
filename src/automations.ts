@@ -1,3 +1,4 @@
+import type { ReviewOutcome } from "./session-facts";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AgentDoc,
@@ -568,7 +569,7 @@ export async function failRun(
 const isEventTrigger = (trigger: Trigger): trigger is AutomationEvent =>
   AUTOMATION_EVENTS.some((event) => event === trigger);
 
-function eventRunOutcome(task: TaskRecord): Pick<AutomationRun, "status" | "error"> {
+export function eventRunOutcome(task: TaskRecord): Pick<AutomationRun, "status" | "error"> {
   if (!task) return { status: "failed", error: "The run ended without reporting back" };
 
   if (task.state.status !== "terminal") return { status: "running" };
@@ -592,14 +593,19 @@ export async function recordEventRun(
     trigger: AutomationEvent;
     at: number;
     summary: string;
-    conversationId: ConversationId;
-    taskId: TaskId<null>;
-  },
+  } & ({ conversationId: ConversationId; taskId: TaskId<null> } | { publicId: string }),
 ) {
   if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, id)) return;
   const state = (await tx.doc(AutomationDoc, id, null)).state;
 
   if (!state) return;
+
+  if ("publicId" in run) {
+    if (state.automation.event !== "pull_request" || run.trigger !== "pull_request") return;
+
+    if (state.runs.some((existing) => existing.key === run.key)) return;
+  }
+
   state.runs.unshift({ ...run, status: "running" });
 
   for (let index = state.runs.length - 1; state.runs.length > RUN_HISTORY && index >= 0; index--) {
@@ -824,6 +830,12 @@ async function admit(
         continue;
       }
 
+      if (run.trigger === "pull_request" && run.publicId !== undefined) {
+        if (runtime.objectLive.get(run.key) !== false) running.push(run);
+
+        continue;
+      }
+
       if (run.taskId === undefined) {
         if (runtime.objectLive.get(run.key) !== false) running.push(run);
         else {
@@ -992,6 +1004,7 @@ export type AutomationHost = {
   now: () => number;
 
   objectRuns: AutomationObjectRuns;
+  reviewOutcome: (publicId: string) => Promise<ReviewOutcome | undefined>;
 };
 
 const ATTEMPTS = 5;
@@ -1119,8 +1132,15 @@ export class Automations {
       state.runs.map(async (run, index) => {
         const listed = shown.runs[index]!;
 
-        if (run.status !== "running" || run.taskId === undefined || !isEventTrigger(run.trigger))
-          return listed;
+        if (run.status !== "running" || !isEventTrigger(run.trigger)) return listed;
+
+        if (run.trigger === "pull_request" && run.publicId !== undefined) {
+          const outcome = await this.host.reviewOutcome(run.publicId);
+
+          return outcome === undefined ? listed : { ...listed, ...outcome };
+        }
+
+        if (run.taskId === undefined) return listed;
 
         return {
           ...listed,
@@ -1222,6 +1242,12 @@ export class Automations {
 
     for (const run of state.runs) {
       if (run.status !== "running" || run.taskId !== undefined) continue;
+
+      if (run.trigger === "pull_request" && run.publicId !== undefined) {
+        live.set(run.key, (await this.host.reviewOutcome(run.publicId)) === undefined);
+
+        continue;
+      }
 
       if (now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS) {
         live.set(run.key, true);

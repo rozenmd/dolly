@@ -115,6 +115,7 @@ test("the sandbox test adapter retains the typed config's container link and ima
     generated.durable_objects.bindings.map(({ name, class_name }) => [name, class_name]),
     [
       ["AGENT", "Agent"],
+      ["GITHUB_INBOX", "GitHubInbox"],
       ["AUTH", "Auth"],
       ["PROJECTS", "Projects"],
       ["SEARCH", "TranscriptSearch"],
