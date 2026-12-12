@@ -3308,6 +3308,48 @@ it("deletes the marker first and leaves a never-answered copy unbegun", async ()
   lost.mockRestore();
 }, 90_000);
 
+it("answers 202 when the adopt and the discard both never answer", async () => {
+  await connect();
+
+  const requests = model(() => answer("Both RPCs unresolved"));
+
+  await switchOn();
+
+  const created = await create({ name: "Both unresolved", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-both-unresolved";
+
+  const adopt = vi
+    .spyOn(Agent.prototype, "adopt")
+    .mockImplementation(async () => await new Promise<never>(() => {}));
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await new Promise<never>(() => {}));
+
+  const realSetTimeout = globalThis.setTimeout;
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    handler: Parameters<typeof setTimeout>[0],
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    return realSetTimeout(handler, ms === RUN_CREATION_STALL_MS ? 0 : ms, ...args);
+  }) as typeof setTimeout);
+
+  const answered = await deliver(created.id, secret, '{"issue":"both unresolved body"}', delivery);
+
+  timer.mockRestore();
+  adopt.mockRestore();
+  discard.mockRestore();
+
+  expect(answered.status).toBe(202);
+  expect(answered.sessionId).toBeDefined();
+  expect(
+    await stored("owner", `create-open:run:${created.id}:webhook:${delivery}`),
+  ).toBeUndefined();
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+}, 90_000);
+
 it("does not acknowledge a recorded id between 120 s and 150 s when it has no body", async () => {
   let now = Date.UTC(2033, 0, 1, 0, 0);
 
@@ -4141,6 +4183,23 @@ it("a hosted conversation survives the row and the automation, and its marker ne
   );
 
   expect(conversation).toBeDefined();
+
+  // The hosted-row release also deletes the marker before any object call: a wedged discard cannot
+  // delay it.
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(markerKey, { publicId: abandoned, takeover: true }),
+  );
+
+  const wedgedDiscard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await new Promise<never>(() => {}));
+
+  expect(await runInDurableObject(owner(), (agent) => agent["releaseRun"](created.id, key))).toBe(
+    "kept",
+  );
+  expect(await stored("owner", markerKey)).toBeUndefined();
+
+  wedgedDiscard.mockRestore();
 
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put(markerKey, { publicId: abandoned, takeover: true }),
