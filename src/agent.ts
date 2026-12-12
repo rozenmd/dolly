@@ -5210,7 +5210,17 @@ export class Agent extends DurableObject<Env> {
 
     const saved = await this.remoteFacts.save(canonical, directory);
 
-    if (saved.stored) {
+    const outcomeOnly =
+      canonical.reviewOutcome !== undefined &&
+      known?.review === true &&
+      known.kind === canonical.kind &&
+      known.ownWorkspace === canonical.ownWorkspace &&
+      known.pullClaimed === canonical.pullClaimed &&
+      known.running === canonical.running &&
+      known.activity === canonical.activity &&
+      JSON.stringify(known.row) === JSON.stringify(canonical.row);
+
+    if (saved.stored && !outcomeOnly) {
       // The push itself proves a home exists: the list merge may trust the in-memory answer now,
       // even on an instance that had not asked the routing gate yet.
       this.homesRecorded = true;
@@ -12550,7 +12560,8 @@ export class Agent extends DurableObject<Env> {
       // A run of an automation: how its last turn ended, for the row `owner` settles (see
       // `recordRunEnd`). One field of the value the push already stores.
       ...(adopted.kind === "automation" && this.runEnd !== undefined && { runEnd: this.runEnd }),
-      ...(this.reviewOutcome !== undefined && { reviewOutcome: this.reviewOutcome }),
+      ...(!this.reviewOutcomeSent &&
+        this.reviewOutcome !== undefined && { reviewOutcome: this.reviewOutcome }),
     };
 
     if (built.row.running === true && built.row.activity !== undefined)

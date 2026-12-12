@@ -1861,12 +1861,12 @@ it("projects a real failed delivery after its posting retries", async () => {
 
   reviewMock([], [], () => Response.json({ message: "Post refused" }, { status: 422 }));
 
-  const id = await deliverReview();
-  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
-
   vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
 
   try {
+    const id = await deliverReview();
+    const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       await expect
         .poll(async () => (await reviewTask(id))?.state)
@@ -1939,7 +1939,7 @@ it("projects older facts as running and tolerates an older receiver stripping th
     seq: Schema.Number,
     row: SavedSession,
   });
-  const stripped = Promise.withResolvers<void>();
+
   const receiver = vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (
     this: Agent,
     facts,
@@ -1951,25 +1951,26 @@ it("projects older facts as running and tolerates an older receiver stripping th
 
     const answer = await send.call(this, { ...legacy, ...decoded });
 
-    if (reviewOutcome !== undefined) {
-      expect(answer).toMatchObject({ stored: true });
-      stripped.resolve();
-    }
+    if (reviewOutcome !== undefined) expect(answer).toMatchObject({ stored: true });
 
     return answer;
   });
 
   reviewMock([]);
+  vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ skip: "stale" });
 
   const id = await deliverReview();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
 
-  await stripped.promise;
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["reviewOutcomeSent"]))
+    .toBe(true);
   expect(await ownerFacts(id)).not.toHaveProperty("reviewOutcome");
   expect((await owner().automationRead(automation))?.runs).toMatchObject([{ status: "running" }]);
 
   receiver.mockRestore();
   await abortAllDurableObjects();
-  await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), () => undefined);
+  await runInDurableObject(stub, () => undefined);
   await expect
     .poll(() => owner().automationRead(automation))
     .toMatchObject({
