@@ -761,6 +761,38 @@ it("refuses an upgrade from an older Worker that carries no sign-in", async () =
   expect(stored).toBe(0);
 });
 
+it("drops a client's seed marker, so it buys no unguarded socket", async () => {
+  const feed = sessionsFeed();
+
+  // A signed-in browser that also sends the marker: the Worker rebuilds this upgrade for the
+  // object, so the header never reaches the host and the socket carries the sign-in.
+  const live = await open(feed.path, mine.cookie, { "X-Dolly-Dev-Seed": "1" });
+
+  const tags = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+    state.getWebSockets(`sid:${mine.sid}`).map((socket) => state.getTags(socket)),
+  );
+
+  expect(tags).toHaveLength(1);
+  expect(tags[0]).toContain("sessions");
+
+  // And it is still closed by a revoke: the marker bought nothing.
+  expect(
+    (await SELF.fetch(`${worker}/api/auth/devices/${mine.sid}`, { method: "DELETE", headers }))
+      .status,
+  ).toBe(200);
+
+  await expect
+    .poll(() => live.closed(), { timeout: 5_000 })
+    .toEqual({ code: 4001, reason: "Signed out" });
+
+  // Without a sign-in at all the marker does not open a socket either: the gate answers first.
+  const forged = await SELF.fetch(`${worker}${feed.path}`, {
+    headers: { Upgrade: "websocket", Origin: worker, "X-Dolly-Dev-Seed": "1" },
+  });
+
+  expect(forged.status).toBe(401);
+});
+
 it("refuses an upgrade the auth object answers `refused`, even with a live cookie", async () => {
   const feed = sessionsFeed();
 

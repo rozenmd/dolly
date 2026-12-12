@@ -16,6 +16,7 @@ import type { Env } from "../src/env";
 import {
   SignInGuard,
   checkSocketHost,
+  seededMarkerTrusted,
   signInInForce,
   sidTag,
   untaggedRefusal,
@@ -2261,6 +2262,72 @@ describe("sockets accepted before a build enforced sign-in", () => {
     expect(signInInForce({ DEV_SIGNED_IN: "true" } as Env)).toBe(true);
     // SAFETY: both, exactly as `test/worker/vite.config.ts` sets them for the seed.
     expect(signInInForce({ ACCESS_LOCAL_DEV: "true", DEV_SIGNED_IN: "true" } as Env)).toBe(false);
+  });
+
+  it("closes a dev-seed socket at its next frame where sign-in is in force", async () => {
+    // The mark is trusted only under the seed's own bindings (or a test binding): with the test
+    // binding off, a seeded attachment buys nothing and the socket is closed, not served.
+    const result = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const { 0: client, 1: server } = new WebSocketPair();
+
+      state.acceptWebSocket(server);
+      server.serializeAttachment({ devSeed: true });
+      client.accept();
+
+      const frames: string[] = [];
+      const closed: { code: number }[] = [];
+
+      client.addEventListener("message", (event) => frames.push(String(event.data)));
+      client.addEventListener("close", (event) => closed.push({ code: event.code }));
+
+      new SignInGuard(state, { ...env, DOLLY_TEST: "0" }, "agent").send(
+        [server],
+        '{"type":"sessions"}',
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      return { frames, closed };
+    });
+
+    expect(result.frames).toEqual([]);
+    expect(result.closed).toEqual([{ code: 1001 }]);
+    // SAFETY: `seededMarkerTrusted` reads only `ACCESS_LOCAL_DEV`, `DEV_SIGNED_IN` and `DOLLY_TEST`.
+    expect(seededMarkerTrusted({ ...env, DOLLY_TEST: "0" } as Env)).toBe(false);
+  });
+
+  it("exempts only the socket that carries the mark, not its untagged neighbours", async () => {
+    const result = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const first = new WebSocketPair();
+      const second = new WebSocketPair();
+
+      state.acceptWebSocket(first[1]);
+      first[1].serializeAttachment({ devSeed: true });
+      state.acceptWebSocket(second[1]);
+      second[1].serializeAttachment({});
+
+      first[0].accept();
+      second[0].accept();
+
+      const frames = { seeded: new Array<string>(), plain: new Array<string>() };
+      const closed = { seeded: new Array<number>(), plain: new Array<number>() };
+
+      first[0].addEventListener("message", (event) => frames.seeded.push(String(event.data)));
+      first[0].addEventListener("close", (event) => closed.seeded.push(event.code));
+      second[0].addEventListener("message", (event) => frames.plain.push(String(event.data)));
+      second[0].addEventListener("close", (event) => closed.plain.push(event.code));
+
+      new SignInGuard(state, env, "agent").send([first[1], second[1]], '{"type":"sessions"}');
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      return { frames, closed };
+    });
+
+    // Under the test binding the seeded socket is served; the one beside it is closed.
+    expect(result.frames.seeded).toEqual(['{"type":"sessions"}']);
+    expect(result.frames.plain).toEqual([]);
+    expect(result.closed).toEqual({ seeded: [], plain: [1001] });
   });
 
   it("refuses an upgrade that carries no sign-in wherever sign-in is in force", async () => {

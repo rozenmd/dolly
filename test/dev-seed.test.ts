@@ -47,6 +47,19 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
   );
 
   expect(upgrade.status).toBe(101);
+
+  // The sidebar feed too: its socket carries no sid, and the seeded upgrade is accepted here
+  // rather than refused as "no sign-in" — the same rule the frame guard applies.
+  const feed = await api.request(
+    "https://worker/api/events",
+    { headers: { Upgrade: "websocket" } },
+    dev,
+  );
+
+  expect(feed.status).toBe(101);
+  feed.webSocket?.accept();
+  feed.webSocket?.close();
+
   const socket = upgrade.webSocket!;
 
   const first = new Promise<string>((resolve) =>

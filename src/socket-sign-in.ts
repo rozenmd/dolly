@@ -53,6 +53,15 @@ export function signInInForce(env: Env): boolean {
 }
 
 /**
+ * Whether the seed marker is believed here. A deployment signs its browsers in unless it is the
+ * seed, so only the seed (or a test run of one) may take the marker at its word; a host that
+ * signs browsers in refuses an untagged upgrade even when the header arrives.
+ */
+export function seededMarkerTrusted(env: Env): boolean {
+  return devSignedIn(env) || env.DOLLY_TEST === "1";
+}
+
+/**
  * The refusal an upgrade without a sign-in gets where sign-in is in force: an older Worker during a
  * deploy, or an internal caller. Never an untagged socket that a revoke cannot find. Dev-seed mode
  * answers nothing and the upgrade is accepted exactly as before.
@@ -62,7 +71,8 @@ export function untaggedRefusal(
   sid: string | undefined,
   seeded = false,
 ): Response | undefined {
-  if (seeded || !signInInForce(env) || sid !== undefined) return undefined;
+  if ((seeded && seededMarkerTrusted(env)) || !signInInForce(env) || sid !== undefined)
+    return undefined;
 
   return new Response("Sign-in required", { status: 503 });
 }
@@ -366,9 +376,9 @@ export class SignInGuard {
     const prior = this.chains.get(key) ?? Promise.resolve();
 
     const next = prior.then(async () => {
-      if (!(await this.allowed(group, frame))) return;
+      const deliverable = await this.deliverable(group, frame);
 
-      for (const socket of group.sockets)
+      for (const socket of deliverable)
         try {
           socket.send(body);
         } catch {
@@ -387,25 +397,21 @@ export class SignInGuard {
     });
   }
 
-  /** Whether this group may still receive a frame: a due check runs here, once per sign-in. */
-  private async allowed(group: Group, frame: boolean): Promise<boolean> {
+  /**
+   * The sockets of one group that may receive this frame: a due check runs here, once per sign-in.
+   * A socket that may not is closed, and only the sockets that answered yes are returned.
+   */
+  private async deliverable(group: Group, frame: boolean): Promise<readonly WebSocket[]> {
     // A socket with no sign-in is one an older build accepted during a deploy, or a dev-seed one.
     // Where sign-in is in force no revoke can find it and no check can clear it, so it is closed
     // here: the frame is not delivered and the reconnect is tagged. Dev-seed mode has no sign-in to
     // enforce and keeps its behaviour.
-    if (group.sid === undefined) {
-      const seeded = group.sockets.some((socket) => attachment(socket)?.devSeed === true);
-
-      if (seeded || !signInInForce(this.env)) return true;
-
-      closeSignInSockets(group.sockets, UNVERIFIED_CODE, UNVERIFIED_REASON);
-
-      return false;
-    }
+    if (group.sid === undefined) return this.untaggedDeliverable(group);
 
     const now = Date.now();
 
-    if (group.sockets.every((socket) => now - checkedAtOf(socket) < SID_RECHECK_MS)) return true;
+    if (group.sockets.every((socket) => now - checkedAtOf(socket) < SID_RECHECK_MS))
+      return group.sockets;
 
     const verdict = await this.check(group.sid);
 
@@ -414,7 +420,7 @@ export class SignInGuard {
 
       for (const socket of group.sockets) markChecked(socket, at);
 
-      return true;
+      return group.sockets;
     }
 
     if (verdict === "refused") {
@@ -425,13 +431,34 @@ export class SignInGuard {
         frame ? REVOKED_FRAME : undefined,
       );
 
-      return false;
+      return [];
     }
 
     // Unverified, never delivered: the browser's reconnect is checked at its upgrade.
     closeSignInSockets(group.sockets, UNVERIFIED_CODE, UNVERIFIED_REASON);
 
-    return false;
+    return [];
+  }
+
+  /**
+   * The untagged sockets of one group that may receive this frame. The seed mark exempts only the
+   * socket that carries it: an older build's untagged socket beside a seeded one is still closed.
+   */
+  private untaggedDeliverable(group: Group): readonly WebSocket[] {
+    if (!signInInForce(this.env)) return group.sockets;
+
+    const trusted = seededMarkerTrusted(this.env);
+    const deliver: WebSocket[] = [];
+    const refuse: WebSocket[] = [];
+
+    for (const socket of group.sockets) {
+      if (trusted && attachment(socket)?.devSeed === true) deliver.push(socket);
+      else refuse.push(socket);
+    }
+
+    if (refuse.length > 0) closeSignInSockets(refuse, UNVERIFIED_CODE, UNVERIFIED_REASON);
+
+    return deliver;
   }
 
   /** One in-flight check per sign-in: concurrent frames for one sign-in share one `Auth` call. */

@@ -17,9 +17,6 @@ export default defineConfig({
         bindings: {
           ACCESS_LOCAL_DEV: process.env.WEB_TEST_ACCESS === "required" ? "false" : "true",
           DOLLY_TEST: "1",
-          // The seeded sandbox run: the same binding `test/worker/vite.config.ts` writes when
-          // `DOLLY_DEV_SIGNED_IN=1`, so this suite can prove the seeded upgrade path.
-          ...(process.env.DOLLY_DEV_SIGNED_IN === "1" && { DEV_SIGNED_IN: "true" }),
           ACCESS_TEAM_DOMAIN: "example-team.cloudflareaccess.com",
           ACCESS_AUD: "test-audience",
         },
