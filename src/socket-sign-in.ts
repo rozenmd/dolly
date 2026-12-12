@@ -185,18 +185,29 @@ export type SocketHostAnswer = { readonly state?: string | undefined };
  */
 export type SocketHostCall = (env: Env, host: string, sid: string) => Promise<SocketHostAnswer>;
 
+/** The real call: the `auth` object's own answer about one sign-in and one host. */
 const askSocketHost: SocketHostCall = (env, host, sid) =>
   env.AUTH.getByName("auth").socketHost(Date.now(), sid, host);
 
-let socketHostCall: SocketHostCall = askSocketHost;
+/** A replaced call, while a test run has installed one (see `socketHostForTests`). */
+let socketHostOverride: SocketHostCall | undefined;
 
 /**
  * Tests only: replace the `Auth` call with one of another shape (an object from an older build, or
- * one that cannot answer), or restore the real one with no argument. Mirrors `socketCloseForTests`.
+ * one that cannot answer), or restore the real one with no argument. It is only honoured while the
+ * test binding is set (`DOLLY_TEST`), so a production build that exported this name still asks
+ * `auth`: nothing outside a test run can make a socket's sign-in go unasked.
  */
 export const socketHostForTests = (next?: SocketHostCall) => {
-  socketHostCall = next ?? askSocketHost;
+  socketHostOverride = next;
 };
+
+/** The call to use here: the test override only where the test binding says so. */
+function socketHostCaller(env: Env): SocketHostCall {
+  const override = env.DOLLY_TEST === "1" ? socketHostOverride : undefined;
+
+  return override ?? askSocketHost;
+}
 
 const Answer = Schema.Struct({ state: Schema.String });
 
@@ -226,7 +237,7 @@ async function ask(env: Env, host: string | undefined, sid: string): Promise<Ver
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const call = socketHostCall(env, host, sid).then(verdictOf, () => UNKNOWN);
+    const call = socketHostCaller(env)(env, host, sid).then(verdictOf, () => UNKNOWN);
 
     const timeout = new Promise<Verdict>((resolve) => {
       timer = setTimeout(() => resolve("unknown"), SID_CHECK_TIMEOUT_MS);

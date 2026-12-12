@@ -38,32 +38,35 @@ it("serves the rendered workspace at the Worker root and its real bundled assets
 });
 
 it("carries the build stamp on every API answer, and reports it from /api/auth", async () => {
+  // A build that cannot name itself sends no header and answers `null`, never the word "unknown":
+  // a client that cannot tell one nameless deploy from the next must not reload on it.
+  const stamp = BUILD ?? null;
   const health = await SELF.fetch("https://worker/api/health");
 
-  expect(health.headers.get(BUILD_HEADER)).toBe(BUILD);
+  expect(health.headers.get(BUILD_HEADER)).toBe(stamp);
   expect(await health.json()).toEqual({ ok: true });
 
   await signIn();
 
   const answered = await SELF.fetch("https://worker/api/auth", { headers });
 
-  expect(answered.headers.get(BUILD_HEADER)).toBe(BUILD);
-  expect(await answered.clone().json()).toMatchObject({ build: BUILD, sid: expect.any(String) });
+  expect(answered.headers.get(BUILD_HEADER)).toBe(stamp);
+  expect(await answered.clone().json()).toMatchObject({ build: stamp, sid: expect.any(String) });
 
   // The same stamp on a refusal, a miss and a route answer: a page can compare it anywhere.
   const denied = await SELF.fetch("https://worker/api/sessions");
 
   expect(denied.status).toBe(401);
-  expect(denied.headers.get(BUILD_HEADER)).toBe(BUILD);
+  expect(denied.headers.get(BUILD_HEADER)).toBe(stamp);
 
   const missing = await SELF.fetch("https://worker/api/missing", { headers });
 
   expect(missing.status).toBe(404);
-  expect(missing.headers.get(BUILD_HEADER)).toBe(BUILD);
+  expect(missing.headers.get(BUILD_HEADER)).toBe(stamp);
 
   const listed = await SELF.fetch("https://worker/api/sessions", { headers });
 
-  expect(listed.headers.get(BUILD_HEADER)).toBe(BUILD);
+  expect(listed.headers.get(BUILD_HEADER)).toBe(stamp);
 });
 
 it("refuses a replayed MCP connect callback without touching the owner", async () => {

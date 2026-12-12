@@ -45,6 +45,13 @@ const REVOKED_PREFIX = "auth:revoked:";
 /** A sign-in revoked from another browser: refused by the key list for its short lifetime. */
 const REVOKED_SID_PREFIX = "auth:revoked-sid:";
 
+/**
+ * Sign-out everywhere happened at `at`. A legacy `auth:session:` record carries no sid and no
+ * creation time, so it cannot be matched against the tombstones above: this key is what stops one
+ * from being adopted back after the owner asked every browser to sign out.
+ */
+const REVOKED_ALL_KEY = "auth:revoked-all";
+
 /** The objects holding a socket for one sign-in, so a sign-out elsewhere can close them. */
 const SOCKETS_PREFIX = "auth:sockets:";
 
@@ -205,21 +212,6 @@ export type Renewed =
   /** `owner` answered in a shape this object does not understand: could not check, not a no. */
   | { readonly state: "unavailable" };
 
-/** What a socket host declares: one call closes every socket of one sign-in (the socket half). */
-type SocketHost = { closeSocketsFor(sid: string): Promise<void> };
-
-/**
- * The stub viewed as the socket host it will be: the object names hosting sockets declare
- * `closeSocketsFor`, and an object that does not declare it yet throws when the call is made —
- * which is exactly the failure `closeSockets` has to survive. Delete this helper, and call the
- * method directly, once that method is part of the object's own type.
- */
-function socketHostOf<T>(stub: T): T & SocketHost {
-  // SAFETY: the intersection is a refinement of the stub, and the only member it adds is the RPC
-  // this call is asking the host for.
-  return stub as T & SocketHost;
-}
-
 /**
  * The socket half of a sign-out, as one seam: the objects that host WebSockets implement
  * `closeSocketsFor(sid)`, so `auth` asks each host registered for the sid to close its socket and
@@ -228,9 +220,9 @@ function socketHostOf<T>(stub: T): T & SocketHost {
 export type SocketClose = (host: string, sid: string) => Promise<void>;
 
 /**
- * Ask one host to close the sockets of one sign-in. The method is declared by the socket hosts; an
- * object that predates it throws here, which is the same path a broken host takes: the close is
- * retried by the alarm and the sign-out itself has already happened.
+ * Ask one host to close the sockets of one sign-in. A host that throws here — a broken object, or
+ * one that predates `closeSocketsFor` — takes the same path: the close stays owed and the alarm
+ * retries it. The sign-out itself has already happened either way.
  */
 async function closeOnHost(env: Env, host: string, sid: string) {
   // A host this build cannot address is refused here, before any object exists under that name: a
@@ -243,9 +235,12 @@ async function closeOnHost(env: Env, host: string, sid: string) {
 
   if (name === undefined) throw new Error("The socket host has no object name");
 
+  // Both hosts declare `closeSocketsFor` (the socket half), so the call needs no view of the stub.
+  // An object one deploy behind does not declare it: the call throws, which `closeSockets` keeps
+  // as `pending` and the alarm retries until the sign-in's own window ends.
   const stub = namespace === "projects" ? env.PROJECTS.getByName(name) : env.AGENT.getByName(name);
 
-  await socketHostOf(stub).closeSocketsFor(sid);
+  await stub.closeSocketsFor(sid);
 }
 
 let socketCloseOverride: SocketClose | undefined;
@@ -715,6 +710,11 @@ export class Auth extends DurableObject<Env> {
    * keeps its credential for the next one.
    */
   private async adopt(now: number, token: string, hash: string): Promise<Renewed> {
+    // A legacy record of this browser may predate the migration, so no tombstone names it. Once the
+    // owner has signed out everywhere, no legacy credential may come back: signing in again writes
+    // a new record, which is a new browser as far as this object is concerned.
+    if (await this.ctx.storage.get(REVOKED_ALL_KEY)) return { state: "none" };
+
     const raw = await this.env.AGENT.getByName("owner").authSession(token);
 
     if (raw === null) return { state: "none" };
@@ -899,6 +899,10 @@ export class Auth extends DurableObject<Env> {
 
     const sids = await this.ctx.storage.transaction(async (tx) => {
       const revoked: string[] = [];
+
+      // Recorded in the same transaction as the tombstones: a legacy `auth:session:` record that
+      // this pass never saw can never be adopted back afterwards.
+      await tx.put(REVOKED_ALL_KEY, { at });
 
       for (const [key, raw] of await tx.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
         const decoded = Schema.decodeUnknownOption(Renewal)(raw);

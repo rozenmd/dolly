@@ -903,6 +903,31 @@ describe("the signed-in browsers", () => {
     });
   });
 
+  it("leaves no legacy browser able to adopt itself back afterwards", async () => {
+    const legacy = "legacy-session-token";
+    const hash = await sha256(legacy);
+
+    await signIn();
+
+    // A browser signed in before the `auth` object existed: its only credential is the legacy
+    // record, and nothing in `auth` names it — so no tombstone can be written for it.
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(`auth:session:${hash}`, {
+        ownerId: 1,
+        expires: Date.now() + 86_400_000,
+      });
+    });
+
+    expect(await renewals()).toBe(1);
+
+    expect((await revokeEveryDevice()).status).toBe(200);
+
+    const came = await request(renewalCookie(legacy));
+
+    expect(came.status).toBe(401);
+    expect(await renewals()).toBe(0);
+  });
+
   it("answers 404 for an id that names no sign-in, and touches nothing", async () => {
     await signIn();
 
@@ -1332,17 +1357,30 @@ describe("version skew", () => {
     await signIn();
     await warm();
 
-    const real = Auth.prototype.keyList;
+    // The object's own answer, from the live instance — not the same method re-run with a stub as
+    // its receiver, which cannot run it at all. An older shape is this list minus the field it
+    // never had.
+    const older = await runInDurableObject(env.AUTH.getByName("auth"), (instance) =>
+      instance.keyList(Date.now()),
+    );
 
-    // An older key list: the four fields it has always had, and no `revoked`.
-    vi.spyOn(Auth.prototype, "keyList").mockImplementation(async (...args) => ({
-      ...(await real.apply(env.AUTH.getByName("auth"), args)),
+    expect(older.revoked).toBeDefined();
+
+    vi.spyOn(Auth.prototype, "keyList").mockImplementation(async () => ({
+      ...older,
       revoked: undefined,
     }));
 
+    const renewed = vi.spyOn(Auth.prototype, "renew");
+
     resetAuthKeyCache();
 
+    // The access cookie verifies through the older list, never through a fallback renewal: a 404
+    // here is the key list's answer, not the renewal's.
     expect((await request(signedIn.Cookie)).status).toBe(404);
+    expect(renewed).not.toHaveBeenCalled();
+
+    // The renewal credential alone, which is a renewal by design and still signed in.
     expect((await request(renewalCookie())).status).toBe(404);
   });
 
