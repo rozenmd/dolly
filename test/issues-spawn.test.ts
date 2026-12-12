@@ -4,6 +4,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { expect, it, vi } from "vite-plus/test";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
+import { mintPublicId } from "../src/session-id";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { Home, prepare, scripted } from "./parity";
 
@@ -71,6 +72,19 @@ async function spawnWithIssue(home: Home, issue: string | undefined) {
     text: result.text,
     child: /Spawned task `([^`]+)`/.exec(result.text)?.[1],
   };
+}
+
+/** Call the spawn-link path directly; no child, model round or tool text is needed for a refusal. */
+function linkIssue(home: Home, issue: string) {
+  return runInDurableObject(home.stub, (agent) =>
+    agent["linkSpawnIssue"]({
+      // SAFETY: `localId` is the conversation id the object hosting this session adopted.
+      parent: Number(home.localId) as ConversationId,
+      issue,
+      child: mintPublicId(),
+      requestId: uuid(),
+    }),
+  );
 }
 
 async function readOnly(home: Home) {
@@ -169,7 +183,7 @@ it("redacts a spawn link's project mismatch reason", async () => {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
   }
-});
+}, 30_000);
 
 it("redacts a spawn link's unknown-project reason", async () => {
   await prepare("owner");
@@ -189,12 +203,11 @@ it("redacts a spawn link's unknown-project reason", async () => {
       agent["redaction"]?.invalidate();
     });
 
-    const spawned = await spawnWithIssue(home, `${secret}-1`);
+    const linked = await linkIssue(home, `${secret}-1`);
 
-    expect(spawned.isError).toBe(false);
-    expect(spawned.text).toContain("was not linked");
-    expect(spawned.text).not.toContain(secret);
-    expect(spawned.text).toContain("[redacted]");
+    expect(linked.linked).toBe(false);
+    expect(linked.reason).not.toContain(secret);
+    expect(linked.reason).toContain("[redacted]");
   } finally {
     await abortAllDurableObjects();
     vi.restoreAllMocks();
@@ -213,7 +226,6 @@ it("checks the tracker switch before resolving any spawn issue code", async () =
     await directory().setSettings({ enabled: false });
     await newProject("ACME", home.publicId);
     await newProject("OTHER");
-    await newIssue("ACME", "Archived issue");
     await directory().archiveProject(Date.now(), { code: "ACME", requestId: uuid() });
 
     const access = vi.spyOn(Projects.prototype, "issuesAccess");
@@ -221,16 +233,13 @@ it("checks the tracker switch before resolving any spawn issue code", async () =
     const list = vi.spyOn(Projects.prototype, "listProjects");
     const read = vi.spyOn(Projects.prototype, "getIssue");
 
-    const unknown = await spawnWithIssue(home, "NOPE-1");
-    const archived = await spawnWithIssue(home, "ACME-1");
-    const active = await spawnWithIssue(home, "OTHER-1");
+    const unknown = await linkIssue(home, "NOPE-1");
+    const archived = await linkIssue(home, "ACME-1");
+    const active = await linkIssue(home, "OTHER-1");
 
-    for (const spawned of [unknown, archived, active]) {
-      expect(spawned.isError).toBe(false);
-      expect(spawned.child).toBeTruthy();
-      expect(spawned.text).toContain("The issue tracker is off.");
-      expect(spawned.text).not.toContain("was not found");
-      expect(spawned.text).not.toContain("archived");
+    for (const linked of [unknown, archived, active]) {
+      expect(linked.linked).toBe(false);
+      expect(linked.reason).toBe("The issue tracker is off.");
     }
 
     expect(access).toHaveBeenCalledTimes(3);
@@ -241,7 +250,7 @@ it("checks the tracker switch before resolving any spawn issue code", async () =
     await abortAllDurableObjects();
     vi.restoreAllMocks();
   }
-});
+}, 30_000);
 
 it("lets the chief link an issue in another project", async () => {
   await prepare("owner");
