@@ -1422,9 +1422,9 @@ export class Automations {
     return { error: "Run not started; try again" };
   }
 
-  async nextWake(onClaimed?: (at: number) => void) {
-    const times = Object.values(await this.index()).flatMap((entry) => {
-      if (entry.claimedAt !== undefined) onClaimed?.(entry.claimedAt);
+  async nextWake(onClaimed?: (id: string, at: number) => void) {
+    const times = Object.entries(await this.index()).flatMap(([id, entry]) => {
+      if (entry.claimedAt !== undefined) onClaimed?.(id, entry.claimedAt);
 
       return entry.nextRunAt === undefined ? [] : [entry.nextRunAt];
     });

@@ -11749,11 +11749,12 @@ export class Agent extends DurableObject<Env> {
     this.automationWake =
       this.role === "owner"
         ? yield* attempt("automations.wake", () =>
-            this.automations.nextWake((claimedAt) => {
+            this.automations.nextWake((id, claimedAt) => {
               const now = Date.now();
 
               if (now - claimedAt < SCHEDULED_REPAIR_HORIZON_MS)
                 this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now);
+              else (this.lateScheduledRepair ??= new Set()).add(id);
             }),
           )
         : undefined;
@@ -11768,6 +11769,16 @@ export class Agent extends DurableObject<Env> {
       ),
     );
 
+    if (this.lateScheduledRepair !== undefined && this.webRepairAt === undefined) {
+      const alarm = yield* attempt("alarm.restore", () => this.ctx.storage.getAlarm());
+
+      if (alarm !== null) {
+        this.armedAt = alarm;
+        this.restoredScheduleAlarmAt = alarm;
+      }
+    }
+
+    this.restoringOwnerAlarm = false;
     yield* this.arm(this.harness.wake());
     this.rows.scope("run", () => this.harness.resume());
 
@@ -12265,8 +12276,13 @@ export class Agent extends DurableObject<Env> {
   }
 
   private armedAt: number | undefined;
+  private restoringOwnerAlarm = true;
+  private restoredScheduleAlarmAt?: number;
+  private lateScheduledRepair?: Set<string>;
 
   private arm = Effect.fn("Agent.arm")(function* (this: Agent, wake: Wake) {
+    if (this.role === "owner" && this.restoringOwnerAlarm && this.webRepairAt === undefined) return;
+
     yield* this.alarmPermit.withPermit(
       Effect.gen({ self: this }, function* () {
         const now = yield* Clock.currentTimeMillis;
@@ -12316,6 +12332,7 @@ export class Agent extends DurableObject<Env> {
           pullOwnedAt,
           feedAt,
           webCreationAt,
+          this.restoredScheduleAlarmAt ?? Infinity,
 
           this.role === "owner" ? this.draftWatchAt : Infinity,
         );
@@ -12333,6 +12350,7 @@ export class Agent extends DurableObject<Env> {
 
   override alarm() {
     this.armedAt = undefined;
+    this.restoredScheduleAlarmAt = undefined;
 
     return this.rows.scope("alarm", () =>
       Effect.runPromise(
@@ -12421,18 +12439,27 @@ export class Agent extends DurableObject<Env> {
               }
             }
 
-            if (this.webRepairAt !== undefined && this.webRepairAt <= now) {
-              this.webRepairAt = undefined;
+            const webRepairDue = this.webRepairAt !== undefined && this.webRepairAt <= now;
+            const lateScheduledRepair = this.lateScheduledRepair;
 
-              const pass = yield* Effect.promise(() =>
-                this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
-              );
+            if (webRepairDue || lateScheduledRepair !== undefined) {
+              this.lateScheduledRepair = undefined;
+
+              if (webRepairDue) this.webRepairAt = undefined;
+
+              const pass = webRepairDue
+                ? yield* Effect.promise(() =>
+                    this.rows.scope("alarm:web_creation", () => this.repairWebCreations()),
+                  )
+                : undefined;
 
               const runs = yield* Effect.promise(() =>
-                this.rows.scope("alarm:automation_runs", () => this.repairAutomationAlarm()),
+                this.rows.scope("alarm:automation_runs", () =>
+                  this.repairAutomationAlarm(webRepairDue ? undefined : lateScheduledRepair),
+                ),
               );
 
-              const webOpen = pass.unfinished > 0 || pass.more;
+              const webOpen = pass !== undefined && (pass.unfinished > 0 || pass.more);
               const runOpen = runs.unfinished > 0 || runs.more;
 
               let stage = 0;
@@ -17309,10 +17336,14 @@ export class Agent extends DurableObject<Env> {
   private indexedRunRepairAfter?: string;
   private indexedRunCycleOpen = 0;
 
-  private async repairIndexedAutomationRuns(limit: number): Promise<WebRepairPass> {
+  private async repairIndexedAutomationRuns(
+    limit: number,
+    only?: ReadonlySet<string>,
+  ): Promise<WebRepairPass> {
     const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
 
     const ids = Object.keys(index?.automations ?? {})
+      .filter((id) => only === undefined || only.has(id))
       .sort()
       .slice(0, MAX_AUTOMATIONS + 1);
 
@@ -17400,7 +17431,7 @@ export class Agent extends DurableObject<Env> {
     return { unfinished, more: false };
   }
 
-  private async repairAutomationAlarm(): Promise<WebRepairPass> {
+  private async repairAutomationAlarm(only?: ReadonlySet<string>): Promise<WebRepairPass> {
     let available = 0;
 
     const marked = await this.repairAutomationRuns((checked) => {
@@ -17409,7 +17440,7 @@ export class Agent extends DurableObject<Env> {
 
     if (available === 0) return marked;
 
-    const indexed = await this.repairIndexedAutomationRuns(available).catch(() => {
+    const indexed = await this.repairIndexedAutomationRuns(available, only).catch(() => {
       this.indexedRunRepairAfter = undefined;
       this.indexedRunCycleOpen = 0;
 

@@ -5077,9 +5077,14 @@ it("lets an object automation run and its worker use the tracker at a hosted run
   );
 }, 90_000);
 
-it.for([false, true])(
-  "repairs a one-off that crashed before its marker after restart (rollback: %s)",
-  async (rollback) => {
+it.for([
+  { rollback: false, delay: 60_000 },
+  { rollback: true, delay: 60_000 },
+  { rollback: false, delay: 511_000 },
+  { rollback: true, delay: 511_000 },
+])(
+  "repairs a one-off that crashed before its marker (rollback: $rollback; delay: $delay)",
+  async ({ rollback, delay }) => {
     const requests = model(() => answer("Repaired one-off"));
     await switchOn();
 
@@ -5116,14 +5121,22 @@ it.for([false, true])(
       trigger: "schedule",
     });
 
+    const alarm = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+    expect(alarm).not.toBeNull();
+
     if (rollback) await switchOff();
     await abortAllDurableObjects();
-    vi.spyOn(Date, "now").mockReturnValue(fired + 60_000);
-    expect((await runByHand(automation.id)).body).toEqual({
-      error: "This automation is already running",
-    });
+    vi.spyOn(Date, "now").mockReturnValue(fired + delay);
 
-    await alarmAt(fired + 60_000);
+    if (delay === 60_000)
+      expect((await runByHand(automation.id)).body).toEqual({
+        error: "This automation is already running",
+      });
+    else
+      expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toBe(alarm);
+
+    await alarmAt(fired + delay);
 
     await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
 
@@ -5137,8 +5150,22 @@ it.for([false, true])(
     expect(rows).toEqual([
       expect.objectContaining({ key: `schedule:${due}`, trigger: "schedule", at: fired }),
     ]);
-    await alarmAt(fired + 120_000);
+    await alarmAt(fired + delay + 60_000);
     expect(requests).toHaveLength(1);
+
+    if (delay > 60_000) {
+      const next = fired + delay + 120_000;
+
+      const scan = await runInDurableObject(owner(), async (agent, state) => {
+        await state.storage.setAlarm(next);
+
+        return vi.spyOn(agent["harness"], "snapshot");
+      });
+
+      await alarmAt(next);
+      expect(scan.mock.calls.filter(([doc]) => doc === AutomationDoc)).toEqual([]);
+      scan.mockRestore();
+    }
 
     if (rollback) {
       const manual = await runByHand(automation.id);
