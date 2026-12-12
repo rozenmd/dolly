@@ -7,8 +7,9 @@ import { mockFetch } from "./titles";
 import { resetStorage } from "./storage";
 import { sessionObjectNameOf } from "./session-id";
 import { Agent } from "../src/agent";
-import type { PublicSessionId } from "../src/session-id";
+import { parsePublicId, type PublicSessionId } from "../src/session-id";
 import { GitHubDeliveries, GitHubThreads, githubThreadKey } from "../src/github-inbox";
+import { githubInboxName } from "../src/github-inbox-object";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 
@@ -26,6 +27,10 @@ import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
  * Real Durable Objects, real storage and the real RPCs throughout. Only GitHub and the model provider
  * are mocked (`mockFetch`), as in every other delivery test; a review's model request is held or
  * released from the fixture, which is what lets a test decide when a predecessor's delivery ends.
+ * The one exception is the long join (case 5): its sleeps are two days long, so that case drives the
+ * phase itself, through the real `githubPrompt` calls, with a clock it advances - and it is the only
+ * place a fake clock is used. Waiting on a sleeping task needs the object's alarm, which this runtime
+ * does not fire by itself: the cases that rely on a backstop run it (`runDurableObjectAlarm`).
  */
 
 const shaA = "a".repeat(40);
@@ -142,10 +147,14 @@ async function created(delivery: GitHubDelivery): Promise<PublicSessionId> {
   return answered.publicId;
 }
 
+/** The one webhook body these cases send: a pull request event GitHub signed. */
+type PullPayload = ReturnType<typeof pullPayload>;
+
 /** One webhook, signed and handed to `owner` exactly as the ingress hands it over. */
-async function hook(payload: unknown) {
+async function hook(payload: PullPayload) {
   const body = JSON.stringify(payload);
   const bytes = new TextEncoder().encode(body);
+
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -153,6 +162,7 @@ async function hook(payload: unknown) {
     false,
     ["sign"],
   );
+
   const signed = await crypto.subtle.sign("HMAC", key, bytes);
 
   return await owner().githubWebhook(
@@ -196,8 +206,12 @@ function taskStateIn(
 ) {
   if (id === undefined) return Promise.resolve(undefined);
 
+  // SAFETY: every entry `GitHubDeliveries` names is a task id its own commit returned, which is what
+  // the object's `tx.task` looks up; the string form is the same id as it travels in an RPC answer.
+  const task = id as TaskId<null>;
+
   return runInDurableObject(stub, (agent) =>
-    agent["harness"].getTask(id as TaskId<null>, BACKGROUND_CONTEXT),
+    agent["harness"].getTask(task, BACKGROUND_CONTEXT),
   ).then((record) => record?.state);
 }
 
@@ -226,10 +240,11 @@ function waitersOf(publicId: PublicSessionId) {
 
 /** The keys `owner`'s own storage holds, for the case that asserts nothing was registered. */
 function ownerKeys() {
-  return runInDurableObject(owner(), async (_, state) => [
-    ...(await state.storage.list()).keys(),
-  ]);
+  return runInDurableObject(owner(), async (_, state) => [...(await state.storage.list()).keys()]);
 }
+
+/** The pull request the fixture reports, and the head whose model request it parks. */
+type FixtureState = { head: string; hold: string | undefined };
 
 /** The reviews the mocked GitHub was sent, one per `POST .../reviews`. */
 type PostedReview = { number: number; commit: string };
@@ -245,7 +260,10 @@ function stream(text: string) {
   };
 
   const events = [
-    { type: "response.created", response: { id: "resp_review", status: "in_progress", output: [] } },
+    {
+      type: "response.created",
+      response: { id: "resp_review", status: "in_progress", output: [] },
+    },
     { type: "response.output_item.done", output_index: 0, item },
     {
       type: "response.completed",
@@ -275,7 +293,7 @@ function stream(text: string) {
 function fixture() {
   const posted: PostedReview[] = [];
   const prompts: string[] = [];
-  const state = { head: shaA, hold: shaA as string | undefined };
+  const state: FixtureState = { head: shaA, hold: shaA };
 
   mockFetch(async (url, init) => {
     const parsed = new URL(String(url));
@@ -523,8 +541,7 @@ it("wakes an owner-hosted waiter when the object-hosted predecessor ends normall
 
   await expect(hook(pullPayload("synchronize", shaB))).resolves.toMatchObject({ status: 202 });
 
-  const receipt = () =>
-    threadOf(second).then((thread) => thread?.events[deliveryKey(second)]);
+  const receipt = () => threadOf(second).then((thread) => thread?.events[deliveryKey(second)]);
 
   await expect.poll(receipt, { timeout: 60_000 }).not.toBeUndefined();
 
@@ -609,13 +626,16 @@ it("a predecessor whose end is lost wakes the waiter on its own backstop, once p
   // SAFETY: the private method is this prototype's, and the replacement calls it with the same
   // receiver and arguments the deliver phase passes.
   const original = Agent.prototype["notifyReviewEnded"];
-  const lost = vi
-    .spyOn(Agent.prototype, "notifyReviewEnded")
-    .mockImplementation(function (this: Agent, threadKey: string, delivery: string) {
-      if (threadKey === githubThreadKey(first)) return Promise.resolve();
 
-      return original.call(this, threadKey, delivery);
-    });
+  const lost = vi.spyOn(Agent.prototype, "notifyReviewEnded").mockImplementation(function (
+    this: Agent,
+    threadKey: string,
+    delivery: string,
+  ) {
+    if (threadKey === githubThreadKey(first)) return Promise.resolve();
+
+    return original.call(this, threadKey, delivery);
+  });
 
   expect(await session(previous).githubDeliver(first)).toEqual({ task: expect.any(String) });
 
@@ -680,7 +700,9 @@ it("a predecessor whose end is lost wakes the waiter on its own backstop, once p
   // what sweeps the end the lost notification never delivered.
   const live = vi
     .spyOn(Agent.prototype, "githubDeliveryLive")
-    .mockRejectedValueOnce(new TypeError('The RPC receiver does not implement "githubDeliveryLive".'));
+    .mockRejectedValueOnce(
+      new TypeError('The RPC receiver does not implement "githubDeliveryLive".'),
+    );
 
   await new Promise((resolve) => setTimeout(resolve, JOIN_BACKOFF_FIRST_MS + 500));
   await runDurableObjectAlarm(session(waiting));
@@ -821,3 +843,218 @@ it("a predecessor hosted in owner is not registered on: main's own wait runs the
   expect(waitFor).not.toHaveBeenCalled();
 }, 180_000);
 
+it("a long join logs github_review_join_slow once, across two slow wakes", async () => {
+  const { posted, prompts } = fixture();
+
+  const first = review(shaA);
+  const second = review(shaB);
+
+  await switchGitHub(true);
+
+  const previous = await created(first);
+  const waiting = await created(second);
+
+  expect(await session(previous).githubDeliver(first)).toEqual({ task: expect.any(String) });
+
+  await expect.poll(() => prompts.length, { timeout: 30_000 }).toBe(1);
+
+  // The waiter's own task, written by the object the way `githubDeliver` writes it, but not run by
+  // the object's scheduler: this case drives the phase itself, with a clock it advances, because the
+  // real one would ask 1,442 times over two days.
+  const taskId = await runInDurableObject(session(waiting), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("the waiting session is not adopted");
+
+      const created = await tx.createTask(agent["sessionGithubTask"], second, {
+        conversationId: adopted.conversation,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
+
+      const state = await tx.doc(GitHubDeliveries);
+
+      state.deliveries[deliveryKey(second)] = { task: created, at: Date.now() };
+
+      return created;
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const record = await runInDurableObject(session(waiting), (agent) =>
+    agent["harness"].getTask(taskId, BACKGROUND_CONTEXT),
+  );
+
+  if (record === undefined) throw new Error("the waiting delivery has no task record");
+
+  // The phase's own inputs, and a clock the harness advances: this is the one place a fake clock is
+  // needed, and only because the join's own sleeps are days long.
+  const task = {
+    input: second,
+    conversationId: record.conversationId,
+    state: { checkpoint: { phase: "deliver" as const } },
+  };
+
+  const sleeps: { until: number; attempts: number; slow: boolean }[] = [];
+  const warn = vi.spyOn(console, "warn");
+  const error = vi.spyOn(console, "error");
+  const info = vi.spyOn(console, "info");
+  const log = vi.spyOn(console, "log");
+
+  await runInDurableObject(session(waiting), async (agent) => {
+    // SAFETY: the phase reads `input`, `conversationId` and the checkpoint, and calls the four
+    // runtime members below. The rest-phase signature is cast away to call it directly.
+    const run = agent["sessionGithubTask"].definition.phases.deliver as (
+      ...args: unknown[]
+    ) => Promise<void>;
+
+    const runtime = {
+      commit: async (work: () => Promise<void> | void) => {
+        await work();
+      },
+      // The phase asks for its conversation before it joins; nothing here reaches its submit.
+      conversation: async () => ({
+        submit: async () => ({ wait: async () => ({ status: "unanswered" }) }),
+      }),
+      sleepUntil: async (until: number, next: { attempts?: number; slow?: boolean }) => {
+        sleeps.push({ until, attempts: next.attempts ?? 0, slow: next.slow === true });
+        // SAFETY: `next` is the checkpoint the phase just built from this one, in the same shape.
+        task.state.checkpoint = next as typeof task.state.checkpoint;
+        vi.setSystemTime(until);
+      },
+      now: () => Date.now(),
+    };
+
+    vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
+
+    // Bounded on purpose: the join never ends itself, so the loop ends where the assertions begin.
+    for (let attempt = 0; attempt < 1_442; attempt += 1)
+      await run(task, runtime, BACKGROUND_CONTEXT);
+
+    vi.useRealTimers();
+  });
+
+  // 1,440 fast asks (5 s doubling to a 60 s ceiling), then the slow ceiling: two slow wakes here.
+  expect(sleeps).toHaveLength(1_442);
+  expect(sleeps.at(-3)!.attempts).toBe(1_440);
+  expect(sleeps.at(-3)!.slow).toBe(false);
+  expect(sleeps.at(-2)).toMatchObject({ attempts: 1_441, slow: true });
+  expect(sleeps.at(-1)).toMatchObject({ attempts: 1_442, slow: true });
+  expect(sleeps.at(-1)!.until - sleeps.at(-2)!.until).toBe(300_000);
+  expect(posted).toEqual([]);
+
+  // One event for the join, however many slow wakes it passes through: the checkpoint records the
+  // slow phase, and the phase logs only on the transition into it.
+  const lines = [warn, error, info, log].flatMap((spy) =>
+    spy.mock.calls.flatMap((call) => {
+      const text = JSON.stringify(call);
+
+      return text.includes("github_review_join_slow") ? [text] : [];
+    }),
+  );
+
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("300000");
+}, 600_000);
+
+it("a predecessor admitted through its inbox wakes the review owner hosts, once", async () => {
+  const { posted, prompts, state } = fixture();
+
+  const first = review(shaA);
+  const second = review(shaB);
+
+  // Nothing is seeded in `owner`'s thread record: the predecessor arrives the way GitHub sends it,
+  // through the webhook, its inbox and the creation that runs from there.
+  await switchGitHub(true);
+
+  await expect(hook(pullPayload("opened", shaA))).resolves.toMatchObject({ status: 202 });
+
+  const inbox = () => env.GITHUB_INBOX.getByName(githubInboxName(githubThreadKey(first)));
+
+  // The inbox drain: the creation, the delivery, and the object's own run of it.
+  await expect
+    .poll(
+      async () => {
+        await runInDurableObject(inbox(), (inbox) => inbox.alarm()).catch(() => undefined);
+
+        return prompts.length;
+      },
+      { timeout: 60_000 },
+    )
+    .toBe(1);
+
+  const record = await threadOf(first);
+  const previous = record?.publicId === undefined ? undefined : parsePublicId(record.publicId);
+
+  if (previous === undefined) throw new Error("the predecessor has no session");
+
+  // The predecessor's object took the delivery: `owner` keeps no receipt for it (`events` stays
+  // empty), which is what the successor's join has to read past.
+  expect(record?.events).toEqual({});
+  expect(await deliveryTask(previous, first)).toBeDefined();
+
+  // The next head is admitted with the switch off: `owner` hosts its session, and its own record
+  // names the predecessor's thread.
+  await switchGitHub(false);
+  state.head = shaB;
+
+  await expect(hook(pullPayload("synchronize", shaB))).resolves.toMatchObject({ status: 202 });
+
+  await expect
+    .poll(async () => (await threadOf(second))?.events[deliveryKey(second)], { timeout: 60_000 })
+    .not.toBeUndefined();
+
+  const waiting = await threadOf(second);
+  const waitingTask = waiting?.events[deliveryKey(second)];
+
+  expect(waiting).toMatchObject({ previous: githubThreadKey(first) });
+  expect(waiting?.publicId).toBeUndefined();
+  expect(waitingTask).toBeDefined();
+
+  await expect
+    .poll(async () => (await taskStateIn(owner(), waitingTask))?.status, { timeout: 60_000 })
+    .toBe("sleeping");
+
+  const sleeping = await taskStateIn(owner(), waitingTask);
+
+  expect(sleeping && "until" in sleeping ? sleeping.until - Date.now() : 0).toBeGreaterThan(
+    JOIN_BACKSTOP_MS - 60_000,
+  );
+  expect(posted).toEqual([]);
+
+  // The predecessor ends: its object tells `owner`, and `owner` replaces the sleeping task of the
+  // review it hosts.
+  state.hold = undefined;
+
+  await expect
+    .poll(async () => await taskStateIn(owner(), waitingTask), { timeout: 20_000 })
+    .toMatchObject({ status: "terminal", outcome: { status: "aborted" } });
+
+  // The replacement runs the join again. `owner` holds no receipt for the predecessor's delivery, so
+  // it must not take that for "still coming": the review proceeds and posts once.
+  const newest = () =>
+    runInDurableObject(owner(), (agent) =>
+      agent["harness"]
+        .commit(
+          (tx) => tx.scanTasks({ kind: "app.github-delivery", order: "descending" }, 4),
+          BACKGROUND_CONTEXT,
+        )
+        .then((page) => page.items[0]?.state),
+    );
+
+  await expect
+    .poll(
+      async () => {
+        const state = await newest();
+
+        return state?.status === "sleeping" && "until" in state
+          ? state.until - Date.now() > JOIN_BACKSTOP_MS - 60_000
+          : false;
+      },
+      { timeout: 10_000 },
+    )
+    .toBe(false);
+
+  await expect.poll(() => posted.length, { timeout: 20_000 }).toBe(1);
+  expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
+}, 240_000);
