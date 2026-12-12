@@ -217,8 +217,12 @@ export class GitHubInbox extends DurableObject<Env> {
 
     if (stored !== undefined && stored !== threadKey) return { pending: true };
 
+    // A delivery this inbox never accepted is not waiting here: it was taken before the inbox
+    // existed (an older build's receipt), or it belongs to another thread. Only a delivery that was
+    // accepted and not yet taken is pending - `seen` is written in the same transaction as
+    // `pending`, so there is no window in which an accepted delivery looks unknown.
     if ((await this.ctx.storage.get(`${SEEN_PREFIX}${deliveryKey}`)) === undefined)
-      return { pending: true };
+      return { pending: false };
 
     return { pending: (await this.ctx.storage.get(`${TAKEN_PREFIX}${deliveryKey}`)) === undefined };
   }
@@ -301,22 +305,25 @@ export class GitHubInbox extends DurableObject<Env> {
 
   /** One drain run: true when every pending delivery was taken (nothing left to retry). */
   private async drain(): Promise<boolean> {
-    for (let taken = 0; taken < PENDING_PER_DRAIN; taken += 1) {
-      const page = await this.ctx.storage.list<unknown>({ prefix: PENDING_PREFIX, limit: 1 });
+    // One page, not one key per round: a record this build cannot read is skipped for the WHOLE run
+    // (the page is taken once), so it can never wedge the thread by being re-read in place of the
+    // deliveries behind it. It stays byte for byte for the build that can read it, logged once.
+    const page = await this.ctx.storage.list<unknown>({
+      prefix: PENDING_PREFIX,
+      limit: PENDING_PER_DRAIN,
+    });
 
-      if (page.size === 0) {
-        await this.ctx.storage.delete(DRAIN_KEY);
+    if (page.size === 0) {
+      await this.ctx.storage.delete(DRAIN_KEY);
 
-        return true;
-      }
+      return true;
+    }
 
-      // SAFETY: `list` answers a map of the keys it was asked for, so its one entry is a string key
-      // and the value stored under it, which is decoded on the next line.
-      const [pendingKey, value] = [...page.entries()][0] as [string, unknown];
+    const readable: [string, Pending][] = [];
+
+    for (const [pendingKey, value] of page.entries()) {
       const pending = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
 
-      // A record this build cannot read is left exactly as it is, logged once, and skipped: it may be
-      // a newer build's (a deploy's first minutes), and the deliveries after it still go.
       if (pending === undefined) {
         if (!this.unreadable.has(pendingKey)) {
           this.unreadable.add(pendingKey);
@@ -329,6 +336,10 @@ export class GitHubInbox extends DurableObject<Env> {
         continue;
       }
 
+      readable.push([pendingKey, pending]);
+    }
+
+    for (const [pendingKey, pending] of readable) {
       const answered = await this.deliver(pending);
 
       if (!answered) return false;

@@ -186,6 +186,7 @@ import {
   previousReviewOf,
   reviewThreadDeliveryKey,
   GITHUB_DELIVERY_KEYS_MAX,
+  GITHUB_DELIVERY_REPLY_MS,
   readGitHubHandoffAnswer,
   REMOTE_HANDOFF_ATTEMPTS,
   readGitHubPromptAnswer,
@@ -2856,6 +2857,17 @@ export class Agent extends DurableObject<Env> {
    * a session in its own object calls, so the two run the same code with the same records.
    */
   private readonly githubHandoffDeps: HandoffDeps = {
+    // The predecessor's own object keeps the wait, and `owner` writes nothing: it resolves the
+    // object from its own thread record and hands the waiter over.
+    waitForReview: async (previous, waiter) => {
+      const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+      const recorded = threads?.threads[previous]?.publicId;
+      const publicId = recorded === undefined ? undefined : parsePublicId(recorded);
+
+      if (publicId === undefined) return;
+
+      await this.env.AGENT.getByName(sessionObjectName(publicId)).githubWaitForReview(waiter);
+    },
     // Only the automation the review was admitted for, while it is enabled: a replacement
     // made meanwhile ran none of the admission (model, run history), so it doesn't take over.
     reviewer: (review) =>
@@ -2913,6 +2925,11 @@ export class Agent extends DurableObject<Env> {
    * never the record of a thread `owner` hosts.
    */
   private readonly sessionGithubTask = githubDelivery({
+    // A review that lives here wakes its successor in `owner` the moment its turn ends; the object's
+    // own sweep covers the one end a `finally` cannot see (an external abort).
+    ended: async (threadKey, deliveryKey) => {
+      await this.notifyReviewEnded(threadKey, deliveryKey).catch(() => undefined);
+    },
     name: "app.github-delivery-object",
     reply: (event, text) =>
       Effect.succeed("kind" in event ? reviewBody(text) : text).pipe(
@@ -6187,6 +6204,71 @@ export class Agent extends DurableObject<Env> {
     return enabled ? { inbox: true } : {};
   }
 
+  /** The `github-notified:<deliveryKey>` markers: one wake per delivery, whoever sends it. */
+  private static readonly GITHUB_NOTIFIED_PREFIX = "github-notified:";
+
+  /** One delivery's wake, marked before the call so the sweep and the `finally` send it once. */
+  private async notifyReviewEnded(threadKey: string, delivery: string): Promise<void> {
+    if (this.role !== "session") return;
+
+    const marker = `${Agent.GITHUB_NOTIFIED_PREFIX}${delivery}`;
+
+    if ((await this.ctx.storage.get(marker)) !== undefined) return;
+
+    await this.ctx.storage.put(marker, Date.now());
+    await this.env.AGENT.getByName("owner")
+      .githubReviewEnded(this.callerName(), threadKey)
+      .catch(() => undefined);
+  }
+
+  /**
+   * The ends a `finally` cannot see: a delivery task killed by an external abort, or one whose
+   * object restarted mid-run. The object already holds each delivery's task id
+   * (`app.github-deliveries`), so it looks for one that is terminal-or-aborted with no
+   * `github-notified:` marker and tells `owner` once. Cheap: one snapshot, one task read per
+   * unnotified delivery, and a marker only for a delivery that really ended.
+   */
+  private async sweepEndedReviews(): Promise<void> {
+    if (this.role !== "session") return;
+
+    const state = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    for (const [key, entry] of Object.entries(state?.deliveries ?? {})) {
+      const marker = `${Agent.GITHUB_NOTIFIED_PREFIX}${key}`;
+
+      if ((await this.ctx.storage.get(marker)) !== undefined) continue;
+
+      const task = await this.harness.commit(
+        async (tx) => (await tx.task(entry.task)) ?? undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      if (task === undefined) continue;
+
+      const status = task.state.status;
+
+      if (
+        status === "pending" ||
+        status === "running" ||
+        status === "waiting" ||
+        status === "sleeping" ||
+        status === "completing"
+      )
+        continue;
+
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(task.input),
+      );
+
+      if (input === undefined) continue;
+
+      await this.ctx.storage.put(marker, Date.now());
+      await this.env.AGENT.getByName("owner")
+        .githubReviewEnded(this.callerName(), githubThreadKey(input))
+        .catch(() => undefined);
+    }
+  }
+
   /** The reviews waiting on this session's review: `github-waiters`, thread keys only. */
   private static readonly GITHUB_WAITERS_KEY = "github-waiters";
 
@@ -6203,6 +6285,8 @@ export class Agent extends DurableObject<Env> {
    */
   async githubWaitForReview(waiter: string): Promise<{ waiting: true }> {
     const now = Date.now();
+
+    await this.sweepEndedReviews().catch(() => undefined);
 
     await this.ctx.storage.transaction(async (tx) => {
       const stored = await tx.get<{ threads: string[]; at: number }>(Agent.GITHUB_WAITERS_KEY);
@@ -6320,7 +6404,10 @@ export class Agent extends DurableObject<Env> {
 
   /** Replace one of `owner`'s own sleeping delivery tasks with one carrying the same input. */
   private async nudgeOwnTask(taskId: TaskId<null>) {
-    const record = await this.harness.commit(async (tx) => (await tx.task(taskId)) ?? undefined, BACKGROUND_CONTEXT);
+    const record = await this.harness.commit(
+      async (tx) => (await tx.task(taskId)) ?? undefined,
+      BACKGROUND_CONTEXT,
+    );
 
     if (record === undefined) return;
 
@@ -14988,19 +15075,28 @@ export class Agent extends DurableObject<Env> {
       });
 
       const at = Date.now();
-      // The newest keys only, oldest dropped: a redelivery GitHub still retries is days old, not
-      // hundreds of deliveries old (see GitHubDeliveries).
+      // A REPLY CACHE, not the dedupe: the inbox's `seen` decides whether a delivery runs at all.
+      // Everything younger than the reply window is kept, and at most `GITHUB_DELIVERY_KEYS_MAX`
+      // older entries beyond it (oldest dropped first), so a retried call always finds its task and
+      // the doc stays bounded.
 
-      const kept = Object.entries({ ...state.deliveries, [key]: { task: created, at } })
-        .sort(([, left], [, right]) => right.at - left.at)
+      const entries = Object.entries({ ...state.deliveries, [key]: { task: created, at } }).sort(
+        ([, left], [, right]) => right.at - left.at,
+      );
+
+      const fresh = entries.filter(([, entry]) => at - entry.at < GITHUB_DELIVERY_REPLY_MS);
+
+      const older = entries
+        .filter(([, entry]) => at - entry.at >= GITHUB_DELIVERY_REPLY_MS)
         .slice(0, GITHUB_DELIVERY_KEYS_MAX);
 
-      state.deliveries = Object.fromEntries(kept);
+      state.deliveries = Object.fromEntries([...fresh, ...older]);
 
       return created;
     }, BACKGROUND_CONTEXT);
 
     await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
+    await this.sweepEndedReviews().catch(() => undefined);
 
     return { task: String(task) };
   }
@@ -15090,8 +15186,17 @@ export class Agent extends DurableObject<Env> {
       inObject !== undefined &&
       (!inObject.delivered ||
         (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) !== false)
-    )
+    ) {
+      // Register on the predecessor's own object before answering "not yet": its turn end calls
+      // `owner.githubReviewEnded`, which wakes this review at once. The waiting task's own
+      // 15-minute sleep is only the backstop, for the one end a notification cannot cover (an
+      // external abort, or an object that restarted before its sweep ran).
+      await this.env.AGENT.getByName(sessionObjectName(inObject.publicId))
+        .githubWaitForReview(githubThreadKey(review))
+        .catch(() => undefined);
+
       return { notYet: true };
+    }
 
     return await Effect.runPromise(
       reviewDelivery(
@@ -15433,7 +15538,9 @@ export class Agent extends DurableObject<Env> {
         );
 
         const host = enabled
-          ? yield* attempt("github.host", () => this.githubObjectHost(githubThreadKey(delivery), enabled))
+          ? yield* attempt("github.host", () =>
+              this.githubObjectHost(githubThreadKey(delivery), enabled),
+            )
           : {};
 
         if (host.inbox === true || host.publicId !== undefined) {
