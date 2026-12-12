@@ -46,7 +46,7 @@ function add(suite, count, needed, mode = "full") {
     include.push({ suite, shard: `${shard}/${count}`, mode: full ? "full" : mode });
 }
 
-add("root", 2, backend || touches("test/"), backend ? "full" : "changed");
+add("root", 3, backend || touches("test/"), backend ? "full" : "changed");
 
 add("web", 1, backend || touches("web/src/"), "changed");
 
