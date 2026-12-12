@@ -2208,6 +2208,13 @@ const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
 const runOpenKey = (automationId: string, runKey: string) =>
   `${RUN_OPEN_PREFIX}${automationId}:${runKey}`;
 
+/** A run's open marker: a legacy value is the bare `publicId`; a fall-back adds its take-over. */
+type RunMarker = {
+  publicId: PublicSessionId;
+  takeover?: true;
+  ownedBy?: ConversationId;
+};
+
 /**
  * The most of a run's summary or error that is kept, matching what `AutomationRunTask` keeps for a
  * run hosted in `owner` (automations.ts's `SUMMARY_CHARS`): a run's own object states the end of its
@@ -18358,7 +18365,10 @@ export class Agent extends DurableObject<Env> {
       enabled: async () =>
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
       start: (request) => this.startAutomationRun(request),
-      marker: (automationId, runKey) => this.runMarker(automationId, runKey),
+      marker: (automationId, runKey) =>
+        this.runMarker(automationId, runKey).then((marker) =>
+          marker === undefined || marker === "unreadable" ? undefined : marker.publicId,
+        ),
       abandon: (automationId, runKey) => this.releaseRun(automationId, runKey),
       live: (publicId) => this.objectRunLive(publicId),
     };
@@ -18376,14 +18386,17 @@ export class Agent extends DurableObject<Env> {
     automationId: string,
     runKey: string,
   ): Promise<"released" | "kept" | "unknown" | "open"> {
-    const publicId = await this.runMarker(automationId, runKey);
+    const marker = await this.runMarker(automationId, runKey);
 
-    if (publicId === undefined) {
+    if (marker === "unreadable") return "open";
+
+    if (marker === undefined) {
       await this.abandonRunMarker(automationId, runKey);
 
       return "released";
     }
 
+    const publicId = marker.publicId;
     const state = await this.automationState(automationId);
     const row = state?.runs.find((entry) => entry.key === runKey);
     const requestId = `automation:${automationId}:${runKey}`;
@@ -18408,11 +18421,50 @@ export class Agent extends DurableObject<Env> {
       return "kept";
     }
 
+    // A take-over marker reads by the row that exists, never by the flag alone. A hosted row was
+    // handled above; a bare row is left open before the bound and may begin its stored copy at the
+    // bound; a gone row never begins without `ownedBy`, and with `ownedBy` never begins when that
+    // conversation still exists.
+    if (row === undefined && marker.takeover === true) {
+      if (marker.ownedBy === undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "released";
+      }
+
+      const exists = await this.hostedConversationExists(marker.ownedBy);
+
+      if (exists === true) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "kept";
+      }
+
+      if (exists === undefined) return "open";
+    }
+
+    if (row !== undefined && row.publicId === undefined && marker.takeover === true) {
+      if (marker.ownedBy !== undefined) {
+        await this.abandonRunMarker(automationId, runKey);
+
+        return "kept";
+      }
+
+      const age = await this.runOriginAge(publicId);
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+    }
+
     // A row that is not running cannot be begun: this path never begins a stored copy for a run
     // nothing can list, and never releases one. A row that does not yet name this session is the
     // normal repair's to record first: the mutating begun check must not submit a body before the
-    // row names the session it would settle.
-    if (row?.status !== "running" || row.publicId !== publicId) return "open";
+    // row names the session it would settle. The one exception is the aged bare take-over, which is
+    // not hosted and begins its stored copy.
+    if (
+      row?.status !== "running" ||
+      (row.publicId !== publicId && !(row.publicId === undefined && marker.takeover === true))
+    )
+      return "open";
 
     const answer = await this.runCreationAnswer(publicId, requestId);
 
@@ -18489,14 +18541,163 @@ export class Agent extends DurableObject<Env> {
    * the session its creation was making. One delete of a key that is usually already gone.
    */
   private async abandonRunMarker(automationId: string, runKey: string) {
+    const marker = await this.runMarker(automationId, runKey);
+
+    // An unreadable value is never deleted; an absent one is already gone.
+    if (marker === "unreadable" || marker === undefined) return;
+
     await this.ctx.storage.delete(runOpenKey(automationId, runKey));
   }
 
   /** The public id a run's open marker names, or undefined when its creation minted none yet. */
-  private async runMarker(automationId: string, runKey: string) {
-    const marker = await this.ctx.storage.get<string>(runOpenKey(automationId, runKey));
+  /**
+   * The value of a run's open marker, decoded once for every reader: a legacy string is a run with no
+   * take-over, an object carries the take-over flag and the hosted conversation. An unreadable value
+   * is logged once and left exactly as it is; it is never begun and never deleted.
+   */
+  private decodeRunMarker(value: unknown): RunMarker | "unreadable" | undefined {
+    if (value === undefined) return undefined;
 
-    return marker === undefined ? undefined : parsePublicId(marker);
+    if (typeof value === "string") {
+      const publicId = parsePublicId(value);
+
+      return publicId === undefined ? "unreadable" : { publicId };
+    }
+
+    if (typeof value !== "object" || value === null) return "unreadable";
+
+    const candidate = value as { publicId?: unknown; takeover?: unknown; ownedBy?: unknown };
+    const publicId =
+      typeof candidate.publicId === "string" ? parsePublicId(candidate.publicId) : undefined;
+
+    if (publicId === undefined) return "unreadable";
+
+    if (candidate.takeover !== undefined && candidate.takeover !== true) return "unreadable";
+
+    const ownedBy = candidate.ownedBy;
+
+    if (
+      ownedBy !== undefined &&
+      (typeof ownedBy !== "number" || !Number.isSafeInteger(ownedBy) || ownedBy < 0)
+    )
+      return "unreadable";
+
+    return {
+      publicId,
+      ...(candidate.takeover === true && { takeover: true as const }),
+      ...(ownedBy !== undefined && { ownedBy: ownedBy as ConversationId }),
+    };
+  }
+
+  private async runMarker(
+    automationId: string,
+    runKey: string,
+  ): Promise<RunMarker | "unreadable" | undefined> {
+    const key = runOpenKey(automationId, runKey);
+    const marker = this.decodeRunMarker(await this.ctx.storage.get<unknown>(key));
+
+    if (marker === "unreadable") this.warnUnreadableMarker(automationId, runKey);
+
+    return marker;
+  }
+
+  private warnUnreadableMarker(automationId: string, runKey: string) {
+    const key = runOpenKey(automationId, runKey);
+
+    if (this.unreadableWebClaims.has(key)) return;
+
+    this.unreadableWebClaims.add(key);
+    console.warn("automation_run_marker_unreadable", {
+      event: "automation_run_marker_unreadable",
+      automationId,
+      runKey,
+    });
+  }
+
+  private async runOriginAge(publicId: PublicSessionId): Promise<number | undefined> {
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+
+    return origin === undefined ? undefined : Date.now() - origin.at;
+  }
+
+  /** (a) Mark a bare run's marker as taken over before the hosted commit. */
+  private async markRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
+    return await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<unknown>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.ownedBy !== undefined
+      )
+        return false;
+
+      await tx.put(key, { publicId, takeover: true } satisfies RunMarker);
+
+      return true;
+    });
+  }
+
+  /** (b2) Add the hosted conversation to a marker that is already taken over. */
+  private async addRunOwner(
+    automationId: string,
+    runKey: string,
+    publicId: PublicSessionId,
+    ownedBy: ConversationId,
+  ) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<unknown>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.takeover !== true
+      )
+        return;
+
+      await tx.put(key, { publicId, takeover: true, ownedBy } satisfies RunMarker);
+    });
+  }
+
+  /** The take-over lost to a record: make the marker bare again for the recorded recovery. */
+  private async clearRunTakeover(automationId: string, runKey: string, publicId: PublicSessionId) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const key = runOpenKey(automationId, runKey);
+      const seen = this.decodeRunMarker(await tx.get<unknown>(key));
+
+      if (
+        seen === undefined ||
+        seen === "unreadable" ||
+        seen.publicId !== publicId ||
+        seen.takeover !== true ||
+        seen.ownedBy !== undefined
+      )
+        return;
+
+      await tx.put(key, { publicId } satisfies RunMarker);
+    });
+  }
+
+  /** Delete a readable marker; an unreadable value is never deleted. */
+  private async deleteRunMarker(automationId: string, runKey: string) {
+    const marker = await this.runMarker(automationId, runKey);
+
+    if (marker === "unreadable" || marker === undefined) return;
+
+    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+  }
+
+  /** Whether a hosted run's conversation still exists in `owner`'s storage. */
+  private async hostedConversationExists(id: ConversationId): Promise<boolean | undefined> {
+    try {
+      return (await this.harness.conversation(id, BACKGROUND_CONTEXT)) !== undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -18591,6 +18792,35 @@ export class Agent extends DurableObject<Env> {
     if (run.conversationId !== undefined || run.taskId !== undefined)
       return { error: "This run is hosted here" };
 
+    const marker = await this.runMarker(automationId, runKey);
+
+    // An unreadable value is never begun and never deleted: the sender is not answered as a run,
+    // and the repair leaves the marker exactly as it is.
+    if (marker === "unreadable")
+      return run.trigger === "webhook"
+        ? { pending: true }
+        : { error: "This run's marker cannot be read" };
+
+    // A take-over marker on a bare claim means the fall-back's hosted commit did not land. It is
+    // never begun before the release bound: the sender is told to retry (and gets the same answer),
+    // and the repair leaves the marker open until 150 s. At the bound it is not hosted, so the stored
+    // copy is begun exactly as today. An `ownedBy` marker on a bare row is inconsistent and never
+    // begins.
+    if (run.publicId === undefined && marker?.takeover === true) {
+      if (marker.ownedBy !== undefined)
+        return run.trigger === "webhook" ? { pending: true } : { error: "This run was taken over" };
+
+      const origin = await this.ctx.storage.get<SessionOriginRecord>(
+        sessionOriginKey(marker.publicId),
+      );
+      const age = origin === undefined ? undefined : Date.now() - origin.at;
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS)
+        return run.trigger === "webhook"
+          ? { pending: true }
+          : { error: "This run is still being taken over" };
+    }
+
     // Armed before the put: after it the session exists, and a crash before anything else runs no
     // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
     // is the one that finishes it (they share the `create-open:` prefix on purpose).
@@ -18609,11 +18839,12 @@ export class Agent extends DurableObject<Env> {
       run.publicId !== undefined
         ? parsePublicId(run.publicId)
         : await this.ctx.storage.transaction(async (tx) => {
-            const seen = await tx.get<string>(markerKey);
+            const seen = this.decodeRunMarker(await tx.get<unknown>(markerKey));
 
-            // A marker this build did not write is answered, not replaced: the id it names is the
-            // run's, whatever shape check it fails.
-            if (seen !== undefined) return parsePublicId(seen);
+            // Every shape reader goes through the decoder. An unreadable marker is never replaced,
+            // begun or deleted; the caller already refused it before this transaction.
+            if (seen === "unreadable") return undefined;
+            if (seen !== undefined) return seen.publicId;
 
             const id = mintObjectSessionId();
 
@@ -18700,7 +18931,7 @@ export class Agent extends DurableObject<Env> {
 
       if ("begun" in answer) {
         await this.publishRemote(publicId);
-        await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+        await this.abandonRunMarker(automationId, runKey);
 
         return { publicId };
       }
@@ -18729,103 +18960,169 @@ export class Agent extends DurableObject<Env> {
     > => {
       if (plan.repair === true || plan.payload === undefined) return undefined;
 
-      const hosted = await this.harness.commit(async (tx) => {
-        const index = await tx.doc(AutomationIndex);
+      const before = await this.runMarker(automationId, runKey);
 
-        if (!Object.hasOwn(index.automations, automationId)) return undefined;
-        const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-        const row = state?.runs.find((entry) => entry.key === runKey);
+      // An unreadable value is never touched, hosted or begun. A marker already owned by a hosted
+      // conversation, or naming another run, is not this bare claim's to take over.
+      if (
+        before === "unreadable" ||
+        (before !== undefined && (before.ownedBy !== undefined || before.publicId !== publicId))
+      )
+        return undefined;
 
-        if (
-          !state ||
-          !row ||
-          row.status !== "running" ||
-          row.publicId !== undefined ||
-          row.conversationId !== undefined ||
-          row.taskId !== undefined
-        )
+      // (a) The marker is taken over BEFORE the hosted commit: a crash from here leaves a bare row
+      // and a flagged marker, never a hosted row whose marker was never written. If the marker is
+      // already gone, the hosted commit may still be safe (there is nothing left to begin) and no
+      // take-over write is made.
+      try {
+        if (before !== undefined && !(await this.markRunTakeover(automationId, runKey, publicId)))
           return undefined;
+      } catch {
+        return undefined;
+      }
 
-        const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        await configure(tx, conversation.id, agent);
+      // (b) The hosted row, task, conversation and request are one `owner` commit; the row's ids
+      // and the request's `conversationId` are what later readers use as the hosted evidence.
+      let hosted: { conversationId: ConversationId } | undefined;
 
-        if (automation.readOnly)
-          (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+      try {
+        hosted = await this.harness.commit(async (tx) => {
+          const index = await tx.doc(AutomationIndex);
 
-        if (automation.workspace)
-          (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
-            automation.workspace,
-            String(conversation.id),
-            { readOnly: automation.readOnly },
+          if (!Object.hasOwn(index.automations, automationId)) return undefined;
+          const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+          const row = state?.runs.find((entry) => entry.key === runKey);
+
+          if (
+            !state ||
+            !row ||
+            row.status !== "running" ||
+            row.publicId !== undefined ||
+            row.conversationId !== undefined ||
+            row.taskId !== undefined
+          )
+            return undefined;
+
+          const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          await configure(tx, conversation.id, agent);
+
+          if (automation.readOnly)
+            (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+
+          if (automation.workspace)
+            (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+              automation.workspace,
+              String(conversation.id),
+              { readOnly: automation.readOnly },
+            );
+
+          (await tx.doc(AutomationRunDoc, conversation.id)).run = {
+            automationId,
+            name: automation.name,
+            trigger,
+            mcpServers: [...automation.mcpServers],
+          };
+
+          const taskId = await tx.createTask(
+            AutomationRunTask,
+            {
+              automationId,
+              key: runKey,
+              content: runPrompt(automation, trigger, row.at, plan.payload),
+            },
+            {
+              conversationId: conversation.id,
+              ownership: { kind: "conversation" },
+              background: true,
+            },
           );
 
-        (await tx.doc(AutomationRunDoc, conversation.id)).run = {
-          automationId,
-          name: automation.name,
-          trigger,
-          mcpServers: [...automation.mcpServers],
-        };
+          row.conversationId = conversation.id;
+          row.taskId = taskId;
 
-        const taskId = await tx.createTask(
-          AutomationRunTask,
-          {
-            automationId,
-            key: runKey,
-            content: runPrompt(automation, trigger, row.at, plan.payload),
-          },
-          {
-            conversationId: conversation.id,
-            ownership: { kind: "conversation" },
-            background: true,
-          },
-        );
+          const request = Object.hasOwn(state.requests, runKey)
+            ? state.requests[runKey]
+            : undefined;
 
-        row.conversationId = conversation.id;
-        row.taskId = taskId;
+          if (request !== undefined) {
+            delete request.publicId;
+            request.conversationId = conversation.id;
+          } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
 
-        const request = Object.hasOwn(state.requests, runKey) ? state.requests[runKey] : undefined;
-
-        if (request !== undefined) {
-          delete request.publicId;
-          request.conversationId = conversation.id;
-        } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
-
-        return { conversationId: conversation.id };
-      }, BACKGROUND_CONTEXT);
+          return { conversationId: conversation.id };
+        }, BACKGROUND_CONTEXT);
+      } catch {
+        // The commit may have landed before its answer was lost; the row read below decides.
+        hosted = undefined;
+      }
 
       if (hosted === undefined) {
-        // Lost the bare-row race. A conversation is another fall-back's hosted run and is safe to
-        // answer. A recorded public id is answered only when the object confirms `begun` — a stored
-        // copy it could admit, or a committed submission. A row with an id but neither is not a run:
-        // answering it would acknowledge a body that does not exist.
+        // Lost the bare-row race. A hosted row is another fall-back's, and is safe to answer. A
+        // recorded public id is answered only when the object confirms `begun`; a row with an id
+        // but neither is not a run. A bare row keeps the take-over marker for the repair's age
+        // bound; a gone row deletes it and never begins the copy.
         const after = (await this.automationState(automationId))?.runs.find(
           (entry) => entry.key === runKey,
         );
 
-        if (after?.conversationId !== undefined) return { conversationId: after.conversationId };
+        if (after?.conversationId !== undefined) {
+          await this.abandonRunMarker(automationId, runKey);
+          this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
+
+          return { conversationId: after.conversationId };
+        }
 
         if (after?.publicId !== undefined) {
           const afterId = parsePublicId(after.publicId);
 
           if (afterId !== undefined) {
+            await this.clearRunTakeover(automationId, runKey, afterId);
+
             const answer = await this.runCreationAnswer(afterId, requestId);
 
             if ("begun" in answer) {
               await this.publishRemote(afterId);
-              await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+              await this.abandonRunMarker(automationId, runKey);
 
               return { publicId: after.publicId };
             }
           }
+
+          return undefined;
         }
+
+        if (after === undefined) await this.abandonRunMarker(automationId, runKey);
 
         return undefined;
       }
 
-      // The hosted task owns the body now. The marker goes before any object call and never waits
-      // on it; the copy is dropped best-effort in the background and never awaited.
-      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      // (b2) The conversation exists in `owner`'s storage; the marker records that fact for the
+      // row-gone reader. A failed write is harmless: the row's ids remain the primary evidence, and
+      // its repair deletes the marker.
+      if (before !== undefined) {
+        try {
+          await this.addRunOwner(automationId, runKey, publicId, hosted.conversationId);
+        } catch {
+          console.warn("automation_run_marker_owner_failed", {
+            event: "automation_run_marker_owner_failed",
+            automationId,
+            runKey,
+          });
+        }
+      }
 
+      // (c) The marker goes before any object call; an unreadable marker is never deleted.
+      try {
+        await this.abandonRunMarker(automationId, runKey);
+      } catch {
+        console.warn("automation_run_marker_delete_failed", {
+          event: "automation_run_marker_delete_failed",
+          automationId,
+          runKey,
+        });
+      }
+
+      // (d) Answer 202, then (e) drop the copy without ever awaiting the object.
       this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
 
       return hosted;
@@ -19025,7 +19322,7 @@ export class Agent extends DurableObject<Env> {
       );
 
       if (row?.conversationId !== undefined) {
-        await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+        await this.abandonRunMarker(automationId, runKey);
 
         if (stored) this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
 
@@ -19035,7 +19332,7 @@ export class Agent extends DurableObject<Env> {
       // The row is gone or already settled: nothing will list this session, so nothing may begin or
       // publish it. A stored copy is never silently dropped: it stays with its marker, which the
       // repair leaves; an older object's marker goes as before.
-      if (!stored) await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      if (!stored) await this.abandonRunMarker(automationId, runKey);
 
       return { error: "The automation no longer records this run" };
     }
@@ -19053,7 +19350,7 @@ export class Agent extends DurableObject<Env> {
         return { error: "A webhook run's creation cannot be finished without its body" };
 
       await this.publishRemote(publicId);
-      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+      await this.abandonRunMarker(automationId, runKey);
 
       return { publicId };
     }
@@ -19066,7 +19363,7 @@ export class Agent extends DurableObject<Env> {
 
         if (!("error" in begun)) {
           await this.publishRemote(publicId);
-          await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+          await this.abandonRunMarker(automationId, runKey);
 
           return { publicId };
         }
@@ -19123,7 +19420,7 @@ export class Agent extends DurableObject<Env> {
     // repair pass, which publishes again rather than starting a second session.
     await this.publishRemote(publicId);
 
-    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+    await this.abandonRunMarker(automationId, runKey);
 
     return { publicId };
   }
@@ -19174,13 +19471,94 @@ export class Agent extends DurableObject<Env> {
 
     const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
 
-    for (const [marker, publicId] of open) {
+    for (const [marker, value] of open) {
       const run = openedRun(marker);
 
       // Not a key this build writes: left exactly as it is, and counted for nobody.
       if (run === undefined) continue;
 
+      const decoded = this.decodeRunMarker(value);
+
+      // An unreadable value is logged once, left exactly as it is, never begun and never deleted.
+      // It is not counted open: the alarm must not spin on a value no pass can settle.
+      if (decoded === "unreadable") {
+        this.warnUnreadableMarker(run.automationId, run.runKey);
+
+        continue;
+      }
+
+      if (decoded === undefined) continue;
+
       try {
+        const read = await this.automationStateForRepair(run.automationId);
+
+        // A failed read is not a deleted automation: leave the marker for a later pass.
+        if (read.fault) {
+          this.runCycleOpen += 1;
+
+          continue;
+        }
+
+        const row = read.state?.runs.find((entry) => entry.key === run.runKey);
+
+        // A hosted row owns the body: the hosted task runs it once. The marker goes before any
+        // object call, and the copy is discarded without being awaited.
+        if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+          await this.abandonRunMarker(run.automationId, run.runKey);
+
+          this.ctx.waitUntil(
+            this.env.AGENT.getByName(sessionObjectName(decoded.publicId))
+              .discardStoredBegin(`automation:${run.automationId}:${run.runKey}`)
+              .catch(() => {}),
+          );
+
+          continue;
+        }
+
+        // A take-over on a bare claim is not hosted: before the release bound it is left open (no
+        // begin), and at the bound the stored copy is begun as today. An `ownedBy` on a bare row is
+        // inconsistent and never begins.
+        if (row !== undefined && row.publicId === undefined && decoded.takeover === true) {
+          if (decoded.ownedBy !== undefined) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            continue;
+          }
+
+          const age = await this.runOriginAge(decoded.publicId);
+
+          if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) {
+            this.runCycleOpen += 1;
+
+            continue;
+          }
+        }
+
+        // A row that is gone is the release branch's to decide: `ownedBy` proves a hosted
+        // conversation exists (never begin), its absence falls through to the stored copy, and a
+        // flag without `ownedBy` never begins.
+        if (row === undefined && decoded.takeover === true) {
+          if (decoded.ownedBy === undefined) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            continue;
+          }
+
+          const exists = await this.hostedConversationExists(decoded.ownedBy);
+
+          if (exists === true) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            continue;
+          }
+
+          if (exists === undefined) {
+            this.runCycleOpen += 1;
+
+            continue;
+          }
+        }
+
         const answered = await this.startAutomationRun({
           automationId: run.automationId,
           runKey: run.runKey,
@@ -19195,7 +19573,7 @@ export class Agent extends DurableObject<Env> {
 
         if (
           "error" in answered &&
-          (await this.abandonAutomationRun(run, publicId, answered.error)) === "open"
+          (await this.abandonAutomationRun(run, decoded, answered.error)) === "open"
         )
           this.runCycleOpen += 1;
       } catch (error) {
@@ -19281,13 +19659,11 @@ export class Agent extends DurableObject<Env> {
 
   private async abandonAutomationRun(
     run: { automationId: string; runKey: string },
-    publicId: string,
+    marker: RunMarker,
     error: string,
   ): Promise<"settled" | "open" | "left"> {
-    const answered = parsePublicId(publicId);
-
-    if (answered === undefined) return "left";
-
+    const answered = marker.publicId;
+    const publicId = answered;
     const requestId = `automation:${run.automationId}:${run.runKey}`;
     const read = await this.automationStateForRepair(run.automationId);
 
@@ -19304,7 +19680,7 @@ export class Agent extends DurableObject<Env> {
     // best-effort in the background; if the object never answers, the copy stays and is never begun.
     // The `home:`/`session-origin:` stay, and the never-published object session is not listed.
     if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
-      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+      await this.abandonRunMarker(run.automationId, run.runKey);
 
       this.ctx.waitUntil(
         this.env.AGENT.getByName(sessionObjectName(answered))
@@ -19322,6 +19698,27 @@ export class Agent extends DurableObject<Env> {
     // creating path can still store its copy (its hand-off deadline is the window), and releasing the
     // marker first would orphan it.
     if (row === undefined) {
+      // A take-over marker whose row is gone: `ownedBy` naming a conversation that still exists is
+      // proof the hosted task exists, so the copy is never begun. Its absence falls through to the
+      // stored copy; the flag without `ownedBy` never begins (the hosted commit never ran).
+      if (marker.takeover === true) {
+        if (marker.ownedBy !== undefined) {
+          const exists = await this.hostedConversationExists(marker.ownedBy);
+
+          if (exists === true) {
+            await this.abandonRunMarker(run.automationId, run.runKey);
+
+            return "settled";
+          }
+
+          if (exists === undefined) return "open";
+        } else {
+          await this.abandonRunMarker(run.automationId, run.runKey);
+
+          return "settled";
+        }
+      }
+
       const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
 
       // No origin: this build's mint writes it with the marker in one transaction, so a marker without
@@ -19348,7 +19745,7 @@ export class Agent extends DurableObject<Env> {
 
       if ("begun" in answer) {
         await this.publishRemote(answered);
-        await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+        await this.abandonRunMarker(run.automationId, run.runKey);
 
         return "settled";
       }
@@ -19356,7 +19753,7 @@ export class Agent extends DurableObject<Env> {
       // The object explicitly says there is nothing stored and nothing submitted, and there is no
       // row left to run it: release the marker rather than leave one list entry and one call per
       // pass for ever. An unknown above still leaves it.
-      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+      await this.abandonRunMarker(run.automationId, run.runKey);
 
       return "settled";
     }
@@ -19369,7 +19766,7 @@ export class Agent extends DurableObject<Env> {
 
       if (!("unknown" in begun) && begun.begun) {
         await this.publishRemote(answered);
-        await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+        await this.abandonRunMarker(run.automationId, run.runKey);
 
         return "settled";
       }
@@ -19377,10 +19774,27 @@ export class Agent extends DurableObject<Env> {
       return "left";
     }
 
+    // A take-over on a bare claim is not hosted. Before the release bound it stays open with no
+    // begin; at the bound the stored copy is begun as today. An `ownedBy` on a bare row is
+    // inconsistent and never begins.
+    if (marker.takeover === true && row.publicId === undefined) {
+      if (marker.ownedBy !== undefined) {
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
+
+      const age = await this.runOriginAge(answered);
+
+      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+    }
+
     // A running row that does not yet name this session is the normal repair's to record first: the
     // mutating begun check must not submit a body before the row names the session it would settle.
-    // Counted open, so the next pass runs the record-first path.
-    if (row.publicId !== publicId) return "open";
+    // Counted open, so the next pass runs the record-first path. The one exception is the aged bare
+    // take-over above, which is not hosted and begins its stored copy.
+    if (row.publicId !== publicId && !(marker.takeover === true && row.publicId === undefined))
+      return "open";
 
     const answer = await this.runCreationAnswer(answered, requestId);
 
@@ -19389,7 +19803,7 @@ export class Agent extends DurableObject<Env> {
 
     if ("begun" in answer) {
       await this.publishRemote(answered);
-      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+      await this.abandonRunMarker(run.automationId, run.runKey);
 
       return "settled";
     }
@@ -19414,7 +19828,7 @@ export class Agent extends DurableObject<Env> {
         );
     }
 
-    await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+    await this.abandonRunMarker(run.automationId, run.runKey);
 
     return "settled";
   }
