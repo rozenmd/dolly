@@ -107,29 +107,29 @@ export type KeyListCache<T, C> = {
  * cached list counts as current and how often a refresh may ask again, so whatever a request
  * presents — a forged key id included — an isolate asks the object at most once a window.
  *
- * A list older than the window is re-read before it answers, which is what bounds how long an
- * identity the list no longer vouches for keeps working: one window plus one call. A failed
- * re-read is not cached as an answer — the previous list keeps answering, so an outage does not
- * sign anyone out — and it still counts as the window's attempt, so a failing object is asked once
- * per window rather than once per request. Concurrent readers share the one in-flight read.
+ * A list older than the window is re-read before it answers. A failed read still counts as
+ * the window's attempt; it may fall back to a previous list only while that list is younger than
+ * `maxStaleAgeMs`, measured from the start of its successful read. Concurrent readers share the
+ * one in-flight read. `undefined` means there is no list fresh enough to trust.
  */
 export function keyListCache<T, C>(
   load: (context: C, now: number) => Promise<T | undefined>,
   maxAgeMs: number,
+  maxStaleAgeMs: number,
 ): KeyListCache<T, C> {
   let cached: T | undefined;
   let readAt = 0;
   let attemptedAt = Number.NEGATIVE_INFINITY;
-  let loading: Promise<T | undefined> | undefined;
+  let loading: Promise<void> | undefined;
+  const usable = (now: number) => (now - readAt < maxStaleAgeMs ? cached : undefined);
 
   return {
     async read(context, now, refresh = false) {
       if (cached !== undefined && !refresh && now - readAt < maxAgeMs) return cached;
 
       if (loading === undefined) {
-        // Too soon after the last attempt — successful or not — answer from the cache, which may
-        // be older than the window or nothing at all. Never ask the object twice in one window.
-        if (now - attemptedAt < maxAgeMs) return cached;
+        // Never ask the object twice in one window, even if the last refresh failed.
+        if (now - attemptedAt < maxAgeMs) return usable(now);
 
         attemptedAt = now;
         loading = load(context, now)
@@ -138,17 +138,16 @@ export function keyListCache<T, C>(
               cached = loaded;
               readAt = now;
             }
-
-            return loaded;
           })
           .finally(() => {
             loading = undefined;
           });
       }
 
-      const loaded = await loading;
+      await loading;
 
-      return loaded ?? cached;
+      // A refresh may have been slow. Never serve an expired fallback after waiting for it.
+      return usable(Math.max(now, Date.now()));
     },
     reset() {
       cached = undefined;

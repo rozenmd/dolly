@@ -1,5 +1,12 @@
 import { env } from "cloudflare:workers";
-import { SELF, abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
+import {
+  SELF,
+  abortAllDurableObjects,
+  evictDurableObject,
+  reset,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import {
@@ -9,6 +16,7 @@ import {
   SOCKET_SIGNED_OUT_REASON,
 } from "../src/auth-contract";
 import { Agent } from "../src/agent";
+import { socketCloseForTests } from "../src/auth";
 import { DIRECTORY, Projects } from "../src/projects";
 import { SID_RECHECK_MS, socketHostForTests, type SocketAttachment } from "../src/socket-sign-in";
 import { sessionObjectNameOf } from "./session-id";
@@ -302,6 +310,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   socketHostForTests();
+  socketCloseForTests();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   await abortAllDurableObjects();
 });
@@ -943,7 +953,7 @@ it("closes a socket whose host failed once, on auth's own retry", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(dueNow(owed?.nextAt));
 
-    expect(await env.AUTH.getByName("auth").retrySocketCloses(Date.now())).toEqual({ ok: true });
+    expect(await runDurableObjectAlarm(env.AUTH.getByName("auth"))).toBe(true);
     vi.useRealTimers();
 
     await expect
@@ -1034,4 +1044,142 @@ it("keeps the test seam inert without the test binding", async () => {
     socketHostForTests();
     live.socket.close();
   }
+});
+
+it("refuses an untagged host upgrade with the seed marker where sign-in is in force", async () => {
+  const host = env.AGENT.getByName("owner");
+
+  await runInDurableObject(host, (agent) => {
+    Object.defineProperty(agent, "env", {
+      value: { ...agent["env"], DEV_SIGNED_IN: "false", DOLLY_TEST: "0" },
+      configurable: true,
+    });
+  });
+
+  const response = await host.fetch(
+    new Request("https://agent/sessions", {
+      headers: { Upgrade: "websocket", "X-Dolly-Dev-Seed": "1" },
+    }),
+  );
+
+  expect(response.status).toBe(503);
+  expect(await runInDurableObject(host, (_, state) => state.getWebSockets("sessions").length)).toBe(
+    0,
+  );
+});
+
+function authAlarmAt() {
+  return runInDurableObject(env.AUTH.getByName("auth"), (_, state) => state.storage.getAlarm());
+}
+
+it.each([false, true])(
+  "retries staggered closes after eviction (first retry fails: %s)",
+  async (failFirstRetry) => {
+    const auth = env.AUTH.getByName("auth");
+    const start = Date.now();
+    const calls: string[] = [];
+    const firstAt = start + 30_000;
+    const secondAt = start + 35_000;
+
+    socketCloseForTests(async (_, sid) => {
+      calls.push(sid);
+
+      if (Date.now() < firstAt || (failFirstRetry && sid === mine.sid && Date.now() === firstAt))
+        throw new Error("host unavailable");
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({ state: "ok" });
+    expect(await auth.revokeSid(Date.now(), mine.sid)).toEqual({ state: "ok" });
+    expect((await registered(mine.sid))?.nextAt).toBe(firstAt);
+    expect(await authAlarmAt()).toBe(firstAt);
+
+    vi.setSystemTime(start + 5_000);
+    expect(await auth.socketHost(Date.now(), other.sid, "agent:owner")).toEqual({ state: "ok" });
+    expect(await auth.revokeSid(Date.now(), other.sid)).toEqual({ state: "ok" });
+    expect((await registered(other.sid))?.nextAt).toBe(secondAt);
+    expect(await authAlarmAt()).toBe(firstAt);
+
+    // The stored alarm and registrations survive eviction; no unrelated request re-arms the timer.
+    await evictDurableObject(auth);
+    vi.setSystemTime(firstAt);
+    expect(await runDurableObjectAlarm(env.AUTH.getByName("auth"))).toBe(true);
+    expect(calls).toEqual([mine.sid, other.sid, mine.sid]);
+    expect(await authAlarmAt()).toBe(secondAt);
+
+    vi.setSystemTime(secondAt);
+    expect(await runDurableObjectAlarm(env.AUTH.getByName("auth"))).toBe(true);
+    expect(calls).toEqual([mine.sid, other.sid, mine.sid, other.sid]);
+    expect(await registered(other.sid)).toBeUndefined();
+
+    if (failFirstRetry) {
+      expect(await authAlarmAt()).toBe(firstAt + 60_000);
+      vi.setSystemTime(firstAt + 60_000);
+      expect(await runDurableObjectAlarm(env.AUTH.getByName("auth"))).toBe(true);
+      expect(calls.at(-1)).toBe(mine.sid);
+    }
+
+    expect(await registered(mine.sid)).toBeUndefined();
+    expect(await authAlarmAt()).toBeNull();
+  },
+);
+
+it.each([
+  { count: 16, hostsPerSid: 1, cap: 15 },
+  { count: 1, hostsPerSid: 31, cap: 30 },
+])("re-arms for closes left by the $cap-per-pass cap", async ({ count, hostsPerSid, cap }) => {
+  const auth = env.AUTH.getByName("auth");
+  const due = Date.now() + 30_000;
+  const sids = Array.from({ length: count }, (_, index) => String(index).padStart(22, "s"));
+  const hosts = Array.from({ length: hostsPerSid }, (_, index) => `agent:host-${index}`);
+  const calls: string[] = [];
+
+  // In the split-host case, a failed call must back off without making the last host wait.
+  const failsFirst = hostsPerSid > cap;
+  const firstCall = `${sids[0]}/${hosts[0]}`;
+
+  socketCloseForTests(async (host, sid) => {
+    const call = `${sid}/${host}`;
+
+    calls.push(call);
+
+    if (failsFirst && call === firstCall && Date.now() === due)
+      throw new Error("first host unavailable");
+  });
+  await runInDurableObject(auth, async (_, state) => {
+    for (const sid of sids)
+      await state.storage.put(`auth:sockets:${sid}`, {
+        hosts,
+        pending: hosts,
+        nextAt: due,
+        attempts: 1,
+        until: due + 900_000,
+      } satisfies Registration);
+
+    await state.storage.setAlarm(due);
+  });
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(due);
+  expect(await runDurableObjectAlarm(auth)).toBe(true);
+  expect(calls).toHaveLength(cap);
+  expect(await authAlarmAt()).toBe(due);
+  expect(await runDurableObjectAlarm(auth)).toBe(true);
+  expect(new Set(calls)).toEqual(
+    new Set(sids.flatMap((sid) => hosts.map((host) => `${sid}/${host}`))),
+  );
+  expect(calls).toHaveLength(count * hostsPerSid);
+
+  if (failsFirst) {
+    expect((await registered(sids[0]!))?.pending).toEqual([hosts[0]]);
+    expect(await authAlarmAt()).toBe(due + 60_000);
+    vi.setSystemTime(due + 60_000);
+    expect(await runDurableObjectAlarm(auth)).toBe(true);
+    expect(calls.at(-1)).toBe(firstCall);
+  }
+
+  expect((await Promise.all(sids.map(registered))).every((entry) => entry === undefined)).toBe(
+    true,
+  );
+  expect(await authAlarmAt()).toBeNull();
 });

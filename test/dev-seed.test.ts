@@ -1,9 +1,11 @@
 import api from "../src/index";
 import { env } from "cloudflare:workers";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { DEV_SESSION_TITLE } from "../src/dev-seed";
 import { Snapshot } from "../src/transcript";
+import { DIRECTORY } from "../src/projects";
 
 const dev = { ...env, DEV_SIGNED_IN: "true" };
 
@@ -48,17 +50,20 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
 
   expect(upgrade.status).toBe(101);
 
-  // The sidebar feed too: its socket carries no sid, and the seeded upgrade is accepted here
-  // rather than refused as "no sign-in" — the same rule the frame guard applies.
-  const feed = await api.request(
-    "https://worker/api/events",
-    { headers: { Upgrade: "websocket" } },
-    dev,
-  );
+  // Both feeds also accept the seeded upgrade, which carries the marker but has no sid.
+  await env.PROJECTS.getByName(DIRECTORY).setSettings({ enabled: true });
 
-  expect(feed.status).toBe(101);
-  feed.webSocket?.accept();
-  feed.webSocket?.close();
+  for (const path of ["/api/events", "/api/projects/events"]) {
+    const feed = await api.request(
+      `https://worker${path}`,
+      { headers: { Upgrade: "websocket" } },
+      dev,
+    );
+
+    expect(feed.status).toBe(101);
+    feed.webSocket?.accept();
+    feed.webSocket?.close();
+  }
 
   const socket = upgrade.webSocket!;
 
@@ -78,4 +83,55 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
     "pi.user",
     "pi.assistant",
   ]);
+});
+
+it("serves seeded and legacy untagged host sockets with real seed bindings and no test seam", async () => {
+  const host = env.PROJECTS.getByName(DIRECTORY);
+
+  await host.setSettings({ enabled: true });
+  await evictDurableObject(host);
+
+  await runInDurableObject(host, (projects) => {
+    Object.defineProperty(projects, "env", {
+      value: {
+        ...projects["env"],
+        ACCESS_LOCAL_DEV: "true",
+        DEV_SIGNED_IN: "true",
+        DOLLY_TEST: "0",
+      },
+      configurable: true,
+    });
+  });
+
+  const sockets: WebSocket[] = [];
+  const frames: string[][] = [];
+
+  try {
+    for (const seeded of [true, false]) {
+      const headers = new Headers({ Upgrade: "websocket" });
+
+      if (seeded) headers.set("X-Dolly-Dev-Seed", "1");
+
+      const response = await host.fetch(new Request("https://projects/events", { headers }));
+
+      expect(response.status).toBe(101);
+      const socket = response.webSocket!;
+      const received: string[] = [];
+
+      socket.addEventListener("message", (event) => {
+        received.push(String(event.data));
+      });
+      socket.accept();
+      sockets.push(socket);
+      frames.push(received);
+    }
+
+    await host.announceProjects({ codes: ["GENERAL"] });
+    await expect.poll(() => frames.map((received) => received.length)).toEqual([1, 1]);
+    expect(frames[0]).toEqual(frames[1]);
+  } finally {
+    for (const socket of sockets) socket.close();
+
+    await evictDurableObject(host);
+  }
 });

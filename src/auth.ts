@@ -125,7 +125,9 @@ const Sockets = Schema.Struct({
   record: Schema.optional(Schema.String),
   /** Hosts a close was asked for and has not confirmed: retried by the alarm, never dropped. */
   pending: Schema.optional(Schema.Array(Schema.String)),
-  /** Retry passes so far, which is what indexes the backoff. */
+  /** Pending hosts still unattempted in a retry split by the call cap (at the front). */
+  deferred: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  /** Retry rounds so far, which is what indexes the backoff. */
   attempts: Schema.optional(Schema.Finite),
   /** When the next retry pass is due: an alarm earlier than this keeps its hands off. */
   nextAt: Schema.optional(Instant),
@@ -1051,6 +1053,7 @@ export class Auth extends DurableObject<Env> {
       until: at + RENEWAL_TTL_MS,
       record: found.key,
       attempts: Option.isSome(existing) ? existing.value.attempts : undefined,
+      deferred: Option.isSome(existing) ? existing.value.deferred : undefined,
       pending: Option.isSome(existing) ? existing.value.pending : undefined,
       nextAt: Option.isSome(existing) ? existing.value.nextAt : undefined,
     } satisfies Sockets);
@@ -1141,13 +1144,17 @@ export class Auth extends DurableObject<Env> {
 
     // The registration stays until every host confirms, or until the sign-in itself is over: a
     // close that never lands is retried, never dropped.
-    await this.ctx.storage.put(key, {
-      hosts: remaining,
-      until: existing.value.until,
-      pending: failed,
-      attempts,
-      nextAt,
-    } satisfies Sockets);
+    await this.ctx.storage.transaction(async (tx) => {
+      await tx.put(key, {
+        ...existing.value,
+        hosts: remaining,
+        pending: failed,
+        attempts,
+        deferred: undefined,
+        nextAt,
+      } satisfies Sockets);
+      await this.armSocketCloses(tx);
+    });
 
     console.error(
       JSON.stringify({
@@ -1156,124 +1163,116 @@ export class Auth extends DurableObject<Env> {
         hosts: failed.length,
       }),
     );
-
-    await this.ctx.storage.setAlarm(nextAt);
   }
 
-  /**
-   * The alarm's pass: retry the closes a host did not confirm.
-   *
-   * Bounded three ways: at most `SOCKET_RETRY_SIDS` registrations and `SOCKET_RETRY_CALLS` host
-   * calls per pass, one pass at a time (the next is due at the earliest `nextAt`), and a backoff
-   * that doubles to a 15-minute cap. Nothing is ever dropped because attempts ran out: a
-   * registration goes when every host has confirmed, or when the sign-in's own window ends.
-   */
+  /** Auth has one alarm. Use all pending work, not just the registrations last attempted. */
+  private async armSocketCloses(tx: DurableObjectTransaction) {
+    const now = Date.now();
+    let earliest: number | undefined;
+
+    for (const raw of (await tx.list({ prefix: SOCKETS_PREFIX })).values()) {
+      const decoded = Schema.decodeUnknownOption(Sockets)(raw);
+
+      if (Option.isNone(decoded) || !decoded.value.pending?.length) continue;
+
+      const due = Math.max(now, Math.min(decoded.value.nextAt ?? now, decoded.value.until));
+
+      earliest = earliest === undefined ? due : Math.min(earliest, due);
+    }
+
+    if (earliest === undefined) return;
+
+    const armed = await tx.getAlarm();
+
+    // A concurrent close can only bring an existing wake forward, never push one back.
+    if (armed === null || earliest < armed) await tx.setAlarm(earliest);
+  }
+
+  /** The alarm and the RPC share one bounded retry pass if they overlap. */
+  private socketRetry: Promise<void> | undefined;
+
   async retrySocketCloses(now: number) {
     instant(now);
 
+    this.socketRetry ??= this.retryDueSocketCloses().finally(() => {
+      this.socketRetry = undefined;
+    });
+    await this.socketRetry;
+    await this.ctx.storage.transaction((tx) => this.armSocketCloses(tx));
+
+    return { ok: true };
+  }
+
+  /** Retry due closes in bounded rounds, re-arming promptly for hosts the caps did not reach. */
+  private async retryDueSocketCloses() {
     const at = Date.now();
-    const due: [string, Sockets][] = [];
-    let truncated = false;
+    let touched = 0;
+    let calls = 0;
 
     for (const [key, raw] of await this.ctx.storage.list({ prefix: SOCKETS_PREFIX })) {
+      if (touched >= SOCKET_RETRY_SIDS || calls >= SOCKET_RETRY_CALLS) break;
+
       const decoded = Schema.decodeUnknownOption(Sockets)(raw);
 
       if (Option.isNone(decoded)) continue;
 
       const entry = decoded.value;
+      const pending = entry.pending ?? [];
 
-      // The sign-in is over: there is nothing left for a close to protect.
       if (entry.until <= at) {
+        touched += 1;
         await this.ctx.storage.delete(key);
 
         continue;
       }
 
-      if ((entry.pending ?? []).length === 0) continue;
+      if (pending.length === 0 || (entry.nextAt ?? 0) > at) continue;
 
-      if ((entry.nextAt ?? 0) > at) continue;
+      touched += 1;
 
-      if (due.length >= SOCKET_RETRY_SIDS) {
-        truncated = true;
+      // If the cap split this round, the deferred hosts are first; the rest already failed and
+      // back off once this round finishes. A failed host cannot crowd out the unattempted ones.
+      const unattempted = pending.slice(0, entry.deferred ?? pending.length);
+      const failed = entry.deferred === undefined ? [] : pending.slice(entry.deferred);
+      const batch = unattempted.splice(0, SOCKET_RETRY_CALLS - calls);
+      const closed = new Set<string>();
 
-        break;
-      }
-
-      due.push([key, entry]);
-    }
-
-    let calls = 0;
-    let earliest: number | undefined;
-
-    for (const [key, entry] of due) {
-      const closed: string[] = [];
-      const failed: string[] = [];
-
-      for (const host of entry.pending ?? []) {
-        if (calls >= SOCKET_RETRY_CALLS) {
-          truncated = true;
-
-          break;
-        }
-
+      for (const host of batch) {
         calls += 1;
 
         try {
           await socketCloser(this.env)(host, key.slice(SOCKETS_PREFIX.length));
-          closed.push(host);
+          closed.add(host);
         } catch {
           failed.push(host);
         }
       }
 
-      // Hosts this pass never reached stay pending: the next pass asks them.
-      for (const host of entry.pending ?? [])
-        if (!closed.includes(host) && !failed.includes(host)) failed.push(host);
+      const hosts = entry.hosts.filter((host) => !closed.has(host));
+      const owed = [...unattempted, ...failed];
 
-      const hosts = entry.hosts.filter((host) => !closed.includes(host));
-
-      if (hosts.length === 0 && failed.length === 0) {
+      if (hosts.length === 0 && owed.length === 0) {
         await this.ctx.storage.delete(key);
 
         continue;
       }
 
-      const attempts = (entry.attempts ?? 0) + 1;
-      const nextAt = at + retryDelay(attempts);
+      const deferred = unattempted.length || undefined;
+      const attempts = (entry.attempts ?? 0) + (deferred === undefined ? 1 : 0);
 
       await this.ctx.storage.put(key, {
+        ...entry,
         hosts,
-        until: entry.until,
-        pending: failed,
+        pending: owed,
         attempts,
-        nextAt,
+        deferred,
+        nextAt: deferred === undefined ? at + retryDelay(attempts) : at,
       } satisfies Sockets);
-
-      earliest = earliest === undefined ? nextAt : Math.min(earliest, nextAt);
     }
-
-    // Registrations this pass did not reach are due now: come back to them shortly.
-    if (truncated)
-      earliest = earliest === undefined ? at + 30_000 : Math.min(earliest, at + 30_000);
-
-    if (earliest !== undefined) await this.ctx.storage.setAlarm(earliest);
-
-    return { ok: true };
   }
 
-  /** The Durable Object alarm: the one retry path for a socket close a host did not confirm. */
+  /** A storage failure must reject the alarm so the platform retries it. */
   async alarm() {
-    try {
-      await this.retrySocketCloses(Date.now());
-    } catch (cause) {
-      // An alarm that throws is retried by the platform with backoff; nothing sensitive in the log.
-      console.error(
-        JSON.stringify({
-          event: "auth_socket_retry_failed",
-          operation: "auth.retrySocketCloses",
-          error: cause instanceof Error ? cause.message : String(cause),
-        }),
-      );
-    }
+    await this.retrySocketCloses(Date.now());
   }
 }
