@@ -5078,13 +5078,15 @@ it("lets an object automation run and its worker use the tracker at a hosted run
 }, 90_000);
 
 it.for([
-  { rollback: false, delay: 60_000 },
-  { rollback: true, delay: 60_000 },
-  { rollback: false, delay: 511_000 },
-  { rollback: true, delay: 511_000 },
+  { rollback: false, delay: 60_000, earlier: false },
+  { rollback: true, delay: 60_000, earlier: false },
+  { rollback: false, delay: 511_000, earlier: false },
+  { rollback: true, delay: 511_000, earlier: false },
+  { rollback: false, delay: 511_000, earlier: true },
+  { rollback: true, delay: 511_000, earlier: true },
 ])(
-  "repairs a one-off that crashed before its marker (rollback: $rollback; delay: $delay)",
-  async ({ rollback, delay }) => {
+  "repairs a one-off before its marker (rollback: $rollback; delay: $delay; earlier: $earlier)",
+  async ({ rollback, delay, earlier }) => {
     const requests = model(() => answer("Repaired one-off"));
     await switchOn();
 
@@ -5100,6 +5102,7 @@ it.for([
     vi.spyOn(Date, "now").mockReturnValue(fired);
     await runInDurableObject(owner(), async (agent) => {
       const start = agent["startAutomationRun"];
+      agent["automationWake"] = undefined;
       agent["startAutomationRun"] = async () => {
         throw new Error("owner died before its marker");
       };
@@ -5121,9 +5124,18 @@ it.for([
       trigger: "schedule",
     });
 
-    const alarm = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+    const alarm = await runInDurableObject(owner(), async (agent, state) => {
+      const pending = await state.storage.getAlarm();
 
-    expect(alarm).not.toBeNull();
+      expect(pending).toBe(agent["webRepairAt"]);
+
+      return pending;
+    });
+
+    if (alarm === null) throw new Error("the claim did not pre-arm repair");
+    const pending = earlier ? alarm - 1_000 : alarm;
+
+    if (earlier) await runInDurableObject(owner(), (_, state) => state.storage.setAlarm(pending));
 
     if (rollback) await switchOff();
     await abortAllDurableObjects();
@@ -5134,7 +5146,16 @@ it.for([
         error: "This automation is already running",
       });
     else
+      expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toBe(
+        pending,
+      );
+
+    if (earlier) {
+      expect(await runDurableObjectAlarm(owner())).toBe(true);
+      expect((await runsOf(automation.id))[0]?.status).toBe("running");
       expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toBe(alarm);
+      await abortAllDurableObjects();
+    }
 
     await alarmAt(fired + delay);
 
@@ -5165,6 +5186,22 @@ it.for([
       await alarmAt(next);
       expect(scan.mock.calls.filter(([doc]) => Object.is(doc, AutomationDoc))).toEqual([]);
       scan.mockRestore();
+
+      const afterRestart = next + 60_000;
+
+      await runInDurableObject(owner(), (_, state) => state.storage.setAlarm(afterRestart));
+      await abortAllDurableObjects();
+      vi.spyOn(Date, "now").mockReturnValue(afterRestart);
+
+      const coldScan = await runInDurableObject(owner(), async (agent, state) => {
+        if ((await state.storage.getAlarm()) === null) await state.storage.setAlarm(afterRestart);
+
+        return vi.spyOn(agent["harness"], "snapshot");
+      });
+
+      expect(await runDurableObjectAlarm(owner())).toBe(true);
+      expect(coldScan.mock.calls.filter(([doc]) => Object.is(doc, AutomationDoc))).toEqual([]);
+      coldScan.mockRestore();
     }
 
     if (rollback) {

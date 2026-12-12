@@ -11755,12 +11755,13 @@ export class Agent extends DurableObject<Env> {
     this.automationWake =
       this.role === "owner"
         ? yield* attempt("automations.wake", () =>
-            this.automations.nextWake((id, claimedAt) => {
+            this.automations.nextWake((id, claimedAt, claimAlarmAt) => {
               const now = Date.now();
 
               if (now - claimedAt < SCHEDULED_REPAIR_HORIZON_MS)
                 this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now);
-              else (this.lateScheduledRepair ??= new Set()).add(id);
+              else if (claimAlarmAt !== undefined)
+                (this.lateScheduledRepair ??= new Map()).set(id, claimAlarmAt);
             }),
           )
         : undefined;
@@ -11779,8 +11780,12 @@ export class Agent extends DurableObject<Env> {
       const alarm = yield* attempt("alarm.restore", () => this.ctx.storage.getAlarm());
 
       if (alarm !== null) {
-        this.armedAt = alarm;
-        this.restoredScheduleAlarmAt = alarm;
+        this.advanceLateScheduleAlarms(alarm, false);
+
+        if (this.lateScheduleAlarmAt !== undefined) {
+          this.armedAt = alarm;
+          this.restoredScheduleAlarmAt = alarm;
+        }
       }
     }
 
@@ -12284,7 +12289,32 @@ export class Agent extends DurableObject<Env> {
   private armedAt: number | undefined;
   private restoringOwnerAlarm = true;
   private restoredScheduleAlarmAt?: number;
-  private lateScheduledRepair?: Set<string>;
+  private lateScheduledRepair?: Map<string, number>;
+  private lateScheduleAlarmAt?: number;
+
+  private advanceLateScheduleAlarms(
+    alarm: number,
+    fired: boolean,
+  ): ReadonlySet<string> | undefined {
+    if (this.lateScheduledRepair === undefined) return undefined;
+
+    let ready: Set<string> | undefined;
+    let next = Infinity;
+
+    for (const [id, at] of this.lateScheduledRepair) {
+      if (at < alarm || (at === alarm && fired)) {
+        this.lateScheduledRepair.delete(id);
+
+        if (at === alarm) (ready ??= new Set()).add(id);
+      } else next = Math.min(next, at);
+    }
+
+    this.lateScheduleAlarmAt = next < Infinity ? next : undefined;
+
+    if (this.lateScheduledRepair.size === 0) this.lateScheduledRepair = undefined;
+
+    return ready;
+  }
 
   private arm = Effect.fn("Agent.arm")(function* (this: Agent, wake: Wake) {
     if (this.role === "owner" && this.restoringOwnerAlarm && this.webRepairAt === undefined) return;
@@ -12339,6 +12369,7 @@ export class Agent extends DurableObject<Env> {
           feedAt,
           webCreationAt,
           this.restoredScheduleAlarmAt ?? Infinity,
+          this.lateScheduleAlarmAt ?? Infinity,
 
           this.role === "owner" ? this.draftWatchAt : Infinity,
         );
@@ -12354,7 +12385,12 @@ export class Agent extends DurableObject<Env> {
     );
   });
 
-  override alarm() {
+  override alarm(info?: AlarmInvocationInfo) {
+    const firedAt = info?.scheduledTime ?? this.armedAt;
+
+    const lateScheduledRepair =
+      firedAt === undefined ? undefined : this.advanceLateScheduleAlarms(firedAt, true);
+
     this.armedAt = undefined;
     this.restoredScheduleAlarmAt = undefined;
 
@@ -12446,11 +12482,8 @@ export class Agent extends DurableObject<Env> {
             }
 
             const webRepairDue = this.webRepairAt !== undefined && this.webRepairAt <= now;
-            const lateScheduledRepair = this.lateScheduledRepair;
 
             if (webRepairDue || lateScheduledRepair !== undefined) {
-              this.lateScheduledRepair = undefined;
-
               if (webRepairDue) this.webRepairAt = undefined;
 
               const pass = webRepairDue
@@ -16368,6 +16401,8 @@ export class Agent extends DurableObject<Env> {
 
   private queueAutomationRunRepair() {
     this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
+
+    return this.webRepairAt;
   }
 
   private readonly scheduledPlacementPermit = Semaphore.makeUnsafe(1);
@@ -16383,8 +16418,10 @@ export class Agent extends DurableObject<Env> {
       scheduledRepairHorizonMs: SCHEDULED_REPAIR_HORIZON_MS,
       fenceScheduledPlacement: (work) => this.fenceScheduledPlacement(work),
       prearmScheduled: async () => {
-        this.queueAutomationRunRepair();
+        const alarm = this.queueAutomationRunRepair();
         await Effect.runPromise(this.arm({ active: true }));
+
+        return alarm;
       },
       start: (request) => this.startAutomationRun(request),
       marker: (automationId, runKey) =>

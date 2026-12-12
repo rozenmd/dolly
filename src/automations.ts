@@ -179,7 +179,9 @@ export const AutomationDoc = defineDocFamily<{ state: State | null }, null>({
   checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= CHECKPOINT_EVERY,
 });
 
-type Index = { automations: Record<string, { nextRunAt?: number; claimedAt?: number }> };
+type Index = {
+  automations: Record<string, { nextRunAt?: number; claimedAt?: number; claimAlarmAt?: number }>;
+};
 
 export const AutomationIndex = defineDoc<Index>({
   kind: "app.automation-index",
@@ -746,7 +748,7 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
-  prearmScheduled: () => Promise<void>;
+  prearmScheduled: () => Promise<number | undefined>;
   fenceScheduledPlacement: <T>(work: () => Promise<T>) => Promise<T>;
   scheduledRepairHorizonMs: number;
 
@@ -813,7 +815,8 @@ async function admit(
 
   const objectRuns = await runtime.objectRuns.enabled();
 
-  if (objectRuns && due !== undefined) await runtime.objectRuns.prearmScheduled();
+  const claimAlarmAt =
+    objectRuns && due !== undefined ? await runtime.objectRuns.prearmScheduled() : undefined;
 
   const retiringSchedule = [...runtime.objectLive].some(
     ([runKey, observed]) =>
@@ -936,7 +939,12 @@ async function admit(
       record(state, { key, trigger, at, status: "running" });
 
       if (due === undefined) remember(state, key, at);
-      else indexed.claimedAt = at;
+      else {
+        indexed.claimedAt = at;
+
+        if (claimAlarmAt === undefined) delete indexed.claimAlarmAt;
+        else indexed.claimAlarmAt = claimAlarmAt;
+      }
 
       return { status: "claimed" };
     }
@@ -1444,9 +1452,9 @@ export class Automations {
     return { error: "Run not started; try again" };
   }
 
-  async nextWake(onClaimed?: (id: string, at: number) => void) {
+  async nextWake(onClaimed?: (id: string, at: number, alarm: number | undefined) => void) {
     const times = Object.entries(await this.index()).flatMap(([id, entry]) => {
-      if (entry.claimedAt !== undefined) onClaimed?.(id, entry.claimedAt);
+      if (entry.claimedAt !== undefined) onClaimed?.(id, entry.claimedAt, entry.claimAlarmAt);
 
       return entry.nextRunAt === undefined ? [] : [entry.nextRunAt];
     });
