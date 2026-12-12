@@ -5,8 +5,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
+import type { PublicSessionId } from "../src/session-id";
 import { Agent } from "../src/agent";
-import { GitHubThreads } from "../src/github-inbox";
+import { GitHubDeliveries, GitHubThreads, githubThreadKey } from "../src/github-inbox";
+import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 
@@ -91,6 +93,81 @@ const reviewPayload = {
 };
 
 const owner = () => env.AGENT.getByName("owner");
+
+const session = (publicId: PublicSessionId) => env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+/** The switch this change is gated by, on and alone. */
+async function switchGitHubOn() {
+  await owner().setSessionObjects(false, undefined, { github: true });
+}
+
+/** One thread's inbox. */
+const inboxOf = (key: string) => env.GITHUB_INBOX.getByName(githubInboxName(key));
+
+/** One alarm run, driven directly: the runtime does not fire it inside these tests. */
+function runInboxAlarm(key: string) {
+  return runInDurableObject(inboxOf(key), (inbox) => inbox.alarm());
+}
+
+/** Every key one inbox holds, sorted, with the arrival stamp normalised. */
+function inboxKeysOf(key: string) {
+  return runInDurableObject(inboxOf(key), async (_, state) =>
+    [...(await state.storage.list()).keys()]
+      .map((stored) => stored.replace(/pending:\d{15}:/, "pending:<at>:"))
+      .sort(),
+  );
+}
+
+/** Run a thread's inbox until nothing is pending (outside a measured window). */
+async function drainInbox(key: string) {
+  for (let run = 0; run < 4; run += 1) {
+    await runInboxAlarm(key);
+
+    const pending = await runInDurableObject(
+      inboxOf(key),
+      async (_, state) => (await state.storage.list({ prefix: "pending:" })).size,
+    );
+
+    if (pending === 0) return;
+  }
+
+  throw new Error(`the inbox for ${key} did not drain`);
+}
+
+/** `owner`'s thread records. */
+function threadsOf() {
+  return runInDurableObject(owner(), (agent) =>
+    agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
+  );
+}
+
+/** The deliveries one session object has taken. */
+function deliveriesOf(publicId: PublicSessionId) {
+  return runInDurableObject(session(publicId), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubDeliveries, BACKGROUND_CONTEXT)
+      .then((state) => state?.deliveries),
+  );
+}
+
+/** Every conversation one session object hosts. */
+function conversationsOf(publicId: PublicSessionId) {
+  return runInDurableObject(session(publicId), async (agent) => {
+    const page = await agent["harness"].commit(
+      (tx) => tx.scanConversations({}, 10),
+      BACKGROUND_CONTEXT,
+    );
+
+    return page.items.map((record) => String(record.id));
+  });
+}
+
+/** The keys `owner` holds under one prefix, sorted. */
+function ownerKeysWithPrefix(prefix: string) {
+  return runInDurableObject(owner(), async (_, state) =>
+    [...(await state.storage.list({ prefix })).keys()].sort(),
+  );
+}
 
 async function sign(body: string) {
   const key = await crypto.subtle.importKey(
@@ -328,10 +405,19 @@ function reviewMock(reviews: PostedReview[], posted: string[] = []) {
   });
 }
 
+type ObjectLike = Agent | DurableObjectStorage | SqlStorage | Harness | GitHubInbox;
+
 type Spy = {
   mock: { calls: readonly (readonly unknown[])[]; contexts: readonly unknown[] };
   mockClear: () => void;
 };
+
+/** The `this` of one recorded call: the object whose prototype method the spy wrapped. */
+function contextOf(spy: Spy, index: number): ObjectLike {
+  // SAFETY: a spy on X.prototype records the X instance as `this`, which is the object identity
+  // every measurement here is bucketed by.
+  return spy.mock.contexts[index] as ObjectLike;
+}
 
 type Instrument = {
   get: Spy;
@@ -481,16 +567,261 @@ function measure(spies: Instrument): Measured {
   };
 }
 
-/** `measured`, with each minted public id replaced by `<session>` so a table can pin its shape. */
-function normalized(measured: Measured, ids: readonly string[]): Measured {
-  const swap = (key: string) => ids.reduce((text, id) => text.replaceAll(id, "<session>"), key);
+/** One object's own calls: key-value storage, the harness, and the RPCs it served. */
+type ObjectCost = {
+  get: string[];
+  put: string[];
+  delete: string[];
+  list: (string | undefined)[];
+  sql: number;
+  snapshot: number;
+  commit: number;
+  rpc: Record<string, number>;
+};
+
+/** One object-hosted delivery, seen from the three objects it crosses. */
+type ThreeWay = { owner: ObjectCost; inbox: ObjectCost; session: ObjectCost };
+
+const AGENT_RPC = [
+  "adopt",
+  "begin",
+  "published",
+  "githubDeliver",
+  "githubThreadHost",
+  "githubCreateFor",
+  "githubPrompt",
+  "githubHandoff",
+] as const;
+
+const INBOX_RPC = ["accept", "pending"] as const;
+
+type AllSpies = {
+  get: Spy;
+  put: Spy;
+  delete: Spy;
+  list: Spy;
+  sql: Spy;
+  snapshot: Spy;
+  commit: Spy;
+  agent: { method: string; spy: Spy }[];
+  inbox: { method: string; spy: Spy }[];
+  ownerStorage: DurableObjectStorage;
+  ownerSql: SqlStorage;
+  ownerAgent: Agent;
+  ownerHarness: Harness;
+  inboxStorage: DurableObjectStorage;
+  inboxSql: SqlStorage;
+  inboxObject: GitHubInbox;
+  transaction: Spy;
+  /** The transaction calls a window made, classified by the storage that opened the transaction. */
+  txCalls: { storage: unknown; op: "get" | "put" | "delete"; call: readonly unknown[] }[];
+};
+
+/** The same instrumentation, plus the inbox and every session object the window touches. */
+async function instrumentAll(threadKey: string) {
+  const inbox = await runInDurableObject(
+    env.GITHUB_INBOX.getByName(githubInboxName(threadKey)),
+    (inboxObject, inboxState) => ({
+      inboxObject,
+      inboxStorage: inboxState.storage,
+      inboxSql: inboxState.storage.sql,
+    }),
+  );
+
+  const counted = await runInDurableObject(owner(), (ownerAgent, ownerState) => {
+    const storage = Object.getPrototypeOf(ownerState.storage);
+    const sql = Object.getPrototypeOf(ownerState.storage.sql);
+    const harness = Object.getPrototypeOf(ownerAgent["harness"]);
+    const txCalls: AllSpies["txCalls"] = [];
+    const txStorage = new WeakMap<object, unknown>();
+    const watched = new Set<object>();
+
+    // A transaction's `tx.get/put/delete` do not pass through `storage.get/put/delete`, so the
+    // inbox's one-transaction accept would otherwise look like it wrote nothing. Every transaction
+    // opened by any object is tagged with the storage that opened it, and its calls recorded.
+    const original = storage.transaction;
+
+    // SAFETY: `transaction` is the storage API's one overload (a callback that gets the tx), and
+    // this wrapper calls it unchanged after tagging the transaction.
+    const wrapping = async function (
+      this: DurableObjectStorage,
+      work: (tx: DurableObjectTransaction) => Promise<void>,
+    ) {
+      return await original.call(this, async (tx: DurableObjectTransaction) => {
+        txStorage.set(tx, this);
+
+        const prototype = Object.getPrototypeOf(tx);
+
+        if (!watched.has(prototype)) {
+          watched.add(prototype);
+
+          for (const op of ["get", "put", "delete"] as const) {
+            const call = prototype[op];
+
+            const recording = function (this: DurableObjectTransaction, ...args: never[]) {
+              txCalls.push({ storage: txStorage.get(this), op, call: args });
+
+              return call.apply(this, args);
+            };
+
+            // SAFETY: the tx's own method signature is the one `call` was read from.
+            vi.spyOn(prototype, op).mockImplementation(recording as never);
+          }
+        }
+
+        return await work(tx);
+      });
+    };
+
+    // SAFETY: the storage API's one `transaction` signature is the one `wrapping` implements.
+    const transaction = vi.spyOn(storage, "transaction").mockImplementation(wrapping as never);
+
+    const spies = {
+      get: vi.spyOn(storage, "get"),
+      put: vi.spyOn(storage, "put"),
+      delete: vi.spyOn(storage, "delete"),
+      list: vi.spyOn(storage, "list"),
+      sql: vi.spyOn(sql, "exec"),
+      snapshot: vi.spyOn(harness, "snapshot"),
+      commit: vi.spyOn(harness, "commit"),
+      agent: AGENT_RPC.flatMap((method) =>
+        method in Agent.prototype ? [{ method, spy: vi.spyOn(Agent.prototype, method) }] : [],
+      ),
+      inbox: INBOX_RPC.map((method) => ({
+        method,
+        spy: vi.spyOn(GitHubInbox.prototype, method),
+      })),
+      ownerStorage: ownerState.storage,
+      ownerSql: ownerState.storage.sql,
+      ownerAgent,
+      ownerHarness: ownerAgent["harness"],
+      txCalls,
+      transaction,
+    };
+
+    return spies;
+  });
+
+  const spies: AllSpies = { ...counted, ...inbox };
+
+  clearAll(spies);
+
+  return spies;
+}
+
+function clearAll(spies: AllSpies) {
+  for (const spy of [
+    spies.get,
+    spies.put,
+    spies.delete,
+    spies.list,
+    spies.sql,
+    spies.snapshot,
+    spies.commit,
+  ])
+    spy.mockClear();
+
+  for (const { spy } of [...spies.agent, ...spies.inbox]) spy.mockClear();
+
+  spies.transaction.mockClear();
+  spies.txCalls.length = 0;
+}
+
+/** Which of the three objects served one call. Anything but `owner` or the inbox is a session. */
+function bucketOf(spies: AllSpies, context: ObjectLike) {
+  if (context === spies.ownerStorage || context === spies.ownerSql) return "owner" as const;
+
+  if (context === spies.ownerAgent || context === spies.ownerHarness) return "owner" as const;
+
+  if (context === spies.inboxStorage || context === spies.inboxSql) return "inbox" as const;
+
+  if (context === spies.inboxObject) return "inbox" as const;
+
+  return "session" as const;
+}
+
+function measureAll(spies: AllSpies): ThreeWay {
+  const empty = (): ObjectCost => ({
+    get: [],
+    put: [],
+    delete: [],
+    list: [],
+    sql: 0,
+    snapshot: 0,
+    commit: 0,
+    rpc: {},
+  });
+
+  const out: ThreeWay = { owner: empty(), inbox: empty(), session: empty() };
+
+  const storage = (spy: Spy, add: (cost: ObjectCost, call: readonly unknown[]) => void) => {
+    spy.mock.calls.forEach((call, index) => add(out[bucketOf(spies, contextOf(spy, index))], call));
+  };
+
+  for (const { storage: from, op, call } of spies.txCalls) {
+    // SAFETY: a transaction is opened by one of the measured storages, recorded when it opened.
+    const bucket = bucketOf(spies, from as ObjectLike);
+
+    if (op === "get") out[bucket].get.push(...keysOf(call));
+    else if (op === "put") out[bucket].put.push(...putKeys(call));
+    else out[bucket].delete.push(...keysOf(call));
+  }
+
+  storage(spies.get, (cost, call) => cost.get.push(...keysOf(call)));
+  storage(spies.put, (cost, call) => cost.put.push(...putKeys(call)));
+  storage(spies.delete, (cost, call) => cost.delete.push(...keysOf(call)));
+  storage(spies.list, (cost, call) => cost.list.push(listPrefix(call)));
+
+  for (const [spy, key] of [
+    [spies.sql, "sql"],
+    [spies.snapshot, "snapshot"],
+    [spies.commit, "commit"],
+  ] as const) {
+    spy.mock.calls.forEach((_, index) => {
+      out[bucketOf(spies, contextOf(spy, index))][key] += 1;
+    });
+  }
+
+  for (const { method, spy } of spies.agent) {
+    spy.mock.calls.forEach((_, index) => {
+      const bucket = spy.mock.contexts[index] === spies.ownerAgent ? "owner" : "session";
+
+      out[bucket].rpc[method] = (out[bucket].rpc[method] ?? 0) + 1;
+    });
+  }
+
+  for (const { method, spy } of spies.inbox) {
+    spy.mock.calls.forEach((_, index) => {
+      const bucket = spy.mock.contexts[index] === spies.inboxObject ? "inbox" : "session";
+
+      out[bucket].rpc[method] = (out[bucket].rpc[method] ?? 0) + 1;
+    });
+  }
+
+  return out;
+}
+
+/** A measured cost with the minted ids and the inbox's arrival stamps replaced by stable names. */
+function pinned(cost: ObjectCost, ids: readonly string[]): ObjectCost {
+  const swap = (key: string) =>
+    ids
+      .reduce((text, id) => text.replaceAll(id, "<session>"), key)
+      .replace(/pending:\d{15}:/, "pending:<at>:");
 
   return {
-    ...measured,
-    get: measured.get.map(swap),
-    put: measured.put.map(swap),
-    delete: measured.delete.map(swap),
-    list: measured.list.map((prefix) => (prefix === undefined ? undefined : swap(prefix))),
+    ...cost,
+    get: cost.get.map(swap),
+    put: cost.put.map(swap),
+    delete: cost.delete.map(swap),
+    list: cost.list.map((prefix) => (prefix === undefined ? undefined : swap(prefix))),
+  };
+}
+
+function pinnedAll(cost: ThreeWay, ids: readonly string[]): ThreeWay {
+  return {
+    owner: pinned(cost.owner, ids),
+    inbox: pinned(cost.inbox, ids),
+    session: pinned(cost.session, ids),
   };
 }
 
@@ -524,10 +855,7 @@ function dumpOf(name: string) {
  * (`adfe60f`) and are `main`'s exact tables with one key added — `settings:session-objects`, the
  * switch read `owner` does once per instance.
  */
-const COST: Record<
-  "commentOff" | "reviewOff" | "create" | "later" | "review" | "window" | "drain" | "list",
-  Measured
-> = {
+const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
   commentOff: {
     get: [
       "github:webhook",
@@ -629,195 +957,6 @@ const COST: Record<
     sent: {},
     received: {},
   },
-  create: {
-    get: [
-      "github:webhook",
-      "github:connected",
-      "github:accounts",
-      "github:connected",
-      "credential:openai",
-      "credential:anthropic",
-      "credential:opencode-go",
-      "opencode-go:models",
-      "settings:default-model",
-      "settings:default-effort",
-      "settings:default-speed",
-      "settings:auto-fallback",
-      "settings:fallback-model",
-      "settings:fallback-effort",
-      "settings:fallback-speed",
-      "create-open-github:example/project#3:123",
-      "search-shard:current",
-      "settings:default-model",
-      "settings:default-effort",
-      "settings:default-speed",
-      "settings:auto-fallback",
-      "settings:fallback-model",
-      "settings:fallback-effort",
-      "settings:fallback-speed",
-      "opencode-go:models",
-      "settings:claude-transport",
-      "child-parent:<session>",
-      "session-origin:<session>",
-      "home:<session>",
-      "github:connected",
-      "github:accounts",
-    ],
-    put: ["sessions-version", "sessions-version-bump"],
-    delete: ["create-open-github:example/project#3:123"],
-    list: [
-      "create-open-github-wait:example/project#3:",
-      "create-open-github-wait:example/project#3:",
-    ],
-    sql: 23,
-    snapshot: 3,
-    commit: 2,
-    sent: { adopt: 1, begin: 1, published: 1, githubDeliver: 1 },
-    received: {},
-  },
-  later: {
-    get: [],
-    put: [],
-    delete: [],
-    list: ["create-open-github-wait:example/project#3:"],
-    sql: 5,
-    snapshot: 2,
-    commit: 1,
-    sent: { githubDeliver: 1 },
-    received: {},
-  },
-  review: {
-    get: [
-      "github:webhook",
-      "github:connected",
-      "github:accounts",
-      "github:accounts",
-      "github:repositories",
-      "github:connected",
-      "pull-summary:example/project#8",
-      "credential:openai",
-      "credential:anthropic",
-      "credential:opencode-go",
-      "opencode-go:models",
-      "credential:openai",
-      "credential:anthropic",
-      "credential:opencode-go",
-      "opencode-go:models",
-      "settings:default-model",
-      "settings:default-effort",
-      "settings:default-speed",
-      "settings:auto-fallback",
-      "settings:fallback-model",
-      "settings:fallback-effort",
-      "settings:fallback-speed",
-      `create-open-github:review:example/project#8@${sha}:review:${sha}`,
-      "search-shard:current",
-      "settings:default-model",
-      "settings:default-effort",
-      "settings:default-speed",
-      "settings:auto-fallback",
-      "settings:fallback-model",
-      "settings:fallback-effort",
-      "settings:fallback-speed",
-      "opencode-go:models",
-      "settings:claude-transport",
-      "child-parent:<session>",
-      "session-origin:<session>",
-      "home:<session>",
-      "github:connected",
-      "github:accounts",
-      "github:connected",
-      "github:accounts",
-      "github:connected",
-      "github:accounts",
-      "github:webhook",
-      "github:connected",
-      "github:accounts",
-      "github:webhook",
-      "github:ingress",
-      "github:repositories",
-      "auth:owner",
-      "credential:openai",
-      "credential:openai",
-      "credential:anthropic",
-      "credential:opencode-go",
-      "credential:openai-codex",
-      "mcp:servers",
-      "github:connected",
-      "github:accounts",
-      "pr-owner:example/project#8",
-    ],
-    put: ["sessions-version", "sessions-version-bump"],
-    delete: [`create-open-github:review:example/project#8@${sha}:review:${sha}`],
-    list: [
-      `create-open-github-wait:review:example/project#8@${sha}:`,
-      `create-open-github-wait:review:example/project#8@${sha}:`,
-    ],
-    sql: 34,
-    snapshot: 19,
-    commit: 4,
-    sent: { adopt: 1, begin: 1, published: 1, githubDeliver: 1 },
-    received: { githubPrompt: 1, githubHandoff: 1 },
-  },
-  window: {
-    get: [
-      "github:webhook",
-      "github:connected",
-      "github:accounts",
-      "github:connected",
-      "credential:openai",
-      "credential:anthropic",
-      "credential:opencode-go",
-      "opencode-go:models",
-      "settings:default-model",
-      "settings:default-effort",
-      "settings:default-speed",
-      "settings:auto-fallback",
-      "settings:fallback-model",
-      "settings:fallback-effort",
-      "settings:fallback-speed",
-      "create-open-github-wait:example/project#3:124",
-      "github:connected",
-      "github:accounts",
-    ],
-    put: [
-      "create-open-github-wait:example/project#3:124",
-      "sessions-version",
-      "sessions-version-bump",
-    ],
-    delete: [],
-    list: ["create-open-github-wait:example/project#3:"],
-    sql: 5,
-    snapshot: 2,
-    commit: 0,
-    sent: { githubDeliver: 1 },
-    received: {},
-  },
-  drain: {
-    get: [
-      "create-open-github-wait:example/project#3:124",
-      "create-open-github:example/project#3:123",
-      "child-parent:<session>",
-      "session-origin:<session>",
-      "home:<session>",
-    ],
-    put: [],
-    delete: [
-      "create-open-github:example/project#3:123",
-      "create-open-github-wait:example/project#3:124",
-    ],
-    list: [
-      "create-open",
-      "create-open-github-wait:example/project#3:",
-      "create-open-github-wait:example/project#3:",
-      "create-open-github-wait:example/project#3:",
-    ],
-    sql: 5,
-    snapshot: 2,
-    commit: 2,
-    sent: { adopt: 1, begin: 1, published: 1, githubDeliver: 2 },
-    received: {},
-  },
   list: {
     get: [
       "chief:session",
@@ -837,6 +976,551 @@ const COST: Record<
     commit: 4,
     sent: {},
     received: {},
+  },
+};
+
+/**
+ * The switch-on tables: one object-hosted delivery, counted in the three objects it crosses.
+ * `createAlarm`, `laterAlarm` and `heldRetry` are measured from a clean window after the webhook;
+ * `review` is the whole end-to-end window (webhook, inbox alarm, the run's prompt and hand-off).
+ */
+const COST3: Record<
+  | "createWebhook"
+  | "createAlarm"
+  | "laterWebhook"
+  | "laterAlarm"
+  | "review"
+  | "heldFail"
+  | "heldRetry",
+  ThreeWay
+> = {
+  createWebhook: {
+    owner: {
+      get: [
+        "github:webhook",
+        "github:connected",
+        "github:accounts",
+        "github:connected",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "github:connected",
+        "github:accounts",
+      ],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 2,
+      snapshot: 1,
+      commit: 0,
+      rpc: {},
+    },
+    inbox: {
+      get: ["seen:123", "inbox:thread"],
+      put: ["seen:123", "pending:<at>:123", "inbox:thread"],
+      delete: [],
+      list: [],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {
+        accept: 1,
+      },
+    },
+    session: {
+      get: [],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+  },
+  createAlarm: {
+    owner: {
+      get: [
+        "create-open-github:example/project#3:123",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "create-open-github:example/project#3:123",
+        "search-shard:current",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "opencode-go:models",
+        "settings:claude-transport",
+        "child-parent:<session>",
+        "session-origin:<session>",
+        "home:<session>",
+        "github:connected",
+        "github:accounts",
+        "github:webhook",
+        "github:ingress",
+        "github:repositories",
+      ],
+      put: [
+        "create-open-github:example/project#3:123",
+        "home:<session>",
+        "session-origin:<session>",
+        "homes:any",
+      ],
+      delete: ["create-open-github:example/project#3:123"],
+      list: [],
+      sql: 14,
+      snapshot: 3,
+      commit: 1,
+      rpc: {
+        githubThreadHost: 1,
+        githubCreateFor: 1,
+      },
+    },
+    inbox: {
+      get: [],
+      put: ["taken:123"],
+      delete: ["pending:<at>:123", "inbox:drain"],
+      list: ["pending:", "pending:"],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+    session: {
+      get: [
+        "session-home:adopted",
+        "waiters",
+        "session-home:adopted",
+        "session-home:adopting",
+        "session-meta:2",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+      ],
+      put: [
+        "session-home:adopted",
+        "session-home:adopting",
+        "session-meta:2",
+        "session-home:adopted",
+      ],
+      delete: ["session-home:adopting"],
+      list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
+      sql: 150,
+      snapshot: 3,
+      commit: 4,
+      rpc: {
+        adopt: 1,
+        begin: 1,
+        published: 1,
+        githubDeliver: 1,
+      },
+    },
+  },
+  laterWebhook: {
+    owner: {
+      get: [
+        "github:webhook",
+        "github:connected",
+        "github:accounts",
+        "github:connected",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "github:connected",
+        "github:accounts",
+      ],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 1,
+      snapshot: 1,
+      commit: 0,
+      rpc: {},
+    },
+    inbox: {
+      get: ["seen:124", "inbox:thread"],
+      put: ["seen:124", "pending:<at>:124"],
+      delete: [],
+      list: [],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {
+        accept: 1,
+      },
+    },
+    session: {
+      get: [],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+  },
+  laterAlarm: {
+    owner: {
+      get: [],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 0,
+      snapshot: 1,
+      commit: 0,
+      rpc: {
+        githubThreadHost: 1,
+      },
+    },
+    inbox: {
+      get: [],
+      put: ["taken:124"],
+      delete: ["pending:<at>:124", "inbox:drain"],
+      list: ["pending:", "pending:"],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+    session: {
+      get: [],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 29,
+      snapshot: 3,
+      commit: 1,
+      rpc: {
+        githubDeliver: 1,
+      },
+    },
+  },
+  review: {
+    owner: {
+      get: [
+        "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "github:webhook",
+        "github:connected",
+        "github:accounts",
+        "github:accounts",
+        "github:repositories",
+        "github:connected",
+        "pull-summary:example/project#8",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "github:connected",
+        "github:accounts",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "search-shard:current",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "opencode-go:models",
+        "settings:claude-transport",
+        "child-parent:<session>",
+        "session-origin:<session>",
+        "home:<session>",
+        "github:connected",
+        "github:accounts",
+        "github:connected",
+        "github:accounts",
+        "github:webhook",
+        "github:connected",
+        "github:accounts",
+        "github:webhook",
+        "github:ingress",
+        "github:repositories",
+        "auth:owner",
+        "credential:openai",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "credential:openai-codex",
+        "mcp:servers",
+        "github:connected",
+        "github:accounts",
+        "pr-owner:example/project#8",
+      ],
+      put: [
+        "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "home:<session>",
+        "session-origin:<session>",
+        "homes:any",
+      ],
+      delete: [
+        "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      ],
+      list: [],
+      sql: 27,
+      snapshot: 22,
+      commit: 3,
+      rpc: {
+        githubThreadHost: 1,
+        githubCreateFor: 1,
+        githubPrompt: 1,
+        githubHandoff: 1,
+      },
+    },
+    inbox: {
+      get: ["seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "inbox:thread"],
+      put: [
+        "seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "inbox:thread",
+        "taken:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      ],
+      delete: [
+        "pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "inbox:drain",
+        "inbox:drain",
+      ],
+      list: ["pending:", "pending:", "pending:"],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {
+        accept: 1,
+      },
+    },
+    session: {
+      get: [
+        "session-home:adopted",
+        "waiters",
+        "session-home:adopted",
+        "session-home:adopting",
+        "session-meta:2",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "session-meta:2",
+        "session-meta:2",
+        "session-meta:2",
+        "session-meta:2",
+        "session-meta:2",
+        "search-feed:cursor",
+        "search-feed:stuck",
+        "snapshot:checkpoint",
+      ],
+      put: [
+        "session-home:adopted",
+        "session-home:adopting",
+        "session-meta:2",
+        "session-home:adopted",
+        "session-status:2",
+        "search-feed:cursor",
+      ],
+      delete: ["session-home:adopting", "fallback-return:2"],
+      list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
+      sql: 254,
+      snapshot: 13,
+      commit: 5,
+      rpc: {
+        adopt: 1,
+        begin: 1,
+        published: 1,
+        githubDeliver: 1,
+      },
+    },
+  },
+  heldFail: {
+    owner: {
+      get: [],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 1,
+      snapshot: 1,
+      commit: 0,
+      rpc: {
+        githubThreadHost: 1,
+        githubCreateFor: 1,
+      },
+    },
+    inbox: {
+      get: ["inbox:drain"],
+      put: ["inbox:drain"],
+      delete: [],
+      list: ["pending:", "pending:"],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+    session: {
+      get: [],
+      put: [],
+      delete: [],
+      list: [],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+  },
+  heldRetry: {
+    owner: {
+      get: [
+        "create-open-github:example/project#3:123",
+        "credential:openai",
+        "credential:anthropic",
+        "credential:opencode-go",
+        "opencode-go:models",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "create-open-github:example/project#3:123",
+        "search-shard:current",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+        "opencode-go:models",
+        "settings:claude-transport",
+        "child-parent:<session>",
+        "session-origin:<session>",
+        "home:<session>",
+        "github:connected",
+        "github:accounts",
+        "github:webhook",
+        "github:ingress",
+        "github:repositories",
+      ],
+      put: [
+        "create-open-github:example/project#3:123",
+        "home:<session>",
+        "session-origin:<session>",
+        "homes:any",
+      ],
+      delete: ["create-open-github:example/project#3:123"],
+      list: [],
+      sql: 14,
+      snapshot: 3,
+      commit: 1,
+      rpc: {
+        githubThreadHost: 1,
+        githubCreateFor: 1,
+      },
+    },
+    inbox: {
+      get: [],
+      put: ["taken:123"],
+      delete: ["pending:<at>:123", "inbox:drain"],
+      list: ["pending:", "pending:"],
+      sql: 0,
+      snapshot: 0,
+      commit: 0,
+      rpc: {},
+    },
+    session: {
+      get: [
+        "session-home:adopted",
+        "waiters",
+        "session-home:adopted",
+        "session-home:adopting",
+        "session-meta:2",
+        "settings:default-model",
+        "settings:default-effort",
+        "settings:default-speed",
+        "settings:auto-fallback",
+        "settings:fallback-model",
+        "settings:fallback-effort",
+        "settings:fallback-speed",
+      ],
+      put: [
+        "session-home:adopted",
+        "session-home:adopting",
+        "session-meta:2",
+        "session-home:adopted",
+      ],
+      delete: ["session-home:adopting"],
+      list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
+      sql: 150,
+      snapshot: 3,
+      commit: 4,
+      rpc: {
+        adopt: 1,
+        begin: 1,
+        published: 1,
+        githubDeliver: 1,
+      },
+    },
   },
 };
 
@@ -899,75 +1583,102 @@ it("costs an automatic-review webhook, with the switch off, main's work plus one
   });
 }, 30_000);
 
-it("creates a thread's session in an object, in the keys and calls the description names", async () => {
-  await owner().setSessionObjects(false, undefined, { github: true });
+it("creates a thread's session through its inbox, and `owner` writes no key for the delivery", async () => {
+  await switchGitHubOn();
 
-  const spies = await instrument();
-  const answered = await hook(commentPayload);
+  const delivery = {
+    installationId: 7,
+    repository: "example/project",
+    number: 3,
+    commentId: 123,
+    sender: "trusted",
+    content: "Read the README",
+  };
 
-  expect(answered).toMatchObject({ status: 202, created: true });
+  const key = githubThreadKey(delivery);
 
-  // SAFETY: a 202 GitHub admission answers the id of the session it admitted.
-  const id = String((answered as { id: string }).id);
+  const spies = await instrumentAll(key);
 
-  expect(normalized(measure(spies), [id])).toEqual(COST.create);
+  expect(await hook(commentPayload)).toEqual({ status: 202 });
+  expect(pinnedAll(measureAll(spies), [])).toEqual(COST3.createWebhook);
 
-  // The four RPCs of the description: `adopt` + `begin` + `published` (the creation), then the
-  // delivery's own `githubDeliver`; and the marker the transaction wrote is gone.
-  const thread = await runInDurableObject(owner(), (agent) =>
-    agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
-  );
+  // The one fact the redesign is for: a routing `owner` writes no key at all for a delivery it
+  // hands to an inbox (no receipt, no marker, no wait).
+  expect(COST3.createWebhook.owner.put).toEqual([]);
+  expect(COST3.createWebhook.owner.delete).toEqual([]);
 
-  expect(thread?.threads["example/project#3"]).toEqual({
-    publicId: id,
-    events: { "123": expect.any(Number) },
+  // The inbox holds it durably before answering: `seen:` (dedupe), `pending:` (the retry) and, on
+  // its first delivery, the readable thread key.
+  expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "pending:<at>:123", "seen:123"]);
+
+  clearAll(spies);
+  await runInboxAlarm(key);
+
+  const threads = await threadsOf();
+  const id = String(threads?.threads[key]?.publicId);
+
+  expect(id).not.toBe("undefined");
+  expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.createAlarm);
+
+  // A thread whose session lives in an object has a `publicId` and no conversation, and `owner`
+  // writes no receipt for the delivery: the inbox's `taken:` is the record it was taken.
+  expect(threads?.threads[key]).toEqual({ publicId: id, events: {} });
+  expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "seen:123", "taken:123"]);
+  expect(await ownerKeysWithPrefix("create-open-github:")).toEqual([]);
+
+  // The creation began the one session, and the delivery is its one task.
+  // SAFETY: a 202 GitHub admission names a public id it minted, which names its home.
+  const publicId = id as PublicSessionId;
+
+  expect(await conversationsOf(publicId)).toHaveLength(1);
+  expect(await deliveriesOf(publicId)).toMatchObject({
+    "123": { task: expect.any(Number) },
   });
+}, 90_000);
 
-  const markers = await runInDurableObject(owner(), async (_, state) => [
-    ...(await state.storage.list({ prefix: "create-open-github:" })).keys(),
-  ]);
-
-  expect(markers).toEqual([]);
-}, 60_000);
-
-it("delivers a later comment to the same object-hosted session, one RPC and one receipt", async () => {
-  await owner().setSessionObjects(false, undefined, { github: true });
+it("delivers a later comment through the inbox, and `owner` still writes no key", async () => {
+  await switchGitHubOn();
 
   // The first delivery's own task is a different window: let it post and settle before measuring.
   const reviews: PostedReview[] = [];
   const posted: string[] = [];
   reviewMock(reviews, posted);
 
-  const first = await hook(commentPayload);
+  expect((await hook(commentPayload)).status).toBe(202);
 
-  expect(first).toMatchObject({ status: 202, created: true });
+  const key = "example/project#3";
+
+  await drainInbox(key);
   await expect.poll(() => posted.length, { timeout: 30_000 }).toBe(1);
 
-  // SAFETY: a 202 GitHub admission answers the id of the session it admitted.
-  const id = String((first as { id: string }).id);
+  const first = await threadsOf();
+  const id = String(first?.threads[key]?.publicId);
 
-  const delivery = {
-    installationId: 7,
-    repository: "example/project",
-    number: 3,
-    commentId: 124,
-    sender: "trusted",
-    content: "Read the README again",
-  };
+  const spies = await instrumentAll(key);
+  const later = { ...commentPayload, comment: { ...commentPayload.comment, id: 124 } };
 
-  const spies = await instrument();
+  expect((await hook(later)).status).toBe(202);
+  expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.laterWebhook);
+  expect(COST3.laterWebhook.owner.put).toEqual([]);
+  expect(COST3.laterWebhook.owner.delete).toEqual([]);
 
-  // A later delivery of an object-hosted thread: `owner` routes it and hands it to the thread's
-  // inbox, which stores it before answering; its own alarm delivers it to the session.
-  const inbox = env.GITHUB_INBOX.getByName(githubInboxName(githubThreadKey(delivery)));
+  clearAll(spies);
+  await runInboxAlarm(key);
 
-  expect(await inbox.accept(githubThreadKey(delivery), delivery)).toMatchObject({ accepted: true });
-  await runInDurableObject(inbox, (inbox) => inbox.alarm());
+  expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.laterAlarm);
 
-  console.log("COST.later", JSON.stringify(normalized(measure(spies), [id])));
-}, 60_000);
+  // One inbox for the thread, and both deliveries are known and taken; `owner` wrote no receipt.
+  expect(await inboxKeysOf(key)).toEqual([
+    "inbox:thread",
+    "seen:123",
+    "seen:124",
+    "taken:123",
+    "taken:124",
+  ]);
+  expect((await threadsOf())?.threads[key]).toEqual({ publicId: id, events: {} });
+}, 90_000);
 
-it("reviews a pull request end to end, creation, prompt and hand-off, from an object", async () => {
+it("reviews a pull request end to end through the inbox, creation, prompt and hand-off", async () => {
   expect(
     await owner().automationCreate({
       name: "Review pull requests",
@@ -976,14 +1687,16 @@ it("reviews a pull request end to end, creation, prompt and hand-off, from an ob
     }),
   ).not.toHaveProperty("error");
 
-  await owner().setSessionObjects(false, undefined, { github: true });
+  await switchGitHubOn();
 
   const reviews: PostedReview[] = [];
   reviewMock(reviews);
 
-  const spies = await instrument();
+  const key = `review:example/project#8@${sha}`;
+  const spies = await instrumentAll(key);
 
   expect((await hook(reviewPayload, "pull_request")).status).toBe(202);
+  await runInboxAlarm(key);
 
   await expect.poll(() => reviews.length, { timeout: 30_000 }).toBe(1);
   await expect
@@ -998,69 +1711,71 @@ it("reviews a pull request end to end, creation, prompt and hand-off, from an ob
     )
     .toMatchObject({ sha, blocking: 0, findings: 0 });
 
-  const threads = await runInDurableObject(owner(), (agent) =>
-    agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
-  );
-
-  const id = String(threads?.threads[`review:example/project#8@${sha}`]?.publicId);
-
-  expect(normalized(measure(spies), [id])).toEqual(COST.review);
+  const threads = await threadsOf();
+  const id = String(threads?.threads[key]?.publicId);
 
   expect(id).not.toBe("undefined");
-}, 90_000);
+  expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.review);
 
-it("parks a delivery that arrives before its session exists, then drains it once", async () => {
-  await owner().setSessionObjects(false, undefined, { github: true });
+  // The review posted once, `owner` wrote no receipt for the delivery, and the inbox took it.
+  expect(reviews).toHaveLength(1);
+  expect(threads?.threads[key]).toEqual({ publicId: id, events: {}, at: expect.any(Number) });
+  expect(await inboxKeysOf(key)).toEqual([
+    "inbox:thread",
+    `seen:review:${sha}`,
+    `taken:review:${sha}`,
+  ]);
+}, 120_000);
 
-  // A creation that dies at its adoption: the marker and the thread record stay, and the session is
-  // adopted nowhere, which is exactly the creation window a delivery can arrive in.
-  vi.spyOn(Agent.prototype, "adopt").mockResolvedValueOnce({
-    error: "the object was wedged",
-  });
+it("holds a delivery whose session does not exist yet, and takes it on the next alarm", async () => {
+  await switchGitHubOn();
 
-  expect((await hook(commentPayload)).status).toBe(503);
+  const delivery = {
+    installationId: 7,
+    repository: "example/project",
+    number: 3,
+    commentId: 124,
+    sender: "trusted",
+    content: "Read the README again",
+  };
 
-  const spies = await instrument();
+  const key = githubThreadKey(delivery);
 
-  const answered = await hook({
-    ...commentPayload,
-    comment: { ...commentPayload.comment, id: 124 },
-  });
+  expect((await hook(commentPayload)).status).toBe(202);
 
-  expect(answered).toMatchObject({ status: 202 });
+  const spies = await instrumentAll(key);
 
-  // SAFETY: a 202 GitHub admission answers the id of the session it admitted.
-  const id = String((answered as { id: string }).id);
+  // The creation cannot run this time (the switch's own failure mode: no model, a refused
+  // adoption): the drain keeps the delivery and re-arms with its backoff.
+  vi.spyOn(Agent.prototype, "githubCreateFor").mockResolvedValueOnce({ error: "not now" });
 
-  expect(normalized(measure(spies), [id])).toEqual(COST.window);
+  await runInboxAlarm(key);
 
-  // The delivery waited under its own marker, which is what the description's second temporary key
-  // family is, and `owner` wrote no receipt for it (`commit: 0`).
-  const waiting = await runInDurableObject(owner(), async (_, state) =>
-    state.storage.get("create-open-github-wait:example/project#3:124"),
-  );
+  expect(pinnedAll(measureAll(spies), [])).toEqual(COST3.heldFail);
 
-  expect(waiting).toMatchObject({
-    thread: "example/project#3",
-    publicId: id,
-    delivery: { commentId: 124 },
-  });
+  // Still pending, still seen, its retry recorded: nothing is lost and nothing was delivered.
+  expect(await inboxKeysOf(key)).toEqual([
+    "inbox:drain",
+    "inbox:thread",
+    "pending:<at>:123",
+    "seen:123",
+  ]);
 
-  clear(spies);
-  await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+  clearAll(spies);
+  await runInboxAlarm(key);
 
-  // The repair finishes the creation and drains what waited: `adopt` + `begin` + `published`, then
-  // the waited delivery's `githubDeliver` (asked twice: once before the session was begun, which the
-  // drain leaves parked, and once after), one `list` per drain attempt, and both markers removed.
-  expect(normalized(measure(spies), [id])).toEqual(COST.drain);
+  const threads = await threadsOf();
+  const id = String(threads?.threads[key]?.publicId);
 
-  const after = await runInDurableObject(owner(), async (_, state) => ({
-    waiting: [...(await state.storage.list({ prefix: "create-open-github-wait:" })).keys()],
-    claims: [...(await state.storage.list({ prefix: "create-open-github:" })).keys()],
-  }));
+  expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.heldRetry);
+  expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "seen:123", "taken:123"]);
 
-  expect(after).toEqual({ waiting: [], claims: [] });
-}, 60_000);
+  // SAFETY: the creation named a public id, which names its home.
+  const publicId = id as PublicSessionId;
+
+  expect(await conversationsOf(publicId)).toHaveLength(1);
+  expect(await deliveriesOf(publicId)).toMatchObject({ "123": { task: expect.any(Number) } });
+}, 120_000);
 
 it("adds nothing to a non-GitHub request with nothing homed and the switch off", async () => {
   // One read first, so the table is a steady-state list and not the object's own first-load work.
@@ -1079,7 +1794,7 @@ it("adds nothing to a non-GitHub request with nothing homed and the switch off",
   expect(measured.received).toEqual({});
 }, 30_000);
 
-it("writes no token or credential into the session object or the temporary markers", async () => {
+it("writes no token or credential into a session object or an inbox", async () => {
   expect(
     await owner().automationCreate({
       name: "Review pull requests",
@@ -1088,25 +1803,61 @@ it("writes no token or credential into the session object or the temporary marke
     }),
   ).not.toHaveProperty("error");
 
-  await owner().setSessionObjects(false, undefined, { github: true });
+  await switchGitHubOn();
 
   const reviews: PostedReview[] = [];
   const posted: string[] = [];
+
   reviewMock(reviews, posted);
 
-  expect((await hook(commentPayload)).status).toBe(202);
-  expect((await hook(reviewPayload, "pull_request")).status).toBe(202);
+  // Two real deliveries, accepted straight into their inboxes: a scan needs the objects a delivery
+  // builds, not the webhook in front of them, and a delivery of its own so nothing is deduped.
+  const commentKey = "example/project#3";
+  const reviewKey = `review:example/project#8@${sha}`;
+
+  const commentDelivery = {
+    installationId: 7,
+    repository: "example/project",
+    number: 3,
+    commentId: 900,
+    sender: "trusted",
+    content: "Read the README",
+  };
+
+  const reviewDelivery = {
+    kind: "review" as const,
+    installationId: 7,
+    repository: "example/project",
+    number: 8,
+    sha,
+    sender: "trusted",
+  };
+
+  // `reset()` does not always clear an inbox that a previous test's `abortAllDurableObjects` left
+  // with a scheduled alarm, so this test owns its inboxes: a scan of an object built here.
+  for (const key of [commentKey, reviewKey])
+    await runInDurableObject(inboxOf(key), async (_, state) => state.storage.deleteAll());
+
+  expect(await inboxOf(commentKey).accept(commentKey, commentDelivery)).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+  expect(await inboxOf(reviewKey).accept(reviewKey, reviewDelivery)).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+
+  await drainInbox(commentKey);
+  await drainInbox(reviewKey);
 
   await expect.poll(() => reviews.length, { timeout: 30_000 }).toBe(1);
   await expect.poll(() => posted.length, { timeout: 30_000 }).toBe(1);
 
-  const threads = await runInDurableObject(owner(), (agent) =>
-    agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
-  );
+  const threads = await threadsOf();
 
   const homes = [
-    String(threads?.threads["example/project#3"]?.publicId),
-    String(threads?.threads[`review:example/project#8@${sha}`]?.publicId),
+    String(threads?.threads[commentKey]?.publicId),
+    String(threads?.threads[reviewKey]?.publicId),
   ];
 
   expect(homes.every((home) => home.length > 0)).toBe(true);
@@ -1119,23 +1870,22 @@ it("writes no token or credential into the session object or the temporary marke
     pem.split("\n")[1] ?? "unused",
   ];
 
-  for (const home of homes) {
-    const dump = await dumpOf(sessionObjectNameOf(home));
+  // The session object's storage and SQL, and the inbox's: neither holds a GitHub or model secret.
+  const inboxes = new Set([githubInboxName(commentKey), githubInboxName(reviewKey)]);
 
-    // The scan really looked at the session: its storage and a real table set.
-    expect(dump.length).toBeGreaterThan(2_000);
+  const objects = [...homes.map((home) => sessionObjectNameOf(home)), ...inboxes];
+
+  for (const name of objects) {
+    const dump = await dumpOf(name);
+
+    // The scan really looked at the object: a session object's storage and tables are large, an
+    // inbox holds its three keys.
+    expect(dump.length).toBeGreaterThan(inboxes.has(name) ? 100 : 2_000);
 
     for (const value of forbidden) expect(dump).not.toContain(value);
   }
 
-  // The two temporary marker families, in `owner`: a finished creation leaves none, and a marker
-  // that is still open carries the delivery and an id, never a secret.
-  const markers = await runInDurableObject(owner(), async (_, state) => {
-    const claim = await state.storage.list({ prefix: "create-open-github:" });
-    const wait = await state.storage.list({ prefix: "create-open-github-wait:" });
-
-    return JSON.stringify([...claim.entries(), ...wait.entries()]);
-  });
-
-  for (const value of forbidden) expect(markers).not.toContain(value);
-}, 90_000);
+  // The one temporary key family `owner` still has is the creation marker: a finished creation
+  // leaves none, and one that is still open carries the delivery and an id, never a secret.
+  expect(await ownerKeysWithPrefix("create-open-github:")).toEqual([]);
+}, 120_000);

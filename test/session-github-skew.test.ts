@@ -16,8 +16,8 @@ import {
   GitHubThreads,
   githubClaimKey,
   githubThreadKey,
-  githubWaitingKey,
 } from "../src/github-inbox";
+import { githubInboxName } from "../src/github-inbox-object";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { mintObjectSessionId, type PublicSessionId } from "../src/session-id";
 import { ReviewHandoffs, handoffKey } from "../src/review-handoff";
@@ -179,6 +179,32 @@ async function hook(value: Json, event = "issue_comment") {
   // SAFETY: `TextEncoder` always owns an `ArrayBuffer` (never a `SharedArrayBuffer`), and the RPC
   // takes the raw bytes the signature is checked over.
   return await owner().githubWebhook(bytes.buffer as ArrayBuffer, await sign(body), event);
+}
+
+/** One thread's inbox. */
+const inboxOf = (key: string) => env.GITHUB_INBOX.getByName(githubInboxName(key));
+
+/** One alarm run, driven directly: the runtime does not fire it inside these tests. */
+function runInboxAlarm(key: string) {
+  return runInDurableObject(inboxOf(key), (inbox) => inbox.alarm());
+}
+
+/** The deliveries one inbox still holds, normalised the same way. */
+function pendingKeysOf(key: string) {
+  return runInDurableObject(inboxOf(key), async (_, state) =>
+    [...(await state.storage.list({ prefix: "pending:" })).keys()]
+      .map((stored) => stored.replace(/pending:\d{15}:/, "pending:<at>:"))
+      .sort(),
+  );
+}
+
+/** The deliveries one inbox handed over. */
+function takenOf(key: string) {
+  return runInDurableObject(inboxOf(key), async (_, state) =>
+    [...(await state.storage.list({ prefix: "taken:" })).keys()]
+      .map((stored) => stored.replace(/^taken:/, ""))
+      .sort(),
+  );
 }
 
 /** The GitHub hosts the webhook below reads and the reactions it leaves. */
@@ -424,13 +450,14 @@ it("rollback: this build writes `publicId` with no `id`, and main's admission ca
     events: {},
   });
 
-  // This build reads its own record: the delivery reaches the session the record names, and no new
-  // session, conversation or thread is made.
-  const admitted = await runInDurableObject(owner(), (agent) =>
-    agent["admitGitHubObject"](delivery, agentArg),
-  );
+  // This build reads its own record: the webhook hands the delivery to the thread's inbox, whose
+  // drain delivers it to the session the record names - no new session, conversation or thread.
+  expect(await hook(commentPayload(11))).toMatchObject({ status: 202 });
+  await runInboxAlarm(githubThreadKey(delivery));
 
-  expect(admitted).toMatchObject({ status: 202, id: publicId, created: false });
+  expect((await threadsOf())?.threads[githubThreadKey(delivery)]).toEqual({ publicId, events: {} });
+  expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
+  expect(await takenOf(githubThreadKey(delivery))).toEqual([deliveryKey(delivery)]);
 
   // What main's admission would do with that record, pinned as far as this checkout can measure it:
   // main passes `thread.id` (undefined here) to `tx.createTask` exactly as below, so its admission
@@ -461,8 +488,11 @@ it("rollback: this build writes `publicId` with no `id`, and main's admission ca
   // on and rolled back while object-hosted threads are live.
 }, 60_000);
 
-it("an older object without githubDeliver: 503, nothing twice, one delivery once it answers", async () => {
+it("an older object without githubDeliver: the webhook still answers 202 and the inbox retries once it does", async () => {
   await switchGitHubOn();
+
+  const delivery = comment(11);
+  const key = githubThreadKey(delivery);
 
   // The shape an older session object has: the method is not there at all. Rejecting the call is
   // how that crosses an RPC boundary; the prototype is untouched.
@@ -470,11 +500,15 @@ it("an older object without githubDeliver: 503, nothing twice, one delivery once
     .spyOn(Agent.prototype, "githubDeliver")
     .mockRejectedValueOnce(new TypeError('The RPC receiver does not implement "githubDeliver".'));
 
-  expect(await hook(commentPayload(11))).toMatchObject({ status: 503 });
+  // An answer this build can rely on, even though no session took the delivery yet: the inbox holds
+  // it, so the webhook has nothing to retry and GitHub is told 202, not 503.
+  expect(await hook(commentPayload(11))).toEqual({ status: 202 });
+
+  await runInboxAlarm(key);
 
   // The creation itself did happen once, and the failed delivery left no receipt: the thread record
-  // names the session, and the object holds no delivery record.
-  const recorded = (await threadsOf())?.threads[githubThreadKey(comment())];
+  // names the session, the object holds no delivery record, and the inbox still holds the delivery.
+  const recorded = (await threadsOf())?.threads[key];
 
   expect(recorded?.publicId).toBeDefined();
 
@@ -484,22 +518,19 @@ it("an older object without githubDeliver: 503, nothing twice, one delivery once
   expect(recorded?.events).toEqual({});
   expect(await deliveriesOf(publicId)).toBeUndefined();
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
+  expect(await pendingKeysOf(key)).toEqual([`pending:<at>:${deliveryKey(delivery)}`]);
+  expect(await takenOf(key)).toEqual([]);
 
   // The retry, with the method back: one delivery, one task, and the same single session.
   deliver.mockRestore();
-
-  expect(await hook(commentPayload(11))).toMatchObject({
-    status: 202,
-    id: publicId,
-    created: false,
-  });
+  await runInboxAlarm(key);
 
   const deliveries = await deliveriesOf(publicId);
 
-  expect(Object.keys(deliveries ?? {})).toEqual([deliveryKey(comment())]);
-  expect((await threadsOf())?.threads[githubThreadKey(comment())]?.events).toEqual({
-    [deliveryKey(comment())]: expect.any(Number),
-  });
+  expect(Object.keys(deliveries ?? {})).toEqual([deliveryKey(delivery)]);
+  expect(await pendingKeysOf(key)).toEqual([]);
+  expect(await takenOf(key)).toEqual([deliveryKey(delivery)]);
+  expect((await threadsOf())?.threads[key]?.events).toEqual({});
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
 }, 60_000);
 
@@ -511,6 +542,14 @@ it("an older object without githubDeliveryLive: the join waits, then proceeds on
 
   // `owner`'s records: the previous review lives in an object and was delivered; the next review's
   // record names it as its predecessor.
+  await runInDurableObject(inboxOf(githubThreadKey(previous)), (_, state) =>
+    state.storage.put({
+      "inbox:thread": githubThreadKey(previous),
+      [`seen:${deliveryKey(previous)}`]: 1,
+      [`taken:${deliveryKey(previous)}`]: 1,
+    }),
+  );
+
   await runInDurableObject(owner(), (agent) =>
     agent["harness"].commit(async (tx) => {
       const state = await tx.doc(GitHubThreads);
@@ -639,24 +678,42 @@ it("a review handed off to an older owner keeps its post and records no round", 
 }, 90_000);
 
 it("older stored shapes are read as what they are, not guessed at", async () => {
+  // (1) A creation marker without `startedOn`: the shape a build before that field wrote. A first
+  // delivery on main's own path (the switch off) dies at its adoption, leaving exactly that marker,
+  // and the repair finishes it.
+  const delivery = comment(11);
+  const key = githubThreadKey(delivery);
+
   await switchGitHubOn();
 
-  // (1) A creation marker without `startedOn`: the shape a build before that field wrote. A first
-  // delivery then dies at its adoption, leaving exactly that marker, and the repair finishes it.
-  const delivery = comment(11);
-
+  // The creation the inbox runs, with its adoption refused: the marker stays, exactly as an older
+  // build's would, and this build's repair finishes it.
   vi.spyOn(Agent.prototype, "adopt").mockResolvedValueOnce({ error: "the object was wedged" });
 
-  expect(await hook(commentPayload(11))).toMatchObject({ status: 503 });
+  expect(
+    await runInDurableObject(owner(), (agent) => agent["githubCreateFor"](key, delivery)),
+  ).toMatchObject({ error: expect.any(String) });
 
-  const marker = githubClaimKey(githubThreadKey(delivery), deliveryKey(delivery));
+  const marker = githubClaimKey(key, deliveryKey(delivery));
 
   const stored = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<{ startedOn?: unknown; publicId: string }>(marker),
   );
 
   expect(stored).toBeDefined();
-  expect(stored).not.toHaveProperty("startedOn");
+
+  // The field an older build did not write: the shape this build must still read.
+  if (stored?.startedOn !== undefined) {
+    const { startedOn: _older, ...older } = stored;
+
+    await runInDurableObject(owner(), (_, state) => state.storage.put(marker, older));
+  }
+
+  expect(
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.get<{ startedOn?: unknown }>(marker),
+    ),
+  ).not.toHaveProperty("startedOn");
 
   await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 
@@ -675,6 +732,8 @@ it("older stored shapes are read as what they are, not guessed at", async () => 
 
   expect(adopted).toMatchObject({ begun: true });
   expect(adopted).not.toHaveProperty("startedOn");
+
+  await switchGitHubOn();
 
   // (2) A thread record without `at` or `previous`: a review this build admits next is ordered from
   // `latestReview`, the records that existed before those fields — here, none — so it gets `at` and
@@ -696,11 +755,14 @@ it("older stored shapes are read as what they are, not guessed at", async () => 
 
   const newer = review("d".repeat(40));
 
-  const admitted = await runInDurableObject(owner(), (agent) =>
-    agent["admitGitHubObject"](newer, agentArg),
-  );
+  const newerKey = githubThreadKey(newer);
 
-  expect(admitted).toMatchObject({ status: 202, created: true });
+  expect(await inboxOf(newerKey).accept(newerKey, newer)).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+
+  await runInboxAlarm(newerKey);
 
   const records = (await threadsOf())?.threads ?? {};
 
@@ -715,47 +777,83 @@ it("older stored shapes are read as what they are, not guessed at", async () => 
   expect(records[githubThreadKey(newer)]).not.toHaveProperty("after");
 }, 60_000);
 
-it("a wait marker of an unknown shape is kept, and the ones after it are delivered", async () => {
+it("an inbox record and an answer of an unknown shape are logged, left, and lose nothing", async () => {
   const delivery = comment(11);
   const publicId = await created(delivery);
+  const key = githubThreadKey(delivery);
 
-  // A newer build's marker: a shape this build cannot decode, holding a delivery GitHub was already
-  // told is accepted, and — after it — a readable one.
-  const unknown = githubWaitingKey(githubThreadKey(delivery), "unknown");
-  const readable = comment(12);
+  // A newer build's pending record, sorted after this build's own: it cannot be read, so it is left
+  // exactly as it is and logged once, while the readable delivery before it still goes.
+  const unknown = `pending:${"9".repeat(15)}:unknown`;
 
-  await runInDurableObject(owner(), (_, state) =>
+  await runInDurableObject(inboxOf(key), (_, state) =>
     state.storage.put({
-      [unknown]: { thread: githubThreadKey(delivery), publicId, at: 1 },
-      [githubWaitingKey(githubThreadKey(delivery), deliveryKey(readable))]: {
-        thread: githubThreadKey(delivery),
-        publicId,
-        delivery: readable,
-        at: 2,
-      },
+      [`seen:${deliveryKey(delivery)}`]: 1,
+      [`pending:${"1".repeat(15)}:${deliveryKey(delivery)}`]: { thread: key, delivery, at: 1 },
+      [unknown]: { newer: { owner: "a build after this one" } },
     }),
   );
 
   const warn = vi.spyOn(console, "warn");
 
-  await runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
+  await runInboxAlarm(key);
+  await runInboxAlarm(key);
 
-  // The unreadable marker is left byte for byte, logged once, and does not block the readable one.
-  expect(await runInDurableObject(owner(), (_, state) => state.storage.get(unknown))).toEqual({
-    thread: githubThreadKey(delivery),
-    publicId,
-    at: 1,
+  // The readable one was taken exactly once; the unknown record is byte for byte where it was, and
+  // the log names it once even though every alarm run meets it again.
+  expect(Object.keys((await deliveriesOf(publicId)) ?? {})).toEqual([deliveryKey(delivery)]);
+  expect(await runInDurableObject(inboxOf(key), (_, state) => state.storage.get(unknown))).toEqual({
+    newer: { owner: "a build after this one" },
   });
+  expect(warn.mock.calls.filter((call) => call[0] === "github_inbox_unreadable")).toHaveLength(1);
+
+  // An answer this build cannot read is the other side of the same rule: the delivery is kept, the
+  // refusal is logged, and the next alarm with a readable answer takes it - exactly once.
+  const later = comment(12);
+
+  expect(await inboxOf(key).accept(key, later)).toEqual({ accepted: true, duplicate: false });
+
+  // SAFETY: an answer a later build writes is exactly a shape this one cannot read.
+  const unreadable = { mystery: true } as never;
+
+  const host = vi.spyOn(Agent.prototype, "githubThreadHost").mockResolvedValueOnce(unreadable);
+
+  await runInboxAlarm(key);
+
+  // The unreadable record is still there beside it: kept, not lost, and never delivered.
+  expect(await pendingKeysOf(key)).toEqual([
+    `pending:<at>:${deliveryKey(later)}`,
+    "pending:<at>:unknown",
+  ]);
   expect(
-    await runInDurableObject(owner(), (_, state) =>
-      state.storage.get(githubWaitingKey(githubThreadKey(delivery), deliveryKey(readable))),
-    ),
-  ).toBeUndefined();
-  expect(Object.keys((await deliveriesOf(publicId)) ?? {})).toContain(deliveryKey(readable));
+    warn.mock.calls.filter((call) => call[0] === "github_inbox_host_refused").length,
+  ).toBeGreaterThan(0);
 
-  const logged = warn.mock.calls.filter((call) => call[0] === "github_waiting_unreadable");
+  host.mockRestore();
+  await runInboxAlarm(key);
 
-  expect(logged).toHaveLength(1);
+  expect(Object.keys((await deliveriesOf(publicId)) ?? {}).sort()).toEqual(
+    [deliveryKey(delivery), deliveryKey(later)].sort(),
+  );
+  expect(await pendingKeysOf(key)).toEqual(["pending:<at>:unknown"]);
+  expect(await takenOf(key)).toEqual([deliveryKey(later), deliveryKey(delivery)].sort());
+}, 60_000);
+
+it("an older owner delivers straight to the object, as it did before the inbox: one task, once", async () => {
+  const delivery = comment(11);
+  const publicId = await created(delivery);
+  const stub = session(publicId);
+
+  // No inbox is involved: this is the call main's `admitGitHubObject` made to a session object, and
+  // the object this build runs still takes it.
+  const first = await stub.githubDeliver(delivery);
+
+  expect(first).toEqual({ task: expect.any(String) });
+
+  // Main's own redelivery (a webhook GitHub retried) is the same task, not a second one.
+  expect(await stub.githubDeliver(delivery)).toEqual(first);
+  expect(Object.keys((await deliveriesOf(publicId)) ?? {})).toEqual([deliveryKey(delivery)]);
+  expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
 }, 60_000);
 
 it("the review join slows after 1,440 asks, logs once, and never ends itself", async () => {
@@ -850,21 +948,23 @@ it("the review join slows after 1,440 asks, logs once, and never ends itself", a
   // own thread and delivery.
   prompt.mockRestore();
 
-  const next = review("2".repeat(40));
+  const next = review();
+  const nextKey = githubThreadKey(next);
 
-  const admitted = await runInDurableObject(owner(), (agent) =>
-    agent["admitGitHubObject"](next, agentArg),
-  );
+  // Admitted as the inbox admits it: this head is a new thread, so its session is created and the
+  // delivery taken, once.
+  expect(await inboxOf(nextKey).accept(nextKey, next)).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+  await runInboxAlarm(nextKey);
 
-  expect(admitted).toMatchObject({ status: 202, created: true });
+  const thread = (await threadsOf())?.threads[nextKey];
 
-  // SAFETY: a 202 GitHub admission answers the id of the session it admitted.
-  const nextId = String((admitted as { id: string }).id);
+  expect(thread).toMatchObject({ publicId: expect.any(String) });
 
-  expect((await threadsOf())?.threads[githubThreadKey(next)]).toMatchObject({ publicId: nextId });
-
-  // SAFETY: a 202 GitHub admission answers a public id it minted, which names its home.
-  const nextPublicId = nextId as PublicSessionId;
+  // SAFETY: the creation above named a public id, and the record was read back from `owner`.
+  const nextPublicId = thread?.publicId as PublicSessionId;
 
   expect(await deliveriesOf(nextPublicId)).toMatchObject({
     [deliveryKey(next)]: { task: expect.any(Number) },
