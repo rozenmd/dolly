@@ -5069,60 +5069,80 @@ it("lets an object automation run and its worker use the tracker at a hosted run
   );
 }, 90_000);
 
-it("repairs a one-off that crashed before its marker, after owner restarts", async () => {
-  model(() => answer("Repaired one-off"));
-  await switchOn();
+it.for([false, true])(
+  "repairs a one-off that crashed before its marker after restart (rollback: %s)",
+  async (rollback) => {
+    const requests = model(() => answer("Repaired one-off"));
+    await switchOn();
 
-  const due = Date.now() + 120_000;
-  const fired = due + 1_000;
+    const due = Date.now() + 120_000;
+    const fired = due + 1_000;
 
-  const automation = await create({
-    name: "Interrupted one-off",
-    prompt: "Do the thing",
-    runAt: new Date(due).toISOString(),
-  });
+    const automation = await create({
+      name: "Interrupted one-off",
+      prompt: "Do the thing",
+      runAt: new Date(due).toISOString(),
+    });
 
-  vi.spyOn(Date, "now").mockReturnValue(fired);
-  await runInDurableObject(owner(), async (agent) => {
-    const start = agent["startAutomationRun"];
-    agent["startAutomationRun"] = async () => {
-      throw new Error("owner died before its marker");
-    };
+    vi.spyOn(Date, "now").mockReturnValue(fired);
+    await runInDurableObject(owner(), async (agent) => {
+      const start = agent["startAutomationRun"];
+      agent["startAutomationRun"] = async () => {
+        throw new Error("owner died before its marker");
+      };
 
-    try {
-      await expect(agent["automations"].fireDue()).rejects.toThrow("owner died before its marker");
-    } finally {
-      agent["startAutomationRun"] = start;
+      try {
+        await expect(agent["automations"].fireDue()).rejects.toThrow(
+          "owner died before its marker",
+        );
+      } finally {
+        agent["startAutomationRun"] = start;
+      }
+    });
+
+    expect(
+      await stored("owner", `create-open:run:${automation.id}:schedule:${due}`),
+    ).toBeUndefined();
+    expect((await runsOf(automation.id))[0]).toMatchObject({
+      status: "running",
+      trigger: "schedule",
+    });
+
+    if (rollback) await switchOff();
+    await abortAllDurableObjects();
+    vi.spyOn(Date, "now").mockReturnValue(fired + 60_000);
+    expect((await runByHand(automation.id)).body).toEqual({
+      error: "This automation is already running",
+    });
+
+    await alarmAt(fired + 60_000);
+
+    await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+    const rows = await runInDurableObject(
+      owner(),
+      async (agent) =>
+        (await agent["harness"].snapshot(AutomationDoc, automation.id, BACKGROUND_CONTEXT))?.state
+          ?.runs,
+    );
+
+    expect(rows).toEqual([
+      expect.objectContaining({ key: `schedule:${due}`, trigger: "schedule", at: fired }),
+    ]);
+    await alarmAt(fired + 120_000);
+    expect(requests).toHaveLength(1);
+
+    if (rollback) {
+      const manual = await runByHand(automation.id);
+
+      expect(manual.status).toBe(202);
+      expect(manual.body.sessionId).toMatch(/^\d+$/);
+      await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+      expect(await runsOf(automation.id)).toHaveLength(2);
+      expect(requests).toHaveLength(2);
     }
-  });
-
-  expect(await stored("owner", `create-open:run:${automation.id}:schedule:${due}`)).toBeUndefined();
-  expect((await runsOf(automation.id))[0]).toMatchObject({
-    status: "running",
-    trigger: "schedule",
-  });
-
-  await abortAllDurableObjects();
-  vi.spyOn(Date, "now").mockReturnValue(fired + 60_000);
-  expect((await runByHand(automation.id)).body).toEqual({
-    error: "This automation is already running",
-  });
-
-  await alarmAt(fired + 60_000);
-
-  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
-
-  const rows = await runInDurableObject(
-    owner(),
-    async (agent) =>
-      (await agent["harness"].snapshot(AutomationDoc, automation.id, BACKGROUND_CONTEXT))?.state
-        ?.runs,
-  );
-
-  expect(rows).toEqual([
-    expect.objectContaining({ key: `schedule:${due}`, trigger: "schedule", at: fired }),
-  ]);
-});
+  },
+);
 
 it("bounds a hung inline begin and repairs the same session", async () => {
   model(() => answer("Repaired begin"));

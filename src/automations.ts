@@ -1391,8 +1391,12 @@ export class Automations {
     return { error: "Run not started; try again" };
   }
 
-  async nextWake() {
-    const times = Object.values(await this.index()).flatMap((entry) =>
+  async nextWake(onIndexed?: () => void) {
+    const entries = Object.values(await this.index());
+
+    if (entries.length > 0) onIndexed?.();
+
+    const times = entries.flatMap((entry) =>
       entry.nextRunAt === undefined ? [] : [entry.nextRunAt],
     );
 

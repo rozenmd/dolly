@@ -9705,7 +9705,7 @@ export class Agent extends DurableObject<Env> {
       const needsRepair = yield* attempt("web.creation.probe", async () => {
         const open = await this.ctx.storage.list({ prefix: CREATION_MARKER_PREFIX, limit: 1 });
 
-        return open.size > 0 || (await this.automationObjectRuns().enabled());
+        return open.size > 0;
       });
 
       if (needsRepair) this.webRepairAt = Date.now();
@@ -11444,7 +11444,11 @@ export class Agent extends DurableObject<Env> {
 
     this.automationWake =
       this.role === "owner"
-        ? yield* attempt("automations.wake", () => this.automations.nextWake())
+        ? yield* attempt("automations.wake", () =>
+            this.automations.nextWake(() => {
+              this.webRepairAt = Date.now();
+            }),
+          )
         : undefined;
 
     yield* attempt("automations.reviews.migrate", () => this.migrateReviews()).pipe(
@@ -16991,8 +16995,6 @@ export class Agent extends DurableObject<Env> {
   private indexedRunRepairAfter?: string;
 
   private async repairIndexedAutomationRuns(limit: number): Promise<WebRepairPass> {
-    if (!(await this.automationObjectRuns().enabled())) return { unfinished: 0, more: false };
-
     const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
 
     const ids = Object.keys(index?.automations ?? {})
