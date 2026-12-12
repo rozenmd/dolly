@@ -144,7 +144,7 @@ it("accepts the delivery of the thread its creation recorded", async () => {
   expect(await stub.githubDeliver(delivery)).toEqual({ task: expect.any(String) });
 });
 
-it("refuses another thread's delivery, starting nothing, and its inbox keeps it pending", async () => {
+it("refuses another thread's delivery, starting nothing, and blocks it without marking it taken", async () => {
   const publicId = await created(comment(11));
   const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
@@ -168,9 +168,12 @@ it("refuses another thread's delivery, starting nothing, and its inbox keeps it 
   await runInDurableObject(inbox, (object) => real.call(object));
 
   expect(await deliveriesOf(publicId)).toBeUndefined();
-  expect(await inbox.pending(thread, deliveryKey(other))).toEqual({ pending: true });
+  expect(await inbox.pending(thread, deliveryKey(other))).toEqual({
+    pending: false,
+    blocked: true,
+  });
 
-  expect(await stub.githubDeliver(other)).toEqual({ error: expect.any(String) });
+  expect(await stub.githubDeliver(other)).toEqual({ error: expect.any(String), invalid: true });
 });
 
 it("accepts any thread's delivery for a session adopted before the thread was recorded", async () => {

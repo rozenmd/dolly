@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
-import { GitHubDeliverySchema, githubThreadKey } from "./github-inbox";
+import { GitHubDeliverAnswerSchema, GitHubDeliverySchema, githubThreadKey } from "./github-inbox";
 import { deliveryKey, type GitHubDelivery } from "./github-webhook";
 
 const OWNER = "owner";
@@ -51,10 +51,13 @@ export function githubInboxName(threadKey: string): string {
   return `github-inbox-${lane(0xcbf29ce484222325n, 0x100000001b3n)}${lane(0x84222325cbf29ce4n, 0x100000001b3n)}`;
 }
 
+const Blocked = Schema.Literals(["missing-session", "invalid-thread"]);
+
 const Pending = Schema.Struct({
   thread: Schema.String,
   delivery: GitHubDeliverySchema,
   at: Schema.Number,
+  blocked: Schema.optional(Blocked),
 });
 
 type Pending = typeof Pending.Type;
@@ -76,7 +79,10 @@ export const GitHubAcceptAnswer = Schema.Union([
 
 export type GitHubAcceptAnswer = typeof GitHubAcceptAnswer.Type;
 
-export const GitHubPendingAnswer = Schema.Struct({ pending: Schema.Boolean });
+export const GitHubPendingAnswer = Schema.Struct({
+  pending: Schema.Boolean,
+  blocked: Schema.optional(Schema.Literal(true)),
+});
 
 export type GitHubPendingAnswer = typeof GitHubPendingAnswer.Type;
 
@@ -95,13 +101,36 @@ export const GitHubCreateForAnswer = Schema.Union([
 
 export type GitHubCreateForAnswer = typeof GitHubCreateForAnswer.Type;
 
-const DeliverAnswer = Schema.Union([
-  Schema.Struct({ task: Schema.String }),
-  Schema.Struct({ notYet: Schema.Literal(true) }),
-  Schema.Struct({ error: Schema.String }),
+export const GitHubGetOrCreateAnswer = Schema.Union([
+  GitHubCreateForAnswer,
+  Schema.Struct({ taken: Schema.Literal(true) }),
+  Schema.Struct({ blocked: Schema.Literal("invalid-thread") }),
 ]);
 
+export type GitHubGetOrCreateAnswer = typeof GitHubGetOrCreateAnswer.Type;
+
+export const GitHubRepairThreadAnswer = Schema.Union([
+  Schema.Struct({ retry: Schema.Boolean }),
+  Schema.Struct({ missing: Schema.Literal(true) }),
+]);
+
+export type GitHubRepairThreadAnswer = typeof GitHubRepairThreadAnswer.Type;
+
+type DeliveryResult = "taken" | "waiting" | typeof Blocked.Type;
+
+function matchesRow(thread: string, key: string, row: Pending): boolean {
+  return (
+    row.thread === thread &&
+    githubThreadKey(row.delivery) === thread &&
+    key === pendingKey(deliveryKey(row.delivery), row.at)
+  );
+}
+
 export class GitHubInbox extends DurableObject<Env> {
+  private thread: string | undefined;
+  private arrivalVersion = 0;
+  private checkedThrough: string | undefined;
+
   async accept(threadKey: string, event: GitHubDelivery): Promise<GitHubAcceptAnswer> {
     const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
 
@@ -110,33 +139,37 @@ export class GitHubInbox extends DurableObject<Env> {
     if (githubThreadKey(delivery) !== threadKey)
       return { error: "This delivery belongs to another thread." };
 
-    const stored = await this.ctx.storage.get<string>(THREAD_KEY);
-
-    if (stored !== undefined && stored !== threadKey) {
-      console.warn("github_inbox_thread_mismatch", {
-        event: "github_inbox_thread_mismatch",
-        expected: stored,
-        named: threadKey,
-      });
-
-      return { error: "This inbox belongs to another thread." };
-    }
-
     const key = deliveryKey(delivery);
     const seenKey = `${SEEN_PREFIX}${key}`;
 
-    const duplicate = await this.ctx.storage.transaction(async (tx) => {
+    const answer = await this.ctx.storage.transaction(async (tx): Promise<GitHubAcceptAnswer> => {
       const seenAt = await tx.get<number>(seenKey);
+      const stored = await tx.get<string>(THREAD_KEY);
+
+      if (stored !== undefined && stored !== threadKey) {
+        console.warn("github_inbox_thread_mismatch", {
+          event: "github_inbox_thread_mismatch",
+          expected: stored,
+          named: threadKey,
+        });
+
+        return { error: "This inbox belongs to another thread." };
+      }
 
       if (seenAt !== undefined) {
-        if ((await tx.getAlarm()) === null && (await tx.get(pendingKey(key, seenAt))) !== undefined)
-          await tx.setAlarm(Date.now());
+        if ((await tx.getAlarm()) === null) {
+          const row = await tx.get<Pending>(pendingKey(key, seenAt));
 
-        return true;
+          if (row !== undefined && row.blocked === undefined) await tx.setAlarm(Date.now());
+        }
+
+        return { accepted: true, duplicate: true };
       }
 
       const at = Date.now();
 
+      this.arrivalVersion += 1;
+      this.checkedThrough = undefined;
       await tx.put({
         [seenKey]: at,
         [pendingKey(key, at)]: { thread: threadKey, delivery, at } satisfies Pending,
@@ -144,37 +177,52 @@ export class GitHubInbox extends DurableObject<Env> {
       });
       await tx.setAlarm(at);
 
-      return false;
+      return { accepted: true, duplicate: false };
     });
 
-    return { accepted: true, duplicate };
+    if ("accepted" in answer && !answer.duplicate) this.thread = threadKey;
+
+    return answer;
   }
 
   async pending(threadKey: string, deliveryKey: string): Promise<GitHubPendingAnswer> {
-    const stored = await this.ctx.storage.get<string>(THREAD_KEY);
+    const raw = await this.ctx.storage.get(THREAD_KEY);
+    const stored = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(raw));
 
-    if (stored !== undefined && stored !== threadKey) return { pending: true };
+    if (raw !== undefined && stored === undefined) return { pending: true };
 
-    if ((await this.ctx.storage.get(`${SEEN_PREFIX}${deliveryKey}`)) === undefined)
-      return { pending: false };
+    if (stored !== undefined && stored !== threadKey) return { pending: false, blocked: true };
 
-    return { pending: (await this.ctx.storage.get(`${TAKEN_PREFIX}${deliveryKey}`)) === undefined };
+    const at = await this.ctx.storage.get<number>(`${SEEN_PREFIX}${deliveryKey}`);
+
+    if (at === undefined) return { pending: false };
+
+    const key = pendingKey(deliveryKey, at);
+    const read = await this.ctx.storage.get([`${TAKEN_PREFIX}${deliveryKey}`, key]);
+
+    if (read.has(`${TAKEN_PREFIX}${deliveryKey}`)) return { pending: false };
+
+    const row = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(read.get(key)));
+
+    return row !== undefined && (row.blocked !== undefined || !matchesRow(threadKey, key, row))
+      ? { pending: false, blocked: true }
+      : { pending: true };
   }
 
   async alarm(): Promise<void> {
-    const { drained, after } = await this.drain();
+    const state = Option.getOrUndefined(
+      Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
+    );
+
+    const { drained, after } = await this.drain(state?.after);
 
     if (drained) return;
 
     const pending = await this.ctx.storage.list<Pending>({ prefix: PENDING_PREFIX, limit: 1 });
 
     const oldest = [...pending.values()]
-      .map((value) => Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value))?.at)
-      .find((at) => at !== undefined);
-
-    const state = Option.getOrUndefined(
-      Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
-    );
+      .map((value) => Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value)))
+      .find((row) => row !== undefined && row.blocked === undefined)?.at;
 
     const attempts = (state?.attempts ?? 0) + 1;
     const waited = oldest === undefined ? 0 : Date.now() - oldest;
@@ -229,12 +277,12 @@ export class GitHubInbox extends DurableObject<Env> {
     }
   }
 
-  private async drain(): Promise<{ drained: boolean; after?: string }> {
-    const state = Option.getOrUndefined(
-      Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
-    );
-
-    let resume = state?.after;
+  private async drain(resume: string | undefined): Promise<{ drained: boolean; after?: string }> {
+    let armed = false;
+    let thread = this.thread;
+    const arrivalVersion = this.arrivalVersion;
+    let checkedPrefix = resume === undefined || resume === this.checkedThrough;
+    let through = resume;
     let pages = 0;
 
     while (pages < PAGES_PER_DRAIN) {
@@ -251,23 +299,46 @@ export class GitHubInbox extends DurableObject<Env> {
         break;
       }
 
+      if (!armed) {
+        await this.ctx.storage.setAlarm(Date.now() + DRAIN_MAX_MS);
+
+        if (thread === undefined) {
+          thread = Option.getOrUndefined(
+            Schema.decodeUnknownOption(Schema.String)(await this.ctx.storage.get(THREAD_KEY)),
+          );
+          this.thread = thread;
+        }
+
+        armed = true;
+      }
+
       pages += 1;
 
       let found = 0;
 
-      for (const [pendingKey, value] of page.entries()) {
+      for (const [rowKey, value] of page.entries()) {
         const pending = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
 
         if (pending === undefined) {
-          if (!this.unreadable.has(pendingKey)) {
-            this.unreadable.add(pendingKey);
+          checkedPrefix = false;
+
+          if (!this.unreadable.has(rowKey)) {
+            this.unreadable.add(rowKey);
             console.warn("github_inbox_unreadable", {
               event: "github_inbox_unreadable",
-              key: pendingKey,
+              key: rowKey,
             });
           }
 
-          resume = pendingKey;
+          resume = rowKey;
+          continue;
+        }
+
+        if (thread === undefined)
+          return { drained: false, ...(resume !== undefined && { after: resume }) };
+
+        if (!matchesRow(thread, rowKey, pending) || pending.blocked !== undefined) {
+          resume = through = rowKey;
           continue;
         }
 
@@ -275,47 +346,81 @@ export class GitHubInbox extends DurableObject<Env> {
 
         const answered = await this.deliver(pending);
 
-        if (!answered) return { drained: false, ...(resume !== undefined && { after: resume }) };
+        if (answered === "waiting")
+          return { drained: false, ...(resume !== undefined && { after: resume }) };
 
-        await this.ctx.storage.transaction(async (tx) => {
-          await tx.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
-          await tx.delete(pendingKey);
-        });
+        if (answered === "taken") {
+          await this.ctx.storage.transaction(async (tx) => {
+            await tx.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
+            await tx.delete(rowKey);
+          });
+        } else {
+          await this.ctx.storage.put(rowKey, { ...pending, blocked: answered } satisfies Pending);
+        }
 
-        resume = pendingKey;
+        resume = through = rowKey;
       }
 
       if (found > 0) break;
     }
 
-    const left = await this.ctx.storage.list({ prefix: PENDING_PREFIX, limit: 1 });
+    const drained = await this.ctx.storage.transaction(async (tx) => {
+      const startAfter =
+        checkedPrefix && this.arrivalVersion === arrivalVersion ? through : undefined;
 
-    if (left.size > 0) return { drained: false, ...(resume !== undefined && { after: resume }) };
+      const left = await tx.list({
+        prefix: PENDING_PREFIX,
+        limit: 1,
+        ...(startAfter !== undefined && { startAfter }),
+      });
 
-    await this.ctx.storage.delete(DRAIN_KEY);
+      if (left.size > 0 || this.arrivalVersion !== arrivalVersion) {
+        if (!armed) await tx.setAlarm(Date.now() + DRAIN_MAX_MS);
 
-    return { drained: true };
+        this.checkedThrough =
+          this.arrivalVersion === arrivalVersion && startAfter === resume ? resume : undefined;
+
+        return false;
+      }
+
+      await tx.delete(DRAIN_KEY);
+      await tx.deleteAlarm();
+      this.checkedThrough = undefined;
+
+      return true;
+    });
+
+    return { drained, ...(resume !== undefined && { after: resume }) };
   }
 
-  private async deliver(pending: Pending): Promise<boolean> {
+  private async deliver(pending: Pending): Promise<DeliveryResult> {
     const owner = this.env.AGENT.getByName(OWNER);
-    const key = githubThreadKey(pending.delivery);
-
-    let host: GitHubThreadHostAnswer;
+    const key = pending.thread;
+    let host: GitHubThreadHostAnswer | GitHubGetOrCreateAnswer;
 
     try {
-      host = Option.getOrUndefined(
-        Schema.decodeUnknownOption(GitHubThreadHostAnswer)(
-          await owner.githubThreadHost(key, pending.delivery),
-        ),
-      ) ?? { error: "The owner answered a thread host this build cannot read." };
+      try {
+        host = Option.getOrUndefined(
+          Schema.decodeUnknownOption(GitHubGetOrCreateAnswer)(
+            await owner.githubGetOrCreate(key, pending.delivery),
+          ),
+        ) ?? { error: "The owner answered a thread host this build cannot read." };
+      } catch (error) {
+        if (!(error instanceof TypeError && missingRpc(error))) throw error;
+
+        host = Option.getOrUndefined(
+          Schema.decodeUnknownOption(GitHubThreadHostAnswer)(
+            await owner.githubThreadHost(key, pending.delivery),
+          ),
+        ) ?? { error: "The owner answered a thread host this build cannot read." };
+      }
     } catch (error) {
       console.warn("github_inbox_host_failed", {
         event: "github_inbox_host_failed",
         ...details(error instanceof Error ? error : new Error(String(error))),
       });
 
-      return false;
+      return "waiting";
     }
 
     if ("error" in host) {
@@ -324,8 +429,12 @@ export class GitHubInbox extends DurableObject<Env> {
         error: host.error,
       });
 
-      return false;
+      return "waiting";
     }
+
+    if ("taken" in host) return "taken";
+
+    if ("blocked" in host) return host.blocked;
 
     let publicId: string | undefined = "publicId" in host ? host.publicId : undefined;
 
@@ -344,7 +453,7 @@ export class GitHubInbox extends DurableObject<Env> {
           ...details(error instanceof Error ? error : new Error(String(error))),
         });
 
-        return false;
+        return "waiting";
       }
 
       if ("error" in created) {
@@ -353,28 +462,59 @@ export class GitHubInbox extends DurableObject<Env> {
           error: created.error,
         });
 
-        return false;
+        return "waiting";
       }
 
       publicId = created.publicId;
     }
 
+    const result = await this.deliverToSession(publicId, pending.delivery);
+
+    if (result !== "not-yet") return result;
+
+    let repair: GitHubRepairThreadAnswer | undefined;
+
+    try {
+      repair = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubRepairThreadAnswer)(
+          await owner.githubRepairThread(key, publicId),
+        ),
+      );
+    } catch {
+      return "waiting";
+    }
+
+    if (repair === undefined || ("retry" in repair && !repair.retry)) return "waiting";
+
+    const retry = await this.deliverToSession(publicId, pending.delivery);
+
+    if (retry !== "not-yet") return retry;
+
+    return "missing" in repair ? "missing-session" : "waiting";
+  }
+
+  private async deliverToSession(
+    publicId: string,
+    delivery: GitHubDelivery,
+  ): Promise<DeliveryResult | "not-yet"> {
     const session = this.env.AGENT.getByName(`session-${publicId}`);
 
     let answer: unknown;
 
     try {
-      answer = await session.githubDeliver(pending.delivery);
+      answer = await session.githubDeliver(delivery);
     } catch (error) {
       console.warn("github_inbox_deliver_failed", {
         event: "github_inbox_deliver_failed",
         ...details(error instanceof Error ? error : new Error(String(error))),
       });
 
-      return false;
+      return "waiting";
     }
 
-    const delivered = Option.getOrUndefined(Schema.decodeUnknownOption(DeliverAnswer)(answer));
+    const delivered = Option.getOrUndefined(
+      Schema.decodeUnknownOption(GitHubDeliverAnswerSchema)(answer),
+    );
 
     if (delivered === undefined || "error" in delivered || "notYet" in delivered) {
       console.warn("github_inbox_deliver_waiting", {
@@ -382,13 +522,25 @@ export class GitHubInbox extends DurableObject<Env> {
         ...(delivered !== undefined && "error" in delivered && { error: delivered.error }),
       });
 
-      return false;
+      if (delivered !== undefined && "notYet" in delivered) return "not-yet";
+
+      if (delivered !== undefined && "invalid" in delivered) return "invalid-thread";
+
+      return "waiting";
     }
 
-    return true;
+    return "taken";
   }
 
   private readonly unreadable = new Set<string>();
+}
+
+function missingRpc(error: TypeError): boolean {
+  return (
+    error.message.includes("githubGetOrCreate") &&
+    (error.message.includes("does not implement the method") ||
+      error.message.includes('does not implement "'))
+  );
 }
 
 function details(error: Error) {

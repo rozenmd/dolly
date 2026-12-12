@@ -14,6 +14,7 @@ import { headers, signIn } from "./session";
 import type { SavedSession } from "../src/session-contracts";
 import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
+import { sessionObjectNameOf } from "./session-id";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -581,10 +582,10 @@ const wait = async (id: string) =>
 const realNow = Date.now.bind(Date);
 const started = { at: 0 };
 
-async function at(ms: number) {
+async function at(ms: number, object = "owner") {
   await abortAllDurableObjects();
   vi.spyOn(Date, "now").mockImplementation(() => started.at + ms);
-  await runDurableObjectAlarm(env.AGENT.getByName("owner"));
+  await runDurableObjectAlarm(env.AGENT.getByName(object));
 
   await new Promise((resolve) => setTimeout(resolve, 150));
 }
@@ -2053,3 +2054,35 @@ it("shows the session's wait to the owner and lets them cancel it", async () => 
   for (const ms of [20_000, 60_000, 120_000]) await at(ms);
   expect(wakes).toHaveLength(0);
 });
+
+it("a homed PR wait uses owner's automatic review setting", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { web: true });
+
+  const created = await SELF.fetch("https://worker/api/automations", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "Review pull requests",
+      prompt: "Review it.",
+      event: "pull_request",
+    }),
+  });
+
+  expect(created.status).toBe(201);
+  github.checks = [done("lint", "success")];
+  const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
+
+  for (const ms of [20_000, 55_000, 90_000, 125_000, 160_000])
+    await at(ms, sessionObjectNameOf(id));
+  expect(wakes).toHaveLength(0);
+  expect((await wait(id))?.last_seen).toContain("waiting for the automatic review");
+
+  github.reviews = [automaticReview(60, head, "Safe to merge.")];
+  await at(195_000, sessionObjectNameOf(id));
+  await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
+  expect(wakes[0]).toContain("checks passed; new review feedback");
+}, 30_000);

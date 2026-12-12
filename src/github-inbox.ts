@@ -90,7 +90,7 @@ export const GITHUB_DELIVERY_REPLY_MS = 7 * 24 * 60 * 60_000;
 export const GitHubDeliverAnswerSchema = Schema.Union([
   Schema.Struct({ task: Schema.String }),
   Schema.Struct({ notYet: Schema.Literal(true) }),
-  Schema.Struct({ error: Schema.String }),
+  Schema.Struct({ error: Schema.String, invalid: Schema.optional(Schema.Literal(true)) }),
 ]);
 
 export type GitHubDeliverAnswer = typeof GitHubDeliverAnswerSchema.Type;
@@ -1129,7 +1129,7 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
   harness: Harness,
   delivery: ReturnType<typeof githubDelivery>,
   event: GitHubDelivery,
-  agent: IntakeAgent,
+  agent: IntakeAgent | undefined,
 
   started?: (tx: Tx, conversationId: ConversationId, taskId: TaskId<null>) => Promise<void>,
 ) {
@@ -1154,6 +1154,9 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
           duplicate: true,
           created: false,
         };
+
+      if (agent === undefined && state.threads[key]?.id === undefined)
+        return { error: "The owner no longer hosts this thread." };
 
       if (
         state.threads[key]?.id === undefined &&
@@ -1192,6 +1195,8 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
         };
 
       if (!thread) {
+        if (agent === undefined) return { error: "The owner no longer hosts this thread." };
+
         const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
         await configure(tx, conversation.id, agent);
 
