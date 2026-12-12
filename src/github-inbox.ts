@@ -592,7 +592,7 @@ export type GitHubDeliveryDeps = {
    * step too; an external abort kills the fiber, so the object's own sweep covers that one. Best
    * effort: a failure here costs a wake, never the delivery.
    */
-  ended?: (threadKey: string) => Promise<void>;
+  ended?: (threadKey: string, deliveryKey: string) => Promise<void>;
 } & (
   | { handoff: HandoffDeps; remote?: undefined }
   | { remote: RemoteDeliveryDeps; handoff?: undefined }
@@ -895,7 +895,7 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
           { signal: context.abortSignal },
         );
         } finally {
-          await ended?.(githubThreadKey(task.input)).catch(() => undefined);
+          await ended?.(githubThreadKey(task.input), deliveryKey(task.input)).catch(() => undefined);
         }
       },
       reply: (task, runtime, context) =>

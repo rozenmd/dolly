@@ -2915,10 +2915,8 @@ export class Agent extends DurableObject<Env> {
   private readonly sessionGithubTask = githubDelivery({
     // A review that lives here wakes its successor in `owner` the moment its turn ends; the object's
     // own sweep covers the one end a `finally` cannot see (an external abort).
-    ended: async (threadKey) => {
-      await this.env.AGENT.getByName("owner")
-        .githubReviewEnded(this.callerName(), threadKey)
-        .catch(() => undefined);
+    ended: async (threadKey, deliveryKey) => {
+      await this.notifyReviewEnded(threadKey, deliveryKey).catch(() => undefined);
     },
     name: "app.github-delivery-object",
     reply: (event, text) =>
@@ -6194,6 +6192,71 @@ export class Agent extends DurableObject<Env> {
     return enabled ? { inbox: true } : {};
   }
 
+  /** The `github-notified:<deliveryKey>` markers: one wake per delivery, whoever sends it. */
+  private static readonly GITHUB_NOTIFIED_PREFIX = "github-notified:";
+
+  /** One delivery's wake, marked before the call so the sweep and the `finally` send it once. */
+  private async notifyReviewEnded(threadKey: string, delivery: string): Promise<void> {
+    if (this.role !== "session") return;
+
+    const marker = `${Agent.GITHUB_NOTIFIED_PREFIX}${delivery}`;
+
+    if ((await this.ctx.storage.get(marker)) !== undefined) return;
+
+    await this.ctx.storage.put(marker, Date.now());
+    await this.env.AGENT.getByName("owner")
+      .githubReviewEnded(this.callerName(), threadKey)
+      .catch(() => undefined);
+  }
+
+  /**
+   * The ends a `finally` cannot see: a delivery task killed by an external abort, or one whose
+   * object restarted mid-run. The object already holds each delivery's task id
+   * (`app.github-deliveries`), so it looks for one that is terminal-or-aborted with no
+   * `github-notified:` marker and tells `owner` once. Cheap: one snapshot, one task read per
+   * unnotified delivery, and a marker only for a delivery that really ended.
+   */
+  private async sweepEndedReviews(): Promise<void> {
+    if (this.role !== "session") return;
+
+    const state = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    for (const [key, entry] of Object.entries(state?.deliveries ?? {})) {
+      const marker = `${Agent.GITHUB_NOTIFIED_PREFIX}${key}`;
+
+      if ((await this.ctx.storage.get(marker)) !== undefined) continue;
+
+      const task = await this.harness.commit(
+        async (tx) => (await tx.task(entry.task)) ?? undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      if (task === undefined) continue;
+
+      const status = task.state.status;
+
+      if (
+        status === "pending" ||
+        status === "running" ||
+        status === "waiting" ||
+        status === "sleeping" ||
+        status === "completing"
+      )
+        continue;
+
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(task.input),
+      );
+
+      if (input === undefined) continue;
+
+      await this.ctx.storage.put(marker, Date.now());
+      await this.env.AGENT.getByName("owner")
+        .githubReviewEnded(this.callerName(), githubThreadKey(input))
+        .catch(() => undefined);
+    }
+  }
+
   /** The reviews waiting on this session's review: `github-waiters`, thread keys only. */
   private static readonly GITHUB_WAITERS_KEY = "github-waiters";
 
@@ -6210,6 +6273,8 @@ export class Agent extends DurableObject<Env> {
    */
   async githubWaitForReview(waiter: string): Promise<{ waiting: true }> {
     const now = Date.now();
+
+    await this.sweepEndedReviews().catch(() => undefined);
 
     await this.ctx.storage.transaction(async (tx) => {
       const stored = await tx.get<{ threads: string[]; at: number }>(Agent.GITHUB_WAITERS_KEY);
@@ -15008,6 +15073,7 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
 
     await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
+    await this.sweepEndedReviews().catch(() => undefined);
 
     return { task: String(task) };
   }
