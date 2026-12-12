@@ -5048,20 +5048,50 @@ it("keeps earlier pages' unfinished run repairs when the last page ends the cycl
     return real;
   });
 
-  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 8,
-    more: true,
+  const repaired: Array<{ unfinished: number; more: boolean }> = [];
+
+  const realRepair = await runInDurableObject(owner(), (agent) => {
+    const real = agent["repairAutomationRuns"];
+
+    agent["repairAutomationRuns"] = async function () {
+      const result = await real.call(agent);
+
+      repaired.push(result);
+
+      return result;
+    };
+
+    return real;
   });
 
-  // The first page was full, but its eight open markers are still unfinished on the short last
-  // page: the alarm must not disarm with one accepted delivery still unable to begin.
-  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 9,
-    more: false,
-  });
+  const due = async (at: number) => {
+    await runInDurableObject(owner(), async (agent) => {
+      agent["webRepairAt"] = at;
+      await Effect.runPromise(agent["arm"]({ active: true }));
+    });
+
+    await alarmAt(at);
+
+    return await runInDurableObject(owner(), (agent) => agent["webRepairAt"]);
+  };
+
+  // The first alarm's full page is still unfinished when the short last page runs in the next
+  // alarm: the count must survive the web sweep's `more` and the alarm's re-arm.
+  const firstDue = await due(now);
+
+  expect(repaired[0]).toEqual({ unfinished: 8, more: true });
+  expect(firstDue).toBe(now + 30_000);
+
+  now = firstDue ?? now + 30_000;
+
+  const secondDue = await due(now);
+
+  expect(repaired[1]).toEqual({ unfinished: 9, more: false });
+  expect(secondDue).toBe(now + 30_000);
 
   await runInDurableObject(owner(), (agent) => {
     agent["startAutomationRun"] = realStart;
+    agent["repairAutomationRuns"] = realRepair;
   });
 }, 120_000);
 

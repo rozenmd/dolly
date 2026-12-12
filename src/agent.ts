@@ -5854,9 +5854,8 @@ export class Agent extends DurableObject<Env> {
     // A creation, a progress path or a different open creation is activity on the main cadence: it
     // resets the run repair's in-memory backoff. A repair's own failed attempt deliberately does not
     // call this, so its consecutive no-progress stage survives to the end of the alarm and chooses the
-    // next delay.
-    this.runCycleOpen = 0;
-
+    // next delay. The cycle's cumulative open count is left alone: an arm outside the repair must not
+    // make a full page forget the pages after it.
     for (let stage = 0; stage <= 6; stage += 1)
       this.unreadableWebClaims.delete(`run-backoff-stage:${stage}`);
 
@@ -14608,8 +14607,9 @@ export class Agent extends DurableObject<Env> {
               //
               // Web, chief and GitHub creations always keep main's 30 s cadence. Only a run pass whose
               // ceiling is a sequence of no-progress aged-bare take-overs backs off; any other open
-              // creation, or any progress/new marker, resets that sequence to 30 s. The run page
-              // returns its open count, while `runCycleOpen` carries the consecutive no-progress count.
+              // creation, or any progress/new marker, resets that sequence to 30 s. `runCycleOpen` is
+              // the run cycle's cumulative open count and is never cleared here; the backoff stage is
+              // the separate in-memory sentinel.
               const webOpen = pass.unfinished > 0 || pass.more;
               const runOpen = runs.unfinished > 0 || runs.more;
 
@@ -14623,8 +14623,6 @@ export class Agent extends DurableObject<Env> {
                 }
 
               if (webOpen) {
-                this.runCycleOpen = 0;
-
                 for (let seen = 0; seen <= 6; seen += 1)
                   this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
 
