@@ -104,6 +104,7 @@ export type GitHubCreateForAnswer = typeof GitHubCreateForAnswer.Type;
 export const GitHubGetOrCreateAnswer = Schema.Union([
   GitHubCreateForAnswer,
   Schema.Struct({ createError: Schema.String }),
+  Schema.Struct({ createFailure: Schema.Struct({ name: Schema.String, message: Schema.String }) }),
   Schema.Struct({ taken: Schema.Literal(true) }),
   Schema.Struct({ blocked: Schema.Literal("invalid-thread") }),
 ]);
@@ -439,6 +440,15 @@ export class GitHubInbox extends DurableObject<Env> {
       console.warn("github_inbox_create_refused", {
         event: "github_inbox_create_refused",
         error: host.createError,
+      });
+
+      return "waiting";
+    }
+
+    if ("createFailure" in host) {
+      console.warn("github_inbox_create_failed", {
+        event: "github_inbox_create_failed",
+        ...host.createFailure,
       });
 
       return "waiting";

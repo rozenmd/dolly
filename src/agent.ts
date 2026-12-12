@@ -5380,24 +5380,30 @@ export class Agent extends DurableObject<Env> {
       return publicId === undefined ? { blocked: "invalid-thread" } : { publicId };
     }
 
-    const agent = await this.githubIntakeAgent(delivery);
+    try {
+      const agent = await this.githubIntakeAgent(delivery);
 
-    if ("error" in agent) return { createError: agent.error };
+      if ("error" in agent) return { createError: agent.error };
 
-    await this.arm({ active: true });
+      await this.arm({ active: true });
 
-    if (!sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github"))
-      return await this.githubDeliverLegacy(delivery, agent);
+      if (!sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github"))
+        return await this.githubDeliverLegacy(delivery, agent);
 
-    const created = await this.createSessionObject(githubSessionCreation(delivery, agent));
+      const created = await this.createSessionObject(githubSessionCreation(delivery, agent));
 
-    if (!("error" in created)) return { publicId: created.publicId };
+      if (!("error" in created)) return { publicId: created.publicId };
 
-    const winner = (await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads[key];
+      const winner = (await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads[key];
 
-    return winner?.id !== undefined
-      ? await this.githubDeliverLegacy(delivery)
-      : { createError: created.error };
+      return winner?.id !== undefined
+        ? await this.githubDeliverLegacy(delivery)
+        : { createError: created.error };
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+
+      return { createFailure: { name: error.name, message: error.message } };
+    }
   }
 
   async githubRepairThread(key: string, id: string): Promise<GitHubRepairThreadAnswer> {
