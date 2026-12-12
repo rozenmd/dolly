@@ -111,6 +111,7 @@ import {
   AutomationRunDoc,
   AutomationRunTask,
   failRun,
+  eventRunOutcome,
   inheritAutomationRun,
   NewAutomation,
   recordEventRun,
@@ -693,6 +694,7 @@ import {
   remoteRow,
   remoteRowAtOrigin,
   type RemoteSessionsView,
+  type ReviewOutcome,
   type RowFacts,
   type RowOrigin,
   type SessionFacts,
@@ -1195,7 +1197,16 @@ const SessionFactsInput = Schema.Struct({
    * later build sends — costs the push nothing but the field.
    */
   runEnd: Schema.optional(Schema.Unknown),
+  // Malformed optional extensions never cost a session its facts.
+  reviewOutcome: Schema.optional(Schema.Unknown),
 });
+
+const ReviewOutcomeSchema = Schema.Struct({
+  status: Schema.Literals(["succeeded", "failed"]),
+  error: Schema.optional(Schema.String),
+});
+
+const REVIEW_OUTCOME_ERROR_CHARS = 200;
 
 /**
  * What a run of an automation's object states about the end of its turn: the same fields
@@ -3595,6 +3606,10 @@ export class Agent extends DurableObject<Env> {
   private factsTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsSending = false;
   private factsPending = false;
+  /** A review delivery owes an outcome until one facts push has carried its durable result. */
+  private reviewDeliveryWatch: TaskId<null> | undefined;
+  private reviewOutcome: ReviewOutcome | undefined;
+  private reviewOutcomeSent = false;
   /**
    * The exact push that said the session stopped running, kept until `owner` confirms the wake
    * its parent's `session_turn` wait is owed (`woke: true`). A resend carries the same `seq`, so
@@ -5026,6 +5041,7 @@ export class Agent extends DurableObject<Env> {
       pullClaimed: _pushedClaim,
       waiters: pushedWaiters,
       runEnd: _pushedRunEnd,
+      reviewOutcome: pushedReviewOutcome,
       ...rest
     } = pushed;
 
@@ -5104,6 +5120,12 @@ export class Agent extends DurableObject<Env> {
       ...(selfChief && { chief: true as const }),
     };
 
+    const review = recordedOrigin?.kind === "github" && recordedOrigin.review === true;
+
+    const outcome = review
+      ? Option.getOrUndefined(Schema.decodeUnknownOption(ReviewOutcomeSchema)(pushedReviewOutcome))
+      : undefined;
+
     const facts = this.redactFacts(
       {
         ...rest,
@@ -5116,8 +5138,16 @@ export class Agent extends DurableObject<Env> {
         // origin record `owner` wrote, in the batched get this push already made. A review is listed
         // and counted under Reviews and kept out of Active, exactly like the review `owner` hosts,
         // and no pushed marker can claim it.
-        ...(recordedOrigin?.kind === "github" &&
-          recordedOrigin.review === true && { review: true as const }),
+        ...(review && { review: true as const }),
+        ...(outcome !== undefined && {
+          reviewOutcome: {
+            status: outcome.status,
+            ...(outcome.status === "failed" &&
+              outcome.error !== undefined && {
+                error: redact(outcome.error, secrets).slice(0, REVIEW_OUTCOME_ERROR_CHARS),
+              }),
+          },
+        }),
         // `owner`'s own record of the check above, in the value the push already writes: the merge
         // trusts a stored row's pull request only when this stamp is here (`pullClaimed`).
         ...(pullClaimed && { pullClaimed: true as const }),
@@ -7024,22 +7054,29 @@ export class Agent extends DurableObject<Env> {
 
       if (input === undefined) continue;
 
-      const created: TaskId<null> = await this.harness.commit(
-        (tx) =>
-          tx.createTask(this.sessionGithubTask, input, {
-            conversationId: adopted.conversation,
-            ownership: { kind: "conversation" },
-            background: true,
-          }),
-        BACKGROUND_CONTEXT,
-      );
+      const key = deliveryKey(input);
+
+      const created = await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(GitHubDeliveries);
+
+        if (doc.deliveries[key]?.task !== entry.task) return undefined;
+
+        const replacement: TaskId<null> = await tx.createTask(this.sessionGithubTask, input, {
+          conversationId: adopted.conversation,
+          ownership: { kind: "conversation" },
+          background: true,
+        });
+
+        doc.deliveries[key] = { task: replacement, at: Date.now() };
+
+        return replacement;
+      }, BACKGROUND_CONTEXT);
+
+      if (created === undefined) continue;
+
+      if ("kind" in input) this.watchReviewOutcome(key, created);
 
       await this.harness.abortTask(entry.task, BACKGROUND_CONTEXT).catch(() => undefined);
-
-      await this.harness.commit(async (tx) => {
-        const doc = await tx.doc(GitHubDeliveries);
-        doc.deliveries[deliveryKey(input)] = { task: created, at: Date.now() };
-      }, BACKGROUND_CONTEXT);
 
       await this.arm({ active: true });
 
@@ -7323,14 +7360,27 @@ export class Agent extends DurableObject<Env> {
             )
           : {};
 
+      const at = Date.now();
+
       state.threads[key] = {
         ...thread,
         publicId: claim.publicId,
         events: thread?.events ?? {},
-        ...("kind" in claim.delivery && { at: Date.now() }),
+        ...("kind" in claim.delivery && { at }),
         ...(order.after !== undefined && { after: order.after }),
         ...(order.previous !== undefined && { previous: order.previous }),
       };
+
+      const review = claim.delivery;
+
+      if ("kind" in review && review.automation !== undefined)
+        await recordEventRun(tx, review.automation, {
+          key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
+          trigger: "pull_request",
+          at,
+          summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
+          publicId: claim.publicId,
+        });
 
       return claim.publicId;
     }, BACKGROUND_CONTEXT);
@@ -11120,6 +11170,70 @@ export class Agent extends DurableObject<Env> {
     return { ok: true as const };
   }
 
+  /**
+   * The same durable delivery task the end sweep reads, observed outside its runner's fiber.
+   * Failed and externally aborted tasks settle too. A nudge replaces the task in the receipt
+   * before aborting the old one, so its cancelled sleep is not a stopped review.
+   */
+  private watchReviewOutcome(key: string, task: TaskId<null>) {
+    if (this.reviewOutcome !== undefined || this.reviewDeliveryWatch === task) return;
+
+    this.reviewDeliveryWatch = task;
+    void (async () => {
+      const ended = await this.harness.waitForTask(task, BACKGROUND_CONTEXT);
+      const receipts = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+      if (this.reviewDeliveryWatch !== task) return;
+
+      const current = receipts?.deliveries[key]?.task;
+
+      if (current !== undefined && current !== task) {
+        this.watchReviewOutcome(key, current);
+
+        return;
+      }
+
+      if (current === task) this.rememberReviewOutcome(eventRunOutcome(ended));
+
+      this.reviewDeliveryWatch = undefined;
+      this.queueRemoteFacts();
+    })().catch(() => {
+      if (this.reviewDeliveryWatch === task) this.reviewDeliveryWatch = undefined;
+    });
+  }
+
+  private rememberReviewOutcome(outcome: ReturnType<typeof eventRunOutcome>) {
+    if (outcome.status === "succeeded" || outcome.status === "failed")
+      this.reviewOutcome ??= { ...outcome, status: outcome.status };
+  }
+
+  /** On restart the initial facts push can already carry the durable task's result. */
+  private async restoreReviewOutcome(adopted: AdoptedSession) {
+    if (this.reviewOutcome !== undefined || this.reviewDeliveryWatch !== undefined) return;
+
+    if (adopted.kind !== "github" || adopted.thread === undefined) return;
+
+    const key = reviewThreadDeliveryKey(adopted.thread);
+
+    if (key === undefined) return;
+
+    const receipts = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+    const task = receipts?.deliveries[key]?.task;
+
+    if (task === undefined || this.reviewDeliveryWatch !== undefined) return;
+
+    const record = await this.harness.getTask(task, BACKGROUND_CONTEXT);
+
+    if (this.reviewDeliveryWatch !== undefined || record === undefined) return;
+
+    if (record.state.status === "terminal") this.rememberReviewOutcome(eventRunOutcome(record));
+    else this.watchReviewOutcome(key, task);
+  }
+
+  private reviewOutcomeReady() {
+    return this.reviewOutcome !== undefined && !this.reviewOutcomeSent;
+  }
+
   /** A change to the row, running state or activity: fold it into the next push. */
   private remoteFactsChanged() {
     // Every row change in a session object comes through here, including the session metadata
@@ -11128,6 +11242,11 @@ export class Agent extends DurableObject<Env> {
     if (this.role !== "session" || this.adopted?.begun !== true) return;
 
     this.factsPending = true;
+    this.queueRemoteFacts();
+  }
+
+  private queueRemoteFacts() {
+    if (!this.factsPending && !this.reviewOutcomeReady()) return;
 
     // A rejected push waits for the object's alarm: a later row or activity change is folded into
     // that retry, never used to hammer an unhealthy `owner` before the window is over.
@@ -11157,7 +11276,11 @@ export class Agent extends DurableObject<Env> {
   private async flushRemoteFacts() {
     const resend = this.factsWakePending;
 
-    if (this.factsSending || (resend === undefined && !this.factsPending)) return;
+    if (
+      this.factsSending ||
+      (resend === undefined && !this.factsPending && !this.reviewOutcomeReady())
+    )
+      return;
 
     const adopted = this.adopted;
 
@@ -11174,6 +11297,8 @@ export class Agent extends DurableObject<Env> {
     try {
       if (resend !== undefined) {
         const answer = await this.sendRemoteFacts(resend);
+
+        if (resend.reviewOutcome !== undefined) this.reviewOutcomeSent = true;
 
         // `woke` is absent only for a definitive answer (no home, or newer facts already stored):
         // there is nothing to converge on. `false` is owner not having completed the wake.
@@ -11233,6 +11358,8 @@ export class Agent extends DurableObject<Env> {
 
       const answer = await this.sendRemoteFacts(pushed);
 
+      if (pushed.reviewOutcome !== undefined) this.reviewOutcomeSent = true;
+
       // `stored: false` means owner has no home (or newer facts): a definitive answer, not a
       // lost push, so it is not retried. The waiters stay: their deadlines retire them.
       if (answer.stored === false) {
@@ -11277,10 +11404,9 @@ export class Agent extends DurableObject<Env> {
         await Effect.runPromise(Effect.suspend(() => this.arm(this.harness.wake()))).catch(
           () => undefined,
         );
-      } else if (this.factsPending) {
-        // A change that arrived while this push was building or sending goes out next. A failed
-        // push waits for the alarm instead of spinning.
-        this.remoteFactsChanged();
+      } else {
+        // An outcome carried by this build does not create a second push of its own.
+        this.queueRemoteFacts();
       }
     }
   }
@@ -12389,6 +12515,8 @@ export class Agent extends DurableObject<Env> {
         ? { ...built.row, title: await this.chiefName() }
         : built.row;
 
+    if (adopted.kind === "github") await this.restoreReviewOutcome(adopted).catch(() => undefined);
+
     const facts: Omit<SessionFacts, "seq"> = {
       publicId: adopted.publicId,
       row,
@@ -12405,6 +12533,7 @@ export class Agent extends DurableObject<Env> {
       // A run of an automation: how its last turn ended, for the row `owner` settles (see
       // `recordRunEnd`). One field of the value the push already stores.
       ...(adopted.kind === "automation" && this.runEnd !== undefined && { runEnd: this.runEnd }),
+      ...(this.reviewOutcome !== undefined && { reviewOutcome: this.reviewOutcome }),
     };
 
     if (built.row.running === true && built.row.activity !== undefined)
@@ -15159,6 +15288,7 @@ export class Agent extends DurableObject<Env> {
       // created by this object from its own records, and one whose switch is off is a conversation
       // here, exactly as it always was.
       objectRuns: this.automationObjectRuns(),
+      reviewOutcome: async (id) => (await this.remoteFacts.one(id, true))?.reviewOutcome,
     });
     // Automations belong to `owner`, which fires every run from its own alarm: a session object
     // holds none, so it never reads a next wake.
@@ -15841,6 +15971,14 @@ export class Agent extends DurableObject<Env> {
 
         // A session object's failed facts push retries here: one coalesced RPC, never a spin.
         const factsAt = this.role === "session" ? (this.factsRetryAt ?? Infinity) : Infinity;
+
+        // Keep a backstop across the terminal commit and the facts acknowledgement. On eviction
+        // a new instance recovers the result from the durable receipt.
+        const reviewAt =
+          this.reviewDeliveryWatch !== undefined || this.reviewOutcomeReady()
+            ? now + 60_000
+            : Infinity;
+
         // A failed run's notice retries in the same slot, for the same reason.
         const failedAt = this.role === "session" ? (this.failedRetryAt ?? Infinity) : Infinity;
 
@@ -15858,6 +15996,7 @@ export class Agent extends DurableObject<Env> {
           sessionListAt,
           fallbackAt,
           factsAt,
+          reviewAt,
           failedAt,
           pullOwnedAt,
           feedAt,
@@ -15903,6 +16042,9 @@ export class Agent extends DurableObject<Env> {
               this.rows.scope("alarm:remote_facts", () => this.flushRemoteFacts()),
             );
           }
+
+          if (this.reviewOutcomeReady() && this.factsRetryAt === undefined)
+            yield* Effect.promise(() => this.flushRemoteFacts());
 
           // A failed run's notice retries here too: at least once, never in a tight loop.
           if (
@@ -16688,6 +16830,8 @@ export class Agent extends DurableObject<Env> {
 
       return created;
     }, BACKGROUND_CONTEXT);
+
+    if ("kind" in delivery) this.watchReviewOutcome(key, task);
 
     await Effect.runPromise(this.arm({ active: true })).catch(() => undefined);
     await this.sweepEndedReviews().catch(() => undefined);

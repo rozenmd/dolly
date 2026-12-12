@@ -27,6 +27,9 @@ import type { ActivityChange } from "./sessions-feed";
  * duplicated delivery or a push that overtook an older one cannot move a row backwards.
  */
 
+/** The terminal projection of an automatic review's delivery task. */
+export type ReviewOutcome = { status: "succeeded" | "failed"; error?: string };
+
 /** One session object's account of its own sidebar row, running state and activity. */
 export type SessionFacts = {
   /** The only name it has in `owner`: `home:<publicId>` names its object. */
@@ -99,6 +102,8 @@ export type SessionFacts = {
    * is not a review: a row without it keeps the classification a remote row always had.
    */
   review?: true;
+  /** The first terminal result, retained only for `owner`'s recorded review origins. */
+  reviewOutcome?: ReviewOutcome;
   /**
    * Recorded by `owner` on a push that says the session stopped running, never sent by the
    * session object: the `owner`-clock instant that push was stored, and the conversations whose
@@ -1009,6 +1014,10 @@ export class RemoteFacts {
       (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
 
     if (!newer(facts, stored)) return { stored: false, counted: false };
+
+    // Never replace a recorded outcome, including on a push from an older object without it.
+    if (facts.review === true && stored?.reviewOutcome !== undefined)
+      facts = { ...facts, reviewOutcome: stored.reviewOutcome };
 
     // One put: the facts, and beside them the session's directory record when this is its first.
     await this.storage.put({
