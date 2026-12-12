@@ -1,8 +1,12 @@
 import { defineConfig, lazyPlugins } from "vite-plus";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import { webPlugins } from "./web/vite.config.ts";
+import { buildId } from "./scripts/build-id.ts";
 
 export default defineConfig({
+  // The commit this build came from: `X-Dolly-Build` and `GET /api/auth`'s `build` read it
+  // (src/build.ts). `"unknown"` when git cannot answer, and nothing sends that.
+  define: { __DOLLY_BUILD__: JSON.stringify(buildId()) },
   lint: {
     ignorePatterns: [
       ".agent/**",

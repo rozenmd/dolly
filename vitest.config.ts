@@ -1,6 +1,7 @@
 import { defineConfig } from "vite-plus";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { TimingSequencer } from "./scripts/ci-sequencer";
+import { buildId } from "./scripts/build-id.ts";
 
 /**
  * Effect's console logger prints these handled failures (the caller gets an error reply) with two
@@ -14,6 +15,9 @@ const EXPECTED_FAILURE_LOG =
   /event: \S*'(?:github_failed|git_transport_failed)'|"event":"auth_(?:renewal|register|signout|key_list)_failed"|"event":"auth_sign_in_previous_version"|\bgit_(?:grant_failed|grant_unavailable|facts_failed|policy_failed|guard_host_unavailable|transport_failed)\b/;
 
 export default defineConfig({
+  // The same stamp the built Worker carries (vite.config.ts): a test that reads `build` reads a
+  // real commit when the checkout has one, and `"unknown"` when it has not.
+  define: { __DOLLY_BUILD__: JSON.stringify(buildId()) },
   plugins: [
     cloudflareTest({
       main: "./src/index.ts",

@@ -164,9 +164,11 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
+
   // The build that answered, on every answer a page can read it from: a loaded tab compares it with
-  // the one it started on and reloads when a deploy replaced the Worker under it.
-  c.header(BUILD_HEADER, BUILD);
+  // the one it started on and reloads when a deploy replaced the Worker under it. A build that
+  // cannot name itself sends nothing, so a client never compares a stamp that identifies no build.
+  if (BUILD !== undefined) c.header(BUILD_HEADER, BUILD);
   await next();
 });
 
@@ -322,13 +324,23 @@ app.get("/api/auth", async (c) => {
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
 
+  // A sign-in revoked somewhere else: this is often a page's first call, so it carries the same
+  // signal as the 401 (auth-contract.ts) and clears the dead cookies, instead of answering "signed
+  // out" with nothing for the client to show.
+  if (signedIn.state === "revoked") {
+    for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
+
+    return c.json({ ...state, user: null, build: BUILD ?? null, sid: null, ...SIGNED_OUT_ELSEWHERE });
+  }
+
   const identity =
     signedIn.state === "signed-in" || signedIn.state === "renewed" ? signedIn.identity : null;
 
   const user = identity ? { login: identity.login } : null;
 
-  // Additive, for a loaded page: the build that answered, and which of its sign-ins is asking.
-  const page = { build: BUILD, sid: identity?.sid ?? null };
+  // Additive, for a loaded page: the build that answered, and which of its sign-ins is asking. A
+  // build with no id reports none, rather than a value a client could mistake for one.
+  const page = { build: BUILD ?? null, sid: identity?.sid ?? null };
 
   // Settings requires a connected App. Supply its display state only for the local fixture;
   // GitHub operations continue to read the real connection from the owner's storage.
