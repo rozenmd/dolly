@@ -15405,8 +15405,10 @@ export class Agent extends DurableObject<Env> {
    *
    * Read from this object's own record and the task's own state, with the same notion of live
    * `owner` uses for a task it hosts: pending, running, waiting, sleeping or completing. A delivery
-   * this object has no record of (a key pruned from the newest 256, or a delivery it never took) is
-   * not live: nothing runs for it here, and waiting on it would hold the pull request for ever.
+   * this object has no record of (a key dropped from the reply cache, which keeps everything younger
+   * than `GITHUB_DELIVERY_REPLY_MS` and at most `GITHUB_DELIVERY_KEYS_MAX` older ones, or a delivery
+   * it never took) is not live: nothing runs for it here, and waiting on it would hold the pull
+   * request for ever.
    */
   async githubDeliveryLive(key: string): Promise<GitHubDeliveryLiveAnswer> {
     if (this.role !== "session") return { live: false };
