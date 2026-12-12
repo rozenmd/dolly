@@ -25,7 +25,8 @@ import { deliveryKey, type GitHubDelivery } from "./github-webhook";
  * - `inbox:thread` is the readable thread key, so a name collision between two hashes surfaces as a
  *   refusal on the first delivery instead of one thread's deliveries landing in another's session;
  * - `inbox:drain` is the alarm's own bookkeeping: how many attempts in a row failed and when the
- *   next one is due, plus the two one-off "this delivery is stuck" logs.
+ *   next one is due, the two one-off "this delivery is stuck" logs, and where the last run stopped
+ *   paging (`after`) so a run that stopped among records it cannot read resumes past them.
  *
  * The alarm drains on its own schedule - 5 s doubling to a 15 min ceiling, and a 6 h ceiling once a
  * delivery has waited a day - and NEVER drops one: a delivery that cannot be delivered stays
@@ -243,7 +244,7 @@ export class GitHubInbox extends DurableObject<Env> {
    * task it already started).
    */
   async alarm(): Promise<void> {
-    const drained = await this.drain();
+    const { drained, after } = await this.drain();
 
     if (drained) return;
 
@@ -268,9 +269,13 @@ export class GitHubInbox extends DurableObject<Env> {
     // Jittered by up to a fifth, so a fleet of stuck inboxes does not wake in lockstep.
     const delay = Math.round(base * (0.8 + Math.random() * 0.4));
 
+    // The resume point the run left behind travels with the backoff: it is the only record of how
+    // far an earlier run already looked, and this put replaces the whole value, so a cursor left out
+    // here is a cursor lost - which is what a run that stops among unreadable records depends on.
     await this.ctx.storage.put(DRAIN_KEY, {
       attempts,
       nextAt: Date.now() + delay,
+      ...(after !== undefined && { after }),
       ...(state?.stuckAt !== undefined && { stuckAt: state.stuckAt }),
       ...(state?.weekAt !== undefined && { weekAt: state.weekAt }),
     } satisfies Drain);
@@ -288,6 +293,7 @@ export class GitHubInbox extends DurableObject<Env> {
         attempts,
         nextAt: Date.now() + delay,
         stuckAt: Date.now(),
+        ...(after !== undefined && { after }),
         ...(state?.weekAt !== undefined && { weekAt: state.weekAt }),
       } satisfies Drain);
     }
@@ -303,46 +309,51 @@ export class GitHubInbox extends DurableObject<Env> {
         attempts,
         nextAt: Date.now() + delay,
         ...(state?.stuckAt !== undefined && { stuckAt: state.stuckAt }),
+        ...(after !== undefined && { after }),
         weekAt: Date.now(),
       } satisfies Drain);
     }
   }
 
-  /** One drain run: true when every pending delivery was taken (nothing left to retry). */
-  private async drain(): Promise<boolean> {
-    const readable: [string, Pending][] = [];
-
-    // Page past skipped keys: a record this build cannot read is skipped for the whole run (logged
-    // once, left byte for byte for the build that can read it), and the cursor moves on, so no
-    // number of unreadable records can hide a readable delivery behind them.
-    // Start past the last key an earlier run gave up on, so more unreadable records than one run
-    // can page over still never hide a readable delivery: each run resumes where the last stopped.
+  /**
+   * One drain run: `drained` when every pending delivery was taken (nothing left to retry), and
+   * `after` where a later run resumes - the last key this run resolved, skipped as unreadable or
+   * taken, and `undefined` once it looked past the end of the list. `alarm()` writes that into its
+   * own record, which is the only place it survives between runs.
+   */
+  private async drain(): Promise<{ drained: boolean; after?: string }> {
+    // Page past skipped keys: a record this build cannot read is skipped for the run (logged once,
+    // left byte for byte for the build that can read it) and the run resumes past it, so no number
+    // of unreadable records can hide a readable delivery behind them.
     const state = Option.getOrUndefined(
       Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
     );
 
-    let cursor = state?.after;
+    // Where the next run starts: only a key this run resolved moves it, so a delivery that could not
+    // be handed over is looked at again instead of being skipped, and an unreadable record is walked
+    // past once per run rather than once per page.
+    let resume = state?.after;
     let pages = 0;
 
     while (pages < PAGES_PER_DRAIN) {
-      const range = cursor === undefined ? {} : { startAfter: cursor };
-
       const page = await this.ctx.storage.list<unknown>({
         prefix: PENDING_PREFIX,
         limit: PENDING_PER_DRAIN,
-        ...range,
+        ...(resume === undefined ? {} : { startAfter: resume }),
       });
 
-      // Past the end: the cursor has done its job, and a delivery that sorts before it later must
-      // not be skipped for ever.
+      // Past the end: the cursor has done its job and goes with it, so a delivery that sorts before
+      // it later is never skipped for ever.
       if (page.size === 0) {
-        cursor = undefined;
+        resume = undefined;
         break;
       }
 
-      for (const [pendingKey, value] of page.entries()) {
-        cursor = pendingKey;
+      pages += 1;
 
+      let found = 0;
+
+      for (const [pendingKey, value] of page.entries()) {
         const pending = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
 
         if (pending === undefined) {
@@ -354,50 +365,42 @@ export class GitHubInbox extends DurableObject<Env> {
             });
           }
 
+          // Skipped for this run, and resolved for the resume point: leaving it in place keeps it for
+          // the build that can read it without this one reading it on every run.
+          resume = pendingKey;
           continue;
         }
 
-        readable.push([pendingKey, pending]);
+        found += 1;
+
+        const answered = await this.deliver(pending);
+
+        if (!answered) return { drained: false, ...(resume !== undefined && { after: resume }) };
+
+        // ONE transaction: the delivery stops being pending and becomes taken in the same commit, so
+        // the join's question (`pending`) can never see a delivery that is neither waiting nor taken,
+        // and a crash between the two writes is impossible.
+        await this.ctx.storage.transaction(async (tx) => {
+          await tx.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
+          await tx.delete(pendingKey);
+        });
+
+        resume = pendingKey;
       }
 
-      pages += 1;
-
       // Enough for this run: the rest waits for the next alarm, which starts past these keys.
-      if (readable.length > 0) break;
-    }
-
-    for (const [pendingKey, pending] of readable) {
-      const answered = await this.deliver(pending);
-
-      if (!answered) return false;
-
-      // ONE transaction: the delivery stops being pending and becomes taken in the same commit, so
-      // the join's question (`pending`) can never see a delivery that is neither waiting nor taken,
-      // and a crash between the two writes is impossible.
-      await this.ctx.storage.transaction(async (tx) => {
-        await tx.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
-        await tx.delete(pendingKey);
-      });
-    }
-
-    if (readable.length === 0 && cursor !== undefined) {
-      const now = Option.getOrUndefined(
-        Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
-      );
-
-      if (now !== undefined)
-        await this.ctx.storage.put(DRAIN_KEY, { ...now, after: cursor } satisfies Drain);
+      if (found > 0) break;
     }
 
     // Drained only when nothing is pending at all: one look, so a run that took everything answers
     // "drained" instead of spending another alarm run to find that out.
     const left = await this.ctx.storage.list({ prefix: PENDING_PREFIX, limit: 1 });
 
-    if (left.size > 0) return false;
+    if (left.size > 0) return { drained: false, ...(resume !== undefined && { after: resume }) };
 
     await this.ctx.storage.delete(DRAIN_KEY);
 
-    return true;
+    return { drained: true };
   }
 
   /** Hand one pending delivery to the session that hosts its thread; false when it must be retried. */
