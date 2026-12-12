@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { Agent } from "../src/agent";
 import { IssuesToolDescription, IssuesToolInput } from "../src/issues-tool";
 import { GENERAL_BOOTSTRAP_REQUEST, Projects, projectObjectName } from "../src/projects";
+import { mintPublicId } from "../src/session-id";
 import { Home, prepare, scripted } from "./parity";
 import { headers, signIn } from "./session";
 
@@ -339,7 +340,7 @@ it("blocks only operations that need GEN when GEN is archived", async () => {
   await directory().createProject(NOW, {
     code: "ACME",
     title: "Acme",
-    ownerSession: "owner-session",
+    ownerSession: mintPublicId(),
     requestId: crypto.randomUUID(),
   });
 

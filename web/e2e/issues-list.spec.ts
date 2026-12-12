@@ -1059,6 +1059,11 @@ test(
         "Archive project",
         page.getByRole("button", { name: "Archive project", exact: true }),
       );
+      await measureControl(
+        page,
+        "Owner session",
+        page.getByLabel("Owner session", { exact: true }),
+      );
       await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
       await page.setViewportSize({ width: 1280, height: 900 });
       await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");

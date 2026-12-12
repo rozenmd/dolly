@@ -304,6 +304,16 @@ export function WorkspaceApp() {
     [connected, sessions, pendingTitles, selected, selectedRunning],
   );
 
+  // The sessions a project can be made the tracker of: the same live orchestrators the sidebar
+  // lists, by title, from the list it already holds (no request of its own).
+  const issueOwners = useMemo(
+    () =>
+      rows
+        .filter((row) => row.orchestrator && !row.chief && !row.archived)
+        .map((row) => ({ id: row.id, title: row.title })),
+    [rows],
+  );
+
   const workspace = session ? workspaceOf(sessions, session.id) : "";
 
   // One row per workspace; spawned sessions live with their parent. A workspace of only automatic
@@ -1983,6 +1993,7 @@ export function WorkspaceApp() {
                   selected={issuesProject}
                   activeKey={issueOpen ? issueKey : ""}
                   refreshKey={issuesRefresh}
+                  owners={issueOwners}
                   detail={
                     issueOpen && tracker.enabled === true ? (
                       parseEpicKey(issueKey) ? (

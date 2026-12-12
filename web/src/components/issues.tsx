@@ -21,6 +21,7 @@ import {
   type Epic,
   type Issue,
   type IssueStatus,
+  type OwnerChoice,
   type Project,
   type Section,
 } from "../lib/issues";
@@ -309,12 +310,15 @@ export function IssuesView({
   selected,
   activeKey = "",
   refreshKey = 0,
+  owners = [],
   detail,
   onRetry,
 }: {
   tracker: IssueTracker;
   /** The project code the URL names, or "" for all projects. */
   selected: string;
+  /** The orchestrators a project can be made the tracker of (the sidebar's own list). */
+  owners?: readonly OwnerChoice[];
   /** The issue the detail panel shows, so its list row reads as the current page. */
   activeKey?: string;
   /** A write elsewhere bumped this; the list refetches without a skeleton over the rows. */
@@ -623,6 +627,7 @@ export function IssuesView({
       form={form}
       projects={projects}
       epics={epics}
+      owners={owners}
       onClose={() => setForm(null)}
       onSaved={saved}
     />
@@ -692,6 +697,7 @@ export function IssuesView({
                   code: emptyProject.code,
                   title: emptyProject.title,
                   description: emptyProject.description ?? "",
+                  ownerSession: emptyProject.ownerSession ?? null,
                 })
               }
             >
@@ -913,6 +919,7 @@ export function IssuesView({
                 code: project.code,
                 title: project.title,
                 description: project.description ?? "",
+                ownerSession: project.ownerSession ?? null,
               })
             }
           >

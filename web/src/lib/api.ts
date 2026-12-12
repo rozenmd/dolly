@@ -727,6 +727,8 @@ export type ApiBody = {
   /** A project's code, and a rename's new code. */
   code?: string;
   newCode?: string;
+  /** A project's owner session: its public id, or null to clear it. */
+  session?: string | null;
   /** The epic an issue belongs to; null takes it out of one. */
   epic?: number | null;
   /**

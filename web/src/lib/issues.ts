@@ -43,6 +43,12 @@ const ProjectRecord = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
+  /**
+   * The session whose tracker this project is, or null. Optional because a Worker still on the
+   * previous build answers no such field for a few minutes after a deploy: the dialog then shows
+   * "No owner", and saving an owner writes the one the user picks.
+   */
+  ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
   archived: Schema.Boolean,
   createdAt: Schema.Finite,
   counts: Schema.optional(ProjectCounts),
@@ -191,6 +197,34 @@ export function projectChoices(projects: readonly Project[]): ProjectChoice[] {
       label: `${project.code} · ${project.title}`,
     })),
   ];
+}
+
+/** One session a project can be made the tracker of: the orchestrators the sidebar lists. */
+export type OwnerChoice = { readonly id: string; readonly title: string };
+
+/**
+ * The Manage project dialog's "Owner session" options: "No owner" first, then the user's
+ * orchestrators by title. A project whose owner is not in that list (a session that was archived or
+ * is not an orchestrator) is still shown, as `Session <id>`, so reopening the dialog never pretends
+ * the project has no owner and saving cannot silently clear it.
+ */
+export function ownerChoices(
+  owners: readonly OwnerChoice[],
+  current?: string | null,
+): ProjectChoice[] {
+  const listed = [...owners].sort((left, right) =>
+    left.title.localeCompare(right.title, undefined, { sensitivity: "base" }),
+  );
+
+  const choices = [
+    { value: "", label: "No owner" },
+    ...listed.map((owner) => ({ value: owner.id, label: owner.title })),
+  ];
+
+  if (current && !listed.some((owner) => owner.id === current))
+    choices.push({ value: current, label: `Session ${current}` });
+
+  return choices;
 }
 
 /** The badge's count from the projects answer alone: null when any project's count is unknown. */
@@ -638,6 +672,27 @@ export async function unarchiveProject(
 ): Promise<Project> {
   return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
     await request(`/projects/${encodeURIComponent(code)}/unarchive`, { requestId }),
+  ).project;
+}
+
+/**
+ * `PUT /api/projects/:code/owner`: make a session this project's tracker (`session` is its public
+ * id) or clear the owner (`null`). The server refuses an id that is not a session public id, a
+ * project that is GEN or archived, and a session that already owns another project; those refusals
+ * are the dialog's error text, unchanged.
+ */
+export async function setProjectOwner(
+  code: string,
+  session: string | null,
+  requestId: string = crypto.randomUUID(),
+): Promise<Project> {
+  return Schema.decodeUnknownSync(Schema.fromJsonString(ProjectAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/owner`,
+      { session, requestId },
+      undefined,
+      "PUT",
+    ),
   ).project;
 }
 

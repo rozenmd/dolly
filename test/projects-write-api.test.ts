@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { projectObjectName, Projects } from "../src/projects";
+import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 import { projectView, ProjectAnswer, RenameAnswer } from "../src/projects-routes";
 import { headers, signIn } from "./session";
 
@@ -91,11 +92,18 @@ function request(
 type Body = {
   error?: string;
   enabled?: boolean;
-  projects?: { code: string; title: string; description: string | null; archived: boolean }[];
+  projects?: {
+    code: string;
+    title: string;
+    description: string | null;
+    ownerSession?: string | null;
+    archived: boolean;
+  }[];
   project?: {
     code: string;
     title: string;
     description: string | null;
+    ownerSession?: string | null;
     archived: boolean;
     createdAt: number;
     counts?: { needsYou: number; inReview: number; done: number };
@@ -150,6 +158,7 @@ const TRACKER_METHODS = [
   "updateProject",
   "archiveProject",
   "unarchiveProject",
+  "setProjectOwner",
   "renameProjectCode",
   "setCode",
   "createIssue",
@@ -172,6 +181,7 @@ const NONE: Record<TrackerMethod, number> = {
   updateProject: 0,
   archiveProject: 0,
   unarchiveProject: 0,
+  setProjectOwner: 0,
   renameProjectCode: 0,
   setCode: 0,
   createIssue: 0,
@@ -193,6 +203,7 @@ function trackerCalls() {
     updateProject: vi.spyOn(Projects.prototype, "updateProject"),
     archiveProject: vi.spyOn(Projects.prototype, "archiveProject"),
     unarchiveProject: vi.spyOn(Projects.prototype, "unarchiveProject"),
+    setProjectOwner: vi.spyOn(Projects.prototype, "setProjectOwner"),
     renameProjectCode: vi.spyOn(Projects.prototype, "renameProjectCode"),
     setCode: vi.spyOn(Projects.prototype, "setCode"),
     createIssue: vi.spyOn(Projects.prototype, "createIssue"),
@@ -243,6 +254,7 @@ it("requires the owner's sign-in on every new route", async () => {
     ["POST", "/api/projects/ACME/issues/1/pulls/unlink"],
     ["POST", "/api/projects/ACME/archive"],
     ["POST", "/api/projects/ACME/unarchive"],
+    ["PUT", "/api/projects/ACME/owner"],
     ["POST", "/api/projects/ACME/rename"],
     ["POST", "/api/projects/ACME/issues"],
     ["PATCH", "/api/projects/ACME/issues/1"],
@@ -278,6 +290,12 @@ it("refuses a cross-origin write before any tracker object is asked", async () =
     ),
     await request("POST", "/api/projects/ACME/archive", { requestId: uuid() }, crossOrigin),
     await request("POST", "/api/projects/ACME/unarchive", { requestId: uuid() }, crossOrigin),
+    await request(
+      "PUT",
+      "/api/projects/ACME/owner",
+      { session: null, requestId: uuid() },
+      crossOrigin,
+    ),
     await request(
       "POST",
       "/api/projects/ACME/rename",
@@ -322,6 +340,7 @@ it("keeps every tracker write answering the unmatched path while the switch is o
     ["PATCH", "/api/projects/ACME", { title: "Acme work", requestId: uuid() }],
     ["POST", "/api/projects/ACME/archive", { requestId: uuid() }],
     ["POST", "/api/projects/ACME/unarchive", { requestId: uuid() }],
+    ["PUT", "/api/projects/ACME/owner", { session: null, requestId: uuid() }],
     ["POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }],
     ["POST", "/api/projects/ACME/issues", { title: "An issue", requestId: uuid() }],
     ["PATCH", "/api/projects/ACME/issues/1", { title: "An issue", requestId: uuid() }],
@@ -473,6 +492,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
         code: "ACME",
         title: "Acme work",
         description: "The launch",
+        ownerSession: null,
         archived: false,
         createdAt: expect.any(Number),
         counts: { needsYou: 0, inReview: 0, done: 0 },
@@ -512,6 +532,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
         code: "ZENO",
         title: "Zeno work",
         description: null,
+        ownerSession: null,
         archived: false,
         createdAt: expect.any(Number),
         counts: { needsYou: 0, inReview: 0, done: 0 },
@@ -934,6 +955,134 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
   });
 });
 
+it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older object's 503", async () => {
+  await trackerOn();
+
+  await newProject("ACME");
+  const owner = mintPublicId();
+  const other = mintObjectSessionId();
+
+  await newProject("BETA");
+
+  // 400: the body's shape is the route's, and the id's form is the object's own rule.
+  for (const body of [
+    {},
+    { session: null },
+    { requestId: uuid() },
+    { session: 42, requestId: uuid() },
+  ])
+    expect(await call("PUT", "/api/projects/ACME/owner", body), JSON.stringify(body)).toEqual({
+      status: 400,
+      body: { error: "Expected { session: a session public id or null, requestId: UUID }" },
+    });
+
+  expect(await call("PUT", "/api/projects/ac/owner", { session: null, requestId: uuid() })).toEqual(
+    { status: 400, body: { error: "Expected a project code of 3 to 6 letters A-Z" } },
+  );
+
+  for (const session of ["", "session-1", "123456789012", `session-${owner}`])
+    expect(
+      await call("PUT", "/api/projects/ACME/owner", { session, requestId: uuid() }),
+      session,
+    ).toMatchObject({ status: 400, body: { error: expect.stringMatching(/failed: session/) } });
+
+  // 404: a well-formed code that names nothing is the route's own words.
+  expect(
+    await call("PUT", "/api/projects/GONE/owner", { session: owner, requestId: uuid() }),
+  ).toEqual({ status: 404, body: { error: "Project not found" } });
+
+  // 200: the answer is the project as the read routes show it, owner included.
+  expect(
+    await call("PUT", "/api/projects/ACME/owner", { session: owner, requestId: uuid() }),
+  ).toEqual({
+    status: 200,
+    body: {
+      project: {
+        code: "ACME",
+        title: "ACME work",
+        description: null,
+        ownerSession: owner,
+        archived: false,
+        createdAt: NOW,
+        counts: { needsYou: 0, inReview: 0, done: 0 },
+      },
+    },
+  });
+
+  // The list carries it too, and setting the owner it already has is a no-op success.
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "ACME")
+      ?.ownerSession,
+  ).toBe(owner);
+  expect(
+    await call("PUT", "/api/projects/ACME/owner", { session: owner, requestId: uuid() }),
+  ).toMatchObject({ status: 200, body: { project: { ownerSession: owner } } });
+
+  // 409: one project per session (the same sentence a create answers).
+  expect(
+    await call("PUT", "/api/projects/BETA/owner", { session: owner, requestId: uuid() }),
+  ).toEqual({
+    status: 409,
+    body: { error: `Session \`${owner}\` already owns project \`ACME\`` },
+  });
+
+  // 409: GEN is every session's fallback and cannot be owned.
+  expect(
+    await call("PUT", "/api/projects/GEN/owner", { session: owner, requestId: uuid() }),
+  ).toEqual({ status: 409, body: { error: "The general project cannot have an owner." } });
+
+  // 409: an archived project is refused until it is unarchived.
+  await call("POST", "/api/projects/BETA/archive", { requestId: uuid() });
+
+  expect(
+    await call("PUT", "/api/projects/BETA/owner", { session: other, requestId: uuid() }),
+  ).toEqual({ status: 409, body: { error: "Project `BETA` is archived; unarchive it first" } });
+
+  // Replay: one request id, one answer, whatever the retry now says.
+  const requestId = uuid();
+
+  const set = await call("PUT", "/api/projects/ACME/owner", {
+    session: null,
+    requestId,
+  });
+
+  expect(set.status).toBe(200);
+  expect(set.body.project?.ownerSession).toBe(null);
+  expect(await call("PUT", "/api/projects/ACME/owner", { session: other, requestId })).toEqual(set);
+
+  // POST /api/projects applies the same canonical-id rule to the owner it is given.
+  expect(
+    await call("POST", "/api/projects", {
+      code: "GOLF",
+      title: "Golf work",
+      ownerSession: "session-1",
+      requestId: uuid(),
+    }),
+  ).toMatchObject({ status: 400, body: { error: expect.stringMatching(/failed: ownerSession/) } });
+  expect(
+    await call("POST", "/api/projects", {
+      code: "GOLF",
+      title: "Golf work",
+      ownerSession: other,
+      requestId: uuid(),
+    }),
+  ).toMatchObject({ status: 201, body: { project: { ownerSession: other } } });
+
+  // A directory object still on the previous build has no method at all: the route answers the
+  // app's 503, never a 500 or a stack, and the project is unchanged.
+  vi.spyOn(Projects.prototype, "setProjectOwner").mockRejectedValueOnce(
+    new Error('The RPC receiver does not implement "setProjectOwner".'),
+  );
+
+  expect(
+    await call("PUT", "/api/projects/ACME/owner", { session: owner, requestId: uuid() }),
+  ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "ACME")
+      ?.ownerSession,
+  ).toBe(null);
+});
+
 it("reads an older answer as the shape it is, refuses one it cannot, and answers 503 without the method", async () => {
   // A step-1 project answer carries no `objectName`, which no route here reads: a create or an
   // update answered that way still decodes, so a directory that never renamed is not an error.
@@ -951,6 +1100,7 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     code: "ACME",
     title: "Acme work",
     description: null,
+    ownerSession: null,
     archived: false,
     createdAt: NOW,
   });
@@ -1177,6 +1327,14 @@ it("calls the directory and the project object exactly as many times as the cont
       body: { requestId: uuid() },
       status: 200,
       calls: { settings: 1, unarchiveProject: 1 },
+    },
+    {
+      name: "an owner",
+      method: "PUT",
+      path: "/api/projects/ACME/owner",
+      body: { session: mintPublicId(), requestId: uuid() },
+      status: 200,
+      calls: { settings: 1, setProjectOwner: 1 },
     },
     {
       name: "a rename, with its sync",

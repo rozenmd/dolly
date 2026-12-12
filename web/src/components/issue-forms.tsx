@@ -10,7 +10,9 @@ import {
   createProject,
   epicDisplayKey,
   overLimit,
+  ownerChoices,
   renameProject,
+  setProjectOwner,
   stableRequest,
   updateEpic,
   updateIssue,
@@ -18,6 +20,7 @@ import {
   type Epic,
   type Issue,
   type IssueStatus,
+  type OwnerChoice,
   type Project,
 } from "../lib/issues";
 import { Modal } from "./ui";
@@ -36,7 +39,14 @@ export type IssueForm =
   | { kind: "epic-create"; code: string }
   | { kind: "epic-edit"; code: string; number: number; title: string; description: string }
   | { kind: "project-create" }
-  | { kind: "project-manage"; code: string; title: string; description: string };
+  | {
+      kind: "project-manage";
+      code: string;
+      title: string;
+      description: string;
+      /** The session the project's tracker belongs to, as the project answer gave it. */
+      ownerSession: string | null;
+    };
 
 /** What a saved form tells the page to do next. */
 export type IssueFormResult =
@@ -57,12 +67,15 @@ export function IssueFormModal({
   form,
   projects,
   epics,
+  owners = [],
   onClose,
   onSaved,
 }: {
   form: IssueForm;
   projects: readonly Project[];
   epics: readonly Epic[];
+  /** The orchestrators a project can be made the tracker of (the sidebar's own list). */
+  owners?: readonly OwnerChoice[];
   onClose: () => void;
   onSaved: (result: IssueFormResult) => void;
 }) {
@@ -96,6 +109,10 @@ export function IssueFormModal({
   );
 
   const [code, setCode] = useState(form.kind === "project-create" ? "" : initialProject);
+
+  const [ownerSession, setOwnerSession] = useState(
+    form.kind === "project-manage" ? (form.ownerSession ?? "") : "",
+  );
 
   const [newCode, setNewCode] = useState("");
   const [confirmArchive, setConfirmArchive] = useState(false);
@@ -246,6 +263,19 @@ export function IssueFormModal({
         done({ kind: "project", code: created.code });
 
         return;
+      }
+
+      // project-manage: the owner first, so a refusal (a session that already owns another project,
+      // a bad id, GEN) leaves the title and code untouched and shows the server's own message.
+      if (form.kind === "project-manage" && form.code !== "GEN") {
+        const owner = ownerSession || null;
+
+        if (owner !== (form.ownerSession ?? null))
+          await setProjectOwner(
+            form.code,
+            owner,
+            idFor(`project-owner\0${form.code}\0${owner ?? ""}`),
+          );
       }
 
       // project-manage: rename first, so a failed rename never leaves a title update behind.
@@ -449,6 +479,26 @@ export function IssueFormModal({
                 </option>
               )}
             </select>
+          </label>
+        )}
+
+        {form.kind === "project-manage" && form.code !== "GEN" && (
+          <label className="issue-field">
+            <span>Owner session</span>
+            <select
+              className="input"
+              value={ownerSession}
+              onChange={(event) => setOwnerSession(event.target.value)}
+            >
+              {ownerChoices(owners, form.ownerSession).map((choice) => (
+                <option key={choice.value || "none"} value={choice.value}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+            <span className="issue-field-hint">
+              This session and the workers it starts file issues here.
+            </span>
           </label>
         )}
 

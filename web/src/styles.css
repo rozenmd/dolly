@@ -2532,6 +2532,11 @@ code.summary-label {
 .issue-field .input {
   width: 100%;
 }
+/* One line under a dialog field: what the control it belongs to means, not a second label. */
+.issue-field-hint {
+  color: var(--faint);
+  font-size: 12px;
+}
 .issue-description-input {
   min-height: 90px;
   resize: vertical;

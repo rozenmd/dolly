@@ -8,6 +8,7 @@ import {
   DIRECTORY,
   GENERAL_BOOTSTRAP_REQUEST,
   GENERAL_ARCHIVE_REFUSAL,
+  GENERAL_OWNER_REFUSAL,
   isProjectCode,
   isProjectObjectName,
   type IssueStatus,
@@ -233,7 +234,8 @@ const INVALID_INPUT = /\(failed: | is a reserved project code$/;
  * holds, a code a rename retired, a request id already spent on another kind of call — which the
  * route answers as a 409, again in the object's words.
  */
-const CONFLICT = /already exists$|was retired|already answered a `|already owns project/;
+const CONFLICT =
+  /already exists$|was retired|already answered a `|already owns project|is archived(?:;|$)/;
 
 /**
  * One write on a `Projects` object, classified. The classification is the one difference from
@@ -263,6 +265,10 @@ async function callWrite<A>(
     if (INVALID_INPUT.test(message)) return { ok: false, status: 400, error: message };
 
     if (message === GENERAL_ARCHIVE_REFUSAL) return { ok: false, status: 409, error: message };
+
+    // GEN is everyone's fallback, so an owner for it is a conflict with what it is, not a state the
+    // caller can fix by unarchiving: 409 in the object's own words.
+    if (message === GENERAL_OWNER_REFUSAL) return { ok: false, status: 409, error: message };
 
     // An archived general project is a state the owner can fix (unarchive it in Settings), not an
     // outage; say so instead of collapsing it into the generic unavailable answer.
@@ -348,6 +354,12 @@ const AnsweredProject = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
+  /**
+   * The session that owns the project's tracker, or null. Optional here because a directory object
+   * still on the previous build answers no such field for a few minutes after a deploy; the view
+   * below then says null rather than failing the whole answer.
+   */
+  ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
   archivedAt: Schema.NullOr(Schema.Finite),
   createdAt: Schema.Finite,
   /**
@@ -375,6 +387,12 @@ export type ProjectView = {
   readonly code: string;
   readonly title: string;
   readonly description: string | null;
+  /**
+   * The session whose tracker this project is, or null. A directory from before this field answers
+   * none, and the view then says null: the Manage dialog shows "No owner" and saving an owner
+   * writes it, which is the same answer an ownerless project gives.
+   */
+  readonly ownerSession: string | null;
   readonly archived: boolean;
   readonly createdAt: number;
   /** Absent means unknown, never zero: a client then reads that project's issues instead. */
@@ -393,6 +411,7 @@ export function projectView(project: {
   readonly code: string;
   readonly title: string;
   readonly description: string | null;
+  readonly ownerSession?: string | null;
   readonly archivedAt: number | null;
   readonly createdAt: number;
   readonly counts?: CountsView3;
@@ -401,6 +420,7 @@ export function projectView(project: {
     code: project.code,
     title: project.title,
     description: project.description,
+    ownerSession: project.ownerSession ?? null,
     archived: project.archivedAt !== null,
     createdAt: project.createdAt,
     ...(project.counts !== undefined && { counts: project.counts }),
@@ -1083,9 +1103,11 @@ const CREATE_PROJECT_RULE =
  * object's, and its refusal is the route's 400.
  *
  * `ownerSession` is the public id of the orchestrator the project belongs to, when the web app
- * creates one for a session. The directory records it and refuses a second project owned by the
- * same session, so "the project this session owns" always names one; the id is opaque here, and a
- * session's own `issues` tool resolves its project through it.
+ * creates one for a session. The directory records it — in the canonical form `parsePublicId` gives,
+ * the only form a session's own identity is compared with — and refuses a second project owned by
+ * the same session, so "the project this session owns" always names one. A value that is not a
+ * public id is the object's 400. A project can also be given an owner after it exists, through
+ * `PUT /api/projects/:code/owner`.
  */
 const CreateProjectBody = Schema.Struct({
   code: Schema.String,
@@ -1109,6 +1131,18 @@ const REQUEST_RULE = "Expected { requestId: UUID }";
 
 /** The body of a call that changes no field of a project: archive and unarchive. */
 const RequestBody = Schema.Struct({ requestId: Schema.String.check(Schema.isUUID()) });
+
+const SET_OWNER_RULE = "Expected { session: a session public id or null, requestId: UUID }";
+
+/**
+ * The owner write's body: `session` is required and may be null, so a request that means to clear
+ * the owner says so rather than looking like a body that forgot the field. Whether the id is one a
+ * session can have is the object's rule (its 400), not this shape's.
+ */
+const SetProjectOwnerBody = Schema.Struct({
+  session: Schema.NullOr(Schema.String),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
 
 const RENAME_RULE = "Expected { newCode: string, requestId: UUID }";
 
@@ -1296,6 +1330,56 @@ async function setArchived(c: Context<{ Bindings: Env }>, archive: boolean) {
 projectsRoutes.post("/api/projects/:code/archive", (c) => setArchived(c, true));
 
 projectsRoutes.post("/api/projects/:code/unarchive", (c) => setArchived(c, false));
+
+/**
+ * `PUT /api/projects/:code/owner`: make a session the project's tracker, move it to another one, or
+ * clear the owner (`session: null`). This is the only way an EXISTING session is made the owner of
+ * an EXISTING project; creating one with `ownerSession` (`POST /api/projects`) is the other half,
+ * and the two rules are the object's: the session must be a public id, GEN cannot be owned, an
+ * archived project is refused, and one session owns at most one project.
+ *
+ * The caller is the signed-in owner, like every write here: the tracker's `issues` tool has no
+ * action for this, so no session can change which project it (or another session) owns. Setting the
+ * owner it already has is a no-op success, so a double click or a retry writes nothing new. The
+ * answer is the project as the read routes show it, and the write announces the project on the feed.
+ *
+ * An object still on the previous build has no `setProjectOwner` for a few minutes after a deploy,
+ * which `callWrite` answers as the app's 503; a retry converges once the object is upgraded.
+ *
+ * Calls: two on the directory (the switch, the write) and none on a project object.
+ */
+projectsRoutes.put("/api/projects/:code/owner", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (code === undefined || !isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, SetProjectOwnerBody);
+
+  if (Option.isNone(input)) return c.json({ error: SET_OWNER_RULE }, 400);
+
+  const write = await callWrite(
+    "projects.setOwner",
+    () =>
+      directory(c).setProjectOwner(Date.now(), {
+        code,
+        session: input.value.session,
+        requestId: input.value.requestId,
+      }),
+    "Project not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(ProjectAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "projects.setOwner");
+
+  announceProjects(c, [answer.value.project.code]);
+
+  return c.json({ project: projectView(answer.value.project) });
+});
 
 /** The namespace a rename's internal `setCode` request id is named in: not a client's to choose. */
 const SYNC_NAMESPACE = "dolly/projects/rename-sync";

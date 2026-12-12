@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it } from "vite-plus/test";
-import { projectObjectName, type Projects } from "../src/projects";
+import { GENERAL_BOOTSTRAP_REQUEST, projectObjectName, type Projects } from "../src/projects";
+import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 
 /**
  * The projects objects (src/projects.ts), against real Durable Objects and real SQLite storage: a
@@ -198,12 +199,13 @@ it("describes a fresh project object with zero counts", async () => {
 
 it("claims a code once, and answers a repeated requestId with the same answer", async () => {
   const requestId = crypto.randomUUID();
+  const owner = mintPublicId();
 
   const first = await directory().createProject(NOW, {
     code: "ACME",
     title: "Acme work",
     description: "The launch",
-    ownerSession: "session-1",
+    ownerSession: owner,
     requestId,
   });
 
@@ -212,7 +214,7 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
       code: "ACME",
       title: "Acme work",
       description: "The launch",
-      ownerSession: "session-1",
+      ownerSession: owner,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -514,4 +516,168 @@ it("rejects an issue status the tracker does not have, and counts the three it d
     codeRevision: 0,
     counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
   });
+});
+
+it("sets, moves and clears a project's owner session, and refuses one it cannot own", async () => {
+  const owner = mintPublicId();
+  const legacy = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const objectHosted = mintObjectSessionId();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    requestId: crypto.randomUUID(),
+  });
+  await directory().createProject(NOW, {
+    code: "BETA",
+    title: "Beta",
+    requestId: crypto.randomUUID(),
+  });
+
+  // A code that names nothing is the same "not found" every write answers with.
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "GONE",
+        session: owner,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Project `GONE` was not found/);
+
+  // Only a canonical public id is an id a session's stored identity can have: a local-looking
+  // string, a decimal, a wrong length, the object name and empty text are all refused by field.
+  for (const bad of [
+    "",
+    "session-1",
+    "123456789012",
+    "abcdefghijklm",
+    `session-${owner}`,
+    "not a session",
+  ])
+    await expect(
+      call("projects", (object) =>
+        object.setProjectOwner(NOW, {
+          code: "ACME",
+          session: bad,
+          requestId: crypto.randomUUID(),
+        }),
+      ),
+      bad,
+    ).rejects.toThrow(/failed: session/);
+
+  // The same id in another case names the same session, and is stored in the canonical form: the
+  // one `issuesAccess` compares byte for byte with the id a session object records.
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "ACME",
+      session: legacy.toUpperCase(),
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { ownerSession: legacy } });
+
+  // GEN is every session's fallback, so it cannot be given an owner at all.
+  await directory().ensureGeneralProject(NOW, {
+    requestId: GENERAL_BOOTSTRAP_REQUEST,
+    bootstrap: true,
+  });
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "GEN",
+        session: owner,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/The general project cannot have an owner/);
+
+  // An archived project is refused until it is unarchived, and its row is unchanged.
+  await directory().archiveProject(NOW, { code: "BETA", requestId: crypto.randomUUID() });
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "BETA",
+        session: owner,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Project `BETA` is archived; unarchive it first/);
+  expect((await directory().listProjects({ includeArchived: true })).projects).toMatchObject([
+    { code: "ACME", ownerSession: legacy },
+    { code: "BETA", ownerSession: null },
+    { code: "GEN", ownerSession: null },
+  ]);
+
+  // One project per session, the same refusal a create makes: the owner of ACME cannot also own
+  // BETA (the archived state is what refuses this one first, so unarchive it).
+  await directory().unarchiveProject(NOW, { code: "BETA", requestId: crypto.randomUUID() });
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "BETA",
+        session: legacy,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Session `aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee` already owns project `ACME`/);
+
+  // Changing and clearing are allowed: it is the signed-in owner's call, not a session's.
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "BETA",
+      session: objectHosted,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: objectHosted } });
+
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "BETA",
+      session: null,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: null } });
+
+  // Setting the owner the project already has is a no-op success, and the request id replays it
+  // even when the retry names another owner: one request id, one answer.
+  const held = crypto.randomUUID();
+
+  const settled = await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: owner,
+    requestId: held,
+  });
+
+  await expect(
+    directory().setProjectOwner(NOW + 1, { code: "ACME", session: owner, requestId: held }),
+  ).resolves.toEqual(settled);
+  await expect(
+    directory().setProjectOwner(NOW + 2, { code: "BETA", session: owner, requestId: held }),
+  ).resolves.toEqual(settled);
+
+  // A write that changes nothing claims its id and writes no second answer: the same owner again is
+  // one project row, and no member row was ever written (member rows are a write call's, not this).
+  expect(await inObject("projects", (sql) => count(sql, "member"))).toBe(0);
+  expect(await inObject("projects", (sql) => count(sql, "code_alias"))).toBe(0);
+
+  // The decisive effect: the session's `issues` tool resolves through the OWNER path now, and an
+  // owner with no project of its own still resolves to GEN.
+  await directory().setSettings({ enabled: true });
+
+  await expect(
+    directory().issuesAccess({ actor: owner, ancestors: [], write: false }),
+  ).resolves.toEqual({ enabled: true, code: "ACME", objectName: "project-ACME" });
+  await expect(
+    directory().issuesAccess({ actor: mintPublicId(), ancestors: [], write: false }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+
+  // Clearing it puts the same session back on GEN.
+  await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: null,
+    requestId: crypto.randomUUID(),
+  });
+  await expect(
+    directory().issuesAccess({ actor: owner, ancestors: [], write: false }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
 });

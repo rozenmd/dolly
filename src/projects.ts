@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
 import type { Env } from "./env";
+import { parsePublicId } from "./session-id";
 
 /**
  * Dolly's issue tracker, stored in objects of its own.
@@ -137,6 +138,7 @@ const ENSURE_GENERAL = "ensure-general";
 const UPDATE_PROJECT = "update-project";
 const ARCHIVE_PROJECT = "archive-project";
 const UNARCHIVE_PROJECT = "unarchive-project";
+const SET_PROJECT_OWNER = "set-project-owner";
 const RENAME_PROJECT = "rename-project";
 const CREATE_ISSUE = "create-issue";
 const UPDATE_ISSUE = "update-issue";
@@ -192,7 +194,7 @@ const NAME_RULE =
   "Expected the object name `projects` (the directory) or `project-<CODE>` with a code of 3 to 6 letters A-Z";
 
 const CREATE_PROJECT_RULE =
-  "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }, with well-formed text";
+  "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: a session public id, requestId: UUID }, with well-formed text";
 
 const ENSURE_GENERAL_RULE =
   "Expected { ownerSession?: string, requestId: UUID, bootstrap?: boolean }, with well-formed text";
@@ -204,6 +206,12 @@ const GENERAL_ARCHIVED =
 /** The general project is the tracker's home and can never be archived. */
 export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived.";
 
+/**
+ * The general project is every session's fallback home, so it cannot be given an owner: naming one
+ * would make GEN resolve as that session's owned project and take it away from everyone else.
+ */
+export const GENERAL_OWNER_REFUSAL = "The general project cannot have an owner.";
+
 /** Whether a project row is the general project, including one renamed to another code. */
 function isGeneralProject(row: ProjectRow) {
   return row.code === GENERAL_CODE || row.object_name === projectObjectName(GENERAL_CODE);
@@ -213,6 +221,9 @@ const UPDATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title?: 1 to 200 characters, description?: string or null (null clears it), requestId: UUID }, with well-formed text";
 
 const ARCHIVE_PROJECT_RULE = "Expected { code: 3 to 6 letters A-Z, requestId: UUID }";
+
+const SET_PROJECT_OWNER_RULE =
+  "Expected { code: 3 to 6 letters A-Z, session: a session public id or null, requestId: UUID }";
 
 const RENAME_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, newCode: 3 to 6 letters A-Z, requestId: UUID }";
@@ -368,6 +379,13 @@ const UpdateProject = Schema.Struct({
 });
 
 const ArchiveProject = Schema.Struct({ code: Code, requestId: RequestId });
+
+const SetProjectOwner = Schema.Struct({
+  code: Code,
+  /** A session's public id, or null to clear the owner. Checked against `parsePublicId` below. */
+  session: Schema.NullOr(Schema.String),
+  requestId: RequestId,
+});
 
 const RenameProjectCode = Schema.Struct({
   code: Code,
@@ -2052,27 +2070,31 @@ export class Projects extends DurableObject<Env> {
     if (RESERVED.has(code)) throw new Error(`\`${code}\` is a reserved project code`);
 
     const ownerSession = decoded.value.ownerSession;
+    const owner = ownerSession === undefined ? undefined : parsePublicId(ownerSession);
+
+    // An owner is compared byte for byte with the id a session object records, so a value that is
+    // not a canonical public id could never match: refuse it here rather than store an owner that
+    // owns nothing.
+    if (ownerSession !== undefined && owner === undefined)
+      throw new Error(`${CREATE_PROJECT_RULE} (failed: ownerSession)`);
 
     // One project per orchestrator: a second project naming the same session would make "the
     // project this session owns" ambiguous, and the lookup that resolves it would answer one of
     // them by accident.
-    if (ownerSession !== undefined) {
+    if (owner !== undefined) {
       const owned = sql
-        .exec<{ code: string }>(
-          "SELECT code FROM project WHERE owner_session = ? LIMIT 1",
-          ownerSession,
-        )
+        .exec<{ code: string }>("SELECT code FROM project WHERE owner_session = ? LIMIT 1", owner)
         .toArray()[0];
 
       if (owned !== undefined)
-        throw new Error(`Session \`${ownerSession}\` already owns project \`${owned.code}\``);
+        throw new Error(`Session \`${owner}\` already owns project \`${owned.code}\``);
     }
 
     const project: ProjectRecord = {
       code,
       title: decoded.value.title,
       description: decoded.value.description ?? null,
-      ownerSession: decoded.value.ownerSession ?? null,
+      ownerSession: owner ?? null,
       createdAt: at,
       archivedAt: null,
       objectName: objectNameOf(code, null),
@@ -2309,6 +2331,99 @@ export class Projects extends DurableObject<Env> {
       };
 
       this.record(sql, requestId, kind, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Give a project an owner session, move it to another one, or clear it (`session: null`). The
+   * owner is what a session's `issues` tool resolves first (`issuesAccess`): a session that owns a
+   * project writes there, and the workers it starts resolve to it through the family chain, so this
+   * is how an EXISTING session is made the home of an EXISTING project. The project's object and
+   * its issues are not touched, and no member row moves.
+   *
+   * Only the tracker's own HTTP route calls this, and that route is the signed-in owner's alone: a
+   * session's `issues` tool has no action for it, so no session can make itself (or another) the
+   * owner of a project. The session named must be an id a session's stored identity can be — a
+   * public id in `parsePublicId`'s canonical form (`src/session-id.ts`) — and it is stored in that
+   * canonical form, because `issuesAccess` compares the column with the id a session object
+   * records, byte for byte. Anything else is refused as a bad input, before storage is read.
+   *
+   * The general project is everyone's fallback and cannot be owned; an archived project is refused
+   * like any other archived-state write (unarchive it first); and a session owns at most one
+   * project, the same rule `createProject` applies. Setting the owner a project already has is a
+   * no-op success that still claims its request id, so a retry of a create-then-own is one write.
+   *
+   * The answer and the request id are one transaction, exactly like every other write here: a
+   * retry with the same id replays the answer the first call wrote, even if storage changed since.
+   */
+  async setProjectOwner(now: number, value: typeof SetProjectOwner.Type): Promise<ProjectAnswer> {
+    const { sql } = this.directory("setProjectOwner");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(SetProjectOwner)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${SET_PROJECT_OWNER_RULE} (failed: ${failedFields(SetProjectOwner.fields, value)})`,
+      );
+
+    const { requestId } = decoded.value;
+    const code = decoded.value.code.toUpperCase();
+    const named = decoded.value.session;
+    let session: string | null = null;
+
+    if (named !== null) {
+      const parsed = parsePublicId(named);
+
+      // The stored id is the canonical one, because a session object records that form and
+      // `issuesAccess` compares this column with it byte for byte.
+      if (parsed === undefined) throw new Error(`${SET_PROJECT_OWNER_RULE} (failed: session)`);
+
+      session = parsed;
+    }
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(sql, requestId, SET_PROJECT_OWNER);
+
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+
+      const row = findProject(sql, code);
+
+      if (row === undefined) throw projectNotFound(code);
+
+      // GEN is the fallback every session without an owned or member project resolves to, so an
+      // owner would turn it into that one session's project. There is no state to fix here.
+      if (isGeneralProject(row)) throw new Error(GENERAL_OWNER_REFUSAL);
+
+      // A project write on an archived project is refused (rename and update too): unarchive it
+      // first, which this says, rather than changing what a project nobody lists resolves to.
+      if (row.archived_at !== null)
+        throw new Error(`Project \`${row.code}\` is archived; unarchive it first`);
+
+      // One project per session, the rule `createProject` applies: a second would make "the project
+      // this session owns" ambiguous, and `issuesAccess` would answer one of them by accident.
+      if (session !== null) {
+        const owned = sql
+          .exec<{ code: string }>(
+            "SELECT code FROM project WHERE owner_session = ? LIMIT 1",
+            session,
+          )
+          .toArray()[0];
+
+        if (owned !== undefined && owned.code !== row.code)
+          throw new Error(`Session \`${session}\` already owns project \`${owned.code}\``);
+      }
+
+      const changed = row.owner_session !== session;
+
+      if (changed)
+        sql.exec("UPDATE project SET owner_session = ? WHERE code = ?", session, row.code);
+
+      const answer = { project: projectRecord({ ...row, owner_session: session }) };
+
+      this.record(sql, requestId, SET_PROJECT_OWNER, answer, at);
 
       return answer;
     });

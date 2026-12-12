@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ISSUE_STATUSES,
   STATUS_QUERIES,
@@ -15,10 +15,12 @@ import {
   PROJECT_DESCRIPTION_MAX,
   liveCodesMatch,
   overLimit,
+  ownerChoices,
   parseEpicKey,
   parseIssueKey,
   parsePullReference,
   projectChoices,
+  setProjectOwner,
   projectList,
   projectNeedsYou,
   sectionFromPages,
@@ -35,6 +37,7 @@ const project = (code: string, title: string, archived = false): Project => ({
   code,
   title,
   description: null,
+  ownerSession: null,
   archived,
   createdAt: 1_700_000_000_000,
 });
@@ -515,4 +518,103 @@ it("matches a live frame by the URL code or the loaded canonical code", () => {
   expect(liveCodesMatch(["NEW"], "OLD", undefined)).toBe(false);
   expect(liveCodesMatch(["ACME"], "OLD", "ACME")).toBe(true);
   expect(liveCodesMatch(["GEN"], "ACME", undefined)).toBe(false);
+});
+
+describe("ownerChoices", () => {
+  it("starts with No owner, then the orchestrators by title", () => {
+    expect(
+      ownerChoices([
+        { id: "zzzzzzzzzzzz", title: "Zeta" },
+        { id: "aaaaaaaaaaaa", title: "Alpha" },
+      ]),
+    ).toEqual([
+      { value: "", label: "No owner" },
+      { value: "aaaaaaaaaaaa", label: "Alpha" },
+      { value: "zzzzzzzzzzzz", label: "Zeta" },
+    ]);
+  });
+
+  it("keeps an owner the orchestrator list does not hold, as Session <id>", () => {
+    expect(ownerChoices([{ id: "aaaaaaaaaaaa", title: "Alpha" }], "bbbbbbbbbbbb")).toEqual([
+      { value: "", label: "No owner" },
+      { value: "aaaaaaaaaaaa", label: "Alpha" },
+      { value: "bbbbbbbbbbbb", label: "Session bbbbbbbbbbbb" },
+    ]);
+  });
+
+  it("does not repeat an owner the list already holds, and lists none when there is none", () => {
+    expect(ownerChoices([{ id: "aaaaaaaaaaaa", title: "Alpha" }], "aaaaaaaaaaaa")).toEqual([
+      { value: "", label: "No owner" },
+      { value: "aaaaaaaaaaaa", label: "Alpha" },
+    ]);
+    expect(ownerChoices([])).toEqual([{ value: "", label: "No owner" }]);
+  });
+
+  it("accepts a project answer without the owner field, as an older Worker sends", () => {
+    const answered = JSON.stringify({
+      projects: [{ code: "ACME", title: "Acme", description: null, archived: false, createdAt: 1 }],
+    });
+
+    expect(projectList(answered)[0]?.ownerSession).toBeUndefined();
+  });
+});
+
+describe("setProjectOwner", () => {
+  const answer = (ownerSession: string | null) =>
+    new Response(
+      JSON.stringify({
+        project: {
+          code: "ACME",
+          title: "Acme",
+          description: null,
+          ownerSession,
+          archived: false,
+          createdAt: 1_700_000_000_000,
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  it("PUTs the session to the project's owner route and reads the project back", async () => {
+    const sent: { url: string; init: RequestInit | undefined }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return answer("abcdefghijkl");
+    });
+
+    try {
+      const updated = await setProjectOwner("ACME", "abcdefghijkl", "request-1");
+
+      expect(updated.ownerSession).toBe("abcdefghijkl");
+      expect(sent[0]?.url).toBe("/api/projects/ACME/owner");
+      expect(sent[0]?.init?.method).toBe("PUT");
+      expect(JSON.parse(String(sent[0]?.init?.body))).toEqual({
+        session: "abcdefghijkl",
+        requestId: "request-1",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("sends null to clear the owner, and shows the server's refusal text", async () => {
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).session).toBe(null);
+
+      return new Response(
+        JSON.stringify({ error: "Session `abcdefghijkl` already owns project `BETA`" }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      await expect(setProjectOwner("ACME", null)).rejects.toThrow(
+        "Session `abcdefghijkl` already owns project `BETA`",
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

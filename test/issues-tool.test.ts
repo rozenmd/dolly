@@ -1165,6 +1165,136 @@ it("resolves an owned project before a member row written under GEN", async () =
   expect(await members()).toEqual([{ public_id: worker, project: "GEN", via: "general" }]);
 });
 
+forEachHome(
+  "a session made owner over HTTP files its next issue there, and its worker follows it",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Own the area", { orchestrator: true, answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME");
+
+    // The session has written before, and its first write had no owned or member project: it landed
+    // in GEN and claimed its one member row there. That is the state in which the owner is set.
+    home.script(issueCall({ action: "create", title: "Before", requestId: uuid() }, "Made"));
+    await home.prompt("File it", { answer: "Made" });
+
+    const before = await issueResult(home);
+
+    // The signed-in owner makes this EXISTING session the owner of the EXISTING project, through the
+    // tracker's own route: the session itself has no way to do it.
+    const owned = await SELF.fetch("https://worker/api/projects/ACME/owner", {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ session: home.publicId, requestId: uuid() }),
+    });
+    // SAFETY: the route answers a project view, whose id and owner are the fields read here.
+
+    const ownerAnswer = (await owned.json()) as {
+      project: { code: string; ownerSession: string | null };
+    };
+
+    // The NEXT write resolves through the owner path: no member row moved and none had to.
+    home.script(issueCall({ action: "create", title: "After", requestId: uuid() }, "Made after"));
+    await home.prompt("File it again", { answer: "Made after" });
+
+    const after = await issueResult(home);
+
+    // A worker it spawns resolves through the family chain: the owner of the orchestrator is the
+    // project of the worker, with no row or project of its own.
+    const worker = mintPublicId();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+      state.storage.put(remoteParentKey(worker), home.publicId),
+    );
+
+    const origin = await env.AGENT.getByName("owner").issuesOrigin(worker);
+
+    const workerAccess = await directory().issuesAccess({
+      actor: worker,
+      ancestors: origin.ancestors.filter((id) => id !== worker),
+      write: false,
+    });
+
+    return {
+      ownerStatus: owned.status,
+      ownerCode: ownerAnswer.project.code,
+      ownerIsSelf: ownerAnswer.project.ownerSession === home.publicId,
+      before: before.body.project,
+      after: after.body.project,
+      members: (await members()).map((row) => ({ project: row.project, via: row.via })),
+      gen: (await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title),
+      acme: (await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title),
+      ancestors: origin.ancestors.map((id) =>
+        id === worker ? "<worker>" : id === home.publicId ? "<self>" : "other",
+      ),
+      workerCanRead: origin.canRead,
+      workerProject: "code" in workerAccess ? workerAccess.code : "off",
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        ownerStatus: 200,
+        ownerCode: "ACME",
+        ownerIsSelf: true,
+        before: "GEN",
+        after: "ACME",
+        members: [{ project: "GEN", via: "general" }],
+        gen: ["Before"],
+        acme: ["After"],
+        ancestors: ["<worker>", "<self>"],
+        workerCanRead: true,
+        workerProject: "ACME",
+      });
+    },
+  },
+);
+
+it("refuses a non-chief's write to a project another session owns", async () => {
+  await prepare("owner");
+
+  const home = new Home("owner");
+
+  try {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Ready?", { answer: "Ready" });
+    await trackerOn();
+
+    // Another session owns another project, and this one has a project of its own.
+    await newProject("OTHER");
+    await newProject("MINE", home.publicId);
+
+    const owned = await SELF.fetch("https://worker/api/projects/OTHER/owner", {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ session: mintPublicId(), requestId: uuid() }),
+    });
+
+    expect(owned.status).toBe(200);
+
+    const create = vi.spyOn(Projects.prototype, "createIssue");
+
+    home.script(
+      issueCall({ action: "create", project: "OTHER", title: "Not mine", requestId: uuid() }, "No"),
+    );
+    await home.prompt("File it there", { answer: "No" });
+
+    const refused = await issueResult(home);
+
+    // The owner of another project is not a grant: the refusal is the same one as before, it names
+    // this session's own project, and no tracker write happened.
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toBe(issuesOtherProjectRefusal("MINE"));
+    expect(create).not.toHaveBeenCalled();
+    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
+  } finally {
+    await abortAllDurableObjects();
+    vi.restoreAllMocks();
+  }
+});
+
 it("resolves a depth-2 worker through its stored family chain, not through tool input", async () => {
   await prepare("owner");
 
