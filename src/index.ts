@@ -331,7 +331,13 @@ app.get("/api/auth", async (c) => {
   if (signedIn.state === "revoked") {
     for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
 
-    return c.json({ ...state, user: null, build: BUILD ?? null, sid: null, ...SIGNED_OUT_ELSEWHERE });
+    return c.json({
+      ...state,
+      user: null,
+      build: BUILD ?? null,
+      sid: null,
+      ...SIGNED_OUT_ELSEWHERE,
+    });
   }
 
   const identity =

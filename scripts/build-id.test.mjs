@@ -7,7 +7,10 @@ import { buildId } from "./build-id.ts";
  * nothing must never look like one: `"unknown"` is what every failure becomes, and nothing sends it.
  */
 test("reads the short commit id git prints", () => {
-  assert.equal(buildId(() => "3f7b8b6\n"), "3f7b8b6");
+  assert.equal(
+    buildId(() => "3f7b8b6\n"),
+    "3f7b8b6",
+  );
 });
 
 test("is unknown, not an error, when git is missing or fails", () => {
@@ -20,10 +23,28 @@ test("is unknown, not an error, when git is missing or fails", () => {
 });
 
 test("is unknown when git prints nothing, whitespace or something that is not an id", () => {
-  assert.equal(buildId(() => ""), "unknown");
-  assert.equal(buildId(() => "   \n"), "unknown");
-  assert.equal(buildId(() => "HEAD"), "unknown");
-  assert.equal(buildId(() => "3f7b8b6-dirty"), "unknown");
-  assert.equal(buildId(() => "3F7B8B6"), "unknown");
-  assert.equal(buildId(() => "x".repeat(41)), "unknown");
+  assert.equal(
+    buildId(() => ""),
+    "unknown",
+  );
+  assert.equal(
+    buildId(() => "   \n"),
+    "unknown",
+  );
+  assert.equal(
+    buildId(() => "HEAD"),
+    "unknown",
+  );
+  assert.equal(
+    buildId(() => "3f7b8b6-dirty"),
+    "unknown",
+  );
+  assert.equal(
+    buildId(() => "3F7B8B6"),
+    "unknown",
+  );
+  assert.equal(
+    buildId(() => "x".repeat(41)),
+    "unknown",
+  );
 });

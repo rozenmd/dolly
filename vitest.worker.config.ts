@@ -1,9 +1,12 @@
 import { defineConfig } from "vite-plus";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { buildId } from "./scripts/build-id.ts";
 
 const workerOutput = "./.cloudflare/output/v1/workers/default";
 
 export default defineConfig({
+  // The same stamp the built Worker carries: this suite imports the Worker's own modules too.
+  define: { __DOLLY_BUILD__: JSON.stringify(buildId()) },
   plugins: [
     cloudflareTest({
       main: `${workerOutput}/bundle/index.js`,

@@ -236,7 +236,8 @@ async function closeOnHost(env: Env, host: string, sid: string) {
   // A host this build cannot address is refused here, before any object exists under that name: a
   // junk name must never instantiate an Agent (or a projects object) that reports a close it never
   // made. An old object without `closeSocketsFor` still throws, which the retry keeps as pending.
-  if (!SOCKET_HOST.test(host)) throw new Error("The socket host is not an object this build addresses");
+  if (!SOCKET_HOST.test(host))
+    throw new Error("The socket host is not an object this build addresses");
 
   const [namespace, name] = host.split(":");
 
@@ -480,7 +481,9 @@ export class Auth extends DurableObject<Env> {
 
     // Off this answer's path: a restarting `owner` must not delay the key list a cold isolate is
     // waiting for. The call is bounded, and a failure is simply the next hour's problem.
-    this.ctx.waitUntil(this.pruneLegacy(now, Option.isSome(stamp) ? stamp.value.legacy : undefined));
+    this.ctx.waitUntil(
+      this.pruneLegacy(now, Option.isSome(stamp) ? stamp.value.legacy : undefined),
+    );
   }
 
   /**
@@ -494,6 +497,7 @@ export class Auth extends DurableObject<Env> {
       // The bound is a platform timeout, not a JS timer: this can run while a test has timers
       // fake, and a timer that never fires would hold the object's event open with it.
       const expiry = AbortSignal.timeout(LEGACY_PRUNE_TIMEOUT_MS);
+
       const expired = new Promise<never>((_, reject) =>
         expiry.addEventListener("abort", () =>
           reject(new Error("The owner object did not answer in time")),
@@ -1152,7 +1156,8 @@ export class Auth extends DurableObject<Env> {
     }
 
     // Registrations this pass did not reach are due now: come back to them shortly.
-    if (truncated) earliest = earliest === undefined ? at + 30_000 : Math.min(earliest, at + 30_000);
+    if (truncated)
+      earliest = earliest === undefined ? at + 30_000 : Math.min(earliest, at + 30_000);
 
     if (earliest !== undefined) await this.ctx.storage.setAlarm(earliest);
 

@@ -1036,7 +1036,9 @@ describe("the socket registry", () => {
     });
 
     // Never an id that could not be a sign-in, and never a host name that could be a request.
-    expect(await auth.socketHost(Date.now(), "not-a-sid", "agent:owner")).toEqual({ state: "refused" });
+    expect(await auth.socketHost(Date.now(), "not-a-sid", "agent:owner")).toEqual({
+      state: "refused",
+    });
     expect(await auth.socketHost(Date.now(), mine.sid, "not a host")).toEqual({ state: "refused" });
   });
 
@@ -1072,7 +1074,9 @@ describe("the socket registry", () => {
       });
     });
 
-    expect(await auth.socketHost(Date.now(), expiredSid, "agent:owner")).toEqual({ state: "refused" });
+    expect(await auth.socketHost(Date.now(), expiredSid, "agent:owner")).toEqual({
+      state: "refused",
+    });
 
     // A sign-in revoked 20 minutes ago: its marker has expired and its record is gone, and a
     // socket of it may still be open — so it is still refused.
@@ -1081,7 +1085,9 @@ describe("the socket registry", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(Date.now() + 20 * 60_000));
 
-    expect(await auth.socketHost(Date.now(), other.sid, "agent:owner")).toEqual({ state: "refused" });
+    expect(await auth.socketHost(Date.now(), other.sid, "agent:owner")).toEqual({
+      state: "refused",
+    });
     vi.useRealTimers();
 
     // A sign-in whose record was pruned is refused too: nothing live is behind the sid.
@@ -1090,7 +1096,9 @@ describe("the socket registry", () => {
         await state.storage.delete(key);
     });
 
-    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({ state: "refused" });
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({
+      state: "refused",
+    });
   });
 
   it("closes the sockets of a revoked sign-in, and retries a host that does not answer", async () => {
@@ -1136,7 +1144,9 @@ describe("the socket registry", () => {
       expect((first?.nextAt ?? 0) - revokedAt).toBeLessThanOrEqual(31_000);
 
       // A revoked sign-in is never given a socket.
-      expect(await auth.socketHost(Date.now(), other.sid, "agent:owner")).toEqual({ state: "refused" });
+      expect(await auth.socketHost(Date.now(), other.sid, "agent:owner")).toEqual({
+        state: "refused",
+      });
 
       // Nothing is due before the backoff, and the registration is not touched.
       await auth.retrySocketCloses(Date.now());
@@ -1642,9 +1652,9 @@ describe("the auth object's own clock", () => {
 
     // Nothing a caller said expired: both sign-ins are still listed, the tombstone and the revoked
     // marker are still there, and the prune stamp did not move to the caller's moment.
-    expect((await auth.listDevices(now, mine.sid)).devices.map((device) => device.id).sort()).toEqual(
-      [mine.sid].sort(),
-    );
+    expect(
+      (await auth.listDevices(now, mine.sid)).devices.map((device) => device.id).sort(),
+    ).toEqual([mine.sid].sort());
 
     const after = await authStorage();
 
@@ -1655,7 +1665,8 @@ describe("the auth object's own clock", () => {
       expect.objectContaining({ at: expect.any(Number) }),
     ]);
 
-    const stamp = after.find(([key]) => key === "auth:pruned")?.[1] as { at?: number } | undefined;
+    const pruned = after.find(([key]) => key === "auth:pruned")?.[1];
+    const stamp = Schema.is(Schema.Struct({ at: Schema.Finite }))(pruned) ? pruned : undefined;
 
     expect(stamp?.at).toBeLessThan(far);
 
@@ -1790,7 +1801,9 @@ describe("the security review's cases", () => {
       expect((await revokeDevice(other.sid)).status).toBe(200);
 
       const registration = () =>
-        runInDurableObject(auth, async (_, state) => state.storage.get(`auth:sockets:${other.sid}`));
+        runInDurableObject(auth, async (_, state) =>
+          state.storage.get(`auth:sockets:${other.sid}`),
+        );
 
       expect(await registration()).toMatchObject({ pending: ["agent:owner"] });
 
@@ -1816,7 +1829,9 @@ describe("the security review's cases", () => {
         state: "ok",
       });
 
-    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({ state: "refused" });
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner")).toEqual({
+      state: "refused",
+    });
     // A host already registered is not an upgrade: it still answers.
     expect(await auth.socketHost(Date.now(), mine.sid, "agent:session-0")).toEqual({ state: "ok" });
   });
@@ -1888,7 +1903,11 @@ describe("a revoked page and the log", () => {
     const lines: string[] = [];
 
     const record = (...args: unknown[]) =>
-      lines.push(args.map((value) => (typeof value === "string" ? value : JSON.stringify(value))).join(" "));
+      lines.push(
+        args
+          .map((value) => (Schema.is(Schema.String)(value) ? value : JSON.stringify(value)))
+          .join(" "),
+      );
 
     for (const name of ["log", "info", "warn", "error", "debug"] as const)
       vi.spyOn(console, name).mockImplementation(record);
@@ -1903,8 +1922,9 @@ describe("a revoked page and the log", () => {
     });
 
     try {
-      expect(await env.AUTH.getByName("auth").socketHost(Date.now(), other.sid, "agent:owner"))
-        .toEqual({ state: "ok" });
+      expect(
+        await env.AUTH.getByName("auth").socketHost(Date.now(), other.sid, "agent:owner"),
+      ).toEqual({ state: "ok" });
       await revokeDevice(other.sid);
 
       vi.useFakeTimers({ toFake: ["Date"] });
@@ -1939,7 +1959,10 @@ describe("signing out everywhere at scale", () => {
     // Five hundred signed-in browsers: no cap on how many a dolly can have.
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
       for (let chunk = 0; chunk < 5; chunk += 1) {
-        const records: Record<string, unknown> = {};
+        const records: Record<
+          string,
+          { signInId: string; ownerId: number; expires: number; createdAt: number }
+        > = {};
 
         for (let index = 0; index < 100; index += 1) {
           const sid = `s${String(chunk * 100 + index).padStart(21, "0")}`;
