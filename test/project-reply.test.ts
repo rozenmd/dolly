@@ -1676,6 +1676,33 @@ it("follows the clipped wake through the real issues tool beyond the oldest page
   );
 });
 
+it("arms a fallback before calling owner about a due reply", async () => {
+  const session = await startSession();
+  await newProject("ACME", session);
+  const number = await newIssue("ACME");
+  expect((await comment("ACME", number, "Check the recovery alarm")).status).toBe(201);
+
+  const at = Date.now();
+  clockAt(at);
+
+  const armed = await runInDurableObject(projectObject("ACME"), (_, state) =>
+    vi.spyOn(state.storage, "setAlarm"),
+  );
+
+  const alarms: unknown[] = [];
+
+  const reply = vi.spyOn(Agent.prototype, "trackerReply").mockImplementation(async () => {
+    alarms.push(...armed.mock.calls.flat());
+
+    return { checked: true };
+  });
+
+  spies.push(armed, reply);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect(alarms).toEqual([at + 30_000]);
+});
+
 it("backs off when the claim itself fails, instead of spinning the alarm", async () => {
   const session = await startSession();
 

@@ -445,6 +445,46 @@ it("writes one claim put before it answers, with the workspace record in it, and
   ]);
 }, 60_000);
 
+it("reads model access once for a homed web start", async () => {
+  await switchWeb(true);
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+
+  const spies = await countStorage();
+
+  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+  expect(
+    spies.get.mock.calls.flatMap(getKeys).filter((key) => key === "credential:openai"),
+  ).toHaveLength(1);
+});
+
+it("arms the same web claim deadline once", async () => {
+  await switchWeb(true);
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+
+  const alarm = await runInDurableObject(owner(), (_, state) =>
+    vi.spyOn(state.storage, "setAlarm"),
+  );
+
+  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+  expect(alarm.mock.calls).toHaveLength(1);
+});
+
+it("does not write homes:any again after a claim survives eviction", async () => {
+  await switchWeb(true);
+  vi.spyOn(Agent.prototype, "sessionFacts").mockResolvedValue({ stored: false });
+  vi.spyOn(Agent.prototype, "adopt").mockRejectedValueOnce(new Error("adoption interrupted"));
+
+  const requestId = crypto.randomUUID();
+  expect((await start({ requestId })).status).toBeGreaterThanOrEqual(500);
+  expect(await stored("owner", "homes:any")).toBe(true);
+  await abortAllDurableObjects();
+
+  const spies = await countStorage();
+  expect(started(await start({ requestId }))).toHaveLength(16);
+  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+  expect(writesOf(spies).flat()).not.toContain("homes:any");
+});
+
 it("routes a web-started session's page work through its own object", async () => {
   await switchWeb(true);
 
