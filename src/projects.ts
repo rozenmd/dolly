@@ -2366,8 +2366,9 @@ export class Projects extends DurableObject<Env> {
    * records, byte for byte. Anything else is refused as a bad input, before storage is read.
    *
    * The general project is everyone's fallback and cannot be owned; an archived project is refused
-   * like any other archived-state write (unarchive it first); and a session owns at most one
-   * project, the same rule `createProject` applies. Setting the owner a project already has is a
+   * until it is unarchived (the refusal says so), because changing who resolves to a project nobody
+   * lists is not what the route is for; and a session owns at most one project, the same rule
+   * `createProject` applies. Setting the owner a project already has is a
    * no-op success that still claims its request id, so a retry of a create-then-own is one write.
    *
    * The answer and the request id are one transaction, exactly like every other write here: a
