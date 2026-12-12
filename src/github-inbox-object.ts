@@ -331,7 +331,12 @@ export class GitHubInbox extends DurableObject<Env> {
         ...range,
       });
 
-      if (page.size === 0) break;
+      // Past the end: the cursor has done its job, and a delivery that sorts before it later must
+      // not be skipped for ever.
+      if (page.size === 0) {
+        cursor = undefined;
+        break;
+      }
 
       for (const [pendingKey, value] of page.entries()) {
         cursor = pendingKey;
