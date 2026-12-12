@@ -62,6 +62,15 @@ export const SOCKET_SIGNED_OUT_REASON = "Signed out";
 export type AuthFeedFrame = { readonly type: "auth"; readonly state: "revoked" };
 
 /**
+ * How `auth` addresses an object that can hold WebSockets: `agent:<object name>` for the agent
+ * objects (`owner`, a session's own object) and `projects:<object name>` for the projects
+ * directory. Anything else is refused, and refused before an object is instantiated for it.
+ */
+export type SocketHostName = `agent:${string}` | `projects:${string}`;
+
+export const SOCKET_HOST = /^(agent|projects):[A-Za-z0-9_-]{1,64}$/;
+
+/**
  * Where the legacy prune stopped, per record prefix: an object key to continue after. A position,
  * never a filter — what counts as expired is `owner`'s own clock.
  */

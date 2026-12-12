@@ -359,21 +359,28 @@ describe("GitHub sign-in", () => {
     expect(signedOut.status).toBe(200);
     expect((await SELF.fetch("https://worker/api/sessions/missing", { headers })).status).toBe(401);
 
-    // The stated limit: an access cookie copied before sign-out keeps working until it expires,
-    // and the browser that signed out had both cookies cleared on this response.
+    // The stated limit is one key-list window: signing out marks this browser's sid revoked, so a
+    // copied access cookie is refused as soon as an isolate re-reads the list — well before the
+    // access cookie's own ten minutes.
     const access = cookie(result, ACCESS_COOKIE) ?? "";
 
-    const replay = await SELF.fetch("https://worker/api/sessions/missing", {
-      headers: { Cookie: access },
+    const copied = () =>
+      SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+
+    const replay = await copied();
+
+    expect(replay.status).toBe(401);
+    expect(await replay.clone().json()).toEqual({
+      error: "Signed out on another device",
+      code: "session_revoked",
     });
 
-    expect(replay.status).toBe(404);
-    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(Date.now() + 10 * 60_000 + 1));
-    expect(
-      (await SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } }))
-        .status,
-    ).toBe(401);
+
+    expect((await copied()).status).toBe(401);
     vi.useRealTimers();
   });
 

@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import * as Predicate from "effect/Predicate";
 import { runInDurableObject } from "cloudflare:test";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
 
@@ -36,8 +37,10 @@ export type Browser = { readonly sid: string; readonly cookie: string };
  *
  * The first call also fills `headers`, so the common "one signed-in browser" test needs no plumbing.
  */
-export async function signIn(value = token): Promise<Browser> {
-  const browser = await signInBrowser(value);
+export async function signIn(value?: string): Promise<Browser> {
+  // `beforeEach(signIn)` hands this the test's own context object, which names no credential: only
+  // a string is a token.
+  const browser = await signInBrowser(Predicate.isString(value) ? value : token);
 
   headers.Cookie = browser.cookie;
 

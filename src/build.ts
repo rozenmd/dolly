@@ -1,13 +1,21 @@
 /**
  * The build stamp.
  *
- * `X-Dolly-Build` (auth-contract.ts) is on every API answer and `GET /api/auth` reports it, so a
- * page that was loaded before a deploy can see a different build answering it and reload. A Worker
- * and its objects deploy together, but `main` and a session branch can be a build apart for the
- * first minutes of an overlap, which is exactly what a reader of this value is detecting.
+ * `__DOLLY_BUILD__` is replaced at build time with the short commit hash the Worker was built from
+ * (`scripts/build-id.ts`, wired in by `vite.config.ts` and `vitest.config.ts`), so a page loaded
+ * before a deploy can see a different build answering it and reload. A Worker and its objects deploy
+ * together, but `main` and a branch can be a build apart for the first minutes of an overlap, which
+ * is exactly what a reader of this value is detecting.
  *
- * A constant, not a version-metadata binding: a binding would be a `cloudflare.config.ts` change
- * (and an `Env` field) for a value nothing else reads. Bump it in any commit whose behaviour a
- * loaded page could be talking to, so two builds never carry the same stamp.
+ * A checkout without `git` builds with `"unknown"`: a stamp that identifies no build is never sent,
+ * because a client cannot tell one `"unknown"` deploy from the next and must not reload on it.
  */
-export const BUILD = "2026-12-12.1";
+declare const __DOLLY_BUILD__: string;
+
+/** A short commit id and nothing else. Anything else is a build that cannot name itself. */
+const BUILD_ID = /^[0-9a-z]{4,40}$/;
+
+/** The commit this Worker was built from, or undefined when the build could not name one. */
+export const BUILD: string | undefined = BUILD_ID.test(__DOLLY_BUILD__)
+  ? __DOLLY_BUILD__
+  : undefined;
