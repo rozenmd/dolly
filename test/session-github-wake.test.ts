@@ -1058,3 +1058,203 @@ it("a predecessor admitted through its inbox wakes the review owner hosts, once"
   await expect.poll(() => posted.length, { timeout: 20_000 }).toBe(1);
   expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
 }, 240_000);
+
+it("a review that is still joining announces nothing and wakes nobody until it has run", async () => {
+  const { posted, prompts, state } = fixture();
+
+  const shaC = "c".repeat(40);
+  const first = review(shaA);
+  const second = review(shaB);
+  const third = review(shaC);
+
+  await switchGitHub(true);
+
+  const a = await created(first);
+  const b = await created(second);
+  const c = await created(third);
+
+  const ended = vi.spyOn(Agent.prototype, "githubReviewEnded");
+  const endsOf = (thread: string) => ended.mock.calls.filter(([, named]) => named === thread);
+
+  const markersOf = (id: PublicSessionId) =>
+    runInDurableObject(session(id), async (_, store) => [
+      ...(await store.storage.list({ prefix: "github-notified:" })).keys(),
+    ]);
+
+  const statusOf = (id: PublicSessionId, delivery: GitHubDelivery) =>
+    deliveryTask(id, delivery).then(async (task) =>
+      task === undefined ? undefined : (await taskStateIn(session(id), task))?.status,
+    );
+
+  // A runs and holds its turn open; B joins it; C joins B, which is itself only joining.
+  await session(a).githubDeliver(first);
+
+  await expect.poll(() => prompts.length, { timeout: 30_000 }).toBe(1);
+
+  state.head = shaB;
+  await session(b).githubDeliver(second);
+
+  await expect.poll(() => statusOf(b, second), { timeout: 30_000 }).toBe("sleeping");
+
+  expect(await waitersOf(a)).toMatchObject({ threads: [githubThreadKey(second)] });
+
+  await session(c).githubDeliver(third);
+
+  await expect.poll(() => statusOf(c, third), { timeout: 30_000 }).toBe("sleeping");
+
+  expect(await waitersOf(b)).toMatchObject({ threads: [githubThreadKey(third)] });
+
+  const cTask = await deliveryTask(c, third);
+
+  if (cTask === undefined) throw new Error("the third head has no delivery task");
+
+  // (i) B has not run a review: its delivery has announced no end, and `owner` was not told one.
+  expect(await markersOf(b)).toEqual([]);
+  expect(endsOf(githubThreadKey(second))).toEqual([]);
+
+  // (ii) C was not nudged, run or skipped: it is on its own sleeping task, its delivery announced
+  // nothing, and no model request for its head has been made at all.
+  expect(await deliveryTask(c, third)).toBe(cTask);
+  expect(await statusOf(c, third)).toBe("sleeping");
+  expect(await markersOf(c)).toEqual([]);
+  expect(prompts.filter((body) => body.includes(shaC))).toEqual([]);
+  expect(posted).toEqual([]);
+
+  // A ends: B runs its own review, exactly once, and posts it.
+  state.hold = undefined;
+
+  await expect
+    .poll(
+      async () => {
+        await runDurableObjectAlarm(session(b));
+
+        return posted.length;
+      },
+      { timeout: 60_000 },
+    )
+    .toBe(1);
+
+  expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
+
+  // B really ends now: exactly one end is announced for it - the one made after it ran, not the
+  // joining phase's - and that end is what wakes C.
+  const endsForB = endsOf(githubThreadKey(second));
+
+  expect(endsForB).toHaveLength(1);
+
+  state.head = shaC;
+
+  await expect.poll(() => deliveryTask(c, third), { timeout: 10_000 }).not.toBe(cTask);
+
+  // C reviews its own head, once, and nothing is posted twice.
+  await expect
+    .poll(
+      async () => {
+        await runDurableObjectAlarm(session(c));
+
+        return posted.length;
+      },
+      { timeout: 60_000 },
+    )
+    .toBe(2);
+
+  expect(posted.map((entry) => entry.commit)).toEqual([shaB, shaC]);
+}, 240_000);
+
+it("a sweep that nudges an awake waiter costs it no further backoff", async () => {
+  const { posted, prompts } = fixture();
+
+  const first = review(shaA);
+  const second = review(shaB);
+
+  await switchGitHub(true);
+
+  const previous = await created(first);
+  const waiting = await created(second);
+
+  const ended = vi.spyOn(Agent.prototype, "githubReviewEnded");
+  const endsOf = (thread: string) => ended.mock.calls.filter(([, named]) => named === thread);
+
+  // The one end a `finally` cannot send: the process that would have told `owner` is gone. An abort
+  // that does reach that `finally` notifies (case 3 above measures it), so the lost end is made by
+  // dropping the call for the predecessor's thread only.
+  // SAFETY: the private method is this prototype's, and the replacement calls it with the same
+  // receiver and arguments the deliver phase passes.
+  const original = Agent.prototype["notifyReviewEnded"];
+
+  vi.spyOn(Agent.prototype, "notifyReviewEnded").mockImplementation(function (
+    this: Agent,
+    threadKey: string,
+    delivery: string,
+  ) {
+    if (threadKey === githubThreadKey(first)) return Promise.resolve();
+
+    return original.call(this, threadKey, delivery);
+  });
+
+  expect(await session(previous).githubDeliver(first)).toEqual({ task: expect.any(String) });
+
+  await expect.poll(() => prompts.length, { timeout: 30_000 }).toBe(1);
+
+  await session(waiting).githubDeliver(second);
+
+  await expect
+    .poll(
+      async () => {
+        const id = await deliveryTask(waiting, second);
+
+        return id === undefined ? undefined : (await taskStateIn(session(waiting), id))?.status;
+      },
+      { timeout: 30_000 },
+    )
+    .toBe("sleeping");
+
+  const waitingTask = await deliveryTask(waiting, second);
+  const previousTask = await deliveryTask(previous, first);
+
+  if (waitingTask === undefined || previousTask === undefined)
+    throw new Error("a delivery has no task");
+
+  await runInDurableObject(session(previous), (agent) =>
+    agent["harness"].abortTask(previousTask, BACKGROUND_CONTEXT),
+  );
+
+  await expect
+    .poll(async () => (await taskStateIn(session(previous), previousTask))?.status, {
+      timeout: 30_000,
+    })
+    .toBe("terminal");
+
+  // The crashed object cannot say whether the predecessor is live, so the waiter's own backstop
+  // ask is "not yet" and registers again - and that registration's sweep sends the end while the
+  // waiter is AWAKE, running this very ask.
+  const live = vi
+    .spyOn(Agent.prototype, "githubDeliveryLive")
+    .mockRejectedValueOnce(
+      new TypeError('The RPC receiver does not implement "githubDeliveryLive".'),
+    );
+
+  await new Promise((resolve) => setTimeout(resolve, JOIN_BACKOFF_FIRST_MS + 500));
+  await runDurableObjectAlarm(session(waiting));
+
+  await expect.poll(() => endsOf(githubThreadKey(first)).length, { timeout: 30_000 }).toBe(1);
+
+  live.mockRestore();
+
+  // That nudge cannot replace a running task, so the pass it lands in must still carry the waiter
+  // on: no second backoff sleep, and the review posts now. (The same commit is a 15-minute sleep for
+  // an `owner`-hosted waiter.)
+  await expect
+    .poll(
+      async () => {
+        await runDurableObjectAlarm(session(waiting));
+
+        return posted.length;
+      },
+      { timeout: 2_500 },
+    )
+    .toBe(1);
+
+  expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
+  expect(await taskStateIn(session(waiting), waitingTask)).toMatchObject({ status: "terminal" });
+}, 240_000);
