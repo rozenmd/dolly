@@ -9,6 +9,7 @@ import {
   SignInGuard,
   closeSignInSockets,
   signInFields,
+  seededUpgrade,
   signInOfRequest,
   untaggedRefusal,
   sidTag,
@@ -1643,13 +1644,13 @@ export class Projects extends DurableObject<Env> {
     // The Worker registered this upgrade for one sign-in and named it here (the tag is how a
     // sign-out finds the socket); a request from an older Worker carries none and is served as before.
     const sid = signInOfRequest(request);
-    const untagged = untaggedRefusal(this.env, sid);
+    const untagged = untaggedRefusal(this.env, sid, seededUpgrade(request));
 
     if (untagged !== undefined) return untagged;
 
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, socketTags(FEED_TAG, sid));
-    server.serializeAttachment(signInFields({}, sid, Date.now()));
+    server.serializeAttachment(signInFields({}, sid, Date.now(), seededUpgrade(request)));
 
     return new Response(null, { status: 101, webSocket: client });
   }

@@ -117,10 +117,10 @@ export class SessionsFeed {
    * the send-side guard knows when this sign-in was last confirmed. A request that reached this
    * object without one (an older Worker during a deploy) is accepted as before, untagged.
    */
-  accept(sid?: string) {
+  accept(sid?: string, devSeed = false) {
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, socketTags(TAG, sid));
-    server.serializeAttachment(signInFields({}, sid, Date.now()));
+    server.serializeAttachment(signInFields({}, sid, Date.now(), devSeed));
     this.resume();
 
     return new Response(null, { status: 101, webSocket: client });

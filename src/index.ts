@@ -24,7 +24,13 @@ import {
 import { resolveSignIn, sameOrigin } from "./auth-request";
 import { authRoutes, deviceLabel, requestCountry } from "./auth-routes";
 import { BUILD } from "./build";
-import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE, SID, SID_HEADER } from "./auth-contract";
+import {
+  BUILD_HEADER,
+  DEV_SEED_HEADER,
+  SIGNED_OUT_ELSEWHERE,
+  SID,
+  SID_HEADER,
+} from "./auth-contract";
 import { checkSocketHost, socketHostName, type UpgradeAnswer } from "./socket-sign-in";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
@@ -1287,7 +1293,11 @@ app.get("/api/events", async (c) => {
 
   return owner(c).fetch(
     new Request("https://agent/sessions", {
-      headers: { Upgrade: "websocket", ...(sid !== undefined && { [SID_HEADER]: sid }) },
+      headers: {
+        Upgrade: "websocket",
+        ...(sid !== undefined && { [SID_HEADER]: sid }),
+        ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
+      },
     }),
   );
 });
@@ -1342,7 +1352,11 @@ app.get("/api/sessions/:id/events", async (c) => {
 
     return agent.fetch(
       new Request(url, {
-        headers: { Upgrade: "websocket", ...(sid !== undefined && { [SID_HEADER]: sid }) },
+        headers: {
+          Upgrade: "websocket",
+          ...(sid !== undefined && { [SID_HEADER]: sid }),
+          ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
+        },
       }),
     );
   });

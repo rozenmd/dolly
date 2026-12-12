@@ -51,6 +51,12 @@ export const SIGNED_OUT_ELSEWHERE = {
  */
 export const SID_HEADER = "X-Dolly-Sid";
 
+/**
+ * Set on an upgrade the Worker forwards for the seeded dev sign-in (no cookie, no sid): the host
+ * accepts an untagged socket for it, exactly as seeded mode always has.
+ */
+export const DEV_SEED_HEADER = "X-Dolly-Dev-Seed";
+
 /** Every API answer's build stamp, so a loaded page can notice a deploy and reload. */
 export const BUILD_HEADER = "X-Dolly-Build";
 

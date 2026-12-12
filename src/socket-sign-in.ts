@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   SID,
+  DEV_SEED_HEADER,
   SID_HEADER,
   SOCKET_SIGNED_OUT,
   SOCKET_SIGNED_OUT_REASON,
@@ -56,8 +57,12 @@ export function signInInForce(env: Env): boolean {
  * deploy, or an internal caller. Never an untagged socket that a revoke cannot find. Dev-seed mode
  * answers nothing and the upgrade is accepted exactly as before.
  */
-export function untaggedRefusal(env: Env, sid: string | undefined): Response | undefined {
-  if (!signInInForce(env) || sid !== undefined) return undefined;
+export function untaggedRefusal(
+  env: Env,
+  sid: string | undefined,
+  seeded = false,
+): Response | undefined {
+  if (seeded || !signInInForce(env) || sid !== undefined) return undefined;
 
   return new Response("Sign-in required", { status: 503 });
 }
@@ -78,12 +83,15 @@ const Attachment = Schema.Struct({
   session: Schema.optional(Schema.String),
   sid: Schema.optional(Schema.String),
   checkedAt: Schema.optional(Schema.Finite),
+  /** The seeded dev sign-in accepted this socket: it has no sid, and none is expected. */
+  devSeed: Schema.optional(Schema.Boolean),
 });
 
 /** The attachment fields this module owns: which sign-in, and when it was last confirmed. */
 export type SocketAttachment = {
   readonly session?: string;
   readonly sid?: string;
+  readonly devSeed?: boolean;
   /** A moment from the host's clock, never from a client: when this sign-in was last confirmed. */
   readonly checkedAt?: number;
 };
@@ -128,8 +136,16 @@ export function signInFields(
   fields: SocketAttachment,
   sid: string | undefined,
   now: number,
+  devSeed = false,
 ): SocketAttachment {
-  return sid === undefined ? fields : { ...fields, sid, checkedAt: now };
+  if (sid !== undefined) return { ...fields, sid, checkedAt: now };
+
+  return devSeed ? { ...fields, devSeed: true } : fields;
+}
+
+/** Whether an upgrade the Worker forwarded is the seeded dev sign-in: no cookie, no sid. */
+export function seededUpgrade(request: Request): boolean {
+  return request.headers.get(DEV_SEED_HEADER) === "1";
 }
 
 /** What a socket's attachment decodes to: absent for a socket that carries none. */
@@ -378,7 +394,9 @@ export class SignInGuard {
     // here: the frame is not delivered and the reconnect is tagged. Dev-seed mode has no sign-in to
     // enforce and keeps its behaviour.
     if (group.sid === undefined) {
-      if (!signInInForce(this.env)) return true;
+      const seeded = group.sockets.some((socket) => attachment(socket)?.devSeed === true);
+
+      if (seeded || !signInInForce(this.env)) return true;
 
       closeSignInSockets(group.sockets, UNVERIFIED_CODE, UNVERIFIED_REASON);
 

@@ -2,9 +2,10 @@ import { Hono, type Context } from "hono";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { SIGNED_OUT_ELSEWHERE, SID, SID_HEADER } from "./auth-contract";
+import { DEV_SEED_HEADER, SIGNED_OUT_ELSEWHERE, SID, SID_HEADER } from "./auth-contract";
 import { resolveSignIn } from "./auth-request";
 import { checkSocketHost, socketHostName } from "./socket-sign-in";
+import { devSignedIn } from "./dev-seed";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
 import {
@@ -1068,7 +1069,11 @@ projectsRoutes.get("/api/projects/events", async (c) => {
   try {
     return await c.env.PROJECTS.getByName(DIRECTORY).fetch(
       new Request("https://projects/events", {
-        headers: { Upgrade: "websocket", ...(sid !== undefined && { [SID_HEADER]: sid }) },
+        headers: {
+          Upgrade: "websocket",
+          ...(sid !== undefined && { [SID_HEADER]: sid }),
+          ...(devSignedIn(c.env) && { [DEV_SEED_HEADER]: "1" }),
+        },
       }),
     );
   } catch (cause) {

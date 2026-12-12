@@ -500,6 +500,7 @@ import {
   SignInGuard,
   closeSignInSockets,
   signInFields,
+  seededUpgrade,
   signInOfRequest,
   untaggedRefusal,
   sidTag,
@@ -21891,11 +21892,12 @@ export class Agent extends DurableObject<Env> {
     // The Worker registered this upgrade for one sign-in and named it here; a request that reached
     // this object without one came from an older Worker during a deploy and is served as before.
     const sid = signInOfRequest(request);
-    const untagged = untaggedRefusal(this.env, sid);
+    const untagged = untaggedRefusal(this.env, sid, seededUpgrade(request));
 
     if (untagged !== undefined) return untagged;
 
-    if (new URL(request.url).pathname === "/sessions") return this.sessionsFeed.accept(sid);
+    if (new URL(request.url).pathname === "/sessions")
+      return this.sessionsFeed.accept(sid, seededUpgrade(request));
 
     const id = new URL(request.url).searchParams.get("session") ?? "";
     const conversation = await Effect.runPromise(this.conversation(id));
@@ -21906,7 +21908,12 @@ export class Agent extends DurableObject<Env> {
     // Hibernatable: an idle stream does not keep this object resident or billed for duration.
     this.ctx.acceptWebSocket(server, socketTags(STREAM_TAG, sid));
     server.serializeAttachment(
-      signInFields({ session: id } satisfies typeof StreamAttachment.Type, sid, Date.now()),
+      signInFields(
+        { session: id } satisfies typeof StreamAttachment.Type,
+        sid,
+        Date.now(),
+        seededUpgrade(request),
+      ),
     );
 
     try {
