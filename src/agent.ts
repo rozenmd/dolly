@@ -182,15 +182,10 @@ import {
   GitHubDeliverySchema,
   GitHubDeliveries,
   GitHubThreads,
-  claimedGitHubWaiting,
-  GITHUB_WAITING_PREFIX,
-  GITHUB_WAITINGS_MAX,
-  githubWaitingKey,
   readGitHubDeliverAnswer,
   readGitHubDeliveryLiveAnswer,
   previousReviewOf,
   reviewThreadDeliveryKey,
-  type GitHubWaiting,
   GITHUB_DELIVERY_KEYS_MAX,
   readGitHubHandoffAnswer,
   REMOTE_HANDOFF_ATTEMPTS,
@@ -1253,21 +1248,6 @@ type SearchCurrentRead = { n: number } | { unreadable: true };
  * record's own union) and adds the creation path that builds the value; the creator, `owner`'s
  * writes and the publication step learn nothing about it beyond the shape it fills in.
  */
-/**
- * What an admission answered for a thread whose session lives in an object of its own: no
- * conversation, because the session has none here, and the object's own task id as the receipt.
- */
-export type GitHubObjectAdmission = {
-  status: 202;
-  /** The session's public id, as `owner`'s own record spells it. */
-  id: string;
-  /** The object's own task id, absent while the delivery waits for the repair (creation window). */
-  taskId?: string;
-  duplicate: boolean;
-  created: boolean;
-  conversation?: undefined;
-};
-
 export type SessionCreation = SessionCreationJob &
   (
     | {
@@ -3119,8 +3099,6 @@ export class Agent extends DurableObject<Env> {
   private readonly pendingRowReads = new PendingRowReads();
   /** Thread records whose `publicId` names no session, logged once (they fall back to `owner`). */
   private readonly unreadableGitHubThreads = new Set<string>();
-  /** Waiting markers this build cannot read, logged once each (see `drainGitHubWaiting`). */
-  private readonly unreadableGitHubWaiting = new Set<string>();
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
   private readonly alarmPermit = Semaphore.makeUnsafe(1);
@@ -5576,15 +5554,6 @@ export class Agent extends DurableObject<Env> {
         : await this.ctx.storage.get<ClaimRead>(claimKeys);
 
     for (const [marker, value] of open) {
-      // A delivery that arrived before its session existed waits under its own marker: the repair
-      // drains its thread, so a marker written after the thread's last drain (or one whose drain
-      // died) is still delivered instead of waiting for the thread's next event.
-      if (!Predicate.isString(value) && marker.startsWith(GITHUB_WAITING_PREFIX)) {
-        await this.repairGitHubWaiting(marker, value);
-
-        continue;
-      }
-
       // A GitHub creation's marker holds the creation itself: finish it from its own record, with
       // the same steps a first delivery runs (adopt, begin, publish, delete this marker).
       if (!Predicate.isString(value)) {
@@ -5664,9 +5633,6 @@ export class Agent extends DurableObject<Env> {
       const answered = await this.createSessionObject(claimedGitHubCreation(marker, claim));
 
       if ("error" in answered) this.webCycleOpen += 1;
-      // A delivery that arrived while this creation was unfinished waits under its own marker: the
-      // session it needs exists now, so it is delivered — once, and its marker removed.
-      else await this.drainGitHubWaiting(githubThreadKey(claim.delivery));
     } catch (error) {
       this.webCycleOpen += 1;
 
@@ -6362,10 +6328,6 @@ export class Agent extends DurableObject<Env> {
     // The marker goes once the session is published: until then it is what a retry, a repair and a
     // redelivery of this same delivery resume from.
     await this.publishGitHubCreation(plan, opened.claim);
-
-    // The session exists now, so anything that waited for it is delivered: a creation finished by a
-    // webhook's own retry takes what the window held, not only a creation finished by the repair.
-    await this.drainGitHubWaiting(githubThreadKey(plan.delivery));
 
     return { publicId: opened.claim.publicId, finished: true };
   }
@@ -14819,276 +14781,6 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * A GitHub admission with the setting's `github` switch on: a thread that has no session yet is
-   * created in an object of its own (`createGitHubSession`) and delivered to it, and a thread whose
-   * session already lives in one is delivered to it. A thread hosted in `owner` answers undefined
-   * and the caller takes today's path, unchanged.
-   *
-   * Everything that names the session — the thread's record, `publicId`, the `at`/`previous` a
-   * review's join reads — is written here, in `owner`; the delivery itself goes to the object
-   * (`githubDeliver`), and its own task id is what the thread's record keeps as the event's receipt.
-   *
-   * A delivery that arrives while the session is not adopted yet (the creation window) is recorded
-   * on the thread as `pending` and answered 202: the repair that finishes that creation delivers it,
-   * once, as soon as the object takes it.
-   */
-  private async admitGitHubObject(
-    event: GitHubDelivery,
-    agent: IntakeAgent,
-  ): Promise<GitHubObjectAdmission | { error: string } | undefined> {
-    const key = githubThreadKey(event);
-
-    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
-
-    const thread = threads?.threads[key];
-
-    // A thread this object hosts: today's path, and nothing written here.
-    if (thread?.id !== undefined) return undefined;
-
-    const created = thread?.publicId === undefined;
-
-    const publicId =
-      thread?.publicId === undefined
-        ? await this.createGitHubSession(event, agent)
-        : { publicId: parsePublicId(thread.publicId), finished: false };
-
-    if ("error" in publicId) return { error: publicId.error };
-
-    const id = publicId.publicId;
-
-    // A record this build cannot read names no object to deliver to. It is logged once and the
-    // thread takes `owner`'s own path, which rewrites the record with a conversation: refusing every
-    // delivery to it for ever would lose the thread instead of recovering it.
-    if (id === undefined) {
-      const recorded = String(thread?.publicId);
-
-      if (!this.unreadableGitHubThreads.has(recorded)) {
-        this.unreadableGitHubThreads.add(recorded);
-        console.warn("github_thread_unreadable", {
-          event: "github_thread_unreadable",
-          thread: key,
-        });
-      }
-
-      return undefined;
-    }
-
-    return await this.deliverGitHubObject(event, id, created);
-  }
-
-  /**
-   * Deliver one event to the session object that hosts its thread (`githubDeliver`), and record it
-   * in `owner`'s own thread record: `publicId`, the event's receipt (the object's task id), and —
-   * for a review — when it was admitted and which earlier review of the pull request it follows.
-   *
-   * `duplicate` is a receipt that is already there: the delivery was taken before, and the object is
-   * not asked again. `pending` is the creation window: the object has not adopted its session, so
-   * the event is recorded for the repair to deliver.
-   */
-  private async deliverGitHubObject(
-    event: GitHubDelivery,
-    recorded: string,
-    created: boolean,
-    /** False inside a drain: that path drains its own thread, and must not re-enter itself. */
-    drain = true,
-  ): Promise<GitHubObjectAdmission | { error: string }> {
-    // `owner`'s own record of the session, minted by this object: a value that is not a public id
-    // names no object to deliver to, and nothing is written for it.
-    const publicId = parsePublicId(recorded);
-
-    if (publicId === undefined)
-      return { error: `The thread records \`${recorded}\`, which is not a public session id` };
-
-    const key = githubThreadKey(event);
-    const delivery = deliveryKey(event);
-    const review = "kind" in event;
-
-    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
-
-    const thread = threads?.threads[key];
-    const receipt = thread?.events[delivery];
-
-    if (receipt !== undefined)
-      return {
-        status: 202 as const,
-        id: publicId,
-        taskId: String(receipt),
-        duplicate: true,
-        created: false,
-      };
-
-    const answer = readGitHubDeliverAnswer(
-      await this.env.AGENT.getByName(sessionObjectName(publicId)).githubDeliver(event),
-    );
-
-    if (answer === undefined)
-      return { error: "The session object answered a delivery this build cannot read." };
-
-    if ("error" in answer) return { error: answer.error };
-
-    if ("notYet" in answer) {
-      // The creation window: the thread's record exists, the object has not adopted its session.
-      // The delivery waits under its own marker — one per delivery, never overwritten — and is
-      // delivered by the drain that follows any successful delivery or creation of this thread, or
-      // by the repair. Past the bound `owner` refuses, so GitHub redelivers rather than dropping it.
-      const waiting = githubWaitingKey(key, delivery);
-
-      if ((await this.ctx.storage.get(waiting)) === undefined) {
-        const held = await this.ctx.storage.list({ prefix: `${GITHUB_WAITING_PREFIX}${key}:` });
-
-        if (held.size >= GITHUB_WAITINGS_MAX)
-          return {
-            error: `Too many deliveries are waiting for \`${key}\` to finish being created`,
-          };
-
-        await this.ctx.storage.put(waiting, {
-          thread: key,
-          publicId,
-          delivery: event,
-          at: Date.now(),
-        } satisfies GitHubWaiting);
-
-        // Nothing else is guaranteed to look at this marker again: the drain of this thread may have
-        // run before the put landed, so the repair is what finishes it (the next successful delivery
-        // or creation drains it too).
-        await this.armWebCreationRepair();
-      }
-
-      return { status: 202 as const, id: publicId, duplicate: false, created };
-    }
-
-    // SAFETY: `githubDeliver` answers the id of the task it created in this object, serialised as a
-    // string; a task id is a number, and this record is only ever read back by `owner` as a receipt.
-    const task = Number(answer.task) as TaskId<null>;
-
-    await this.harness.commit(async (tx) => {
-      const state = await tx.doc(GitHubThreads);
-      const current = state.threads[key];
-      // Reviews of one pull request run one after another: the newest review admitted before this
-      // one is the review this one follows, and where that review runs decides what the join reads
-      // (`after` for one hosted here, `previous` for one in an object).
-
-      // The record written before this delivery already carries the review's order (`at`, `after`,
-      // `previous`); a record an older build wrote has none, and is ordered here. Recomputing it for
-      // every receipt would let a review admitted after this one become its predecessor.
-      const previous =
-        review && current?.at === undefined
-          ? previousReviewOf(
-              state.threads,
-              state.latestReview,
-              `${event.repository}#${event.number}`,
-              key,
-            )
-          : undefined;
-
-      const rest = current ?? { events: {} };
-
-      state.threads[key] = {
-        ...rest,
-        publicId,
-        events: { ...rest.events, [delivery]: task },
-        ...(review && rest.at === undefined && { at: Date.now() }),
-        ...(previous?.after !== undefined && { after: previous.after }),
-        ...(previous?.previous !== undefined && { previous: previous.previous }),
-      };
-    }, BACKGROUND_CONTEXT);
-
-    // A successful delivery of this thread can deliver what waited for it: in arrival order, and
-    // only what the object really took (its own record answers a delivery twice).
-    if (drain) await this.drainGitHubWaiting(key);
-
-    return { status: 202 as const, id: publicId, taskId: answer.task, duplicate: false, created };
-  }
-
-  /**
-   * Finish one waiting marker (`create-open-github-wait:…`): drain the thread it names, so the
-   * delivery it holds is taken by its session.
-   *
-   * A marker this build cannot read is left EXACTLY as it is, logged once, and counted for nobody.
-   * It may be a record a newer build wrote (a deploy's first minutes, or a rollback) holding a
-   * delivery GitHub was already told is accepted: deleting it would drop that delivery for good,
-   * while keeping it costs one entry in a page the repair already lists and lets the build that can
-   * read it finish it. Same answer as a creation marker this build cannot decode.
-   */
-  private async repairGitHubWaiting(
-    marker: string,
-    value: GitHubWaiting | GitHubSessionClaim | string | undefined,
-  ) {
-    const waiting = claimedGitHubWaiting(value);
-
-    if (waiting === undefined) {
-      if (!this.unreadableGitHubWaiting.has(marker)) {
-        this.unreadableGitHubWaiting.add(marker);
-
-        console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
-      }
-
-      return;
-    }
-
-    try {
-      await this.drainGitHubWaiting(waiting.thread);
-    } catch (error) {
-      this.webCycleOpen += 1;
-
-      console.warn("web_creation_repair_failed", {
-        event: "web_creation_repair_failed",
-        ...exceptionDetails(error),
-      });
-    }
-  }
-
-  /**
-   * Deliver the events that waited for this thread's session (the creation window), oldest first.
-   *
-   * Each one goes through `deliverGitHubObject` — the object's own dedupe answers a delivery it
-   * already took — and its marker is deleted only once that delivery was taken. A drain that dies
-   * between the two leaves the marker for the next drain or the repair, and the object answers the
-   * same task, so nothing is lost and nothing runs twice. A delivery still before its session's
-   * adoption stops the drain: the next success or the repair continues it.
-   */
-  private async drainGitHubWaiting(key: string) {
-    const waiting = await this.ctx.storage.list<GitHubWaiting | GitHubSessionClaim | string>({
-      prefix: `${GITHUB_WAITING_PREFIX}${key}:`,
-      limit: GITHUB_WAITINGS_MAX,
-    });
-
-    // Newest last: a value this build cannot read sorts first, and is dropped below.
-    const read = [...waiting.entries()].sort(
-      ([, left], [, right]) =>
-        (claimedGitHubWaiting(left)?.at ?? 0) - (claimedGitHubWaiting(right)?.at ?? 0),
-    );
-
-    for (const [marker, value] of read) {
-      const record = claimedGitHubWaiting(value);
-
-      // A marker this build cannot read is skipped, not deleted: it may be a newer build's record
-      // (a deploy or a rollback), and the delivery it holds was acknowledged. The ones after it
-      // still go, so an unreadable marker never blocks the rest.
-      if (record === undefined) {
-        if (!this.unreadableGitHubWaiting.has(marker)) {
-          this.unreadableGitHubWaiting.add(marker);
-
-          console.warn("github_waiting_unreadable", { event: "github_waiting_unreadable", marker });
-        }
-
-        continue;
-      }
-
-      const answered = await this.deliverGitHubObject(
-        record.delivery,
-        record.publicId,
-        false,
-        false,
-      );
-
-      if ("error" in answered || answered.taskId === undefined) return;
-
-      await this.ctx.storage.delete(marker);
-    }
-  }
-
-  /**
    * A GitHub delivery to the session this object hosts (`githubDeliver`): the task that runs it
    * here, created in the same commit as the record that answers a redelivery with that same task.
    *
@@ -15410,9 +15102,24 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined || delivery === undefined) return undefined;
 
-    // A review whose delivery `owner` has not taken yet is still coming: `owner` writes the thread
-    // record before it delivers, so "no receipt" is the creation window, not "finished".
-    const delivered = threads?.threads[key]?.events[delivery] !== undefined;
+    // A review whose delivery its inbox still holds is still coming: `owner` writes no receipt for
+    // an object-hosted thread (the delivery is durable in the thread's inbox), so the inbox is what
+    // answers "taken yet" - and an inbox that cannot answer is "not yet", the safe answer.
+    let delivered = false;
+
+    try {
+      const pending = await this.env.GITHUB_INBOX.getByName(githubInboxName(key)).pending(
+        key,
+        delivery,
+      );
+
+      delivered = pending.pending === false;
+    } catch (error) {
+      console.warn("github_inbox_pending_failed", {
+        event: "github_inbox_pending_failed",
+        ...exceptionDetails(error),
+      });
+    }
 
     return { publicId, deliveryKey: delivery, delivered };
   }

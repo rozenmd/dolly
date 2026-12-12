@@ -238,45 +238,6 @@ export function reviewThreadDeliveryKey(key: string): string | undefined {
  * boundary that takes one, so a call carrying something else is refused before anything is read.
  */
 export const GitHubDeliverySchema = Schema.Union([GitHubEvent, GitHubReview]);
-/**
- * Where a delivery that arrives before its session object adopted its session waits (the creation
- * window): its own marker, one per delivery, under the creation prefix the repair already lists.
- *
- * A marker is written in one put (never overwritten: its key is the delivery's own), deleted only
- * once THAT delivery has been taken by its object, and drained after any successful delivery or
- * creation of its thread as well as by the repair, in arrival order. A thread may hold
- * `GITHUB_WAITINGS_MAX` of them; past that `owner` answers 503 for the new delivery, so GitHub
- * redelivers it later rather than anything being dropped silently.
- */
-
-export const GITHUB_WAITING_PREFIX = "create-open-github-wait:";
-
-/** How many deliveries one thread may have waiting for its session. */
-export const GITHUB_WAITINGS_MAX = 32;
-
-/** One waiting delivery's marker key: its own, so two deliveries never share one. */
-export const githubWaitingKey = (thread: string, delivery: string) =>
-  `${GITHUB_WAITING_PREFIX}${thread}:${delivery}`;
-
-/** A delivery waiting for its thread's session to exist, as its marker holds it. */
-export const GitHubWaiting = Schema.Struct({
-  /** The thread it belongs to, so the repair can drain it without parsing the key. */
-  thread: Schema.String,
-  /** The session `owner`'s record names for that thread. */
-  publicId: Schema.String,
-  delivery: GitHubDeliverySchema,
-  at: Schema.Number,
-});
-
-export type GitHubWaiting = typeof GitHubWaiting.Type;
-
-/** `value` read as a waiting delivery this build can deliver, or undefined. */
-export function claimedGitHubWaiting(
-  value: GitHubWaiting | GitHubSessionClaim | string | undefined,
-): GitHubWaiting | undefined {
-  return Option.getOrUndefined(Schema.decodeUnknownOption(GitHubWaiting)(value));
-}
-
 /** The idempotency key a review's first prompt is submitted under: one per reviewed head. */
 export const reviewRequestId = (review: Review) =>
   `github:review:${review.repository}#${review.number}:${review.sha}`;

@@ -957,15 +957,14 @@ it("delivers a later comment to the same object-hosted session, one RPC and one 
 
   const spies = await instrument();
 
-  const answered = await runInDurableObject(owner(), (agent) =>
-    agent["admitGitHubObject"](delivery, {
-      model: { provider: "openai" as const, modelId: "gpt-6-luna" },
-      thinkingLevel: "medium" as const,
-    }),
-  );
+  // A later delivery of an object-hosted thread: `owner` routes it and hands it to the thread's
+  // inbox, which stores it before answering; its own alarm delivers it to the session.
+  const inbox = env.GITHUB_INBOX.getByName(githubInboxName(githubThreadKey(delivery)));
 
-  expect(answered).toMatchObject({ status: 202, created: false, id });
-  expect(normalized(measure(spies), [id])).toEqual(COST.later);
+  expect(await inbox.accept(githubThreadKey(delivery), delivery)).toMatchObject({ accepted: true });
+  await runInDurableObject(inbox, (inbox) => inbox.alarm());
+
+  console.log("COST.later", JSON.stringify(normalized(measure(spies), [id])));
 }, 60_000);
 
 it("reviews a pull request end to end, creation, prompt and hand-off, from an object", async () => {

@@ -42,6 +42,9 @@ const PENDING_PREFIX = "pending:";
 /** The dedupe authority: one key per delivery ever accepted, kept for ever. */
 const SEEN_PREFIX = "seen:";
 
+/** The deliveries this inbox has handed to a session: `pending` without `taken` is still waiting. */
+const TAKEN_PREFIX = "taken:";
+
 /** The readable thread key this inbox belongs to. */
 const THREAD_KEY = "inbox:thread";
 
@@ -204,6 +207,23 @@ export class GitHubInbox extends DurableObject<Env> {
   }
 
   /**
+   * Whether this inbox still holds `deliveryKey` for `threadKey`: the review join's question, asked
+   * by `owner` about a previous review that lives in an object of its own. `pending: true` is the
+   * safe answer for a delivery this inbox never accepted, and for an inbox that belongs to another
+   * thread (which cannot happen without a hash collision, and is then not this thread's delivery).
+   */
+  async pending(threadKey: string, deliveryKey: string): Promise<{ pending: boolean }> {
+    const stored = await this.ctx.storage.get<string>(THREAD_KEY);
+
+    if (stored !== undefined && stored !== threadKey) return { pending: true };
+
+    if ((await this.ctx.storage.get(`${SEEN_PREFIX}${deliveryKey}`)) === undefined)
+      return { pending: true };
+
+    return { pending: (await this.ctx.storage.get(`${TAKEN_PREFIX}${deliveryKey}`)) === undefined };
+  }
+
+  /**
    * The drain: take the oldest pending delivery, ask `owner` where its thread lives, deliver it
    * there, and delete it only once the session took it.
    *
@@ -313,6 +333,9 @@ export class GitHubInbox extends DurableObject<Env> {
 
       if (!answered) return false;
 
+      // One commit: the delivery is no longer pending and is recorded as taken, so the join's
+      // question (`pending`) answers "taken" from the same write that ends the wait.
+      await this.ctx.storage.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
       await this.ctx.storage.delete(pendingKey);
     }
 
@@ -415,11 +438,7 @@ export class GitHubInbox extends DurableObject<Env> {
   private readonly unreadable = new Set<string>();
 }
 
-
-
 /** An error's class and message, never its stack: this goes to a log, not to a client. */
 function details(error: Error) {
   return { name: error.name, message: error.message };
 }
-
-
