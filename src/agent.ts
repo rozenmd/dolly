@@ -15171,8 +15171,17 @@ export class Agent extends DurableObject<Env> {
       inObject !== undefined &&
       (!inObject.delivered ||
         (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) !== false)
-    )
+    ) {
+      // Register on the predecessor's own object before answering "not yet": its turn end calls
+      // `owner.githubReviewEnded`, which wakes this review at once. The waiting task's own
+      // 15-minute sleep is only the backstop, for the one end a notification cannot cover (an
+      // external abort, or an object that restarted before its sweep ran).
+      await this.env.AGENT.getByName(sessionObjectName(inObject.publicId))
+        .githubWaitForReview(githubThreadKey(review))
+        .catch(() => undefined);
+
       return { notYet: true };
+    }
 
     return await Effect.runPromise(
       reviewDelivery(
