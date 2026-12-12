@@ -6369,16 +6369,26 @@ export class Agent extends DurableObject<Env> {
   /**
    * `owner.githubReviewEnded(caller, threadKey)`: the predecessor's object says its review's delivery
    * ended. `owner` authorises the caller from its own record (`threads[threadKey].publicId` must be
-   * the object named by `caller`), finds the reviews that name this one as their predecessor in its
-   * own records, and nudges each: an object-hosted waiter through its own object, an `owner`-hosted
-   * one by replacing its own sleeping task. It writes nothing.
+   * `caller`), finds the reviews that name this one as their predecessor in its own records, and
+   * nudges each: an object-hosted waiter through its own object, an `owner`-hosted one by replacing
+   * its own sleeping task. It writes nothing.
+   *
+   * The caller is the object's own stored identity (`callerName()`, the bare public id it adopted),
+   * compared with the public id `owner` recorded - the same comparison `ownsGitHubThread` makes, and
+   * never the object's name: `sessionObjectName(publicId)` is `session-<id>`, which a session object
+   * never sends, so comparing names refused every caller and left the waiting reviews on their
+   * 15-minute backstop. Like `owner`'s other GitHub RPCs a session object calls (`githubPrompt`,
+   * `githubHandoff`, `githubThreadHost`, `githubCreateFor`), a call that reached the wrong object is
+   * refused here rather than answered from that object's own records.
    */
   async githubReviewEnded(caller: string, threadKey: string): Promise<{ ok: boolean }> {
+    this.ownerOnly();
+
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const recorded = threads?.threads[threadKey]?.publicId;
     const publicId = recorded === undefined ? undefined : parsePublicId(recorded);
 
-    if (publicId === undefined || sessionObjectName(publicId) !== caller) return { ok: false };
+    if (publicId === undefined || publicId !== caller) return { ok: false };
 
     for (const [key, thread] of Object.entries(threads?.threads ?? {})) {
       if (thread.previous !== threadKey) continue;
