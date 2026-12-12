@@ -8323,18 +8323,30 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
-  /** Store a hand-off on an already adopted object, write-if-absent; true when a copy exists. */
-  private async storePendingBegin(pending: AdoptInput["pendingBegin"]): Promise<boolean> {
+  /**
+   * Store a hand-off on an already adopted object, write-if-absent. A copy that is already there is
+   * `stored`; a new one past its deadline is `refused` and not written (the object's clock is the
+   * one that decides, so a request that lands after the repair's release cannot leave an orphan);
+   * no hand-off at all is `skipped`.
+   */
+  private async storePendingBegin(
+    pending: AdoptInput["pendingBegin"],
+  ): Promise<"stored" | "refused" | "skipped"> {
     const prepared = this.pendingBeginRecord(pending);
 
-    if (prepared === undefined) return false;
+    if (prepared === undefined) return "skipped";
 
     return await this.ctx.storage.transaction(async (tx) => {
       const key = storedBeginKey(prepared.requestId);
 
-      if ((await tx.get<StoredBegin>(key)) === undefined) await tx.put(key, prepared.record);
+      if ((await tx.get<StoredBegin>(key)) !== undefined) return "stored";
 
-      return true;
+      if (prepared.record.deadlineAt !== undefined && Date.now() > prepared.record.deadlineAt)
+        return "refused";
+
+      await tx.put(key, prepared.record);
+
+      return "stored";
     });
   }
 
@@ -8382,10 +8394,23 @@ export class Agent extends DurableObject<Env> {
               this.storePendingBegin(input.pendingBegin),
             );
 
+            if (pending === "stored")
+              return {
+                publicId: recorded.publicId,
+                conversationId: String(recorded.conversation),
+                pending: true as const,
+              };
+
+            if (pending === "refused")
+              return {
+                publicId: recorded.publicId,
+                conversationId: String(recorded.conversation),
+                refused: true as const,
+              };
+
             return {
               publicId: recorded.publicId,
               conversationId: String(recorded.conversation),
-              ...(pending && { pending: true as const }),
             };
           }
 
@@ -8460,8 +8485,11 @@ export class Agent extends DurableObject<Env> {
 
           // A webhook run's body is written with the adoption, in the same transaction that makes
           // this object host the session: after that commit the prompt has a durable copy, so
-          // `owner` may acknowledge the sender even if the request that carried it dies.
+          // `owner` may acknowledge the sender even if the request that carried it dies. A copy that
+          // would land past its deadline is refused here, on this object's clock, and never written.
           const pendingBegin = this.pendingBeginRecord(input.pendingBegin);
+          let pendingStored: boolean = false;
+          let pendingRefused: boolean = false;
 
           // The completed record replaces the intent in one write: an object either hosts a session
           // or is adopting one, never both, and a second start reads the same record back. Its depth
@@ -8476,11 +8504,21 @@ export class Agent extends DurableObject<Env> {
 
               if (pendingBegin !== undefined) {
                 const key = storedBeginKey(pendingBegin.requestId);
+                const existing = await tx.get<StoredBegin>(key);
 
-                // Write-if-absent: the first body accepted for this request id is the one that
-                // runs, whatever a later hand-off for the same delivery says.
-                if ((await tx.get<StoredBegin>(key)) === undefined)
+                if (existing !== undefined) {
+                  // Write-if-absent: the first body accepted for this request id is the one that
+                  // runs, whatever a later hand-off for the same delivery says.
+                  pendingStored = true;
+                } else if (
+                  pendingBegin.record.deadlineAt !== undefined &&
+                  Date.now() > pendingBegin.record.deadlineAt
+                ) {
+                  pendingRefused = true;
+                } else {
                   await tx.put(key, pendingBegin.record);
+                  pendingStored = true;
+                }
               }
             }),
           );
@@ -8489,10 +8527,23 @@ export class Agent extends DurableObject<Env> {
           // children registry holds it, so an object that only adopts cannot show a row.
           this.adopted = record;
 
+          if (pendingStored)
+            return {
+              publicId: record.publicId,
+              conversationId: String(conversation.id),
+              pending: true as const,
+            };
+
+          if (pendingRefused)
+            return {
+              publicId: record.publicId,
+              conversationId: String(conversation.id),
+              refused: true as const,
+            };
+
           return {
             publicId: record.publicId,
             conversationId: String(conversation.id),
-            ...(pendingBegin !== undefined && { pending: true as const }),
           };
         }),
       ),
@@ -18599,12 +18650,7 @@ export class Agent extends DurableObject<Env> {
     // copy now would leave one nothing ever begins. Give up before the adopt, as the inline path
     // does; the sender is told the delivery has not run and may retry, and the row, marker and any
     // copy are the repair's to settle.
-    if (
-      plan.repair !== true &&
-      trigger === "webhook" &&
-      (Date.now() - plan.startedAt > RUN_CREATION_STALL_MS ||
-        Date.now() - at > RUN_CREATION_WINDOW_MS)
-    )
+    if (plan.repair !== true && trigger === "webhook" && Date.now() - at > RUN_CREATION_WINDOW_MS)
       return { pending: true };
 
     // One adoption per run, whatever created it and however often: the object hosts one session, and
@@ -18699,6 +18745,15 @@ export class Agent extends DurableObject<Env> {
       await this.armWebCreationRepair();
 
       return { error: adopted.error ?? "The session object refused the adoption" };
+    }
+
+    // The object refused the hand-off because its own clock is past the deadline: no copy was
+    // written, and the delivery must not be acknowledged. The marker stays for the repair, which
+    // releases the row; a retry then starts the run again.
+    if (adopted.refused === true) {
+      await this.armWebCreationRepair();
+
+      return { pending: true };
     }
 
     // Only this build's object answers `pending`: it stored the body before answering, so the
@@ -19013,7 +19068,12 @@ export class Agent extends DurableObject<Env> {
         return "settled";
       }
 
-      return "left";
+      // The object explicitly says there is nothing stored and nothing submitted, and there is no
+      // row left to run it: release the marker rather than leave one list entry and one call per
+      // pass for ever. An unknown above still leaves it.
+      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+
+      return "settled";
     }
 
     // A settled row cannot begin anything: a prompt already committed is published (the body ran); a

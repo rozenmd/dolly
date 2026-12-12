@@ -2841,6 +2841,15 @@ it("runs the stored body when the automation is deleted after its adoption, as m
   expect((await keysOf(name)).filter((key) => key.startsWith("pending-begin:"))).toEqual([]);
   expect((await transcript(id)).split("orphan body").length - 1).toBe(1);
   expect((await api(`/automations/${created.id}`)).status).toBe(404);
+
+  // It is published and listed, exactly as the run main's accepted task leaves behind.
+  await expect
+    .poll(async () => (await owner().sessions()).some((row) => row.id === id), { timeout: 10_000 })
+    .toBe(true);
+
+  expect((await owner().sessions()).find((row) => row.id === id)).toMatchObject({
+    title: "Deleted",
+  });
 }, 90_000);
 
 it("gives up before its adopt when a webhook creation stalled past the window, and writes no copy", async () => {
@@ -2936,6 +2945,241 @@ it("gives up before its adopt when a webhook creation stalled past the window, a
   await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
 
   expect((await transcript(retried.sessionId!)).split("before adopt body").length - 1).toBe(1);
+}, 90_000);
+
+it("stores a webhook body whose adopt is 31–119 s late, and runs it once", async () => {
+  let now = Date.UTC(2032, 8, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Late adopt"));
+
+  await switchOn();
+
+  const created = await create({ name: "Late adopt", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  // Park the creation after its marker, then let its adopt land 60 s late: still inside the 120 s
+  // window, so the copy is stored and the delivery is accepted (the 30 s half is gone).
+  let first = true;
+  let release: () => void = () => {};
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await runInDurableObject(owner(), (agent) => {
+    const real = agent["finishAutomationRun"];
+
+    agent["finishAutomationRun"] = async (plan: Parameters<typeof real>[0]) => {
+      if (first) {
+        first = false;
+        await held;
+        now += 60_000;
+      }
+
+      return await real.call(agent, plan);
+    };
+  });
+
+  const inFlight = deliver(
+    created.id,
+    secret,
+    '{"issue":"late adopt body"}',
+    "delivery-late-adopt",
+  );
+
+  await expect
+    .poll(async () => (await keysOf("owner")).find((key) => key.startsWith("create-open:run:")), {
+      timeout: 10_000,
+    })
+    .toBeDefined();
+
+  release();
+
+  const answered = await inFlight;
+
+  expect([200, 202]).toContain(answered.status);
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the late adopt answered no session");
+
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect((await transcript(id)).split("late adopt body").length - 1).toBe(1);
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(id)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toEqual([]);
+}, 90_000);
+
+it("refuses a hand-off that lands after its deadline, writes no copy, and runs the retry once", async () => {
+  let now = Date.UTC(2032, 9, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Refused, then retried"));
+
+  await switchOn();
+
+  const created = await create({ name: "Late hand-off", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  // The creating path passes its pre-adopt guard inside the window; the object's own adopt then
+  // lands past the copy's deadline (owner's clock, plus the 30 s margin), so it must write nothing.
+  const realAdopt = Agent.prototype.adopt;
+
+  const late = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    if (input.pendingBegin !== undefined) now += RUN_CREATION_WINDOW_MS + 1_000;
+
+    return realAdopt.call(this, input);
+  });
+
+  const refused = await deliver(
+    created.id,
+    secret,
+    '{"issue":"late hand-off body"}',
+    "delivery-late-hand-off",
+  );
+
+  expect(refused).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
+
+  const marker = (await keysOf("owner")).find(
+    (key) => key.startsWith("create-open:run:") && key.endsWith(":webhook:delivery-late-hand-off"),
+  );
+
+  if (marker === undefined) throw new Error("the refused creation left no marker");
+
+  const id = await stored<string>("owner", marker);
+
+  if (id === undefined) throw new Error("the marker names no session");
+
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(id)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toEqual([]);
+
+  // The first attempt's late clock is done; the retry is a normal request at its own instant.
+  late.mockRestore();
+
+  // Past the release bound the repair settles the row; the refused body was never stored, so the
+  // retry starts the one run it asked for and submits it once.
+  now += RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect((await runsOf(created.id))[0]).toMatchObject({ status: "failed" });
+
+  const retried = await deliver(
+    created.id,
+    secret,
+    '{"issue":"late hand-off body"}',
+    "delivery-late-hand-off",
+  );
+
+  expect(retried.status).toBe(202);
+
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+
+  expect((await transcript(retried.sessionId!)).split("late hand-off body").length - 1).toBe(1);
+}, 90_000);
+
+it("releases a deleted automation's marker when its object has no stored copy", async () => {
+  let now = Date.UTC(2032, 10, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  model(() => answer("Never stored"));
+
+  await switchOn();
+
+  const created = await create({ name: "No copy", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  let first = true;
+  let release: () => void = () => {};
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await runInDurableObject(owner(), (agent) => {
+    const real = agent["finishAutomationRun"];
+
+    agent["finishAutomationRun"] = async (plan: Parameters<typeof real>[0]) => {
+      if (first) {
+        first = false;
+        await held;
+      }
+
+      return await real.call(agent, plan);
+    };
+  });
+
+  const inFlight = deliver(created.id, secret, '{"issue":"never stored body"}', "delivery-no-copy");
+
+  await expect
+    .poll(
+      async () =>
+        (await keysOf("owner")).find(
+          (key) => key.startsWith("create-open:run:") && key.endsWith(":delivery-no-copy"),
+        ),
+      { timeout: 10_000 },
+    )
+    .toBeDefined();
+
+  const marker = (await keysOf("owner")).find(
+    (key) => key.startsWith("create-open:run:") && key.endsWith(":delivery-no-copy"),
+  );
+
+  if (marker === undefined) throw new Error("the creation wrote no marker");
+
+  const id = await stored<string>("owner", marker);
+
+  if (id === undefined) throw new Error("the marker names no session");
+
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+  release();
+
+  expect(await inFlight).toEqual({
+    status: 503,
+    error: "This delivery has not run yet; retry it",
+  });
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(id)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toEqual([]);
+
+  // The row is gone with the automation and the object answers "nothing stored, nothing submitted":
+  // the marker is released instead of being asked about for ever.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect(await stored("owner", marker)).toBeUndefined();
 }, 90_000);
 
 it("does not release a stalled creation's id while its begin can still land", async () => {
