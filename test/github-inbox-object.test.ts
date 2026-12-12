@@ -905,15 +905,12 @@ it("logs an unreadable pending record once, leaves it as it is, and still delive
   expect(await inboxKeysOf(inbox, "pending:")).toEqual([junkKey, newerKey]);
 }, 90_000);
 
-// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here): the drain takes
-// ONE page of `PENDING_PER_DRAIN` records (`src/github-inbox-object.ts:311-314`, `limit:
-// PENDING_PER_DRAIN`) and skips the unreadable ones for the run (`:327-336`), but it never lists
-// PAST them. A page that is entirely unreadable records is therefore the same page on every run:
-// they are never deleted, so the deliveries sorted behind a full page of them are never listed at
-// all, and the thread is wedged exactly as before for anything behind that page. The test asserts
-// the documented behaviour - every unreadable record left alone and logged once, and the readable
-// delivery behind a full page still taken, in this run or a later one - so it passes once the drain
-// pages past what it cannot read (a cursor/`startAfter` over the skipped keys).
+// The drain pages past what it cannot read: an unreadable record is skipped for the run, its key
+// becomes the run's resume point, and `alarm()` writes that point for the next run - up to
+// `PAGES_PER_DRAIN` pages of them per run - so no number of unreadable records hides a readable
+// delivery behind them, and the cursor goes when a run lists past the end of the list. This test is
+// the page boundary itself: a full page of them plus one, and the delivery sorted behind them is
+// taken, with every unreadable record left byte for byte and logged once.
 it("delivers the delivery behind a full page of unreadable pending records", async () => {
   await switchGitHubOn();
 

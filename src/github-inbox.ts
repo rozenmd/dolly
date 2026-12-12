@@ -661,10 +661,12 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
     phases: {
       deliver: async (task, runtime, context) => {
         // Whether this pass of the phase HANDS THE DELIVERY BACK rather than ending it: a join sleep
-        // between its own asks, or a wait inside it. `ended` announces a turn that has ENDED - the
-        // review answered, skipped, posted, failed or aborted for good - and the pass that only parks
-        // the delivery has ended nothing: announcing it would tell the review waiting on this one that
-        // it already ran, and its own later end would find the marker taken (wake tests, A, B, C).
+        // between its own asks. `ended` announces a turn that has ENDED - the review answered,
+        // skipped, posted, failed or aborted for good - and the pass that only parks the delivery has
+        // ended nothing: announcing it would tell the review waiting on this one that it already ran,
+        // and its own later end would find the marker taken (wake tests, A, B, C). Only the remote
+        // branch below can park with an `ended` to answer: `owner`'s own task passes none, so its
+        // waits and backstop sleeps need no flag.
         let holding = false;
 
         try {
@@ -776,11 +778,7 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                 if (after) {
                   const task = after;
-                  // A wait, not an end: it resolves with the task it waits on, and rejects when this
-                  // invocation ends under it, which leaves the delivery exactly where it was.
-                  holding = true;
                   yield* attempt("github.after.wait", () => runtime.waitForTask(task, context));
-                  holding = false;
                 }
 
                 // The previous review of this pull request may live in an object of its own: its task
@@ -808,8 +806,6 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                   while (true) {
                     if ((yield* ask(thread)) === false) break;
-
-                    holding = true;
 
                     yield* attempt("github.after.previous", () =>
                       runtime.sleepUntil(

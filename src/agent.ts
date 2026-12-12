@@ -849,6 +849,15 @@ type AdoptedSession = {
    * nothing rewrites this record to add one.
    */
   shard?: string;
+  /**
+   * The GitHub thread this session hosts, when `owner` created it for one (`githubThreadKey`):
+   * recorded with the adoption, which is the first statement of it this object has, and read back at
+   * every start. `githubDeliver` refuses a delivery for any other thread, so an object named in a
+   * rewritten record cannot start a stuck task of a thread it does not host. Absent on a session
+   * adopted by a build that did not know the field - the deploy this lands in - and such a session
+   * takes every delivery as it did before.
+   */
+  thread?: string;
 };
 
 /** What `owner` asks a session object to host. Its model comes from the spawn, not from settings. */
@@ -886,6 +895,14 @@ export type AdoptInput = {
    * never fail a spawn with one.
    */
   searchShard?: string;
+  /**
+   * The GitHub thread this session was created for (`githubThreadKey`), when `owner` created it for
+   * one. Optional in both directions of a rolling deploy: this build's `owner` always names it for a
+   * thread, an `owner` built before it sends none (and records none), and an object built before it
+   * ignores the field. A value that is not a non-empty string is dropped, so a caller can never fail
+   * an adoption with one.
+   */
+  thread?: string;
 };
 
 /**
@@ -6518,9 +6535,10 @@ export class Agent extends DurableObject<Env> {
   /**
    * Register a review's thread as waiting on THIS session's review: called by the waiting review's
    * `owner` (`githubPrompt`'s `notYet`) on the predecessor's own object, so the wait lives where the
-   * thing waited on lives. Thread keys only - no session id, no delivery, no secret - bounded, and
-   * cleaned on every write: an entry older than a week is dropped, because a review that has not run
-   * in a week is not going to be woken by this record.
+   * thing waited on lives. Thread keys only - no session id, no delivery, no secret - and bounded:
+   * the newest 32 waiters, and one age for the whole record, not one per waiter. A write within the
+   * week adds to what is there; the first write after it starts a fresh record, so the entries of a
+   * review that has not run in a week go with it, because none of them is going to be woken.
    */
   async githubWaitForReview(waiter: string): Promise<{ waiting: true; ended?: true }> {
     const now = Date.now();
@@ -7074,6 +7092,10 @@ export class Agent extends DurableObject<Env> {
         thinkingLevel: normalizeEffort(claim.model, claim.thinkingLevel),
       }),
       kind: "github",
+      // The thread the creation was for, recorded with the adoption: the identity this object checks
+      // every delivery against, so a record rewritten to name it for another thread cannot make it
+      // start that thread's task.
+      thread: githubThreadKey(claim.delivery),
       // The search object this session's feed pushes to, from the marker that assigned it: a retry
       // and `owner`'s repair read the same name back, and an older object ignores the field.
       ...(claim.searchShard !== undefined && { searchShard: claim.searchShard }),
@@ -9358,6 +9380,9 @@ export class Agent extends DurableObject<Env> {
             // the session adopts with no feed, rather than failing a spawn over a bad name.
             ...(input.searchShard !== undefined &&
               isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
+            // The GitHub thread this session was created for: the one delivery identity this object
+            // has, and the only one it can check a delivery against (`githubDeliver`).
+            ...(Schema.is(Schema.NonEmptyString)(input.thread) && { thread: input.thread }),
           };
 
           // The completed record replaces the intent in one write: an object either hosts a session
@@ -10410,7 +10435,13 @@ export class Agent extends DurableObject<Env> {
       if (retry) {
         // The same alarm window a failed push already uses, coalesced behind any newer change.
         this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
-        await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
+        // Lazy: a harness closed while this push was in flight throws from `wake()` (it asserts the
+        // session is usable), and an eager call would throw outside the promise the `.catch` covers -
+        // an unhandled rejection from a flush nobody awaits. Inside the effect, the same throw is a
+        // failed arm this line already handles.
+        await Effect.runPromise(Effect.suspend(() => this.arm(this.harness.wake()))).catch(
+          () => undefined,
+        );
       } else if (this.factsPending) {
         // A change that arrived while this push was building or sending goes out next. A failed
         // push waits for the alarm instead of spinning.
@@ -15368,6 +15399,23 @@ export class Agent extends DurableObject<Env> {
     // the read-only allowlist. A delivery taken in between would run the task before `owner`'s repair
     // installs them - a review without its allowlist - so it waits for the begun mark instead.
     if (adopted === undefined || adopted.begun !== true) return { notYet: true };
+
+    // The one thread this object hosts, from the creation `owner` sent it: a delivery for any other
+    // thread is refused here and starts nothing, so an object named in a rewritten record cannot run
+    // a task that will never post. `owner`'s inbox answers a refusal by keeping the delivery and
+    // retrying it - never as taken - which is the safe half: nothing is lost and nothing is started.
+    // A session adopted before this build recorded no thread, and takes every delivery as it did.
+    const thread = adopted.thread;
+
+    if (thread !== undefined && githubThreadKey(delivery) !== thread) {
+      console.warn("github_deliver_foreign_thread", {
+        event: "github_deliver_foreign_thread",
+        session: adopted.publicId,
+        thread: githubThreadKey(delivery),
+      });
+
+      return { error: "This GitHub delivery belongs to another thread." };
+    }
 
     const key = deliveryKey(delivery);
 

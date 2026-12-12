@@ -6,7 +6,13 @@ import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { mintObjectSessionId } from "../src/session-id";
 import type { PublicSessionId } from "../src/session-id";
-import { GitHubDeliveries, GITHUB_DELIVERY_KEYS_MAX } from "../src/github-inbox";
+import {
+  GitHubDeliveries,
+  GitHubThreads,
+  GITHUB_DELIVERY_KEYS_MAX,
+  githubThreadKey,
+} from "../src/github-inbox";
+import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 
 /**
@@ -39,6 +45,18 @@ function comment(commentId = 11): GitHubDelivery {
     commentId,
     sender: "octo-owner",
     content: "/dolly make the tests pass",
+  };
+}
+
+/** An automatic review of another pull request: a delivery of its own thread, not `comment`'s. */
+function review(sha: string, number = 8): GitHubDelivery {
+  return {
+    kind: "review",
+    installationId: 1,
+    repository: "octo/app",
+    number,
+    sha,
+    sender: "octo-owner",
   };
 }
 
@@ -140,6 +158,79 @@ it("answers not yet until its session is begun, not merely adopted", async () =>
   expect(await stub.published()).not.toHaveProperty("error");
 
   expect(await stub.githubDeliver(delivery)).toEqual({ task: expect.any(String) });
+});
+
+it("accepts the delivery of the thread its creation recorded", async () => {
+  const delivery = comment(11);
+  const publicId = await created(delivery);
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  // The thread `owner` created the session for is in the adoption record, written in the same commit
+  // as the conversation and read back at every start.
+  expect(
+    await runInDurableObject(
+      stub,
+      async (_, state) =>
+        (await state.storage.get<{ thread?: string }>("session-home:adopted"))?.thread,
+    ),
+  ).toBe(githubThreadKey(delivery));
+
+  expect(await stub.githubDeliver(delivery)).toEqual({ task: expect.any(String) });
+});
+
+it("refuses another thread's delivery, starting nothing, and its inbox keeps it pending", async () => {
+  const publicId = await created(comment(11));
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+  // A review of another pull request whose thread record names this session: the rewrite the check
+  // exists for. `owner` hands the delivery to this object, and this object does not host the thread.
+  const other = review("a".repeat(40));
+  const thread = githubThreadKey(other);
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(GitHubThreads);
+
+      state.threads[thread] = { publicId, events: {}, at: Date.now() };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  // Through the real inbox, which is where a delivery reaches an object: refused, so nothing is
+  // started and nothing recorded, and the delivery stays pending - taken only by an object that
+  // delivers it - so the record can be repaired without losing it.
+  const inbox = env.GITHUB_INBOX.getByName(githubInboxName(thread));
+  const real = GitHubInbox.prototype.alarm;
+
+  // The alarm is held so the drain runs on purpose, once, on this delivery.
+  vi.spyOn(GitHubInbox.prototype, "alarm").mockResolvedValue(undefined);
+
+  await inbox.accept(thread, other);
+  await runInDurableObject(inbox, (object) => real.call(object));
+
+  expect(await deliveriesOf(publicId)).toBeUndefined();
+  expect(await inbox.pending(thread, deliveryKey(other))).toEqual({ pending: true });
+
+  // The object's own answer, asked directly.
+  expect(await stub.githubDeliver(other)).toEqual({ error: expect.any(String) });
+});
+
+it("accepts any thread's delivery for a session adopted before the thread was recorded", async () => {
+  const publicId = mintObjectSessionId();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+  const spawnKey = "create-open-github:github:octo/app#7:comment:11";
+
+  // An `owner` built before the thread travelled: the same adoption call with no thread in it. The
+  // rolling deploy leaves such sessions without the record until they are replaced, and they take
+  // every delivery as they did before.
+  expect(await stub.adopt({ publicId, spawnKey, model: MODEL, kind: "github" })).toMatchObject({
+    publicId,
+  });
+  expect(await stub.begin({ kind: "github", spawnKey, config: {} })).not.toHaveProperty("error");
+  expect(await stub.published()).not.toHaveProperty("error");
+
+  expect(await stub.githubDeliver(review("b".repeat(40)))).toEqual({
+    task: expect.any(String),
+  });
 });
 
 it("starts one task per delivery, and answers a duplicate with the task it already started", async () => {
