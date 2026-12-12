@@ -6462,9 +6462,10 @@ export class Agent extends DurableObject<Env> {
    * `github-notified:` marker and tells `owner` once. Cheap: one snapshot, one task read per
    * unnotified delivery, and a marker only for a delivery that really ended.
    */
-  private async sweepEndedReviews(): Promise<void> {
-    if (this.role !== "session") return;
+  private async sweepEndedReviews(): Promise<string[]> {
+    if (this.role !== "session") return [];
 
+    const announced: string[] = [];
     const state = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
 
     for (const [key, entry] of Object.entries(state?.deliveries ?? {})) {
@@ -6500,7 +6501,11 @@ export class Agent extends DurableObject<Env> {
       await this.env.AGENT.getByName("owner")
         .githubReviewEnded(this.callerName(), githubThreadKey(input))
         .catch(() => undefined);
+
+      announced.push(key);
     }
+
+    return announced;
   }
 
   /** The reviews waiting on this session's review: `github-waiters`, thread keys only. */
@@ -6517,10 +6522,14 @@ export class Agent extends DurableObject<Env> {
    * cleaned on every write: an entry older than a week is dropped, because a review that has not run
    * in a week is not going to be woken by this record.
    */
-  async githubWaitForReview(waiter: string): Promise<{ waiting: true }> {
+  async githubWaitForReview(waiter: string): Promise<{ waiting: true; ended?: true }> {
     const now = Date.now();
 
-    await this.sweepEndedReviews().catch(() => undefined);
+    // The sweep the registration runs is where an end this object never managed to report is found.
+    // Its answer says so, so a waiter that is AWAKE while it registers - its own ask, running this
+    // call - can use that end now instead of sleeping another backoff: the nudge a sweep sends
+    // cannot replace a running task, and this one is running.
+    const announced = await this.sweepEndedReviews().catch(() => []);
 
     await this.ctx.storage.transaction(async (tx) => {
       const stored = await tx.get<{ threads: string[]; at: number }>(Agent.GITHUB_WAITERS_KEY);
@@ -6537,7 +6546,9 @@ export class Agent extends DurableObject<Env> {
       });
     });
 
-    return { waiting: true };
+    // `ended` only when the sweep inside this call sent one, so a caller that ignores it (every
+    // caller but `githubPrompt`) reads the same `{ waiting: true }` it always did.
+    return { waiting: true, ...(announced.length > 0 && { ended: true as const }) };
   }
 
   /**
@@ -15494,24 +15505,17 @@ export class Agent extends DurableObject<Env> {
       // `owner.githubReviewEnded`, which wakes this review at once. The waiting task's own
       // 15-minute sleep is only the backstop, for the one end a notification cannot cover (an
       // external abort, or an object that restarted before its sweep ran).
-      await this.env.AGENT.getByName(sessionObjectName(inObject.publicId))
+      const registered = await this.env.AGENT.getByName(sessionObjectName(inObject.publicId))
         .githubWaitForReview(githubThreadKey(review))
         .catch(() => undefined);
 
-      // Registering runs that object's own sweep (`sweepEndedReviews`), which is where an end it
-      // never managed to report is found and sent. The send is a nudge, and a nudge cannot replace
-      // the task it lands in while that task is awake - this call IS that task, running its own ask.
-      // So when this pass could not read whether the predecessor was live, ask once more now that the
-      // sweep has run: an end that landed here is used here, and the review runs instead of sleeping
-      // another backoff (a quarter of an hour for a review `owner` hosts).
-      // Only a delivery that was TAKEN can be ended here: one whose inbox still holds it has not
-      // reached its object at all, so that object has no record of it and would answer "not live".
-      const ended =
-        inObject.delivered &&
-        live === undefined &&
-        (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) === false;
-
-      if (!ended) return { notYet: true };
+      // Registering runs that object's own sweep, which is where an end it never managed to report is
+      // found - and its answer says whether it just sent one. The send is a nudge, and a nudge cannot
+      // replace the task it lands in while that task is awake: this call IS that task, running its own
+      // ask. So an end found by this registration is used in this pass, and the review runs instead of
+      // sleeping another backoff (a quarter of an hour for a review `owner` hosts). Only a delivery
+      // the inbox has handed over can have ended so; one it still holds has not reached its object.
+      if (!inObject.delivered || registered?.ended !== true) return { notYet: true };
     }
 
     return await Effect.runPromise(
