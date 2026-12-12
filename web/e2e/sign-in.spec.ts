@@ -41,6 +41,10 @@ type Device = {
   current: boolean;
 };
 
+/** A label long enough to need two lines on a narrow screen, with the longest country name there is. */
+const LONG_LABEL =
+  "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0 on Linux";
+
 /** Three browsers: this one, another Mac, and a phone whose sign-in never named a country. */
 function browsers(now: number): Device[] {
   return [
@@ -86,11 +90,20 @@ type Server = {
   devicesStatus: number | null;
   /** A revoked sign-in: `/api/auth` answers 401 with src/auth-contract.ts's code. */
   revoked: boolean;
+  /** A revoked sign-in answered the way src/index.ts does now: 200 with the contract's code. */
+  revokedAnswer: boolean;
+  /** How many times `/api/auth` was asked, so a reload loop is visible. */
+  authCalls: number;
   /** The status the session list answers, and whether that refusal carries the revoked code. */
   listStatus: number | null;
   listRevoked: boolean;
   /** A sign-out one row's request waits on, so the pending row can be seen and captured. */
   held: Promise<void> | null;
+  /** A devices read a journey holds open, so the loading state can be seen and captured. */
+  devicesHold: Promise<void> | null;
+  /** The status a single row's sign-out answers, and the one signing out everywhere answers. */
+  signOutStatus: number | null;
+  everywhereStatus: number | null;
   signedOut: string[];
   lists: number;
 };
@@ -106,9 +119,14 @@ function reset(): void {
     sid: true,
     devicesStatus: null,
     revoked: false,
+    revokedAnswer: false,
+    authCalls: 0,
     listStatus: null,
     listRevoked: false,
     held: null,
+    devicesHold: null,
+    signOutStatus: null,
+    everywhereStatus: null,
     signedOut: [],
     lists: 0,
   };
@@ -151,6 +169,22 @@ async function routes(page: Page) {
     const headers = buildHeader();
 
     if (path === "/api/auth") {
+      state.authCalls += 1;
+
+      // A page whose first call meets a sign-out elsewhere: the answer itself carries the code,
+      // clears nothing a browser can see, and names no user (src/index.ts).
+      if (state.revokedAnswer)
+        return route.fulfill({
+          json: {
+            ...auth(),
+            user: null,
+            sid: null,
+            error: "Signed out on another device",
+            code: "session_revoked",
+          },
+          headers,
+        });
+
       if (state.revoked)
         return route.fulfill({
           status: 401,
@@ -162,6 +196,9 @@ async function routes(page: Page) {
     }
 
     if (path === "/api/auth/devices" && method === "GET") {
+      await state.devicesHold;
+      state.devicesHold = null;
+
       if (state.devicesStatus !== null)
         return route.fulfill({
           status: state.devicesStatus,
@@ -173,6 +210,9 @@ async function routes(page: Page) {
     }
 
     if (path === "/api/auth/devices" && method === "DELETE") {
+      if (state.everywhereStatus !== null)
+        return route.fulfill({ status: state.everywhereStatus, json: { error: "Unavailable" } });
+
       await state.held;
       state.held = null;
       state.signedOut.push("everywhere");
@@ -185,6 +225,9 @@ async function routes(page: Page) {
     const one = /^\/api\/auth\/devices\/([^/]+)$/.exec(path);
 
     if (one && method === "DELETE") {
+      if (state.signOutStatus !== null)
+        return route.fulfill({ status: state.signOutStatus, json: { error: "Unavailable" } });
+
       await state.held;
       state.held = null;
 
@@ -344,14 +387,15 @@ async function frames(page: Page, name: string, region: string, focus?: string) 
 
 async function crop(page: Page, selector: string, name: string) {
   // The part of the region the viewport shows: a region taller than a phone frame is cropped to it.
+  // The clip is in page coordinates, so the scroll offset is added to the on-screen box.
   const box = await page.locator(selector).evaluate((element) => {
     const rect = element.getBoundingClientRect();
     const x = Math.max(0, rect.x);
     const y = Math.max(0, rect.y);
 
     return {
-      x,
-      y,
+      x: x + window.scrollX,
+      y: y + window.scrollY,
       width: Math.min(rect.width - (x - rect.x), window.innerWidth - x),
       height: Math.min(rect.height - (y - rect.y), window.innerHeight - y),
     };
@@ -495,6 +539,196 @@ test("signs out everywhere only after the inline confirmation", async ({ page })
   expect(state.signedOut).toEqual(["everywhere"]);
 });
 
+test("devices still on their way show a status and two skeleton rows", async ({ page }) => {
+  let release = () => {};
+
+  state.devicesHold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  // `networkidle` would wait for the devices read this test is holding open.
+  await page.goto("/settings/account", { waitUntil: "load" });
+  await expect(page.getByRole("heading", { name: "Browsers signed in" })).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("Loading devices…");
+  await expect(page.locator(".device-skeleton .connection-row")).toHaveCount(2);
+  await expect(page.locator(".device-row")).toHaveCount(0);
+
+  await frames(page, "devices-loading", ".settings-section");
+
+  release();
+  await expect(page.locator(".device-row")).toHaveCount(3);
+  await expect(page.locator(".device-skeleton")).toHaveCount(0);
+});
+
+test("an empty list says no browser is signed in, not that none could be read", async ({
+  page,
+}) => {
+  state.devices = [];
+
+  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await expect(page.getByRole("heading", { name: "Browsers signed in" })).toBeVisible();
+  await expect(page.getByText("No browsers are signed in.")).toBeVisible();
+  await expect(page.getByText("Couldn't load your devices. Try again.")).toHaveCount(0);
+  await frames(page, "devices-empty", ".settings-section");
+});
+
+test("a row that cannot be signed out says so, and offers the action again", async ({ page }) => {
+  state.signOutStatus = 500;
+
+  await account(page);
+
+  const firefox = page.locator(".device-row").filter({ hasText: "Firefox on macOS" });
+
+  await firefox.getByRole("button", { name: "Sign out" }).click();
+  await expect(firefox.getByRole("alert")).toContainText("Could not sign out that device.");
+  await expect(firefox).toHaveCount(1);
+  await expect(firefox.getByRole("button", { name: "Sign out" })).not.toBeDisabled();
+  await frames(page, "row-failure", ".settings-section");
+
+  // The next attempt answers, and the row goes.
+  state.signOutStatus = null;
+  await firefox.getByRole("button", { name: "Sign out" }).click();
+  await expect(firefox).toHaveCount(0);
+  expect(state.signedOut).toEqual([OTHER]);
+});
+
+test("a refused sign-out everywhere keeps its confirmation and its message", async ({ page }) => {
+  state.everywhereStatus = 500;
+
+  await account(page);
+
+  await page.getByRole("button", { name: "Sign out everywhere" }).click();
+  await page
+    .locator(".device-confirm")
+    .getByRole("button", { name: "Sign out everywhere" })
+    .click();
+
+  await expect(page.locator(".device-confirm")).toHaveCount(1);
+  await expect(page.locator(".device-confirm").getByRole("alert")).toContainText(
+    "Could not sign out every browser.",
+  );
+  await expect(
+    page.locator(".device-confirm").getByRole("button", { name: "Sign out everywhere" }),
+  ).not.toBeDisabled();
+  await frames(page, "everywhere-failure", ".settings-section");
+
+  // On a phone the message and both actions read down a column, each target full width and 44 tall.
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  const rects = await page.evaluate(() => {
+    const message = document.querySelector(".device-confirm .error-text")?.getBoundingClientRect();
+
+    const action = Array.from(document.querySelectorAll(".device-confirm button")).map((node) => {
+      const rect = node.getBoundingClientRect();
+
+      return { width: Math.round(rect.width), height: Math.round(rect.height) };
+    });
+
+    return {
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      message: message
+        ? {
+            width: Math.round(message.width),
+            height: Math.round(message.height),
+            bottom: Math.round(message.bottom),
+          }
+        : null,
+      action,
+    };
+  });
+
+  console.log(`RECTS everywhere-failure-390 ${JSON.stringify(rects)}`);
+
+  expect(rects.overflow).toBeLessThanOrEqual(0);
+  expect(rects.message?.width ?? 0).toBeGreaterThan(150);
+  expect(rects.action.map((button) => button.height)).toEqual([44, 44]);
+  expect(rects.action.every((button) => button.width > 200)).toBe(true);
+
+  if (screens) {
+    // The confirmation and its message on a phone, where the row sits below the fold.
+    await page.locator(".device-confirm").evaluate((element) => {
+      element.scrollIntoView({ block: "center" });
+    });
+    await sleep(250);
+    await page.screenshot({ path: join(dir, "everywhere-failure-390-row.png") });
+    await crop(page, ".device-confirm", "everywhere-failure-390-row-2x");
+    await page.setViewportSize({ width: 1280, height: 900 });
+  }
+
+  // The action answers now, and this browser goes with the rest.
+  state.everywhereStatus = null;
+  await page
+    .locator(".device-confirm")
+    .getByRole("button", { name: "Sign out everywhere" })
+    .click();
+  await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
+});
+
+test("a long label and a long country wrap inside the row, at 390 and 320", async ({ page }) => {
+  state.devices = [
+    browsers(Date.now())[0],
+    { ...browsers(Date.now())[1], label: LONG_LABEL, country: "AE" },
+  ];
+
+  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await expect(page.locator(".device-row")).toHaveCount(2);
+
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+
+    const row = await page.evaluate(() => {
+      const element = Array.from(document.querySelectorAll(".device-row"))[1];
+
+      if (!element) return null;
+
+      const box = element.getBoundingClientRect();
+      const label = element.querySelector(".device-name")?.getBoundingClientRect();
+      const button = element.querySelector("button")?.getBoundingClientRect();
+      const detail = element.querySelector(".muted")?.getBoundingClientRect();
+
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        row: { width: Math.round(box.width), height: Math.round(box.height) },
+        label: label ? { width: Math.round(label.width), height: Math.round(label.height) } : null,
+        detail: detail ? { height: Math.round(detail.height) } : null,
+        button: button
+          ? {
+              width: Math.round(button.width),
+              height: Math.round(button.height),
+              top: Math.round(button.top),
+            }
+          : null,
+        labelBottom: label ? Math.round(label.bottom) : 0,
+      };
+    });
+
+    console.log(`RECTS long-label-${width} ${JSON.stringify(row)}`);
+
+    expect(row).not.toBeNull();
+    // Nothing sticks out sideways, the label takes the row's width, and the button sits under it.
+    expect(row?.overflow ?? 1).toBeLessThanOrEqual(0);
+    expect(row?.label?.width ?? 0).toBeGreaterThan(width - 80);
+    expect(row?.button?.top ?? 0).toBeGreaterThanOrEqual((row?.labelBottom ?? 0) - 1);
+    expect(row?.button?.height ?? 0).toBeGreaterThanOrEqual(44);
+    // The label wraps rather than being clipped to one line.
+    expect(row?.row.height ?? 0).toBeGreaterThan(70);
+  }
+
+  await frames(page, "long-label", ".settings-section", ".device-row:nth-child(2)");
+
+  if (screens) {
+    // A taller phone frame: the whole wrapped row, label and button, in one picture.
+    await page.setViewportSize({ width: 390, height: 1000 });
+    await page.locator(".device-row:nth-child(2)").evaluate((element) => {
+      element.scrollIntoView({ block: "center" });
+    });
+    await sleep(250);
+    await page.screenshot({ path: join(dir, "long-label-row-390.png") });
+    await crop(page, ".device-row:nth-child(2)", "long-label-row-390-2x");
+    await page.setViewportSize({ width: 1280, height: 900 });
+  }
+});
+
 test("an outage is an error to retry, never an empty list", async ({ page }) => {
   state.devicesStatus = 502;
   await page.goto("/settings/account", { waitUntil: "networkidle" });
@@ -502,6 +736,47 @@ test("an outage is an error to retry, never an empty list", async ({ page }) => 
   await expect(page.getByText("Couldn't load your devices. Try again.")).toBeVisible();
   await expect(page.locator(".device-row")).toHaveCount(0);
   await expect(page.getByText("No browsers are signed in.")).toHaveCount(0);
+
+  // On a phone the message takes the row's width and Retry is a full-width target under it, not
+  // a column of six words squeezed beside the button.
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+
+    const row = await page.evaluate(() => {
+      const element = document.querySelector(".device-error");
+      const message = element?.querySelector(".connection-label")?.getBoundingClientRect();
+      const button = element?.querySelector("button")?.getBoundingClientRect();
+
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        message: message
+          ? {
+              width: Math.round(message.width),
+              height: Math.round(message.height),
+              bottom: Math.round(message.bottom),
+            }
+          : null,
+        button: button
+          ? {
+              width: Math.round(button.width),
+              height: Math.round(button.height),
+              top: Math.round(button.top),
+            }
+          : null,
+      };
+    });
+
+    console.log(`RECTS devices-error-${width} ${JSON.stringify(row)}`);
+
+    expect(row.overflow).toBeLessThanOrEqual(0);
+    // The message reads in one or two lines, across the row, above a 44-tall full-width button.
+    expect(row.message?.width ?? 0).toBeGreaterThan(width - 100);
+    expect(row.message?.height ?? 0).toBeLessThan(60);
+    expect(row.button?.top ?? 0).toBeGreaterThanOrEqual((row.message?.bottom ?? 0) - 1);
+    expect(row.button?.width ?? 0).toBeGreaterThan(200);
+    expect(row.button?.height ?? 0).toBeGreaterThanOrEqual(44);
+  }
+
   await frames(page, "devices-error", ".settings-section");
 
   // Retry reads the list again, and the same route now answers.
@@ -577,6 +852,49 @@ test("a page loaded with a revoked sign-in shows the gate and the notice, not an
   );
   await expect(page.getByText("Can't reach dolly")).toHaveCount(0);
   await frames(page, "gate-reload-revoked", ".gate-card");
+});
+
+test("a first answer that is already revoked shows the gate and the notice, and asks once", async ({
+  page,
+}) => {
+  // The sign-in was revoked elsewhere before this page loaded, so `/api/auth` is the first call
+  // that meets it: the answer carries the contract's code (src/index.ts).
+  state.revokedAnswer = true;
+
+  await page.goto("/", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText(
+    "You were signed out on another device. Sign in again.",
+  );
+  await expect(page.getByText("Can't reach dolly")).toHaveCount(0);
+  await expect(page.locator(".auth-banner")).toHaveCount(1);
+  await frames(page, "gate-first-revoked", ".gate-card");
+
+  // Nothing re-reads and nothing reloads: one answer, one notice, and the same document.
+  await page.evaluate(() => {
+    document.body.dataset.firstCallMarker = "kept";
+  });
+  await sleep(1_000);
+  expect(state.authCalls).toBe(1);
+  expect(await page.evaluate(() => document.body.dataset.firstCallMarker)).toBe("kept");
+});
+
+test("a signed-out answer with no code is the plain gate, as today", async ({ page }) => {
+  // An older server (no sid, no build) answering a sign-out it cannot name the reason for.
+  state.signedIn = false;
+  state.sid = false;
+  state.build = null;
+
+  await page.goto("/", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
+  await expect(page.locator(".auth-banner")).toHaveCount(0);
+  await expect(page.getByText("You were signed out on another device. Sign in again.")).toHaveCount(
+    0,
+  );
+  await expect(page.getByText("Can't reach dolly")).toHaveCount(0);
+  expect(state.authCalls).toBe(1);
 });
 
 test("a deploy raises the reload prompt once, and never reloads the page itself", async ({

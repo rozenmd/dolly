@@ -12,18 +12,24 @@
  */
 import * as Schema from "effect/Schema";
 import { test } from "vite-plus/test";
-import { BUILD } from "../../src/build";
 import { AUTH_DEVICES_PATH } from "../../src/auth-contract";
 import { CdpConnection } from "./browser/cdp";
 import { expect } from "./browser/expect";
 import { Page } from "./browser/page";
 import { startTestWorker } from "./browser/setup";
 
+/** A build id: the short commit the Worker was built from (src/build.ts). */
+const BUILD_ID = /^[0-9a-z]{4,40}$/;
+
 /** `/api/auth`'s answer, as src/index.ts sends it: a build, and a sid that is null when signed out. */
 const AuthAnswer = Schema.Struct({
-  build: Schema.optional(Schema.String),
+  /** `null` when the build cannot name itself (src/build.ts); absent on an older server. */
+  build: Schema.optional(Schema.NullOr(Schema.String)),
   sid: Schema.optional(Schema.NullOr(Schema.String)),
   user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
+  /** The revoked-sign-in answer's pair; a plain answer carries neither. */
+  error: Schema.optional(Schema.String),
+  code: Schema.optional(Schema.String),
 });
 
 /** `GET /api/auth/devices`, as src/auth-contract.ts names it. */
@@ -77,11 +83,17 @@ test("the browser's sign-in reads the real Worker's answers", { timeout: 180_000
     const auth = await call("/api/auth");
 
     expect(auth.status).toBe(200);
-    expect(auth.build).toBe(BUILD);
 
     const signedIn = decodeAuth(auth.body);
 
-    expect(signedIn.build).toBe(BUILD);
+    // The header every answer carries and the id in the answer agree. A build that cannot name
+    // itself sends neither (src/build.ts), which is the only case with no id to check.
+    if (auth.build === null) expect(signedIn.build).toBeNull();
+    else {
+      expect(auth.build).toMatch(BUILD_ID);
+      expect(signedIn.build).toBe(auth.build);
+    }
+
     expect(signedIn.sid).toBe("dev-seed");
     expect(signedIn.user).toEqual({ login: "octocat" });
 
@@ -160,7 +172,12 @@ test(
 
       expect(answer.user).toBeNull();
       expect(answer.sid).toBeNull();
-      expect(answer.build).toBe(BUILD);
+
+      // A server that cannot name its build answers null rather than a stamp (src/build.ts).
+      if (answer.build !== null) expect(answer.build).toMatch(BUILD_ID);
+
+      // A plain sign-out: no reason, so the gate stays plain.
+      expect(answer.code).toBeUndefined();
 
       // The devices route refuses a request with no sign-in, and without the revoked code: today's
       // refusal, not a sign-out elsewhere.

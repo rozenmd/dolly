@@ -173,6 +173,7 @@ describe("the signed-in browsers block", () => {
       devices: null,
       pending: null,
       failed: null,
+      confirming: false,
       now: noon,
     });
 
@@ -188,6 +189,7 @@ describe("the signed-in browsers block", () => {
       ],
       pending: null,
       failed: null,
+      confirming: false,
       now: noon,
     });
 
@@ -210,7 +212,14 @@ describe("the signed-in browsers block", () => {
   });
 
   it("is unsupported on an older server: no sid, or a 404 from the route", () => {
-    const base = { loading: false, devices: null, pending: null, failed: null, now: noon };
+    const base = {
+      loading: false,
+      devices: null,
+      pending: null,
+      failed: null,
+      confirming: false,
+      now: noon,
+    };
 
     expect(devicesView({ ...base, hasSid: false, failure: null }).kind).toBe("unsupported");
     expect(devicesView({ ...base, hasSid: true, failure: 404 }).kind).toBe("unsupported");
@@ -223,6 +232,7 @@ describe("the signed-in browsers block", () => {
       devices: null,
       pending: null,
       failed: null,
+      confirming: false,
       now: noon,
     };
 
@@ -237,6 +247,7 @@ describe("the signed-in browsers block", () => {
       loading: false,
       failure: null,
       devices: [device({ id: "one" }), device({ id: "two" })],
+      confirming: false,
       now: noon,
     };
 
@@ -251,6 +262,38 @@ describe("the signed-in browsers block", () => {
       "idle",
       "failed",
     ]);
+  });
+
+  it("keeps a failed sign-out everywhere on screen, open and retryable", () => {
+    const base = {
+      hasSid: true,
+      loading: false,
+      failure: null,
+      devices: [device({ id: "one" })],
+      pending: null,
+      now: noon,
+    };
+
+    const idle = devicesView({ ...base, failed: null, confirming: false });
+
+    expect(idle.kind === "ready" && idle.confirming).toBe(false);
+    expect(idle.kind === "ready" && idle.everywhereFailed).toBe(false);
+
+    // The click opens the confirmation; a refusal must not close the row its message lives in.
+    const opened = devicesView({ ...base, failed: null, confirming: true });
+
+    expect(opened.kind === "ready" && opened.confirming).toBe(true);
+
+    const refused = devicesView({ ...base, failed: "everywhere", confirming: false });
+
+    expect(refused.kind === "ready" && refused.confirming).toBe(true);
+    expect(refused.kind === "ready" && refused.everywhereFailed).toBe(true);
+
+    // A row's own failure is a row message, not the confirmation's.
+    const row = devicesView({ ...base, failed: "one", confirming: false });
+
+    expect(row.kind === "ready" && row.everywhereFailed).toBe(false);
+    expect(row.kind === "ready" && row.confirming).toBe(false);
   });
 });
 

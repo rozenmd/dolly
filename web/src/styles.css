@@ -5367,7 +5367,9 @@ label.connection-row {
 }
 .device-current {
   padding: 1px 8px;
-  border: 1px solid var(--line);
+  /* `--line` is 1.2:1 against the row, which reads as no edge at all; `--faint` is an existing
+     token and gives the pill an outline a reader can see. */
+  border: 1px solid var(--faint);
   border-radius: 999px;
   background: #232323;
   color: var(--muted);
@@ -5413,9 +5415,11 @@ label.connection-row {
   justify-self: start;
 }
 @media (max-width: 760px) {
-  /* Rows stack and every control in this block is a full-width, 44-tall target. */
+  /* Rows stack and every control in this block is a full-width, 44-tall target: the row's text on
+     top, its button under it — the error row's message was squeezed beside Retry without this. */
   .device-row,
-  .device-confirm {
+  .device-confirm,
+  .device-error {
     flex-direction: column;
     align-items: stretch;
   }

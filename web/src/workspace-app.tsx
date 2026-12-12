@@ -48,6 +48,7 @@ import {
   SESSION_UNAVAILABLE,
   sessionsPage,
   RequestError,
+  authRevoked,
   sessionRevoked,
   SavedSession,
   SessionRenameResult,
@@ -348,7 +349,14 @@ export function WorkspaceApp() {
     setAuthError("");
 
     try {
-      setAuth(await authState());
+      const state = await authState();
+
+      setAuth(state);
+
+      // This page's first call can be the one a sign-out elsewhere meets: the answer carries the
+      // contract's code, so the gate it leads to says why rather than looking like a fresh sign-out.
+      // Nothing retries here, and nothing reloads: the notice waits for the reader's click.
+      if (authRevoked(state)) setSignedOut(true);
     } catch (cause) {
       // A page loaded with a sign-in that was revoked elsewhere: the gate says so instead of
       // reading as an outage, and the notice is the same one a live revocation shows.

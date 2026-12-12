@@ -287,14 +287,23 @@ function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOu
       // This browser's sign-in went with the others, so the app's next screen is the gate.
       onSignedOut();
     } catch {
-      setConfirming(false);
+      // The confirmation stays open: its message is there, and so is the action to retry.
       setFailed("everywhere");
     } finally {
       setPending(null);
     }
   }
 
-  const view = devicesView({ hasSid, loading, failure, devices, pending, failed, now });
+  const view = devicesView({
+    hasSid,
+    loading,
+    failure,
+    devices,
+    pending,
+    failed,
+    confirming,
+    now,
+  });
 
   return (
     <section className="signed-in-browsers" aria-labelledby="signed-in-browsers-heading">
@@ -360,11 +369,11 @@ function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOu
               ))}
             </ul>
           )}
-          {confirming ? (
+          {view.confirming ? (
             <div className="connection-row device-confirm">
               <span className="connection-label">
                 Sign out of every browser, including this one?
-                {failed === "everywhere" && (
+                {view.everywhereFailed && (
                   <span role="alert" className="error-text">
                     Could not sign out every browser.
                   </span>

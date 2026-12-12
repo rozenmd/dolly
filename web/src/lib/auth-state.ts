@@ -182,7 +182,14 @@ export type DevicesView =
   | { readonly kind: "unsupported" }
   | { readonly kind: "loading" }
   | { readonly kind: "error" }
-  | { readonly kind: "ready"; readonly rows: readonly DeviceRow[] };
+  | {
+      readonly kind: "ready";
+      readonly rows: readonly DeviceRow[];
+      /** Whether the "sign out everywhere" confirmation row is showing. */
+      readonly confirming: boolean;
+      /** Whether the last sign-out-everywhere failed, so its message and retry are on screen. */
+      readonly everywhereFailed: boolean;
+    };
 
 /** One browser's row: its texts, whether it is the one asking, and where its sign-out stands. */
 export type DeviceRow = {
@@ -205,6 +212,7 @@ export function devicesView({
   devices,
   pending,
   failed,
+  confirming,
   now,
 }: {
   readonly hasSid: boolean;
@@ -213,6 +221,7 @@ export function devicesView({
   readonly devices: readonly AuthDevice[] | null;
   readonly pending: string | null;
   readonly failed: string | null;
+  readonly confirming: boolean;
   readonly now: number;
 }): DevicesView {
   if (!hasSid || failure === 404) return { kind: "unsupported" };
@@ -226,6 +235,10 @@ export function devicesView({
 
   return {
     kind: "ready",
+    // A sign-out everywhere that failed keeps its confirmation row open: that is where its message
+    // is, and the action is retried from there. Losing it would fail silently.
+    confirming: confirming || failed === "everywhere",
+    everywhereFailed: failed === "everywhere",
     rows: devices.map((device) => ({
       id: device.id,
       label: deviceLabel(device.label),
