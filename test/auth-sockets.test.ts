@@ -923,6 +923,7 @@ it("refuses a socket for a sign-in whose renewal record is gone, though its cook
   );
 
   const feed = sessionsFeed();
+
   const refused = await SELF.fetch(`${worker}${feed.path}`, {
     headers: { Cookie: stale.cookie, Upgrade: "websocket", Origin: worker },
   });
@@ -930,4 +931,57 @@ it("refuses a socket for a sign-in whose renewal record is gone, though its cook
   expect(refused.status).toBe(401);
   expect(await refused.json()).toEqual(SIGNED_OUT_ELSEWHERE);
   expect(await feed.sockets(stale.sid)).toBe(0);
+});
+
+it("keeps the test seam inert without the test binding", async () => {
+  const feed = sessionsFeed();
+  const live = await open(feed.path, mine.cookie);
+
+  try {
+    // The same replaced call a skew test installs, which would refuse every sign-in.
+    socketHostForTests(async () => ({ state: "refused" }));
+
+    const owner = env.AGENT.getByName("owner");
+    const previous = await runInDurableObject(owner, (agent) => {
+      const held = agent["env"].DOLLY_TEST;
+
+      agent["env"].DOLLY_TEST = "0";
+
+      return held;
+    });
+
+    try {
+      await feed.expire(mine.sid);
+      await feed.frame(mine.cookie);
+
+      // The guard asked the real `auth` object, not the replaced call: the frame arrived and the
+      // socket is still open.
+      await frames(live);
+      expect(live.closed()).toBeUndefined();
+
+      // The upgrade path reads the same gate, from the Worker's own binding.
+      const previousWorker = env.DOLLY_TEST;
+
+      env.DOLLY_TEST = "0";
+
+      try {
+        const upgraded = await SELF.fetch(`${worker}${feed.path}`, {
+          headers: { Cookie: mine.cookie, Upgrade: "websocket", Origin: worker },
+        });
+
+        expect(upgraded.status).toBe(101);
+        upgraded.webSocket?.accept();
+        upgraded.webSocket?.close();
+      } finally {
+        env.DOLLY_TEST = previousWorker;
+      }
+    } finally {
+      await runInDurableObject(owner, (agent) => {
+        agent["env"].DOLLY_TEST = previous;
+      });
+    }
+  } finally {
+    socketHostForTests();
+    live.socket.close();
+  }
 });
