@@ -113,6 +113,8 @@ import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
   AutomationDoc,
+  MAX_AUTOMATIONS,
+  OBJECT_RUN_LIVENESS_GRACE_MS,
   AutomationIndex,
   AutomationPatch,
   AutomationRunDoc,
@@ -2123,6 +2125,8 @@ export const RUN_CREATION_UNANSWERED_MS = 4 * RUN_CREATION_WINDOW_MS;
 
 const WEB_CREATION_REPAIR_CLAIMS = 8;
 
+const AUTOMATION_RPC_TIMEOUT = new Error("The automation operation did not answer");
+
 type WebRepairPass = { unfinished: number; more: boolean };
 
 const STREAM_TAG = "stream";
@@ -3934,11 +3938,6 @@ export class Agent extends DurableObject<Env> {
     secrets: readonly string[],
   ): Promise<boolean> {
     if (parsed === undefined) return true;
-
-    const state = await this.automationState(automationId);
-
-    if (!state?.runs.some((run) => run.publicId === publicId && run.status === "running"))
-      return true;
 
     const text = (value: string | undefined) =>
       value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
@@ -9407,14 +9406,21 @@ export class Agent extends DurableObject<Env> {
   private async runSessionBegun(
     publicId: PublicSessionId,
     requestId: string,
-  ): Promise<{ begun: boolean } | { unknown: "unsupported" | "unreachable" }> {
+  ): Promise<{ begun: boolean } | { unknown: "unsupported" | "unreachable" | "timeout" }> {
     try {
       return {
-        begun: await this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId),
+        begun: await this.waitForAutomationRpc(() =>
+          this.env.AGENT.getByName(sessionObjectName(publicId)).sessionBegun(requestId),
+        ),
       };
     } catch (error) {
       return {
-        unknown: error instanceof Error && this.isMissingRpc(error) ? "unsupported" : "unreachable",
+        unknown:
+          error === AUTOMATION_RPC_TIMEOUT
+            ? "timeout"
+            : error instanceof Error && this.isMissingRpc(error)
+              ? "unsupported"
+              : "unreachable",
       };
     }
   }
@@ -9430,21 +9436,25 @@ export class Agent extends DurableObject<Env> {
   private async runCreationAnswer(
     publicId: PublicSessionId,
     requestId: string,
-  ): Promise<{ begun: true } | { none: true } | { unknown: "unsupported" | "unreachable" }> {
+  ): Promise<
+    { begun: true } | { none: true } | { unknown: "unsupported" | "unreachable" | "timeout" }
+  > {
     try {
-      const answer = await this.env.AGENT.getByName(sessionObjectName(publicId)).finishStoredBegin(
-        requestId,
+      const answer = await this.waitForAutomationRpc(() =>
+        this.env.AGENT.getByName(sessionObjectName(publicId)).finishStoredBegin(requestId),
       );
 
       return answer.begun ? { begun: true } : { none: true };
     } catch (error) {
+      if (error === AUTOMATION_RPC_TIMEOUT) return { unknown: "timeout" };
+
       if (!(error instanceof Error && this.isMissingRpc(error))) return { unknown: "unreachable" };
 
       const old = await this.runSessionBegun(publicId, requestId);
 
       if ("unknown" in old) return old;
 
-      return old.begun ? { begun: true } : { none: true };
+      return old.begun ? { begun: true } : { unknown: "unsupported" };
     }
   }
 
@@ -9606,11 +9616,13 @@ export class Agent extends DurableObject<Env> {
         : Infinity;
 
     if (this.role === "owner") {
-      const open = yield* attempt("web.creation.probe", () =>
-        this.ctx.storage.list({ prefix: CREATION_MARKER_PREFIX, limit: 1 }),
-      );
+      const needsRepair = yield* attempt("web.creation.probe", async () => {
+        const open = await this.ctx.storage.list({ prefix: CREATION_MARKER_PREFIX, limit: 1 });
 
-      if (open.size > 0) this.webRepairAt = Date.now();
+        return open.size > 0 || (await this.automationObjectRuns().enabled());
+      });
+
+      if (needsRepair) this.webRepairAt = Date.now();
     }
 
     if (this.role === "session" && this.adopted?.shard !== undefined)
@@ -12013,7 +12025,7 @@ export class Agent extends DurableObject<Env> {
               );
 
               const runs = yield* Effect.promise(() =>
-                this.rows.scope("alarm:automation_runs", () => this.repairAutomationRuns()),
+                this.rows.scope("alarm:automation_runs", () => this.repairAutomationAlarm()),
               );
 
               const webOpen = pass.unfinished > 0 || pass.more;
@@ -15878,14 +15890,37 @@ export class Agent extends DurableObject<Env> {
       );
   }
 
+  private async waitForAutomationRpc<T>(call: () => Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      return await Promise.race([
+        call(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(AUTOMATION_RPC_TIMEOUT), RUN_CREATION_STALL_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private queueAutomationRunRepair() {
+    this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
+  }
+
   private automationObjectRuns(): AutomationObjectRuns {
     return {
       enabled: async () =>
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
+      prearmScheduled: async () => {
+        this.queueAutomationRunRepair();
+        await Effect.runPromise(this.arm({ active: true }));
+      },
       start: (request) => this.startAutomationRun(request),
       marker: (automationId, runKey) =>
         this.runMarker(automationId, runKey).then((marker) =>
-          marker === undefined || marker === "unreadable" ? undefined : marker.publicId,
+          marker === undefined || marker === "unreadable" ? marker : marker.publicId,
         ),
       abandon: (automationId, runKey) => this.releaseRun(automationId, runKey),
       live: (publicId) => this.objectRunLive(publicId),
@@ -15907,7 +15942,14 @@ export class Agent extends DurableObject<Env> {
     }
 
     const publicId = marker.publicId;
-    const state = await this.automationState(automationId);
+
+    const read = await this.waitForAutomationRpc(() =>
+      this.automationStateForRepair(automationId),
+    ).catch(() => undefined);
+
+    if (read === undefined || read.fault) return "open";
+
+    const state = read.state;
     const row = state?.runs.find((entry) => entry.key === runKey);
     const requestId = `automation:${automationId}:${runKey}`;
 
@@ -15960,7 +16002,7 @@ export class Agent extends DurableObject<Env> {
     if ("unknown" in answer) return "unknown";
 
     if ("begun" in answer) {
-      await this.publishRemote(publicId);
+      await this.waitForAutomationRpc(() => this.publishRemote(publicId));
       await this.abandonRunMarker(automationId, runKey);
 
       return "kept";
@@ -16172,7 +16214,9 @@ export class Agent extends DurableObject<Env> {
 
   private async objectRunLive(publicId: string) {
     try {
-      const status = await this.remoteStatus(publicId, 1, { stateOnly: true });
+      const status = await this.waitForAutomationRpc(() =>
+        this.remoteStatus(publicId, 1, { stateOnly: true }),
+      );
 
       return status.state === "running";
     } catch {
@@ -16205,7 +16249,11 @@ export class Agent extends DurableObject<Env> {
     if (automationId.length === 0 || automationId.length > 64 || runKey.length > 400)
       return { error: "This is not a run an automation makes" };
 
-    const state = await this.automationState(automationId);
+    const { state, fault } = await this.waitForAutomationRpc(() =>
+      this.automationStateForRepair(automationId),
+    );
+
+    if (fault) return { pending: true };
 
     if (state === undefined) return { error: "Automation not found" };
 
@@ -16241,7 +16289,8 @@ export class Agent extends DurableObject<Env> {
           : { error: "This run is still being taken over" };
     }
 
-    if (run.publicId === undefined && request.repair !== true) await this.armWebCreationRepair();
+    if (run.publicId === undefined && run.trigger !== "schedule" && request.repair !== true)
+      await this.armWebCreationRepair();
 
     let minted = false;
 
@@ -16294,6 +16343,7 @@ export class Agent extends DurableObject<Env> {
       automation: state.automation,
       trigger: run.trigger,
       at: origin,
+      rowAt: run.at,
       startedAt,
       ...(run.publicId !== undefined && { recorded: true as const }),
     });
@@ -16305,6 +16355,7 @@ export class Agent extends DurableObject<Env> {
     runKey: string;
     trigger: Trigger;
     at: number;
+    rowAt: number;
 
     startedAt: number;
     automation: Automation;
@@ -16326,10 +16377,14 @@ export class Agent extends DurableObject<Env> {
     if (plan.repair !== true && trigger === "webhook" && plan.recorded === true) {
       const answer = await this.runCreationAnswer(publicId, requestId);
 
-      if ("unknown" in answer) return { pending: true };
+      if ("unknown" in answer) {
+        if (answer.unknown === "timeout") this.queueAutomationRunRepair();
+
+        return { pending: true };
+      }
 
       if ("begun" in answer) {
-        await this.publishRemote(publicId);
+        await this.waitForAutomationRpc(() => this.publishRemote(publicId));
         await this.abandonRunMarker(automationId, runKey);
 
         return { publicId };
@@ -16366,79 +16421,88 @@ export class Agent extends DurableObject<Env> {
       let hosted: { conversationId: ConversationId } | undefined;
 
       try {
-        hosted = await this.harness.commit(async (tx) => {
-          const index = await tx.doc(AutomationIndex);
+        const commitHosted = () =>
+          this.harness.commit(async (tx) => {
+            const index = await tx.doc(AutomationIndex);
 
-          if (!Object.hasOwn(index.automations, automationId)) return undefined;
-          const state = (await tx.doc(AutomationDoc, automationId, null)).state;
-          const row = state?.runs.find((entry) => entry.key === runKey);
+            if (!Object.hasOwn(index.automations, automationId)) return undefined;
+            const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+            const row = state?.runs.find((entry) => entry.key === runKey);
 
-          if (
-            !state ||
-            !row ||
-            row.status !== "running" ||
-            row.publicId !== undefined ||
-            row.conversationId !== undefined ||
-            row.taskId !== undefined
-          )
-            return undefined;
+            if (
+              !state ||
+              !row ||
+              row.status !== "running" ||
+              row.at !== plan.rowAt ||
+              row.publicId !== undefined ||
+              row.conversationId !== undefined ||
+              row.taskId !== undefined
+            )
+              return undefined;
 
-          const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
-          await configure(tx, conversation.id, agent);
+            const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+            await configure(tx, conversation.id, agent);
 
-          if (automation.readOnly)
-            (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+            if (automation.readOnly)
+              (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
 
-          if (automation.workspace)
-            (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
-              automation.workspace,
-              String(conversation.id),
-              { readOnly: automation.readOnly },
+            if (automation.workspace)
+              (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+                automation.workspace,
+                String(conversation.id),
+                { readOnly: automation.readOnly },
+              );
+
+            (await tx.doc(AutomationRunDoc, conversation.id)).run = {
+              automationId,
+              name: automation.name,
+              trigger,
+              mcpServers: [...automation.mcpServers],
+            };
+
+            const taskId = await tx.createTask(
+              AutomationRunTask,
+              {
+                automationId,
+                key: runKey,
+                content: runPrompt(automation, trigger, row.at, plan.payload),
+              },
+              {
+                conversationId: conversation.id,
+                ownership: { kind: "conversation" },
+                background: true,
+              },
             );
 
-          (await tx.doc(AutomationRunDoc, conversation.id)).run = {
-            automationId,
-            name: automation.name,
-            trigger,
-            mcpServers: [...automation.mcpServers],
-          };
+            row.conversationId = conversation.id;
+            row.taskId = taskId;
 
-          const taskId = await tx.createTask(
-            AutomationRunTask,
-            {
-              automationId,
-              key: runKey,
-              content: runPrompt(automation, trigger, row.at, plan.payload),
-            },
-            {
-              conversationId: conversation.id,
-              ownership: { kind: "conversation" },
-              background: true,
-            },
-          );
+            const request = Object.hasOwn(state.requests, runKey)
+              ? state.requests[runKey]
+              : undefined;
 
-          row.conversationId = conversation.id;
-          row.taskId = taskId;
+            if (request !== undefined) {
+              delete request.publicId;
+              request.conversationId = conversation.id;
+            } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
 
-          const request = Object.hasOwn(state.requests, runKey)
-            ? state.requests[runKey]
-            : undefined;
+            return { conversationId: conversation.id };
+          }, BACKGROUND_CONTEXT);
 
-          if (request !== undefined) {
-            delete request.publicId;
-            request.conversationId = conversation.id;
-          } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
-
-          return { conversationId: conversation.id };
-        }, BACKGROUND_CONTEXT);
-      } catch {
+        hosted = await this.waitForAutomationRpc(commitHosted);
+      } catch (error) {
+        if (error === AUTOMATION_RPC_TIMEOUT) return undefined;
         hosted = undefined;
       }
 
       if (hosted === undefined) {
-        const after = (await this.automationState(automationId))?.runs.find(
-          (entry) => entry.key === runKey,
+        const { state, fault } = await this.waitForAutomationRpc(() =>
+          this.automationStateForRepair(automationId),
         );
+
+        if (fault) return undefined;
+
+        const after = state?.runs.find((entry) => entry.key === runKey);
 
         if (after?.conversationId !== undefined) {
           await this.abandonRunMarker(automationId, runKey);
@@ -16456,7 +16520,7 @@ export class Agent extends DurableObject<Env> {
             const answer = await this.runCreationAnswer(afterId, requestId);
 
             if ("begun" in answer) {
-              await this.publishRemote(afterId);
+              await this.waitForAutomationRpc(() => this.publishRemote(afterId));
               await this.abandonRunMarker(automationId, runKey);
 
               return { publicId: after.publicId };
@@ -16629,12 +16693,20 @@ export class Agent extends DurableObject<Env> {
     let recorded: boolean;
 
     try {
-      recorded = await this.harness.commit(
-        (tx) => recordRunSession(tx, automationId, runKey, publicId),
-        BACKGROUND_CONTEXT,
+      recorded = await this.waitForAutomationRpc(() =>
+        this.harness.commit(
+          (tx) => recordRunSession(tx, automationId, runKey, publicId, plan.rowAt),
+          BACKGROUND_CONTEXT,
+        ),
       );
     } catch (error) {
-      const after = await this.automationState(automationId);
+      if (error === AUTOMATION_RPC_TIMEOUT) {
+        if (plan.repair !== true) this.queueAutomationRunRepair();
+
+        return { pending: true };
+      }
+
+      const after = await this.waitForAutomationRpc(() => this.automationState(automationId));
       const row = after?.runs.find((entry) => entry.key === runKey);
 
       if (row?.publicId !== publicId) {
@@ -16654,9 +16726,9 @@ export class Agent extends DurableObject<Env> {
     }
 
     if (!recorded) {
-      const row = (await this.automationState(automationId))?.runs.find(
-        (entry) => entry.key === runKey,
-      );
+      const row = (
+        await this.waitForAutomationRpc(() => this.automationState(automationId))
+      )?.runs.find((entry) => entry.key === runKey);
 
       if (row?.conversationId !== undefined) {
         await this.abandonRunMarker(automationId, runKey);
@@ -16666,7 +16738,7 @@ export class Agent extends DurableObject<Env> {
         return { conversationId: row.conversationId };
       }
 
-      if (!stored) await this.abandonRunMarker(automationId, runKey);
+      if (!stored && row?.status !== "running") await this.abandonRunMarker(automationId, runKey);
 
       return { error: "The automation no longer records this run" };
     }
@@ -16686,7 +16758,7 @@ export class Agent extends DurableObject<Env> {
           recorded: true,
         };
 
-      await this.publishRemote(publicId);
+      await this.waitForAutomationRpc(() => this.publishRemote(publicId));
       await this.abandonRunMarker(automationId, runKey);
 
       return { publicId };
@@ -16694,10 +16766,12 @@ export class Agent extends DurableObject<Env> {
 
     if (stored) {
       try {
-        const begun = await stub.begin({ kind: "automation", spawnKey, requestId, stored: true });
+        const begun = await this.waitForAutomationRpc(
+          async () => await stub.begin({ kind: "automation", spawnKey, requestId, stored: true }),
+        );
 
         if (!("error" in begun)) {
-          await this.publishRemote(publicId);
+          await this.waitForAutomationRpc(() => this.publishRemote(publicId));
           await this.abandonRunMarker(automationId, runKey);
 
           return { publicId };
@@ -16730,14 +16804,27 @@ export class Agent extends DurableObject<Env> {
     )
       return { pending: true };
 
-    const begun = await stub.begin({
-      kind: "automation",
-      spawnKey,
-      requestId,
-      prompt,
-      ...(deadlineAt !== undefined && { deadline: deadlineAt }),
-      config,
+    const begun = await this.waitForAutomationRpc(
+      async () =>
+        await stub.begin({
+          kind: "automation",
+          spawnKey,
+          requestId,
+          prompt,
+          ...(deadlineAt !== undefined && { deadline: deadlineAt }),
+          config,
+        }),
+    ).catch((error) => {
+      if (error === AUTOMATION_RPC_TIMEOUT) return undefined;
+
+      throw error;
     });
+
+    if (begun === undefined) {
+      if (plan.repair !== true) this.queueAutomationRunRepair();
+
+      return { pending: true };
+    }
 
     if ("error" in begun) {
       if (plan.repair !== true) await this.armWebCreationRepair();
@@ -16748,16 +16835,160 @@ export class Agent extends DurableObject<Env> {
       };
     }
 
-    await this.publishRemote(publicId);
+    await this.waitForAutomationRpc(() => this.publishRemote(publicId));
 
     await this.abandonRunMarker(automationId, runKey);
 
     return { publicId };
   }
 
-  private async repairAutomationRuns(): Promise<WebRepairPass> {
+  async automationBeginState(requestId: string): Promise<"stored" | "begun" | "none"> {
+    this.sessionOnly();
+
+    const request = canonicalSessionId(requestId.trim());
+
+    if (request.length === 0 || request.length > 500) return "none";
+
+    if ((await this.ctx.storage.get<StoredBegin>(storedBeginKey(request))) !== undefined)
+      return "stored";
+
+    return (await this.sessionBegun(request)) ? "begun" : "none";
+  }
+
+  async automationRepairOutcome(publicId: string): Promise<{
+    gone?: true;
+    end?: NonNullable<SessionFacts["runEnd"]>;
+  }> {
+    this.sessionOnly();
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { gone: true as const };
+
+    if (adopted.kind !== "automation" || adopted.publicId !== publicId || !adopted.begun) return {};
+
+    if (!this.runEndRecorded) await this.restoreRunEnd();
+
+    return this.runEnd === undefined ? {} : { end: this.runEnd };
+  }
+
+  private indexedRunRepairAfter?: string;
+
+  private async repairIndexedAutomationRuns(limit: number): Promise<WebRepairPass> {
+    if (!(await this.automationObjectRuns().enabled())) return { unfinished: 0, more: false };
+
+    const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+    const ids = Object.keys(index?.automations ?? {})
+      .sort()
+      .slice(0, MAX_AUTOMATIONS + 1);
+
+    let unfinished = 0;
+    let checked = 0;
+    let last: string | undefined;
+
+    for (const automationId of ids) {
+      const state = (await this.harness.snapshot(AutomationDoc, automationId, BACKGROUND_CONTEXT))
+        ?.state;
+
+      const runs = (state?.runs ?? [])
+        .filter(
+          (run) =>
+            run.status === "running" &&
+            run.taskId === undefined &&
+            run.conversationId === undefined &&
+            run.trigger !== "pull_request" &&
+            (run.publicId !== undefined || run.trigger === "schedule"),
+        )
+        .sort((a, b) => (a.key < b.key ? -1 : a.key === b.key ? 0 : 1));
+
+      for (const row of runs) {
+        const cursor = `${automationId}:${row.key}`;
+
+        if (this.indexedRunRepairAfter !== undefined && cursor <= this.indexedRunRepairAfter)
+          continue;
+
+        if (checked >= limit) {
+          this.indexedRunRepairAfter = last;
+
+          return { unfinished, more: true };
+        }
+
+        checked++;
+        last = cursor;
+
+        if ((await this.runMarker(automationId, row.key)) !== undefined) continue;
+
+        try {
+          if (row.publicId === undefined) {
+            const result = await this.startAutomationRun({
+              automationId,
+              runKey: row.key,
+              repair: true,
+            });
+
+            if ("error" in result || "pending" in result || "publicId" in result) unfinished++;
+            continue;
+          }
+
+          if (Date.now() - row.at < OBJECT_RUN_LIVENESS_GRACE_MS) {
+            unfinished++;
+            continue;
+          }
+
+          const publicId = row.publicId;
+          const stub = await this.homeStub(publicId);
+
+          const outcome =
+            stub === undefined
+              ? { gone: true as const }
+              : await this.waitForAutomationRpc(() => stub.automationRepairOutcome(publicId));
+
+          const end =
+            outcome.gone === true
+              ? { status: "failed" as const, error: "The run ended without reporting back" }
+              : outcome.end;
+
+          if (
+            end === undefined ||
+            !(await this.settleRunFromPush(automationId, publicId, end, await this.titleSecrets()))
+          )
+            unfinished++;
+        } catch {
+          unfinished++;
+        }
+      }
+    }
+
+    this.indexedRunRepairAfter = undefined;
+
+    return { unfinished, more: false };
+  }
+
+  private async repairAutomationAlarm(): Promise<WebRepairPass> {
+    let available = 0;
+
+    const marked = await this.repairAutomationRuns((checked) => {
+      available = WEB_CREATION_REPAIR_CLAIMS - checked;
+    });
+
+    if (available === 0) return marked;
+
+    const indexed = await this.repairIndexedAutomationRuns(available).catch(() => {
+      this.indexedRunRepairAfter = undefined;
+
+      return { unfinished: 1, more: false };
+    });
+
+    return {
+      unfinished: indexed.unfinished + marked.unfinished,
+      more: indexed.more || marked.more,
+    };
+  }
+
+  private async repairAutomationRuns(onPage?: (checked: number) => void): Promise<WebRepairPass> {
     try {
-      return await this.repairAutomationRunPage();
+      return await this.repairAutomationRunPage(onPage);
     } catch (error) {
       console.warn("automation_run_repair_failed", {
         event: "automation_run_repair_failed",
@@ -16787,7 +17018,9 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  private async repairAutomationRunPage(): Promise<WebRepairPass> {
+  private async repairAutomationRunPage(
+    onPage?: (checked: number) => void,
+  ): Promise<WebRepairPass> {
     if (this.runRepairAfter === undefined) {
       this.runCycleOpen = 0;
       this.unreadableWebClaims.delete("run-backoff-non-stuck");
@@ -16807,6 +17040,8 @@ export class Agent extends DurableObject<Env> {
       limit: WEB_CREATION_REPAIR_CLAIMS,
       ...(this.runRepairAfter !== undefined && { startAfter: this.runRepairAfter }),
     });
+
+    onPage?.(open.size);
 
     const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
     const openKeys: string[] = [];
@@ -16923,6 +17158,8 @@ export class Agent extends DurableObject<Env> {
           }
         }
 
+        stuckBare ||= row !== undefined && Date.now() - row.at >= RUN_CREATION_UNANSWERED_MS;
+
         const answered = await this.startAutomationRun({
           automationId: run.automationId,
           runKey: run.runKey,
@@ -17009,8 +17246,10 @@ export class Agent extends DurableObject<Env> {
     run: { automationId: string; runKey: string },
     publicId: string,
     answered: PublicSessionId,
-    reason: "unsupported" | "unreachable",
+    reason: "unsupported" | "unreachable" | "timeout",
   ): Promise<"open" | "left"> {
+    if (reason === "timeout") return "open";
+
     const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
     const age = origin === undefined ? undefined : Date.now() - origin.at;
 
@@ -17110,7 +17349,7 @@ export class Agent extends DurableObject<Env> {
         return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
 
       if ("begun" in answer) {
-        await this.publishRemote(answered);
+        await this.waitForAutomationRpc(() => this.publishRemote(answered));
         await this.abandonRunMarker(run.automationId, run.runKey);
 
         return "settled";
@@ -17125,7 +17364,7 @@ export class Agent extends DurableObject<Env> {
       const begun = await this.runSessionBegun(answered, requestId);
 
       if (!("unknown" in begun) && begun.begun) {
-        await this.publishRemote(answered);
+        await this.waitForAutomationRpc(() => this.publishRemote(answered));
         await this.abandonRunMarker(run.automationId, run.runKey);
 
         return "settled";
@@ -17146,21 +17385,57 @@ export class Agent extends DurableObject<Env> {
       if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
     }
 
-    if (row.publicId !== publicId) return "open";
+    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
 
-    const answer = await this.runCreationAnswer(answered, requestId);
+    if (
+      row.publicId !== publicId &&
+      (origin === undefined ||
+        Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS)
+    )
+      return "open";
 
-    if ("unknown" in answer)
-      return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
+    if (row.publicId !== publicId) {
+      const probe = await this.waitForAutomationRpc(() =>
+        this.env.AGENT.getByName(sessionObjectName(answered)).automationBeginState(requestId),
+      );
 
-    if ("begun" in answer) {
-      await this.publishRemote(answered);
-      await this.abandonRunMarker(run.automationId, run.runKey);
+      if (probe === "stored") return "open";
 
-      return "settled";
+      if (probe === "begun") {
+        const recorded = await this.waitForAutomationRpc(() =>
+          this.harness.commit(
+            (tx) => recordRunSession(tx, run.automationId, run.runKey, publicId, row.at),
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        if (!recorded) return "open";
+        await this.waitForAutomationRpc(() => this.publishRemote(answered));
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
+
+      if (row.publicId !== undefined) {
+        await this.dropUnbegunRunMarker(run.automationId, run.runKey, publicId);
+
+        return "settled";
+      }
+    } else {
+      const answer = await this.runCreationAnswer(answered, requestId);
+
+      if ("unknown" in answer)
+        return await this.leaveAutomationRun(run, publicId, answered, answer.unknown);
+
+      if ("begun" in answer) {
+        await this.waitForAutomationRpc(() => this.publishRemote(answered));
+        await this.abandonRunMarker(run.automationId, run.runKey);
+
+        return "settled";
+      }
     }
 
-    const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
+    if (row.publicId !== undefined && row.trigger !== "webhook") return "open";
 
     if (
       origin === undefined ||
@@ -17171,16 +17446,62 @@ export class Agent extends DurableObject<Env> {
     const published = (await this.ctx.storage.get(remoteFactsKey(publicId))) !== undefined;
 
     if (!published) {
-      if (row.status === "running")
-        await this.harness.commit(
-          (tx) => failRun(tx, run.automationId, run.runKey, row.trigger, error, Date.now()),
-          BACKGROUND_CONTEXT,
-        );
+      const failed = await this.waitForAutomationRpc(() =>
+        this.harness.commit(async (tx) => {
+          if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, run.automationId))
+            return false;
+          const state = (await tx.doc(AutomationDoc, run.automationId, null)).state;
+          const current = state?.runs.find((entry) => entry.key === run.runKey);
+
+          if (
+            current?.status !== "running" ||
+            current.publicId !== row.publicId ||
+            current.at !== row.at ||
+            current.taskId !== undefined ||
+            current.conversationId !== undefined
+          )
+            return false;
+
+          await failRun(tx, run.automationId, run.runKey, row.trigger, error, Date.now());
+
+          return true;
+        }, BACKGROUND_CONTEXT),
+      );
+
+      if (!failed) return "open";
     }
 
-    await this.abandonRunMarker(run.automationId, run.runKey);
+    await this.dropUnbegunRunMarker(run.automationId, run.runKey, publicId);
 
     return "settled";
+  }
+
+  private async dropUnbegunRunMarker(
+    automationId: string,
+    runKey: string,
+    publicId: PublicSessionId,
+  ) {
+    const key = runOpenKey(automationId, runKey);
+
+    const removed = await this.ctx.storage.transaction(async (tx) => {
+      const marker = this.decodeRunMarker(await tx.get<StoredRunMarker>(key));
+
+      if (
+        marker === undefined ||
+        marker === "unreadable" ||
+        marker.publicId !== publicId ||
+        marker.ownedBy !== undefined
+      )
+        return false;
+
+      await tx.delete(key);
+
+      return true;
+    });
+
+    if (!removed) return;
+    this.unreadableWebClaims.delete(`run-seen:${key}`);
+    this.unreadableWebClaims.delete(`run-backoff:${key}`);
   }
 
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
