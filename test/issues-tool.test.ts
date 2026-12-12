@@ -4,7 +4,7 @@ import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:tes
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import * as Schema from "effect/Schema";
-import { expect, it, vi } from "vite-plus/test";
+import { beforeEach, expect, it, vi } from "vite-plus/test";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { issuesOtherProjectRefusal } from "../src/issues-tool";
 import { GitHubThreads } from "../src/github-inbox";
@@ -17,6 +17,7 @@ import { remoteParentKey } from "../src/session-facts";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { headers } from "./session";
 import { forEachHome, Home, prepare, scripted, type ToolArguments } from "./parity";
+import "./meta";
 
 /**
  * The `issues` tool through the real paths (agent.ts, src/issues-tool.ts, src/projects.ts): a
@@ -32,6 +33,18 @@ import { forEachHome, Home, prepare, scripted, type ToolArguments } from "./pari
  * object, the switch is read once per call and off refuses, and an older directory or an existing
  * conversation is handled without a stack or a missing tool.
  */
+
+/**
+ * Every scenario starts from a full reset, but the reset is setup, not the test: it runs here, in
+ * the hook's own 10 s budget, so a loaded CI machine cannot spend a test's 5 s budget on storage
+ * alone. A scenario whose spawns are hosted by the session's own object says so with `meta.home`;
+ * the parity harness prepares each home itself and marks its tests `prepared`.
+ */
+beforeEach(async (context) => {
+  if (context.task.meta.prepared === true) return;
+
+  await prepare(context.task.meta.home === "session-object" ? "session-object" : "owner");
+});
 
 const uuid = () => crypto.randomUUID();
 
@@ -265,8 +278,6 @@ forEachHome(
 );
 
 it("the chief may write GEN by default and ACME by name", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -326,8 +337,6 @@ it("the chief may write GEN by default and ACME by name", async () => {
 });
 
 it("refuses a non-chief naming another project, before any tracker write", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -386,114 +395,116 @@ it("refuses a non-chief naming another project, before any tracker write", async
   }
 });
 
-it("does not treat a worker of the chief as the chief", async () => {
-  await prepare("session-object");
+it(
+  "does not treat a worker of the chief as the chief",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      await home.start("Wait for the project", { answer: "Ready" });
+      await trackerOn();
+      await newProject("OTHER");
 
-    await home.start("Wait for the project", { answer: "Ready" });
-    await trackerOn();
-    await newProject("OTHER");
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        await state.storage.put(CHIEF_KEY, { session: home.parent } satisfies ChiefRecord);
+      });
 
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put(CHIEF_KEY, { session: home.parent } satisfies ChiefRecord);
-    });
+      home.script(
+        issueCall(
+          { action: "create", project: "OTHER", title: "Not the chief", requestId: uuid() },
+          "Refused",
+        ),
+      );
 
-    home.script(
-      issueCall(
-        { action: "create", project: "OTHER", title: "Not the chief", requestId: uuid() },
-        "Refused",
-      ),
-    );
+      await home.prompt("File it elsewhere", { answer: "Refused" });
 
-    await home.prompt("File it elsewhere", { answer: "Refused" });
+      const result = await issueResult(home);
 
-    const result = await issueResult(home);
+      expect(result.isError).toBe(true);
+      expect(result.text).toBe(issuesOtherProjectRefusal("GEN"));
+      expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
-    expect(result.isError).toBe(true);
-    expect(result.text).toBe(issuesOtherProjectRefusal("GEN"));
-    expect((await projectObject("OTHER").listIssues({})).issues).toEqual([]);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+it(
+  "a chief in its own object may name a project, but a stale chief answer is never cached",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-it("a chief in its own object may name a project, but a stale chief answer is never cached", async () => {
-  await prepare("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  const home = new Home("session-object");
+      await home.start("Wait for the project", { answer: "Ready" });
+      await trackerOn();
+      await newProject("ACME");
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      // The conversation-less record is the shape a chief in an object of its own has.
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        await state.storage.put(CHIEF_KEY, { session: home.publicId } satisfies ChiefRecord);
+      });
 
-    await home.start("Wait for the project", { answer: "Ready" });
-    await trackerOn();
-    await newProject("ACME");
+      const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
 
-    // The conversation-less record is the shape a chief in an object of its own has.
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put(CHIEF_KEY, { session: home.publicId } satisfies ChiefRecord);
-    });
+      home.script(
+        issueCall(
+          { action: "create", project: "ACME", title: "From the chief object", requestId: uuid() },
+          "Made",
+        ),
+      );
 
-    const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
+      await home.prompt("File it in ACME", { answer: "Made" });
 
-    home.script(
-      issueCall(
-        { action: "create", project: "ACME", title: "From the chief object", requestId: uuid() },
-        "Made",
-      ),
-    );
+      const made = await issueResult(home);
 
-    await home.prompt("File it in ACME", { answer: "Made" });
+      expect(made.isError).toBe(false);
+      expect(made.body.project).toBe("ACME");
+      expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
 
-    const made = await issueResult(home);
+      // A chief answer is never cached: the object holds only canRead/id/ancestors for a non-chief.
+      expect(
+        await runInDurableObject(home.stub, (agent) => agent["issuesActorCache"]),
+      ).toBeUndefined();
 
-    expect(made.isError).toBe(false);
-    expect(made.body.project).toBe("ACME");
-    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
+      // A new chief is created: this session is no longer the chief. The next write is scoped again;
+      // a cached `chief: true` would still have let it write ACME.
+      const successor = mintPublicId();
 
-    // A chief answer is never cached: the object holds only canRead/id/ancestors for a non-chief.
-    expect(
-      await runInDurableObject(home.stub, (agent) => agent["issuesActorCache"]),
-    ).toBeUndefined();
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+        await state.storage.put(CHIEF_KEY, { session: successor } satisfies ChiefRecord);
+      });
 
-    // A new chief is created: this session is no longer the chief. The next write is scoped again;
-    // a cached `chief: true` would still have let it write ACME.
-    const successor = mintPublicId();
+      home.script(
+        issueCall(
+          { action: "create", project: "ACME", title: "After replacement", requestId: uuid() },
+          "Refused",
+        ),
+      );
 
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-      await state.storage.put(CHIEF_KEY, { session: successor } satisfies ChiefRecord);
-    });
+      await home.prompt("File it after replacement", { answer: "Refused" });
 
-    home.script(
-      issueCall(
-        { action: "create", project: "ACME", title: "After replacement", requestId: uuid() },
-        "Refused",
-      ),
-    );
+      const refused = await issueResult(home);
 
-    await home.prompt("File it after replacement", { answer: "Refused" });
-
-    const refused = await issueResult(home);
-
-    expect(refused.isError).toBe(true);
-    expect(refused.text).toBe(issuesOtherProjectRefusal("GEN"));
-    expect(origin).toHaveBeenCalledTimes(2);
-    expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
-    expect(await members()).toEqual([]);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toBe(issuesOtherProjectRefusal("GEN"));
+      expect(origin).toHaveBeenCalledTimes(2);
+      expect((await projectObject("ACME").listIssues({})).issues).toHaveLength(1);
+      expect(await members()).toEqual([]);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("lets a chief created in its own object write another project", async () => {
-  await prepare("owner");
-
   try {
     await trackerOn();
     await newProject("ACME");
@@ -540,8 +551,6 @@ it("lets a chief created in its own object write another project", async () => {
 });
 
 it("accepts an older directory's resolve answer without an archive field", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -592,8 +601,6 @@ it("accepts an older directory's resolve answer without an archive field", async
 });
 
 it("refuses a chief's archived target even when GEN is also archived", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -643,8 +650,6 @@ it("refuses a chief's archived target even when GEN is also archived", async () 
 });
 
 it("treats a non-chief's named own project exactly like an unnamed write", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -688,8 +693,6 @@ it("treats a non-chief's named own project exactly like an unnamed write", async
 });
 
 it("masks a new project refusal with the current secrets", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "ABCDEF";
 
@@ -728,8 +731,6 @@ it("masks a new project refusal with the current secrets", async () => {
 });
 
 it("refuses a read-only chief before any tracker call", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -783,8 +784,6 @@ it("refuses a read-only chief before any tracker call", async () => {
 });
 
 it("refuses a chief's archived or unknown project name and resolves renamed aliases", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -858,8 +857,6 @@ it("refuses a chief's archived or unknown project name and resolves renamed alia
 });
 
 it("refuses a GitHub-started session with no tracker call at all", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -899,98 +896,98 @@ it("refuses a GitHub-started session with no tracker call at all", async () => {
   }
 });
 
-it("lets an automation run use the tracker, and a read-only automation read but not write", async () => {
-  await prepare("session-object");
+it(
+  "lets an automation run use the tracker, and a read-only automation read but not write",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      await home.startWeb("Ready?", { answer: "Ready" });
+      await trackerOn();
 
-    await home.startWeb("Ready?", { answer: "Ready" });
-    await trackerOn();
-
-    // The object was started as a web session; its owner record is what makes it an automation
-    // run, exactly the record an automation creation writes.
-    await runInDurableObject(env.AGENT.getByName("owner"), async (_agent, state) => {
-      // SAFETY: `home.publicId` is the public id the web start decoded from the create answer.
-      await state.storage.put(sessionOriginKey(home.publicId as PublicSessionId), {
-        kind: "automation",
-        automationId: "nightly",
-        at: Date.now(),
-      });
-    });
-
-    const worker = mintPublicId();
-
-    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
-      state.storage.put(remoteParentKey(worker), home.publicId),
-    );
-
-    await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
-      canRead: true,
-      ancestors: [worker, home.publicId],
-    });
-
-    home.script(issueCall({ action: "projects" }, "Listed"));
-    await home.prompt("Projects?", { answer: "Listed" });
-
-    const read = await issueResult(home);
-
-    expect(read.isError).toBe(false);
-    expect(read.body.projects).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
-    );
-
-    home.script(
-      issueCall({ action: "create", title: "From automation", requestId: uuid() }, "Wrote"),
-    );
-    await home.prompt("File it", { answer: "Wrote" });
-
-    const write = await issueResult(home);
-
-    expect(write.isError).toBe(false);
-    expect(write.body.project).toBe("GEN");
-    expect((await projectObject("GEN").listIssues({})).issues).toHaveLength(1);
-
-    await runInDurableObject(home.stub, async (agent) => {
-      await agent["harness"].commit(async (tx) => {
-        // SAFETY: `localId` is the conversation id the object hosting this session adopted.
-        const id = Number(home.localId) as ConversationId;
-        const state = await tx.doc(ConversationWorkspace, id);
-
-        state.config = workspaceConfig({ repository: "rozenmd/dolly" }, String(id), {
-          readOnly: true,
+      // The object was started as a web session; its owner record is what makes it an automation
+      // run, exactly the record an automation creation writes.
+      await runInDurableObject(env.AGENT.getByName("owner"), async (_agent, state) => {
+        // SAFETY: `home.publicId` is the public id the web start decoded from the create answer.
+        await state.storage.put(sessionOriginKey(home.publicId as PublicSessionId), {
+          kind: "automation",
+          automationId: "nightly",
+          at: Date.now(),
         });
-      }, BACKGROUND_CONTEXT);
-    });
+      });
 
-    const access = vi.spyOn(Projects.prototype, "issuesAccess");
+      const worker = mintPublicId();
 
-    home.script(issueCall({ action: "list", project: "GEN" }, "Still read"));
-    await home.prompt("Read it", { answer: "Still read" });
+      await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
+        state.storage.put(remoteParentKey(worker), home.publicId),
+      );
 
-    const readOnlyRead = await issueResult(home);
+      await expect(env.AGENT.getByName("owner").issuesOrigin(worker)).resolves.toMatchObject({
+        canRead: true,
+        ancestors: [worker, home.publicId],
+      });
 
-    expect(readOnlyRead.isError).toBe(false);
+      home.script(issueCall({ action: "projects" }, "Listed"));
+      await home.prompt("Projects?", { answer: "Listed" });
 
-    home.script(issueCall({ action: "create", title: "No", requestId: uuid() }, "Refused"));
-    await home.prompt("Write it", { answer: "Refused" });
+      const read = await issueResult(home);
 
-    const readOnlyWrite = await issueResult(home);
+      expect(read.isError).toBe(false);
+      expect(read.body.projects).toEqual(
+        expect.arrayContaining([expect.objectContaining({ code: "GEN" })]),
+      );
 
-    expect(readOnlyWrite.isError).toBe(true);
-    expect(readOnlyWrite.text).toContain("read-only");
-    expect(access).toHaveBeenCalledTimes(1);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      home.script(
+        issueCall({ action: "create", title: "From automation", requestId: uuid() }, "Wrote"),
+      );
+      await home.prompt("File it", { answer: "Wrote" });
+
+      const write = await issueResult(home);
+
+      expect(write.isError).toBe(false);
+      expect(write.body.project).toBe("GEN");
+      expect((await projectObject("GEN").listIssues({})).issues).toHaveLength(1);
+
+      await runInDurableObject(home.stub, async (agent) => {
+        await agent["harness"].commit(async (tx) => {
+          // SAFETY: `localId` is the conversation id the object hosting this session adopted.
+          const id = Number(home.localId) as ConversationId;
+          const state = await tx.doc(ConversationWorkspace, id);
+
+          state.config = workspaceConfig({ repository: "rozenmd/dolly" }, String(id), {
+            readOnly: true,
+          });
+        }, BACKGROUND_CONTEXT);
+      });
+
+      const access = vi.spyOn(Projects.prototype, "issuesAccess");
+
+      home.script(issueCall({ action: "list", project: "GEN" }, "Still read"));
+      await home.prompt("Read it", { answer: "Still read" });
+
+      const readOnlyRead = await issueResult(home);
+
+      expect(readOnlyRead.isError).toBe(false);
+
+      home.script(issueCall({ action: "create", title: "No", requestId: uuid() }, "Refused"));
+      await home.prompt("Write it", { answer: "Refused" });
+
+      const readOnlyWrite = await issueResult(home);
+
+      expect(readOnlyWrite.isError).toBe(true);
+      expect(readOnlyWrite.text).toContain("read-only");
+      expect(access).toHaveBeenCalledTimes(1);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("refuses a worker spawned from a GitHub, Slack or review root", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1045,8 +1042,6 @@ it("refuses a worker spawned from a GitHub, Slack or review root", async () => {
 });
 
 it("refuses a Slack-started session with no tracker call", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1084,8 +1079,6 @@ it("refuses a Slack-started session with no tracker call", async () => {
 });
 
 it("refuses an automatic review for reads and writes with no tracker call", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1381,7 +1374,7 @@ forEachHome(
             isError: true,
             comments: -1,
             refusal:
-              "(failed: comment): moving an issue to `needs you` needs a comment in the same call",
+              "(failed: comment): creating a `needs you` issue needs a comment in the same call",
           },
           { status: "needs you", comment: true, isError: false, comments: 1, refusal: "" },
           { status: "in review", comment: false, isError: false, comments: 0, refusal: "" },
@@ -1397,8 +1390,6 @@ forEachHome(
 );
 
 it("refuses a non-chief's write to a project another session owns", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1441,8 +1432,6 @@ it("refuses a non-chief's write to a project another session owns", async () => 
 });
 
 it("resolves a depth-2 worker through its stored family chain, not through tool input", async () => {
-  await prepare("owner");
-
   try {
     await trackerOn();
 
@@ -1485,8 +1474,6 @@ it("resolves a depth-2 worker through its stored family chain, not through tool 
 });
 
 it("refuses one sentence when the directory is older and has no issuesAccess", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1514,8 +1501,6 @@ it("refuses one sentence when the directory is older and has no issuesAccess", a
 });
 
 it("stops a family walk at an older session object that has no adoptedParent", async () => {
-  await prepare("owner");
-
   try {
     const worker = mintPublicId();
 
@@ -1539,8 +1524,6 @@ it("stops a family walk at an older session object that has no adoptedParent", a
 });
 
 it("refuses a bounded family walk that did not reach a parentless root", async () => {
-  await prepare("owner");
-
   try {
     const ids = Array.from({ length: 10 }, () => mintPublicId());
 
@@ -1563,8 +1546,6 @@ it("refuses a bounded family walk that did not reach a parentless root", async (
 });
 
 it("refuses a family gate whose thread records cannot be read", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1593,44 +1574,44 @@ it("refuses a family gate whose thread records cannot be read", async () => {
   }
 });
 
-it("re-asks a refused family answer and caches only a positive one", async () => {
-  await prepare("session-object");
+it(
+  "re-asks a refused family answer and caches only a positive one",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
+      await home.startWeb("Ready?", { answer: "Ready" });
+      await trackerOn();
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
-    await home.startWeb("Ready?", { answer: "Ready" });
-    await trackerOn();
+      const origin = vi
+        .spyOn(Agent.prototype, "issuesOrigin")
+        .mockResolvedValueOnce({ canRead: false, ancestors: [home.publicId], chief: false });
 
-    const origin = vi
-      .spyOn(Agent.prototype, "issuesOrigin")
-      .mockResolvedValueOnce({ canRead: false, ancestors: [home.publicId], chief: false });
+      home.script(issueCall({ action: "projects" }, "Refused"));
+      await home.prompt("First", { answer: "Refused" });
 
-    home.script(issueCall({ action: "projects" }, "Refused"));
-    await home.prompt("First", { answer: "Refused" });
+      const refused = await issueResult(home);
 
-    const refused = await issueResult(home);
+      expect(refused.isError).toBe(true);
+      expect(origin).toHaveBeenCalledTimes(1);
 
-    expect(refused.isError).toBe(true);
-    expect(origin).toHaveBeenCalledTimes(1);
+      home.script(issueCall({ action: "projects" }, "Allowed"));
+      await home.prompt("Second", { answer: "Allowed" });
 
-    home.script(issueCall({ action: "projects" }, "Allowed"));
-    await home.prompt("Second", { answer: "Allowed" });
+      const allowed = await issueResult(home);
 
-    const allowed = await issueResult(home);
-
-    expect(allowed.isError).toBe(false);
-    expect(origin).toHaveBeenCalledTimes(2);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      expect(allowed.isError).toBe(false);
+      expect(origin).toHaveBeenCalledTimes(2);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("refuses while the tracker is off, with the one directory call that says so", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1659,8 +1640,6 @@ it("refuses while the tracker is off, with the one directory call that says so",
 });
 
 it("redacts a configured secret before it reaches a project object", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "sk-ant-issues-secret-0123456789";
 
@@ -1699,8 +1678,6 @@ it("redacts a configured secret before it reaches a project object", async () =>
 });
 
 it("masks every string in every tool answer, including text stored over HTTP", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "sk-ant-answer-secret-0123456789";
 
@@ -1796,8 +1773,6 @@ it("masks every string in every tool answer, including text stored over HTTP", a
 });
 
 it("pages list with the answer's own nextAfter and clips descriptions after masking", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1854,8 +1829,6 @@ it("pages list with the answer's own nextAfter and clips descriptions after mask
 });
 
 it("writes one member row per session and one issue per requestId, announcing the project", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1899,40 +1872,42 @@ it("writes one member row per session and one issue per requestId, announcing th
   }
 });
 
-it("asks owner for a session object's family once per object instance", async () => {
-  await prepare("session-object");
+it(
+  "asks owner for a session object's family once per object instance",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      // The worker's parent is an orchestrator: a worker of each home's orchestrator is the case.
+      await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
+      await trackerOn();
+      await newProject("ACME", home.parent);
 
-    // The worker's parent is an orchestrator: a worker of each home's orchestrator is the case.
-    await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
-    await trackerOn();
-    await newProject("ACME", home.parent);
+      const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
 
-    const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
+      home.script(issueCall({ action: "projects" }, "Listed"));
+      await home.prompt("What is there?", { answer: "Listed" });
 
-    home.script(issueCall({ action: "projects" }, "Listed"));
-    await home.prompt("What is there?", { answer: "Listed" });
+      home.script(
+        issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Made"),
+      );
+      await home.prompt("File it", { answer: "Made" });
 
-    home.script(
-      issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Made"),
-    );
-    await home.prompt("File it", { answer: "Made" });
-
-    expect(origin).toHaveBeenCalledTimes(1);
-    expect(await members()).toEqual([{ public_id: home.publicId, project: "ACME", via: "parent" }]);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      expect(origin).toHaveBeenCalledTimes(1);
+      expect(await members()).toEqual([
+        { public_id: home.publicId, project: "ACME", via: "parent" },
+      ]);
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("adds the tool to an existing conversation through the migration block", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -1979,3 +1954,170 @@ it("adds the tool to an existing conversation through the migration block", asyn
     vi.restoreAllMocks();
   }
 });
+
+forEachHome(
+  "keeps a create's comment when an older project object drops the field",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("File work", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    // An older project object's create schema does not know `comment`: it strips the field and
+    // answers no comment. The tool sees that and adds the comment itself, under an id derived from
+    // the create's.
+    const create = Projects.prototype.createIssue;
+
+    const strip = vi.spyOn(Projects.prototype, "createIssue").mockImplementationOnce(function (
+      this: Projects,
+      now,
+      value,
+    ) {
+      const { comment: _dropped, ...older } = value;
+
+      return create.call(this, now, older);
+    });
+
+    home.script(
+      issueCall(
+        {
+          action: "create",
+          title: "Opened by an older object",
+          comment: "Kept anyway",
+          requestId: uuid(),
+        },
+        "Opened it",
+      ),
+    );
+    await home.prompt("Open it", { answer: "Opened it" });
+
+    strip.mockRestore();
+
+    const created = await issueResult(home);
+    // SAFETY: the create answer's `issue` is the issue record src/projects.ts describes.
+    const number = (created.body.issue as { number?: number } | undefined)?.number ?? 0;
+
+    home.script(issueCall({ action: "get", number }, "Got it"));
+    await home.prompt("Get it", { answer: "Got it" });
+
+    const got = await issueResult(home);
+
+    return {
+      comments:
+        // SAFETY: a get answer's `comments` is the array of comment records src/projects.ts describes.
+        ((got.body.comments as { body: string }[] | undefined) ?? []).map((entry) => entry.body),
+      issues: (await projectObject("ACME").listIssues({})).issues.length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({ comments: ["Kept anyway"], issues: 1 });
+    },
+  },
+);
+
+forEachHome(
+  "keeps the comment an epic is created with, and a replay adds no second",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("File work", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    // The same request id twice: the second call answers the epic the first wrote.
+    const requestId = uuid();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      home.script(
+        issueCall(
+          {
+            action: "epic_create",
+            title: "An epic with a comment",
+            comment: "Said once",
+            requestId,
+          },
+          `Opened the epic ${attempt}`,
+        ),
+      );
+      await home.prompt("Open the epic", { answer: `Opened the epic ${attempt}` });
+    }
+
+    const created = await issueResult(home);
+    // SAFETY: an `epic_create` answer's `epic` is the epic record src/projects.ts describes.
+    const number = (created.body.epic as { number?: number } | undefined)?.number ?? 0;
+    const thread = await projectObject("ACME").getEpic({ number });
+
+    return {
+      number,
+      comments: thread.comments.map((comment) => comment.body),
+      epics: (await projectObject("ACME").listEpics({})).epics.length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({ number: 1, comments: ["Said once"], epics: 1 });
+    },
+  },
+);
+
+forEachHome(
+  "stops a cleared owner resolving there through the tool, and leaves what it filed",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("Own the area", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    // Its first write resolves through the ownership and claims the one member row (`via owner`).
+    home.script(
+      issueCall(
+        { action: "create", title: "While owning", requestId: uuid() },
+        "Filed while owning",
+      ),
+    );
+    await home.prompt("File it", { answer: "Filed while owning" });
+
+    const owned = await issueResult(home);
+
+    // The signed-in owner clears the owner over HTTP: it is not a tool action.
+    const cleared = await SELF.fetch("https://worker/api/projects/ACME/owner", {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ session: null, requestId: uuid() }),
+    });
+
+    // The next tool write no longer resolves into the project: it lands in GEN, as every session
+    // with no owned or member project does.
+    home.script(
+      issueCall(
+        { action: "create", title: "After clearing", requestId: uuid() },
+        "Filed after clearing",
+      ),
+    );
+    await home.prompt("File it again", { answer: "Filed after clearing" });
+
+    const after = await issueResult(home);
+
+    return {
+      clearedStatus: cleared.status,
+      ownedIn: owned.body.project,
+      afterIn: after.body.project,
+      acme: (await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title),
+      members: (await members()).map((row) => ({ project: row.project, via: row.via })),
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        clearedStatus: 200,
+        ownedIn: "ACME",
+        afterIn: "GEN",
+        acme: ["While owning"],
+        members: [{ project: "GEN", via: "general" }],
+      });
+    },
+  },
+);

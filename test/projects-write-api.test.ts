@@ -727,7 +727,7 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
 
   expect(refused.status).toBe(400);
   expect(refused.body.error).toContain(
-    "(failed: comment): moving an issue to `needs you` needs a comment in the same call",
+    "(failed: comment): creating a `needs you` issue needs a comment in the same call",
   );
   expect(await written()).toEqual(before);
 
@@ -769,6 +769,79 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
   expect(
     (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
   ).toHaveLength(1);
+});
+
+it("finishes a comment an older project object dropped from a create", async () => {
+  await trackerOn();
+  await newProject("ACME");
+
+  // An older project object's create schema does not know `comment`: it strips the field and
+  // answers no comment. The route sees that and adds the comment itself, once.
+  const issueCreate = Projects.prototype.createIssue;
+
+  const stripIssue = vi.spyOn(Projects.prototype, "createIssue").mockImplementationOnce(function (
+    this: Projects,
+    now,
+    value,
+  ) {
+    const { comment: _dropped, ...older } = value;
+
+    return issueCreate.call(this, now, older);
+  });
+
+  const requestId = uuid();
+
+  const created = await call("POST", "/api/projects/ACME/issues", {
+    title: "Opened by an older object",
+    comment: "Kept anyway",
+    requestId,
+  });
+
+  stripIssue.mockRestore();
+
+  expect(created.status).toBe(201);
+  expect(created.body.comment).toMatchObject({ body: "Kept anyway", itemKind: "issue" });
+  expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toMatchObject([
+    { body: "Kept anyway" },
+  ]);
+
+  // A retry converges: the create replays, and the comment's derived request id is the same, so
+  // there is one issue and one comment.
+  expect(
+    await call("POST", "/api/projects/ACME/issues", {
+      title: "Opened by an older object",
+      comment: "Kept anyway",
+      requestId,
+    }),
+  ).toMatchObject({ status: 201, body: { issue: { number: 1 } } });
+  expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toHaveLength(1);
+
+  // The epic route covers the same skew on its own answer.
+  const epicCreate = Projects.prototype.createEpic;
+
+  const stripEpic = vi.spyOn(Projects.prototype, "createEpic").mockImplementationOnce(function (
+    this: Projects,
+    now,
+    value,
+  ) {
+    const { comment: _dropped, ...older } = value;
+
+    return epicCreate.call(this, now, older);
+  });
+
+  const epic = await call("POST", "/api/projects/ACME/epics", {
+    title: "An epic from an older object",
+    comment: "The plan",
+    requestId: uuid(),
+  });
+
+  stripEpic.mockRestore();
+
+  expect(epic.status).toBe(201);
+  expect(epic.body.comment).toMatchObject({ body: "The plan", itemKind: "epic" });
+  expect(
+    (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
+  ).toMatchObject([{ body: "The plan" }]);
 });
 
 it("syncs a rename even when the client's requestId already wrote an issue", async () => {

@@ -7,6 +7,7 @@ import type { Locator } from "./browser/locator";
 import { startTestWorker } from "./browser/setup";
 import {
   captureDialog,
+  captureHere,
   captureState,
   capturing,
   measure,
@@ -1081,14 +1082,81 @@ test(
 
       taken.add(renamedProject);
 
-      // The owner's states, staged with a stored owner: a live orchestrator would need a connected
-      // model to start (this suite's Worker has none), and an owner the sidebar does not hold is
-      // exactly the case the select shows as `Session <id>`.
-      const ownerId = "aaaaaaaaaaaaaaaa";
+      // The owner's states, staged over HTTP and an intercepted session list: a live orchestrator
+      // would need a connected model to start (this Worker has none), so the sidebar's own route
+      // answers two titled rows, one long enough that the closed select has to ellipsize it.
+      const releasedId = "aaaaaaaaaaaaaaaa";
+      const longOwnerTitledId = "bbbbbbbbbbbbbbbb";
+      const storedOwner = "cccccccccccccccc";
+
+      const longOwnerTitle =
+        "Release manager for the whole platform and every downstream service that files issues";
+
+      const sessionRow = (id: string, title: string, updatedAt: number) => ({
+        id,
+        model: "gpt-6-sol",
+        title,
+        repository: "",
+        orchestrator: true,
+        updatedAt,
+      });
+
+      await page.route(/\/api\/sessions\?scope=active$/, (route) =>
+        route.fulfill({
+          json: [
+            sessionRow(releasedId, "Release manager", 2),
+            sessionRow(longOwnerTitledId, longOwnerTitle, 1),
+          ],
+        }),
+      );
 
       await open(page, `/issues?project=${formProject}`, ".issues-inner");
       await page.getByRole("button", { name: "Manage project", exact: true }).click();
       await captureDialog(page, "dialog-manage-project");
+
+      // The pixel evidence this change is judged by, measured in the page rather than inferred
+      // from the stylesheet: the dialog's rows at desktop width, the select's painted value colour
+      // and the hint's.
+      const ownerStyles = await page.locator(".modal").evaluate((modal) => {
+        const height = (selector: string) => {
+          const element = modal.querySelector<HTMLElement>(selector);
+
+          return element === null ? null : Math.round(element.getBoundingClientRect().height);
+        };
+
+        const rows = [...modal.querySelectorAll<HTMLElement>(".issue-field")].map((field) => ({
+          label: (field.querySelector("label, span")?.textContent ?? "").trim(),
+          tag: field.querySelector("input, textarea, select")?.tagName ?? "",
+          height:
+            Math.round(
+              field.querySelector<HTMLElement>("input, textarea, select")?.getBoundingClientRect()
+                .height ?? 0,
+            ) || null,
+        }));
+
+        const owner = modal.querySelector<HTMLElement>("#project-owner");
+        const hint = modal.querySelector<HTMLElement>("#project-owner-hint");
+
+        return {
+          rows,
+          archive: height(".archive-button"),
+          owner: height("#project-owner"),
+          ownerColor: owner === null ? null : getComputedStyle(owner).color,
+          hintColor: hint === null ? null : getComputedStyle(hint).color,
+        };
+      });
+
+      console.log("owner-styles", JSON.stringify(ownerStyles));
+
+      // The list behind the dialog holds both, and the closed control shows the long title's start
+      // while the option and the select's tooltip keep it whole.
+      await expect(page.getByRole("option", { name: longOwnerTitle, exact: true })).toHaveCount(1);
+      await selectOwner(page, longOwnerTitle);
+      await expect(page.getByLabel("Owner session", { exact: true })).toHaveAttribute(
+        "title",
+        longOwnerTitle,
+      );
+      await captureDialog(page, "dialog-manage-owner-long");
       await page.setViewportSize({ width: 390, height: 844 });
       await measureControl(
         page,
@@ -1113,11 +1181,62 @@ test(
       await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      // Give the project a stored owner, then open the dialog on it: the select answers the
-      // server's owner, spelled `Session <id>` because the sidebar holds no such orchestrator.
+      // The server's own owner refusal, and the one message a refused owner write leaves behind: a
+      // session that owns another project is refused, and once the project itself was saved the
+      // dialog says the owner was not.
+      const elsewhere = newCode("O", taken);
+
+      created.add(elsewhere);
+      taken.add(elsewhere);
+      await createProject(elsewhere, "Owned elsewhere");
+      await write("PUT", `/projects/${elsewhere}/owner`, {
+        session: releasedId,
+        requestId: uuid(),
+      });
+
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await open(page, `/issues?project=${formProject}`, ".issues-inner");
+      await page.getByRole("button", { name: "Manage project", exact: true }).click();
+      await selectOwner(page, "Release manager");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByText(`Session \`${releasedId}\` already owns project`, { exact: false }),
+      ).toBeVisible({ timeout: 15_000 });
+      await captureDialog(page, "dialog-manage-owner-409");
+
+      // The dialog drops its error when the page re-lays out at another width, so the desktop shot
+      // asks the server again at 1440 and captures before any resize.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByText(`Session \`${releasedId}\` already owns project`, { exact: false }),
+      ).toBeVisible({ timeout: 15_000 });
+      await captureHere(page, "dialog-manage-owner-409-desktop-1440", ".modal");
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      await page.getByLabel("Title", { exact: true }).fill("Form project, saved");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByText(/The project was saved, but its owner was not changed/, { exact: false }),
+      ).toBeVisible({ timeout: 15_000 });
+      await captureDialog(page, "dialog-manage-owner-partial");
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByText(/The project was saved, but its owner was not changed/, { exact: false }),
+      ).toBeVisible({ timeout: 15_000 });
+      await captureHere(page, "dialog-manage-owner-partial-desktop-1440", ".modal");
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      expect(
+        (await listProjects(false)).find((project) => project.code === formProject)?.title,
+      ).toBe("Form project, saved");
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+
+      // A stored owner the sidebar does not hold: the select answers it as `Session <id>`.
       await write("PUT", `/projects/${formProject}/owner`, {
-        session: ownerId,
+        session: storedOwner,
         requestId: uuid(),
       });
       await open(page, `/issues?project=${formProject}`, ".issues-inner");
@@ -1134,7 +1253,7 @@ test(
       ).toBeVisible();
       expect(
         (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
-      ).toBe(ownerId);
+      ).toBe(storedOwner);
       // A rename conflict leaves ownership exactly as it was: the owner is written last, so a
       // refused rename cannot have changed which session writes to the project.
       await page.getByLabel("New code", { exact: true }).fill(bolt);
@@ -1144,7 +1263,7 @@ test(
       ).toBeVisible();
       expect(
         (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
-      ).toBe(ownerId);
+      ).toBe(storedOwner);
       await captureDialog(page, "dialog-manage-409");
       await page.getByLabel("New code", { exact: true }).fill("");
 
@@ -1192,23 +1311,22 @@ test(
       await expect(page.locator("#issues-project")).toContainText("All projects");
       await expect(page.getByRole("option", { name: renamedProject, exact: false })).toHaveCount(0);
 
-      if (capturing) {
-        // A renamed general project is still the general one: the owner row stays hidden, because
-        // the server says so by object name rather than by the code the project now shows.
-        const generalCode = newCode("G", taken);
+      // A renamed general project is still the general one: the owner row stays hidden, because the
+      // server says so by object name rather than by the code the project now shows. Asserted in
+      // every run, not only when capturing.
+      const generalCode = newCode("G", taken);
 
-        taken.add(generalCode);
-        created.add(generalCode);
-        await write("POST", "/projects/GEN/rename", {
-          newCode: generalCode,
-          requestId: uuid(),
-        });
-        await open(page, `/issues?project=${generalCode}`, ".issues-inner");
-        await page.getByRole("button", { name: "Manage project", exact: true }).click();
-        await expect(page.getByLabel("Owner session", { exact: true })).toHaveCount(0);
-        await captureDialog(page, "dialog-manage-general");
-        await page.getByRole("button", { name: "Cancel", exact: true }).click();
-      }
+      taken.add(generalCode);
+      created.add(generalCode);
+      await write("POST", "/projects/GEN/rename", {
+        newCode: generalCode,
+        requestId: uuid(),
+      });
+      await open(page, `/issues?project=${generalCode}`, ".issues-inner");
+      await page.getByRole("button", { name: "Manage project", exact: true }).click();
+      await expect(page.getByLabel("Owner session", { exact: true })).toHaveCount(0);
+      await captureDialog(page, "dialog-manage-general");
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
 
       // The archived project is listed in Settings and can be unarchived from there.
       await open(page, "/settings/account", "#issue-tracker");

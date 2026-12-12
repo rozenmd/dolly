@@ -627,7 +627,7 @@ const StoredIssue = Schema.Struct({
   doneAt: Schema.NullOr(Schema.Finite),
 });
 
-const StoredIssueAnswer = Schema.Struct({ issue: StoredIssue });
+const StoredIssueAnswerBase = Schema.Struct({ issue: StoredIssue });
 
 /** An issue answer recorded by any version, read as the current record (a missing epic is null). */
 function storedIssueAnswer(stored: typeof StoredIssueAnswer.Type): IssueAnswer {
@@ -637,6 +637,7 @@ function storedIssueAnswer(stored: typeof StoredIssueAnswer.Type): IssueAnswer {
       epicNumber: stored.issue.epicNumber ?? null,
       sessionId: stored.issue.sessionId ?? null,
     },
+    ...(stored.comment !== undefined && { comment: stored.comment }),
   };
 }
 
@@ -648,6 +649,12 @@ const StoredComment = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+});
+
+/** A create's answer: the issue, and the first comment when the call stored one. */
+const StoredIssueAnswer = Schema.Struct({
+  ...StoredIssueAnswerBase.fields,
+  comment: Schema.optional(StoredComment),
 });
 
 const StoredUpdateAnswer = Schema.Struct({
@@ -683,7 +690,13 @@ const StoredEpic = Schema.Struct({
   counts: Schema.Struct({ issues: Schema.Finite, done: Schema.Finite }),
 });
 
-const StoredEpicAnswer = Schema.Struct({ epic: StoredEpic });
+const StoredEpicAnswerBase = Schema.Struct({ epic: StoredEpic });
+
+/** An epic create's answer: the epic, and the first comment when the call stored one. */
+const StoredEpicAnswer = Schema.Struct({
+  ...StoredEpicAnswerBase.fields,
+  comment: Schema.optional(StoredComment),
+});
 
 const StoredEpicUpdateAnswer = Schema.Struct({
   epic: StoredEpic,
@@ -798,7 +811,11 @@ export type LinkedPullRecord = typeof StoredPull.Type;
 
 export type EpicRecord = typeof StoredEpic.Type;
 
-export type IssueAnswer = { readonly issue: IssueRecord };
+export type IssueAnswer = {
+  readonly issue: IssueRecord;
+  /** The first comment the call stored, when it was given one (and the object understood it). */
+  readonly comment?: CommentRecord;
+};
 
 export type IssueThreadAnswer = {
   readonly issue: IssueRecord;
@@ -822,7 +839,11 @@ export type IssueUpdateAnswer = {
 
 export type CommentAnswer = { readonly comment: CommentRecord };
 
-export type EpicAnswer = { readonly epic: EpicRecord };
+export type EpicAnswer = {
+  readonly epic: EpicRecord;
+  /** The first comment the call stored, when it was given one (and the object understood it). */
+  readonly comment?: CommentRecord;
+};
 
 export type EpicUpdateAnswer = {
   readonly epic: EpicRecord;
@@ -1030,10 +1051,30 @@ function projectNotFound(code: string) {
  * comment that says what the person has to do. Both paths write the rule from here, so the wording
  * cannot drift: a model or a person reads one instruction, not two.
  */
-function needsYouNeedsComment(rule: string) {
-  return new Error(
-    `${rule} (failed: comment): moving an issue to \`needs you\` needs a comment in the same call`,
+function needsYouNeedsComment(rule: string, what = "moving an issue to `needs you`") {
+  return new Error(`${rule} (failed: comment): ${what} needs a comment in the same call`);
+}
+
+/**
+ * The request id a create uses to finish a comment an older build dropped: a UUID derived from the
+ * create's own id, so a retried create derives the same one and the comment lands once (the object
+ * replays a request id it has already answered).
+ */
+export async function commentRequestIdFor(requestId: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`create-comment:${requestId}`),
   );
+
+  const bytes = new Uint8Array(digest).subarray(0, 16);
+
+  // The UUID shape `Schema.isUUID()` reads: version 4 in the version nibble, RFC 4122 variant.
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /**
@@ -2435,8 +2476,11 @@ export class Projects extends DurableObject<Env> {
       if (isGeneralProject(row)) throw new Error(GENERAL_OWNER_REFUSAL);
 
       // A project write on an archived project is refused (rename and update too): unarchive it
-      // first, which this says, rather than changing what a project nobody lists resolves to.
-      if (row.archived_at !== null)
+      // first, which this says, rather than changing what a project nobody lists resolves to. One
+      // exception: CLEARING the owner. A session may own only one project, so refusing to let one
+      // go would strand the session on a project nobody lists; clearing takes nothing away from a
+      // project that is already out of the tracker, and setting a new owner is still refused.
+      if (row.archived_at !== null && session !== null)
         throw new Error(`Project \`${row.code}\` is archived; unarchive it first`);
 
       // One project per session, the rule `createProject` applies: a second would make "the project
@@ -2767,7 +2811,7 @@ export class Projects extends DurableObject<Env> {
       // The same rule an update enforces, in the same words, before a number is spent or a row is
       // written: an issue that needs the person says what it needs.
       if (status === "needs you" && input.comment === undefined)
-        throw needsYouNeedsComment(CREATE_ISSUE_RULE);
+        throw needsYouNeedsComment(CREATE_ISSUE_RULE, "creating a `needs you` issue");
 
       const number = nextNumber(project.sql);
 
@@ -2808,18 +2852,23 @@ export class Projects extends DurableObject<Env> {
 
       // The comment is the issue's own first one, written by the same transaction: a create that
       // returns has both, and a retry returns the answer already recorded above without a second.
-      if (input.comment !== undefined)
-        insertComment(
-          project.sql,
-          "issue",
-          number,
-          input.comment,
-          input.author,
-          input.authorTitle ?? null,
-          at,
-        );
+      // The answer names it, which is how a caller knows a build that understands `comment` wrote
+      // it: an older object drops the field and answers no comment, and the caller finishes the
+      // job itself (src/projects-routes.ts, src/agent.ts, web/src/lib/issues.ts).
+      const comment =
+        input.comment === undefined
+          ? undefined
+          : insertComment(
+              project.sql,
+              "issue",
+              number,
+              input.comment,
+              input.author,
+              input.authorTitle ?? null,
+              at,
+            );
 
-      const answer = { issue };
+      const answer = { issue, ...(comment !== undefined && { comment }) };
 
       this.record(project.sql, input.requestId, CREATE_ISSUE, answer, at);
 
@@ -3235,22 +3284,27 @@ export class Projects extends DurableObject<Env> {
         at,
       );
 
-      if (input.comment !== undefined)
-        insertComment(
-          project.sql,
-          "epic",
-          number,
-          input.comment,
-          input.author,
-          input.authorTitle ?? null,
-          at,
-        );
+      const comment =
+        input.comment === undefined
+          ? undefined
+          : insertComment(
+              project.sql,
+              "epic",
+              number,
+              input.comment,
+              input.author,
+              input.authorTitle ?? null,
+              at,
+            );
 
       const row = epicAggregateRow(project.sql, number);
 
       if (row === undefined) throw new Error("The epic did not read back");
 
-      const answer = { epic: epicRecord(row, project.code) };
+      const answer = {
+        epic: epicRecord(row, project.code),
+        ...(comment !== undefined && { comment }),
+      };
 
       this.record(project.sql, input.requestId, CREATE_EPIC, answer, at);
 

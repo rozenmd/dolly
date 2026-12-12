@@ -21,6 +21,7 @@ import {
   parseIssueKey,
   parsePullReference,
   projectChoices,
+  createIssue,
   setProjectOwner,
   projectList,
   projectNeedsYou,
@@ -614,6 +615,132 @@ describe("setProjectOwner", () => {
       await expect(setProjectOwner("ACME", null)).rejects.toThrow(
         "Session `abcdefghijkl` already owns project `BETA`",
       );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("createIssue", () => {
+  const record = {
+    number: 1,
+    code: "ACME",
+    key: "ACME-1",
+    epicNumber: null,
+    title: "Needs the owner",
+    description: null,
+    status: "needs you",
+    statusBy: null,
+    author: "owner",
+    authorTitle: null,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    doneAt: null,
+  };
+
+  it("sends the first comment in the create body", async () => {
+    const sent: { url: string; init: RequestInit | undefined }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return new Response(JSON.stringify({ issue: record, comment: { id: 1, body: "Say why" } }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const created = await createIssue(
+        "ACME",
+        { title: "Needs the owner", status: "needs you", comment: "Say why" },
+        "request-1",
+      );
+
+      expect(created.key).toBe("ACME-1");
+      expect(sent).toHaveLength(1);
+      expect(JSON.parse(String(sent[0]?.init?.body))).toEqual({
+        title: "Needs the owner",
+        status: "needs you",
+        comment: "Say why",
+        requestId: "request-1",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("posts the comment itself when an older Worker's answer confirms none", async () => {
+    const sent: { url: string; init: RequestInit | undefined }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return new Response(
+        JSON.stringify(
+          url.endsWith("/comments")
+            ? {
+                code: "ACME",
+                comment: {
+                  id: 1,
+                  itemKind: "issue",
+                  itemNumber: 1,
+                  body: "Say why",
+                  author: "owner",
+                  authorTitle: null,
+                  createdAt: 1_700_000_000_000,
+                },
+              }
+            : { issue: record },
+        ),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      await createIssue(
+        "ACME",
+        { title: "Needs the owner", status: "needs you", comment: "Say why" },
+        "request-1",
+      );
+
+      expect(sent.map((entry) => entry.url)).toEqual([
+        "/api/projects/ACME/issues",
+        "/api/projects/ACME/issues/1/comments",
+      ]);
+      expect(JSON.parse(String(sent[1]?.init?.body)).text).toBe("Say why");
+
+      // A derived id, so a retried save posts the comment once.
+      // SAFETY: the body is the JSON this test just had parsed, and its `requestId` is the string
+      // the client sent.
+      const derived = String(JSON.parse(String(sent[1]?.init?.body)).requestId);
+
+      expect(derived).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(derived).not.toBe("request-1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the text and says why when the follow-up comment is refused", async () => {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.endsWith("/comments")
+        ? new Response(JSON.stringify({ error: "The tracker is off." }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          })
+        : new Response(JSON.stringify({ issue: record }), {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          }),
+    );
+
+    try {
+      await expect(
+        createIssue("ACME", { title: "Needs the owner", comment: "Say why" }, "request-1"),
+      ).rejects.toThrow(/tracker is off|Request failed/);
     } finally {
       vi.unstubAllGlobals();
     }

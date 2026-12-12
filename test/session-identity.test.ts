@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
-import { afterEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, expect, it, vi, beforeEach } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { OwnerServices } from "../src/owner-services";
@@ -10,6 +10,7 @@ import { IssuesToolInput } from "../src/issues-tool";
 import { Snapshot } from "../src/transcript";
 import { sessionObjectNameOf } from "./session-id";
 import { answer, messageText, prepare, toolCall, type ToolArguments } from "./parity";
+import "./meta";
 import { mockFetch } from "./titles";
 import { Agent } from "../src/agent";
 
@@ -202,6 +203,16 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+/**
+ * The one scenario that starts from a full reset says so with `meta.home`, so the reset runs in the
+ * hook's 10 s budget instead of the test's 5 s one.
+ */
+beforeEach(async (context) => {
+  if (context.task.meta.home !== "session-object") return;
+
+  await prepare("session-object");
+});
+
 it("lists every RPC a session object makes to owner, and the seam is exactly that list", async () => {
   // A fresh session object, before it adopts anything: building the seam needs no storage and no
   // session, and a method added to `OwnerServices` shows up here whoever implements it.
@@ -273,200 +284,204 @@ const DRIVE = "Identity drive: pass another session's id to every tool that take
 /** The answer the fake provider gives every session that is not driving the tools. */
 const NOTED = "Noted";
 
-it("names its own id, never another session's, on every call its tools make to owner", async () => {
-  await prepare("session-object");
+it(
+  "names its own id, never another session's, on every call its tools make to owner",
+  { meta: { home: "session-object" }, timeout: 180_000 },
+  async () => {
+    const owner = env.AGENT.getByName("owner");
 
-  const owner = env.AGENT.getByName("owner");
-
-  // The App the drive's one `github` call reads before it reaches the draft-state gate. The call is
-  // refused on authority, so no token is minted and no GitHub request is made.
-  await runInDurableObject(owner, (_, state) =>
-    state.storage.put("github:connected", {
-      app: { id: 42, slug: "dolly-test", pem: "test-pem", owner: { login: "example" } },
-    }),
-  );
-
-  // A session of its own object that A did not spawn and cannot reach: the stranger whose id every
-  // tool is handed, so a call site that took a caller from tool input would marshal B.
-  const bId = await sibling(owner);
-
-  // The spies go in only once B has settled and pushed its row: B's own calls (its facts push names
-  // itself, as it must) are not A's, and this test is about what A's tools marshal.
-  await settled(home(bId), bId);
-  await expect
-    .poll(async () => (await owner.remoteFact(bId))?.running, { timeout: 20_000 })
-    .toBe(false);
-
-  const observed = watch();
-
-  const aId = await drive(owner, DRIVE, bId);
-
-  // A's own row is stored by a push from its object: the one RPC every session object sends.
-  await expect
-    .poll(async () => (await owner.remoteFact(aId))?.running, { timeout: 20_000 })
-    .toBe(false);
-
-  // The child A spawned through spawn_task: the one session its tools may reach, and the second
-  // session whose own calls (its facts push) can appear below.
-  const childId = (await spawnedBy(home(aId)))[0];
-
-  if (childId === undefined) throw new Error("A spawned no child, so its spawn path did not run");
-
-  // The child was live while A's tools ran, so its own calls legitimately name itself there; the
-  // rest of this test drives A alone. Wait for the child's run to end and its row to be stored, so
-  // no call after this line can be the child's — every one is A's, whichever session an id names.
-  await settled(home(childId), childId);
-  await expect
-    .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
-    .toBe(false);
-
-  const beforeAlone = observed.counts();
-  const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
-
-  // `wait_for`: driven at the entry point its tool calls, with the child's id, as
-  // session-parent.test.ts drives it — the tool itself ends the turn, which would cut this run's
-  // scripted steps short. Its status read is attributed on its own below: it is a second read of
-  // the RPC `task_status` uses, so one satisfying the rule must not answer for the other.
-  const beforeWait = observed.remoteChildStatus().length;
-
-  await runInDurableObject(home(aId), async (agent: Agent) => {
-    const adopted = agent["adopted"];
-
-    if (adopted === undefined) throw new Error("A adopted no session");
-
-    await agent["ciWaiter"].waitFor(
-      adopted.conversation,
-      { kind: "session_turn", session_id: childId, timeout_minutes: 5 },
-      BACKGROUND_CONTEXT,
+    // The App the drive's one `github` call reads before it reaches the draft-state gate. The call is
+    // refused on authority, so no token is minted and no GitHub request is made.
+    await runInDurableObject(owner, (_, state) =>
+      state.storage.put("github:connected", {
+        app: { id: 42, slug: "dolly-test", pem: "test-pem", owner: { login: "example" } },
+      }),
     );
-  });
 
-  // The wait's other resolve path: a session in an object of its own that A did not spawn, which
-  // `reach` cannot place and `owner` decides through the same records (waitFrom). A is web-rooted
-  // and B has already gone quiet, so the wait answers at once and registers nothing.
-  await runInDurableObject(home(aId), async (agent: Agent) => {
-    const adopted = agent["adopted"];
+    // A session of its own object that A did not spawn and cannot reach: the stranger whose id every
+    // tool is handed, so a call site that took a caller from tool input would marshal B.
+    const bId = await sibling(owner);
 
-    if (adopted === undefined) throw new Error("A adopted no session");
+    // The spies go in only once B has settled and pushed its row: B's own calls (its facts push names
+    // itself, as it must) are not A's, and this test is about what A's tools marshal.
+    await settled(home(bId), bId);
+    await expect
+      .poll(async () => (await owner.remoteFact(bId))?.running, { timeout: 20_000 })
+      .toBe(false);
 
-    await agent["ciWaiter"].waitFor(
-      adopted.conversation,
-      { kind: "session_turn", session_id: bId, timeout_minutes: 5 },
-      BACKGROUND_CONTEXT,
+    const observed = watch();
+
+    const aId = await drive(owner, DRIVE, bId);
+
+    // A's own row is stored by a push from its object: the one RPC every session object sends.
+    await expect
+      .poll(async () => (await owner.remoteFact(aId))?.running, { timeout: 20_000 })
+      .toBe(false);
+
+    // The child A spawned through spawn_task: the one session its tools may reach, and the second
+    // session whose own calls (its facts push) can appear below.
+    const childId = (await spawnedBy(home(aId)))[0];
+
+    if (childId === undefined) throw new Error("A spawned no child, so its spawn path did not run");
+
+    // The child was live while A's tools ran, so its own calls legitimately name itself there; the
+    // rest of this test drives A alone. Wait for the child's run to end and its row to be stored, so
+    // no call after this line can be the child's — every one is A's, whichever session an id names.
+    await settled(home(childId), childId);
+    await expect
+      .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
+      .toBe(false);
+
+    const beforeAlone = observed.counts();
+    const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
+
+    // `wait_for`: driven at the entry point its tool calls, with the child's id, as
+    // session-parent.test.ts drives it — the tool itself ends the turn, which would cut this run's
+    // scripted steps short. Its status read is attributed on its own below: it is a second read of
+    // the RPC `task_status` uses, so one satisfying the rule must not answer for the other.
+    const beforeWait = observed.remoteChildStatus().length;
+
+    await runInDurableObject(home(aId), async (agent: Agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("A adopted no session");
+
+      await agent["ciWaiter"].waitFor(
+        adopted.conversation,
+        { kind: "session_turn", session_id: childId, timeout_minutes: 5 },
+        BACKGROUND_CONTEXT,
+      );
+    });
+
+    // The wait's other resolve path: a session in an object of its own that A did not spawn, which
+    // `reach` cannot place and `owner` decides through the same records (waitFrom). A is web-rooted
+    // and B has already gone quiet, so the wait answers at once and registers nothing.
+    await runInDurableObject(home(aId), async (agent: Agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("A adopted no session");
+
+      await agent["ciWaiter"].waitFor(
+        adopted.conversation,
+        { kind: "session_turn", session_id: bId, timeout_minutes: 5 },
+        BACKGROUND_CONTEXT,
+      );
+    });
+
+    const waited = observed.remoteChildStatus().slice(beforeWait);
+
+    // The wait really read the child through `owner`, and that read named A. Had the wait path sent
+    // its own `session_id` as the caller, this is the assertion that fails — `task_status`'s earlier
+    // call cannot stand in for it, and the child's id is otherwise a legitimate caller of its own
+    // facts push.
+    expect(waited.some((call) => call.target === childId)).toBe(true);
+    expect(waited.filter((call) => call.caller !== aId)).toEqual([]);
+
+    const local = await runInDurableObject(home(aId), async (agent: Agent) => {
+      const adopted = agent["adopted"];
+
+      if (adopted === undefined) throw new Error("A adopted no session");
+
+      // A's own facts push, inside the window: the one RPC every session object sends, and the only
+      // way the rule below can be asserted for it once the child is quiet.
+      agent["remoteFactsChanged"]();
+
+      // `ownsChild`: A did not spawn B, so this asks `owner` about its own edge and answers false.
+      const ownsB = await agent["spawnedByThis"](bId);
+
+      // `recordsChild`: the crash window `healPublication` covers (published, begun mark lost).
+      agent["adopted"] = { ...adopted, begun: false };
+      await agent["healPublication"]();
+
+      // `childRunFailed`: a run that ended in error with nothing reported.
+      await agent["reportRunFailed"]("identity-run", "the run failed");
+
+      // `pullOwned`: a claim queued as the github tool queues it, flushed as the alarm would.
+      agent["pullOwnedClaims"].set("example/project#8", {
+        repository: "example/project",
+        number: 8,
+        branch: "dolly/session-a",
+        attempts: 0,
+        at: Date.now(),
+      });
+      await agent["flushPullOwned"]();
+
+      // The seam's four former id arguments: none can be passed, and A's own record is what travels.
+      await agent["ownerServices"].mcp();
+      await agent["ownerServices"].mcpRefresh("linear", {
+        serverId: "server-1",
+        epoch: 1,
+        serverUrl: "https://mcp.example/sse",
+      });
+      // A worker's automations call is refused by `owner`, and the seam raises it as the tool's own
+      // failure: the RPC still went out, with A's id, which is what this run is watching.
+      await agent["ownerServices"].automations({ action: "list" }).catch(() => undefined);
+      await agent["ownerServices"].rowOrigin();
+      await agent["ownerServices"].rowPull({ repository: "example/project", number: 8 });
+
+      return { ownsB };
+    });
+
+    await expect
+      .poll(async () => (await owner.remoteFact(aId))?.seq ?? 0, { timeout: 10_000 })
+      .toBeGreaterThan(factsSeq);
+
+    // The row routes: a URL naming B is answered without an RPC about B, and A's own row is built
+    // from `owner`'s record about A.
+    expect(await home(aId).sessionRow(bId)).toBeUndefined();
+    expect((await home(aId).sessionRow(aId))?.id).toBe(aId);
+
+    // The stranger's id really reached the tools, rather than being dropped by a schema: the calls
+    // that take it were made and answered, and still nothing about B travelled as a caller.
+    const results = await toolResults(home(aId), aId);
+
+    expect(
+      results.some((result) => result.tool === "send_to_session" && result.text.includes(bId)),
+    ).toBe(true);
+    expect(results.some((result) => result.tool === "dolly" && result.text.includes(bId))).toBe(
+      true,
     );
-  });
 
-  const waited = observed.remoteChildStatus().slice(beforeWait);
+    // The rule: another session's id never reaches a caller position, whatever the tool input said.
+    expect(observed.with(bId)).toEqual([]);
 
-  // The wait really read the child through `owner`, and that read named A. Had the wait path sent
-  // its own `session_id` as the caller, this is the assertion that fails — `task_status`'s earlier
-  // call cannot stand in for it, and the child's id is otherwise a legitimate caller of its own
-  // facts push.
-  expect(waited.some((call) => call.target === childId)).toBe(true);
-  expect(waited.filter((call) => call.caller !== aId)).toEqual([]);
+    // And it is not merely absent: every explicit site and the four former-id seam methods really ran
+    // with A's id, so the assertion above has something to be about.
+    expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
 
-  const local = await runInDurableObject(home(aId), async (agent: Agent) => {
-    const adopted = agent["adopted"];
+    // The rule over the whole run: every call of every watched RPC names A, except the three the
+    // child makes for itself — its facts push, the MCP scope it reads, and `owner`'s own publication
+    // reads of it. No exemption by id beyond those, so a `task_status` read that sent its target as
+    // the caller fails here: the `wait_for` read that comes later cannot answer for it.
+    for (const [rpc, seen] of Object.entries(observed.byRpc()))
+      if (!CHILD_CALLS.has(rpc))
+        expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
 
-    if (adopted === undefined) throw new Error("A adopted no session");
+    // ... and the same over the window in which the child is quiet and only A can call, for every
+    // RPC including those three: whatever the child legitimately said while it was live, A may not
+    // say here with its id either.
+    for (const [rpc, seen] of Object.entries(observed.byRpc()))
+      expect({
+        rpc,
+        since: seen.slice(beforeAlone[rpc] ?? 0).filter((caller) => caller !== aId),
+      }).toEqual({ rpc, since: [] });
 
-    // A's own facts push, inside the window: the one RPC every session object sends, and the only
-    // way the rule below can be asserted for it once the child is quiet.
-    agent["remoteFactsChanged"]();
+    // The three the child may name itself in are exercised in that window too, so the exemption above
+    // cannot hide an A-side call made with the child's id: each of them has a call after the child
+    // went quiet, and every one of those named A.
+    expect(
+      [...CHILD_CALLS]
+        .filter((rpc) => (observed.byRpc()[rpc]?.length ?? 0) > (beforeAlone[rpc] ?? 0))
+        .sort(),
+    ).toEqual([...CHILD_CALLS].sort());
 
-    // `ownsChild`: A did not spawn B, so this asks `owner` about its own edge and answers false.
-    const ownsB = await agent["spawnedByThis"](bId);
+    // A third party is impossible too: over the whole run the only sessions named as callers are A
+    // and the child A spawned, whose own calls name itself as any session does while it is live.
+    expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
 
-    // `recordsChild`: the crash window `healPublication` covers (published, begun mark lost).
-    agent["adopted"] = { ...adopted, begun: false };
-    await agent["healPublication"]();
-
-    // `childRunFailed`: a run that ended in error with nothing reported.
-    await agent["reportRunFailed"]("identity-run", "the run failed");
-
-    // `pullOwned`: a claim queued as the github tool queues it, flushed as the alarm would.
-    agent["pullOwnedClaims"].set("example/project#8", {
-      repository: "example/project",
-      number: 8,
-      branch: "dolly/session-a",
-      attempts: 0,
-      at: Date.now(),
-    });
-    await agent["flushPullOwned"]();
-
-    // The seam's four former id arguments: none can be passed, and A's own record is what travels.
-    await agent["ownerServices"].mcp();
-    await agent["ownerServices"].mcpRefresh("linear", {
-      serverId: "server-1",
-      epoch: 1,
-      serverUrl: "https://mcp.example/sse",
-    });
-    // A worker's automations call is refused by `owner`, and the seam raises it as the tool's own
-    // failure: the RPC still went out, with A's id, which is what this run is watching.
-    await agent["ownerServices"].automations({ action: "list" }).catch(() => undefined);
-    await agent["ownerServices"].rowOrigin();
-    await agent["ownerServices"].rowPull({ repository: "example/project", number: 8 });
-
-    return { ownsB };
-  });
-
-  await expect
-    .poll(async () => (await owner.remoteFact(aId))?.seq ?? 0, { timeout: 10_000 })
-    .toBeGreaterThan(factsSeq);
-
-  // The row routes: a URL naming B is answered without an RPC about B, and A's own row is built
-  // from `owner`'s record about A.
-  expect(await home(aId).sessionRow(bId)).toBeUndefined();
-  expect((await home(aId).sessionRow(aId))?.id).toBe(aId);
-
-  // The stranger's id really reached the tools, rather than being dropped by a schema: the calls
-  // that take it were made and answered, and still nothing about B travelled as a caller.
-  const results = await toolResults(home(aId), aId);
-
-  expect(
-    results.some((result) => result.tool === "send_to_session" && result.text.includes(bId)),
-  ).toBe(true);
-  expect(results.some((result) => result.tool === "dolly" && result.text.includes(bId))).toBe(true);
-
-  // The rule: another session's id never reaches a caller position, whatever the tool input said.
-  expect(observed.with(bId)).toEqual([]);
-
-  // And it is not merely absent: every explicit site and the four former-id seam methods really ran
-  // with A's id, so the assertion above has something to be about.
-  expect(observed.with(aId).sort()).toEqual(CALLER_RPCS);
-
-  // The rule over the whole run: every call of every watched RPC names A, except the three the
-  // child makes for itself — its facts push, the MCP scope it reads, and `owner`'s own publication
-  // reads of it. No exemption by id beyond those, so a `task_status` read that sent its target as
-  // the caller fails here: the `wait_for` read that comes later cannot answer for it.
-  for (const [rpc, seen] of Object.entries(observed.byRpc()))
-    if (!CHILD_CALLS.has(rpc))
-      expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
-
-  // ... and the same over the window in which the child is quiet and only A can call, for every
-  // RPC including those three: whatever the child legitimately said while it was live, A may not
-  // say here with its id either.
-  for (const [rpc, seen] of Object.entries(observed.byRpc()))
-    expect({
-      rpc,
-      since: seen.slice(beforeAlone[rpc] ?? 0).filter((caller) => caller !== aId),
-    }).toEqual({ rpc, since: [] });
-
-  // The three the child may name itself in are exercised in that window too, so the exemption above
-  // cannot hide an A-side call made with the child's id: each of them has a call after the child
-  // went quiet, and every one of those named A.
-  expect(
-    [...CHILD_CALLS]
-      .filter((rpc) => (observed.byRpc()[rpc]?.length ?? 0) > (beforeAlone[rpc] ?? 0))
-      .sort(),
-  ).toEqual([...CHILD_CALLS].sort());
-
-  // A third party is impossible too: over the whole run the only sessions named as callers are A
-  // and the child A spawned, whose own calls name itself as any session does while it is live.
-  expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
-
-  expect(local.ownsB).toBe(false);
-}, 180_000);
+    expect(local.ownsB).toBe(false);
+  },
+);
 
 /** A session of its own object that A did not spawn: the stranger every tool is handed. */
 async function sibling(owner: DurableObjectStub<Agent>) {

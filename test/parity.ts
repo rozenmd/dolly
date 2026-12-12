@@ -645,7 +645,8 @@ export function forEachHome(
   afterAll(resetSessionHomesForTests);
 
   for (const home of ["owner", "session-object"] as const) {
-    it(`${name} [${home}]`, async () => {
+    // The harness prepares each home itself; `meta.prepared` tells a file-level hook not to.
+    it(`${name} [${home}]`, { meta: { prepared: true }, timeout: 60_000 }, async () => {
       await prepare(home);
 
       const run = new Home(home);
@@ -656,10 +657,10 @@ export function forEachHome(
         await abortAllDurableObjects();
         vi.restoreAllMocks();
       }
-    }, 60_000);
+    });
   }
 
-  it(`${name} [parity]`, () => {
+  it(`${name} [parity]`, { meta: { prepared: true } }, () => {
     const owner = observations.get("owner");
     const hosted = observations.get("session-object");
 

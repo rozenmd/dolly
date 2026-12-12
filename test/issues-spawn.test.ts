@@ -2,11 +2,12 @@ import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { expect, it, vi } from "vite-plus/test";
+import { expect, it, vi, beforeEach } from "vite-plus/test";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
 import { mintPublicId } from "../src/session-id";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { Home, prepare, scripted } from "./parity";
+import "./meta";
 
 /**
  * `spawn_task` may name an issue, and the spawn links the new session to it. The link is metadata
@@ -101,9 +102,12 @@ async function readOnly(home: Home) {
   });
 }
 
-it("links a spawned session to the issue its spawn names", async () => {
+/** Each scenario starts from a full reset: setup in the hook's budget, not the test's. */
+beforeEach(async () => {
   await prepare("owner");
+});
 
+it("links a spawned session to the issue its spawn names", async () => {
   const home = new Home("owner");
 
   try {
@@ -155,8 +159,6 @@ it("links a spawned session to the issue its spawn names", async () => {
 });
 
 it("redacts a spawn link's project mismatch reason", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "ABCDEF";
 
@@ -186,8 +188,6 @@ it("redacts a spawn link's project mismatch reason", async () => {
 }, 30_000);
 
 it("redacts a spawn link's unknown-project reason", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "ABCDEF";
 
@@ -215,8 +215,6 @@ it("redacts a spawn link's unknown-project reason", async () => {
 });
 
 it("checks the tracker switch before resolving any spawn issue code", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -253,8 +251,6 @@ it("checks the tracker switch before resolving any spawn issue code", async () =
 }, 30_000);
 
 it("lets the chief link an issue in another project", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -291,8 +287,6 @@ it("lets the chief link an issue in another project", async () => {
 });
 
 it("keeps the spawn when the issue cannot be linked, and says why", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -341,8 +335,6 @@ it("keeps the spawn when the issue cannot be linked, and says why", async () => 
 });
 
 it("says an issue number does not exist, rather than the tracker being unavailable", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {

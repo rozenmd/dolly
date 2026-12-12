@@ -130,6 +130,13 @@ export function IssueFormModal({
    */
   const general = form.kind === "project-manage" && form.isGeneral;
 
+  // The owner select's choices, computed once so the closed control can also carry its full label
+  // as a tooltip: a long orchestrator title ellipsizes in a 420px dialog.
+  const ownerOptions =
+    form.kind === "project-manage" ? ownerChoices(owners, form.ownerSession) : [];
+
+  const ownerLabel = ownerOptions.find((choice) => choice.value === ownerSession)?.label ?? "";
+
   const [newCode, setNewCode] = useState("");
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -545,18 +552,19 @@ export function IssueFormModal({
             <label htmlFor="project-owner">Owner session</label>
             <select
               id="project-owner"
-              className="input"
+              className="input issue-owner-select"
               value={ownerSession}
+              title={ownerLabel}
               aria-describedby="project-owner-hint"
               onChange={(event) => setOwnerSession(event.target.value)}
             >
-              {ownerChoices(owners, form.ownerSession).map((choice) => (
+              {ownerOptions.map((choice) => (
                 <option key={choice.value || "none"} value={choice.value}>
                   {choice.label}
                 </option>
               ))}
             </select>
-            <span id="project-owner-hint" className="issue-field-hint">
+            <span id="project-owner-hint" className="issue-field-hint issue-owner-hint">
               This session and the workers it starts file issues here.
             </span>
           </div>
