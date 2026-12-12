@@ -541,6 +541,10 @@ export async function recordRunSession(
 
   if (!state || !run || run.status !== "running") return false;
 
+  // A fall-back hosted this run in `owner`: its session is a conversation here, and the object
+  // creation that raced it must not name a second one on the same row.
+  if (run.conversationId !== undefined || run.taskId !== undefined) return false;
+
   run.publicId = publicId;
 
   // The request key's own record, for the day it is kept: a delivery retried after this run leaves
@@ -781,6 +785,7 @@ function admitted(state: State, key: string) {
     conversationId: recorded.conversationId,
     publicId: recorded.publicId,
     sessionId: sessionNameOf(recorded),
+    hosted: recorded.conversationId !== undefined,
   };
 }
 
@@ -849,7 +854,7 @@ function pendingAfterSave(next: Automation, previous: Readonly<State> | undefine
 
 /** What `admit`'s one commit decided, before anything outside it runs. */
 type Claim =
-  | { status: "duplicate"; sessionId?: string }
+  | { status: "duplicate"; sessionId?: string; hosted?: boolean }
   | { status: "busy"; sessionId?: string }
   | { status: "stale" }
   /** The fire is claimed and its session is created after the commit (the `automation` switch). */
@@ -903,7 +908,12 @@ export type AutomationObjectRuns = {
     payload?: string;
     agent?: IntakeAgent;
     repair?: true;
-  }) => Promise<{ publicId: string } | { error: string } | { pending: true }>;
+  }) => Promise<
+    | { publicId: string }
+    | { conversationId: ConversationId }
+    | { error: string }
+    | { pending: true }
+  >;
   /** The public id the open marker of this run's creation names, or undefined when it has none. */
   marker: (automationId: string, runKey: string) => Promise<string | undefined>;
   /**
@@ -996,6 +1006,7 @@ async function admit(
       return {
         status: "duplicate",
         ...(duplicate.sessionId !== undefined && { sessionId: duplicate.sessionId }),
+        ...(duplicate.hosted && { hosted: true }),
       };
 
     if (state.revision !== revision) return { status: "stale" };
@@ -1127,7 +1138,7 @@ async function admit(
     // leaves its open marker behind, and the row already records the id it minted. Such a duplicate
     // finishes the creation instead of answering a session nobody ever began — the creation is
     // idempotent, so the answer is still the id the row names.
-    if (claim.status === "duplicate" && objectRuns) {
+    if (claim.status === "duplicate" && objectRuns && claim.hosted !== true) {
       const open = await runtime.objectRuns.marker(id, key);
 
       if (open !== undefined) {
@@ -1140,7 +1151,12 @@ async function admit(
 
         if ("pending" in resumed) return payload !== undefined ? { status: "pending" } : claim;
 
-        if (!("error" in resumed)) return { status: "duplicate", sessionId: resumed.publicId };
+        if (!("error" in resumed))
+          return {
+            status: "duplicate",
+            sessionId:
+              "conversationId" in resumed ? String(resumed.conversationId) : resumed.publicId,
+          };
 
         // A webhook delivery that could not be admitted yet is not an answer: nothing has run its
         // body, and its sender's retry is what finishes the creation.
@@ -1161,6 +1177,11 @@ async function admit(
     agent,
     ...(payload !== undefined && { payload }),
   });
+
+  // A webhook creation whose object could not confirm the body is hosted in `owner` instead: the
+  // creator answers a conversation id, exactly the shape the switch-off path returns.
+  if ("conversationId" in started)
+    return { status: "started", conversationId: started.conversationId };
 
   if ("pending" in started) return { status: "pending" };
 
@@ -1708,7 +1729,11 @@ export class Automations {
 
             if ("error" in resumed) return { status: 503, error: resumed.error };
 
-            return { status: 200, sessionId: resumed.publicId };
+            return {
+              status: 200,
+              sessionId:
+                "conversationId" in resumed ? String(resumed.conversationId) : resumed.publicId,
+            };
           }
         }
 

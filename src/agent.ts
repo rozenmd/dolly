@@ -18386,6 +18386,24 @@ export class Agent extends DurableObject<Env> {
 
     const state = await this.automationState(automationId);
     const row = state?.runs.find((entry) => entry.key === runKey);
+    const requestId = `automation:${automationId}:${runKey}`;
+
+    // A fall-back hosted this run in `owner`: the hosted task owns the outcome, so this path only
+    // discards a copy the abandoned object may have stored and removes its marker. The marker goes
+    // whether or not the object can answer: no later path may begin that copy.
+    if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+      // The hosted task owns the run; drop any abandoned object copy best-effort and the marker
+      // unconditionally, so no later path can begin that copy.
+      try {
+        await this.env.AGENT.getByName(sessionObjectName(publicId)).discardStoredBegin(requestId);
+      } catch {
+        // Best-effort only; the marker going is what prevents a begin.
+      }
+
+      await this.abandonRunMarker(automationId, runKey);
+
+      return "kept";
+    }
 
     // A row that is not running cannot be begun: this path never begins a stored copy for a run
     // nothing can list, and never releases one. A row that does not yet name this session is the
@@ -18393,7 +18411,6 @@ export class Agent extends DurableObject<Env> {
     // row names the session it would settle.
     if (row?.status !== "running" || row.publicId !== publicId) return "open";
 
-    const requestId = `automation:${automationId}:${runKey}`;
     const answer = await this.runCreationAnswer(publicId, requestId);
 
     if ("unknown" in answer) return "unknown";
@@ -18533,7 +18550,12 @@ export class Agent extends DurableObject<Env> {
     agent?: IntakeAgent;
     /** Set by the repair, which has no request in hand: a webhook run's body cannot be rebuilt. */
     repair?: true;
-  }): Promise<{ publicId: string } | { error: string } | { pending: true }> {
+  }): Promise<
+    | { publicId: string }
+    | { conversationId: ConversationId }
+    | { error: string }
+    | { pending: true }
+  > {
     this.ownerOnly();
 
     // The creating path's own clock, kept in memory only: a creation that spends too long before its
@@ -18560,6 +18582,11 @@ export class Agent extends DurableObject<Env> {
     // would begin and publish a session for a run that already has an outcome, and `owner` would
     // never settle it again. The marker is dropped by whoever settled it.
     if (run.status !== "running") return { error: "This run is no longer running" };
+
+    // A fall-back hosted this run in `owner`: its session is a conversation here, and no object
+    // creation may begin, publish or record a second one on the same row.
+    if (run.conversationId !== undefined || run.taskId !== undefined)
+      return { error: "This run is hosted here" };
 
     // Armed before the put: after it the session exists, and a crash before anything else runs no
     // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
@@ -18650,7 +18677,12 @@ export class Agent extends DurableObject<Env> {
     repair?: true;
     /** The run's row already names this session (a retry of a recorded delivery). */
     recorded?: true;
-  }): Promise<{ publicId: string } | { error: string } | { pending: true }> {
+  }): Promise<
+    | { publicId: string }
+    | { conversationId: ConversationId }
+    | { error: string }
+    | { pending: true }
+  > {
     const { publicId, automationId, runKey, trigger, at, automation } = plan;
     const requestId = `automation:${automationId}:${runKey}`;
 
@@ -18677,18 +18709,125 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in agent) return { error: agent.error };
 
+    // One adoption per run, whatever created it and however often: the object hosts one session, and
+    // a repeat of this key answers the conversation it already made.
+    const spawnKey = `automation-run:${automationId}:${runKey}`;
+    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+
+    /**
+     * Host this one webhook delivery in `owner`, exactly as the switch-off path would, when the run's
+     * own object could not confirm that it stored the body. The run row decides: only the bare claim
+     * may become hosted, in one commit, so this and `recordRunSession` serialize and whichever lands
+     * first wins. The abandoned object's marker goes immediately and its copy is discarded
+     * best-effort, so no later repair can begin it — even if the automation is deleted.
+     */
+    const hostFallback = async (): Promise<
+      { conversationId: ConversationId } | { publicId: string } | undefined
+    > => {
+      if (plan.repair === true || plan.payload === undefined) return undefined;
+
+      const hosted = await this.harness.commit(async (tx) => {
+        const index = await tx.doc(AutomationIndex);
+
+        if (!Object.hasOwn(index.automations, automationId)) return undefined;
+        const state = (await tx.doc(AutomationDoc, automationId, null)).state;
+        const row = state?.runs.find((entry) => entry.key === runKey);
+
+        if (
+          !state ||
+          !row ||
+          row.status !== "running" ||
+          row.publicId !== undefined ||
+          row.conversationId !== undefined ||
+          row.taskId !== undefined
+        )
+          return undefined;
+
+        const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        await configure(tx, conversation.id, agent);
+
+        if (automation.readOnly)
+          (await tx.doc(AgentDoc, conversation.id)).tools = [...READ_ONLY_TOOLS];
+
+        if (automation.workspace)
+          (await tx.doc(ConversationWorkspace, conversation.id)).config = workspaceConfig(
+            automation.workspace,
+            String(conversation.id),
+            { readOnly: automation.readOnly },
+          );
+
+        (await tx.doc(AutomationRunDoc, conversation.id)).run = {
+          automationId,
+          name: automation.name,
+          trigger,
+          mcpServers: [...automation.mcpServers],
+        };
+
+        const taskId = await tx.createTask(
+          AutomationRunTask,
+          {
+            automationId,
+            key: runKey,
+            content: runPrompt(automation, trigger, row.at, plan.payload),
+          },
+          {
+            conversationId: conversation.id,
+            ownership: { kind: "conversation" },
+            background: true,
+          },
+        );
+
+        row.conversationId = conversation.id;
+        row.taskId = taskId;
+
+        const request = Object.hasOwn(state.requests, runKey) ? state.requests[runKey] : undefined;
+
+        if (request !== undefined) {
+          delete request.publicId;
+          request.conversationId = conversation.id;
+        } else state.requests[runKey] = { at: row.at, conversationId: conversation.id };
+
+        return { conversationId: conversation.id };
+      }, BACKGROUND_CONTEXT);
+
+      if (hosted === undefined) {
+        // Lost the bare-row race: answer the session the winner recorded, if it recorded one.
+        const after = (await this.automationState(automationId))?.runs.find(
+          (entry) => entry.key === runKey,
+        );
+
+        if (after?.publicId !== undefined) return { publicId: after.publicId };
+
+        if (after?.conversationId !== undefined) return { conversationId: after.conversationId };
+
+        return undefined;
+      }
+
+      // The hosted task owns the body now. Drop the abandoned object creation's marker and copy
+      // best-effort; deleting the marker is what makes "never begin it" true.
+      try {
+        await stub.discardStoredBegin(requestId);
+      } catch {
+        // Best-effort only.
+      }
+
+      await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+      return hosted;
+    };
+
     // A webhook creation that spent its window before its own adoption has nothing safe to store: the
     // repair may already have released the row (it found no copy and no submission), and writing the
     // copy now would leave one nothing ever begins. Give up before the adopt, as the inline path
     // does; the sender is told the delivery has not run and may retry, and the row, marker and any
     // copy are the repair's to settle.
-    if (plan.repair !== true && trigger === "webhook" && Date.now() - at > RUN_CREATION_WINDOW_MS)
-      return { pending: true };
+    if (plan.repair !== true && trigger === "webhook" && Date.now() - at > RUN_CREATION_WINDOW_MS) {
+      const fallback = await hostFallback();
 
-    // One adoption per run, whatever created it and however often: the object hosts one session, and
-    // a repeat of this key answers the conversation it already made.
-    const spawnKey = `automation-run:${automationId}:${runKey}`;
-    const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
+      if (fallback !== undefined) return fallback;
+
+      return { pending: true };
+    }
 
     // Everything the begin writes, built before the adoption: for a webhook run the prompt (the
     // body) and its setup are handed over with the adoption, so the sender may be answered before
@@ -18742,22 +18881,28 @@ export class Agent extends DurableObject<Env> {
         ? { requestId, prompt, at, ...(deadlineAt !== undefined && { deadlineAt }), config }
         : undefined;
 
-    let adopted;
+    let adopted: Awaited<ReturnType<typeof stub.adopt>> | "timeout";
+    let adoptTimer: ReturnType<typeof setTimeout> | undefined;
 
     try {
-      adopted = await stub.adopt({
-        publicId,
-        spawnKey,
-        model: agent.model.modelId,
-        thinkingLevel: agent.thinkingLevel,
-        kind: "automation",
-        // Its search object, exactly as a parentless web session's creation takes one: the name is
-        // kept in the session's own adopted record (nothing new in `owner`, and no `owner` record
-        // precedes the session), and a retry or the repair that finds the adoption already made
-        // leaves it alone.
-        searchShard: await this.currentSearchShard(),
-        ...(pendingBegin !== undefined && { pendingBegin }),
-      });
+      adopted = await Promise.race([
+        stub.adopt({
+          publicId,
+          spawnKey,
+          model: agent.model.modelId,
+          thinkingLevel: agent.thinkingLevel,
+          kind: "automation",
+          // Its search object, exactly as a parentless web session's creation takes one: the name is
+          // kept in the session's own adopted record (nothing new in `owner`, and no `owner` record
+          // precedes the session), and a retry or the repair that finds the adoption already made
+          // leaves it alone.
+          searchShard: await this.currentSearchShard(),
+          ...(pendingBegin !== undefined && { pendingBegin }),
+        }),
+        new Promise<"timeout">((resolve) => {
+          adoptTimer = setTimeout(() => resolve("timeout"), RUN_CREATION_STALL_MS);
+        }),
+      ]);
     } catch (error) {
       // An adoption that threw may still have committed the copy (the throw can come after the
       // transaction): the marker stays so a retry or the repair can finish it. Never a 500.
@@ -18770,11 +18915,38 @@ export class Agent extends DurableObject<Env> {
 
       await this.armWebCreationRepair();
 
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
       return { error: "The session object could not adopt the run" };
+    } finally {
+      if (adoptTimer !== undefined) clearTimeout(adoptTimer);
+    }
+
+    if (adopted === "timeout") {
+      // The RPC may still land and store a copy: the marker stays, and a fall-back hosts the run
+      // only if the row is still the bare claim; the repair discards any late copy.
+      console.warn("automation_run_adopt_timeout", {
+        event: "automation_run_adopt_timeout",
+        automationId,
+        runKey,
+      });
+      await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
+
+      return { error: "The session object did not answer the adoption" };
     }
 
     if ("error" in adopted) {
       await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
 
       return { error: adopted.error ?? "The session object refused the adoption" };
     }
@@ -18784,6 +18956,10 @@ export class Agent extends DurableObject<Env> {
     // releases the row; a retry then starts the run again.
     if (adopted.refused === true) {
       await this.armWebCreationRepair();
+
+      const fallback = await hostFallback();
+
+      if (fallback !== undefined) return fallback;
 
       return { pending: true };
     }
@@ -19090,6 +19266,25 @@ export class Agent extends DurableObject<Env> {
 
     const state = read.state;
     const row = state?.runs.find((entry) => entry.key === run.runKey);
+
+    // A fall-back hosted this run in `owner`: discard any copy its abandoned object creation stored,
+    // and never begin it. The marker goes whether or not that discard answers, so even a deleted
+    // automation cannot let a later repair begin the copy. Its `home:` and `session-origin:` stay as
+    // they are, and the never-published object session is not listed.
+    if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
+      // Best-effort: the hosted task already carries the body, and deleting the marker first is what
+      // makes "never begin it" true even if the object is unreachable or its automation is deleted
+      // before a later repair looks. An orphan copy may remain, but it can never be begun.
+      try {
+        await this.env.AGENT.getByName(sessionObjectName(answered)).discardStoredBegin(requestId);
+      } catch {
+        // The marker still goes: no copy is ever begun for a hosted row.
+      }
+
+      await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+
+      return "settled";
+    }
 
     // The automation (or the run's row) is gone: on main the task an accepted delivery created still
     // runs after its definition is deleted, and nothing settles. The stored copy is this run's task,

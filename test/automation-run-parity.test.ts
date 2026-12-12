@@ -17,7 +17,7 @@ import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
-import { Agent } from "../src/agent";
+import { Agent, type AdoptInput } from "../src/agent";
 import type { SelfQueryRequest } from "../src/self-query";
 
 /**
@@ -196,7 +196,7 @@ async function runsOf(id: string) {
   expect(response.status).toBe(200);
 
   const view = await response.json<{
-    runs: { status: string; sessionId?: string; trigger?: string }[];
+    runs: { status: string; sessionId?: string; trigger?: string; summary?: string }[];
   }>();
 
   return view.runs;
@@ -805,6 +805,68 @@ it("starts a run of every kind the same way for permissions: the trigger changes
   expect(runs[0]?.trigger).toBe("schedule");
   expect(runs[1]?.trigger).toBe("webhook");
   expect(runs[2]?.trigger).toBe("manual");
+}, 300_000);
+
+it("a fall-back hosted webhook run is a main-hosted run: settle, history, permissions", async () => {
+  const requests = model(() => answer("Parity fallback"));
+
+  await connect();
+
+  await owner().setSessionObjects(false);
+
+  const hosted = await create({ name: "Hosted parity fallback", prompt: "Triage", webhook: true });
+
+  const hostedAnswer = await owner().automationWebhook(
+    hosted.id,
+    secretOf(hosted.webhookPath),
+    '{"issue":"parity fallback"}',
+    "delivery-parity-hosted",
+  );
+
+  expect(hostedAnswer.status).toBe(202);
+
+  await expect.poll(async () => (await runsOf(hosted.id))[0]?.status).toBe("succeeded");
+
+  const hostedRun = (await runsOf(hosted.id))[0];
+
+  await owner().setSessionObjects(false, undefined, { automation: true });
+
+  const own = await create({ name: "Object parity fallback", prompt: "Triage", webhook: true });
+
+  const unreachable = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    _input: AdoptInput,
+  ) {
+    throw new Error("the session object is unreachable");
+  });
+
+  const fallbackAnswer = await owner().automationWebhook(
+    own.id,
+    secretOf(own.webhookPath),
+    '{"issue":"parity fallback"}',
+    "delivery-parity-fallback",
+  );
+
+  unreachable.mockRestore();
+
+  expect(fallbackAnswer.status).toBe(202);
+
+  await expect.poll(async () => (await runsOf(own.id))[0]?.status).toBe("succeeded");
+
+  const fallbackRun = (await runsOf(own.id))[0];
+
+  // Same row shape, trigger and settle as a run main hosts: a conversation id, not a public id.
+  expect(fallbackRun).toMatchObject({
+    status: "succeeded",
+    trigger: "webhook",
+    summary: hostedRun?.summary,
+  });
+  expect(fallbackRun?.sessionId).toMatch(/^\d+$/);
+
+  // One run each: the fall-back did not leave a second row or a second body.
+  expect(await runsOf(hosted.id)).toHaveLength(1);
+  expect(await runsOf(own.id)).toHaveLength(1);
+  expect(requests).toHaveLength(2);
 }, 300_000);
 
 /**

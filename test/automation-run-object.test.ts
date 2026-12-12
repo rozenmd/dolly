@@ -3034,14 +3034,14 @@ it("stores a webhook body whose adopt is 31–119 s late, and runs it once", asy
   ).toEqual([]);
 }, 90_000);
 
-it("refuses a hand-off that lands after its deadline, writes no copy, and runs the retry once", async () => {
+it("hosts in owner when the hand-off lands after its deadline, and runs the body once", async () => {
   let now = Date.UTC(2032, 9, 1, 0, 0);
 
   vi.spyOn(Date, "now").mockImplementation(() => now);
 
   await connect();
 
-  const requests = model(() => answer("Refused, then retried"));
+  const requests = model(() => answer("Hosted after a late hand-off"));
 
   await switchOn();
 
@@ -3049,58 +3049,55 @@ it("refuses a hand-off that lands after its deadline, writes no copy, and runs t
   const secret = secretOf(created.webhookPath!);
 
   // The creating path passes its pre-adopt guard inside the window; the object's own adopt then
-  // lands past the copy's deadline (owner's clock, plus the 30 s margin), so it must write nothing.
+  // lands past the copy's deadline and refuses the hand-off. The bare row is still owner's to host,
+  // exactly as main would, so the delivery is accepted and its body runs here once.
+  let abandoned: string | undefined;
+
   const realAdopt = Agent.prototype.adopt;
 
   const late = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
     this: Agent,
     input: AdoptInput,
   ) {
+    abandoned = input.publicId;
+
     if (input.pendingBegin !== undefined) now += RUN_CREATION_WINDOW_MS + 1_000;
 
     return realAdopt.call(this, input);
   });
 
-  const refused = await deliver(
+  const answered = await deliver(
     created.id,
     secret,
     '{"issue":"late hand-off body"}',
     "delivery-late-hand-off",
   );
 
-  expect(refused).toEqual({ status: 503, error: "This delivery has not run yet; retry it" });
+  expect(answered.status).toBe(202);
 
-  const marker = (await keysOf("owner")).find(
-    (key) => key.startsWith("create-open:run:") && key.endsWith(":webhook:delivery-late-hand-off"),
-  );
+  const id = answered.sessionId;
 
-  if (marker === undefined) throw new Error("the refused creation left no marker");
+  if (id === undefined) throw new Error("the fall-back answered no session");
 
-  const id = await stored<string>("owner", marker);
+  if (abandoned === undefined) throw new Error("the adoption was never called");
 
-  if (id === undefined) throw new Error("the marker names no session");
-
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toEqual([]);
   expect(
-    (await keysOf(sessionObjectNameOf(asPublicId(id)))).filter((key) =>
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
       key.startsWith("pending-begin:"),
     ),
   ).toEqual([]);
 
-  // The first attempt's late clock is done; the retry is a normal request at its own instant.
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect((await transcript(id)).split("late hand-off body").length - 1).toBe(1);
+  expect(requests).toHaveLength(1);
+
   late.mockRestore();
 
-  // Past the release bound the repair settles the row; the refused body was never stored, so the
-  // retry starts the one run it asked for and submits it once.
-  now += RUN_CREATION_STALL_MS + 1_000;
-
-  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
-    unfinished: 0,
-    more: false,
-  });
-
-  expect((await runsOf(created.id))[0]).toMatchObject({ status: "failed" });
-  expect(await stored("owner", marker)).toBeUndefined();
-
+  // The hosted row is the run; a retry is the duplicate it is on main, and starts nothing.
   const retried = await deliver(
     created.id,
     secret,
@@ -3108,11 +3105,243 @@ it("refuses a hand-off that lands after its deadline, writes no copy, and runs t
     "delivery-late-hand-off",
   );
 
-  expect(retried.status).toBe(202);
+  expect(retried).toEqual({ status: 200, sessionId: id });
+  expect(requests).toHaveLength(1);
+}, 90_000);
+
+it("hosts a webhook delivery in owner when its object cannot be reached, and runs the body once", async () => {
+  const requests = model(() => answer("Hosted after unreachable adopt"));
+
+  await switchOn();
+
+  const created = await create({ name: "Fallback unreachable", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  let abandoned: string | undefined;
+
+  const unreachable = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+
+    throw new Error("the session object is unreachable");
+  });
+
+  const answered = await deliver(
+    created.id,
+    secret,
+    '{"issue":"unreachable body"}',
+    "delivery-unreachable",
+  );
+
+  expect(answered.status).toBe(202);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the fall-back answered no session");
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toEqual([]);
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toEqual([]);
+
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect((await transcript(id)).split("unreachable body").length - 1).toBe(1);
+  expect(requests).toHaveLength(1);
+
+  unreachable.mockRestore();
+
+  const retried = await deliver(
+    created.id,
+    secret,
+    '{"issue":"unreachable body"}',
+    "delivery-unreachable",
+  );
+
+  expect(retried).toEqual({ status: 200, sessionId: id });
+  expect(requests).toHaveLength(1);
+}, 90_000);
+
+it("hosts the delivery when an adoption commits but its answer is lost, and never begins the copy", async () => {
+  await connect();
+
+  const requests = model(() => answer("Hosted after a lost adopt answer"));
+
+  await switchOn();
+
+  const created = await create({ name: "Fallback lost answer", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  let abandoned: string | undefined;
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const lost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+
+    throw new Error("the adoption committed, its answer was lost");
+  });
+
+  const answered = await deliver(
+    created.id,
+    secret,
+    '{"issue":"lost answer body"}',
+    "delivery-lost-answer",
+  );
+
+  expect(answered.status).toBe(202);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the fall-back answered no session");
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  const abandonedId = abandoned;
+
+  // The copy the object stored is discarded and its marker is gone: no repair can begin it.
+  expect(await keysOf("owner")).toEqual(
+    expect.not.arrayContaining([expect.stringMatching(/^create-open:run:/)]),
+  );
+
+  await expect
+    .poll(
+      async () =>
+        (await keysOf(sessionObjectNameOf(asPublicId(abandonedId)))).filter((key) =>
+          key.startsWith("pending-begin:"),
+        ),
+      { timeout: 10_000 },
+    )
+    .toEqual([]);
+
+  await expect
+    .poll(async () => (await runsOf(created.id))[0]?.status, { timeout: 20_000 })
+    .toBe("succeeded");
+
+  expect((await transcript(id)).split("lost answer body").length - 1).toBe(1);
+  expect(requests).toHaveLength(1);
+
+  lost.mockRestore();
+
+  const retried = await deliver(
+    created.id,
+    secret,
+    '{"issue":"lost answer body"}',
+    "delivery-lost-answer",
+  );
+
+  expect(retried).toEqual({ status: 200, sessionId: id });
+  expect(requests).toHaveLength(1);
+}, 90_000);
+
+it("answers the recorded object when a fall-back loses the bare-row race, and repairs its copy once", async () => {
+  await connect();
+
+  const requests = model(() => answer("Recorded before the fall-back"));
+
+  await switchOn();
+
+  const created = await create({ name: "Fallback lost race", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-record-wins";
+  const key = `webhook:${delivery}`;
+
+  let abandoned: string | undefined;
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const recorded = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+    await runInDurableObject(owner(), (owner) =>
+      owner["harness"].commit(
+        (tx) => recordRunSession(tx, created.id, key, input.publicId),
+        BACKGROUND_CONTEXT,
+      ),
+    );
+
+    throw new Error("the record landed, the answer was lost");
+  });
+
+  const answered = await deliver(created.id, secret, '{"issue":"record wins body"}', delivery);
+
+  expect(answered.status).toBe(202);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the creation answered no session");
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  expect(id).toBe(abandoned);
+  expect((await runsOf(created.id))[0]).toMatchObject({ sessionId: id });
+
+  const marker = `create-open:run:${created.id}:${key}`;
+
+  expect(await stored("owner", marker)).toBe(id);
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
 
   await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect((await transcript(id)).split("record wins body").length - 1).toBe(1);
+  expect(await stored("owner", marker)).toBeUndefined();
 
-  expect((await transcript(retried.sessionId!)).split("late hand-off body").length - 1).toBe(1);
+  recorded.mockRestore();
+}, 90_000);
+
+it("keeps a hosted fall-back run going after its automation is deleted", async () => {
+  await connect();
+
+  const requests = model(() => answer("Hosted, then deleted"));
+
+  await switchOn();
+
+  const created = await create({ name: "Fallback deleted", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+
+  const unreachable = vi.spyOn(Agent.prototype, "adopt").mockImplementation(() => {
+    throw new Error("the session object is unreachable");
+  });
+
+  const answered = await deliver(
+    created.id,
+    secret,
+    '{"issue":"deleted after fallback body"}',
+    "delivery-deleted-fallback",
+  );
+
+  expect(answered.status).toBe(202);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the fall-back answered no session");
+
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  // The hosted task is main's accepted task: deleting the automation does not stop or rerun it.
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect((await transcript(id)).split("deleted after fallback body").length - 1).toBe(1);
+  expect((await api(`/automations/${created.id}`)).status).toBe(404);
+
+  unreachable.mockRestore();
 }, 90_000);
 
 it("releases a deleted automation's marker when its object has no stored copy", async () => {
