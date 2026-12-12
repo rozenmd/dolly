@@ -5259,9 +5259,12 @@ export class Agent extends DurableObject<Env> {
 
     const agent = await this.githubIntakeAgent(delivery);
 
-    if ("error" in agent) return { error: agent.error };
+    if ("error" in agent) return { createError: agent.error };
 
     await this.arm({ active: true });
+
+    if (!sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github"))
+      return await this.githubDeliverLegacy(delivery, agent);
 
     const created = await this.createSessionObject(githubSessionCreation(delivery, agent));
 
@@ -5269,7 +5272,9 @@ export class Agent extends DurableObject<Env> {
 
     const winner = (await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads[key];
 
-    return winner?.id !== undefined ? await this.githubDeliverLegacy(delivery) : created;
+    return winner?.id !== undefined
+      ? await this.githubDeliverLegacy(delivery)
+      : { createError: created.error };
   }
 
   async githubRepairThread(key: string, id: string): Promise<GitHubRepairThreadAnswer> {
@@ -5310,22 +5315,25 @@ export class Agent extends DurableObject<Env> {
     return { retry: "publicId" in repaired && repaired.publicId === id };
   }
 
-  private async githubDeliverLegacy(delivery: GitHubDelivery): Promise<GitHubGetOrCreateAnswer> {
+  private async githubDeliverLegacy(
+    delivery: GitHubDelivery,
+    agent?: IntakeAgent,
+  ): Promise<GitHubGetOrCreateAnswer> {
     const admitted = await Effect.runPromise(
-      admitGitHub(
-        this.harness,
-        this.githubTask,
-        delivery,
-        undefined,
-        this.githubReviewRun(delivery),
-      ),
+      admitGitHub(this.harness, this.githubTask, delivery, agent, this.githubReviewRun(delivery)),
     );
 
-    if (admitted.error !== undefined) return { error: admitted.error };
+    if (admitted.error !== undefined)
+      return agent === undefined ? { error: admitted.error } : { createError: admitted.error };
 
     if (admitted.hostedElsewhere !== undefined) return { publicId: admitted.hostedElsewhere };
 
     if (!admitted.duplicate) this.sessionsChanged("writer:github", [String(admitted.id)]);
+
+    if (admitted.created && admitted.conversation !== undefined && agent?.startedOn !== undefined)
+      await Effect.runPromise(
+        this.startOnFallback(admitted.conversation, agent.startedOn, agent.thinkingLevel),
+      );
 
     await this.arm({ active: true });
 
