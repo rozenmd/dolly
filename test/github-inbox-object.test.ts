@@ -1345,6 +1345,7 @@ it("warns about an inbox thread mismatch outside the storage transaction", async
     });
     storage.transaction = async (closure) => {
       inTransaction = true;
+
       try {
         return await transaction(closure);
       } finally {
