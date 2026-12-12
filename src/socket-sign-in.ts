@@ -9,6 +9,7 @@ import {
   type AuthFeedFrame,
   type SocketHostPurpose,
 } from "./auth-contract";
+import { devSignedIn } from "./dev-seed";
 import type { Env } from "./env";
 
 /**
@@ -42,11 +43,12 @@ export const SID_RECHECK_MS = 60_000;
 export const SID_CHECK_TIMEOUT_MS = 2_000;
 
 /**
- * Whether this deployment signs browsers in at all. Seeded dev mode (`DEV_SIGNED_IN`) has no
- * sign-in: its sockets are untagged on purpose and nothing can close them.
+ * Whether this deployment signs browsers in at all. Seeded dev mode has no sign-in — the same
+ * predicate the seed itself uses (`devSignedIn`) — so its sockets are untagged on purpose and
+ * nothing can close them.
  */
 export function signInInForce(env: Env): boolean {
-  return env.DEV_SIGNED_IN !== "1";
+  return !devSignedIn(env);
 }
 
 /**

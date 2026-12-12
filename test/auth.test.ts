@@ -13,7 +13,12 @@ import {
 } from "../src/auth-cookie";
 import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE, type AuthDeviceList } from "../src/auth-contract";
 import type { Env } from "../src/env";
-import { SignInGuard, checkSocketHost, untaggedRefusal } from "../src/socket-sign-in";
+import {
+  SignInGuard,
+  checkSocketHost,
+  signInInForce,
+  untaggedRefusal,
+} from "../src/socket-sign-in";
 import { BUILD } from "../src/build";
 import { headers as signedIn, signIn, signInBrowser } from "./session";
 
@@ -2200,11 +2205,29 @@ describe("sockets accepted before a build enforced sign-in", () => {
 
   it("leaves dev-seed mode alone, where there is no sign-in to enforce", async () => {
     const result = await untagged(
-      (state) => new SignInGuard(state, { ...env, DEV_SIGNED_IN: "1" }, "agent"),
+      (state) =>
+        new SignInGuard(
+          state,
+          { ...env, ACCESS_LOCAL_DEV: "true", DEV_SIGNED_IN: "true" },
+          "agent",
+        ),
     );
 
     expect(result.frames).toEqual(['{"type":"sessions"}']);
     expect(result.closed).toEqual([]);
+  });
+
+  it("knows seeded mode by the same predicate the seed itself uses", async () => {
+    // `devSignedIn` requires both bindings, and both are the string "true"; the launcher's `1` is
+    // not what the Worker reads.
+    // SAFETY: `signInInForce` reads only these two bindings, and neither is set here.
+    expect(signInInForce({} as Env)).toBe(true);
+    // SAFETY: the same, with one of the two set.
+    expect(signInInForce({ ACCESS_LOCAL_DEV: "true" } as Env)).toBe(true);
+    // SAFETY: the same, with the other.
+    expect(signInInForce({ DEV_SIGNED_IN: "true" } as Env)).toBe(true);
+    // SAFETY: both, exactly as `test/worker/vite.config.ts` sets them for the seed.
+    expect(signInInForce({ ACCESS_LOCAL_DEV: "true", DEV_SIGNED_IN: "true" } as Env)).toBe(false);
   });
 
   it("refuses an upgrade that carries no sign-in wherever sign-in is in force", async () => {
@@ -2212,9 +2235,12 @@ describe("sockets accepted before a build enforced sign-in", () => {
     const production = {} as Env;
 
     expect(untaggedRefusal(production, undefined)?.status).toBe(503);
-    expect(untaggedRefusal({ ...env, DEV_SIGNED_IN: "1" }, undefined)).toBeUndefined();
+    // SAFETY: `untaggedRefusal` reads `ACCESS_LOCAL_DEV` and `DEV_SIGNED_IN`, both set here.
+    const seeded = { ACCESS_LOCAL_DEV: "true", DEV_SIGNED_IN: "true" } as Env;
+
+    expect(untaggedRefusal(seeded, undefined)).toBeUndefined();
     expect(untaggedRefusal(production, "s".repeat(22))).toBeUndefined();
-    expect(untaggedRefusal({ ...env, DEV_SIGNED_IN: "1" }, "s".repeat(22))).toBeUndefined();
+    expect(untaggedRefusal(seeded, "s".repeat(22))).toBeUndefined();
   });
 });
 
