@@ -1,4 +1,3 @@
-// Summarize bytes and actual feed forms from the local benchmark trace.
 import { readFile } from "node:fs/promises";
 
 const events = JSON.parse(await readFile(process.argv[2], "utf8"));

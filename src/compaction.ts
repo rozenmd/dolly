@@ -7,7 +7,6 @@ import type { CompactionSettings } from "@earendil-works/pi-durable";
 const COMPACT_AT_TOKENS = 440_000;
 const PI_RESERVE_TOKENS = 16_384;
 
-/** Cap large model windows without making smaller windows compact earlier than Pi's default. */
 export function compactionSettings(models: readonly Model<Api>[]): CompactionSettings {
   const modelOverrides: Record<string, { reserveTokens: number }> = {};
 

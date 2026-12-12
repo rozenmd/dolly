@@ -14,19 +14,11 @@ import { CLAUDE_CODE_API_KEY, CLAUDE_CODE_BASE_URL } from "./claude-code";
 
 type AnthropicStream = typeof streamSimple;
 
-/** Sends Claude requests through Claude Code (src/claude-code.ts) while `active` says so. */
 export type ClaudeCodeRoute = {
   readonly active: () => boolean;
   readonly fetch: (request: Request) => Promise<Response>;
 };
 
-/**
- * Point a request at Claude Code instead of Anthropic: the bridge's address and API key, the
- * provider session and context window it maps onto a Claude Code session, and no Anthropic message
- * threads or mid-conversation system messages, so every request carries the whole conversation as
- * the plain user and assistant messages the bridge accepts. A caller's own fetch is kept: it owns
- * the transport (the live probe uses it to report what came back).
- */
 function viaClaudeCode<TOptions extends StreamOptions>(
   fn: StreamFunction<"anthropic-messages", TOptions>,
   route: ClaudeCodeRoute,
@@ -54,7 +46,7 @@ function viaClaudeCode<TOptions extends StreamOptions>(
       {
         ...model,
         baseUrl: CLAUDE_CODE_BASE_URL,
-        // Only user and assistant messages: effort and system text go in the top-level fields.
+
         compat: {
           ...model.compat,
           supportsMessageThreads: false,
@@ -68,7 +60,6 @@ function viaClaudeCode<TOptions extends StreamOptions>(
   };
 }
 
-/** A fetch that hands each request to Claude Code. */
 export const claudeCodeFetch =
   (route: ClaudeCodeRoute): typeof fetch =>
   (input, init) =>
@@ -89,7 +80,6 @@ export const AnthropicSetup = Schema.Struct({
 
 export const AnthropicProbe = Schema.Struct({ model: Schema.optional(AnthropicModel) });
 
-/** Eager HTTP adapter: never load the Node-only interactive OAuth flow or run a CLI in the Worker. */
 export function claudeProvider(
   onHeaders?: (headers: Record<string, string>) => void,
   wrapStream: (fn: AnthropicStream) => AnthropicStream = (fn) => fn,
@@ -122,7 +112,6 @@ export const anthropicStatus = (credentials: Credentials) =>
 export const saveAnthropic = (credentials: Credentials, input: typeof AnthropicSetup.Type) =>
   credentials.locked(
     Effect.gen(function* () {
-      // Open Session likewise removes line-wrapping whitespace from `claude setup-token` output.
       const token = input.token.replace(/\s+/g, "");
 
       if (!/^sk-ant-oat01-[A-Za-z0-9_-]{20,}$/.test(token))
@@ -136,7 +125,6 @@ export const saveAnthropic = (credentials: Credentials, input: typeof AnthropicS
     }),
   );
 
-/** Explicit, bounded, real inference probe. No retries, refresh, tool execution or conversation side effects. */
 export const testAnthropic = (
   credentials: Credentials,
   input: typeof AnthropicProbe.Type,
@@ -224,11 +212,6 @@ export const testAnthropic = (
     };
   });
 
-/**
- * Claude Code's request to Anthropic on its way out of the container (src/claude-code.ts): the
- * placeholder it authenticates with is dropped and the owner's setup token sent instead, so the
- * token never enters the container. Only the owner Agent holds it.
- */
 export const claudeCodeUpstream = (credentials: Credentials, request: Request) =>
   Effect.gen(function* () {
     const credential = Option.getOrUndefined(yield* credentials.get("anthropic"));

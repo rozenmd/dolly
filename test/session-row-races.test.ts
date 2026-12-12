@@ -26,7 +26,6 @@ async function setup() {
     return [await create(), await create()] as const;
   });
 
-  // Finish first-seen migrations and warm both independent scoped baselines.
   await SELF.fetch("https://worker/api/sessions", { headers });
   const list = await SELF.fetch("https://worker/api/sessions?scope=active", { headers });
   const version = Number(/^"(\d+):active"$/.exec(list.headers.get("ETag")!)?.[1]);
@@ -48,7 +47,7 @@ it.each(["list read", "competing writes"] as const)(
       const original = instance["projectSessions"].bind(instance);
       const read = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
-      // Hold a real writer after taking its snapshot, as if its read finished last.
+
       instance["projectSessions"] = async (...args) => {
         const snapshot = await original(...args);
 
@@ -86,7 +85,6 @@ it.each(["list read", "competing writes"] as const)(
 
     expect(latest).toBeGreaterThan(version);
 
-    // DOLLY_TEST independently rebuilds and compares fields, membership and counts on each 304.
     for (const scope of ["active", "all"]) {
       const url = `https://worker/api/sessions?scope=${scope}`;
 
@@ -94,7 +92,6 @@ it.each(["list read", "competing writes"] as const)(
         headers: { ...headers, "If-None-Match": `"${latest}:${scope}"` },
       });
 
-      // A read racing an unfinished write invalidates other baselines rather than vouching for them.
       expect(result.status).toBe(race === "list read" && scope === "all" ? 200 : 304);
       expect(result.headers.get("ETag")).toBe(`"${latest}:${scope}"`);
 

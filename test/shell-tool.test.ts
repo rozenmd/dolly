@@ -9,18 +9,11 @@ import { runCancellable } from "../src/shell-output";
 import { Live, Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
 
-/**
- * The shell tool runs through Pi, the Agent Durable Object and the Sandbox Durable Object's RPC
- * surface, including the live output callback and cancellation. Only the container process is
- * simulated; test/container/sandbox.test.ts runs real commands.
- */
-
 type Script = (
   write: (text: string, stream?: "stdout" | "stderr") => void,
   stopped: Promise<number>,
 ) => Promise<number>;
 
-/** A stream the test writes to through its controller. */
 function writableStream() {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
 
@@ -33,10 +26,8 @@ function writableStream() {
   return { stream, controller };
 }
 
-/** What job.py status reports for a job id. */
 type JobReports = (id: string) => object;
 
-/** A process that exits 0 at once without output. */
 function finishedProcess(stdout = "") {
   const stream = (text: string) =>
     new ReadableStream<Uint8Array>({
@@ -54,7 +45,6 @@ function finishedProcess(stdout = "") {
   };
 }
 
-/** A container whose commands are scripts: each gets a writer for stdout and stderr and a promise of the signal that stops it. */
 function fakeContainer(
   scripts: Record<string, Script>,
   jobs: JobReports = () => ({ state: "missing" }),
@@ -64,11 +54,10 @@ function fakeContainer(
   return {
     kills,
     running: true,
-    // The command travels in DOLLY_COMMAND; argv carries only the fixed wrapper script.
+
     exec: async (argv: string[], options: { env?: Record<string, string> }) => {
       const command = options.env?.["DOLLY_COMMAND"];
 
-      // The Sandbox's own housekeeping: installing the job supervisor, and its status reports.
       if (command === undefined) {
         const [, , , action, directory] = argv;
 
@@ -90,7 +79,6 @@ function fakeContainer(
           streams[stream].controller.enqueue(new TextEncoder().encode(text)),
         stop.promise,
       ).then((code) => {
-        // The reader may already have been cancelled, as a stopped command's is.
         for (const { controller } of Object.values(streams))
           try {
             controller.close();
@@ -179,7 +167,6 @@ async function toolResults(id: string) {
     }));
 }
 
-/** Start a session whose model makes `calls` to shell, on a sandbox running `scripts`. */
 async function start(
   calls: readonly { arguments: object }[],
   scripts: Record<string, Script>,
@@ -248,7 +235,7 @@ it(
       build: async (write) => {
         write("compiling\n");
         await release.promise;
-        // More than Pi keeps of a tool's output, then a new line while still running.
+
         write(`${"x".repeat(99)}\n`.repeat(600));
         write("linking\n");
         await linked.promise;
@@ -261,10 +248,9 @@ it(
     const live = async () =>
       (await liveTools(id)).find((tool) => tool.name === "shell")?.output ?? "";
 
-    // The first line shows while the command is still running.
     await expect.poll(live, { timeout: 15_000 }).toContain("compiling");
     release.resolve();
-    // So does the newest line once the output outgrows what Pi keeps.
+
     await expect.poll(live, { timeout: 15_000 }).toContain("linking");
     linked.resolve();
 
@@ -275,7 +261,7 @@ it(
 
     expect(result!.isError).toBe(false);
     expect(output.exitCode).toBe(0);
-    // The end of the output is kept: that is where summaries and errors are.
+
     expect(output.stdout).toMatch(/^\[\d+ earlier bytes omitted\]\n/);
     expect(output.stdout).toMatch(/build finished\n$/);
     expect(output.stdout.length).toBeLessThan(33_000);
@@ -288,7 +274,6 @@ it(
   async () => {
     const { id, container } = await start([{ arguments: { command: "hang", timeout: 1 } }], {
       hang: async (write, stopped) => {
-        // Both streams' tails, JSON-escaped, are far beyond Pi's 50 KiB result limit.
         write(`${'"'.repeat(40_000)}\nwaiting forever\n`);
         write(`${"\\".repeat(40_000)}\nstill waiting\n`, "stderr");
 
@@ -302,7 +287,6 @@ it(
 
     const [result] = await toolResults(id);
 
-    // The result fits whole, so it still parses and keeps the job and both streams' ends.
     expect(new TextEncoder().encode(result!.text).length).toBeLessThanOrEqual(48 * 1024);
     expect(JSON.parse(result!.text)).toMatchObject({
       stdout: expect.stringMatching(/^\[\d+ earlier bytes omitted\]\n"+\nwaiting forever\n$/),
@@ -311,7 +295,7 @@ it(
       background: { id: expect.stringMatching(/^job-/), movedAfterSeconds: 1 },
       note: expect.stringContaining("do not poll"),
     });
-    // Not stopped: SIGUSR1 only tells its supervisor to stop forwarding output to the call.
+
     expect(container.kills).toEqual([{ command: "hang", signal: 10 }]);
   },
 );
@@ -347,7 +331,6 @@ it(
     });
     expect(started.background.movedAfterSeconds).toBeUndefined();
 
-    // The suite finishes: the waiter's next look reports it as a message in the session.
     reported = true;
 
     const notice = async () =>
@@ -375,7 +358,6 @@ it(
   "runs a complete command whose call carries a stray extra field",
   { timeout: 45_000 },
   async () => {
-    // Argument shapes GPT sent that failed validation with "unknown field" (papercuts log).
     const calls = [
       { command: "one", x: 0 },
       { command: "two", "}": "x" },
@@ -470,12 +452,10 @@ it("stops a run whose cancel reached the Sandbox first", async () => {
 
   expect(await sandbox.cancel("early")).toBe(false);
 
-  // A cancelled run resolves across the RPC boundary rather than rejecting: workerd logs every
-  // rejected Durable Object RPC as "Uncaught (in promise)", which made each stop look like a bug.
   expect(await sandbox.runUntilCancelled("never", {}, { executionId: "early" })).toEqual({
     cancelled: true,
   });
-  // It never started, so there was nothing to kill.
+
   expect(container.kills).toEqual([]);
 });
 
@@ -505,8 +485,6 @@ it("reports a stopped run as a value over RPC and rejects only the caller's runC
     return outcome;
   });
 
-  // Let the run start before stopping it, as the shell tool's abort does.
-  // (Polled: a promise resolved inside the Durable Object would resume this test in its context.)
   await expect.poll(() => started, { timeout: 10_000 }).toBe(true);
   abort.abort();
 
@@ -517,11 +495,10 @@ it("reports a stopped run as a value over RPC and rejects only the caller's runC
 
   expect(stopped).toBeInstanceOf(OperationError);
   expect(stopped).toMatchObject({ message: "The command was cancelled" });
-  // The RPC itself resolved: nothing rejected inside the Sandbox for workerd to report.
+
   expect(outcomes).toEqual([{ cancelled: true }]);
   expect(container.kills).toEqual([{ command: "never", signal: 15 }]);
 
-  // A real failure still rejects (called in the object, so the expected error is not logged).
   const failure = await runInDurableObject(sandbox, (instance) =>
     instance.runUntilCancelled("unknown", {}, { executionId: "other" }).then(
       () => undefined,

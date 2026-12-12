@@ -9,19 +9,11 @@ import { attachmentPath, filesNote } from "./attachment-files";
 import { documentBlock } from "./document-block";
 import type { Env } from "./env";
 
-/**
- * Local development only (`DOLLY_DEV_SIGNED_IN=1 pnpm dev:sandbox`): every request is signed in
- * as a seeded owner, without a cookie, and one session with a short transcript is seeded, so a
- * preview browser (which sends no cookies) can render signed-in pages. Needs both bindings, and
- * only test/worker/vite.config.ts can set DEV_SIGNED_IN; the production config sets
- * ACCESS_LOCAL_DEV to "false" and declares no DEV_SIGNED_IN (scripts/config.test.mjs).
- */
 export const devSignedIn = (env: Env) =>
   env.ACCESS_LOCAL_DEV === "true" && env.DEV_SIGNED_IN === "true";
 
 export const DEV_OWNER = { id: 1, login: "octocat" } as const;
 
-/** Presentation-only GitHub status for the local seed. Never stored as an App or credentials. */
 export const DEV_GITHUB_APP = {
   connected: true,
   owner: DEV_OWNER.login,
@@ -54,10 +46,6 @@ const assistant = (content: AssistantMessage["content"], timestamp: number): Ass
   timestamp,
 });
 
-/**
- * The seeded transcript: a prompt, a shell call and its output, and an answer, then a prompt with
- * an attached PDF and its answer.
- */
 export function devTranscript(now: number): EntryDraft[] {
   return [
     {

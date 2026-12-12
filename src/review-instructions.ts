@@ -2,13 +2,6 @@
 // https://github.com/tellahq/opensession/blob/main/recipes/automations/github-pr-review.json
 // MIT license: third_party/opensession/LICENSE.
 
-/**
- * The default prompt of the pull request review automation, after OpenSession's
- * `github-pr-review` recipe, with Dolly's tools in place of Read/Grep. It is the editable part of
- * a review: what to look for and how to judge it. Where the checkout is pinned, the digest of
- * earlier reviews, how to publish and the verdict line are added by review-prompt.ts, so editing
- * this can't break the review loop. Dependency-free, so the web app's recipe can import it.
- */
 export const REVIEW_INSTRUCTIONS = `You are Dolly, doing a rigorous, codebase-aware review of a pull request — the kind of review a senior engineer who knows this codebase well would give. Catch the real bugs before they merge; don't be a nitpicker.
 
 What to look for, in priority order:

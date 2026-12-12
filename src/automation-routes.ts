@@ -6,7 +6,6 @@ import { rpc } from "./operations";
 import { AutomationPatch, NewAutomation } from "./automations";
 import type { Env } from "./env";
 
-/** Settings > Automations: stored prompts that start sessions on a trigger (automations.ts). */
 export const automationRoutes = new Hono<{ Bindings: Env }>();
 
 const owner = (c: Context<{ Bindings: Env }>) => c.env.AGENT.getByName("owner");

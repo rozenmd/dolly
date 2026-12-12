@@ -1,25 +1,14 @@
-/**
- * Output handling for the shell tool's commands: the tail of each stream the
- * model gets back, and the live output relayed to the Agent while a command
- * runs. Commands may run for many minutes, so neither may grow without bound.
- */
-
 import * as Predicate from "effect/Predicate";
 import { OperationError } from "./operations";
 
-/** Seconds a shell tool command may run when the model does not say. */
 export const SHELL_TIMEOUT_DEFAULT_SECONDS = 600;
 
-/** The longest `timeout` the shell tool accepts, in seconds. */
 export const SHELL_TIMEOUT_MAX_SECONDS = 3600;
 
-/** Bytes of each of stdout and stderr returned to the model: the end, where errors and summaries are. */
 export const SHELL_OUTPUT_LIMIT = 32_768;
 
-/** Exit code reported for a command stopped at its timeout, as coreutils `timeout` does. */
 export const SHELL_TIMEOUT_EXIT_CODE = 124;
 
-/** The last `limit` bytes of a stream, and how many bytes came before them. */
 export class OutputTail {
   private chunks: Uint8Array[] = [];
   private retained = 0;
@@ -50,7 +39,6 @@ export class OutputTail {
     const omitted = this.total - tail.length;
     const text = new TextDecoder().decode(tail);
 
-    // A cut can land inside a UTF-8 character; drop its undecodable remains.
     return omitted
       ? `[${omitted} earlier bytes omitted]\n${text.replace(/^\uFFFD{1,3}/, "")}`
       : text;
@@ -58,13 +46,12 @@ export class OutputTail {
 }
 
 type RelayOptions = {
-  /** Longest wait before buffered output is sent, in milliseconds. */
   readonly interval: number;
-  /** Buffered characters that trigger a send at once. */
+
   readonly batch: number;
-  /** Characters buffered or in flight beyond which new output is dropped (and counted). */
+
   readonly backlog: number;
-  /** Longest wait for the last sends when the command ends, in milliseconds. */
+
   readonly drain: number;
 };
 
@@ -75,12 +62,6 @@ const RELAY_DEFAULTS: RelayOptions = {
   drain: 5_000,
 };
 
-/**
- * Sends live output to the caller in order, in batches, so a chatty command
- * costs a few RPCs a second rather than one per chunk. A slow caller cannot
- * make memory grow (output past the backlog is dropped and counted), and a
- * failed send (the caller went away) stops relaying without failing the command.
- */
 export class OutputRelay {
   private buffer = "";
   private skipped = 0;
@@ -113,7 +94,6 @@ export class OutputRelay {
     else this.timer ??= setTimeout(() => this.flush(), this.options.interval);
   }
 
-  /** Send what is buffered and wait (bounded) for every send to finish. */
   async close() {
     this.noteSkipped();
     this.flush();
@@ -158,7 +138,6 @@ export class OutputRelay {
   }
 }
 
-/** A `Sandbox.runUntilCancelled` command stopped through `Sandbox.cancel`. */
 export type RunCancelled = { readonly cancelled: true };
 
 export const RUN_CANCELLED_MESSAGE = "The command was cancelled";
@@ -168,11 +147,6 @@ export const RUN_CANCELLED: RunCancelled = { cancelled: true };
 export const isRunCancelled = <A>(outcome: A | RunCancelled): outcome is RunCancelled =>
   Predicate.hasProperty(outcome, "cancelled") && outcome.cancelled === true;
 
-/**
- * Run a sandbox command that `signal` can stop. A Durable Object RPC in flight cannot be cancelled,
- * so aborting asks the Sandbox to stop the run by its execution ID. The Sandbox reports the stop as
- * a value (a rejected RPC is logged by workerd as an uncaught exception); this rejects with it.
- */
 export async function runCancellable<A extends object>(
   sandbox: { cancel(executionId: string): boolean | Promise<boolean> },
   signal: AbortSignal | undefined,
@@ -205,20 +179,14 @@ export async function runCancellable<A extends object>(
   }
 }
 
-/**
- * Bytes of the serialized shell result, safely below the 50 KiB Pi keeps of a tool result: past
- * that Pi cuts the text, which would split the JSON and lose `exitCode` and `timedOut`.
- */
 export const SHELL_RESULT_MAX_BYTES = 48 * 1024;
 
 const OMITTED = /^\[(\d+) earlier bytes omitted\]\n/;
 
 const byteLength = (text: string) => new TextEncoder().encode(text).length;
 
-/** Bytes a string takes inside serialized JSON, without its quotes. */
 const escapedLength = (text: string) => byteLength(JSON.stringify(text)) - 2;
 
-/** Drop at least `bytes` bytes from the start of a stream's text, keeping an accurate omission note. */
 function dropStart(text: string, bytes: number) {
   const marker = OMITTED.exec(text);
   const earlier = marker ? Number(marker[1]) : 0;
@@ -229,12 +197,10 @@ function dropStart(text: string, bytes: number) {
   return `[${earlier + cut} earlier bytes omitted]\n${rest}`;
 }
 
-/** Trim the start of `text` until it takes at most `budget` bytes inside JSON. */
 function fitStream(text: string, budget: number) {
   let fitted = text;
 
   for (let size = escapedLength(fitted); size > budget; size = escapedLength(fitted)) {
-    // Escaping can make a byte take up to six; cut in proportion so each step frees enough.
     const raw = byteLength(fitted);
     fitted = dropStart(fitted, Math.ceil(((size - budget) * raw) / size) + 8);
 
@@ -244,11 +210,6 @@ function fitStream(text: string, budget: number) {
   return fitted;
 }
 
-/**
- * Serialize a shell result within {@link SHELL_RESULT_MAX_BYTES}, trimming the start of stdout and
- * stderr as needed. Each stream may use half the room; one that needs less leaves the rest to the
- * other. Sizes are measured as serialized, since JSON escaping can make text grow up to six times.
- */
 export function serializeShellResult<
   R extends { readonly stdout: string; readonly stderr: string },
 >(result: R, maxBytes = SHELL_RESULT_MAX_BYTES) {

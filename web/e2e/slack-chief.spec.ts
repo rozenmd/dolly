@@ -16,7 +16,6 @@ const signedIn = {
 
 const CHANNEL = "#engineering-announcements-and-releases";
 
-/** The chief's transcript: a Slack DM, a channel mention and a message typed in the web app. */
 function entries(start: number) {
   const answer = (id: number, text: string, at: number) => ({
     id,
@@ -130,11 +129,9 @@ test("labels the chief's Slack messages with who sent them and where, without th
     await expect(prompts.nth(1)).toContainText(`From Slack · Grace Hopper · ${CHANNEL}`);
     await expect(prompts.nth(2)).toContainText("You");
 
-    // The header and channel note are for the model only.
     await expect(page.getByText("[Slack message from", { exact: false })).toHaveCount(0);
     await expect(page.getByText("Other people in this channel", { exact: false })).toHaveCount(0);
 
-    // A long channel name is cut short instead of widening the row past the bubble.
     const fits = await prompts
       .nth(1)
       .locator(".prompt-origin")

@@ -84,7 +84,7 @@ mkdir -p remotes/another-owner
     { name: "workspace", input: { action: "status" } },
     { name: "workspace", input: { action: "diff" } },
     { name: "workspace", input: { action: "commit", message: "Fix answer" } },
-    // open_pull_request pushes the session branch itself before asking GitHub.
+
     {
       name: "workspace",
       input: { action: "open_pull_request", title: "Fix answer", body: "Tests passed" },
@@ -141,7 +141,7 @@ mkdir -p remotes/another-owner
         expect(instructions).toContain("Fixture repository verification");
         expect(instructions).toContain(".agents/skills/verify/SKILL.md");
         expect(instructions).not.toContain("Fixture full skill instructions");
-        // The owner is credited as co-author; the agent adds the trailer itself.
+
         expect(instructions).toContain(
           "Commit trailers: Co-authored-by: octocat <1+octocat@users.noreply.github.com>",
         );
@@ -200,15 +200,12 @@ mkdir -p remotes/another-owner
     if (url.hostname === "api.github.com") {
       if (url.pathname.endsWith("/installation")) return Response.json({ id: 7 });
 
-      // The bot user's id makes its noreply address link commits to the bot account.
       if (url.pathname === "/users/fixture%5Bbot%5D") {
         expect(new Headers(init?.headers).has("Authorization")).toBe(false);
 
         return Response.json({ id: 9001, login: "fixture[bot]" });
       }
 
-      // The repository is public and the App can also reach a private one, so the push below is
-      // scanned for that one's name in the working sandbox, beside the git push it checks.
       if (url.pathname === "/app/installations")
         return Response.json([{ id: 7, account: { login: "another-owner" } }]);
 
@@ -223,7 +220,6 @@ mkdir -p remotes/another-owner
       if (url.pathname.endsWith("/access_tokens")) {
         const scope = JSON.parse(String(init?.body)).repositories;
 
-        // Listing the installation's repositories takes an unscoped token.
         if (scope !== undefined) expect(scope).toEqual(["project"]);
 
         return Response.json({
@@ -237,13 +233,12 @@ mkdir -p remotes/another-owner
 
         expect(pull.base).toBe("main");
         expect(
-          // The mock runs inside the Agent: create its RPC stub in that I/O context.
           await env.SANDBOX.getByName(remoteName).run(
             `git --git-dir=remotes/another-owner/project.git log -1 --format='%s|%an|%ae|%cn|%ce' refs/heads/${pull.head}`,
           ),
         ).toMatchObject({
           exitCode: 0,
-          // The App's bot authors and commits; no run carries the owner's own git identity.
+
           stdout:
             "Fix answer|fixture[bot]|9001+fixture[bot]@users.noreply.github.com|fixture[bot]|9001+fixture[bot]@users.noreply.github.com\n",
         });
@@ -463,17 +458,17 @@ ln -s dirty.txt dirty-link`);
     expect(live.stdout).toContain("AM staged.txt");
     expect(await snapshotPointer()).toEqual(answeredTurn);
     expect(await sandbox.run("exit 7")).toMatchObject({ exitCode: 7 });
-    // Agents reach for ripgrep by default; the image ships it in every checkout.
+
     expect(await sandbox.run("rg --version")).toMatchObject({
       exitCode: 0,
       stdout: expect.stringContaining("ripgrep"),
     });
-    // jq for JSON and file for identifying files; without them agents fall back to Python.
+
     expect(await sandbox.run("jq --version && file --version")).toMatchObject({
       exitCode: 0,
       stdout: expect.stringMatching(/^jq-1\.[\s\S]*file-5\./),
     });
-    // They also run `python` (not only python3) and `ss` for listening ports.
+
     expect(await sandbox.run("python --version && ss -V")).toMatchObject({
       exitCode: 0,
       stdout: expect.stringMatching(/^Python 3\.[\s\S]*iproute2/),

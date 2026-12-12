@@ -11,7 +11,6 @@ const github = {
   senders: ["octocat"],
 };
 
-/** What GET /api/settings/model reports, as the Settings page reads it. */
 type Defaults = {
   model: string | null;
   effective: string;
@@ -28,20 +27,17 @@ type Defaults = {
   };
 };
 
-/** The changes the Models settings send: only the fields the owner set. */
 const Change = Schema.Struct({
   fallbackModel: Schema.optional(Schema.NullOr(Schema.String)),
   fallbackThinkingLevel: Schema.optional(Schema.NullOr(Schema.String)),
   fallbackSpeed: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-/** The changes a session's model menu sends for its workers' fallback. */
 const WorkerChange = Schema.Struct({
   workerFallbackModel: Schema.optional(Schema.NullOr(Schema.String)),
   workerFallbackThinkingLevel: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-/** The server's saved state for one test: the owner's defaults and one orchestrator's worker settings. */
 type Server = {
   defaults: Defaults;
   worker: Record<string, string | null>;
@@ -69,7 +65,6 @@ function server(): Server {
   };
 }
 
-/** One orchestrator, whose model menu carries the Workers rows and their fallback. */
 const sessions = (value: Server) => [
   {
     id: "orch",
@@ -85,10 +80,6 @@ const sessions = (value: Server) => [
   },
 ];
 
-/**
- * Serve the Settings page and the orchestrator's model menu from `value`: a PUT changes it, as the
- * real routes do, so a reload reads back what the owner saved.
- */
 async function routeApi(page: Page, value: Server) {
   await page.route("**/api/**", (route) => {
     const request = route.request();
@@ -101,7 +92,6 @@ async function routeApi(page: Page, value: Server) {
 
       value.workerChanges.push({ id, body: change });
 
-      // Clearing a field removes it, as the Agent does: the session list omits unset ones.
       for (const [field, setting] of Object.entries(change)) {
         if (setting === null) delete value.worker[field];
         else value.worker[field] = setting;
@@ -154,11 +144,6 @@ async function routeApi(page: Page, value: Server) {
   await page.routeWebSocket("**/api/events", () => {});
 }
 
-/**
- * Each control's box fully in the window, its own text not cut off, and the page not scrolled
- * sideways: what "nothing overflows or is clipped" means here. A row's value may ellipsise by
- * design, but a control whose label doesn't fit is clipped.
- */
 const fits = (page: Page, selectors: string[]) =>
   page.evaluate((selectors) => {
     const measure = (element: Element) => {
@@ -186,7 +171,6 @@ const fits = (page: Page, selectors: string[]) =>
     };
   }, selectors);
 
-/** The open model menu's box, all four sides inside the window. */
 const menuBox = (page: Page) =>
   page.evaluate(() => {
     const rect = document.querySelector(".model-control-menu")?.getBoundingClientRect();
@@ -202,7 +186,6 @@ const menuBox = (page: Page) =>
     };
   });
 
-/** Open a session's model menu at its Workers rows, where its workers' fallback lives. */
 async function openWorkers(page: Page) {
   await page.locator("#session-model").click();
   await page.locator("[data-row='workers']").click();
@@ -223,7 +206,6 @@ for (const viewport of [
     await routeApi(page, value);
     await page.goto("/settings/models", { waitUntil: "networkidle" });
 
-    // With nothing chosen, the row says plainly what a session does when its model runs out.
     await expect(
       page.getByText("None: a session whose model runs out stops with a notice"),
     ).toBeVisible();
@@ -242,7 +224,6 @@ for (const viewport of [
     await page.locator("#fallback-speed").click();
     await page.getByRole("option", { name: "Fast" }).click();
 
-    // Each pick saves on its own, so wait for all three instead of racing the last request.
     await expect
       .poll(() => value.changes)
       .toEqual([
@@ -251,7 +232,6 @@ for (const viewport of [
         { fallbackSpeed: "fast" },
       ]);
 
-    // Saved on the server: a fresh load shows the fallback with its own effort and speed.
     await page.reload({ waitUntil: "networkidle" });
 
     await expect(page.locator("#fallback-model")).toHaveAttribute("data-value", "claude-opus-5-5");
@@ -264,7 +244,6 @@ for (const viewport of [
       page.getByText("Sessions move onto it when their model runs out of usage or can't run"),
     ).toBeVisible();
 
-    // The controls fit the window, and their own text fits them, at either width.
     await page.evaluate(() =>
       document.querySelector("#fallback-speed")?.scrollIntoView({ block: "center" }),
     );
@@ -279,7 +258,6 @@ for (const viewport of [
         },
       });
 
-    // Clear it: the row says None again and nothing will move a session.
     await page.locator("#fallback-model").click();
     await page.getByRole("option", { name: "None", exact: true }).click();
 
@@ -304,20 +282,17 @@ for (const viewport of [
     const pill = page.locator("#session-model");
     await expect(pill).toBeVisible();
 
-    // Into the Workers rows: with no fallback saved, the row says None and nothing switches.
     await openWorkers(page);
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(/Fallback\s*None/);
     await expect(page.locator("[data-row='workers-fallback-effort']")).toHaveText(
       /Fallback effort\s*Medium/,
     );
 
-    // The menu fits the window at either width, its longest row and all.
     await expect.poll(() => menuBox(page)).toEqual({ inside: true });
 
     await page.locator("[data-row='workers-fallback-model']").click();
     await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
 
-    // The fallback has its own effort, saved next to it.
     await openWorkers(page);
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
       /Fallback\s*Claude Opus 5\.5/,
@@ -325,7 +300,6 @@ for (const viewport of [
     await page.locator("[data-row='workers-fallback-effort']").click();
     await page.getByRole("option", { name: "Low" }).click();
 
-    // The worker fallback is the session's own settings: the right route, the right keys.
     await expect
       .poll(() => value.workerChanges)
       .toEqual([
@@ -333,7 +307,6 @@ for (const viewport of [
         { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
       ]);
 
-    // Saved on the server: reopening the menu shows both.
     await openWorkers(page);
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
       /Fallback\s*Claude Opus 5\.5/,
@@ -342,7 +315,6 @@ for (const viewport of [
       /Fallback effort\s*Low/,
     );
 
-    // Clearing it back to None switches nothing again.
     await page.locator("[data-row='workers-fallback-model']").click();
     await page.getByRole("option", { name: "None", exact: true }).click();
 

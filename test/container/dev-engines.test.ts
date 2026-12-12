@@ -7,7 +7,7 @@ import { devEnginesLockfile } from "./dev-engines-lockfile";
 it("installs with the pnpm a repository pins only through devEngines.packageManager", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   const config = workspaceConfig({ repository: "fixture/dev-engines" }, "dev-engines");
-  // Not latest, so the shim must report the pinned release rather than whatever npx resolves.
+
   const pinned = "12.20.0";
 
   const manifest = JSON.stringify({
@@ -48,7 +48,6 @@ touch /workspace/ready`,
     const status = await sandbox.waitForDependencies();
     expect(status, JSON.stringify(status)).toMatchObject({ state: "ready" });
 
-    // Later shells, in the checkout and below it, get the pinned release from the PATH shim.
     expect(
       await sandbox.run(
         `set -eu

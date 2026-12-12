@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { SUBSCRIPTION_MODELS, modelName, shortModelName } from "./model-select";
 
-/**
- * The model menu's subscription choices: the one list the session control, Settings' model rows
- * and an automation's picker all read (model-select.tsx `useModels`). GPT-6.3 Astra is an option
- * added ahead of the generation it follows; nothing else in the list moves, and the empty
- * "Default" choice stays first, so no default changes.
- */
-
 const CHATGPT = "ChatGPT subscription";
 const CLAUDE = "Claude subscription";
 
@@ -23,7 +16,6 @@ describe("the model menu's subscription choices", () => {
       "gpt-6-luna",
     ]);
 
-    // One row each: the new option is added, not swapped in for the model it follows.
     expect(new Set(SUBSCRIPTION_MODELS.map((option) => option.value)).size).toBe(
       SUBSCRIPTION_MODELS.length,
     );

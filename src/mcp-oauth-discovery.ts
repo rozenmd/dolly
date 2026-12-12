@@ -1,13 +1,3 @@
-/**
- * OAuth discovery for remote MCP servers, ported from Opensession's mcp-oauth-discovery.ts:
- * RFC 9728 protected-resource metadata for the server resource, then RFC 8414 / OIDC
- * authorization-server metadata. No credentials, redirects or recursive discovery, bounded
- * bodies, and one deadline for the whole lookup.
- *
- * Differences from Opensession: a Worker has no DNS lookup to vet private addresses with, so a
- * metadata URL on another origin must simply be HTTPS (the configured origin is already trusted).
- */
-
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -15,11 +5,10 @@ export interface OauthDiscovery {
   resource?: string;
   scopes?: string[];
   endpoints: { authorize: string; token: string; register?: string };
-  /** The AS accepts an HTTPS URL as client_id (Client ID Metadata Documents). */
+
   clientIdMetadataDocument?: true;
 }
 
-/** A definitive absence can be cached; transport failures must be retried soon. */
 export class OauthDiscoveryError extends Error {
   constructor(readonly transient: boolean) {
     super("No valid OAuth authorization-server metadata for this MCP resource");
@@ -29,7 +18,6 @@ export class OauthDiscoveryError extends Error {
 const MAX_METADATA_BYTES = 64 * 1024;
 const DISCOVERY_TIMEOUT_MS = 10_000;
 
-/** OAuth endpoints receive codes, verifiers and tokens, so every one must be HTTPS. */
 function discoveryUrl(raw: string, resource: URL): URL {
   if (raw.length > 4096) throw new Error("Invalid OAuth metadata URL");
   const url = new URL(raw);
@@ -46,14 +34,12 @@ function discoveryUrl(raw: string, resource: URL): URL {
   return url;
 }
 
-/** RFC 9728 protected-resource metadata, as far as discovery needs it. */
 const ProtectedResource = Schema.Struct({
   resource: Schema.String,
   authorization_servers: Schema.NonEmptyArray(Schema.String),
   scopes_supported: Schema.optional(Schema.Array(Schema.String)),
 });
 
-/** RFC 8414 authorization-server metadata, as far as discovery needs it. */
 const AuthorizationServer = Schema.Struct({
   issuer: Schema.String,
   authorization_endpoint: Schema.String,
@@ -62,7 +48,6 @@ const AuthorizationServer = Schema.Struct({
   client_id_metadata_document_supported: Schema.optional(Schema.Boolean),
 });
 
-/** A bounded JSON metadata body decoded with `schema`; invalid documents throw. */
 async function metadata<A, I>(response: Response, schema: Schema.Codec<A, I>): Promise<A> {
   if (!response.ok || !response.body) {
     void response.body?.cancel().catch(() => {});
@@ -106,8 +91,6 @@ async function metadata<A, I>(response: Response, schema: Schema.Codec<A, I>): P
   return decoded.value;
 }
 
-/** Only Bearer challenges may supply resource_metadata. Split on commas outside quoted strings
- * so a Basic realm cannot smuggle a discovery parameter. */
 function challengeMetadata(header: string): string | undefined {
   if (header.length > 8192) return undefined;
   let bearer = false;
@@ -125,8 +108,6 @@ function challengeMetadata(header: string): string | undefined {
   return undefined;
 }
 
-/** RFC 9728 binds the document to the requested resource. Like the MCP SDK, also accept a
- * same-origin parent path, but never a sibling path, a longer path, or one with a query. */
 function coversResource(raw: string, requested: URL): boolean {
   const advertised = new URL(raw);
 
@@ -155,7 +136,6 @@ export async function discoverMcpOauth(serverUrl: string): Promise<OauthDiscover
   const signal = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS);
   let transient = false;
 
-  /** Whether this lookup may succeed later: a timeout or a transport failure. */
   const noteFailure = (transportFailure: boolean) => {
     transient ||= signal.aborted || transportFailure;
   };
@@ -178,7 +158,6 @@ export async function discoverMcpOauth(serverUrl: string): Promise<OauthDiscover
     return response;
   };
 
-  // Validate the configured target too (notably userinfo, fragments and schemes).
   discoveryUrl(serverUrl, resourceUrl);
   let advertised: string | undefined;
 
@@ -221,10 +200,9 @@ export async function discoverMcpOauth(serverUrl: string): Promise<OauthDiscover
     }
   }
 
-  // Keep legacy origin-only AS discovery for servers without RFC 9728 metadata.
   const asCandidates = new Set([
     ...wellKnown(new URL(issuer), "oauth-authorization-server"),
-    // OIDC's standard form appends to the issuer path; also support insertion.
+
     ...wellKnown(new URL(issuer), "openid-configuration").reverse(),
   ]);
 
@@ -232,8 +210,6 @@ export async function discoverMcpOauth(serverUrl: string): Promise<OauthDiscover
     try {
       const as = await metadata(await request(candidate), AuthorizationServer);
 
-      // Advertised issuers must match exactly. For the legacy origin guess, accept the root
-      // slash that URL serialization inserts.
       if (resource ? as.issuer !== issuer : new URL(as.issuer).href !== new URL(issuer).href)
         continue;
 

@@ -8,12 +8,6 @@ import { Live, Snapshot } from "../src/transcript";
 import { fallbackEffort, modelError, resetAt } from "../src/model-capabilities";
 import { FALLBACK_ENTRY, MODEL_NOTICE_ENTRY, type SessionMetadata } from "../src/model-defaults";
 
-/**
- * Fallback is the owner's choice (model-defaults.ts): nothing moves a session onto a model the owner
- * did not pick, and a fallback runs at the effort and speed saved with it. These run through the
- * Worker's routes and Pi's harness, with the provider's HTTP answers mocked.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 type Body = Record<string, string | boolean | number | null>;
@@ -33,7 +27,6 @@ const listed = async (id: string) =>
     await (await call("/sessions")).json<{ id: string; model: string; thinkingLevel?: string }[]>()
   ).find((session) => session.id === id);
 
-/** The entries a session's transcript holds of one kind. */
 const Note = Schema.Struct({
   from: Schema.optional(Schema.String),
   to: Schema.optional(Schema.String),
@@ -44,7 +37,6 @@ const Note = Schema.Struct({
   text: Schema.optional(Schema.String),
 });
 
-/** The notes of one kind a session's transcript holds. */
 const entriesOf = async (id: string, kind: string) =>
   (await read(id)).entries
     .filter((entry) => entry.kind === kind)
@@ -53,7 +45,6 @@ const entriesOf = async (id: string, kind: string) =>
 const runFailed = async (id: string) =>
   Schema.decodeUnknownSync(Live)((await read(id)).docs["pi.live"]).runFailure?.reason;
 
-/** A one-line Claude answer over SSE. */
 function claudeReply(text: string) {
   const events = [
     {
@@ -86,7 +77,6 @@ function claudeReply(text: string) {
   );
 }
 
-/** What ChatGPT answers once the subscription's usage limit is reached. */
 const usageLimit = () =>
   Response.json(
     {
@@ -99,7 +89,6 @@ const usageLimit = () =>
     { status: 429 },
   );
 
-/** What the inference service answers while it is overloaded: a 429 that is not a usage limit. */
 const overloaded = () =>
   Response.json(
     {
@@ -111,7 +100,6 @@ const overloaded = () =>
     { status: 429 },
   );
 
-/** Claude's answer once its session limit is reached. */
 const claudeLimit = () =>
   Response.json(
     {
@@ -130,7 +118,6 @@ async function connectClaude() {
   });
 }
 
-/** Connects OpenCode Go with a list read just now, so no background read of the list starts. */
 async function connectGo() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put("credential:opencode-go", { type: "api_key", key: "test-go-key" });
@@ -141,7 +128,6 @@ async function connectGo() {
   });
 }
 
-/** Moves a session's stored return time, as if the provider's reset time had passed. */
 const setReturnAt = (id: string, returnAt: number) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const conversation = await state.storage.get<string>(`session:${id}`);
@@ -153,7 +139,6 @@ const setReturnAt = (id: string, returnAt: number) =>
       await state.storage.put(key, { ...metadata, fallback: { ...fallback, returnAt } });
   });
 
-/** Sends a message and waits until the run has ended, answered or failed. */
 async function send(id: string, content = "hi") {
   expect(
     (await call(`/sessions/${id}/messages`, "POST", { content, requestId: crypto.randomUUID() }))
@@ -200,7 +185,6 @@ it("ends a run on a usage limit with a notice when no fallback is set, and does 
 
   await expect.poll(() => runFailed(id), { timeout: 20_000 }).toBe("model_error");
 
-  // Claude is connected, but nothing moves the session onto it: the owner chose no fallback.
   expect(hosts).toEqual(["api.openai.com"]);
   expect(await listed(id)).toMatchObject({ model: "gpt-6-luna" });
   expect(await entriesOf(id, FALLBACK_ENTRY)).toEqual([]);
@@ -232,7 +216,6 @@ it("switches to exactly the saved fallback, at the effort saved with it, whateve
     return hosts.at(-1) === "api.openai.com" ? usageLimit() : claudeReply("Finished on Claude");
   });
 
-  // The session is at Max; the fallback runs at Medium, the effort the owner saved with it.
   const { id } = await (
     await call("/sessions", "POST", { model: "gpt-6-sol", thinkingLevel: "max" })
   ).json<{ id: string }>();
@@ -270,7 +253,6 @@ it("retries an overloaded 429 instead of treating it as a usage limit, then fall
   await send(id);
   await answered(id, "Finished on Claude");
 
-  // Pi retried on the same model before the fallback ever took over.
   const openai = hosts.filter((host) => host === "api.openai.com").length;
   expect(openai).toBeGreaterThan(1);
   expect(hosts.at(-1)).toBe("api.anthropic.com");
@@ -316,7 +298,6 @@ it("never selects a model other than the session's own or the owner's fallback, 
     return hosts.at(-1) === "api.openai.com" ? usageLimit() : claudeReply("Finished on Claude");
   });
 
-  // Auto-fallback on, no fallback chosen: the session stays where it is.
   const bare = await (
     await call("/sessions", "POST", { model: "gpt-6-luna", autoFallback: true })
   ).json<{ id: string }>();
@@ -325,7 +306,6 @@ it("never selects a model other than the session's own or the owner's fallback, 
   await expect.poll(() => runFailed(bare.id), { timeout: 20_000 }).toBe("model_error");
   expect(await listed(bare.id)).toMatchObject({ model: "gpt-6-luna" });
 
-  // The owner's fallback is the only model a session can move onto.
   await call("/settings/model", "PUT", { fallbackModel: "claude-opus-5-5" });
 
   const chosen = await (
@@ -339,7 +319,6 @@ it("never selects a model other than the session's own or the owner's fallback, 
   expect(moved).toEqual(["claude-opus-5-5"]);
   expect(await listed(chosen.id)).toMatchObject({ model: "claude-opus-5-5" });
 
-  // OpenCode Go is connected and runnable throughout, and nothing was ever sent to it.
   expect(hosts).not.toContain("opencode.ai");
 }, 40_000);
 
@@ -377,7 +356,6 @@ it("refuses a start on an unusable model when auto-fallback is off, naming the m
     return claudeReply("Should not run");
   });
 
-  // The owner saves a fallback but switches auto-fallback off: it may never take a run.
   const saved = await call("/settings/model", "PUT", {
     model: "gpt-6-sol",
     fallbackModel: "claude-opus-5-5",
@@ -386,13 +364,11 @@ it("refuses a start on an unusable model when auto-fallback is off, naming the m
 
   expect(saved.status).toBe(200);
 
-  // A new session starts on the saved default while it can run.
   const created = await call("/sessions", "POST", {});
   expect(created.status).toBe(201);
   const { id } = await created.json<{ id: string }>();
   expect(await listed(id)).toMatchObject({ model: "gpt-6-sol" });
 
-  // ChatGPT goes away: starting a new session is refused, not moved onto the fallback.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
   });
@@ -404,7 +380,6 @@ it("refuses a start on an unusable model when auto-fallback is off, naming the m
   expect(error).toContain("gpt-6-sol can't run");
   expect(error).toContain("Auto-fallback is off");
 
-  // The next message to a session already on that model is refused at the start too, at no provider.
   const message = await call(`/sessions/${id}/messages`, "POST", {
     content: "hi",
     requestId: crypto.randomUUID(),
@@ -438,7 +413,6 @@ it("names both models and stops when the fallback runs out too: no chain", async
   await send(id);
   await expect.poll(() => runFailed(id), { timeout: 20_000 }).toBe("model_error");
 
-  // Each subscription was asked once; nothing bounced the session back or on again.
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
   const [notice] = await entriesOf(id, MODEL_NOTICE_ENTRY);
@@ -466,7 +440,6 @@ it("returns to the configured model once its wait has passed, and falls back aga
   await answered(id, "Finished on Claude");
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
 
-  // The wait has passed: the next run starts on the configured model, which runs out again.
   await setReturnAt(id, Date.now() - 1_000);
   hosts.length = 0;
   await send(id, "again");
@@ -516,7 +489,6 @@ it("keeps the session on its fallback until the wait has passed", async () => {
   await send(id, "still waiting");
   await answered(id, "Finished on Claude");
 
-  // Not yet due: the second run goes straight to the fallback, which doesn't call OpenAI at all.
   expect(hosts).toEqual(["api.anthropic.com"]);
   expect(await listed(id)).toMatchObject({ model: "claude-opus-5-5" });
 }, 40_000);
@@ -535,12 +507,10 @@ it("starts a session on its fallback when its own model can't run, and refuses t
     await call("/sessions", "POST", { model: "gpt-6-sol", thinkingLevel: "high" })
   ).json<{ id: string }>();
 
-  // ChatGPT goes away: the session's own model can't run.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
   });
 
-  // No fallback: the message is refused with the reason, and nothing runs.
   const refused = await call(`/sessions/${id}/messages`, "POST", {
     content: "hi",
     requestId: crypto.randomUUID(),
@@ -550,7 +520,6 @@ it("starts a session on its fallback when its own model can't run, and refuses t
   expect(await refused.text()).toContain("gpt-6-sol can't run");
   expect(hosts).toEqual([]);
 
-  // With a fallback: the session starts on it, at the effort saved with it, and records what it returns to.
   await call("/settings/model", "PUT", {
     fallbackModel: "claude-opus-5-5",
     fallbackThinkingLevel: "low",
@@ -628,14 +597,10 @@ it("titles new sessions on the fallback's provider while the saved default can't
 it("titles a session on a connected provider when the saved default and its fallback can't run", async () => {
   await connectClaude();
 
-  // A session on Claude, while the saved default is ChatGPT's.
   const created = await call("/sessions", "POST", { model: "claude-opus-5-5" });
   expect(created.status).toBe(201);
   const { id } = await created.json<{ id: string }>();
 
-  // ChatGPT goes away, so neither the saved default nor its fallback can run: there is nothing a
-  // new session could start on. A title is a utility call, not a session's model, so it still uses
-  // a connected provider's cheapest title model rather than leaving the session untitled.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.delete("credential:openai");
   });
@@ -677,7 +642,6 @@ it("classifies each provider's failures: usage, transient and other", () => {
   const now = Date.UTC(2026, 11, 8, 10, 0, 0);
 
   const cases: [Parameters<typeof modelError>[0], string, ReturnType<typeof modelError>][] = [
-    // ChatGPT: the usage limit, with the time it resets in seconds.
     [
       "openai",
       '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}',
@@ -693,19 +657,19 @@ it("classifies each provider's failures: usage, transient and other", () => {
       "has reached their Subscription Sharing usage limit",
       { kind: "usage", resetsAt: undefined },
     ],
-    // The same limit, sent with wording that would otherwise read as a transient "try again later".
+
     [
       "openai",
       '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached. Please try again later.","resets_in_seconds":3600}}',
       { kind: "usage", resetsAt: now + 3_600_000 },
     ],
-    // An exhausted OpenAI quota or credit balance, which has no reset time.
+
     [
       "openai",
       '{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details"}}',
       { kind: "usage", resetsAt: undefined },
     ],
-    // A per-minute quota is a throttle, not the subscription's usage: retried, like a rate limit.
+
     [
       "openai",
       'Quota exceeded for quota metric "Generate requests per minute" and limit "Requests per minute" of service "generativelanguage.googleapis.com"',
@@ -716,17 +680,17 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded: 20 requests per minute"}}',
       { kind: "transient" },
     ],
-    // A per-day or per-month quota metric is the subscription's usage, not a throttle.
+
     [
       "openai",
       'Quota exceeded for quota metric "tokens per day" and limit "Tokens per day" of service "generativelanguage.googleapis.com"',
       { kind: "usage", resetsAt: undefined },
     ],
-    // ChatGPT's per-minute rate limit is a bare rate limit: retried, not a usage limit.
+
     ["openai", "Rate limit reached for requests", { kind: "transient" }],
-    // A 429 with nothing in its body is still just a rate limit.
+
     ["openai", "429", { kind: "transient" }],
-    // A 429 the service sends while overloaded is transient.
+
     [
       "openai",
       '{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}',
@@ -734,7 +698,7 @@ it("classifies each provider's failures: usage, transient and other", () => {
     ],
     ["openai", '503 {"error":{"message":"Service unavailable"}}', { kind: "transient" }],
     ["openai", "fetch failed", { kind: "transient" }],
-    // Pi raises this when the Responses stream stops before its terminal event: a broken connection.
+
     [
       "openai",
       "OpenAI Responses stream ended before a terminal response event",
@@ -750,7 +714,7 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"error":{"type":"invalid_request_error","message":"Unsupported parameter: temperature"}}',
       { kind: "other" },
     ],
-    // Claude: the session limit, with its reset time (UTC), and the credit limit.
+
     [
       "anthropic",
       "You've hit your session limit · resets 12:50pm (UTC)",
@@ -786,13 +750,13 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be positive"}}',
       { kind: "other" },
     ],
-    // OpenCode Go: "rate-limited" once its window is used up; a bare 429 is transient; 403 without a plan is other.
+
     [
       "opencode-go",
       "429 rate-limited: the 5-hour limit is used up",
       { kind: "usage", resetsAt: undefined },
     ],
-    // Go's own usage-limit error type, which its API sends as a 429 with a message.
+
     [
       "opencode-go",
       'opencode-go API error (429): {"error":{"type":"GoUsageLimitError","message":"Weekly limit reached. Enable available balance usage to continue."}}',
@@ -814,7 +778,6 @@ it("classifies each provider's failures: usage, transient and other", () => {
 it("reads a reset time only from a payload that gives one", () => {
   const now = Date.UTC(2026, 11, 8, 13, 0, 0);
 
-  // Claude's time has passed for today: it means tomorrow's.
   expect(resetAt("resets 12:50pm (UTC)", now)).toBe(Date.UTC(2026, 11, 9, 12, 50));
   expect(resetAt('"resets_at": 1796731200', now)).toBe(1796731200_000);
   expect(
@@ -823,7 +786,7 @@ it("reads a reset time only from a payload that gives one", () => {
       now,
     ),
   ).toBe(now + 3_600_000);
-  // A limit the provider gives no time for: the caller uses its own wait.
+
   expect(resetAt('{"error":{"code":"insufficient_quota"}}', now)).toBeUndefined();
   expect(resetAt("limit reached", now)).toBeUndefined();
 });

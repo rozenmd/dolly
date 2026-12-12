@@ -22,7 +22,6 @@ import {
 } from "../lib/issues";
 import { Modal } from "./ui";
 
-/** Which create/edit dialog is open, and the values it starts from. */
 export type IssueForm =
   | { kind: "issue-create"; project: string }
   | {
@@ -38,7 +37,6 @@ export type IssueForm =
   | { kind: "project-create" }
   | { kind: "project-manage"; code: string; title: string; description: string };
 
-/** What a saved form tells the page to do next. */
 export type IssueFormResult =
   | { kind: "issue"; code: string; key: string }
   | { kind: "issue-updated"; issue: Issue }
@@ -52,7 +50,6 @@ function errorText(cause: unknown, fallback: string) {
 
 const codePattern = /^[A-Z]{3,6}$/;
 
-/** One dialog for the tracker's creates and edits. */
 export function IssueFormModal({
   form,
   projects,
@@ -248,7 +245,6 @@ export function IssueFormModal({
         return;
       }
 
-      // project-manage: rename first, so a failed rename never leaves a title update behind.
       const wanted = newCode.trim();
 
       if (wanted && !codePattern.test(wanted)) {

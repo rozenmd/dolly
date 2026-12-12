@@ -1,10 +1,8 @@
 import * as Schema from "effect/Schema";
 import { vi } from "vite-plus/test";
 
-/** The title Dolly gets for every automatic or `retitle_session` title request in these tests. */
 export const TEST_TITLE = "Test session title";
 
-/** The text a fetch would send, read without consuming the caller's body. */
 async function body(input: RequestInfo | URL, init?: RequestInit) {
   const sent = init?.body;
 
@@ -15,7 +13,6 @@ async function body(input: RequestInfo | URL, init?: RequestInit) {
   return "";
 }
 
-/** A Claude Messages SSE stream answering `text`. */
 function claude(text: string) {
   const events = [
     {
@@ -48,7 +45,6 @@ function claude(text: string) {
   );
 }
 
-/** A Codex Responses SSE stream answering `text`. */
 function codex(text: string) {
   const item = {
     type: "message",
@@ -78,18 +74,10 @@ function codex(text: string) {
   );
 }
 
-/**
- * Whether a fetch is a session title request (session-title.ts): a tool-less one-shot whose
- * prompt asks for a "short title", sent after a session's first run or by `retitle_session`.
- */
 export async function isTitleRequest(input: RequestInfo | URL, init?: RequestInit) {
   return (await body(input, init)).includes("short title");
 }
 
-/**
- * The answer to a title request, in the provider's stream format; undefined for any other request.
- * An empty `title` is an unusable answer, so the session keeps its first-line title.
- */
 export async function titleResponse(
   input: RequestInfo | URL,
   init?: RequestInit,
@@ -102,11 +90,6 @@ export async function titleResponse(
   return url.includes("/v1/messages") ? claude(title) : codex(title);
 }
 
-/**
- * Mock `globalThis.fetch` with `implementation`, answering title requests with `title` first.
- * Returns the mock behind it: title requests never reach it, so they don't take a queued
- * response or show up in its calls, and `mockImplementationOnce` still queues model answers.
- */
 export function mockFetch(implementation?: typeof fetch, title: string = TEST_TITLE) {
   const model = vi.fn<typeof fetch>(implementation);
 

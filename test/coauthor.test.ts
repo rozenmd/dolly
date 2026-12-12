@@ -38,7 +38,6 @@ it("retries a null identity only after the window, then keeps the claim", async 
   expect(await coauthor.read(load)).toEqual(identity);
   expect(calls).toBe(2);
 
-  // The claim never expires, whatever the clock says afterwards.
   now = COAUTHOR_RETRY_MS * 100;
   expect(await coauthor.read(load)).toEqual(identity);
   expect(calls).toBe(2);

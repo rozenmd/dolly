@@ -23,7 +23,6 @@ const statusText = (directory, limit = 100, extra = {}) =>
 
 const status = (directory) => JSON.parse(statusText(directory));
 
-/** Wait for a running job to settle, as the Worker's notification task does. */
 async function settled(directory) {
   for (let tries = 0; tries < 100; tries++) {
     const current = status(directory);
@@ -49,7 +48,7 @@ test(
     assert.equal(result.status, 3);
     assert.equal(result.stdout, "out");
     assert.equal(result.stderr, "err");
-    // Kept even while attached: a detach can race the exit, and the Worker removes it after use.
+
     assert.deepEqual(
       (({ state, exitCode, stdout, stderr }) => ({ state, exitCode, stdout, stderr }))(
         status(directory),
@@ -65,7 +64,6 @@ test(
   async () => {
     const directory = join(root, "detached");
 
-    // The caller stops reading at once: without detaching, the command would block on a full pipe.
     const child = spawn("python3", ["-I", script, "run", directory, "60"], {
       env: env("for i in $(seq 1 100000); do echo line$i; done; echo finished >&2; exit 5"),
       stdio: ["ignore", "pipe", "pipe"],
@@ -128,7 +126,7 @@ test("a command past its deadline is stopped and marked timed out", linux, () =>
 test("a job whose supervisor is gone is lost, and an unknown one is missing", linux, () => {
   const directory = join(root, "lost");
   spawnSync("mkdir", ["-p", directory]);
-  // As after a container was replaced: another boot, a supervisor that no longer exists.
+
   writeFileSync(
     join(directory, "meta.json"),
     JSON.stringify({ supervisorPid: 1, supervisorStart: -1, bootId: "elsewhere", startedAt: 1 }),

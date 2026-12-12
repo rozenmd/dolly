@@ -85,7 +85,6 @@ function verify(assertion: string) {
   );
 }
 
-/** Serves a certificate set and counts how often verification actually fetches it. */
 function certificates(
   respond: (call: number) => Response | Promise<Response> = () =>
     Response.json({ keys: [first.public] }),
@@ -252,7 +251,7 @@ it("bounds rotation recovery attempts during a sustained key service outage", as
   const assertion = await token({}, rotated.private);
 
   for (let i = 0; i < 8; i++) expect(await verify(assertion)).toBe("unavailable");
-  expect(calls.fetches).toBe(3); // warm-up, refresh, recovery
+  expect(calls.fetches).toBe(3);
 });
 
 it("allows overlapping non-cacheable cert responses without making them reusable", async () => {
@@ -379,13 +378,10 @@ it("keeps cached trust when a rotation refetch fails", async () => {
   expect(await verify(await token({}, rotated.private))).toBe("unavailable");
   expect(calls.fetches).toBe(2);
 
-  // The failed refetch left the fresh, unextended key set alone: the original key still verifies.
   expect(await verify(assertion)).toBe("allowed");
   expect(calls.fetches).toBe(2);
 });
 
-// app.request exercises the HTTP handler in workerd. Both requests run in the test's
-// execution context: this fixture models a stalled cert service, not a client disconnect.
 it.each(["failure", "timeout"] as const)(
   "serves a later valid request without waiting for an earlier key load (%s)",
   async (outcome) => {
