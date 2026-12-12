@@ -835,7 +835,5 @@ it("revokes every membership that resolved into the project, and leaves a fallba
   // Every row that resolved into the project goes with the ownership that let it in: the owner's
   // own row and the worker's `parent` row. A row for another project (GEN's fallback) was never
   // this project's and stays.
-  expect(await members()).toEqual([
-    { public_id: alone, project: "GEN", via: "general" },
-  ]);
+  expect(await members()).toEqual([{ public_id: alone, project: "GEN", via: "general" }]);
 });
