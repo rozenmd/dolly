@@ -1571,7 +1571,7 @@ it("cancel_wait stops delivery, and bad targets fail in the turn", async () => {
   expect(await userEntries(id)).toBe(1);
 });
 
-it("a matching webhook pulls the next poll forward; others don't", async () => {
+it("a matching webhook pulls the next poll forward and a duplicate does not wake twice", async () => {
   github.checks = [pending("lint")];
   const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
 
@@ -1601,16 +1601,18 @@ it("a matching webhook pulls the next poll forward; others don't", async () => {
   expect((await wait(id))?.id).toBe(before?.id);
 
   github.checks = [done("lint", "failure")];
-  expect(
-    await webhook("check_run", {
-      action: "completed",
-      check_run: { head_sha: "a".repeat(40), conclusion: "failure", pull_requests: [] },
-    }),
-  ).toBe(202);
+
+  const failure = {
+    action: "completed",
+    check_run: { head_sha: "a".repeat(40), conclusion: "failure", pull_requests: [] },
+  };
+
+  expect(await webhook("check_run", failure)).toBe(202);
   await expect.poll(() => github.pulls, { timeout: 4000 }).toBe(pulls + 1);
   const nudged = await wait(id);
   expect(nudged?.id).not.toBe(before?.id);
   expect(Date.parse(nudged?.next_poll ?? "")).toBe(started.at + 20_000 + 30_000);
+  expect(await webhook("check_run", failure)).toBe(202);
 
   await at(50_000);
   await at(80_000);

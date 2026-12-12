@@ -2,9 +2,15 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import { MAX_WEBHOOK_BYTES } from "./github-webhook";
 import { rpc } from "./operations";
 import type { Env } from "./env";
+
+const retryOwnerWebhook = (error: Error) =>
+  !(Predicate.hasProperty(error, "overloaded") && error.overloaded === true) &&
+  ((Predicate.hasProperty(error, "retryable") && error.retryable === true) ||
+    error.message === "Durable Object reset because its code was updated.");
 
 export class GitHubIngress extends WorkerEntrypoint<Env> {
   override async fetch(request: Request) {
@@ -23,11 +29,20 @@ export class GitHubIngress extends WorkerEntrypoint<Env> {
       const event = c.req.header("X-GitHub-Event") ?? "";
       const body = await c.req.arrayBuffer();
 
+      const callOwner = () =>
+        this.env.AGENT.getByName("owner").githubWebhook(body, signature, event);
+
       const result = await Effect.runPromise(
-        rpc(
-          "github.webhook",
-          async () => await this.env.AGENT.getByName("owner").githubWebhook(body, signature, event),
-        ),
+        rpc("github.webhook", async () => {
+          try {
+            return await callOwner();
+          } catch (error) {
+            if (!(error instanceof Error) || !retryOwnerWebhook(error)) throw error;
+            await scheduler.wait(100);
+
+            return await callOwner();
+          }
+        }),
       );
 
       return new Response(null, { status: result.status });

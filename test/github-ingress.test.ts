@@ -76,7 +76,12 @@ async function signature(body: string) {
   );
 }
 
-async function hook<A>(value: A, event = "issue_comment", suppliedSignature?: string) {
+async function hook<A>(
+  value: A,
+  event = "issue_comment",
+  suppliedSignature?: string,
+  entry = privateEntry,
+) {
   const body = JSON.stringify(value);
 
   return ingress.request(
@@ -90,9 +95,37 @@ async function hook<A>(value: A, event = "issue_comment", suppliedSignature?: st
       },
       body,
     },
-    { INGRESS: privateEntry },
+    { INGRESS: entry },
   );
 }
+
+type OwnerWebhook = ReturnType<typeof env.AGENT.getByName>["githubWebhook"];
+
+function ownerWebhookAttempts() {
+  const invoke = vi.fn(async (call: () => ReturnType<OwnerWebhook>) => await call());
+
+  const getByName = vi.fn((name: string) => {
+    const stub = env.AGENT.getByName(name);
+
+    return new Proxy(stub, {
+      get: (target, key) =>
+        key === "githubWebhook"
+          ? (...args: Parameters<OwnerWebhook>) => invoke(() => target.githubWebhook(...args))
+          : undefined,
+    });
+  });
+
+  const entry = new GitHubIngress(createExecutionContext(), {
+    ...env,
+    AGENT: new Proxy(env.AGENT, {
+      get: (_, key) => (key === "getByName" ? getByName : undefined),
+    }),
+  });
+
+  return { invoke, getByName, entry };
+}
+
+const resetError = () => new Error("Durable Object reset because its code was updated.");
 
 const open = Harness.open;
 let harnesses: Harness[] = [];
@@ -206,6 +239,82 @@ it("validates signatures over raw bytes and rejects unauthorized installations a
       204,
     );
   expect((await hook(payload)).status).toBe(503);
+});
+
+it("retries a code-update reset before the owner processes the delivery", async () => {
+  const { entry, getByName, invoke } = ownerWebhookAttempts();
+  invoke.mockRejectedValueOnce(resetError());
+
+  expect((await hook(payload, "ping", undefined, entry)).status).toBe(204);
+  expect(getByName.mock.calls).toEqual([["owner"], ["owner"]]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("uses the admission receipt when the owner reply is lost after commit", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:anthropic", {
+      type: "api_key",
+      key: `sk-ant-oat01-${"a".repeat(64)}`,
+    });
+  });
+  const { entry, getByName, invoke } = ownerWebhookAttempts();
+  let taskId: string | undefined;
+  invoke.mockImplementationOnce(async (call) => {
+    using admitted = await call();
+    expect(admitted).toMatchObject({ status: 202, duplicate: false });
+    taskId = "taskId" in admitted ? admitted.taskId : undefined;
+
+    throw Object.assign(new Error("The call was canceled and the Durable Object was reset."), {
+      retryable: true,
+    });
+  });
+  invoke.mockImplementationOnce(async (call) => {
+    const admitted = await call();
+    expect(admitted).toMatchObject({ status: 202, duplicate: true, taskId });
+
+    return admitted;
+  });
+
+  expect((await hook(payload, "issue_comment", undefined, entry)).status).toBe(202);
+  expect(getByName.mock.calls).toEqual([["owner"], ["owner"]]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  const tasks = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
+    state.storage.sql
+      .exec("SELECT id FROM tasks WHERE json_extract(record, '$.kind') = ?", "app.github-delivery")
+      .toArray(),
+  );
+
+  expect(tasks.map(({ id }) => String(id))).toEqual([taskId]);
+});
+
+it("returns the existing 500 after one retry if the owner keeps resetting", async () => {
+  const { entry, getByName, invoke } = ownerWebhookAttempts();
+  invoke.mockRejectedValue(resetError());
+
+  expect((await hook(payload, "ping", undefined, entry)).status).toBe(500);
+  expect(getByName.mock.calls).toEqual([["owner"], ["owner"]]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["unrelated", new Error("Unexpected failure")],
+  ["overloaded", Object.assign(resetError(), { retryable: true, overloaded: true })],
+])("does not retry an %s failure", async (_, error) => {
+  const { entry, getByName, invoke } = ownerWebhookAttempts();
+  invoke.mockRejectedValueOnce(error);
+
+  expect((await hook(payload, "ping", undefined, entry)).status).toBe(500);
+  expect(getByName.mock.calls).toEqual([["owner"]]);
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("does not retry an error status returned by the owner", async () => {
+  const { entry, getByName, invoke } = ownerWebhookAttempts();
+
+  expect((await hook(payload, "issue_comment", undefined, entry)).status).toBe(503);
+  expect(getByName.mock.calls).toEqual([["owner"]]);
+  expect(invoke).toHaveBeenCalledTimes(1);
 });
 
 it("durably admits and deduplicates commands, resumes after eviction, and replies once per comment", async () => {
