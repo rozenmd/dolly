@@ -1760,8 +1760,9 @@ it("records one run and projects success with exactly one additional owner facts
 
   const { reviewOutcome: _outcome, ...legacy } = facts;
 
-  expect(await owner().sessionFacts({ ...legacy, seq: facts.seq + 10 })).toMatchObject({
+  expect(await owner().sessionFacts({ ...legacy, seq: facts.seq + 10 })).toEqual({
     stored: true,
+    woke: true,
   });
   expect(
     await owner().sessionFacts({
@@ -1773,47 +1774,79 @@ it("records one run and projects success with exactly one additional owner facts
   expect((await ownerFacts(id))?.reviewOutcome).toEqual({ status: "succeeded" });
 }, 30_000);
 
-it("retries a lost outcome acknowledgement without writing the outcome twice", async () => {
-  const automation = await createReviewAutomation();
-  const prompt = vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
+it.each([false, true])(
+  "retries a lost outcome acknowledgement without writing twice (evicted: %s)",
+  async (evicted) => {
+    const automation = await createReviewAutomation();
+    const prompt = vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
 
-  reviewMock([]);
+    reviewMock([]);
 
-  const id = await deliverReview();
-  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+    const id = await deliverReview();
+    const stub = env.AGENT.getByName(sessionObjectNameOf(id));
 
-  await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
-  await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
+    await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
+    await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
 
-  const spies = await instrumentAll(reviewKey);
-  const send = Agent.prototype.sessionFacts;
-  const sequences: number[] = [];
+    const spies = await instrumentAll(reviewKey);
+    const send = Agent.prototype.sessionFacts;
+    const sequences: number[] = [];
 
-  vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (this: Agent, facts) {
-    const result = await send.call(this, facts);
+    vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (
+      this: Agent,
+      facts,
+    ) {
+      const result = await send.call(this, facts);
 
-    if (facts.reviewOutcome !== undefined) {
-      sequences.push(facts.seq);
+      if (facts.reviewOutcome !== undefined) {
+        sequences.push(facts.seq);
 
-      if (sequences.length === 1) throw new Error("Lost facts acknowledgement");
+        if (sequences.length === 1) throw new Error("Lost facts acknowledgement");
+      }
+
+      return result;
+    });
+
+    prompt.mockResolvedValue({ skip: "stale" });
+    await stub.nudgeReview();
+    await expect
+      .poll(() => runInDurableObject(stub, (agent) => agent["factsRetryAt"]))
+      .toBeDefined();
+
+    if (evicted) {
+      await expect(
+        runInDurableObject(stub, (_, state) => state.abort("Evict the review producer")),
+      ).rejects.toThrow();
     }
 
-    return result;
-  });
+    const restarted = env.AGENT.getByName(sessionObjectNameOf(id));
 
-  prompt.mockResolvedValue({ skip: "stale" });
-  await stub.nudgeReview();
-  await expect.poll(() => runInDurableObject(stub, (agent) => agent["factsRetryAt"])).toBeDefined();
-  await runInDurableObject(stub, async (agent) => {
-    agent["factsRetryAt"] = Date.now() - 1;
-    await agent.alarm();
-  });
-  expect(sequences).toEqual([expect.any(Number), sequences[0]]);
-  expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
-  expect((await owner().automationRead(automation))?.runs).toMatchObject([
-    { status: "succeeded", sessionId: id },
-  ]);
-}, 30_000);
+    await runInDurableObject(restarted, async (agent) => {
+      agent["factsRetryAt"] = Date.now() - 1;
+      await agent.alarm();
+      await agent["flushRemoteFacts"]();
+    });
+    expect(sequences).toEqual([expect.any(Number), sequences[0]]);
+    expect(
+      await runInDurableObject(restarted, (_, state) =>
+        state.storage.get("session-facts:review-replay"),
+      ),
+    ).toBe("acknowledged");
+    expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
+    expect((await owner().automationRead(automation))?.runs).toMatchObject([
+      { status: "succeeded", sessionId: id },
+    ]);
+
+    await expect(
+      runInDurableObject(restarted, (_, state) => state.abort("Evict after acknowledgement")),
+    ).rejects.toThrow();
+    await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), (agent) =>
+      agent["flushRemoteFacts"](),
+    );
+    expect(sequences).toEqual([expect.any(Number), sequences[0]]);
+  },
+  30_000,
+);
 
 it("accepts the webhook before creation and writes the run only after setup", async () => {
   const automation = await createReviewAutomation();
@@ -1922,6 +1955,7 @@ it("projects a stopped delivery from its durable aborted task", async () => {
 it("projects older facts as running and tolerates an older receiver stripping the new field", async () => {
   const automation = await createReviewAutomation();
   const send = Agent.prototype.sessionFacts;
+  const sequences: number[] = [];
 
   const oldDecoder = Schema.Struct({
     publicId: Schema.String,
@@ -1940,7 +1974,10 @@ it("projects older facts as running and tolerates an older receiver stripping th
 
     const answer = await send.call(this, { ...legacy, ...decoded });
 
-    if (reviewOutcome !== undefined) expect(answer).toMatchObject({ stored: true });
+    if (reviewOutcome !== undefined) {
+      expect(answer).toEqual({ stored: sequences.length === 0, woke: true });
+      sequences.push(facts.seq);
+    }
 
     return answer;
   });
@@ -1951,15 +1988,39 @@ it("projects older facts as running and tolerates an older receiver stripping th
   const id = await deliverReview();
   const stub = env.AGENT.getByName(sessionObjectNameOf(id));
 
-  await expect
-    .poll(() => runInDurableObject(stub, (agent) => agent["reviewOutcomeSent"]))
-    .toBe(true);
+  await expect.poll(() => runInDurableObject(stub, (agent) => agent["factsRetryAt"])).toBeDefined();
+  await runInDurableObject(stub, async (agent, state) => {
+    for (let attempt = 1; attempt < 5; attempt += 1) {
+      agent["factsRetryAt"] = Date.now() - 1;
+      await agent.alarm();
+    }
+
+    expect(agent["factsRetryAt"]).toBeUndefined();
+    expect(await state.storage.get("session-facts:review-replay")).toMatchObject({
+      attempts: 5,
+      push: { seq: sequences[0], reviewOutcome: { status: "succeeded" } },
+      retryAt: expect.any(Number),
+    });
+    await agent.alarm();
+  });
+  expect(sequences).toEqual(Array.from({ length: 5 }, () => sequences[0]));
   expect(await ownerFacts(id)).not.toHaveProperty("reviewOutcome");
   expect((await owner().automationRead(automation))?.runs).toMatchObject([{ status: "running" }]);
 
+  const seq = (await ownerFacts(id))?.seq;
+  const spies = await instrumentAll(reviewKey);
+
   receiver.mockRestore();
-  await abortAllDurableObjects();
-  await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), () => undefined);
+  await expect(
+    runInDurableObject(stub, (_, state) => state.abort("Evict after legacy reply")),
+  ).rejects.toThrow();
+  await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), async (agent) => {
+    agent["factsRetryAt"] = Date.now() - 1;
+    await agent.alarm();
+    await agent["flushRemoteFacts"]();
+  });
+  expect(await ownerFacts(id)).toMatchObject({ seq, reviewOutcome: { status: "succeeded" } });
+  expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
   await expect
     .poll(() => owner().automationRead(automation))
     .toMatchObject({

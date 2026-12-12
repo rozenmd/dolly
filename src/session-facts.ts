@@ -992,12 +992,26 @@ export class RemoteFacts {
   async save(
     facts: SessionFacts,
     first?: { publicId: PublicSessionId; record: SessionDirRecord },
-  ): Promise<{ stored: boolean; counted: boolean }> {
+  ): Promise<{ stored: boolean; counted: boolean; reviewOutcome?: boolean }> {
     const stored =
       this.facts.get(facts.publicId) ??
       (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
 
-    if (!newer(facts, stored)) return { stored: false, counted: false };
+    const reviewOutcome = facts.reviewOutcome;
+
+    if (!newer(facts, stored)) {
+      if (reviewOutcome === undefined || stored === undefined)
+        return { stored: false, counted: false };
+
+      if (stored.reviewOutcome === undefined) {
+        const updated = { ...stored, reviewOutcome };
+
+        await this.storage.put(remoteFactsKey(facts.publicId), updated);
+        this.facts.set(facts.publicId, updated);
+      }
+
+      return { stored: false, counted: false, reviewOutcome: true };
+    }
 
     if (facts.review === true && stored?.reviewOutcome !== undefined)
       facts = { ...facts, reviewOutcome: stored.reviewOutcome };
@@ -1015,7 +1029,11 @@ export class RemoteFacts {
 
     this.remember(facts);
 
-    return { stored: true, counted: !sameCounts(counted, this.counted) };
+    return {
+      stored: true,
+      counted: !sameCounts(counted, this.counted),
+      reviewOutcome: reviewOutcome !== undefined,
+    };
   }
 
   /**
