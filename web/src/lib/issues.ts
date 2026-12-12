@@ -155,7 +155,7 @@ export type Section = {
   readonly cursors: Readonly<Record<string, string>>;
 };
 
-/** Whether a live frame's project codes include a page's URL code or its loaded canonical code. */
+/** Whether a live frame's project codes include a page's URL code or loaded canonical code. */
 export function liveCodesMatch(
   codes: readonly string[] | undefined,
   ...wanted: readonly (string | undefined)[]
@@ -163,6 +163,8 @@ export function liveCodesMatch(
   return (
     !codes ||
     codes.length === 0 ||
+    // The All projects view has no project code; it follows every scoped frame.
+    wanted.includes("") ||
     wanted.some((code) => code !== undefined && codes.includes(code))
   );
 }

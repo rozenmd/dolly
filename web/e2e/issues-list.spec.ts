@@ -3,8 +3,9 @@ import { test } from "vite-plus/test";
 import { CdpConnection } from "./browser/cdp";
 import { expect } from "./browser/expect";
 import { Page, sleep } from "./browser/page";
+import type { Locator } from "./browser/locator";
 import { startTestWorker } from "./browser/setup";
-import { captureDialog, shot, shotClip } from "./screens";
+import { captureDialog, shot, shotClip, shotClipViewport } from "./screens";
 
 /**
  * The issue tracker's screens against a production build of the test Worker, with fixtures made
@@ -16,6 +17,23 @@ import { captureDialog, shot, shotClip } from "./screens";
  * so the page and these requests are the owner without a GitHub sign-in. No API is intercepted:
  * every project, issue, count and settings answer is the real Worker's.
  */
+
+/** Read a control's CSS box at the phone width; icon-only controls must also be 44 wide. */
+async function measureControl(page: Page, label: string, locator: Locator, iconOnly = false) {
+  const box = await locator.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+
+    return { width: rect.width, height: rect.height };
+  });
+
+  console.log(`CONTROL ${label} ${box.width.toFixed(1)}x${box.height.toFixed(1)}`);
+
+  expect(box.height).toBeGreaterThanOrEqual(44);
+
+  if (iconOnly) expect(box.width).toBeGreaterThanOrEqual(44);
+
+  return box;
+}
 
 const ProjectsAnswer = Schema.Struct({
   projects: Schema.Array(
@@ -499,6 +517,11 @@ test(
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "search-none-1440");
       await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(
+        page,
+        "Clear search",
+        page.getByRole("button", { name: "Clear search and epic", exact: true }),
+      );
       await shot(page, "search-none-390");
       await shotClip(page, ".issues-inner", "search-none-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
@@ -577,7 +600,7 @@ test(
       await shotClip(page, ".issues-inner", "done-expanded-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "done-expanded-390");
-      await shotClip(page, ".issues-inner", "done-expanded-390-2x");
+      await shotClipViewport(page, ".issues-inner", "done-expanded-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
 
       // A filter over a partly loaded section says the matches are loaded rows only.
@@ -591,7 +614,7 @@ test(
       await shotClip(page, ".issues-inner", "showing-loaded-matches-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await shot(page, "showing-loaded-matches-390");
-      await shotClip(page, ".issues-inner", "showing-loaded-matches-390-2x");
+      await shotClipViewport(page, ".issues-inner", "showing-loaded-matches-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
       await pagedSearch.fill("");
 
@@ -661,6 +684,31 @@ test(
       expect(Math.abs(layout.keyTop - layout.timeTop)).toBeLessThan(4);
       expect(layout.titleTop).toBeGreaterThan(layout.keyTop + 8);
       expect(layout.width).toBeGreaterThanOrEqual(layout.listWidth - 1);
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "search", page.locator(".issues-search"));
+      await measureControl(
+        page,
+        "New issue",
+        page.getByRole("button", { name: "New issue", exact: true }),
+      );
+      await measureControl(
+        page,
+        "New project",
+        page.getByRole("button", { name: "New project", exact: true }),
+      );
+      await measureControl(
+        page,
+        "New epic",
+        page.getByRole("button", { name: "New epic", exact: true }),
+      );
+      await measureControl(
+        page,
+        "Manage project",
+        page.getByRole("button", { name: "Manage project", exact: true }),
+      );
+      await measureControl(page, "Show more", page.locator(".issues-more"));
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       // A row opens the detail beside the list. Comments, status moves and the comment a move
       // back to Needs you needs are all against the real Worker. Issue 1's read is staged with a
@@ -823,6 +871,9 @@ test(
         page.locator('.issue-pull-form input[aria-label="Pull request"]'),
       ).toBeDisabled();
       await expect(page.locator(".issue-pull-form .secondary-button")).toBeDisabled();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "Link", page.locator(".issue-pull-form .secondary-button"));
+      await measureControl(page, "Unlink", page.locator(".issue-pull-unlink").first());
       await page.setViewportSize({ width: 1440, height: 900 });
       await shot(page, "pull-limit-1440");
       await page.setViewportSize({ width: 390, height: 844 });
@@ -918,6 +969,19 @@ test(
       await expect(needsHeading).toHaveText("Needs you 0", { timeout: 15_000 });
       await expect(badge).toContainText("need you", { timeout: 15_000 });
 
+      // All projects follows a scoped live frame too: a write in another project's tab must
+      // add its row without a reload or a manual refresh.
+      await open(page, "/issues", ".issues-view");
+      await expect(page.locator(".issues-section")).toHaveCount(3, { timeout: 15_000 });
+      await sleep(1_000);
+
+      const liveAllTitle = "A live row from another project";
+
+      await createIssue(bolt, liveAllTitle, "needs you");
+      await expect(page.getByText(liveAllTitle, { exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+
       // An issue with no comments says so.
       await open(page, `/issues/${acmeReview.key}?project=${acme}`, ".issue-detail");
       await expect(page.getByText("No comments yet.", { exact: true })).toBeVisible();
@@ -943,6 +1007,29 @@ test(
 
       expect(statusHeight).toBeGreaterThanOrEqual(44);
       expect(sendHeight).toBeGreaterThanOrEqual(44);
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "issue picker", page.locator("#issues-project"));
+      await measureControl(page, "epic picker", page.locator("#issue-epic"));
+      await measureControl(
+        page,
+        "Edit issue",
+        page.locator('button[aria-label="Edit issue"]'),
+        true,
+      );
+      await measureControl(
+        page,
+        "Close issue",
+        page.locator('button[aria-label="Close issue"]'),
+        true,
+      );
+      await measureControl(page, "Link", page.locator(".issue-pull-form .secondary-button"));
+      await measureControl(
+        page,
+        "Add comment",
+        page.getByRole("button", { name: "Add comment", exact: true }),
+      );
+      await page.setViewportSize({ width: 1280, height: 900 });
 
       await page.locator('button[aria-label="Close issue"]').click();
       await expect(page).toHaveURL(new RegExp(`/issues\\?project=${acme}$`));
@@ -1009,6 +1096,24 @@ test(
       taken.add(renamedProject);
       await page.getByRole("button", { name: "Manage project", exact: true }).click();
       await captureDialog(page, "dialog-manage-project");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(
+        page,
+        "Dialog Cancel",
+        page.locator(".issue-form-actions .secondary-button"),
+      );
+      await measureControl(
+        page,
+        "Dialog Save",
+        page.locator(".issue-form-actions .primary-button"),
+      );
+      await measureControl(
+        page,
+        "Archive project",
+        page.getByRole("button", { name: "Archive project", exact: true }),
+      );
+      await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
+      await page.setViewportSize({ width: 1280, height: 900 });
       await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");
       await page.getByLabel("New code", { exact: true }).fill(renamedProject);
       await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -1023,6 +1128,18 @@ test(
         page.getByText(/Archive .*It will be hidden from the tracker/, { exact: false }),
       ).toBeVisible();
       await captureDialog(page, "dialog-archive-confirm");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(
+        page,
+        "Keep project",
+        page.getByRole("button", { name: "Keep project", exact: true }),
+      );
+      await measureControl(
+        page,
+        "Yes, archive project",
+        page.getByRole("button", { name: "Yes, archive project", exact: true }),
+      );
+      await page.setViewportSize({ width: 1280, height: 900 });
       await page.getByRole("button", { name: "Keep project", exact: true }).click();
       await expect(
         page.getByRole("button", { name: "Archive project", exact: true }),
@@ -1048,12 +1165,20 @@ test(
       await shotClip(page, ".archived-projects", "settings-archived-list-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
       await page.evaluate(() => window.scrollTo(0, 0));
+      await measureControl(page, "Issue tracker switch", page.locator("#issue-tracker"));
+      await measureControl(
+        page,
+        "Settings Save",
+        page.locator(".connection-row:has(.chief-name-input) button[type=submit]"),
+      );
+      await measureControl(page, "Unarchive", unarchive);
       await shot(page, "settings-archived-390");
       await shotClip(page, ".issue-tracker-row", "settings-archived-390-2x");
       await unarchive.evaluate((element) => element.scrollIntoView({ block: "center" }));
       await sleep(350);
       await shot(page, "settings-archived-390-list");
       await shotClip(page, ".archived-projects", "settings-archived-list-390-2x");
+      await shotClipViewport(page, ".archived-projects", "settings-archived-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
       await unarchive.click();
       await expect(unarchive).toHaveCount(0, { timeout: 15_000 });
@@ -1105,6 +1230,7 @@ test(
       await shot(page, "error-detail-1440");
       await shotClip(page, ".issue-detail", "error-detail-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "Detail Retry", page.locator(".issue-detail .secondary-button"));
       await shot(page, "error-detail-390");
       await shotClip(page, ".issue-detail", "error-detail-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
@@ -1132,6 +1258,7 @@ test(
       await page.setViewportSize({ width: 1280, height: 900 });
       await shotClip(page, ".issues-inner", "error-list-1280-2x");
       await page.setViewportSize({ width: 390, height: 844 });
+      await measureControl(page, "List Retry", page.locator(".inline-alert .secondary-button"));
       await shot(page, "error-list-390");
       await shotClip(page, ".issues-inner", "error-list-390-2x");
       await page.setViewportSize({ width: 1280, height: 900 });
@@ -1212,6 +1339,7 @@ test(
       await shot(page, "loading-skeleton-390");
       await shotClip(page, ".issues-loading", "loading-skeleton-390-2x");
       releaseLoading();
+      await page.unroute("**/api/projects/*/issues?**");
     } finally {
       // Hide only this run's fixtures, then leave the switch off. Pre-existing projects stay as
       // they were; a second run over this store sees none of the first run's rows.

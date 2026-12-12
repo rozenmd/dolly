@@ -487,10 +487,17 @@ export function IssueFormModal({
         )}
 
         {confirmArchive && (
-          <div className="archive-confirm" role="group" aria-labelledby="archive-confirm-title">
-            <p id="archive-confirm-title">
-              Archive {form.kind === "project-manage" ? form.code : "this project"}? It will be
-              hidden from the tracker until you unarchive it in Settings.
+          <div
+            className="archive-confirm"
+            role="group"
+            aria-labelledby="archive-confirm-name"
+            aria-describedby="archive-confirm-description"
+          >
+            <p id="archive-confirm-name">
+              Archive {form.kind === "project-manage" ? form.code : "this project"}?
+            </p>
+            <p id="archive-confirm-description">
+              It will be hidden from the tracker until you unarchive it in Settings.
             </p>
             <div className="archive-confirm-actions">
               <button

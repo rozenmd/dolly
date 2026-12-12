@@ -472,14 +472,9 @@ export function IssuesView({
 
     // Match the URL code and the loaded canonical code, as the issue panel does: a rename or a
     // frame that spells a project differently must not leave the epic pills stale.
-    if (
-      liveCodes &&
-      !liveCodesMatch(
-        liveCodes.split(","),
-        selected,
-        projectsRef.current.find((project) => project.code === effective)?.code,
-      )
-    )
+    // The list answer carries only current codes: a selected project's canonical code is
+    // `effective`, and an old URL code has no alias here, so it falls back to All projects.
+    if (liveCodes && effective && !liveCodesMatch(liveCodes.split(","), selected, effective))
       return;
 
     // A matching event can change an epic's derived counts and status; refetch the toolbar with

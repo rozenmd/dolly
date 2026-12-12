@@ -41,6 +41,36 @@ export async function shotClip(page: Page, selector: string, name: string) {
   await writeFile(`/tmp/dolly-screens/${name}.png`, Buffer.from(data, "base64"));
 }
 
+/** A 2x crop of the part of an element that is actually in the viewport. */
+export async function shotClipViewport(page: Page, selector: string, name: string) {
+  if (!screens) return;
+
+  await sleep(350);
+
+  const box = await page.locator(selector).evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
+
+  const viewport = await page.session.send("Page.getLayoutMetrics");
+  const view = viewport.cssVisualViewport;
+  const x = Math.max(0, box.x);
+  const y = Math.max(0, box.y);
+  const width = Math.min(box.width - (x - box.x), view.clientWidth - x);
+  const height = Math.min(box.height - (y - box.y), view.clientHeight - y);
+
+  if (width < 1 || height < 1) throw new Error(`screenshot ${name}: ${selector} is off screen`);
+
+  const { data } = await page.session.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { x, y, width, height, scale: 2 },
+  });
+
+  await mkdir("/tmp/dolly-screens", { recursive: true });
+  await writeFile(`/tmp/dolly-screens/${name}.png`, Buffer.from(data, "base64"));
+}
+
 /** A dialog at 1440/390 and a 2x crop of it at 1280/390. Restores the 1280 desktop viewport. */
 export async function captureDialog(page: Page, name: string) {
   await page.setViewportSize({ width: 390, height: 844 });

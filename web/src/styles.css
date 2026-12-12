@@ -2853,14 +2853,42 @@ code.summary-label {
     min-width: 44px;
     min-height: 44px;
   }
-  .issues-inner .empty-state .secondary-button,
-  .inline-alert .secondary-button,
-  .issue-form .archive-button,
-  .archive-confirm-actions button,
-  .archived-projects .secondary-button,
-  .connection-row:has(.chief-name-input) button[type="submit"] {
+  /* Every tracker control this PR adds or touches, including the dialog actions that do not
+     use .secondary-button. `height` is explicit so a more specific desktop rule cannot win. */
+  .issues-view .secondary-button,
+  .issues-view .primary-button,
+  .issues-view .issues-search,
+  .issues-view .issue-epic,
+  .issues-view .issues-project,
+  .issues-view .picker-trigger,
+  .issues-project-picker .picker-trigger,
+  .issues-view .issues-more,
+  .issues-view .inline-alert button,
+  .issues-view .empty-state button,
+  .issues-view .issue-pull-unlink,
+  .modal .issue-form-actions button,
+  .modal .archive-confirm-actions button,
+  .modal .issue-form .archive-button,
+  .archived-projects button,
+  .connection-row:has(.chief-name-input) button {
     min-height: 44px;
     height: 44px;
+  }
+  .issues-view .icon-button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .issues-search::-webkit-search-cancel-button {
+    width: 44px;
+    height: 44px;
+  }
+  .issue-pull-link {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-self: stretch;
   }
   /* A 44x44 checkbox hit area; the 36x20 switch drawing sits centered inside it. */
   .issue-tracker-row {

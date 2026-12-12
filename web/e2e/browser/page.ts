@@ -288,6 +288,7 @@ type WaitUntil = { waitUntil?: "load" | "networkidle" };
 export class Page {
   readonly session: CdpSession;
   private readonly routes: {
+    pattern: Glob;
     match: (url: string) => boolean;
     handler: RouteHandler;
   }[] = [];
@@ -462,7 +463,14 @@ export class Page {
 
   /** Later routes take precedence, as in Playwright. */
   async route(pattern: Glob, handler: RouteHandler) {
-    this.routes.push({ match: globMatcher(pattern), handler });
+    this.routes.push({ pattern, match: globMatcher(pattern), handler });
+  }
+
+  /** Remove a route installed with `route`, so a later request cannot keep waiting on it. */
+  async unroute(pattern: Glob) {
+    const index = this.routes.findIndex((entry) => entry.pattern === pattern);
+
+    if (index !== -1) this.routes.splice(index, 1);
   }
 
   async routeWebSocket(pattern: Glob, handler: SocketHandler) {

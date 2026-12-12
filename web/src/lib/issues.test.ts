@@ -509,7 +509,10 @@ it("refuses text past the server caps", () => {
 
 it("matches a live frame by the URL code or the loaded canonical code", () => {
   expect(liveCodesMatch(undefined, "ACME")).toBe(true);
+  expect(liveCodesMatch(["ACME"], "")).toBe(true);
   expect(liveCodesMatch(["BOLT"], "ACME")).toBe(false);
+  // Without an alias in the list answer, an old URL code cannot match a renamed frame.
+  expect(liveCodesMatch(["NEW"], "OLD", undefined)).toBe(false);
   expect(liveCodesMatch(["ACME"], "OLD", "ACME")).toBe(true);
   expect(liveCodesMatch(["GEN"], "ACME", undefined)).toBe(false);
 });
