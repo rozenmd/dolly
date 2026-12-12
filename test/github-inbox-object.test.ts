@@ -1007,6 +1007,14 @@ it("goes through the inbox with the switch off, for a thread already hosted in i
   await switchGitHubOn();
 
   const inbox = inboxOf(threadKey());
+  const github = githubMock();
+
+  const reactions = () =>
+    github.mock.calls.filter(
+      ([url, init]) =>
+        String(url).endsWith("/issues/comments/12/reactions") &&
+        JSON.parse(String(init?.body)).content === "eyes",
+    );
 
   expect((await hook(payload(11))).status).toBe(202);
 
@@ -1021,6 +1029,8 @@ it("goes through the inbox with the switch off, for a thread already hosted in i
   await switchGitHubOff();
 
   expect((await hook(payload(12))).status).toBe(202);
+  expect(reactions()).toHaveLength(1);
+  expect((await hook(payload(12))).status).toBe(202);
 
   await expect
     .poll(async () => (await inboxKeysOf(inbox, "pending:")).length, { timeout: 25_000 })
@@ -1029,6 +1039,7 @@ it("goes through the inbox with the switch off, for a thread already hosted in i
   expect(Object.keys((await deliveriesOf(publicId)) ?? {})).toEqual(["11", "12"]);
   expect(await tasksOf(publicId)).toHaveLength(2);
   expect(await hostedSession(threadKey())).toBe(publicId);
+  expect(reactions()).toHaveLength(1);
 }, 90_000);
 
 it("writes zero keys in owner per delivery on this path", async () => {

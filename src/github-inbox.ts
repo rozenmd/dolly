@@ -499,24 +499,39 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
                 const local = handoff;
                 const review = event;
 
-                let after: TaskId<null> | undefined;
-                let previous: string | undefined;
+                const readOrder = attempt("github.after", async () => {
+                  let relation: Pick<GitHubThreadRecord, "after" | "previous"> | undefined;
 
-                yield* attempt("github.after", () =>
-                  runtime.commit(async (tx) => {
+                  await runtime.commit(async (tx) => {
                     const thread = (await tx.doc(GitHubThreads)).threads[reviewThreadKey(review)];
 
-                    after = thread?.after;
-                    previous = thread?.previous;
+                    if (thread !== undefined) {
+                      relation = { after: thread.after, previous: thread.previous };
+                    }
 
                     return undefined;
-                  }, context),
-                );
+                  }, context);
 
-                if (after) {
-                  const task = after;
-                  yield* attempt("github.after.wait", () => runtime.waitForTask(task, context));
+                  return relation;
+                });
+
+                let relation = yield* readOrder;
+
+                while (relation?.after !== undefined) {
+                  const task = relation.after;
+
+                  const settled = yield* attempt("github.after.wait", () =>
+                    runtime.waitForTask(task, context),
+                  );
+
+                  if (settled.state.outcome.status !== "aborted") break;
+
+                  relation = yield* readOrder;
+
+                  if (relation?.after === task) break;
                 }
+
+                const previous = relation?.previous;
 
                 if (previous !== undefined && handoff.previousLive !== undefined) {
                   const thread = previous;

@@ -4693,36 +4693,53 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async nudgeOwnTask(taskId: TaskId<null>) {
-    const record = await this.harness.commit(
-      async (tx) => (await tx.task(taskId)) ?? undefined,
-      BACKGROUND_CONTEXT,
-    );
+    const replacement = await this.harness.commit(async (tx) => {
+      const record = await tx.task(taskId);
 
-    if (record === undefined) return;
+      if (record?.state.status !== "sleeping" && record?.state.status !== "waiting")
+        return undefined;
 
-    const status = record.state.status;
+      if (record.abortRequested || record.conversationId === undefined) return undefined;
 
-    const input = Option.getOrUndefined(
-      Schema.decodeUnknownOption(GitHubDeliverySchema)(record.input),
-    );
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(record.input),
+      );
 
-    if (status !== "sleeping" && status !== "waiting") return;
+      if (input === undefined || !("kind" in input)) return undefined;
 
-    if (input === undefined) return;
+      const state = await tx.doc(GitHubThreads);
+      const thread = state.threads[githubThreadKey(input)];
+      const key = deliveryKey(input);
 
-    const conversationId = record.conversationId;
+      if (thread?.events[key] !== taskId) return undefined;
 
-    if (conversationId === undefined) return;
+      const task = await tx.createTask(this.githubTask, input, {
+        conversationId: record.conversationId,
+        ownership: { kind: "conversation" },
+        background: true,
+      });
 
-    await this.harness.commit(
-      (tx) =>
-        tx.createTask(this.githubTask, input, {
-          conversationId,
-          ownership: { kind: "conversation" },
-          background: true,
-        }),
-      BACKGROUND_CONTEXT,
-    );
+      thread.events[key] = task;
+
+      const pull = `${input.repository}#${input.number}`;
+
+      if (state.latestReview?.[pull] === taskId) state.latestReview[pull] = task;
+
+      for (const waiter of Object.values(state.threads)) {
+        if (waiter.after === taskId) waiter.after = task;
+      }
+
+      if (input.automation !== undefined) {
+        const automation = (await tx.doc(AutomationDoc, input.automation, null)).state;
+        const run = automation?.runs.find((row) => row.taskId === taskId);
+
+        if (run !== undefined) run.taskId = task;
+      }
+
+      return task;
+    }, BACKGROUND_CONTEXT);
+
+    if (replacement === undefined) return;
 
     await this.harness.abortTask(taskId, BACKGROUND_CONTEXT).catch(() => undefined);
     await this.arm({ active: true });
@@ -12248,9 +12265,7 @@ export class Agent extends DurableObject<Env> {
 
     const review = delivery;
 
-    const previous = await this.previousReviewTask(review);
-
-    if (previous !== undefined && (await this.taskLive(previous))) return { notYet: true };
+    if (await this.previousReviewTaskLive(review)) return { notYet: true };
 
     const inObject = await this.previousReviewObject(review);
 
@@ -12370,10 +12385,21 @@ export class Agent extends DurableObject<Env> {
     return threads?.threads[githubThreadKey(event)]?.publicId === publicId;
   }
 
-  private async previousReviewTask(review: typeof GitHubReview.Type) {
+  private async previousReviewTaskLive(review: typeof GitHubReview.Type) {
+    const key = githubThreadKey(review);
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
 
-    return threads?.threads[githubThreadKey(review)]?.after;
+    if (threads?.threads[key]?.after === undefined) return false;
+
+    return await this.harness.commit(async (tx) => {
+      const previous = (await tx.doc(GitHubThreads)).threads[key]?.after;
+
+      if (previous === undefined) return false;
+
+      const status = (await tx.task(previous))?.state.status;
+
+      return status !== undefined && status !== "terminal";
+    }, BACKGROUND_CONTEXT);
   }
 
   private async previousReviewObject(review: typeof GitHubReview.Type) {
@@ -12465,27 +12491,6 @@ export class Agent extends DurableObject<Env> {
     return await this.remoteDeliveryLive(publicId, delivery);
   }
 
-  private async taskLive(taskId: TaskId) {
-    try {
-      const record = await this.harness.commit(
-        async (tx) => (await tx.task(taskId)) ?? undefined,
-        BACKGROUND_CONTEXT,
-      );
-
-      const status = record?.state.status;
-
-      return (
-        status === "pending" ||
-        status === "running" ||
-        status === "waiting" ||
-        status === "sleeping" ||
-        status === "completing"
-      );
-    } catch {
-      return false;
-    }
-  }
-
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
     return this.rows.scope("webhook:github", () =>
       this.verifyGithubWebhook(body, signature, event),
@@ -12564,27 +12569,29 @@ export class Agent extends DurableObject<Env> {
             )
           : {};
 
-        if (host.inbox === true || host.publicId !== undefined) {
-          const key = githubThreadKey(delivery);
+        const acknowledge = Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
+          Effect.catchTag("OperationError", (error) =>
+            Effect.logError({
+              event: "github_reaction_failed",
+              reaction: "eyes",
+              error: exceptionDetails(error),
+              details: error.details,
+            }),
+          ),
+        );
 
+        const accept = Effect.gen({ self: this }, function* () {
+          const key = githubThreadKey(delivery);
           const accepted = yield* attempt("github.inbox", () => this.acceptInbox(key, delivery));
 
           if (accepted === undefined || "error" in accepted) return { status: 503 as const };
 
-          if (!accepted.duplicate)
-            yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
-              Effect.catchTag("OperationError", (error) =>
-                Effect.logError({
-                  event: "github_reaction_failed",
-                  reaction: "eyes",
-                  error: exceptionDetails(error),
-                  details: error.details,
-                }),
-              ),
-            );
+          if (!accepted.duplicate) yield* acknowledge;
 
           return { status: 202 as const };
-        }
+        });
+
+        if (host.inbox === true || host.publicId !== undefined) return yield* accept;
 
         const admitted = yield* admitGitHub(
           this.harness,
@@ -12606,16 +12613,7 @@ export class Agent extends DurableObject<Env> {
 
         if ("error" in admitted) return { status: 503 as const };
 
-        const elsewhere = "hostedElsewhere" in admitted ? String(admitted.id) : undefined;
-
-        if (elsewhere !== undefined) {
-          const key = githubThreadKey(delivery);
-          const accepted = yield* attempt("github.inbox", () => this.acceptInbox(key, delivery));
-
-          if (accepted === undefined || "error" in accepted) return { status: 503 as const };
-
-          return { status: 202 as const };
-        }
+        if ("hostedElsewhere" in admitted) return yield* accept;
 
         const delivered = admitted;
 
@@ -12629,17 +12627,7 @@ export class Agent extends DurableObject<Env> {
             Effect.runPromise(this.startOnFallback(started, startedOn, agent.thinkingLevel)),
           );
 
-        if (!delivered.duplicate)
-          yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
-            Effect.catchTag("OperationError", (error) =>
-              Effect.logError({
-                event: "github_reaction_failed",
-                reaction: "eyes",
-                error: exceptionDetails(error),
-                details: error.details,
-              }),
-            ),
-          );
+        if (!delivered.duplicate) yield* acknowledge;
 
         return delivered;
       }).pipe(

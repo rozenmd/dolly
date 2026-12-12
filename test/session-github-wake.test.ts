@@ -207,7 +207,7 @@ function ownerKeys() {
   return runInDurableObject(owner(), async (_, state) => [...(await state.storage.list()).keys()]);
 }
 
-type FixtureState = { head: string; hold: string | undefined };
+type FixtureState = { head: string; hold: string | undefined; advanceAfterPost?: string };
 
 type PostedReview = { number: number; commit: string };
 
@@ -356,6 +356,11 @@ function fixture() {
       const body = JSON.parse(String(init?.body));
 
       posted.push({ number: Number(reviews[1]), commit: String(body.commit_id) });
+
+      if (state.advanceAfterPost !== undefined) {
+        state.head = state.advanceAfterPost;
+        delete state.advanceAfterPost;
+      }
 
       return Response.json({ id: 1 });
     }
@@ -852,96 +857,111 @@ it("a long join logs github_review_join_slow once, across two slow wakes", async
   expect(lines[0]).toContain("300000");
 }, 600_000);
 
-it("a predecessor admitted through its inbox wakes the review owner hosts, once", async () => {
-  const { posted, prompts, state } = fixture();
+it.each([false, true])(
+  "an inbox predecessor wakes an owner review without letting the next head overtake it (already queued: %s)",
+  async (queued) => {
+    const { posted, prompts, state } = fixture();
 
-  const first = review(shaA);
-  const second = review(shaB);
+    const shaC = "c".repeat(40);
+    const first = review(shaA);
+    const second = review(shaB);
+    const third = review(shaC);
 
-  await switchGitHub(true);
+    await switchGitHub(true);
 
-  await expect(hook(pullPayload("opened", shaA))).resolves.toMatchObject({ status: 202 });
+    await expect(hook(pullPayload("opened", shaA))).resolves.toMatchObject({ status: 202 });
 
-  const inbox = () => env.GITHUB_INBOX.getByName(githubInboxName(githubThreadKey(first)));
+    const inbox = () => env.GITHUB_INBOX.getByName(githubInboxName(githubThreadKey(first)));
 
-  await expect
-    .poll(
-      async () => {
-        await runInDurableObject(inbox(), (inbox) => inbox.alarm()).catch(() => undefined);
+    await expect
+      .poll(
+        async () => {
+          await runInDurableObject(inbox(), (inbox) => inbox.alarm()).catch(() => undefined);
 
-        return prompts.length;
-      },
-      { timeout: 60_000 },
-    )
-    .toBe(1);
+          return prompts.length;
+        },
+        { timeout: 60_000 },
+      )
+      .toBe(1);
 
-  const record = await threadOf(first);
-  const previous = record?.publicId === undefined ? undefined : parsePublicId(record.publicId);
+    const record = await threadOf(first);
+    const previous = record?.publicId === undefined ? undefined : parsePublicId(record.publicId);
 
-  if (previous === undefined) throw new Error("the predecessor has no session");
+    if (previous === undefined) throw new Error("the predecessor has no session");
 
-  expect(record?.events).toEqual({});
-  expect(await deliveryTask(previous, first)).toBeDefined();
+    expect(record?.events).toEqual({});
+    expect(await deliveryTask(previous, first)).toBeDefined();
 
-  await switchGitHub(false);
-  state.head = shaB;
+    await switchGitHub(false);
+    state.head = shaB;
 
-  await expect(hook(pullPayload("synchronize", shaB))).resolves.toMatchObject({ status: 202 });
+    await expect(hook(pullPayload("synchronize", shaB))).resolves.toMatchObject({ status: 202 });
 
-  await expect
-    .poll(async () => (await threadOf(second))?.events[deliveryKey(second)], { timeout: 60_000 })
-    .not.toBeUndefined();
+    await expect
+      .poll(async () => (await threadOf(second))?.events[deliveryKey(second)], { timeout: 60_000 })
+      .not.toBeUndefined();
 
-  const waiting = await threadOf(second);
-  const waitingTask = waiting?.events[deliveryKey(second)];
+    const waiting = await threadOf(second);
+    const waitingTask = waiting?.events[deliveryKey(second)];
 
-  expect(waiting).toMatchObject({ previous: githubThreadKey(first) });
-  expect(waiting?.publicId).toBeUndefined();
-  expect(waitingTask).toBeDefined();
+    expect(waiting).toMatchObject({ previous: githubThreadKey(first) });
+    expect(waiting?.publicId).toBeUndefined();
+    expect(waitingTask).toBeDefined();
 
-  await expect
-    .poll(async () => (await taskStateIn(owner(), waitingTask))?.status, { timeout: 60_000 })
-    .toBe("sleeping");
+    await expect
+      .poll(async () => (await taskStateIn(owner(), waitingTask))?.status, { timeout: 60_000 })
+      .toBe("sleeping");
 
-  const sleeping = await taskStateIn(owner(), waitingTask);
+    const sleeping = await taskStateIn(owner(), waitingTask);
 
-  expect(sleeping && "until" in sleeping ? sleeping.until - Date.now() : 0).toBeGreaterThan(
-    JOIN_BACKSTOP_MS - 60_000,
-  );
-  expect(posted).toEqual([]);
-
-  state.hold = undefined;
-
-  await expect
-    .poll(async () => await taskStateIn(owner(), waitingTask), { timeout: 20_000 })
-    .toMatchObject({ status: "terminal", outcome: { status: "aborted" } });
-
-  const newest = () =>
-    runInDurableObject(owner(), (agent) =>
-      agent["harness"]
-        .commit(
-          (tx) => tx.scanTasks({ kind: "app.github-delivery", order: "descending" }, 4),
-          BACKGROUND_CONTEXT,
-        )
-        .then((page) => page.items[0]?.state),
+    expect(sleeping && "until" in sleeping ? sleeping.until - Date.now() : 0).toBeGreaterThan(
+      JOIN_BACKSTOP_MS - 60_000,
     );
+    expect(posted).toEqual([]);
 
-  await expect
-    .poll(
-      async () => {
-        const state = await newest();
+    const admitThird = async () => {
+      await expect(hook(pullPayload("synchronize", shaC))).resolves.toMatchObject({ status: 202 });
+      const task = (await threadOf(third))?.events[deliveryKey(third)];
 
-        return state?.status === "sleeping" && "until" in state
-          ? state.until - Date.now() > JOIN_BACKSTOP_MS - 60_000
-          : false;
-      },
-      { timeout: 10_000 },
-    )
-    .toBe(false);
+      await expect
+        .poll(async () => (await taskStateIn(owner(), task))?.status, { timeout: 10_000 })
+        .toBe("running");
+    };
 
-  await expect.poll(() => posted.length, { timeout: 20_000 }).toBe(1);
-  expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
-}, 240_000);
+    if (queued) {
+      await admitThird();
+      expect((await threadOf(third))?.after).toBe(waitingTask);
+    }
+
+    state.hold = shaB;
+
+    await expect
+      .poll(() => prompts.some((prompt) => prompt.includes(shaB)), { timeout: 20_000 })
+      .toBe(true);
+    await expect
+      .poll(() => taskStateIn(owner(), waitingTask), { timeout: 20_000 })
+      .toMatchObject({ status: "terminal", outcome: { status: "aborted" } });
+
+    if (!queued) await admitThird();
+
+    const predecessor = (await threadOf(third))?.after;
+
+    expect(predecessor).toBeDefined();
+    expect(predecessor).not.toBe(waitingTask);
+    expect(predecessor).toBe((await threadOf(second))?.events[deliveryKey(second)]);
+    expect(posted).toEqual([]);
+    expect(prompts).toHaveLength(2);
+
+    state.advanceAfterPost = shaC;
+    state.hold = undefined;
+
+    await expect
+      .poll(() => posted.map((entry) => entry.commit), { timeout: 20_000 })
+      .toEqual([shaB, shaC]);
+    expect(prompts).toHaveLength(3);
+  },
+  240_000,
+);
 
 it("a review that is still joining announces nothing and wakes nobody until it has run", async () => {
   const { posted, prompts, state } = fixture();
