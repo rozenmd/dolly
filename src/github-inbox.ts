@@ -660,6 +660,13 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
     initial: () => ({ phase: "deliver" }),
     phases: {
       deliver: async (task, runtime, context) => {
+        // Whether this pass of the phase HANDS THE DELIVERY BACK rather than ending it: a join sleep
+        // between its own asks, or a wait inside it. `ended` announces a turn that has ENDED - the
+        // review answered, skipped, posted, failed or aborted for good - and the pass that only parks
+        // the delivery has ended nothing: announcing it would tell the review waiting on this one that
+        // it already ran, and its own later end would find the marker taken (wake tests, A, B, C).
+        let holding = false;
+
         try {
           await Effect.runPromise(
             Effect.gen(function* () {
@@ -710,6 +717,8 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
                         attempts,
                         everyMs: JOIN_SLOW_MS,
                       });
+
+                    holding = true;
 
                     return yield* attempt("github.join", () =>
                       runtime.sleepUntil(
@@ -767,7 +776,11 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                 if (after) {
                   const task = after;
+                  // A wait, not an end: it resolves with the task it waits on, and rejects when this
+                  // invocation ends under it, which leaves the delivery exactly where it was.
+                  holding = true;
                   yield* attempt("github.after.wait", () => runtime.waitForTask(task, context));
+                  holding = false;
                 }
 
                 // The previous review of this pull request may live in an object of its own: its task
@@ -795,6 +808,8 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                   while (true) {
                     if ((yield* ask(thread)) === false) break;
+
+                    holding = true;
 
                     yield* attempt("github.after.previous", () =>
                       runtime.sleepUntil(
@@ -913,9 +928,14 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
             { signal: context.abortSignal },
           );
         } finally {
-          await ended?.(githubThreadKey(task.input), deliveryKey(task.input)).catch(
-            () => undefined,
-          );
+          // Exactly once per delivery, and only for a pass that ended it. A pass that parked keeps
+          // quiet: its wake re-runs this phase, and THAT pass announces the end if it is one. A pass
+          // killed from outside may reach here too, or not at all; the object's own sweep
+          // (`sweepEndedReviews`) is what covers an end no pass managed to report.
+          if (!holding)
+            await ended?.(githubThreadKey(task.input), deliveryKey(task.input)).catch(
+              () => undefined,
+            );
         }
       },
       reply: (task, runtime, context) =>
