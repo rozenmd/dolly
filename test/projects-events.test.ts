@@ -143,7 +143,6 @@ function classCalls(target: typeof Projects | typeof Agent) {
 it("pushes one event per successful write or terminal delivery failure, and none for a read", async () => {
   await trackerOn();
 
-  // Keep the two delivery attempts pending until this test drives the real project alarm.
   vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
   const feed = await openFeed();
 
@@ -202,7 +201,6 @@ it("pushes one event per successful write or terminal delivery failure, and none
     await settle();
     expect(feed.events.length).toBe(5);
 
-    // ACME has no session: the alarm terminally fails each reply and the open feed sees both.
     expect(await runDurableObjectAlarm(env.PROJECTS.getByName(projectObjectName("ACME")))).toBe(
       true,
     );

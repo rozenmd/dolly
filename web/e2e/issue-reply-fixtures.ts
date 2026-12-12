@@ -1,18 +1,7 @@
 import * as Schema from "effect/Schema";
 
-/**
- * The fixtures the reply-notification screenshots and the browser spec share, staged through the
- * test Worker's real HTTP write API: one project assigned to a session, one with no session, one
- * whose assigned session does not exist, the general project, and an epic. The two delivery states
- * the real server can reach in a test (`unassigned`, `missing`) are awaited on the real alarm.
- *
- * Fixed codes and titles are deliberate: the "before" screenshots (the branch without the web
- * change) and the after ones must show the same issue, comment and page state.
- */
-
 export const REPLY_CODES = { owned: "OWNSES", none: "NOSESS", gone: "GONESS" } as const;
 
-/** A well-formed session public id no session has, so the alarm settles the reply `missing`. */
 export const ABSENT_SESSION = "zzzzzzzzzzzz";
 
 const ProjectsAnswer = Schema.Struct({
@@ -46,17 +35,14 @@ const ThreadAnswer = Schema.Struct({
 
 type WriteBody = Readonly<Record<string, string | number | boolean>>;
 
-/** One staged reply's project code, issue number and comment id, for a spec to open and retry. */
 export type StagedReply = { code: string; number: number; comment: number };
 
 export type ReplyFixtures = {
   readonly base: string;
-  /** The seeded session's public id: the owner of `OWNSES`. */
   readonly session: string;
   readonly owned: { code: string; number: number };
   readonly none: StagedReply;
   readonly gone: StagedReply;
-  /** The comment `GONESS`'s issue was created with: it has no outbox row, so Retry is a real 404. */
   readonly goneOpening: { code: string; number: number; comment: number };
   readonly general: { code: string; number: number };
   readonly epic: { code: string; key: string };
@@ -67,7 +53,6 @@ const decode = <A>(schema: Schema.ConstraintDecoder<A>, body: string): A =>
 
 const uuid = () => crypto.randomUUID();
 
-/** A tracker API request against the test Worker: base is its URL, path starts at `/api`. */
 export function apiRequest(base: string) {
   return async (path: string, init: RequestInit = {}) => {
     const response = await fetch(new URL(`/api${path}`, base), init);
@@ -81,7 +66,6 @@ export function apiRequest(base: string) {
   };
 }
 
-/** Stage every fixture over HTTP, then wait for the two real delivery states the alarm reaches. */
 export async function stageReplyFixtures(base: string): Promise<ReplyFixtures> {
   const request = apiRequest(base);
 
@@ -124,7 +108,6 @@ export async function stageReplyFixtures(base: string): Promise<ReplyFixtures> {
   const thread = async (code: string, number: number) =>
     decode(ThreadAnswer, await request(`/projects/${code}/issues/${number}`));
 
-  /** The alarm settles the outbox row within a beat; wait for its real terminal reason. */
   const awaitDelivery = async (code: string, number: number, comment: number) => {
     for (let attempt = 0; attempt < 80; attempt += 1) {
       const found = (await thread(code, number)).comments.find((entry) => entry.id === comment);
@@ -139,7 +122,6 @@ export async function stageReplyFixtures(base: string): Promise<ReplyFixtures> {
 
   await write("PUT", "/settings/projects", { enabled: true });
 
-  // Turning the tracker on makes the general project readable; a list that says on must list it.
   const projects = decode(ProjectsAnswer, await request("/projects")).projects;
 
   if (!projects.some((project) => project.code === "GEN" && project.isGeneral === true))

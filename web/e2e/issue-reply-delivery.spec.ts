@@ -7,7 +7,6 @@ import { startTestWorker } from "./browser/setup";
 import { captureState } from "./screens";
 import { apiRequest, stageReplyFixtures, type ReplyFixtures } from "./issue-reply-fixtures";
 
-/** A request id the re-arm body must carry. */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const REARM = "**/api/projects/*/issues/*/comments/*/rearm";
@@ -36,7 +35,6 @@ async function open(page: Page, path: string, ready: string) {
   await dismissDialog(page);
 }
 
-/** Wait until `check` holds, or fail with the state waited for: the CDP harness has no poll. */
 async function until(check: () => boolean, what: string, timeout = 10_000) {
   const deadline = Date.now() + timeout;
 
@@ -49,7 +47,6 @@ async function until(check: () => boolean, what: string, timeout = 10_000) {
 
 const issuePath = (code: string, key: string | number) => `/issues/${code}-${key}?project=${code}`;
 
-/** `rgb(r, g, b)` to its WCAG relative luminance. */
 function luminance(colour: string) {
   const channels = (colour.match(/[0-9.]+/g) ?? []).slice(0, 3).map(Number);
 
@@ -66,7 +63,6 @@ function luminance(colour: string) {
   return 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue);
 }
 
-/** The WCAG contrast ratio of two painted `rgb(…)` colours. */
 function contrast(foreground: string, background: string) {
   // SAFETY: sort() on exactly two numbers always leaves two entries.
   const [lighter, darker] = [luminance(foreground), luminance(background)].sort(
@@ -76,7 +72,6 @@ function contrast(foreground: string, background: string) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-/** The comment box's sentence: its copy, 12px, its left edge against the textarea's, contrast. */
 async function assertSentence(page: Page, sentence: string) {
   await expect(page.locator(".issue-reply-notice")).toHaveText(sentence);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -118,14 +113,12 @@ async function assertSentence(page: Page, sentence: string) {
   expect(box.noticeHeight).toBeLessThanOrEqual(box.lineHeight + 1);
   expect(ratio).toBeGreaterThanOrEqual(4.5);
 
-  // The textarea points at the sentence, so a screen reader reads who a reply wakes.
   await expect(page.locator("#issue-comment")).toHaveAttribute(
     "aria-describedby",
     "issue-reply-notice",
   );
 }
 
-/** One comment's delivery line: its copy, its left edge against the body's, Retry's phone height. */
 async function assertDelivery(page: Page, line: string, comment = ".issue-comment:last-child") {
   await expect(page.locator(`${comment} .issue-reply-delivery`)).toContainText(line);
 
@@ -218,7 +211,6 @@ test(
         projectSocket = socket;
       });
 
-      // 1. The sentence under the comment box, for each assignment.
       await open(page, issuePath(fixtures.owned.code, fixtures.owned.number), "#issue-comment");
       await assertSentence(page, "Your reply is sent to this project's session.");
       await captureState(page, "reply-sentence-session", ".issue-comment-box", { crop: "element" });
@@ -231,7 +223,6 @@ test(
       await assertSentence(page, "No session is assigned, so nobody is notified of your reply.");
       await captureState(page, "reply-sentence-none", ".issue-comment-box", { crop: "element" });
 
-      // 2. The two delivery states the real alarm reaches.
       await assertDelivery(page, "Not delivered: no session is assigned to this project.");
       await captureState(page, "reply-delivery-unassigned", ".issue-comment:last-child", {
         crop: "element",
@@ -243,8 +234,6 @@ test(
         crop: "element",
       });
 
-      // 3. `gave-up` is the real state of a reply after 24 h, and a value this build does not know
-      // is a newer server's: only the issue GET is staged for those two, from the Worker's answer.
       const gonePattern = `**/api/projects/${fixtures.gone.code}/issues/${fixtures.gone.number}`;
       let stagedDelivery: string | undefined = "gave-up";
 
@@ -279,7 +268,6 @@ test(
       await assertDelivery(page, "Not delivered.");
       await page.unroute(gonePattern);
 
-      // 4. Retry: the POST is held once so "Retrying…" is observable, then forwarded for real.
       let releaseRearm!: () => void;
       let rearmStarted!: () => void;
 
@@ -434,8 +422,6 @@ test(
       await page.unroute(REARM);
       await page.unroute(gonePattern);
 
-      // 5. A 409: the reply was not in a failed state any more. No pending reply can be held still
-      // in a running Worker, so this one answer is simulated; the refetch that follows is real.
       let threadReads = 0;
 
       await page.route(gonePattern, async (route) => {
@@ -470,8 +456,6 @@ test(
       await page.unroute(REARM);
       await page.unroute(gonePattern);
 
-      // 6. A failed retry: the issue's opening comment has no outbox row, so the real route 404s.
-      // Two clicks of the same intent must replay one request id.
       const openingPattern = gonePattern;
       let failingDelivery: string | undefined = "gave-up";
 
@@ -541,7 +525,6 @@ test(
       await page.unroute(REARM);
       await page.unroute(openingPattern);
 
-      // 7. An epic has no session wake for its comments, so it shows no sentence and no line.
       await open(
         page,
         `/issues/${fixtures.epic.key}?project=${fixtures.epic.code}`,

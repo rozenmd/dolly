@@ -2385,14 +2385,12 @@ code.summary-label {
 .issue-comment-box .primary-button {
   align-self: flex-end;
 }
-/* Who a reply wakes: one quiet sentence under the comment box, and only on an issue. */
 .issue-reply-notice {
   margin: -2px 0 0;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
 }
-/* One comment's failed delivery and its Retry, left-aligned with the comment body. */
 .issue-reply-delivery {
   display: flex;
   flex-wrap: wrap;

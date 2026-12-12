@@ -3,13 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
 import { ReplyDelivery, ReplySentence } from "./issue-detail";
 
-/**
- * The two pieces of the issue detail that speak about delivery: the sentence under the comment box
- * and one comment's status line with its Retry. Rendered as markup, without a DOM: the copy, the
- * classes and the disabled state are what these tests pin.
- */
 const render = (element: Parameters<typeof renderToStaticMarkup>[0]) =>
-  // React escapes apostrophes in markup; the tests read the copy, not its entity spelling.
   renderToStaticMarkup(element).replaceAll("&#x27;", "'");
 
 describe("ReplySentence", () => {

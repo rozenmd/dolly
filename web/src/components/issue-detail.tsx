@@ -46,13 +46,8 @@ function errorText(cause: unknown, fallback: string) {
   return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
-/** The id the comment box's sentence carries, so the textarea can describe itself with it. */
 const REPLY_NOTICE_ID = "issue-reply-notice";
 
-/**
- * The one sentence under the comment box: who an owner's reply wakes, if anyone. Nothing when the
- * project is not known yet; an epic has no such line at all (its own detail never renders this).
- */
 export function ReplySentence({ project }: { project: ReplyProject | undefined }) {
   const sentence = replySentence(project);
 
@@ -63,11 +58,6 @@ export function ReplySentence({ project }: { project: ReplyProject | undefined }
   );
 }
 
-/**
- * One comment's delivery line and its Retry button. Only a reply the tracker could not deliver has
- * one; `retrying` is its own Retry in flight, and `failed` is that Retry not landing, which keeps
- * the line and says so beside it.
- */
 export function ReplyDelivery({
   comment,
   retrying,
@@ -107,7 +97,6 @@ export function IssueDetail({
   onClose,
 }: {
   issueKey: string;
-  /** The tracker's projects, for the sentence that names who a reply wakes. */
   projects?: readonly Project[];
   /** The tracker's live feed: reread this issue when its project changed. */
   live?: IssueTracker["live"];
@@ -370,14 +359,12 @@ export function IssueDetail({
     setRetrying(null);
 
     if (outcome === "refetch") {
-      // Not in a failed state any more: reread and show what the issue says now.
       retryRequest.current = undefined;
       setReloadVersion((held) => held + 1);
 
       return;
     }
 
-    // The same click tried again replays this id; the line stays and says what happened.
     setRetryFailed(entry.id);
   };
 
