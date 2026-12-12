@@ -11,6 +11,7 @@ import {
   readSessions,
   request,
   RequestError,
+  authRevoked,
   Snapshot,
   turnsFromSnapshot,
   sessionBody,
@@ -1356,6 +1357,78 @@ describe("sign-in answers", () => {
     expect(state.user).toBeNull();
     expect(state.sid).toBeNull();
     expect(state.build).toBe("a1b2c3d");
+  });
+
+  it("reads the 200 a revoked sign-in gets, and names it without re-reading", async () => {
+    const signedOut = vi.fn();
+    const stop = onSignedOut(signedOut);
+
+    const github = {
+      connected: true,
+      owner: "octocat",
+      appSlug: "dolly-test",
+      installUrl: "https://github.com/apps/dolly-test/installations/new",
+      settingsUrl: "https://github.com/settings/apps/dolly-test",
+      ingress: null,
+      senders: ["octocat"],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        answer({
+          github,
+          ownerClaimed: true,
+          user: null,
+          sid: null,
+          build: "a1b2c3d",
+          error: "Signed out on another device",
+          code: "session_revoked",
+        }),
+      ),
+    );
+
+    const state = await authState();
+
+    expect(state.user).toBeNull();
+    expect(state.error).toBe("Signed out on another device");
+    expect(authRevoked(state)).toBe(true);
+    // A 200 is not a refusal: nothing re-reads `/api/auth` off the back of this answer.
+    expect(signedOut).not.toHaveBeenCalled();
+
+    stop();
+  });
+
+  it("keeps a plain signed-out answer, and an older server's, as a plain gate", async () => {
+    const github = { connected: false } as const;
+
+    const read = async (body: Parameters<typeof answer>[0]) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => answer(body)),
+      );
+
+      return authState();
+    };
+
+    // Signed out, naming the build and a null sid, but no reason: today's plain gate.
+    expect(authRevoked(await read({ github, ownerClaimed: true, user: null, sid: null }))).toBe(
+      false,
+    );
+    // An older server: no build, no sid, and no code either.
+    expect(authRevoked(await read({ github, ownerClaimed: false, user: null }))).toBe(false);
+    // A signed-in answer is never a revocation.
+    expect(
+      authRevoked(
+        await read({
+          github,
+          ownerClaimed: true,
+          user: { login: "octocat" },
+          sid: "currentbrowserid000022",
+          build: null,
+        }),
+      ),
+    ).toBe(false);
   });
 
   it("reads an older server's /api/auth answer, which names neither a build nor a sid", async () => {

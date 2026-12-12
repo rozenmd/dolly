@@ -991,13 +991,22 @@ export const AuthState = Schema.Struct({
   github: GitHubApp,
   ownerClaimed: Schema.Boolean,
   user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
-  /** The build answering (src/build.ts); absent on a server older than the build stamp. */
-  build: Schema.optional(Schema.String),
+  /**
+   * The build answering (src/build.ts): `null` or absent when the build cannot name itself, and
+   * absent on a server older than the build stamp.
+   */
+  build: Schema.optional(Schema.NullOr(Schema.String)),
   /**
    * This sign-in's sid: the string for the browser asking, `null` when it is signed out, and absent
    * on a server older than the devices list.
    */
   sid: Schema.optional(Schema.NullOr(Schema.String)),
+  /**
+   * The 200 a revoked sign-in gets (src/index.ts): the same `error` and `code` as the API's 401
+   * (src/auth-contract.ts). A plain signed-out answer carries neither.
+   */
+  error: Schema.optional(Schema.String),
+  code: Schema.optional(Schema.String),
 });
 
 export type AuthState = typeof AuthState.Type;
@@ -1106,6 +1115,15 @@ export function sessionRevoked(cause: Error) {
     cause.status === 401 &&
     cause.code === SIGNED_OUT_ELSEWHERE.code
   );
+}
+
+/**
+ * Whether a `/api/auth` answer is the one a sign-in revoked somewhere else gets: the contract's
+ * code on an answer with no user. A plain signed-out answer — an older server's, or one with no
+ * sign-in at all — carries no code, and must stay a plain gate.
+ */
+export function authRevoked(state: AuthState) {
+  return state.user === null && state.code === SIGNED_OUT_ELSEWHERE.code;
 }
 
 /** A failed API call, keeping the HTTP status so callers can tell a refusal from an outage. */
