@@ -4,7 +4,6 @@ import { expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "../session";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../../src/auth-cookie";
 import { BUILD_HEADER } from "../../src/auth-contract";
-import { BUILD } from "../../src/build";
 import { chatgptProvider } from "../../src/chatgpt-login";
 
 /**
@@ -38,12 +37,14 @@ it("serves the rendered workspace at the Worker root and its real bundled assets
 });
 
 it("carries the build stamp on every API answer, and reports it from /api/auth", async () => {
-  // A build that cannot name itself sends no header and answers `null`, never the word "unknown":
-  // a client that cannot tell one nameless deploy from the next must not reload on it.
-  const stamp = BUILD ?? null;
+  // The stamp belongs to the built Worker, not to this test bundle: a config that defines nothing
+  // builds a Worker that names no build, so it sends no header and answers `null` — never the word
+  // "unknown", which a client could not tell one nameless deploy from another by.
   const health = await SELF.fetch("https://worker/api/health");
+  const stamp = health.headers.get(BUILD_HEADER);
 
-  expect(health.headers.get(BUILD_HEADER)).toBe(stamp);
+  expect(stamp === null || /^[0-9a-f]{4,40}$/.test(stamp)).toBe(true);
+  expect(stamp).not.toBe("unknown");
   expect(await health.json()).toEqual({ ok: true });
 
   await signIn();
