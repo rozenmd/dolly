@@ -473,6 +473,13 @@ const JOIN_ATTEMPTS_MAX = 24 * 60;
  */
 const JOIN_SLOW_MS = 5 * 60_000;
 
+/**
+ * The backstop an `owner`-hosted review sleeps between asks while a previous review lives in an
+ * object of its own: a quarter of an hour, woken early by `githubReviewEnded`. Twelve `owner` wakes
+ * an hour per waiting review, and only while such a review waits.
+ */
+const JOIN_BACKSTOP_MS = 15 * 60_000;
+
 const isCurrent = (review: Review, head: PullHead) =>
   head.open && head.sha === review.sha && head.repository === review.repository;
 
@@ -761,34 +768,15 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
                 const thread = previous;
                 const ask = handoff.previousLive;
 
-                let waited = 0;
-
+                // The predecessor's own object tells `owner` when it ends (`githubReviewEnded`),
+                // which wakes this task at once. This is the backstop: ONE sleep per wake, a
+                // quarter of an hour apart, and nothing here ends the delivery - only the
+                // predecessor saying it ended (or the automation being off) moves on.
                 while (true) {
-                  const live = yield* ask(thread);
-
-                  if (live === false) break;
-
-                  waited += 1;
-
-                  if (waited > JOIN_ATTEMPTS_MAX) {
-                    yield* Effect.logError({
-                      event: "github_review_join_abandoned",
-                      pull: `${review.repository}#${review.number}`,
-                      sha: review.sha,
-                      previous: thread,
-                      attempts: waited,
-                    });
-
-                    break;
-                  }
+                  if ((yield* ask(thread)) === false) break;
 
                   yield* attempt("github.after.previous", () =>
-                    runtime.sleepUntil(
-                      Date.now() +
-                        Math.min(2 ** Math.min(waited - 1, 16) * 5_000, JOIN_BACKOFF_MAX_MS),
-                      { phase: "deliver", attempts: waited },
-                      context,
-                    ),
+                    runtime.sleepUntil(Date.now() + JOIN_BACKSTOP_MS, { phase: "deliver" }, context),
                   );
                 }
               }
