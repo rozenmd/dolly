@@ -103,6 +103,7 @@ export type GitHubCreateForAnswer = typeof GitHubCreateForAnswer.Type;
 
 export const GitHubGetOrCreateAnswer = Schema.Union([
   GitHubCreateForAnswer,
+  Schema.Struct({ createError: Schema.String }),
   Schema.Struct({ taken: Schema.Literal(true) }),
   Schema.Struct({ blocked: Schema.Literal("invalid-thread") }),
 ]);
@@ -142,19 +143,11 @@ export class GitHubInbox extends DurableObject<Env> {
     const key = deliveryKey(delivery);
     const seenKey = `${SEEN_PREFIX}${key}`;
 
-    const answer = await this.ctx.storage.transaction(async (tx): Promise<GitHubAcceptAnswer> => {
+    const answer = await this.ctx.storage.transaction(async (tx) => {
       const seenAt = await tx.get<number>(seenKey);
       const stored = await tx.get<string>(THREAD_KEY);
 
-      if (stored !== undefined && stored !== threadKey) {
-        console.warn("github_inbox_thread_mismatch", {
-          event: "github_inbox_thread_mismatch",
-          expected: stored,
-          named: threadKey,
-        });
-
-        return { error: "This inbox belongs to another thread." };
-      }
+      if (stored !== undefined && stored !== threadKey) return { mismatch: stored } as const;
 
       if (seenAt !== undefined) {
         if ((await tx.getAlarm()) === null) {
@@ -163,7 +156,7 @@ export class GitHubInbox extends DurableObject<Env> {
           if (row !== undefined && row.blocked === undefined) await tx.setAlarm(Date.now());
         }
 
-        return { accepted: true, duplicate: true };
+        return { accepted: true, duplicate: true } as const;
       }
 
       const at = Date.now();
@@ -177,10 +170,20 @@ export class GitHubInbox extends DurableObject<Env> {
       });
       await tx.setAlarm(at);
 
-      return { accepted: true, duplicate: false };
+      return { accepted: true, duplicate: false } as const;
     });
 
-    if ("accepted" in answer && !answer.duplicate) this.thread = threadKey;
+    if ("mismatch" in answer) {
+      console.warn("github_inbox_thread_mismatch", {
+        event: "github_inbox_thread_mismatch",
+        expected: answer.mismatch,
+        named: threadKey,
+      });
+
+      return { error: "This inbox belongs to another thread." };
+    }
+
+    if (!answer.duplicate) this.thread = threadKey;
 
     return answer;
   }
@@ -427,6 +430,15 @@ export class GitHubInbox extends DurableObject<Env> {
       console.warn("github_inbox_host_refused", {
         event: "github_inbox_host_refused",
         error: host.error,
+      });
+
+      return "waiting";
+    }
+
+    if ("createError" in host) {
+      console.warn("github_inbox_create_refused", {
+        event: "github_inbox_create_refused",
+        error: host.createError,
       });
 
       return "waiting";

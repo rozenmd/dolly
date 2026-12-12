@@ -2530,7 +2530,7 @@ export class Agent extends DurableObject<Env> {
     string,
     {
       source: { parent: string } | { origin: SessionOriginRecord };
-      claim?: { key: string; owner: PullOwner | undefined; revision: number };
+      claim?: { key: string; revision: number };
     }
   >();
   private factsClaimRevision = 0;
@@ -3785,10 +3785,7 @@ export class Agent extends DurableObject<Env> {
         : []),
       ...(this.chiefRecordCache === undefined ? [CHIEF_KEY] : []),
       ...(claimKey === undefined || warmClaim !== undefined ? [] : [claimKey]),
-      ...(summaryKey === undefined ||
-      (warmClaim !== undefined && canonicalSessionId(String(warmClaim.owner)) !== publicId)
-        ? []
-        : [summaryKey]),
+      ...(summaryKey === undefined ? [] : [summaryKey]),
     ];
 
     const recorded =
@@ -3810,11 +3807,7 @@ export class Agent extends DurableObject<Env> {
     // SAFETY: `claimKey` names `owner`'s `pr-owner:` record, a `PullOwner` (github.ts): written
     // only by `pullOwned`, and only after GitHub confirmed the head branch.
     const claimed =
-      warmClaim !== undefined
-        ? warmClaim.owner
-        : claimKey === undefined
-          ? undefined
-          : (recorded?.get(claimKey) as PullOwner | undefined);
+      claimKey === undefined ? undefined : (recorded?.get(claimKey) as PullOwner | undefined);
 
     // SAFETY: `summaryKey` names a `pull-summary:` value `owner` itself stores (pull-summary.ts).
     const cached =
@@ -3824,8 +3817,8 @@ export class Agent extends DurableObject<Env> {
 
     const pullClaimed =
       pushedPull !== undefined &&
-      claimed !== undefined &&
-      canonicalSessionId(String(claimed)) === publicId;
+      (warmClaim !== undefined ||
+        (claimed !== undefined && canonicalSessionId(String(claimed)) === publicId));
 
     const provenance =
       trusted?.source ??
@@ -3844,9 +3837,9 @@ export class Agent extends DurableObject<Env> {
 
     if (homeRevision === this.factsHomeRevision) {
       const claim =
-        claimKey === undefined || revision !== this.factsClaimRevision
-          ? trusted?.claim
-          : { key: claimKey, owner: claimed, revision };
+        pullClaimed && claimKey !== undefined && revision === this.factsClaimRevision
+          ? { key: claimKey, revision }
+          : currentClaim;
 
       this.trustedFacts.delete(publicId);
       this.trustedFacts.set(publicId, {
@@ -5388,9 +5381,12 @@ export class Agent extends DurableObject<Env> {
 
     const agent = await this.githubIntakeAgent(delivery);
 
-    if ("error" in agent) return { error: agent.error };
+    if ("error" in agent) return { createError: agent.error };
 
     await this.arm({ active: true });
+
+    if (!sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github"))
+      return await this.githubDeliverLegacy(delivery, agent);
 
     const created = await this.createSessionObject(githubSessionCreation(delivery, agent));
 
@@ -5398,7 +5394,9 @@ export class Agent extends DurableObject<Env> {
 
     const winner = (await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads[key];
 
-    return winner?.id !== undefined ? await this.githubDeliverLegacy(delivery) : created;
+    return winner?.id !== undefined
+      ? await this.githubDeliverLegacy(delivery)
+      : { createError: created.error };
   }
 
   async githubRepairThread(key: string, id: string): Promise<GitHubRepairThreadAnswer> {
@@ -5439,22 +5437,25 @@ export class Agent extends DurableObject<Env> {
     return { retry: "publicId" in repaired && repaired.publicId === id };
   }
 
-  private async githubDeliverLegacy(delivery: GitHubDelivery): Promise<GitHubGetOrCreateAnswer> {
+  private async githubDeliverLegacy(
+    delivery: GitHubDelivery,
+    agent?: IntakeAgent,
+  ): Promise<GitHubGetOrCreateAnswer> {
     const admitted = await Effect.runPromise(
-      admitGitHub(
-        this.harness,
-        this.githubTask,
-        delivery,
-        undefined,
-        this.githubReviewRun(delivery),
-      ),
+      admitGitHub(this.harness, this.githubTask, delivery, agent, this.githubReviewRun(delivery)),
     );
 
-    if (admitted.error !== undefined) return { error: admitted.error };
+    if (admitted.error !== undefined)
+      return agent === undefined ? { error: admitted.error } : { createError: admitted.error };
 
     if (admitted.hostedElsewhere !== undefined) return { publicId: admitted.hostedElsewhere };
 
     if (!admitted.duplicate) this.sessionsChanged("writer:github", [String(admitted.id)]);
+
+    if (admitted.created && admitted.conversation !== undefined && agent?.startedOn !== undefined)
+      await Effect.runPromise(
+        this.startOnFallback(admitted.conversation, agent.startedOn, agent.thinkingLevel),
+      );
 
     await this.arm({ active: true });
 

@@ -1298,18 +1298,68 @@ it.each([false, true])(
     expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:11"]);
     expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
 
-    if (legacy) {
-      expect(await threadOf(key)).toMatchObject({
-        id: winner,
-        events: { "11": expect.any(Number) },
-      });
-      expect((await threadOf(key))?.publicId).toBeUndefined();
-    } else {
-      const publicId = await hostedSession(key);
-      expect(await tasksOf(publicId)).toHaveLength(1);
-    }
+    const thread = await threadOf(key);
+    expect(thread).toMatchObject({
+      id: legacy ? winner : expect.any(Number),
+      events: { "11": expect.any(Number) },
+    });
+    expect(thread?.publicId).toBeUndefined();
+    expect(await ownerKeysUnder("home:")).toEqual([]);
+    expect(await ownerKeysUnder(`create-open-github:${key}:`)).toEqual([]);
   },
 );
+
+it("keeps the creation refusal warning for a failed inbox creation", async () => {
+  await switchGitHubOn();
+  const held = holdAlarm();
+  const key = threadKey();
+  const inbox = inboxOf(key);
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(Agent.prototype, "begin").mockResolvedValueOnce({ error: "The session was not ready." });
+
+  expect(await inbox.accept(key, comment(11))).toMatchObject({ accepted: true });
+  await held.drain(inbox);
+
+  expect(warnings).toHaveBeenCalledWith("github_inbox_create_refused", {
+    event: "github_inbox_create_refused",
+    error: "The session was not ready.",
+  });
+  expect(warnings).not.toHaveBeenCalledWith("github_inbox_host_refused", expect.anything());
+  expect(await inbox.pending(key, "11")).toEqual({ pending: true });
+});
+
+it("warns about an inbox thread mismatch outside the storage transaction", async () => {
+  holdAlarm();
+  const named = threadKey(8);
+  const expected = threadKey(7);
+  const inbox = inboxOf(expected);
+  expect(await inbox.accept(expected, comment(11, 7))).toMatchObject({ accepted: true });
+
+  const active: boolean[] = [];
+  await runInDurableObject(inbox, async (_, state) => {
+    const storage = state.storage;
+    const transaction = storage.transaction.bind(storage);
+    let inTransaction = false;
+    vi.spyOn(console, "warn").mockImplementation((event) => {
+      if (event === "github_inbox_thread_mismatch") active.push(inTransaction);
+    });
+    storage.transaction = async (closure) => {
+      inTransaction = true;
+
+      try {
+        return await transaction(closure);
+      } finally {
+        inTransaction = false;
+      }
+    };
+  });
+
+  expect(await inbox.accept(named, comment(12, 8))).toEqual({
+    error: "This inbox belongs to another thread.",
+  });
+  expect(active).toEqual([false]);
+  expect(await inboxKeysOf(inbox, "seen:")).toEqual(["seen:11"]);
+});
 
 it("resumes the same creation if a claimed session has not begun", async () => {
   await switchGitHubOn();
