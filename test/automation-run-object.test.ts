@@ -5525,3 +5525,71 @@ it("retires an aged markerless schedule on its next admission after restart", as
     "failed",
   );
 });
+
+it("does not retire an aged schedule when repair places its marker before recording", async () => {
+  const requests = model(() => answer("Repaired one-off"));
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const key = `schedule:${due}`;
+
+  const automation = await create({
+    name: "Retirement race",
+    prompt: "Triage",
+    runAt: new Date(due).toISOString(),
+  });
+
+  vi.spyOn(Date, "now").mockReturnValue(due);
+  await runInDurableObject(owner(), async (agent) => {
+    const start = vi
+      .spyOn(agent, "startAutomationRun")
+      .mockRejectedValueOnce(new Error("before marker"));
+
+    await expect(agent["automations"].fireDue()).rejects.toThrow("before marker");
+    start.mockRestore();
+  });
+
+  await switchOff();
+  vi.spyOn(Date, "now").mockReturnValue(due + 511_000);
+
+  const finishRepair = await runInDurableObject(owner(), (agent) => {
+    const reached = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const finish = agent["finishAutomationRun"].bind(agent);
+    const runs = agent["automations"]["host"].objectRuns;
+    const read = runs.marker;
+    let repair: ReturnType<Agent["startAutomationRun"]> | undefined;
+
+    agent["finishAutomationRun"] = async (plan) => {
+      expect(plan.runKey).toBe(key);
+      reached.resolve();
+      await proceed.promise;
+
+      return await finish(plan);
+    };
+
+    vi.spyOn(runs, "marker").mockImplementationOnce(async (id, runKey) => {
+      const marker = await read(id, runKey);
+
+      expect(marker).toBeUndefined();
+      repair = agent["startAutomationRun"]({ automationId: id, runKey, repair: true });
+      await reached.promise;
+      expect(await read(id, runKey)).toEqual(expect.any(String));
+
+      return marker;
+    });
+
+    return async () => {
+      proceed.resolve();
+      await repair;
+      agent["finishAutomationRun"] = finish;
+    };
+  });
+
+  const manual = await runByHand(automation.id);
+  await runInDurableObject(owner(), () => finishRepair());
+
+  expect(manual.status).toBe(409);
+  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+  expect(await runsOf(automation.id)).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+});

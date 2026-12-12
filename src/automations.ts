@@ -747,6 +747,7 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
   prearmScheduled: () => Promise<void>;
+  fenceScheduledPlacement: <T>(work: () => Promise<T>) => Promise<T>;
   scheduledRepairHorizonMs: number;
 
   start: (request: {
@@ -814,7 +815,21 @@ async function admit(
 
   if (objectRuns && due !== undefined) await runtime.objectRuns.prearmScheduled();
 
-  const claim: Claim = await harness.commit(async (tx): Promise<Claim> => {
+  const retiringSchedule = [...runtime.objectLive].some(
+    ([runKey, observed]) =>
+      runKey !== key &&
+      runKey.startsWith("schedule:") &&
+      observed.publicId === undefined &&
+      !observed.live,
+  );
+
+  const commitClaim = (work: (tx: Tx) => Promise<Claim>) => {
+    const commit = () => harness.commit(work, BACKGROUND_CONTEXT);
+
+    return retiringSchedule ? runtime.objectRuns.fenceScheduledPlacement(commit) : commit();
+  };
+
+  const claim = await commitClaim(async (tx): Promise<Claim> => {
     const index = await tx.doc(AutomationIndex);
 
     const indexed = index.automations[id];
@@ -879,7 +894,14 @@ async function admit(
       }
 
       if (run.taskId === undefined) {
-        if (!dead) running.push(run);
+        const placing =
+          dead &&
+          run.trigger === "schedule" &&
+          run.publicId === undefined &&
+          (await runtime.objectRuns.marker(id, run.key).catch(() => "unreadable" as const)) !==
+            undefined;
+
+        if (!dead || placing) running.push(run);
         else {
           run.status = "failed";
           run.finishedAt = at;
@@ -952,7 +974,7 @@ async function admit(
     if (due === undefined) remember(state, key, at, { conversationId: conversation.id });
 
     return { status: "started", conversationId: conversation.id };
-  }, BACKGROUND_CONTEXT);
+  });
 
   if (claim.status === "started")
     return { status: "started", conversationId: claim.conversationId };

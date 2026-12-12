@@ -16364,11 +16364,18 @@ export class Agent extends DurableObject<Env> {
     this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
   }
 
+  private readonly scheduledPlacementPermit = Semaphore.makeUnsafe(1);
+
+  private fenceScheduledPlacement<T>(work: () => Promise<T>): Promise<T> {
+    return Effect.runPromise(this.scheduledPlacementPermit.withPermit(Effect.promise(work)));
+  }
+
   private automationObjectRuns(): AutomationObjectRuns {
     return {
       enabled: async () =>
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
       scheduledRepairHorizonMs: SCHEDULED_REPAIR_HORIZON_MS,
+      fenceScheduledPlacement: (work) => this.fenceScheduledPlacement(work),
       prearmScheduled: async () => {
         this.queueAutomationRunRepair();
         await Effect.runPromise(this.arm({ active: true }));
@@ -16683,25 +16690,33 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  private async startAutomationRun(request: {
-    automationId: string;
-    runKey: string;
-
-    payload?: string;
-
-    agent?: IntakeAgent;
-
-    repair?: true;
-  }): Promise<
-    | { publicId: string }
-    | { conversationId: ConversationId }
-    | { error: string; recorded?: true }
-    | { pending: true }
-  > {
+  private async startAutomationRun(
+    request: Parameters<AutomationObjectRuns["start"]>[0],
+  ): ReturnType<Agent["finishAutomationRun"]> {
     this.ownerOnly();
 
     const startedAt = Date.now();
+    const place = () => this.placeAutomationRun(request, startedAt);
 
+    const placement = request.runKey.startsWith("schedule:")
+      ? await this.fenceScheduledPlacement(place)
+      : await place();
+
+    if (!("plan" in placement)) return placement;
+
+    if (placement.minted) await this.armWebCreationRepair();
+
+    return this.finishAutomationRun(placement.plan);
+  }
+
+  private async placeAutomationRun(
+    request: Parameters<AutomationObjectRuns["start"]>[0],
+    startedAt: number,
+  ): Promise<
+    | { plan: Parameters<Agent["finishAutomationRun"]>[0]; minted: boolean }
+    | { error: string }
+    | { pending: true }
+  > {
     const { automationId, runKey } = request;
     const markerKey = runOpenKey(automationId, runKey);
 
@@ -16788,8 +16803,6 @@ export class Agent extends DurableObject<Env> {
     if (minted) {
       this.homesRecorded = true;
       this.homesFlagStored = true;
-
-      await this.armWebCreationRepair();
     }
 
     const origin =
@@ -16798,16 +16811,19 @@ export class Agent extends DurableObject<Env> {
         : ((await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId)))?.at ??
           run.at);
 
-    return this.finishAutomationRun({
-      ...request,
-      publicId,
-      automation: state.automation,
-      trigger: run.trigger,
-      at: origin,
-      rowAt: run.at,
-      startedAt,
-      ...(run.publicId !== undefined && { recorded: true as const }),
-    });
+    return {
+      minted,
+      plan: {
+        ...request,
+        publicId,
+        automation: state.automation,
+        trigger: run.trigger,
+        at: origin,
+        rowAt: run.at,
+        startedAt,
+        ...(run.publicId !== undefined && { recorded: true as const }),
+      },
+    };
   }
 
   private async finishAutomationRun(plan: {
