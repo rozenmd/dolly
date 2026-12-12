@@ -1306,7 +1306,12 @@ app.get("/api/sessions/:id/events", async (c) => {
   // conversation opened nothing (see `routedStream`).
   return routedStream(c.env, id, async (agent) => {
     if (sid !== undefined) {
-      const answer = await check(socketHostName("agent", agent.id.name) ?? "");
+      const host = socketHostName("agent", agent.id.name);
+
+      // An object this build cannot name cannot be closed later, so it is not given the socket.
+      if (host === undefined) return c.json({ error: "Sign-in check failed; retry" }, 503);
+
+      const answer = await check(host);
 
       if (answer === "refused") return c.json(SIGNED_OUT_ELSEWHERE, 401);
 
