@@ -54,6 +54,9 @@ const DRAIN_KEY = "inbox:drain";
 /** How many deliveries one alarm run takes before it re-arms itself. */
 const PENDING_PER_DRAIN = 10;
 
+/** Pages one drain run may read while skipping records it cannot read. */
+const PAGES_PER_DRAIN = 5;
+
 /** The first retry delay: 5 s, doubling. */
 const DRAIN_FIRST_MS = 5_000;
 
@@ -108,6 +111,8 @@ const Drain = Schema.Struct({
   nextAt: Schema.Number,
   stuckAt: Schema.optional(Schema.Number),
   weekAt: Schema.optional(Schema.Number),
+  /** Where the last run stopped paging: the next run resumes past it, so bad records never block. */
+  after: Schema.optional(Schema.String),
 });
 
 type Drain = typeof Drain.Type;
@@ -305,38 +310,58 @@ export class GitHubInbox extends DurableObject<Env> {
 
   /** One drain run: true when every pending delivery was taken (nothing left to retry). */
   private async drain(): Promise<boolean> {
-    // One page, not one key per round: a record this build cannot read is skipped for the WHOLE run
-    // (the page is taken once), so it can never wedge the thread by being re-read in place of the
-    // deliveries behind it. It stays byte for byte for the build that can read it, logged once.
-    const page = await this.ctx.storage.list<unknown>({
-      prefix: PENDING_PREFIX,
-      limit: PENDING_PER_DRAIN,
-    });
-
-    if (page.size === 0) {
-      await this.ctx.storage.delete(DRAIN_KEY);
-
-      return true;
-    }
-
     const readable: [string, Pending][] = [];
 
-    for (const [pendingKey, value] of page.entries()) {
-      const pending = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
+    // Page past skipped keys: a record this build cannot read is skipped for the whole run (logged
+    // once, left byte for byte for the build that can read it), and the cursor moves on, so no
+    // number of unreadable records can hide a readable delivery behind them.
+    // Start past the last key an earlier run gave up on, so more unreadable records than one run
+    // can page over still never hide a readable delivery: each run resumes where the last stopped.
+    const state = Option.getOrUndefined(Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)));
 
-      if (pending === undefined) {
-        if (!this.unreadable.has(pendingKey)) {
-          this.unreadable.add(pendingKey);
-          console.warn("github_inbox_unreadable", {
-            event: "github_inbox_unreadable",
-            key: pendingKey,
-          });
-        }
+    let cursor = state?.after;
+    let pages = 0;
 
-        continue;
+    while (pages < PAGES_PER_DRAIN) {
+      const range = cursor === undefined ? {} : { startAfter: cursor };
+
+      const page = await this.ctx.storage.list<unknown>({
+        prefix: PENDING_PREFIX,
+        limit: PENDING_PER_DRAIN,
+        ...range,
+      });
+
+      // Past the end: the cursor has done its job, and a delivery that sorts before it later must
+      // not be skipped for ever.
+      if (page.size === 0) {
+        cursor = undefined;
+        break;
       }
 
-      readable.push([pendingKey, pending]);
+      for (const [pendingKey, value] of page.entries()) {
+        cursor = pendingKey;
+
+        const pending = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
+
+        if (pending === undefined) {
+          if (!this.unreadable.has(pendingKey)) {
+            this.unreadable.add(pendingKey);
+            console.warn("github_inbox_unreadable", {
+              event: "github_inbox_unreadable",
+              key: pendingKey,
+            });
+          }
+
+          continue;
+        }
+
+        readable.push([pendingKey, pending]);
+      }
+
+      pages += 1;
+
+      // Enough for this run: the rest waits for the next alarm, which starts past these keys.
+      if (readable.length > 0) break;
     }
 
     for (const [pendingKey, pending] of readable) {
@@ -353,7 +378,22 @@ export class GitHubInbox extends DurableObject<Env> {
       });
     }
 
-    return false;
+    if (readable.length === 0 && cursor !== undefined) {
+      const now = Option.getOrUndefined(Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)));
+
+      if (now !== undefined)
+        await this.ctx.storage.put(DRAIN_KEY, { ...now, after: cursor } satisfies Drain);
+    }
+
+    // Drained only when nothing is pending at all: one look, so a run that took everything answers
+    // "drained" instead of spending another alarm run to find that out.
+    const left = await this.ctx.storage.list({ prefix: PENDING_PREFIX, limit: 1 });
+
+    if (left.size > 0) return false;
+
+    await this.ctx.storage.delete(DRAIN_KEY);
+
+    return true;
   }
 
   /** Hand one pending delivery to the session that hosts its thread; false when it must be retried. */

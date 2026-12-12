@@ -696,6 +696,7 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
 
                   if ("notYet" in decision) {
                     const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
+
                     const slow =
                       task.state.checkpoint.slow === true || attempts > JOIN_ATTEMPTS_MAX;
 
