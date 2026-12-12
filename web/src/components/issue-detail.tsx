@@ -19,14 +19,22 @@ import {
   parsePullReference,
   readEpics,
   readIssueThread,
+  rearmIssueReply,
+  replyDeliveryLine,
+  replyRetryOutcome,
+  replyRetryRequest,
+  replySentence,
   stableRequest,
   unlinkIssuePull,
   withPendingEpic,
   withPendingStatus,
   type Epic,
+  type IssueComment,
   type IssuePull,
   type IssueStatus,
   type IssueThread,
+  type Project,
+  type ReplyProject,
 } from "../lib/issues";
 import { ago } from "../lib/time";
 import { IconButton } from "./ui";
@@ -38,6 +46,54 @@ function errorText(cause: unknown, fallback: string) {
   return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
+/** The id the comment box's sentence carries, so the textarea can describe itself with it. */
+const REPLY_NOTICE_ID = "issue-reply-notice";
+
+/**
+ * The one sentence under the comment box: who an owner's reply wakes, if anyone. Nothing when the
+ * project is not known yet; an epic has no such line at all (its own detail never renders this).
+ */
+export function ReplySentence({ project }: { project: ReplyProject | undefined }) {
+  const sentence = replySentence(project);
+
+  return sentence === null ? null : (
+    <p className="issue-reply-notice" id={REPLY_NOTICE_ID}>
+      {sentence}
+    </p>
+  );
+}
+
+/**
+ * One comment's delivery line and its Retry button. Only a reply the tracker could not deliver has
+ * one; `retrying` is its own Retry in flight, and `failed` is that Retry not landing, which keeps
+ * the line and says so beside it.
+ */
+export function ReplyDelivery({
+  comment,
+  retrying,
+  failed,
+  onRetry,
+}: {
+  comment: Pick<IssueComment, "id" | "delivery">;
+  retrying: boolean;
+  failed: boolean;
+  onRetry: () => void;
+}) {
+  const line = replyDeliveryLine(comment.delivery);
+
+  if (line === null) return null;
+
+  return (
+    <div className="issue-reply-delivery">
+      <span className="error-text">{line}</span>
+      <button type="button" className="secondary-button" disabled={retrying} onClick={onRetry}>
+        {retrying ? "Retrying…" : "Retry"}
+      </button>
+      {failed && <span className="error-text">Could not retry. Try again.</span>}
+    </div>
+  );
+}
+
 /**
  * One issue beside the list (or as the whole page on a phone): its thread, a status move and the
  * comment that move to `needs you` needs. Writes are optimistic and roll back to the exact thread
@@ -45,11 +101,14 @@ function errorText(cause: unknown, fallback: string) {
  */
 export function IssueDetail({
   issueKey,
+  projects = [],
   live,
   onChanged,
   onClose,
 }: {
   issueKey: string;
+  /** The tracker's projects, for the sentence that names who a reply wakes. */
+  projects?: readonly Project[];
   /** The tracker's live feed: reread this issue when its project changed. */
   live?: IssueTracker["live"];
   /** A write landed: the list and the sidebar count can refetch. */
@@ -72,15 +131,20 @@ export function IssueDetail({
   const epicRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const [editing, setEditing] = useState(false);
   const [reloadVersion, setReloadVersion] = useState(0);
+  const [retrying, setRetrying] = useState<number | null>(null);
+  const [retryFailed, setRetryFailed] = useState<number | null>(null);
   const loaded = useRef(false);
   const pendingStatus = useRef<IssueStatus | undefined>(undefined);
   const pendingEpic = useRef<number | null | undefined>(undefined);
   const statusRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const commentRequest = useRef<{ key: string; id: string } | undefined>(undefined);
+  const retryRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const linkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const unlinkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const epicCode = thread?.code;
   const parsed = parseIssueKey(issueKey);
+  const project = projects.find((entry) => entry.code === (thread?.code ?? parsed?.code));
+  const replyNotice = replySentence(project);
 
   const epicOptions = [
     { value: "", label: "No epic" },
@@ -270,6 +334,52 @@ export function IssueDetail({
     } finally {
       setCommentBusy(false);
     }
+  };
+
+  const retryReply = async (entry: IssueComment) => {
+    if (!thread || !parsed || retrying !== null) return;
+
+    const request = replyRetryRequest(retryRequest.current, parsed.code, parsed.number, entry, () =>
+      crypto.randomUUID(),
+    );
+
+    retryRequest.current = request;
+    setRetrying(entry.id);
+    setRetryFailed(null);
+
+    const outcome = await replyRetryOutcome(() =>
+      rearmIssueReply(parsed.code, parsed.number, entry.id, request.id),
+    );
+
+    setRetrying(null);
+
+    if (outcome === "pending") {
+      // Pending again: its line has nothing left to say.
+      retryRequest.current = undefined;
+      setThread((held) =>
+        held
+          ? {
+              ...held,
+              comments: held.comments.map((comment) =>
+                comment.id === entry.id ? { ...comment, delivery: undefined } : comment,
+              ),
+            }
+          : held,
+      );
+
+      return;
+    }
+
+    if (outcome === "refetch") {
+      // Not in a failed state any more: reread and show what the issue says now.
+      retryRequest.current = undefined;
+      setReloadVersion((held) => held + 1);
+
+      return;
+    }
+
+    // The same click tried again replays this id; the line stays and says what happened.
+    setRetryFailed(entry.id);
   };
 
   const changeEpic = async (next: string) => {
@@ -587,6 +697,12 @@ export function IssueDetail({
                         </time>
                       </div>
                       <p>{entry.body}</p>
+                      <ReplyDelivery
+                        comment={entry}
+                        retrying={retrying === entry.id}
+                        failed={retryFailed === entry.id}
+                        onRetry={() => void retryReply(entry)}
+                      />
                     </li>
                   ))}
                 </ol>
@@ -600,6 +716,7 @@ export function IssueDetail({
               <textarea
                 id="issue-comment"
                 aria-label="Comment"
+                aria-describedby={replyNotice === null ? undefined : REPLY_NOTICE_ID}
                 maxLength={BODY_MAX}
                 placeholder={
                   thread.issue.status === "needs you"
@@ -625,6 +742,7 @@ export function IssueDetail({
               >
                 {commentBusy ? "Adding…" : "Add comment"}
               </button>
+              <ReplySentence project={project} />
             </div>
           </>
         )}
