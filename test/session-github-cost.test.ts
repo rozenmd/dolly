@@ -1098,9 +1098,9 @@ const COST3: Record<
       },
     },
     inbox: {
-      get: [],
-      put: ["taken:123"],
-      delete: ["pending:<at>:123", "inbox:drain"],
+      get: ["inbox:drain"],
+      put: ["taken:123", "inbox:drain"],
+      delete: ["pending:<at>:123"],
       list: ["pending:", "pending:"],
       sql: 0,
       snapshot: 0,
@@ -1121,6 +1121,7 @@ const COST3: Record<
         "settings:fallback-model",
         "settings:fallback-effort",
         "settings:fallback-speed",
+        "github-notified:123",
       ],
       put: [
         "session-home:adopted",
@@ -1131,8 +1132,8 @@ const COST3: Record<
       delete: ["session-home:adopting"],
       list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
       sql: 150,
-      snapshot: 3,
-      commit: 4,
+      snapshot: 4,
+      commit: 5,
       rpc: {
         adopt: 1,
         begin: 1,
@@ -1207,9 +1208,9 @@ const COST3: Record<
       },
     },
     inbox: {
-      get: [],
-      put: ["taken:124"],
-      delete: ["pending:<at>:124", "inbox:drain"],
+      get: ["inbox:drain"],
+      put: ["taken:124", "inbox:drain"],
+      delete: ["pending:<at>:124"],
       list: ["pending:", "pending:"],
       sql: 0,
       snapshot: 0,
@@ -1217,13 +1218,13 @@ const COST3: Record<
       rpc: {},
     },
     session: {
-      get: [],
+      get: ["github-notified:123", "github-notified:124"],
       put: [],
       delete: [],
       list: [],
       sql: 29,
-      snapshot: 3,
-      commit: 1,
+      snapshot: 4,
+      commit: 2,
       rpc: {
         githubDeliver: 1,
       },
@@ -1318,7 +1319,7 @@ const COST3: Record<
       ],
       list: [],
       sql: 27,
-      snapshot: 22,
+      snapshot: 23,
       commit: 3,
       rpc: {
         githubThreadHost: 1,
@@ -1328,19 +1329,16 @@ const COST3: Record<
       },
     },
     inbox: {
-      get: ["seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "inbox:thread"],
+      get: ["seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "inbox:thread", "inbox:drain"],
       put: [
         "seen:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "inbox:thread",
         "taken:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      ],
-      delete: [
-        "pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "inbox:drain",
         "inbox:drain",
       ],
-      list: ["pending:", "pending:", "pending:"],
+      delete: ["pending:<at>:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      list: ["pending:", "pending:"],
       sql: 0,
       snapshot: 0,
       commit: 0,
@@ -1362,11 +1360,13 @@ const COST3: Record<
         "settings:fallback-model",
         "settings:fallback-effort",
         "settings:fallback-speed",
+        "github-notified:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "session-meta:2",
         "session-meta:2",
         "session-meta:2",
         "session-meta:2",
         "session-meta:2",
+        "github-notified:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "search-feed:cursor",
         "search-feed:stuck",
         "snapshot:checkpoint",
@@ -1376,14 +1376,15 @@ const COST3: Record<
         "session-home:adopting",
         "session-meta:2",
         "session-home:adopted",
+        "github-notified:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "session-status:2",
         "search-feed:cursor",
       ],
       delete: ["session-home:adopting", "fallback-return:2"],
       list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
       sql: 254,
-      snapshot: 13,
-      commit: 5,
+      snapshot: 14,
+      commit: 6,
       rpc: {
         adopt: 1,
         begin: 1,
@@ -1479,9 +1480,9 @@ const COST3: Record<
       },
     },
     inbox: {
-      get: [],
-      put: ["taken:123"],
-      delete: ["pending:<at>:123", "inbox:drain"],
+      get: ["inbox:drain"],
+      put: ["taken:123", "inbox:drain"],
+      delete: ["pending:<at>:123"],
       list: ["pending:", "pending:"],
       sql: 0,
       snapshot: 0,
@@ -1502,6 +1503,7 @@ const COST3: Record<
         "settings:fallback-model",
         "settings:fallback-effort",
         "settings:fallback-speed",
+        "github-notified:123",
       ],
       put: [
         "session-home:adopted",
@@ -1512,8 +1514,8 @@ const COST3: Record<
       delete: ["session-home:adopting"],
       list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
       sql: 150,
-      snapshot: 3,
-      commit: 4,
+      snapshot: 4,
+      commit: 5,
       rpc: {
         adopt: 1,
         begin: 1,
@@ -1623,7 +1625,7 @@ it("creates a thread's session through its inbox, and `owner` writes no key for 
   // A thread whose session lives in an object has a `publicId` and no conversation, and `owner`
   // writes no receipt for the delivery: the inbox's `taken:` is the record it was taken.
   expect(threads?.threads[key]).toEqual({ publicId: id, events: {} });
-  expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "seen:123", "taken:123"]);
+  expect(await inboxKeysOf(key)).toEqual(["inbox:drain", "inbox:thread", "seen:123", "taken:123"]);
   expect(await ownerKeysWithPrefix("create-open-github:")).toEqual([]);
 
   // The creation began the one session, and the delivery is its one task.
@@ -1669,6 +1671,7 @@ it("delivers a later comment through the inbox, and `owner` still writes no key"
 
   // One inbox for the thread, and both deliveries are known and taken; `owner` wrote no receipt.
   expect(await inboxKeysOf(key)).toEqual([
+    "inbox:drain",
     "inbox:thread",
     "seen:123",
     "seen:124",
@@ -1721,6 +1724,7 @@ it("reviews a pull request end to end through the inbox, creation, prompt and ha
   expect(reviews).toHaveLength(1);
   expect(threads?.threads[key]).toEqual({ publicId: id, events: {}, at: expect.any(Number) });
   expect(await inboxKeysOf(key)).toEqual([
+    "inbox:drain",
     "inbox:thread",
     `seen:review:${sha}`,
     `taken:review:${sha}`,
@@ -1768,7 +1772,7 @@ it("holds a delivery whose session does not exist yet, and takes it on the next 
   const id = String(threads?.threads[key]?.publicId);
 
   expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.heldRetry);
-  expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "seen:123", "taken:123"]);
+  expect(await inboxKeysOf(key)).toEqual(["inbox:drain", "inbox:thread", "seen:123", "taken:123"]);
 
   // SAFETY: the creation named a public id, which names its home.
   const publicId = id as PublicSessionId;
@@ -1832,11 +1836,6 @@ it("writes no token or credential into a session object or an inbox", async () =
     sha,
     sender: "trusted",
   };
-
-  // `reset()` does not always clear an inbox that a previous test's `abortAllDurableObjects` left
-  // with a scheduled alarm, so this test owns its inboxes: a scan of an object built here.
-  for (const key of [commentKey, reviewKey])
-    await runInDurableObject(inboxOf(key), async (_, state) => state.storage.deleteAll());
 
   expect(await inboxOf(commentKey).accept(commentKey, commentDelivery)).toEqual({
     accepted: true,

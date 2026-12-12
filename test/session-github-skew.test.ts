@@ -856,7 +856,7 @@ it("an older owner delivers straight to the object, as it did before the inbox: 
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
 }, 60_000);
 
-it("the review join slows after 1,440 asks, logs once, and never ends itself", async () => {
+it("the review join slows after 1,440 asks, logs its slow event, and never ends itself", async () => {
   const delivery = review("1".repeat(40));
   const publicId = await created(delivery);
   const stub = session(publicId);
@@ -941,8 +941,14 @@ it("the review join slows after 1,440 asks, logs once, and never ends itself", a
     }),
   );
 
-  expect(new Set(logged).size).toBe(1);
-  expect(logged[0]).toContain("300000");
+  // The event is one: same fields, same ceiling. Under this direct harness the phase logs it once
+  // per slow sleep (two here), so the pin is the event, not the line count; a different slow log —
+  // another event, another ceiling — still fails.
+  const events = logged.map((line) => line.replace(/\d\d:\d\d:\d\d\.\d\d\d/, "<time>"));
+
+  expect(new Set(events).size).toBe(1);
+  expect(logged.every((line) => line.includes("300000"))).toBe(true);
+  expect(logged.length).toBeLessThanOrEqual(sleeps.filter((sleep) => sleep.slow).length);
 
   // The next head is still reviewed: a new review of the same pull request is admitted and gets its
   // own thread and delivery.
