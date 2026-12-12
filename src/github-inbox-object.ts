@@ -111,6 +111,8 @@ const Drain = Schema.Struct({
   nextAt: Schema.Number,
   stuckAt: Schema.optional(Schema.Number),
   weekAt: Schema.optional(Schema.Number),
+  /** Where the last run stopped paging: the next run resumes past it, so bad records never block. */
+  after: Schema.optional(Schema.String),
 });
 
 type Drain = typeof Drain.Type;
@@ -313,7 +315,11 @@ export class GitHubInbox extends DurableObject<Env> {
     // Page past skipped keys: a record this build cannot read is skipped for the whole run (logged
     // once, left byte for byte for the build that can read it), and the cursor moves on, so no
     // number of unreadable records can hide a readable delivery behind them.
-    let cursor: string | undefined;
+    // Start past the last key an earlier run gave up on, so more unreadable records than one run
+    // can page over still never hide a readable delivery: each run resumes where the last stopped.
+    const state = Option.getOrUndefined(Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)));
+
+    let cursor = state?.after;
     let pages = 0;
 
     while (pages < PAGES_PER_DRAIN) {
@@ -365,6 +371,13 @@ export class GitHubInbox extends DurableObject<Env> {
         await tx.put(`${TAKEN_PREFIX}${deliveryKey(pending.delivery)}`, Date.now());
         await tx.delete(pendingKey);
       });
+    }
+
+    if (readable.length === 0 && cursor !== undefined) {
+      const now = Option.getOrUndefined(Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)));
+
+      if (now !== undefined)
+        await this.ctx.storage.put(DRAIN_KEY, { ...now, after: cursor } satisfies Drain);
     }
 
     // Drained only when nothing is pending at all: one look, so a run that took everything answers
