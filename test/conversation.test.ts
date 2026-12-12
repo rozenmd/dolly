@@ -769,11 +769,21 @@ it("streams over a hibernatable WebSocket that resumes its watch after a wake", 
   try {
     await expect.poll(() => snapshots.length).toBe(1);
 
-    // Accepted through the hibernation API, tagged with its session for a woken instance.
+    // The sign-in this upgrade was registered for (auth-contract.ts's SID), so the socket can be
+    // found and closed by tag when that sign-in signs out elsewhere.
+    const signedIn = Schema.decodeUnknownSync(Schema.Struct({ sid: Schema.String }))(
+      await (await SELF.fetch("https://worker/api/auth", { headers })).json(),
+    );
+
+    // Accepted through the hibernation API, tagged with its session for a woken instance, and with
+    // its sign-in beside that.
     await runInDurableObject(agent, async (instance, state) => {
       const sockets = state.getWebSockets("stream");
       expect(sockets).toHaveLength(1);
-      expect(sockets[0]!.deserializeAttachment()).toEqual({ session: id });
+      expect(sockets[0]!.deserializeAttachment()).toMatchObject({ session: id });
+      expect(state.getTags(sockets[0]!)).toEqual(["stream", `sid:${signedIn.sid}`]);
+      // The sidebar feed socket opened below belongs to the same sign-in, so the tag finds both.
+      expect(state.getWebSockets(`sid:${signedIn.sid}`)).toHaveLength(2);
       expect(state.getWebSockets("sessions")).toHaveLength(1);
 
       // Simulate hibernation: drop the in-memory watch, then wake as a new instance would.
