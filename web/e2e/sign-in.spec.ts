@@ -699,21 +699,22 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
         const fragments = Array.from(range.getClientRects());
 
         return {
-          left: Math.min(left, ...fragments.map((rect) => rect.left)),
-          right: Math.max(right, ...fragments.map((rect) => rect.right)),
+          box: { left, right },
+          left: Math.min(...fragments.map((rect) => rect.left)),
+          right: Math.max(...fragments.map((rect) => rect.right)),
           bottom,
           lines: new Set(fragments.map((rect) => rect.top)).size,
         };
       }
 
-      const { top, height } = button.getBoundingClientRect();
+      const { top, height, width } = button.getBoundingClientRect();
 
       return {
         overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         content,
         label: measureText(label),
         detail: measureText(detail),
-        button: { top, height },
+        button: { top, height, width },
       };
     });
 
@@ -726,6 +727,8 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
     // Browser Run measured rows of 342/272px and labels of 316/246px. The label fills the padded
     // row in both browsers; the viewport width is not the available text width.
     expect(row.overflow).toBeLessThanOrEqual(0);
+    expect(Math.abs(row.label.box.left - row.content.left)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(row.label.box.right - row.content.right)).toBeLessThanOrEqual(0.5);
 
     for (const text of [row.label, row.detail]) {
       expect(text.left).toBeGreaterThanOrEqual(row.content.left);
@@ -735,6 +738,9 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
 
     expect(row.button.top).toBeGreaterThanOrEqual(Math.max(row.label.bottom, row.detail.bottom));
     expect(row.button.height).toBeGreaterThanOrEqual(44);
+    expect(Math.abs(row.button.width - (row.content.right - row.content.left))).toBeLessThanOrEqual(
+      0.5,
+    );
   }
 
   await frames(page, "long-label", ".settings-section", ".device-row:nth-child(2)");
