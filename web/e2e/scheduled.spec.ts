@@ -16,7 +16,6 @@ const signedIn = {
 
 const PROMPT = "Start the migration now and keep going until it is done";
 
-/** A session where the agent scheduled a check-back that has since been delivered. */
 function entries(start: number) {
   const iso = (minutes: number) => new Date(start + minutes * 60_000).toISOString();
 
@@ -162,7 +161,6 @@ test("a delivered scheduled prompt reads as a notice, and its tool call says whe
   await open(page);
   await expect(page.getByText("Migration started.", { exact: true })).toBeVisible();
 
-  // Not the owner's bubble: only the typed request is a user message, and the label is gone.
   await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
   await expect(page.getByText("[Scheduled prompt", { exact: false })).toHaveCount(0);
 
@@ -184,7 +182,6 @@ test("send later schedules the draft for a quick pick, lists it with the agent's
   const trigger = page.getByRole("button", { name: "Send later (1 scheduled)", exact: true });
   await expect(trigger).toBeVisible();
 
-  // With no draft the menu still lists what is scheduled, but nothing can be picked.
   await trigger.click();
   const menu = page.getByRole("menu", { name: "Send later" });
   await expect(menu).toContainText("Check CI on the migration PR");

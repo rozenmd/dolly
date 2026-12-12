@@ -22,23 +22,6 @@ import {
   type Observation,
 } from "./parity";
 
-/**
- * Parity for the tools a session calls: the same tool call, in a worker hosted in `owner` and in a
- * worker hosted in its own session object, compared by what the model saw and what `owner` stored.
- *
- * These are the tools the audit found broken or landing in the wrong object in a session object:
- * papercuts (its own SQLite instead of `owner`'s), OAuth credentials (a refresh has no home there),
- * `retitle_session` (the sidebar row `owner` serves), the file tools (whose sandbox must be the
- * session's own, never the object's colliding local id) and `send_to_session` (the parent's
- * transcript is written by `owner`, so a report from an adopted worker has to reach it too).
- *
- * GitHub and MCP live in test/parity-services.test.ts: each is one more outbound protocol to fake.
- *
- * The automations tool is the one that may act only in a session the owner started from the web app
- * (`startWeb`), not in a worker: its parity runs compare a web session hosted in `owner` with one
- * hosted in its own object, which is what `startWeb` creates.
- */
-
 forEachHome(
   "a papercut logged by a worker lands in owner's store",
   async (home) => {
@@ -66,8 +49,6 @@ forEachHome(
     };
   },
   {
-    // No gap: since #306 the papercut store is `owner`'s whichever object logs the entry. The
-    // baseline pins both halves: the tool answered, and the entry is in `owner`'s store.
     baseline: (observation) => {
       expect(observation.results).toEqual([
         { tool: "papercuts", isError: false, text: '{"id":"<id>"}' },
@@ -86,8 +67,6 @@ forEachHome(
 forEachHome(
   "an expired OAuth credential is refreshed by the run",
   async (home) => {
-    // The credential the owner stored has expired: the fake provider answers only a request that
-    // carries a refreshed token, which is the point of the scenario.
     await expiredCredential();
 
     const model = scripted([{ say: "Answered on a refreshed credential" }]);
@@ -103,9 +82,6 @@ forEachHome(
           expires_in: 3600,
         });
 
-      // Inference only answers the token the refresh just issued: a run that stored the rotated
-      // credential but still sent the expired one is refused like any bad credential, so the
-      // successful answer below proves the request carried what was refreshed.
       if (headers.get("authorization") !== "Bearer rotated-access")
         return Response.json({ error: { message: "Incorrect API key provided" } }, { status: 401 });
 
@@ -125,7 +101,6 @@ forEachHome(
         credential === undefined
           ? null
           : {
-              // The fake refresh answers these two: the token `owner` stores was rotated or not.
               rotated:
                 credential.access === "rotated-access" && credential.refresh === "rotated-refresh",
               usable: credential.expires > Date.now(),
@@ -133,8 +108,6 @@ forEachHome(
     };
   },
   {
-    // No gap: since #306 a session object refreshes the owner's credential through owner, and the
-    // run answers on the rotated token. The baseline pins all three facts.
     baseline: (observation) => {
       expect(observation.answers).toEqual(["Answered on a refreshed credential"]);
       expect(observation.failures).toEqual([]);
@@ -160,15 +133,11 @@ forEachHome(
     const row = await home.row((settled) => settled.title === "Parity title");
 
     return {
-      // Only whether the call worked: the `previous` title its result carries is the automatic
-      // title, which is a different feature (and one that differs between the homes today).
       results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
       title: row.title,
     };
   },
   {
-    // No gap: an adopted session's title change does reach `owner`'s row, through the facts its
-    // object pushes (session-facts.ts). This scenario is the proof that it keeps doing so.
     baseline: (observation) => {
       expect(observation.results).toEqual([{ tool: "retitle_session", isError: false }]);
       expect(observation.title).toBe("Parity title");
@@ -193,12 +162,8 @@ forEachHome(
       ]),
     );
 
-    // The first turn runs nothing that touches a sandbox: the session's name (and so its sandbox's)
-    // only exists once the spawn has minted it.
     await home.start("Say ready", { answer: "Ready" });
 
-    // The session's own sandbox, and the one its local conversation id names in its own object:
-    // that integer is the parent's here, which is the collision the programme has to avoid.
     const own = await home.fakeSandbox(home.sandboxName());
     const parent = await home.fakeSandbox(await home.parentConversation());
 
@@ -211,9 +176,6 @@ forEachHome(
     };
   },
   {
-    // No gap: every sandbox name in agent.ts comes through `workspaceNameOf`, so an adopted session
-    // writes into the sandbox named by its public id, never the integer its own object happens to
-    // share with the parent. The scenario fails if that stops holding.
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -237,8 +199,7 @@ forEachHome(
         {
           call: {
             name: "send_to_session",
-            // The briefing names the parent by the id `owner` records for it, which the scenario can
-            // only read once the spawn has created the parent.
+
             arguments: () => ({
               id: home.parentConversationId,
               message: "Parity report from the worker",
@@ -252,16 +213,11 @@ forEachHome(
     await home.start("Report back to your parent", { answer: "Reported" });
 
     return {
-      // Only whether the call worked: the receipt's wording (`status=started` from a local child's
-      // delivery, `status=delivered` through `owner.childReport`) is the tool's own bookkeeping and
-      // differs between the homes today, though both deliver the same message.
       results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
       messages: await parentMessages(home),
     };
   },
   {
-    // No gap: both homes write the parent's transcript in `owner`, a local child directly and an
-    // adopted one through `owner.childReport`. The scenario fails if a report stops arriving.
     baseline: (observation) => {
       expect(observation.results).toEqual([{ tool: "send_to_session", isError: false }]);
       expect(observation.messages).toEqual([
@@ -277,13 +233,6 @@ forEachHome(
   },
 );
 
-/**
- * A spawned worker cannot manage the owner's automations, in either home: the rule is the same one
- * the tool has always had (a session the owner started from the web app), and this is the
- * case where a session object's own records would otherwise answer it wrongly — its local
- * conversation has no parent to find and no GitHub or Slack thread, so the origin walk there would
- * call every worker a web session.
- */
 forEachHome(
   "a worker cannot use the automations tool",
   async (home) => {
@@ -323,20 +272,16 @@ forEachHome(
       ]),
     );
 
-    // The composer's own start, then the owner's first message: no spawn, no briefing, no parent.
     await home.startWeb("Name this session", { answer: "Renamed" });
 
     const row = await home.row((settled) => settled.title === "Parity web title");
 
     return {
-      // The reply's own text, so a home that answers something else cannot pass on the flags alone.
       results: await toolFacts(home),
       title: row.title,
     };
   },
   {
-    // No gap: a web-started session in an object of its own is the same adopted session a spawned
-    // worker is, so `retitle_session` moves the row `owner` serves for it either way.
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -350,11 +295,6 @@ forEachHome(
   },
 );
 
-/**
- * The claim `owner` checks on the forwarded call: a public id it cannot confirm as one of its own
- * web session objects is tagged as refused, and the forwarding seam raises it as the tool's own
- * error rather than a successful `{error}` answer.
- */
 it("refuses an automations claim owner cannot confirm", async () => {
   await prepare("session-object");
 
@@ -364,28 +304,19 @@ it("refuses an automations claim owner cannot confirm", async () => {
 
   await home.start("Say ready", { answer: "Ready" });
 
-  // A spawned worker in its own object: `owner` has a home and a parent record for it, and no web
-  // origin.
   expect(await home.owner.ownerAutomations(home.publicId, { action: "list" })).toEqual({
     refused: AUTOMATION_TOOL_REFUSAL,
   });
 
-  // A real session `owner` minted itself, but hosted in `owner`: it has no home record at all.
   expect(await home.owner.ownerAutomations(home.parent, { action: "list" })).toEqual({
     refused: AUTOMATION_TOOL_REFUSAL,
   });
 
-  // An id of the right shape it never minted.
   expect(await home.owner.ownerAutomations("abcdefgh12345678", { action: "list" })).toEqual({
     refused: AUTOMATION_TOOL_REFUSAL,
   });
 }, 60_000);
 
-/**
- * A claim `owner` cannot confirm fails the tool exactly as the tool's own refusal does: the
- * forwarding seam raises owner's `refused` tag as the tool's own error, so the call is a failed
- * tool result rather than a successful `{error}` answer.
- */
 it("fails the automations tool when owner cannot confirm the session's claim", async () => {
   await prepare("session-object");
 
@@ -401,8 +332,6 @@ it("fails the automations tool when owner cannot confirm the session's claim", a
 
   await home.startWeb("Say ready", { answer: "Ready" });
 
-  // The object still holds the web session it adopted; `owner`'s own record of that creation is
-  // gone, so the id the tool forwards can no longer be confirmed.
   await runInDurableObject(home.owner, (_, state) =>
     // SAFETY: `startWeb` set `publicId` from the id `createWebSession` minted, a `PublicSessionId`.
     state.storage.delete(sessionOriginKey(home.publicId as PublicSessionId)),
@@ -419,11 +348,6 @@ it("fails the automations tool when owner cannot confirm the session's claim", a
   ]);
 }, 60_000);
 
-/**
- * Every action of the automations tool, from a web session in each home, against the one store
- * `owner` fires from. A session object's own store is never read or written: the call runs in
- * `owner`, and its own harness holds no automation document (checked below, in the one-home test).
- */
 forEachHome(
   "the automations tool lists and saves in owner's store",
   async (home) => {
@@ -489,8 +413,7 @@ forEachHome(
     await home.startWeb("Set up and run an automation", { answer: "Done" });
 
     const results = await home.toolResults();
-    // The run starts a session in `owner`, whose id is a per-home conversation id: compare that it
-    // named one and that the run was not a duplicate, not which one.
+
     const run: unknown = JSON.parse(results.at(-1)?.text ?? "{}");
 
     return {
@@ -500,19 +423,15 @@ forEachHome(
           Schema.is(Schema.Struct({ sessionId: Schema.String, duplicate: Schema.Boolean }))(run) &&
           run.duplicate === false,
       },
-      // The same view Settings > Automations reads, from `owner`: the automation that survived is
-      // there, and the webhook URL it carries (with its secret) was never in a tool result.
+
       ownerAutomations: await ownerAutomationNames(home),
       webhookSecrets: results.filter(({ text }) => text.includes("secret=")).length,
     };
   },
   {
     baseline: (observation) => {
-      // The tool's outputs are JSON values in the observation; the run's is compared by its facts.
       const results = observedToolFacts(observation);
 
-      // Eight results: list, create, read, update, delete, list, create, run. The run is compared
-      // by its facts above; the other seven are the tool's own output, unchanged from `owner`.
       expect(results).toHaveLength(7);
       expect(results[0]).toEqual({
         tool: "automations",
@@ -541,10 +460,6 @@ forEachHome(
   },
 );
 
-/**
- * The session object's own store stays empty: `owner` holds the only automations, and the tool's
- * call never writes the index or a definition beside the conversation that asked.
- */
 it("keeps a session object's own automations store empty", async () => {
   await prepare("session-object");
 
@@ -577,14 +492,7 @@ it("keeps a session object's own automations store empty", async () => {
   expect(await ownerAutomationNames(home)).toEqual(["Nightly"]);
 }, 60_000);
 
-/**
- * `owner`-hosted sessions are unchanged: the tool calls the store's own method, exactly as it did
- * before the borrow existed, and makes no RPC. A session object makes exactly one per tool call,
- * and `owner` reads the claim in one batched three-key `get` inside it.
- */
 it("takes no owner RPC from a session hosted in owner, and one claim read per call from a session object", async () => {
-  // The owner home: one tool call, and the method a session object's RPC would reach is never
-  // entered — the store is called directly.
   await prepare("owner");
 
   const hosted = new Home("owner");
@@ -609,7 +517,6 @@ it("takes no owner RPC from a session hosted in owner, and one claim read per ca
   ]);
   expect(forwarded).not.toHaveBeenCalled();
 
-  // The session-object home: the same one call, forwarded once — the RPC is the only added work.
   vi.restoreAllMocks();
   await prepare("session-object");
 
@@ -625,11 +532,8 @@ it("takes no owner RPC from a session hosted in owner, and one claim read per ca
     ]),
   );
 
-  // Create and settle the session first, so the measured call is the tool's alone.
   await adopted.startWeb("Say ready", { answer: "Ready" });
 
-  // The keys the claim check reads, as `owner` stores them: the home it minted, the parent record
-  // a spawn would have written (absent here), and the web origin it wrote.
   const claim = [
     homeKey(adopted.publicId),
     remoteParentKey(adopted.publicId),
@@ -656,7 +560,6 @@ it("takes no owner RPC from a session hosted in owner, and one claim read per ca
   expect(batchedReads(reads, claim)).toBe(1);
 }, 120_000);
 
-/** How many of a storage `get` spy's calls read exactly `keys` in one batch. */
 function batchedReads(
   spy: { mock: { calls: readonly unknown[][] } },
   keys: readonly string[],
@@ -670,7 +573,6 @@ function batchedReads(
   }).length;
 }
 
-/** The tool results a scenario reported, as the fact the baselines assert on. */
 function observedToolFacts(
   observation: Observation,
 ): { tool: string; isError: boolean; text: string }[] {
@@ -687,7 +589,6 @@ function observedToolFacts(
   );
 }
 
-/** The ids of the automations the tool created, in the order the provider first saw them. */
 function automationIds(home: Home): string[] {
   const ids: string[] = [];
 
@@ -702,7 +603,6 @@ function automationIds(home: Home): string[] {
   return ids;
 }
 
-/** One created automation's id, as the scripted tool call has to name it. */
 function automationId(home: Home, index: number): string {
   const id = automationIds(home)[index];
 
@@ -711,7 +611,6 @@ function automationId(home: Home, index: number): string {
   return id;
 }
 
-/** The names Settings > Automations lists in `owner`, through the route the web app reads. */
 async function ownerAutomationNames(home: Home): Promise<string[]> {
   const response = await home.route("GET", "/api/automations");
 
@@ -742,9 +641,6 @@ forEachHome(
     await home.startWeb("Spawn a worker", { answer: "Spawned" });
 
     return {
-      // The reply names the child's own id, its url and its creation instant, which are per home (a
-      // conversation id and an empty url there, a public id and a link here): the observation pins
-      // what the tool said happened, not the number it names.
       results: (await toolFacts(home)).map(({ tool, isError, text }) => ({
         tool,
         isError,
@@ -754,10 +650,6 @@ forEachHome(
     };
   },
   {
-    // A web-app session is a session at the root of the tree in either home: its `spawn_task`
-    // creates a child exactly as any other session's does, and the child's object is recorded under
-    // it. (A web root records no spawn depth, and the boundary accepts the `0` a session at the top
-    // of its own tree sends — agent.ts `createChildForSessionObject`.)
     baseline: (observation) => {
       expect(observation.results).toEqual([{ tool: "spawn_task", isError: false, spawned: true }]);
       expect(observation.children).toBe(1);
@@ -784,7 +676,6 @@ forEachHome(
       ]),
     );
 
-    // Two sessions started the way the composer starts them: the second messages the first.
     await home.startWeb("Say hello first", { answer: "Hello from the first" });
 
     target = home.publicId;
@@ -795,8 +686,7 @@ forEachHome(
     return {
       results: (await home.toolResults())
         .filter(({ tool }) => tool === "send_to_session")
-        // The target is the session's own id, which is per home: the observation names what the
-        // reply said, not that id.
+
         .map(({ tool, isError, text }) => ({
           tool,
           isError,
@@ -806,9 +696,6 @@ forEachHome(
     };
   },
   {
-    // No gap: a session in an object of its own asks `owner`, which decides from its own records
-    // and delivers through the same local path or the target's own object (`deliverFrom`), so the
-    // receipt and the delivery are the owner home's.
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -822,7 +709,6 @@ forEachHome(
   },
 );
 
-/** The children `owner` lists for the scenario's session. */
 async function childrenOf(home: Home) {
   const response = await home.route("GET", `/api/sessions/${home.publicId}/children`);
 
@@ -837,7 +723,6 @@ async function childrenOf(home: Home) {
   return Option.isNone(parsed) ? -1 : parsed.value.children.length;
 }
 
-/** Whether `target`'s transcript holds the message this scenario delivered to it. */
 async function received(home: Home, target: string): Promise<boolean> {
   const response = await home.route("GET", `/api/sessions/${target}`);
 
@@ -852,7 +737,6 @@ async function received(home: Home, target: string): Promise<boolean> {
     .some((message) => messageText(message).includes("Parity message to the first session"));
 }
 
-/** The tool results the model was handed, reduced to the facts a comparison is about. */
 async function toolFacts(home: Home) {
   return (await home.toolResults()).map(({ tool, isError, text }) => ({
     tool,
@@ -861,12 +745,6 @@ async function toolFacts(home: Home) {
   }));
 }
 
-/**
- * The messages `owner` delivered into the parent's transcript, parsed as the web app reads them.
- *
- * Both homes report through `owner`: a local child writes its parent's conversation there, and an
- * adopted one calls `owner.childReport`, so the observation is the same conversation.
- */
 async function parentMessages(home: Home) {
   const text = await home.owner.transcript(home.parent);
 
@@ -882,32 +760,21 @@ async function parentMessages(home: Home) {
     .map((message) => ({
       kind: message.kind,
       failed: message.kind === "report" && message.failed,
-      // The reporter is named in the label; comparing the name itself would compare a per-home id.
+
       fromSelf: message.session === home.publicId,
       ...(message.kind === "report" && { text: message.text, evidence: message.evidence }),
     }));
 }
 
-/**
- * An orchestrator is a session with a standing briefing, a flag and an area — and, since it can
- * live in an object of its own, nothing about that may depend on which object hosts it. The prompt
- * is read from the model request itself (no route serves it), the row from the route the sidebar
- * reads, and the flag from what `owner` stored, so a home that briefs its session and one that only
- * looks like it are not the same observation.
- */
 forEachHome(
   "an orchestrator is briefed, listed and flagged the same in either home",
   async (home) => {
     home.script(scripted([{ say: "Ready" }]));
 
-    // The composer's orchestrator start: its own switch moves it, and the first line of the
-    // owner's first message becomes its area.
     await home.startWeb("Own the public API in api/", { answer: "Ready", orchestrator: true });
 
     const row = await home.row((settled) => settled.orchestrator === true);
 
-    // The row `owner`'s own list serves: the session's own object's answer is above, and this is
-    // the copy the sidebar, `list_sessions` and the chief read — built from what `owner` stored.
     let listedOrchestrator: boolean | null = null;
     let listedArea: string | null = null;
 
@@ -930,7 +797,7 @@ forEachHome(
     return {
       briefed: home.prompted("You are an orchestrator"),
       coordinating: home.prompted("Coordinate, don't investigate."),
-      // A worker's briefing is not an orchestrator's, and the other way round.
+
       workerBriefing: home.prompted("You are a worker"),
       orchestrator: row.orchestrator === true,
       area: row.area ?? null,
@@ -939,8 +806,6 @@ forEachHome(
     };
   },
   {
-    // No gap: both homes brief, list and store the same orchestrator. The baseline keeps the
-    // comparison honest — two homes that both failed would otherwise agree.
     baseline: (observation) => {
       expect(observation).toMatchObject({
         briefed: true,
@@ -955,23 +820,13 @@ forEachHome(
   },
 );
 
-/**
- * Another session handing work to an orchestrator in its own object. `send_to_session` reaches it in
- * both homes: a homed target goes through the `send` rung (`coordination.ts`) to the object that
- * hosts it. The two receipts differ by design — `owner` starts the turn itself, an object hands the
- * message over and says so — so each run asserts its own wording and the observation parity
- * compares is the delivery itself, which is the behaviour the feature promises.
- */
 forEachHome(
   "another session can hand work to an orchestrator",
   async (home) => {
-    // The sender: a session `owner` hosts, started before the orchestrator's switch is turned on,
-    // so it is a top-level session that may reach every other one, as the chief of staff does.
     const sender = await home.owner.createSession({});
 
     if (!("id" in sender)) throw new Error(`owner refused the sender: ${sender.error}`);
 
-    // The tool call names the orchestrator, which this scenario learns only after its own start.
     let lead = "";
 
     home.script(
@@ -993,7 +848,6 @@ forEachHome(
 
     await home.owner.prompt(sender.id, "Hand the API work over", crypto.randomUUID());
 
-    // The sender's own tool result: the one thing the feature is about.
     let result = "not sent yet";
 
     await expect
@@ -1021,8 +875,6 @@ forEachHome(
       )
       .not.toBe("not sent yet");
 
-    // The receipt is each home's own, and asserted where it is decided: `owner` starts the turn,
-    // an object hands the message to the object hosting the target.
     if (home.home === "session-object") expect(result).toContain("handed to the object hosting it");
     else expect(result).toContain("It was idle, so the message started a new turn.");
 
@@ -1032,7 +884,6 @@ forEachHome(
     };
   },
   {
-    // Both homes deliver, so this cannot pass by two homes failing the same way.
     baseline: (observation) => {
       expect(observation).toEqual({ delivered: true, refused: false });
     },

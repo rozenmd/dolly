@@ -4,7 +4,6 @@ import { expect, it } from "vite-plus/test";
 import type { WorkspaceOutbound } from "../../src/git-transport";
 import { workspaceConfig, type WorkspaceConfig } from "../../src/workspace";
 
-/** Seeds /workspace/repo with `script`, then runs the real background setup through prepare(). */
 async function setUp(name: string, script: string) {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   const config = workspaceConfig({ repository: `fixture/${name}-${crypto.randomUUID()}` }, name);
@@ -27,7 +26,6 @@ touch /workspace/ready`);
   return { sandbox, status: await sandbox.waitForDependencies() };
 }
 
-/** Routes the container's traffic through `workspace`'s outbound, with the setup-only cache token. */
 async function withCache(sandbox: DurableObjectStub, workspace: WorkspaceConfig, token: string) {
   await runInDurableObject(sandbox, async (_, state) => {
     if (!state.container) throw new Error("Missing container");
@@ -72,7 +70,7 @@ cat /workspace/setup.log`);
     expect(checked.stdout).toContain(
       "toolchains: installed Go 1.23.4 for go.mod go (1.23.4) from upstream",
     );
-    // Setup leaves the checkout as it found it.
+
     expect(
       await sandbox.run("git -C /workspace/repo status --porcelain --untracked-files=no"),
     ).toMatchObject({ exitCode: 0, stdout: "" });
@@ -106,7 +104,7 @@ cat /workspace/setup.log`);
     expect(checked.stdout).toContain(
       "toolchains: installed Terraform 1.9.8 for .terraform-version (1.9.8) from upstream",
     );
-    // An undeclared tool is reported, not silently ignored.
+
     expect(checked.stdout).toContain("toolchains: not installing python");
   } finally {
     await sandbox.restart();
@@ -182,7 +180,6 @@ test ! -e go.sum`);
       "toolchains: installed Go 1.22.12 for go.mod toolchain (1.22.12) from upstream",
     );
 
-    // The same container keeps one install per version.
     const again = await sandbox.run(`cd /workspace/repo && ${setup}`);
 
     expect(again.exitCode, again.stdout + again.stderr).toBe(0);
@@ -190,7 +187,6 @@ test ! -e go.sum`);
       "toolchains: Go 1.22.12 for go.mod toolchain (1.22.12) is already installed",
     );
 
-    // A fresh container (no local install) gets the verified artifact from the dependency cache.
     const restored = await sandbox.run(`set -eu
 cd /workspace/repo
 rm -rf "$HOME/.cache/dolly-toolchains" /usr/local/bin/go /usr/local/bin/gofmt
@@ -203,7 +199,6 @@ go version`);
     );
     expect(restored.stdout).toContain("go version go1.22.12 linux/amd64");
 
-    // A cached artifact that does not match sum.golang.org is discarded, never installed.
     await withCache(sandbox, poisoned, token);
 
     const replaced = await sandbox.run(`set -eu
@@ -225,7 +220,7 @@ go version`);
       "toolchains: installed Go 1.22.12 for go.mod toolchain (1.22.12) from upstream",
     );
     expect(replaced.stdout).toContain("go version go1.22.12 linux/amd64");
-    // A cache entry that expands past the limit is refused while streaming, not buffered.
+
     await withCache(sandbox, bloated, token);
 
     const bounded = await sandbox.run(`set -eu

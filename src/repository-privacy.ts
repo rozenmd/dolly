@@ -1,23 +1,12 @@
-/**
- * Keeps the names of repositories that aren't public out of what Dolly writes to public ones.
- *
- * A session can reach every repository the GitHub App is installed on, so its context (task
- * prompts, papercuts, earlier tool output) often mentions private ones. Text written to a public
- * repository (a pull request, review, comment, commit message or file) is checked here first, and
- * the write is refused when it names a repository that isn't public.
- */
-
-/** A repository the App can access, with what GitHub says about its visibility. */
 export type KnownRepository = {
   fullName: string;
-  /** GitHub reports `private: true` for internal repositories as well. */
+
   private: boolean;
   visibility?: string | null;
 };
 
 export type Visibility = "public" | "private" | "internal" | "unknown";
 
-/** Public only when GitHub says so; anything else is treated as private. */
 export function isPublic(repository: Pick<KnownRepository, "private" | "visibility">) {
   return (
     repository.private === false &&
@@ -31,10 +20,6 @@ export function visibilityOf(repository: Pick<KnownRepository, "private" | "visi
   return repository.visibility === "internal" ? ("internal" as const) : ("private" as const);
 }
 
-/**
- * Words that make poor evidence on their own: a repository called `website` or `api-server`
- * shares its name with ordinary prose, so only its full `owner/name` is matched.
- */
 const COMMON = new Set(
   (
     "a an and the of for to in on my our your app apps application api apis web www site sites " +
@@ -63,10 +48,6 @@ const tokens = (name: string) =>
     .split(/[-_.]+/)
     .filter(Boolean);
 
-/**
- * Whether a short name is distinctive enough to stand for its repository in prose: not a common
- * word or a compound of only common words and digits, and at least four characters long.
- */
 export function distinctiveName(name: string) {
   const parts = tokens(name);
 
@@ -75,19 +56,9 @@ export function distinctiveName(name: string) {
 
 const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/**
- * A name bounded by characters that can't continue a GitHub name: `-`, `_` and `.` join name
- * parts, but a `.` that ends a sentence (not followed by a name character) is a boundary.
- */
 const bounded = (name: string) =>
   new RegExp(`(?<![A-Za-z0-9_.-])${escape(name)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, "i");
 
-/**
- * The repositories that aren't public, each with the names that stand for it in text going to
- * `target`: its full `owner/name` (also inside URLs), and its short name alone when that is
- * distinctive and no public repository, the target or an account shares it, so `owner/website`
- * is caught but the word "website" isn't. The target's own name never counts.
- */
 export function privateNames(target: string, repositories: readonly KnownRepository[]) {
   const own = target.toLowerCase();
   const [ownOwner, ownName] = own.split("/");
@@ -116,7 +87,6 @@ export function privateNames(target: string, repositories: readonly KnownReposit
   });
 }
 
-/** The repositories `text` written to `target` names that aren't public, as `owner/name`. */
 export function privateMentions(
   text: string,
   target: string,
@@ -127,16 +97,11 @@ export function privateMentions(
   );
 }
 
-/**
- * `text` with every name of a repository that isn't public replaced, for text posted on the
- * session's behalf with no chance to rewrite it, such as its answer to a pull request comment.
- */
 export function redactPrivate(
   text: string,
   target: string,
   repositories: readonly KnownRepository[],
 ) {
-  // Full names first, so `owner/name` doesn't become `owner/[a private repository]`.
   const names = privateNames(target, repositories)
     .flatMap((repository) => repository.names)
     .sort((a, b) => b.length - a.length);
@@ -148,7 +113,6 @@ export function redactPrivate(
   );
 }
 
-/** The refusal a write to a public repository gets when it names repositories that aren't. */
 export function privacyRefusal(
   target: string,
   where: string,
@@ -160,6 +124,5 @@ export function privacyRefusal(
   return `Nothing was written: ${target} is public, and this ${where} names ${names.length === 1 ? "a repository" : "repositories"} that ${names.length === 1 ? "isn't" : "aren't"} public (${listed}). Rewrite it without anything about those repositories (no names, paths, code, versions, sizes, timings, errors or issue/PR links), describing them neutrally, for example "a larger private repository", ${retry}.`;
 }
 
-/** The rule every session follows when writing to a public repository. */
 export const PUBLIC_WRITE_RULE =
   "When writing to a public repository (pull request title or body, review, comment, commit message or file content), never include anything about other repositories the owner hasn't made public: no names, paths, code, versions, sizes, timings, errors or issue/PR links. Describe them neutrally instead, such as \"a larger private repository\". If you're unsure whether a repository is public, treat it as private.";

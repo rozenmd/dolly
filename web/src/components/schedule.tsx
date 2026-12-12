@@ -12,15 +12,8 @@ import {
 } from "../lib/scheduled";
 import { Input, Modal } from "./ui";
 
-/** How often the pending list refreshes on its own, besides after each change and new activity. */
 const REFRESH_MS = 30_000;
 
-/**
- * The composer's "send later": a clock beside the send button that schedules the current draft
- * for this session (Slack-style quick picks or a custom date and time), and lists what is already
- * scheduled here, the agent's check-backs included, each with a countdown and a cancel.
- * A badge counts the pending ones. Scheduled text arrives as if typed at that time.
- */
 export function ScheduleButton({
   session,
   draft,
@@ -30,14 +23,14 @@ export function ScheduleButton({
   onScheduled,
 }: {
   session: string;
-  /** The composer's draft: what a pick schedules. */
+
   draft: string;
   disabled?: boolean;
-  /** Changes when the conversation moves, so a schedule the agent just made shows up. */
+
   activity: number;
-  /** Why the draft can't be scheduled as it stands, such as attached screenshots. */
+
   unavailable?: string;
-  /** Called once the draft is scheduled, so the composer can clear it. */
+
   onScheduled: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -56,8 +49,7 @@ export function ScheduleButton({
           setPending(items);
           setNow(Date.now());
         })
-        // Reading the list is a refresh: a failure leaves the menu as it was, and the action the
-        // owner takes reports its own error.
+
         .catch(() => undefined),
     [session],
   );

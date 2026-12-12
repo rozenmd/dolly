@@ -10,12 +10,6 @@ import {
 import { request } from "../lib/api";
 import { Input, Modal, Textarea } from "./ui";
 
-/**
- * Settings > Connections: the MCP servers owner web sessions get tools from. Works like Opensession's
- * Connections page: live status per server, OAuth or API-token connect from each row's menu,
- * add and remove. Server-side behaviour lives in src/mcp.ts.
- */
-
 const McpConnection = Schema.Struct({
   name: Schema.String,
   transport: Schema.Literal("http"),
@@ -115,7 +109,6 @@ const message = (cause: unknown, fallback: string) =>
 
 const path = (name: string) => `/connections/mcp/${encodeURIComponent(name)}`;
 
-/** `KEY: value` (or `KEY=value`) lines as headers; blank lines are skipped. */
 export function parseHeaders(text: string): Record<string, string> {
   const headers = new Map<string, string>();
 
@@ -149,7 +142,6 @@ export function ConnectionsSettings() {
 
       setData(next.mcpServers);
     } catch (cause) {
-      // Keep the last successful snapshot; rows show their own state.
       setError(message(cause, "Could not load connections."));
     }
 
@@ -188,7 +180,7 @@ export function ConnectionsSettings() {
 
   async function oauthConnect(server: McpConnection) {
     setError("");
-    // Opened before the request so browsers treat it as part of the click.
+
     const tab = window.open("about:blank", "_blank");
 
     try {
@@ -478,11 +470,6 @@ export function RowMenu({ label, items }: { label: string; items: MenuItem[] }) 
   );
 }
 
-/**
- * Paste-a-token connect for providers whose hosted MCP gates OAuth client registration (Vercel
- * approves only clients it has reviewed). The server checks the token with the provider before
- * storing it.
- */
 function ConnectTokenDialog({
   server,
   onClose,
@@ -558,7 +545,6 @@ function ConnectTokenDialog({
   );
 }
 
-/** Hosts that serve many tenants as subdomains, so the tenant label names the server. */
 const SHARED_HOSTS = [
   "workers.dev",
   "vercel.app",
@@ -568,24 +554,14 @@ const SHARED_HOSTS = [
   "pages.dev",
 ];
 
-/**
- * Origins whose server must be saved under a fixed name: src/mcp.ts TOKEN_PROVIDERS finds
- * API-token providers by name and origin, so a guessed name (getvero) would lose token connect.
- */
 const KNOWN_ORIGIN_NAMES = new Map([
   ["https://mcp.vercel.com", "vercel"],
   ["https://api.getvero.com", "vero"],
   ["https://api.oneleet.com", "oneleet"],
 ]);
 
-/** Second-level suffixes where the label in front of them is the domain's name. */
 const TWO_PART_SUFFIXES = new Set(["co", "com", "net", "org", "gov", "ac", "edu"]);
 
-/**
- * A server name guessed from its URL's host: mcp.linear.app becomes linear, foo.workers.dev
- * becomes foo. Empty when the URL doesn't parse yet. Names must be letters, digits, dashes or
- * underscores, at most 41 characters.
- */
 export function nameFromUrl(value: string) {
   let host: string;
 

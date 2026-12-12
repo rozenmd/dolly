@@ -1,7 +1,3 @@
-/**
- * The bridge end to end: real Claude Code (the Agent SDK's bundled CLI) behind the bridge's HTTP
- * server, against a scripted stand-in for Anthropic's API. No real inference is made.
- */
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -12,16 +8,13 @@ import { z } from "zod";
 import type { JsonObject, MessagesRequest } from "../src/messages.ts";
 import { PLACEHOLDER_TOKEN, startServer } from "../src/server.ts";
 
-/** The port a server listening on port 0 was given. */
 function port(server: Server) {
   return z.object({ port: z.number() }).parse(server.address()).port;
 }
 
-/** Process checks read /proc: elsewhere they are skipped, and the rest of each test still runs. */
 const procfs = process.platform === "linux";
 const linux = { skip: !procfs };
 
-/** The Claude Code processes the bridge (running in this test process) has started and not ended. */
 function claudeProcesses() {
   const pids: number[] = [];
 
@@ -32,7 +25,7 @@ function claudeProcesses() {
 
     try {
       const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-      // After "pid (comm) ": state, then the parent's pid.
+
       const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
       const zombie = stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
 
@@ -42,9 +35,7 @@ function claudeProcesses() {
         readFileSync(`/proc/${entry}/cmdline`, "utf8").includes("claude")
       )
         pids.push(Number(entry));
-    } catch {
-      // The process ended while being read.
-    }
+    } catch {}
   }
 
   return pids.sort((a, b) => a - b);
@@ -80,18 +71,15 @@ type UpstreamBlock = {
   content?: string | Array<{ type: string; text?: string }>;
 };
 
-/** Anything that would tell the model to stop: none of it may reach the model. */
 const TURN_ENDING =
   /end your turn|do not call more tools|do not add text|do not retry|hook error|hook stopped continuation|forwarded to the client/i;
 
-/** The text of a tool_result block's content. */
 function resultText(block: UpstreamBlock) {
   if (!Array.isArray(block.content)) return block.content ?? "";
 
   return block.content.map((inner) => inner.text ?? "").join("");
 }
 
-/** The tool_result blocks of an upstream request's last user message. */
 function lastResults(body: UpstreamBody) {
   const last = body.messages.filter((message) => message.role === "user").at(-1);
 
@@ -109,13 +97,10 @@ type Reply = { content: Block[]; stop: "end_turn" | "tool_use" | "max_tokens" };
 const requests: Upstream[] = [];
 let replies: Reply[] = [];
 
-/** A model whose next reply depends on the request: used before `replies` when set. */
 let script: ((body: UpstreamBody) => Reply) | undefined;
 
-/** Hold the next upstream response open until the client goes away. */
 let holdNext = false;
 
-/** Stream the start of an answer as the next upstream response, then hold it open. */
 let partialNext = false;
 let partialResolve: () => void = () => undefined;
 let partialSent = new Promise<void>((resolve) => (partialResolve = resolve));
@@ -124,7 +109,6 @@ let closedResolve: () => void = () => undefined;
 let held = new Promise<void>((resolve) => (heldResolve = resolve));
 let upstreamClosed = new Promise<void>((resolve) => (closedResolve = resolve));
 
-/** One upstream response as the stream events Anthropic sends. */
 function stream(reply: Reply, model: string) {
   const events: Array<[string, JsonObject]> = [
     [
@@ -175,15 +159,8 @@ function stream(reply: Reply, model: string) {
     .join("");
 }
 
-/** The working directory the bridge gives Claude Code, which names its sessions' folder. */
 let bridgeCwd = "";
 
-/**
- * Record a `prompt_snapshot` in a session's Claude Code transcript after the result of `toolUseId`,
- * in the shape Claude Code itself writes (claude-agent-sdk 0.3.331): the system prompt and every
- * tool the session was offered. Sessions the bridge started before it opted out of recording carry
- * one, and a resumed session used to send it instead of the process's own prompt and tools.
- */
 function recordPromptSnapshot(
   toolUseId: string,
   system: string,
@@ -244,7 +221,6 @@ function recordPromptSnapshot(
     gitBranch: parent.gitBranch,
   };
 
-  // Rows that followed the tool result now follow the snapshot, as Claude Code chains them.
   for (const row of rows) if (row.parentUuid === parent.uuid) row.parentUuid = uuid;
   rows.splice(result + 1, 0, snapshot);
   writeFileSync(file, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
@@ -348,7 +324,6 @@ const shellTool = {
   },
 };
 
-/** Enough tools that Claude Code would otherwise defer some behind tool search. */
 const extraTools = Array.from({ length: 30 }, (_, index) => ({
   name: `tool_${index}`,
   description: `Tool number ${index}`,
@@ -416,7 +391,7 @@ test("answers through real Claude Code with its subscription identity and the cl
   assert.equal(requests.length, 1);
   const [upstream] = requests;
   assert.ok(upstream);
-  // Claude Code itself talks to Anthropic, with its own identity and only the placeholder token.
+
   assert.equal(upstream.headers.authorization, `Bearer ${PLACEHOLDER_TOKEN}`);
   assert.equal(upstream.headers["x-app"], "cli");
   assert.match(String(upstream.headers["user-agent"]), /^claude-cli\/\d/);
@@ -426,7 +401,6 @@ test("answers through real Claude Code with its subscription identity and the cl
   assert.ok(upstream.body.system.some((block) => block.text.includes("You are Dolly")));
   assert.ok(JSON.stringify(upstream.body.messages).includes("Say hello"));
 
-  // Only the client's tools exist, all sent up front, with schemas intact (unions included).
   assert.deepEqual(
     upstream.body.tools?.map((tool) => tool.name).sort(),
     ["shell", ...extraTools.map((tool) => tool.name)].map((name) => `mcp__dolly__${name}`).sort(),
@@ -486,14 +460,13 @@ test("hands tool calls to the client in one model call and resumes the same proc
     stop_reason: "tool_use",
     stop_sequence: null,
   });
-  // The turn ends at the tool calls: no second model call to narrate the block.
+
   assert.equal(requests.length, 1);
 
   const kept = claudeProcesses().filter((pid) => !before.includes(pid));
 
   if (procfs) assert.equal(kept.length, 1);
 
-  // The client ran the tools; their results go to the same waiting Claude Code process.
   replies.push({
     content: [{ type: "text", text: "There is one file: README.md" }],
     stop: "end_turn",
@@ -540,15 +513,12 @@ test("hands tool calls to the client in one model call and resumes the same proc
       kept,
     );
   const resumed = JSON.stringify(requests[1]?.body.messages);
-  // Continued, not replayed: the earlier exchange is Claude Code's own record of it, and the new
-  // turn carries only the tool output.
+
   assert.match(resumed, /What files are here\?/);
   assert.match(resumed, /README\.md/);
   assert.match(resumed, /\/repo/);
   assert.doesNotMatch(resumed, /\[Your previous reply\]/);
 
-  // Both parallel results reach the model as the tool_results of its own calls, in one message,
-  // and nothing in either request tells it to stop.
   const results = lastResults(requests[1]!.body);
 
   assert.deepEqual(
@@ -588,7 +558,6 @@ const ClientReply = z.object({
   stop_reason: z.string(),
 });
 
-/** One client request, as Dolly's agent loop makes it: the whole conversation each time. */
 async function ask(
   messages: ClientMessage[],
   session: string,
@@ -604,17 +573,15 @@ async function ask(
   return ClientReply.parse(await response.json());
 }
 
-/** A page read in chunks: each chunk names the offset of the next. */
 function chunk(offset: number) {
   return offset >= 200_000
     ? `Chunk at ${offset}. That was the last chunk.`
     : `Chunk at ${offset}. Next offset: ${offset + 40_000}`;
 }
 
-/** A model that reads the page one chunk per call, each from the offset the last result named. */
 function chunkReader(body: UpstreamBody): Reply {
   const [result] = lastResults(body);
-  // A replayed round's result is text in the last user message.
+
   const read = result ? resultText(result) : JSON.stringify(body.messages.at(-1));
 
   if (/last chunk/.test(read))
@@ -642,8 +609,6 @@ test("works through many tool rounds in one turn, each call reading the result b
   const messages: ClientMessage[] = [{ role: "user", content: "Read the whole page" }];
   const offsets: number[] = [];
 
-  // Dolly's loop: run each tool call the reply makes and send the results back, until the model
-  // answers. No user message comes in between.
   for (let round = 0; round < 20; round++) {
     const reply = await ask(messages, "conversation-loop");
 
@@ -671,7 +636,6 @@ test("works through many tool rounds in one turn, each call reading the result b
   assert.deepEqual(offsets, [0, 40_000, 80_000, 120_000, 160_000, 200_000]);
   assert.match(JSON.stringify(messages.at(-1)), /I've read the whole page/);
 
-  // One model call per round, all in the same Claude Code process.
   assert.equal(requests.length, 7);
 
   if (procfs) assert.equal(claudeProcesses().filter((pid) => !before.includes(pid)).length, 1);
@@ -679,11 +643,10 @@ test("works through many tool rounds in one turn, each call reading the result b
   requests.forEach((upstream, index) => {
     const body = JSON.stringify(upstream.body);
 
-    // Nothing the model is sent tells it to stop or end its turn.
     assert.doesNotMatch(body, TURN_ENDING);
 
     if (index === 0) return;
-    // Each result is the tool_result of the model's own call, with the client's output.
+
     const offset = offsets[index - 1]!;
     const results = lastResults(upstream.body);
 
@@ -692,7 +655,6 @@ test("works through many tool rounds in one turn, each call reading the result b
       [[`toolu_chunk_${offset}`, chunk(offset), false]],
     );
 
-    // After the prompt, the user said nothing: every user message only carries tool results.
     const userText = upstream.body.messages
       .slice(1)
       .filter((message) => message.role === "user")
@@ -748,7 +710,7 @@ test("hands a round's parallel calls over together, past Claude Code's default c
 
   assert.deepEqual(answer.content, [{ type: "text", text: "Read all twelve." }]);
   assert.equal(requests.length, 2);
-  // Every result answers its own call, all in one message (in the order the calls finished).
+
   assert.deepEqual(
     lastResults(requests[1]!.body)
       .map((block) => [block.tool_use_id, resultText(block)])
@@ -780,7 +742,6 @@ test(
       content: [{ type: "tool_result", tool_use_id: "toolu_chunk_0", content: chunk(0) }],
     });
 
-    // The process dies while the client runs the tool.
     const [waiting] = claudeProcesses().filter((pid) => !before.includes(pid));
 
     assert.ok(waiting);
@@ -789,7 +750,6 @@ test(
 
     const resumed = await ask(messages, "conversation-lost-loop");
 
-    // The model carries on from the result: the next call reads the next chunk.
     assert.deepEqual(
       resumed.content.filter((block) => block.type === "tool_use").map((block) => block.input),
       [{ url: "https://docs.example/llms-full.txt", offset: 40_000 }],
@@ -797,8 +757,6 @@ test(
 
     const replayed = JSON.stringify(requests.at(-1)?.body.messages);
 
-    // Resumed at the last finished turn, which Claude Code still has on record; only the lost
-    // round is replayed, once, with its output labelled as the result of the call before it.
     assert.match(replayed, /Get ready/);
     assert.doesNotMatch(replayed, /\[Your previous reply\]\\nReady to read/);
     assert.equal(replayed.split("Read it").length - 1, 1);
@@ -808,10 +766,8 @@ test(
   },
 );
 
-/** Dolly's repository-path pattern (src/github-contracts.ts), as its JSON Schema carries it. */
 const REPOSITORY_PATH = String.raw`^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?($|\/))(?!.*\/$)[^\p{Cc}\\]+$`;
 
-/** The shape of Dolly's github tool: an operation union whose path fields carry the pattern. */
 const githubTool = {
   name: "github",
   description: "Read files from GitHub",
@@ -846,7 +802,6 @@ const githubTool = {
   },
 };
 
-/** The shape of Dolly's workspace tool: `ref` must hold no control character (src/workspace.ts). */
 const workspaceTool = {
   name: "workspace",
   description: "Check out a repository",
@@ -860,7 +815,6 @@ const workspaceTool = {
   },
 };
 
-/** Strict `patternProperties`: a key must match the pattern, and its value then be a number. */
 const labelsTool = {
   name: "labels",
   description: "Set labels",
@@ -920,7 +874,6 @@ test("validates Unicode patterns in client tool schemas as Dolly does", async ()
   const reply = await ask(messages, "conversation-patterns", tools);
   const calls = reply.content.filter((block) => block.type === "tool_use");
 
-  // Every call the schema allows reaches the client, with the arguments the model gave.
   assert.deepEqual(
     calls.map((call) => [call.id, call.name, call.input]),
     accepted,
@@ -943,8 +896,6 @@ test("validates Unicode patterns in client tool schemas as Dolly does", async ()
   assert.deepEqual(answer.content, [{ type: "text", text: "Checked." }]);
   assert.equal(requests.length, 2);
 
-  // The others fail Claude Code's validation against the same schema: the model is told so
-  // with the next round's results, and the client never saw them.
   const refusals = lastResults(requests[1]!.body).filter((block) =>
     refused.some(([id]) => id === block.tool_use_id),
   );
@@ -976,7 +927,6 @@ test("hands over a complete tool call from a reply that hit the output limit", a
   const messages: ClientMessage[] = [{ role: "user", content: "Read the page" }];
   const reply = await ask(messages, "conversation-output-limit");
 
-  // Claude Code runs the call, so it reaches the client instead of waiting forever.
   assert.deepEqual(
     reply.content.filter((block) => block.type === "tool_use").map((block) => block.id),
     ["toolu_limit"],
@@ -1008,7 +958,6 @@ test("moves on when the client abandons a tool loop for a new prompt", async () 
   assert.equal(reply.stop_reason, "tool_use");
   const waiting = claudeProcesses().filter((pid) => !before.includes(pid));
 
-  // The owner stopped the run before the tool finished, then asked something else.
   script = undefined;
   replies.push({ content: [{ type: "text", text: "Hi there" }], stop: "end_turn" });
   messages.push(
@@ -1019,11 +968,10 @@ test("moves on when the client abandons a tool loop for a new prompt", async () 
   const answer = await ask(messages, "conversation-abandoned");
 
   assert.deepEqual(answer.content, [{ type: "text", text: "Hi there" }]);
-  // The abandoned call is never answered upstream: no model call beyond the new prompt's.
+
   assert.equal(requests.length, 2);
   assert.match(JSON.stringify(requests.at(-1)?.body.messages), /Just say hi/);
 
-  // The process waiting on the abandoned call is gone.
   if (procfs) await waitFor(() => waiting.every((pid) => !claudeProcesses().includes(pid)));
 });
 
@@ -1049,7 +997,6 @@ test("delivers a message sent beside tool results within the same turn", async (
   assert.equal(requests.length, 2);
   const upstream = requests[1]!.body;
 
-  // The result answers the call, and the message follows it in the same model call.
   assert.match(JSON.stringify(upstream.messages), /"tool_use_id":"toolu_chunk_0"/);
   assert.match(JSON.stringify(upstream.messages), /Also check the footer/);
   assert.doesNotMatch(JSON.stringify(upstream), TURN_ENDING);
@@ -1089,12 +1036,11 @@ test("starts a new Claude Code process when a request needs different options", 
   }
 
   assert.equal(requests[1]?.body.max_tokens, 2048);
-  // The new process resumes the SDK session rather than replaying the conversation.
+
   assert.doesNotMatch(JSON.stringify(requests[1]?.body.messages), /\[Your previous reply\]/);
 });
 
 test("offers a session the client's redeployed tools and system prompt on its next turn", async () => {
-  // Version A: retitle_session takes no arguments. Version B, after a deploy, adds `title`.
   const before = {
     name: "retitle_session",
     description: "Regenerate this session's title.",
@@ -1110,8 +1056,6 @@ test("offers a session the client's redeployed tools and system prompt on its ne
     },
   };
 
-  // A turn on version A that calls a tool, by a session the bridge started before it opted out of
-  // recording: Claude Code recorded the prompt and tools it offered then.
   const first = [{ role: "user" as const, content: "Rename this session" }];
 
   replies.push(
@@ -1154,7 +1098,6 @@ test("offers a session the client's redeployed tools and system prompt on its ne
 
   recordPromptSnapshot("toolu_retitle", "Prompt of build A.", [shellTool, before]);
 
-  // The deploy: the session's next turn comes with build B's prompt and tools.
   replies.push({ content: [{ type: "text", text: "Two" }], stop: "end_turn" });
   await events(
     await send(
@@ -1181,7 +1124,7 @@ test("offers a session the client's redeployed tools and system prompt on its ne
   assert.match(JSON.stringify(offered(2)), /Set or regenerate/);
   assert.match(JSON.stringify(requests[2]?.body.system), /Prompt of build B/);
   assert.doesNotMatch(JSON.stringify(requests[2]?.body.system), /Prompt of build A/);
-  // The session itself carries on: the new process resumes it rather than replaying it.
+
   assert.doesNotMatch(JSON.stringify(requests[2]?.body.messages), /\[Your previous reply\]/);
   assert.match(JSON.stringify(requests[2]?.body.messages), /Call it Dolly/);
 });
@@ -1245,9 +1188,8 @@ test("retries a turn whose process died mid-answer without doubling it", linux, 
     "conversation-mid-turn",
   );
 
-  // The waiting process takes the turn, streams part of an answer, and dies.
   await partialSent;
-  // Long enough for Claude Code to write the turn so far to its transcript.
+
   await new Promise((resolve) => setTimeout(resolve, 1000));
   process.kill(waiting, "SIGKILL");
   replies.push({ content: [{ type: "text", text: "Answer two" }], stop: "end_turn" });
@@ -1258,7 +1200,6 @@ test("retries a turn whose process died mid-answer without doubling it", linux, 
   assert.doesNotMatch(response, /PARTIAL ANSWER/);
   const retried = JSON.stringify(requests.at(-1)?.body.messages);
 
-  // Resumed at the last turn the client received: the lost turn is dropped, not replayed twice.
   assert.match(retried, /Question one/);
   assert.match(retried, /Answer one/);
   assert.equal(retried.split("Question two").length - 1, 1);
@@ -1361,12 +1302,11 @@ test("stops Claude Code's upstream request when the client goes away", async () 
   await held;
   controller.abort();
   await assert.rejects(response.text());
-  // Claude Code's own request to Anthropic is closed with it.
+
   await upstreamClosed;
 });
 
 test("replays instead of resuming when the session id last carried another conversation", async () => {
-  // Compaction's summarizer shares the conversation's session id with a history of its own.
   replies.push({ content: [{ type: "text", text: "Summary written" }], stop: "end_turn" });
   await events(
     await send(
@@ -1445,7 +1385,6 @@ test("delivers an attached PDF to Anthropic as a document block", async () => {
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).content, [{ type: "text", text: "Revenue grew" }]);
 
-  // Claude Code may add its own messages (its environment notes) after the user's.
   const delivered = requests
     .at(-1)
     ?.body.messages.find((message) => message.role === "user")?.content;

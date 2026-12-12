@@ -5,8 +5,6 @@ import type { SavedSession } from "../src/session-contracts";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
-/** The owner renaming a session from the web app: PUT /api/sessions/:id/title. */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 beforeEach(async () => {
@@ -20,7 +18,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     });
   });
-  // No model or connection call is expected; anything else gets an empty JSON answer.
+
   mockFetch(async () => Response.json({}));
 });
 
@@ -45,11 +43,9 @@ async function createSession() {
   return (await response.json<{ id: string }>()).id;
 }
 
-/** A body sent as raw text, so malformed ones the endpoint must refuse can be sent too. */
 const send = (id: string, body: string, init: RequestInit = { headers }) =>
   SELF.fetch(`https://worker/api/sessions/${id}/title`, { ...init, method: "PUT", body });
 
-/** A rename with a well-formed body. */
 const rename = (id: string, title: string, init?: RequestInit) =>
   send(id, JSON.stringify({ title }), init);
 
@@ -58,12 +54,10 @@ it("saves a trimmed title, lists it and reports the one it replaced", async () =
 
   const response = await rename(id, "  Ship the billing migration  ");
 
-  // A new session has no saved title yet (the list shows a placeholder), so none is replaced.
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({ title: "Ship the billing migration" });
   expect(await titleOf(id)).toBe("Ship the billing migration");
 
-  // Renaming again replaces it, and reports the owner's last name as the previous one.
   const again = await rename(id, "Dolly");
 
   expect(again.status).toBe(200);
@@ -87,7 +81,6 @@ it("refuses empty, too long and multi-line titles with the rule's message, keepi
     expect((await response.json<{ error: string }>()).error).toContain(error);
   }
 
-  // Exactly 60 characters is the longest title allowed.
   expect((await rename(id, "y".repeat(60))).status).toBe(200);
   expect(await titleOf(id)).toBe("y".repeat(60));
 });
@@ -120,7 +113,6 @@ it("requires the signed-in owner", async () => {
 });
 
 it("keeps the chief of staff titled by its name", async () => {
-  // Listing with a model connected creates the chief of staff.
   const chief = (await list()).find((session) => session.chief);
   expect(chief).toBeDefined();
 

@@ -8,66 +8,20 @@ import {
   SHARED_BRANCH_NOTE,
 } from "./orchestrator";
 
-/**
- * The chief of staff: one standing web-app session per Dolly instance that the owner asks
- * "who's working on what?" and that hands out work. It has no repository of its own; it reads
- * the owner's sessions with the `dolly` tool and delegates with spawn_task and send_to_session.
- *
- * It is created lazily the first time sessions are listed (Agent.ensureChief) and recorded under
- * `CHIEF_KEY`, so there is only ever one. The sidebar shows it first, under the owner's chosen
- * name, and the server refuses to archive it. The name applies to this session only: Slack and
- * GitHub conversations are ordinary work sessions and keep Dolly's usual persona.
- *
- * It replaces the per-session coordinator mode; a `coordinator` flag left in older session
- * metadata is ignored.
- */
-
-/** Where the chief's public session id and, today, its conversation id are recorded. */
 export const CHIEF_KEY = "chief:session";
 
-/**
- * What `CHIEF_KEY` holds: the chief's public session id, and the conversation it lives in when
- * `owner` hosts it.
- *
- * The conversation is optional because a chief that lives in a session object of its own has no
- * conversation in `owner`: its record names the session alone. That record is also the claim its
- * creation writes (`chiefClaim`), so one key is the whole of it — there is no second record naming
- * a chief in an object of its own. Every reader answers for both shapes: a conversation-keyed
- * reader answers "not the chief" instead of comparing against `undefined`, and a session-keyed one
- * still names the chief. See `isChiefConversation` and `isChiefSession`.
- */
 export type ChiefRecord = { session: string; conversation?: ConversationId };
 
-/**
- * The value a chief's creation claims `CHIEF_KEY` with: the record itself, naming the session it
- * minted and nothing else (`ChiefRecord` above).
- *
- * It is deliberately the whole record, so that one write both creates the claim a retry or the
- * alarm repair resumes from and records the chief every reader of `CHIEF_KEY` asks about. And it
- * is deliberately nothing more: the model, the workspace and the meta a web creation usually
- * stores in its claim are not here, because each attempt derives them again from the owner's own
- * settings and the session object's `adopt` and `begin` keep the first attempt's values
- * (agent.ts's chief creation). A chief's search object is not here either: it is the session
- * object's adoption record, exactly as for any other parentless web session.
- */
 export function chiefClaim(publicId: string): ChiefRecord {
   return { session: publicId };
 }
 
-/** What a stored `CHIEF_KEY` value must decode as to be read as a chief's creation claim. */
 export const ClaimedChief = Schema.Struct({
   session: Schema.String,
-  // The existing chief's record carries one and a claim written by this step never does; either
-  // way the field is the record's, never the claim's to interpret, so it is read and dropped.
+
   conversation: Schema.optional(Schema.Unknown),
 });
 
-/**
- * Whether `record` names `conversationId` as the chief of staff's conversation. Every reader that
- * asks about a conversation asks this, so a record without a conversation (see `ChiefRecord`) is
- * no conversation's chief: it never compares against `undefined`, and never passes `undefined` on
- * as a conversation id.
- */
 export function isChiefConversation(
   record: ChiefRecord | undefined,
   conversationId: number | undefined,
@@ -75,16 +29,6 @@ export function isChiefConversation(
   return record?.conversation !== undefined && record.conversation === conversationId;
 }
 
-/**
- * Whether `record` names `publicId` as the chief of staff's session. A session-keyed reader — the
- * sidebar row it titles and marks, the children it treats as its own — asks this, and a record
- * without a conversation still answers yes: the conversation-less record only takes the chief away
- * from the conversation-keyed readers.
- *
- * Both halves are guarded the way `isChiefConversation` guards its own: a record read from storage
- * can be malformed, and neither `record.session` nor `publicId` being absent (or a `session` that
- * is not a string at all) may answer yes, which an unguarded `undefined === undefined` would.
- */
 export function isChiefSession(
   record: ChiefRecord | undefined,
   publicId: string | undefined,
@@ -97,7 +41,6 @@ export function isChiefSession(
   );
 }
 
-/** Owner setting: the chief's display name. */
 export const CHIEF_NAME_KEY = "settings:chief-name";
 
 export const DEFAULT_CHIEF_NAME = "Dolly";
@@ -107,7 +50,6 @@ export const CHIEF_NAME_MAX = 40;
 // oxlint-disable-next-line no-control-regex -- rejecting control characters is the point.
 const CONTROL = /\p{Cc}/u;
 
-/** A valid name, trimmed: 1–40 characters with no control characters. */
 export function chiefName(input: string): string | undefined {
   const name = input.trim();
   const length = [...name].length;
@@ -115,14 +57,11 @@ export function chiefName(input: string): string | undefined {
   return length >= 1 && length <= CHIEF_NAME_MAX && !CONTROL.test(name) ? name : undefined;
 }
 
-/** `PUT /api/settings/chief`. */
 export const ChiefSetting = Schema.Struct({ name: Schema.String });
 
-/** The name stored in settings, falling back to the default when unset or invalid. */
 export const storedChiefName = (value: string | undefined) =>
   (value !== undefined && chiefName(value)) || DEFAULT_CHIEF_NAME;
 
-/** The chief's briefing, added to its system prompt on every request. */
 export function chiefNote(name: string) {
   return [
     `You are ${name}, the owner's chief of staff. You are their standing assistant in Dolly: they ask you who is working on what, and you hand out work to other sessions and follow it. You have no repository of your own and do no repository work yourself.`,

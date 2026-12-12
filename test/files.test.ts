@@ -14,13 +14,6 @@ import { Snapshot } from "../src/transcript";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 
-/**
- * Files attached to a prompt that the model can't read natively go through the real prompt route,
- * the Agent and Sandbox Durable Objects and R2: stored, staged in the sandbox, written before the
- * turn's first file tool reads them, and listed in a note in the prompt. Only the container
- * filesystem is simulated (an in-memory stand-in for Sandbox Files, as in file-tools.test.ts).
- */
-
 function fileError(code: string, operation: string, path: string) {
   return Object.assign(new Error(`${code}: ${path}`), {
     name: "SandboxFileError",
@@ -70,7 +63,6 @@ function memoryFiles() {
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** One Responses stream: a tool call, or the closing message. */
 function codexEvents(index: number, call?: { name: string; arguments: unknown }) {
   const item = call
     ? {
@@ -146,7 +138,6 @@ const snapshot = async (id: string) =>
     await (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).json(),
   );
 
-/** The text blocks of the session's first user message. */
 async function promptBlocks(id: string) {
   const message = (await snapshot(id)).entries
     .flatMap((entry) => entry.model ?? [])
@@ -184,7 +175,7 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   });
 
   const csv = bytes("region,revenue\nemea,42\napac,17\n");
-  // A zip's local file header and arbitrary binary bytes: written exactly, never decoded.
+
   const zip = Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x10, 0x80, 0x7f, 0x00]);
   const csvPath = `/workspace/attachments/${(await sha256(csv)).slice(0, 16)}/usage.csv`;
   const zipPath = `/workspace/attachments/${(await sha256(zip)).slice(0, 16)}/logs.zip`;
@@ -194,7 +185,6 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
     expect(String(url)).toContain("api.openai.com");
     requests.push(await new Response(init?.body).text());
 
-    // The turn's first tool reads the CSV at the path its note gave.
     return codexEvents(
       requests.length - 1,
       requests.length === 1 ? { name: "read_file", arguments: { path: csvPath } } : undefined,
@@ -212,11 +202,9 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   expect(response.status).toBe(202);
   await expect.poll(async () => JSON.stringify(await snapshot(id))).toContain("Read the files");
 
-  // Both files are in the sandbox, byte for byte, outside any repository checkout.
   expect(filesystem.files.get(csvPath)).toEqual(csv);
   expect(filesystem.files.get(zipPath)).toEqual(zip);
 
-  // The read_file call found the CSV: written before the tool ran.
   const result = (await snapshot(id)).entries
     .flatMap((entry) => entry.model ?? [])
     .find((message) => message.role === "toolResult");
@@ -224,7 +212,6 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   expect(result && JSON.stringify(result.content)).toContain("emea,42");
   expect(result?.isError).toBe(false);
 
-  // The prompt keeps the owner's words, then the note listing each file's name, size and path.
   const blocks = await promptBlocks(id);
 
   expect(blocks[0]).toBe("Which region grew most?");
@@ -234,20 +221,17 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   ]);
   expect(blocks[1]).toContain("Read them with your file tools if relevant");
 
-  // The model reads the note, never the bytes.
   expect(requests[0]).toContain(`usage.csv (${csv.length} bytes): ${csvPath}`);
   expect(requests[0]).toContain(`logs.zip (${zip.length} bytes): ${zipPath}`);
   expect(requests[0]).not.toContain(base64(zip));
   expect(requests[0]).not.toContain(base64(csv));
 
-  // Stored once each in R2, content-addressed.
   const stored = await env.SCREENSHOTS.list({ prefix: "attachments/" });
 
   expect(stored.objects.map((object) => object.key).sort()).toEqual(
     [`attachments/${await sha256(csv)}`, `attachments/${await sha256(zip)}`].sort(),
   );
 
-  // The rail's index shows the owner's words and counts the files.
   const index = await (
     await SELF.fetch(`https://worker/api/sessions/${id}/prompts?through=1000000`, { headers })
   ).json<{ prompts: { text: string; files?: number }[] }>();
@@ -256,7 +240,6 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
     expect.objectContaining({ text: "Which region grew most?", files: 2 }),
   ]);
 
-  // A restarted container without them gets them back before its next file operation.
   await runInDurableObject(sandbox, async (instance: Sandbox) => {
     filesystem.files.clear();
     await instance.restart();
@@ -268,8 +251,6 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   expect(filesystem.files.get(csvPath)).toEqual(csv);
   expect(filesystem.files.get(zipPath)).toEqual(zip);
 
-  // A file staged while an earlier sync is still writing is written by the next operation, not
-  // skipped as already synced.
   const later = bytes("late,file\n");
   const laterKey = `attachments/${await sha256(later)}`;
   const laterPath = `/workspace/attachments/${laterKey.slice(12, 28)}/later.csv`;
@@ -303,8 +284,6 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   });
   expect(filesystem.files.get(laterPath)).toEqual(later);
 
-  // A file staged while a stopped container is still starting, after the sync read its list, is
-  // written by the next operation too.
   const starting = bytes("starting,file\n");
   const startingKey = `attachments/${await sha256(starting)}`;
   const startingPath = `/workspace/attachments/${startingKey.slice(12, 28)}/starting.csv`;
@@ -319,7 +298,7 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
 
     filesystem.files.clear();
     await instance.restart();
-    // The container's startup: the first files() waits until released.
+
     Object.assign(instance, {
       files: () =>
         Effect.promise(async () => {
@@ -358,7 +337,7 @@ it("names files safely: traversal, hidden, option-like and control-character nam
     "C:\\Users\\octocat\\report.docx",
     'line\nbreak<"x">.log',
     `${"a".repeat(200)}.tar.gz`,
-    // 244 bytes as sent; NFC decomposes each character into two, 480 bytes before the cap.
+
     `${"\u0958".repeat(80)}.csv`,
   ];
 
@@ -385,16 +364,14 @@ it("names files safely: traversal, hidden, option-like and control-character nam
 
   for (const file of files ?? []) {
     expect(file.path).toMatch(ATTACHMENT_PATH);
-    // Within Linux's 255-byte limit on one path component.
+
     expect(new TextEncoder().encode(file.path.split("/").at(-1)).length).toBeLessThanOrEqual(200);
     expect(file.path.split("/")).not.toContain("..");
   }
 
-  // The owner's names are shown as given, on one line.
   expect(files?.[0].name).toBe("../../../etc/passwd");
   expect(files?.[5].name).toBe('line break<"x">.log');
 
-  // The sandbox writes nowhere else, whatever it is asked to stage.
   const key = `attachments/${"a".repeat(64)}`;
 
   expect(
@@ -428,19 +405,18 @@ it("refuses files past the per-file, per-message and count limits before reachin
   const half = sized(MAX_FILE_BYTES / 2 + 3);
 
   for (const files of [
-    // One file past the limit.
     [{ name: "huge.bin", data: sized(MAX_FILE_BYTES + 3) }],
-    // Two files that fit alone but not together.
+
     [
       { name: "a.bin", data: half },
       { name: "b.bin", data: half },
     ],
-    // Too many files.
+
     Array.from({ length: MAX_FILES + 1 }, (_, index) => ({
       name: `${index}.txt`,
       data: btoa("x"),
     })),
-    // Empty, nameless or not base64.
+
     [{ name: "empty.txt", data: "" }],
     [{ name: "", data: btoa("x") }],
     [{ name: "broken.txt", data: "not base64!" }],
@@ -454,7 +430,6 @@ it("refuses files past the per-file, per-message and count limits before reachin
   expect(requests).toHaveLength(0);
   expect(await objects()).toBe(before);
 
-  // A file at the limit is accepted.
   expect(
     (await send(id, { content: "", files: [{ name: "max.bin", data: sized(MAX_FILE_BYTES) }] }))
       .status,

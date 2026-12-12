@@ -8,13 +8,6 @@ import { mintPublicId } from "../src/session-id";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { Home, prepare, scripted } from "./parity";
 
-/**
- * `spawn_task` may name an issue, and the spawn links the new session to it. The link is metadata
- * on a task that already exists: a wrong key, the tracker being off, a read-only session or an old
- * directory all answer `linked: false` in the tool result and never lose the child. Only a spawn
- * that names an issue pays a tracker call.
- */
-
 const uuid = () => crypto.randomUUID();
 
 const directory = () => env.PROJECTS.getByName(DIRECTORY);
@@ -40,10 +33,7 @@ async function newIssue(code: string, title: string) {
   ).issue;
 }
 
-/** One spawn call with an issue, and the tool result the model saw. */
 async function spawnWithIssue(home: Home, issue: string | undefined) {
-  // A unique final answer: a repeated one would satisfy `settled` from an earlier spawn's answer
-  // before this model round had run.
   const answer = `Spawned ${crypto.randomUUID()}`;
 
   home.script(
@@ -74,7 +64,6 @@ async function spawnWithIssue(home: Home, issue: string | undefined) {
   };
 }
 
-/** Call the spawn-link path directly; no child, model round or tool text is needed for a refusal. */
 function linkIssue(home: Home, issue: string) {
   return runInDurableObject(home.stub, (agent) =>
     agent["linkSpawnIssue"]({
@@ -130,7 +119,6 @@ it("links a spawned session to the issue its spawn names", async () => {
       issue: { number: 1, sessionId: spawned.child },
     });
 
-    // The write claim is the same one the issues tool makes: one member row, via ownership.
     const members = await runInDurableObject(directory(), (_instance, state) =>
       state.storage.sql
         .exec<{ public_id: string; project: string; via: string }>(
@@ -141,7 +129,6 @@ it("links a spawned session to the issue its spawn names", async () => {
 
     expect(members).toEqual([{ public_id: home.publicId, project: "ACME", via: "owner" }]);
 
-    // A spawn that names no issue costs no tracker call at all.
     const access = vi.spyOn(Projects.prototype, "issuesAccess");
     const plain = await spawnWithIssue(home, undefined);
 

@@ -2,7 +2,6 @@ import { defineTask, type ConversationId } from "@earendil-works/pi-durable";
 import { exceptionDetails } from "./diagnostics";
 import type { WorkspaceSnapshot } from "./workspace";
 
-/** Durable run-end work: queued input waits for saves, not individual shell commands. */
 export function workspaceCheckpoint(
   save: (sandboxId: string, turnId: string) => Promise<WorkspaceSnapshot | null>,
   reportFailure: (conversationId: ConversationId, message: string) => Promise<void>,

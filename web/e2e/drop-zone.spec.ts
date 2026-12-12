@@ -23,7 +23,6 @@ type DragOptions = {
   bytes?: number;
 };
 
-/** Dispatches a drag event with a fresh DataTransfer; resolves with its defaultPrevented. */
 function drag(page: Page, options: DragOptions) {
   return page.evaluate((options) => {
     const target = document.querySelector(options.on ?? "body");
@@ -98,11 +97,9 @@ test("shows one overlay for file drags and attaches a drop to the session compos
   const overlay = page.locator(".drop-overlay");
   const composer = page.locator("form.composer");
 
-  // Text drags keep their normal behaviour: no overlay, no prevented default.
   expect(await drag(page, { type: "dragover", text: "hello", on: ".composer" })).toBe(false);
   await expect(overlay).toHaveCount(0);
 
-  // A drag that started inside the page is ignored even when it carries files.
   await drag(page, { type: "dragstart", files: ["inside.txt"], on: "body" });
   expect(await drag(page, { type: "dragover", files: ["inside.txt"], on: ".composer" })).toBe(
     false,
@@ -110,18 +107,15 @@ test("shows one overlay for file drags and attaches a drop to the session compos
   await expect(overlay).toHaveCount(0);
   await drag(page, { type: "dragend", files: ["inside.txt"], on: "body" });
 
-  // A file drag over the sidebar shows the overlay in the top layer.
   await drag(page, { type: "dragenter", files: ["notes.txt"], on: ".sidebar" });
   await expect(overlay).toBeVisible();
   await expect(overlay).toContainText("Attach files");
   await expect(overlay).toContainText("Drop anywhere to add them to your message.");
   expect(await overlay.evaluate((element) => element.matches(":popover-open"))).toBe(true);
 
-  // The overlay never takes clicks: the composer under it stays usable while a drag is over.
   await page.locator("#prompt").click();
   await expect(page.locator("#prompt")).toBeFocused();
 
-  // Crossing child elements keeps it: only leaving the window clears it.
   await drag(page, {
     type: "dragleave",
     files: ["notes.txt"],
@@ -131,14 +125,12 @@ test("shows one overlay for file drags and attaches a drop to the session compos
   await drag(page, { type: "dragover", files: ["notes.txt"], on: ".conversation-frame" });
   await expect(overlay).toBeVisible();
 
-  // A drop on the conversation goes to the session composer, with the attach button's result.
   await drag(page, { type: "drop", files: ["notes.txt"], on: ".conversation-frame" });
   await expect(overlay).toHaveCount(0);
   await expect(composer.locator(".file-chip")).toHaveCount(1);
   await expect(composer).toContainText("notes.txt");
   await expect(page.locator("#prompt")).toBeFocused();
 
-  // A drop on the composer itself attaches once, never twice.
   await drag(page, { type: "dragover", files: ["direct.txt"], on: "form.composer" });
   await drag(page, { type: "drop", files: ["direct.txt"], on: "form.composer" });
   await expect(composer.locator(".file-chip")).toHaveCount(2);
@@ -146,7 +138,6 @@ test("shows one overlay for file drags and attaches a drop to the session compos
     page.getByText("Wait for the current attachments to finish loading.", { exact: true }),
   ).toHaveCount(0);
 
-  // Limits and their messages are unchanged.
   await drag(page, {
     type: "drop",
     files: ["huge.bin"],
@@ -200,7 +191,6 @@ test("clears the overlay on leaving, Escape, blur, a hidden page and an idle dra
   });
   await expect(overlay).toHaveCount(0);
 
-  // Browsers do not reliably fire dragleave for a cancelled drag, so an idle one gives up.
   await show();
   await page.waitForTimeout(500);
   await expect(overlay).toHaveCount(0);
@@ -214,7 +204,6 @@ test("gives the drop to the new-session dialog, and Settings has no target", asy
   const dialog = page.getByRole("dialog", { name: "New session" });
   await expect(dialog).toBeVisible();
 
-  // The dialog's composer is the most recent target, and the overlay is above the dialog.
   await drag(page, { type: "dragover", files: ["dialog.txt"], on: ".conversation-frame" });
   await expect(overlay).toBeVisible();
   expect(await overlay.evaluate((element) => element.matches(":popover-open"))).toBe(true);
@@ -226,7 +215,6 @@ test("gives the drop to the new-session dialog, and Settings has no target", asy
   await expect(page.locator("form.composer .file-chip")).toHaveCount(0);
   await expect(page.locator("#new-session-prompt")).toBeFocused();
 
-  // Settings has no composer: no overlay, but a file drop still cannot navigate the browser.
   await page.goto("/settings", { waitUntil: "networkidle" });
   await expect(page.locator(".settings-page")).toBeVisible();
   await drag(page, { type: "dragover", files: ["settings.txt"], on: "body" });

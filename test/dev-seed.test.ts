@@ -10,7 +10,6 @@ import { DIRECTORY } from "../src/projects";
 const dev = { ...env, DEV_SIGNED_IN: "true" };
 
 it("signs in without a cookie and serves a seeded transcript only with both dev bindings", async () => {
-  // Without DEV_SIGNED_IN, or without the local Access bypass, nothing is seeded or signed in.
   expect((await api.request("https://worker/api/sessions", {}, env)).status).toBe(401);
   expect(
     (await api.request("https://worker/api/sessions", {}, { ...dev, ACCESS_LOCAL_DEV: "false" }))
@@ -18,15 +17,13 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
   ).toBe(503);
 
   const auth = await api.request("https://worker/api/auth", {}, dev);
-  // Settings gets a display-only App. The following non-seeded request reads the same owner
-  // storage and must not find a connected App.
+
   expect(await auth.json()).toMatchObject({
     user: { login: "octocat" },
     github: { connected: true, owner: "octocat", appSlug: "dolly-dev" },
     ownerClaimed: true,
   });
 
-  // Without DEV_SIGNED_IN the real status stands: no App, so /settings sends the browser home.
   expect(await (await api.request("https://worker/api/auth", {}, env)).json()).toMatchObject({
     user: null,
     github: { connected: false },
@@ -37,11 +34,9 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
   const sessions = await list.json<{ id: string; title: string }[]>();
   expect(sessions).toEqual([expect.objectContaining({ title: DEV_SESSION_TITLE })]);
 
-  // Seeding happens once: later requests reuse the same session.
   const again = await (await api.request("https://worker/api/sessions", {}, dev)).json();
   expect(again).toEqual(sessions);
 
-  // The transcript streams over the real session WebSocket.
   const upgrade = await api.request(
     `https://worker/api/sessions/${sessions[0]!.id}/events`,
     { headers: { Upgrade: "websocket" } },

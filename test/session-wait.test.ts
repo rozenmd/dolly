@@ -12,19 +12,8 @@ import { isLocalConversationId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import type { Agent } from "../src/agent";
 
-/**
- * The two things `owner` could not do for a worker that runs in its own session object: wait for
- * its turn to end, and hear that its run failed without a report.
- *
- * Real Durable Objects and real storage throughout: `owner` mints the public id, records the home
- * and the parent, `session-<public id>` adopts the conversation, runs its turn and pushes its
- * facts; the parent is a real session in `owner`. The model is the fake provider, as #300's tests
- * do. Only the container is unexercised: no test here runs a shell command or a git operation.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
 function answer(text: string) {
   const item = {
     type: "message",
@@ -54,7 +43,6 @@ function answer(text: string) {
   );
 }
 
-/** A model request the provider refuses, the way a bad credential is refused: the run fails. */
 function refused() {
   return new Response(JSON.stringify({ error: { message: "Incorrect API key provided" } }), {
     status: 401,
@@ -68,19 +56,16 @@ function stored(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
 }
 
-/** The keys this object's own storage holds. */
 function keys(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
     ...(await state.storage.list()).keys(),
   ]);
 }
 
-/** This object's own view of a session's transcript, as text. */
 async function transcriptOf(stub: DurableObjectStub<Agent>, id: string) {
   return JSON.stringify(await stub.transcript(id));
 }
 
-/** The public id of a session `owner` created, as the composer would. */
 async function createSession() {
   const created = await owner().createSession({});
 
@@ -89,7 +74,6 @@ async function createSession() {
   return created.id;
 }
 
-/** A child spawned through `owner`'s own spawn boundary (Agent.spawnChild). */
 async function spawnChild(parent: string, content: string) {
   const spawned = await owner().spawnChild(parent, { content, requestId: crypto.randomUUID() });
 
@@ -98,7 +82,6 @@ async function spawnChild(parent: string, content: string) {
   return spawned;
 }
 
-/** One remote child, spawned for real: its parent, its public id and its object's name. */
 async function remoteChild(content = "Do the thing") {
   await owner().setSessionObjects(true);
 
@@ -108,7 +91,6 @@ async function remoteChild(content = "Do the thing") {
   return { parent, publicId: spawned.id, home: sessionObjectNameOf(spawned.id) };
 }
 
-/** Register a `session_turn` wait the way the `wait_for` tool does, in `owner`. */
 function waitForTurn(parent: string, publicId: string, timeout = 5) {
   return runInDurableObject(owner(), async (agent) => {
     const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
@@ -122,7 +104,6 @@ function waitForTurn(parent: string, publicId: string, timeout = 5) {
   });
 }
 
-/** How many times a session's transcript carries `needle`. */
 async function occurrences(id: string, needle: string) {
   const text = await transcriptOf(owner(), id);
 
@@ -132,20 +113,17 @@ async function occurrences(id: string, needle: string) {
 beforeEach(async () => {
   await reset();
 
-  // The owner is the only object with a credential: a session object reaches it through
-  // OwnerServices, never by keeping a copy.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
 });
 
-/** Put back a prototype a test patched, before the next test builds objects. */
 let restore: (() => void) | undefined;
 
 afterEach(async () => {
@@ -166,7 +144,6 @@ it("wakes a session_turn wait on a remote child when its turn ends", async () =>
   mockFetch(async () => {
     calls += 1;
 
-    // The child's own first turn is held, so the wait is registered while it is still running.
     if (calls === 1) {
       await holding;
 
@@ -178,7 +155,6 @@ it("wakes a session_turn wait on a remote child when its turn ends", async () =>
 
   const { parent, publicId } = await remoteChild();
 
-  // The child is running before the wait exists: the wait must be registered, not woken at once.
   await expect
     .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
     .toBe(true);
@@ -191,14 +167,12 @@ it("wakes a session_turn wait on a remote child when its turn ends", async () =>
   expect(waited.now).toContain("finishes its turn");
   expect(await occurrences(parent, "[Session wait ")).toBe(0);
 
-  // Its turn ends in its own object; the push that says so wakes the wait in `owner`.
   release();
 
   await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
 
   const transcript = await transcriptOf(owner(), parent);
 
-  // The wake carries what the child is now and what it last said, read from its own object.
   expect(transcript).toContain(publicId);
   expect(transcript).toContain("Finished at last");
   expect(transcript).toContain("idle");
@@ -215,7 +189,6 @@ it("wakes a wait on a child whose publication failed once and was retried", asyn
   mockFetch(async () => {
     calls += 1;
 
-    // The child's first turn is held, so the wait is registered while it is still running.
     if (calls === 1) {
       await holding;
 
@@ -230,9 +203,6 @@ it("wakes a wait on a child whose publication failed once and was retried", asyn
   const parent = await createSession();
   const requestId = crypto.randomUUID();
 
-  // The registry commit lands, then the publication fails: the spawn must fail rather than answer
-  // success for a child that will never send facts. The mock captures the public id, so the test
-  // never asks `owner().children`, whose live state read would publish the child through `status`.
   let publicId = "";
 
   restore = await runInDurableObject(owner(), (agent) => {
@@ -268,7 +238,6 @@ it("wakes a wait on a child whose publication failed once and was retried", asyn
 
   expect(publicId).not.toBe("");
 
-  // The retry publishes the recorded child; its first prompt is still admitted once.
   expect(await owner().spawnChild(parent, { content: "Do it once", requestId })).toMatchObject({
     id: publicId,
   });
@@ -283,7 +252,6 @@ it("wakes a wait on a child whose publication failed once and was retried", asyn
 
   expect(await occurrences(parent, "[Session wait ")).toBe(0);
 
-  // The published child's turn ends in its own object and the push that says so wakes the wait.
   release();
 
   await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
@@ -316,8 +284,6 @@ it("publishes a recorded child without a spawn retry when its first turn ends", 
   const parent = await createSession();
   const requestId = crypto.randomUUID();
 
-  // Capture the public id in the mock: a `children` read would repair the child through its
-  // status, and this test means to isolate the turn-end repair path.
   let publicId = "";
 
   restore = await runInDurableObject(owner(), (agent) => {
@@ -354,8 +320,6 @@ it("publishes a recorded child without a spawn retry when its first turn ends", 
   expect(publicId).not.toBe("");
   expect(await owner().remoteFact(publicId)).toBeUndefined();
 
-  // No retry and no status read: the child's own object notices its first run ending, asks
-  // `owner` whether the registry entry landed, and publishes itself.
   release();
 
   await expect
@@ -374,7 +338,6 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
   mockFetch(async () => {
     calls += 1;
 
-    // The child's first turn is held, so the wait is registered while it is still running.
     if (calls === 1) {
       await holding;
 
@@ -397,8 +360,6 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
 
   expect(await occurrences(parent, "[Session wait ")).toBe(0);
 
-  // `owner` is cut off between storing the stopped facts and waking the wait: the wake step
-  // throws once, exactly as an eviction between the two would end that RPC.
   let failing = true;
 
   restore = await runInDurableObject(owner(), (agent) => {
@@ -424,8 +385,6 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
 
   release();
 
-  // The stop is stored, but its push is kept: owner answered `woke: false`, so the child holds
-  // the exact push (same seq) and waits for the alarm rather than believing the wait was woken.
   await expect
     .poll(() => runInDurableObject(child, (agent) => agent["factsWakePending"]?.seq), {
       timeout: 20_000,
@@ -445,7 +404,6 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
   expect(pending.retryAt).toBeGreaterThan(0);
   expect(await occurrences(parent, "[Session wait ")).toBe(0);
 
-  // The alarm resends the same push: owner writes nothing new and wakes the one waiting task.
   await runInDurableObject(child, (agent) => {
     agent["factsRetryAt"] = Date.now() - 1;
   });
@@ -457,8 +415,6 @@ it("resends a stopped push owner did not wake for, and wakes the wait exactly on
   expect((await owner().remoteFact(publicId))?.seq).toBe(stopped.seq);
   expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
 
-  // A duplicate delivery of the same stopped push (the resend arriving twice) is idempotent:
-  // nothing is stored again, and the wait it already woke is not woken or committed twice.
   expect(await owner().sessionFacts(stopped)).toMatchObject({ stored: false, woke: true });
   expect(await occurrences(parent, "[Session wait ")).toBe(1);
 }, 60_000);
@@ -512,7 +468,6 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
 
   if (!("id" in first)) throw new Error(`wait refused: ${JSON.stringify(first)}`);
 
-  // Turn A's stop is stored, but its wake fails once, so the child keeps it pending.
   let failing = true;
 
   restore = await runInDurableObject(owner(), (agent) => {
@@ -544,14 +499,10 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
     })
     .toBeGreaterThan(0);
 
-  // The failed wake has been answered, so the eligible waits are fixed before the next one is
-  // registered: the stop names turn A's wait, not whatever waits when its replay runs.
   await expect
     .poll(() => runInDurableObject(child, (agent) => agent["factsRetryAt"]), { timeout: 20_000 })
     .toBeGreaterThan(0);
 
-  // A follow-up starts turn B, and the wait registered now is for that later turn: the replay
-  // of turn A's stop must not complete it.
   expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toEqual({
     ok: true,
   });
@@ -571,7 +522,6 @@ it("does not wake a wait registered after the stop it is replaying", async () =>
   expect(await occurrences(parent, "[Session wait ")).toBe(0);
   expect(await runInDurableObject(child, (agent) => agent["factsWakePending"])).toBeUndefined();
 
-  // Turn B's own end is a later stop that names its wait, and it wakes it once.
   releaseB();
 
   await expect.poll(() => occurrences(parent, "[Session wait "), { timeout: 20_000 }).toBe(1);
@@ -627,8 +577,6 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
-  // `owner` stores the stop but is cut off before waking: the wake throws once, and the child's
-  // RPC never gets an answer. That is a rejected send, not a `woke: false` answer.
   let failing = true;
 
   const restoreOwner = await runInDurableObject(owner(), (agent) => {
@@ -661,7 +609,6 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
       if (!facts.running && dropped === 0) {
         dropped += 1;
 
-        // The real push still reaches `owner` and is stored there; only its answer is lost.
         void original(facts).catch(() => undefined);
 
         throw new Error("the answer was lost after owner stored the facts");
@@ -684,7 +631,6 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
 
   await expect.poll(() => dropped, { timeout: 20_000 }).toBe(1);
 
-  // The stop is kept even though no answer arrived; the store behind the lost answer lands too.
   const pending = await runInDurableObject(child, (agent) => agent["factsWakePending"]);
 
   expect(pending?.running).toBe(false);
@@ -692,8 +638,6 @@ it("keeps a stop whose push answer is lost, and wakes the wait on the replay", a
     .poll(async () => (await owner().remoteFact(publicId))?.seq, { timeout: 10_000 })
     .toBe(pending?.seq);
 
-  // A follow-up starts turn B before the retry: rebuilding from the current state would send a
-  // running push and lose turn A's wake. The replay must send the stopped push instead.
   expect(await child.deliver({ requestId: crypto.randomUUID(), content: "Turn B" })).toEqual({
     ok: true,
   });
@@ -717,7 +661,6 @@ it("wakes a wait registered on a remote child that is already idle, at once", as
 
   const { parent, publicId } = await remoteChild();
 
-  // The turn ended before anyone waited: the wait's own registration check is what wakes it.
   await expect
     .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
     .toBe(false);
@@ -744,7 +687,6 @@ it("wakes a remote child's wait after owner is evicted, from the child's next pu
   mockFetch(async () => {
     calls += 1;
 
-    // The first turn is held; after the eviction the recovered turn answers, which ends the run.
     if (calls === 1) {
       await holding;
 
@@ -764,9 +706,6 @@ it("wakes a remote child's wait after owner is evicted, from the child's next pu
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
-  // Both objects are evicted: `owner` loses the wait it held in memory and the child loses the
-  // run in flight. The wait is stored, so the child's next facts push re-drives it — and the
-  // child's own alarm is what restarts it and resumes the run.
   await abortAllDurableObjects();
   release();
 
@@ -793,8 +732,6 @@ it("tells a remote child's parent its run failed once, however often the notice 
   mockFetch(async () => {
     calls += 1;
 
-    // The child's own first turn is held, so the notice's first attempt can be rejected; the
-    // parent's own turn afterwards is answered, as any session's would be.
     if (calls === 1) {
       await holding;
 
@@ -814,7 +751,6 @@ it("tells a remote child's parent its run failed once, however often the notice 
   let failing = true;
   let rejected = 0;
 
-  // `owner` is unreachable for the first attempt, as a restart or an overloaded control plane is.
   restore = await runInDurableObject(child, (agent) => {
     const original = agent["sendRunFailed"].bind(agent);
 
@@ -835,7 +771,6 @@ it("tells a remote child's parent its run failed once, however often the notice 
 
   release();
 
-  // The object kept the notice and armed its alarm rather than spinning.
   await expect.poll(() => rejected, { timeout: 20_000 }).toBe(1);
 
   const queued = await runInDurableObject(child, (agent) => ({
@@ -847,7 +782,6 @@ it("tells a remote child's parent its run failed once, however often the notice 
   expect(queued.retryAt).toBeGreaterThan(0);
   expect(await occurrences(parent, `[Worker report ${publicId}: failed]`)).toBe(0);
 
-  // The alarm retries it: the parent hears once, with the child's public id in the notice.
   failing = false;
   expect(await runDurableObjectAlarm(child)).toBe(true);
 
@@ -863,7 +797,6 @@ it("tells a remote child's parent its run failed once, however often the notice 
 
   expect(runKey).toBeDefined();
 
-  // `owner` dedupes by child and run: a second delivery of the same run adds nothing.
   const again = await owner().childRunFailed({
     childPublicId: publicId,
     runKey: runKey ?? "",
@@ -873,14 +806,11 @@ it("tells a remote child's parent its run failed once, however often the notice 
   expect(again.ok).toBe(true);
   expect(await occurrences(parent, `[Worker report ${publicId}: failed]`)).toBe(1);
 
-  // The notice is the one a local child's notice is, with the public id in place of the id.
   const transcript = await transcriptOf(owner(), parent);
 
   expect(transcript).toContain("ended in error without reporting back");
   expect(transcript).toContain("Incorrect API key provided");
 
-  // Its own object also says how the turn stopped, which is what a wake on it reports: the state
-  // alone would say only "idle", and a parent would read a failed worker as a finished one.
   const view = await runInDurableObject(owner(), (agent) =>
     agent["remoteSessions"]().status(publicId, 5),
   );
@@ -900,8 +830,6 @@ it("reads past a first page of answered notices, so none of them can hide a pend
     .poll(async () => (await owner().remoteFact(publicId))?.running, { timeout: 15_000 })
     .toBe(false);
 
-  // A session that has failed many runs over its life keeps one small answered record per run;
-  // the keys sort, so a pending notice can sit behind a whole page of them.
   await runInDurableObject(child, async (_, state) => {
     const answered = Object.fromEntries(
       Array.from({ length: 100 }, (_, index) => [
@@ -916,10 +844,8 @@ it("reads past a first page of answered notices, so none of them can hide a pend
     });
   });
 
-  // An eviction before the notice's retry: only a recovery that reads every page finds it.
   await abortAllDurableObjects();
 
-  // Any call restarts the object, which reads its records back and resends what it still owes.
   await env.AGENT.getByName(home).status(1);
 
   await expect
@@ -935,7 +861,6 @@ it("with the setting off, a local child's failed run still tells its parent, and
   mockFetch(async () => {
     calls += 1;
 
-    // The local child fails; the parent's turn after the notice is answered.
     return calls === 1 ? refused() : answer("Noted");
   });
 
@@ -951,11 +876,9 @@ it("with the setting off, a local child's failed run still tells its parent, and
     })
     .toBe(1);
 
-  // Nothing of the remote path ran: no home, no facts, no failed-run record anywhere.
   expect((await keys("owner")).filter((key) => key.startsWith("home:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("remote-facts:"))).toEqual([]);
   expect((await keys("owner")).filter((key) => key.startsWith("session-failed:"))).toEqual([]);
-  // The child is a local conversation id, not a public id: with the setting off no public id was
-  // minted, so there is no session object name that could hold anything.
+
   expect(isLocalConversationId(spawned.id)).toBe(true);
 }, 40_000);

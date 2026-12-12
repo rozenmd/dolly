@@ -30,11 +30,6 @@ ingress.post("/slack/actions", bodyLimit({ maxSize: MAX_SLACK_BYTES }), (c) =>
   c.env.SLACK.fetch(c.req.raw),
 );
 
-/**
- * An automation's webhook: the secret is the `secret` query parameter, which this Worker's logs
- * and traces redact (ingress/cloudflare.config.ts). It goes on to `dolly` in a header, with the
- * query removed, so no log on either Worker records it.
- */
 ingress.post(
   "/hooks/automations/:id",
   bodyLimit({ maxSize: MAX_AUTOMATION_WEBHOOK_BYTES }),
@@ -53,11 +48,6 @@ ingress.post(
   },
 );
 
-/**
- * A preview page's WebSocket to its dev server (src/preview-socket.ts). Browser Run opens it
- * from the page with a single-use ticket in the query string, which logs redact; it goes on to
- * `dolly` in a header, so no log on either Worker records it.
- */
 ingress.get(PREVIEW_SOCKET_PATH, (c) => {
   const ticket = c.req.query("ticket");
 

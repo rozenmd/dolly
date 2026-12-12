@@ -26,7 +26,6 @@ const CI_WAKE = ciWaitMessage("22", {
   prompt: NEXT,
 });
 
-/** A session where the agent waited on PR checks and a failure woke it (or another wake-up). */
 function entries(start: number, wake: string) {
   return [
     {
@@ -167,7 +166,6 @@ test("a CI wake-up reads as an outcome notice, and wait_for's row names the PR",
   await open(page);
   await expect(page.getByText("Lint failed on an unused import; fixing it.")).toBeVisible();
 
-  // Not the owner's bubble, and none of the model-facing wording shows.
   await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
   await expect(page.getByText("[CI wait", { exact: false })).toHaveCount(0);
   await expect(page.getByText("This is system context", { exact: false })).toHaveCount(0);
@@ -202,7 +200,6 @@ test("a background shell command's result reads as an outcome notice with its ou
   );
   await expect(page.getByText("Lint failed on an unused import; fixing it.")).toBeVisible();
 
-  // Not the owner's bubble, and none of the model-facing wording shows.
   await expect(page.getByRole("article", { name: "user message" })).toHaveCount(1);
   await expect(page.getByText("[Shell job", { exact: false })).toHaveCount(0);
   await expect(page.getByText("This is system context", { exact: false })).toHaveCount(0);

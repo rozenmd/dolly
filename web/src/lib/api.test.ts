@@ -26,7 +26,6 @@ import {
 import { pendingSends } from "./pending-sends";
 import { railMarks } from "./turn-rail";
 
-/** What ask_owner returns in these fixtures (src/session-status.ts's AskResult). */
 type AskResult = { ok: boolean; question?: string; error?: string };
 
 describe("queued messages", () => {
@@ -274,7 +273,7 @@ describe("session transcript", () => {
     );
 
     expect(responding?.activity).toBe("Responding");
-    // Text still streaming in is held back so the reply appears in one piece.
+
     expect(responding?.items).toEqual([]);
 
     const [tools] = turnsFromSnapshot(
@@ -451,7 +450,6 @@ describe("session transcript", () => {
       }),
     );
 
-    // The last successful call wins, trimmed; nothing before it is promoted to the answer.
     expect(turn?.answer).toBeUndefined();
     expect(turn?.ownerQuestion).toEqual({
       id: "call-2",
@@ -526,18 +524,15 @@ describe("session transcript", () => {
 
     const ok = result({ ok: true, question });
 
-    // A spawned session's refused call still answers normally, with `ok: false`.
     const refused = turnsFromSnapshot(
       snapshot([call, result({ ok: false, error: "Hand it to your parent session instead." })]),
     )[0];
 
     expect(refused?.ownerQuestion).toBeUndefined();
 
-    // A tool error doesn't count, even if its output looks successful.
     const errored = turnsFromSnapshot(snapshot([call, result({ ok: true, question }, true)]))[0];
     expect(errored?.ownerQuestion).toBeUndefined();
 
-    // The run is still going: the question waits until it settles.
     const running = turnsFromSnapshot(snapshot([call, ok], { run: {} }))[0];
     expect(running?.running).toBe(true);
     expect(running?.ownerQuestion).toBeUndefined();
@@ -601,7 +596,6 @@ describe("session transcript", () => {
       ],
     };
 
-    // Stopped before a reply: the abort lives in the live run failure, with no aborted message.
     const stopped = turnsFromSnapshot(
       Schema.decodeUnknownSync(Snapshot)({
         entries: [prompt, asked],
@@ -612,7 +606,6 @@ describe("session transcript", () => {
     expect(stopped?.failure?.reason).toBe("aborted");
     expect(stopped?.ownerQuestion).toBeUndefined();
 
-    // The next prompt clears the run failure; the old turn must not claim its question now.
     const turns = turnsFromSnapshot(
       Schema.decodeUnknownSync(Snapshot)({
         entries: [
@@ -821,7 +814,6 @@ describe("session transcript", () => {
       }),
     );
 
-    // The live tool call shows; its message's streaming text does not.
     expect(working?.answer).toBeUndefined();
     expect(working?.items).toMatchObject([
       { kind: "text", text: "Looking." },
@@ -842,7 +834,6 @@ describe("session transcript", () => {
       }),
     );
 
-    // Saved before the run ends: already the answer, so it doesn't move out of the work log later.
     expect(winding?.running).toBe(true);
     expect(winding?.answer).toEqual({ id: "2-2-0", text: "Fixed." });
   });
@@ -950,7 +941,6 @@ describe("compaction summaries", () => {
       ]),
     );
 
-    // The notice keeps the entry's place in the transcript, and carries the summary alone.
     expect(turns[0]).toEqual({
       id: "1-0",
       compaction: { id: "1", text: "## Goal\nShip the sample dashboard.", at: 1 },
@@ -961,12 +951,10 @@ describe("compaction summaries", () => {
     expect(turns[0]?.prompt).toBeUndefined();
     expect(turns[1]?.prompt).toEqual({ text: "Next task", at: 2 });
 
-    // Not the owner's: no rail mark (nothing to jump to, nothing to show in the list).
     expect(railMarks(turns)).toEqual([
       expect.objectContaining({ id: "2-0", preview: "Next task" }),
     ]);
 
-    // Nor a prompt a pending send can settle against, and never one it matches by its text.
     const sending = (content: string, after: number) => ({
       requestId: content,
       session: "s",
@@ -1005,9 +993,6 @@ describe("compaction summaries", () => {
       ]),
     );
 
-    // The compaction starts a turn of its own, as it does in the transcript: the reply is its
-    // answer, so the rail card for the prompt before it carries no reply (the server's index
-    // agrees, which is what keeps an indexed card the same as the loaded one).
     expect(turns[1]?.answer).toEqual({ id: "3-0-0", text: "Continued successfully" });
     expect(turns[0]?.answer).toBeUndefined();
     expect(railMarks(turns)).toEqual([
@@ -1091,16 +1076,12 @@ describe("compaction summaries", () => {
       ]),
     );
 
-    // An entry whose message is not the summary is mapped as it always was: shown, not dropped.
     expect(assistantEntry?.compaction).toBeUndefined();
     expect(assistantEntry?.answer).toEqual({ id: "1-0-0", text: "Not a summary" });
 
-    // An empty summary is still a user-role message, so it keeps today's (empty) prompt.
     expect(emptyEntry?.compaction).toBeUndefined();
     expect(emptyEntry?.prompt).toEqual({ text: "", at: 2 });
 
-    // More than one message is no notice either: both stay the owner's prompts, and the turn index
-    // treats the entry the same way (test/conversation.test.ts asks its route the same question).
     expect(twoMessages?.compaction).toBeUndefined();
     expect(twoMessages?.prompt).toEqual({
       text: "Not the shape: one message, or it is the owner's",
@@ -1135,7 +1116,7 @@ describe("compaction summaries", () => {
       {
         name: "text after the closing tag",
         text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${plain}\n</summary>\nAnd a note after it.`,
-        // Every word is kept; the stray tag an odd shape left is not guessed about.
+
         expected: `${plain}\n</summary>\nAnd a note after it.`,
       },
       {

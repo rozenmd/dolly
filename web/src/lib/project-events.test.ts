@@ -77,7 +77,6 @@ it("applies a newer event and ignores versions a connection already passed", () 
   expect(event).toHaveBeenCalledTimes(1);
   expect(event).toHaveBeenCalledWith({ type: "projects", version: 5, codes: ["ACME"] });
 
-  // A new connection starts a new version sequence.
   socket.onclose!();
   vi.advanceTimersByTime(1000);
   Socket.instances[1].onopen!();

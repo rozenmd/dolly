@@ -1,4 +1,3 @@
-/** Only explicitly published PR evidence goes here; conversation images stay private. */
 export const prScreenshotsBucket = {
   name: "dolly-pr-screenshots",
   locationHint: "weur",

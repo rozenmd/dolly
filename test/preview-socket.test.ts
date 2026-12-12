@@ -31,7 +31,6 @@ it("forwards a preview WebSocket's ticket from the query to a header, so neither
   expect(forwarded[0].url).toBe("https://ingress/preview/socket");
   expect(forwarded[0].headers.get(PREVIEW_TICKET_HEADER)).toBe("abc.def");
 
-  // Without a ticket or an upgrade there is nothing here.
   expect((await open("/preview/socket")).status).toBe(404);
   expect((await open("/preview/socket?ticket=abc.def", {})).status).toBe(404);
   expect(forwarded).toHaveLength(1);
@@ -55,7 +54,7 @@ it("refuses public preview WebSockets without a well-formed ticket for this name
   expect((await open(undefined)).status).toBe(404);
   expect((await open(`${"a".repeat(64)}.short`)).status).toBe(404);
   expect((await open(`sandbox-name.${secret}`)).status).toBe(404);
-  // A well-formed id this namespace never issued wakes no Durable Object.
+
   expect((await open(`${"0".repeat(64)}.${secret}`)).status).toBe(404);
 });
 
@@ -81,7 +80,7 @@ it("recognises the shim's ticket request at the socket's own path only by this s
   expect(path("http://one.test/ws?token=a%2Fb&x=1&__dolly_preview_socket=key-1")).toBe(
     "/ws?token=a%2Fb&x=1",
   );
-  // Another key, or a marker that is not last, is the page's own request.
+
   expect(path("http://one.test/ws?__dolly_preview_socket=key-2")).toBeUndefined();
   expect(path("http://one.test/ws?__dolly_preview_socket=key-1&x=1")).toBeUndefined();
   expect(path("http://one.test/ws?x__dolly_preview_socket=key-1")).toBeUndefined();
@@ -94,7 +93,7 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
   const hostname = "preview-refused.test";
   const socketKey = "key-refused";
   const seen: Request[] = [];
-  // What the fake dev server answers next: a status, or a dropped connection.
+
   let answer: number | "drop" = 403;
 
   // SAFETY: src/index.ts exports both entrypoints.
@@ -108,7 +107,6 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
   });
 
   await runInDurableObject(sandbox, (instance, state) => {
-    // A running container whose preview port is the fake dev server: the real portFetch runs.
     Object.defineProperty(state, "container", {
       configurable: true,
       value: {
@@ -147,7 +145,6 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
     return new URL(await minted.text()).searchParams.get("ticket") ?? "";
   };
 
-  // What the browser's upgrade carries once it has crossed Cloudflare's edge to wss://ingress.
   const connect = (ticket: string) =>
     ingress.request(
       `https://ingress.test/preview/socket?ticket=${ticket}`,
@@ -191,7 +188,6 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
   const refused = await ticket();
   expect((await connect(refused)).status).toBe(403);
 
-  // The dev server saw the upgrade as if the browser had connected to http://localhost.
   const [upgrade] = seen;
   expect(upgrade.url).toBe("http://localhost/api/events");
   expect(upgrade.headers.get("host")).toBe("localhost");
@@ -203,14 +199,12 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
     ),
   ).toEqual([]);
 
-  // The shim asks why, once, with the ticket it used; another key's question is the page's own.
   expect((await why(refused, "other")).status).toBe(403);
   const answered = await why(refused);
   expect(answered.status).toBe(200);
   expect(await answered.text()).toBe("the dev server refused the WebSocket upgrade (HTTP 403)");
   expect((await why(refused)).status).toBe(404);
 
-  // A dropped connection is the dev server's doing too, reported even once the server has exited.
   answer = "drop";
   const dropped = await ticket();
   expect((await connect(dropped)).status).toBe(502);
@@ -225,8 +219,6 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
     Object.assign(instance["preview"] ?? {}, { exited: false });
   });
 
-  // A ticket that never reached the Sandbox, or one for another sandbox, has no answer: the
-  // shim then suspects the ingress Worker.
   const unused = await ticket();
   expect((await why(unused)).status).toBe(404);
   expect((await why(`${"0".repeat(64)}.${unused.split(".")[1]}`)).status).toBe(404);
@@ -235,7 +227,6 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
     (await outbound.fetch(`http://${hostname}/?${PREVIEW_FAILURE_PARAM}=${socketKey}`)).status,
   ).toBe(405);
 
-  // Preview HTTP requests lose the edge headers too.
   answer = 200;
   await outbound.fetch(`http://${hostname}/page`, {
     headers: { "X-Forwarded-Proto": "https", "CF-Ray": "1", "X-Real-IP": "203.0.113.7" },

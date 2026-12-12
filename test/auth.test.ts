@@ -25,13 +25,6 @@ import {
 import { BUILD } from "../src/build";
 import { headers as signedIn, signIn, signInBrowser } from "./session";
 
-/**
- * The sign-in scheme: a signed ten-minute access cookie verified in the Worker isolate, and the
- * opaque 30-day renewal credential behind the `auth` object. These tests use the real Durable
- * Objects and the real Worker through `SELF`, and count calls by wrapping the class prototypes, so
- * "no object call" means no RPC method ran.
- */
-
 const worker = "https://worker";
 const missing = `${worker}/api/sessions/missing`;
 const token = "test-session-token";
@@ -59,7 +52,6 @@ function decode(value: string) {
   );
 }
 
-/** The keys the auth object holds now, as an isolate's `keyList` read would see them. */
 async function keys() {
   const list = await env.AUTH.getByName("auth").keyList(Date.now());
 
@@ -70,7 +62,6 @@ async function keys() {
   return { list, current };
 }
 
-/** Mint an access cookie from a secret the test holds, so a payload can be anything. */
 async function accessValue(payload: string, secret: string) {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -94,7 +85,6 @@ type Claim = {
   version?: string;
 };
 
-/** A validly signed access cookie, with fields overridden where a test needs them to be wrong. */
 async function mint(claim: Claim = {}) {
   const { current } = await keys();
 
@@ -129,7 +119,6 @@ function setAccess(response: Response) {
     ?.split(";")[0];
 }
 
-/** One authenticated request, so this isolate holds the key list before a call count starts. */
 async function warm() {
   expect((await SELF.fetch(missing, { headers: signedIn })).status).toBe(404);
 }
@@ -138,7 +127,6 @@ describe("the signed access cookie", () => {
   it("makes no object call at all once the isolate holds the key list", async () => {
     await signIn();
 
-    // The first authenticated request of a cold isolate reads the key list once.
     const firstKeyList = vi.spyOn(Auth.prototype, "keyList");
     await warm();
     expect(firstKeyList).toHaveBeenCalledTimes(1);
@@ -180,7 +168,6 @@ describe("the signed access cookie", () => {
     for (const value of values)
       expect((await request(accessCookie(value))).status, value.slice(0, 24)).toBe(401);
 
-    // Every forged key id in the window: no refresh, because no forged id is worth an object call.
     expect(keyList).not.toHaveBeenCalled();
   });
 
@@ -224,18 +211,15 @@ describe("the signed access cookie", () => {
     vi.setSystemTime(new Date(start));
 
     const { current } = await keys();
-    // The cookie outlives the key's signing period: retention, not the cookie's own expiry, is
-    // what finally refuses it.
+
     const exp = start + 8 * 24 * 60 * 60 * 1000;
     const previous = await mint({ kid: current.kid, exp });
 
     expect((await request(accessCookie(previous))).status).toBe(404);
 
-    // The signing period is over, but this key still verifies everything it signed.
     vi.setSystemTime(new Date(start + 7 * 24 * 60 * 60 * 1000 + 1));
     expect((await request(accessCookie(previous))).status).toBe(404);
 
-    // Past retention: the object rotated, pruned the old key, and this isolate re-read the list.
     vi.setSystemTime(new Date(start + 7 * 24 * 60 * 60 * 1000 + ACCESS_TTL_MS + 1));
     expect((await request(accessCookie(previous))).status).toBe(401);
 
@@ -243,7 +227,6 @@ describe("the signed access cookie", () => {
     expect(rotated.current.kid).not.toBe(current.kid);
     expect(rotated.list.keys.map((key) => key.kid)).not.toContain(current.kid);
 
-    // The key that signs now works again.
     expect((await request(accessCookie(await mint()))).status).toBe(404);
   });
 });
@@ -298,16 +281,11 @@ describe("an unreadable key list", () => {
 
     resetAuthKeyCache();
 
-    // Every request while the object cannot be read: an outage, never a sign-out.
     for (let index = 0; index < 8; index++)
       expect((await request(accessCookie(access))).status).toBe(502);
 
-    // A cold cache and a failing load: exactly one attempt for the window, not one per request.
-    // Only the first request is outside the floor; the loader throws, so the cache stays empty and
-    // every later request in the window is answered from it without an object call.
     expect(keyList.mock.calls.length).toBe(1);
 
-    // A live renewal still proves who is asking, so an outage does not lock the browser out.
     expect((await request(`${accessCookie(access)}; ${renewalCookie()}`)).status).toBe(404);
   });
 });
@@ -365,7 +343,6 @@ describe("renewal", () => {
     expect(refreshed).toBeDefined();
     expect(response.headers.getSetCookie().join("\n")).toContain("SameSite=Strict");
 
-    // The refreshed cookie on its own is an authenticated request with no further object call.
     expect((await request(refreshed ?? "")).status).toBe(404);
     expect(renew).toHaveBeenCalledTimes(1);
   });
@@ -423,7 +400,6 @@ describe("sign-out", () => {
       });
     });
 
-    // Signed out at once, and not adoptable from `owner`'s legacy record either.
     expect((await request(renewalCookie())).status).toBe(401);
     expect((await request(`${accessCookie(await mint())}; ${renewalCookie()}`)).status).toBe(404);
 
@@ -469,7 +445,6 @@ describe("a sign-in that predates the auth object", () => {
       expect(await state.storage.get("auth:owner")).toEqual({ id: 1, login: "octocat" });
     });
 
-    // A later renewal of the same browser reads the copy, not `owner`.
     expect((await request(renewalCookie(legacy))).status).toBe(404);
     expect(owner).toHaveBeenCalledTimes(1);
   });
@@ -533,7 +508,6 @@ describe("a sign-in that predates the auth object", () => {
     expect(signedOut.status).toBe(200);
     expect((await request(renewalCookie(legacy))).status).toBe(401);
 
-    // Today's sign-out deleted the legacy key in `owner`; the copy is tombstoned besides.
     const hash = await sha256(legacy);
 
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -563,7 +537,6 @@ describe("cross-site requests", () => {
     ).toBe(403);
     expect((await put({ "Sec-Fetch-Site": "none" })).status).toBe(403);
 
-    // A browser's own request, and one from a client that sends neither header.
     expect((await put({ Origin: worker, "Sec-Fetch-Site": "same-origin" })).status).toBe(200);
     expect((await put({})).status).toBe(200);
   });
@@ -580,14 +553,12 @@ describe("cross-site requests", () => {
       ).status,
     ).toBe(401);
 
-    // GET-only, and above the sign-in gate: a cross-site navigation still reaches it.
     const setup = await SELF.fetch(`${worker}/api/setup/github/${"a".repeat(43)}`, {
       headers: { Origin: "https://evil.example" },
     });
 
     expect(setup.status).not.toBe(403);
 
-    // The same route family's only non-GET is refused cross-site.
     expect(
       (
         await SELF.fetch(`${worker}/api/integrations/github/setup`, {
@@ -615,11 +586,10 @@ describe("sign-out failures", () => {
 
     expect(failed.status).toBe(502);
     expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
-    // Nothing was revoked, so nothing is cleared: the browser is still signed in.
+
     expect(failed.headers.getSetCookie()).toEqual([]);
     expect((await request(renewalCookie())).status).toBe(404);
 
-    // With the object back, the same credential revokes the record, and only then is it cleared.
     signOut.mockRestore();
 
     const retried = await signOutOnce();
@@ -680,13 +650,9 @@ describe("the owner copy", () => {
       expect(await state.storage.get(`auth:revoked:${hash}`)).toBeDefined();
     });
 
-    // Past the record's 30 days and past the key's signing period, the next touch rotates the keys
-    // and sweeps the tombstone with them.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(start + 31 * 24 * 60 * 60 * 1000));
 
-    // The revoked credential stays refused, whether the tombstone went with the rotation or with
-    // its own expiry.
     expect((await request(renewalCookie())).status).toBe(401);
 
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
@@ -706,8 +672,6 @@ describe("the owner copy", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(start + 31 * 24 * 60 * 60 * 1000));
 
-    // Reading the key list rotates the ring, and the tombstone sweep rides that rotation — no
-    // renewal has looked at the tombstone, so only the sweep can remove it.
     await env.AUTH.getByName("auth").keyList(Date.now());
 
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
@@ -788,7 +752,6 @@ describe("logs", () => {
 
     const other = await signInBrowser("second-browser");
 
-    // A whole lifecycle, including the paths that log: a valid request, a renewal, a forged
     await SELF.fetch(missing, { headers: signedIn });
     await request(renewalCookie());
     await request(accessCookie(`${access.split(".")[0]}.${"a".repeat(43)}`));

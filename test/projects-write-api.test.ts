@@ -7,23 +7,8 @@ import { projectObjectName, Projects } from "../src/projects";
 import { projectView, ProjectAnswer, RenameAnswer } from "../src/projects-routes";
 import { headers, signIn } from "./session";
 
-/**
- * The issue tracker's write API and its switch routes (src/projects-routes.ts), driven through the
- * Worker entry the way the web app calls it: real Durable Objects and real SQLite storage, the
- * directory named `projects`, one object per project, and the switch in that directory's own `meta`
- * table.
- *
- * Off, every write answers what an unknown path answers, after exactly one read-only call on the
- * directory and none on a project object; the two `/api/settings/projects` routes are the exception,
- * because they are how the tracker is turned on. On, each write is one transaction in the object it
- * names, keyed by the caller's `requestId`, and its answer is the record in the read routes' own
- * shape. Calls are counted on the class prototype, the way test/auth.test.ts counts `Auth` calls:
- * these tests share the Worker's isolate, so a spy sees the call an object makes.
- */
-
 const NOW = 1_700_000_000_000;
 
-/** What a route answers when an object cannot answer it. */
 const UNAVAILABLE = "The issue tracker is unavailable right now";
 
 const uuid = () => crypto.randomUUID();
@@ -32,7 +17,6 @@ const directory = () => env.PROJECTS.getByName("projects");
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
-/** One synchronous read or write inside an object, through its own SQLite handle. */
 function inObject<T>(name: string, run: (sql: SqlStorage) => T) {
   return runInDurableObject(env.PROJECTS.getByName(name), (_instance, state) =>
     run(state.storage.sql),
@@ -43,7 +27,6 @@ function count(sql: SqlStorage, table: string) {
   return sql.exec<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).toArray()[0]?.count;
 }
 
-/** The tables an object's database holds: a `Projects` method creates them on its first call. */
 function tables(name: string) {
   return inObject(name, (sql) =>
     sql
@@ -53,7 +36,6 @@ function tables(name: string) {
   );
 }
 
-/** Turn the tracker on the way the object's setter does, for tests that are not about the route. */
 async function trackerOn() {
   await directory().setSettings({ enabled: true });
 }
@@ -67,10 +49,8 @@ async function newIssue(code: string, title: string) {
     .issue;
 }
 
-/** A JSON body as a test spells it: the fields a route reads, and ones it must ignore. */
 type SentBody = { readonly [field: string]: string | number | boolean | null | undefined };
 
-/** One tracker request, signed in as the owner, with a JSON body when it carries one. */
 function request(
   method: string,
   path: string,
@@ -87,7 +67,6 @@ function request(
   });
 }
 
-/** What a route answers, as the fields these tests read. */
 type Body = {
   error?: string;
   enabled?: boolean;
@@ -139,7 +118,6 @@ async function call(
   return { status: response.status, body: (await response.json()) as Body };
 }
 
-/** Every `Projects` method these routes can reach, so a test can say which ones a request moved. */
 const TRACKER_METHODS = [
   "settings",
   "setSettings",
@@ -161,7 +139,6 @@ const TRACKER_METHODS = [
 
 type TrackerMethod = (typeof TRACKER_METHODS)[number];
 
-/** No call at all: what a request that never reaches the tracker leaves behind. */
 const NONE: Record<TrackerMethod, number> = {
   settings: 0,
   setSettings: 0,
@@ -181,7 +158,6 @@ const NONE: Record<TrackerMethod, number> = {
   getIssue: 0,
 };
 
-/** The calls every `Projects` method got, counted on the class prototype. */
 function trackerCalls() {
   const spies = {
     settings: vi.spyOn(Projects.prototype, "settings"),
@@ -219,12 +195,9 @@ function trackerCalls() {
 beforeEach(signIn);
 
 beforeEach(async () => {
-  // These writes start from the old off state; default-on is covered separately.
   await directory().setSettings({ enabled: false });
 });
 
-// The spies below patch a class prototype in the isolate the whole worker shares: leave nothing
-// installed for the next test.
 afterEach(() => vi.restoreAllMocks());
 
 it("requires the owner's sign-in on every new route", async () => {
@@ -311,8 +284,6 @@ it("refuses a cross-origin write before any tracker object is asked", async () =
 });
 
 it("keeps every tracker write answering the unmatched path while the switch is off", async () => {
-  // What a path the Worker does not know answers: the off answer has to be that, byte for byte, so
-  // nothing about the tracker can be probed while it is off (a bad body included).
   const unmatched = await SELF.fetch("https://worker/api/no-such-route", { headers });
   const unmatchedBody = await unmatched.text();
   const { calls, clear } = trackerCalls();
@@ -326,7 +297,7 @@ it("keeps every tracker write answering the unmatched path while the switch is o
     ["POST", "/api/projects/ACME/issues", { title: "An issue", requestId: uuid() }],
     ["PATCH", "/api/projects/ACME/issues/1", { title: "An issue", requestId: uuid() }],
     ["POST", "/api/projects/ACME/issues/1/comments", { text: "A comment", requestId: uuid() }],
-    // A bad body is not an error while off either: what does not exist parses nothing.
+
     ["POST", "/api/projects", {}],
     ["PATCH", "/api/projects/ab", {}],
   ];
@@ -344,11 +315,9 @@ it("keeps every tracker write answering the unmatched path while the switch is o
     );
     expect(await response.text(), path).toBe(unmatchedBody);
 
-    // Exactly one read-only call on the directory (the switch), and nothing else at all.
     expect(calls(), path).toEqual({ ...NONE, settings: 1 });
   }
 
-  // A body that is not JSON at all is not parsed either: the gate answers before the body is read.
   clear();
 
   const unparseable = await SELF.fetch("https://worker/api/projects", {
@@ -361,11 +330,8 @@ it("keeps every tracker write answering the unmatched path while the switch is o
   expect(await unparseable.text()).toBe(unmatchedBody);
   expect(calls()).toEqual({ ...NONE, settings: 1 });
 
-  // No project object was reached: its database holds no tables at all.
   expect(await tables(projectObjectName("ACME"))).toEqual([]);
 
-  // Nothing above changed the switch, and a read of it wrote nothing: the settings PUT is the only
-  // way to change it.
   expect((await call("GET", "/api/settings/projects")).body).toEqual({ enabled: false });
   expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(2);
 });
@@ -379,7 +345,6 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
   });
   expect(await inObject("projects", (sql) => count(sql, "meta"))).toBe(2);
 
-  // Off: the tracker's own routes do not exist.
   expect(
     (
       await request("POST", "/api/projects", {
@@ -397,20 +362,17 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
   expect(on).toEqual({ status: 200, body: { enabled: true } });
   expect(calls()).toEqual({ ...NONE, settings: 1, ensureGeneralProject: 1, setSettings: 1 });
 
-  // Turning it on filed the general project, once, so the first screen is never empty.
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
   expect(
     (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
   ).toEqual(["GEN"]);
 
-  // A second PUT that turns on what is already on changes nothing and mints nothing.
   clear();
 
   expect(await call("PUT", "/api/settings/projects", { enabled: true })).toEqual(on);
   expect(calls()).toEqual({ ...NONE, settings: 1, ensureGeneralProject: 1, setSettings: 1 });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 
-  // Off again. `GEN` is a project, not part of the switch: turning the tracker off keeps it.
   expect(await call("PUT", "/api/settings/projects", { enabled: false })).toEqual({
     status: 200,
     body: { enabled: false },
@@ -422,7 +384,6 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
   expect((await request("GET", "/api/projects")).status).toBe(404);
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 
-  // The body is strict: a misspelt field is refused, never read as "off".
   for (const body of [{}, { enabled: "true" }, { enable: true }, { enabled: true, extra: true }]) {
     expect(await call("PUT", "/api/settings/projects", body)).toEqual({
       status: 400,
@@ -430,8 +391,6 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
     });
   }
 
-  // An ensure answer this build cannot read is not proof the general project exists, so the switch
-  // is never written: the tracker must not read on with no general project behind it.
   const ensure = vi.spyOn(Projects.prototype, "ensureGeneralProject");
   const setSettings = vi.spyOn(Projects.prototype, "setSettings");
 
@@ -441,7 +400,6 @@ it("answers and changes the switch while the tracker is off, filing GEN once", a
 
   ensure.mockResolvedValueOnce(unreadableGeneral);
 
-  // `vi.spyOn` hands back the spy `trackerCalls` already installed, so start its count here.
   clear();
 
   expect(await call("PUT", "/api/settings/projects", { enabled: true })).toEqual({
@@ -484,8 +442,6 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
     (await call("GET", "/api/projects")).body.projects?.map((project) => project.code),
   ).toEqual(["ACME", "GEN"]);
 
-  // A rename answers the new code, and the route makes the second call that tells the project
-  // object, so its own answers name it too.
   const renamed = await call("POST", "/api/projects/ACME/rename", {
     newCode: "ZENO",
     requestId: uuid(),
@@ -498,7 +454,6 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
     codeRevision: 1,
   });
 
-  // A write through the retired code answers under the current one.
   const patched = await call("PATCH", "/api/projects/ACME", {
     title: "Zeno work",
     description: null,
@@ -519,7 +474,6 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
     },
   });
 
-  // A write through the retired code answers under the current one.
   const throughRetired = await call("POST", "/api/projects/ACME/issues", {
     title: "Through the retired code",
     requestId: uuid(),
@@ -542,8 +496,6 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
     (await call("GET", "/api/projects?archived=1")).body.projects?.map((project) => project.code),
   ).toEqual(["GEN", "ZENO"]);
 
-  // Archiving hides a project from the tray; it does not close its tracker, so its issues and its
-  // title are still writable.
   const issue = await call("POST", "/api/projects/ZENO/issues", {
     title: "Still here",
     requestId: uuid(),
@@ -556,7 +508,6 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
       .project,
   ).toMatchObject({ title: "Zeno, archived", archived: true });
 
-  // Archiving twice is the object's idempotent answer, and unarchiving puts it back.
   const again = await call("POST", "/api/projects/ZENO/archive", { requestId: uuid() });
 
   expect(again.body.project).toMatchObject({ archived: true });
@@ -572,7 +523,6 @@ it("opens an issue, moves it and comments on it with the owner as author", async
   await trackerOn();
   await newProject("ACME");
 
-  // An epic is a later step's row: it is seeded here the way that step will write it.
   await projectObject("ACME").describe();
   await inObject(projectObjectName("ACME"), (sql) =>
     sql.exec(
@@ -588,7 +538,7 @@ it("opens an issue, moves it and comments on it with the owner as author", async
     description: "Reproduced twice.",
     status: "done",
     epic: 99,
-    // The author is the server's, never a field of the body.
+
     author: "someone-else",
     requestId: uuid(),
   });
@@ -608,7 +558,6 @@ it("opens an issue, moves it and comments on it with the owner as author", async
     doneAt: expect.any(Number),
   });
 
-  // A second issue lands under the code the directory uses now, and the server still authors it.
   const second = await call("POST", "/api/projects/ACME/issues", {
     title: "A second issue",
     requestId: uuid(),
@@ -643,7 +592,6 @@ it("opens an issue, moves it and comments on it with the owner as author", async
     comment: { itemKind: "issue", itemNumber: 1, body: "Still looking.", author: "owner" },
   });
 
-  // The read routes answer the same records, with the comment the move wrote in the thread.
   const thread = await call("GET", "/api/projects/ACME/issues/1");
 
   expect(thread.body.code).toBe("ACME");
@@ -658,9 +606,6 @@ it("syncs a rename even when the client's requestId already wrote an issue", asy
   await trackerOn();
   await newProject("ACME");
 
-  // One client id, spent first on an issue in the project object and then on a rename: the
-  // directory has its own request log, so the rename commits — and the sync that follows must not
-  // be the same id, or the project object would refuse it as another kind and never learn its code.
   const spent = uuid();
 
   expect(
@@ -679,7 +624,6 @@ it("syncs a rename even when the client's requestId already wrote an issue", asy
     codeRevision: 1,
   });
 
-  // A retry replays both calls — the directory's rename and the object's sync — and changes nothing.
   expect(
     await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: spent }),
   ).toEqual(renamed);
@@ -694,7 +638,6 @@ it("syncs a rename even when the client's requestId already wrote an issue", asy
 it("answers a repeated requestId with one project, one issue and one comment", async () => {
   await trackerOn();
 
-  // Concurrently, and then again with the body spelled differently: one project, one answer.
   const projectBody = { code: "ACME", title: "Acme work", requestId: uuid() };
 
   const [projectFirst, projectSecond] = await Promise.all([
@@ -747,7 +690,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
 
   const first = await newIssue("ACME", "Only issue");
 
-  // 400: the route's own shape rules, decided before an object is asked.
   const refused: [string, string, SentBody | undefined][] = [
     ["POST", "/api/projects", undefined],
     ["POST", "/api/projects", { title: "No code", requestId: uuid() }],
@@ -775,7 +717,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     expect(Object.keys(answer.body), path).toEqual(["error"]);
   }
 
-  // 400: a body that is not JSON at all is a parse this route answers, never a 500.
   const unparseable: { method: string; path: string; body: string }[] = [
     { method: "PUT", path: "/api/settings/projects", body: "not json" },
     { method: "POST", path: "/api/projects", body: "[1, 2]" },
@@ -791,7 +732,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     expect(response.status, one.path).toBe(400);
   }
 
-  // 400: the rules the object owns, answered in its own words.
   expect(
     (
       await call("POST", "/api/projects", {
@@ -836,7 +776,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     ).body.error,
   ).toMatch(/failed: body/);
 
-  // The move to `needs you` needs a comment, and the object is the one that says so.
   const noComment = await call("PATCH", `/api/projects/ACME/issues/${first.number}`, {
     status: "needs you",
     requestId: uuid(),
@@ -847,13 +786,11 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     "(failed: comment): moving an issue to `needs you` needs a comment",
   );
 
-  // A refusal writes nothing: the issue is where it was and no comment exists.
   expect((await call("GET", `/api/projects/ACME/issues/${first.number}`)).body.issue).toMatchObject(
     { status: "in review", statusBy: null },
   );
   expect(await inObject(projectObjectName("ACME"), (sql) => count(sql, "comment"))).toBe(0);
 
-  // 404: a well-formed code that names nothing is the route's own words.
   const missing: { method: string; path: string; body: SentBody }[] = [
     { method: "PATCH", path: "/api/projects/GONE", body: { title: "Gone", requestId: uuid() } },
     { method: "POST", path: "/api/projects/GONE/archive", body: { requestId: uuid() } },
@@ -894,7 +831,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     }),
   ).toEqual({ status: 404, body: { error: "Issue not found" } });
 
-  // 409: a code, or a request id, that already belongs to something else.
   expect(
     await call("POST", "/api/projects", { code: "acme", title: "Again", requestId: uuid() }),
   ).toEqual({ status: 409, body: { error: "Project `ACME` already exists" } });
@@ -902,7 +838,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     await call("POST", "/api/projects/ACME/rename", { newCode: "BETA", requestId: uuid() }),
   ).toEqual({ status: 409, body: { error: "Project `BETA` already exists" } });
 
-  // A retired code is never handed out again, by a create or by another project's rename.
   await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() });
 
   expect(
@@ -918,7 +853,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
     body: { error: "Project code `ACME` was retired by another project" },
   });
 
-  // A request id answers one kind of call: spending it on another is a conflict, not a second write.
   const spent = uuid();
 
   await call("POST", "/api/projects/ZENO/issues", { title: "One", requestId: spent });
@@ -935,8 +869,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
 });
 
 it("reads an older answer as the shape it is, refuses one it cannot, and answers 503 without the method", async () => {
-  // A step-1 project answer carries no `objectName`, which no route here reads: a create or an
-  // update answered that way still decodes, so a directory that never renamed is not an error.
   const olderProject = {
     code: "ACME",
     title: "Acme work",
@@ -955,7 +887,6 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     createdAt: NOW,
   });
 
-  // A rename's answer without the revision the sync carries is not one this build can use.
   expect(Option.isNone(Schema.decodeUnknownOption(RenameAnswer)({ project: olderProject }))).toBe(
     true,
   );
@@ -970,8 +901,6 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
   await trackerOn();
   await newProject("ACME");
 
-  // A rename answer naming something that is not a project object never reaches an object: the
-  // route answers the app's 503 instead of reading another project's data.
   vi.spyOn(Projects.prototype, "renameProjectCode").mockResolvedValueOnce({
     project: {
       code: "ZENO",
@@ -991,10 +920,8 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }),
   ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
 
-  // The guard is what stops it: no project object was addressed for the sync at all.
   expect(setCode).not.toHaveBeenCalled();
 
-  // The same for an answer written before a rename carried its revision at all.
   vi.restoreAllMocks();
 
   // SAFETY: the answer a build before renames carried a revision is a project and no `codeRevision`
@@ -1017,9 +944,6 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     await call("POST", "/api/projects/ACME/rename", { newCode: "ZENO", requestId: uuid() }),
   ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
 
-  // A directory object from before `settings` existed: the switch routes say they cannot tell
-  // (503), and the tracker's own routes read as off (the unmatched 404), exactly as the read routes
-  // do. Nothing here leaves the tracker on.
   vi.restoreAllMocks();
   vi.spyOn(Projects.prototype, "settings").mockRejectedValue(
     new Error('The RPC receiver does not implement "settings".'),
@@ -1046,7 +970,6 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     ).status,
   ).toBe(404);
 
-  // A project object from before the issue writes: a clean 503, never a 500 or a stack.
   vi.restoreAllMocks();
   await trackerOn();
   await newProject("BETA");
@@ -1058,7 +981,6 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     await call("POST", "/api/projects/BETA/issues", { title: "An issue", requestId: uuid() }),
   ).toEqual({ status: 503, body: { error: UNAVAILABLE } });
 
-  // A storage failure takes the same path, and its message never reaches the caller.
   vi.restoreAllMocks();
   vi.spyOn(Projects.prototype, "updateProject").mockRejectedValue(
     new Error("storage gone for ACME: internal detail"),
@@ -1084,7 +1006,6 @@ it("refuses a body past the app's cap before any tracker object is asked", async
     }),
   });
 
-  // The app's own `/api/*` cap (65,536 bytes, src/index.ts) refuses it, so the route never runs.
   expect(response.status).toBe(413);
   expect(await response.json()).toEqual({ error: "Body exceeds 64 KiB" });
   expect(calls()).toEqual(NONE);
@@ -1093,7 +1014,6 @@ it("refuses a body past the app's cap before any tracker object is asked", async
 it("calls the directory and the project object exactly as many times as the contract says", async () => {
   const { calls, clear } = trackerCalls();
 
-  // The switch starts off, so this PUT is the one that turns it on: it also files GEN.
   clear();
 
   expect((await call("PUT", "/api/settings/projects", { enabled: true })).status).toBe(200);

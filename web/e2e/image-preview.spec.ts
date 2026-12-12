@@ -123,7 +123,6 @@ test("opens a draft image above the live composer, keeps typing, and closes with
   await openSession(page);
   await attach(page);
 
-  // The remove control is a sibling and removes without opening the preview.
   await page.getByRole("button", { name: "Remove draft.png" }).click();
   await expect(page.getByRole("dialog", { name: "Preview: draft.png" })).toHaveCount(0);
   await expect(page.locator(".attachment-image")).toHaveCount(0);
@@ -143,7 +142,6 @@ test("opens a draft image above the live composer, keeps typing, and closes with
     /^blob:/,
   );
 
-  // It never grows past its natural size and stays above the composer.
   const fitted = await dialog.getByRole("img", { name: "draft.png" }).evaluate((element) => {
     if (!(element instanceof HTMLImageElement)) throw new Error("not an image");
 
@@ -167,13 +165,11 @@ test("opens a draft image above the live composer, keeps typing, and closes with
   expect(await page.locator(".sidebar").evaluate((element) => element.inert)).toBe(true);
   expect(await page.locator(".conversation-frame").evaluate((element) => element.inert)).toBe(true);
 
-  // Typing and attaching keep the preview open; the composer grows and the image refits.
   await page.locator("#prompt").fill("A much longer draft line that wraps.\n".repeat(6));
   await expect(dialog).toBeVisible();
   await attach(page, "second.png");
   await expect(dialog).toBeVisible();
 
-  // Another thumbnail switches the preview to that image.
   await page.getByRole("button", { name: "Preview second.png" }).click();
   await expect(page.getByRole("dialog", { name: "Preview: second.png" })).toBeVisible();
   await page.getByRole("button", { name: "Preview draft.png" }).click();
@@ -185,7 +181,6 @@ test("opens a draft image above the live composer, keeps typing, and closes with
   expect(grown.top).toBeLessThan(composerBox.top);
   expect(refit.bottom).toBeLessThanOrEqual(grown.top);
 
-  // A composer menu keeps Escape first, then Escape closes the preview without stopping a run.
   await page.locator("#session-model").click();
   await expect(page.getByRole("menu").first()).toBeVisible();
   await page.keyboard.press("Escape");
@@ -197,14 +192,12 @@ test("opens a draft image above the live composer, keeps typing, and closes with
   await expect(page.locator("#prompt")).toHaveValue(/A much longer draft line/);
   expect(await page.locator(".sidebar").evaluate((element) => element.inert)).toBe(false);
 
-  // The backdrop closes it too, and focus returns to the thumbnail that opened it.
   await page.getByRole("button", { name: "Preview draft.png" }).click();
   await expect(dialog).toBeVisible();
   await page.locator(".image-preview-backdrop").nth(3).click();
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Preview draft.png" })).toBeFocused();
 
-  // Sending closes the preview.
   await page.getByRole("button", { name: "Preview draft.png" }).click();
   await expect(dialog).toBeVisible();
   await page.getByRole("button", { name: "Send message" }).click();
@@ -222,7 +215,7 @@ test("opens sent images from the served screenshot route, including after a relo
     "src",
     `/api/screenshots/png/${hash}`,
   );
-  // Non-image attachments keep their chips and have no preview button.
+
   await expect(page.getByText("design.pdf")).toBeVisible();
   await expect(page.getByRole("button", { name: /Preview design/ })).toHaveCount(0);
 
@@ -235,12 +228,10 @@ test("opens sent images from the served screenshot route, including after a relo
     "mock.png",
   );
 
-  // Escape from the preview returns focus to the sent image.
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(sent).toBeFocused();
 
-  // A reload loads the same image from the transcript snapshot, not a local data URL.
   await page.reload({ waitUntil: "networkidle" });
   await expect(sent).toBeVisible();
   await sent.click();

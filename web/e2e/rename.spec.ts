@@ -1,8 +1,6 @@
 import * as Schema from "effect/Schema";
 import { expect, test, type Page } from "./browser";
 
-/** Renaming a session from its sidebar row or the session header (PUT /api/sessions/:id/title). */
-
 const Rename = Schema.Struct({ title: Schema.String });
 
 const now = Date.now();
@@ -10,10 +8,8 @@ const now = Date.now();
 let title = "Fix the flaky test";
 const renames: { id: string; title: string }[] = [];
 
-// A second session, in a workspace of its own, for the tests that switch sessions.
 let docs: { title: string } | undefined;
 
-// While set, a rename waits for it before the server answers, to see the optimistic title.
 let hold: Promise<void> | undefined;
 
 test.beforeEach(async ({ page }) => {
@@ -60,7 +56,6 @@ test.beforeEach(async ({ page }) => {
       renames.push({ id: renamed[1] ?? "", title: body.title });
       await hold;
 
-      // The server's rules (session-title.ts), as far as these tests reach them.
       const next = body.title.trim();
 
       if (!next)
@@ -134,7 +129,6 @@ test("renames a session from its sidebar row, showing the new title at once", as
   await expect(field).toBeFocused();
   await expect(field).toHaveValue("Fix the flaky test");
 
-  // The server answers only once released: the new title shows before it does.
   let release = () => {};
 
   hold = new Promise((resolve) => (release = resolve));
@@ -146,11 +140,10 @@ test("renames a session from its sidebar row, showing the new title at once", as
     page.getByRole("heading", { name: "Ship the onboarding flow", exact: true }),
   ).toBeVisible();
   await expect.poll(() => renames.length).toBe(1);
-  // Sent as typed: trimming and the title rules are the server's.
+
   expect(renames).toEqual([{ id: "fix", title: "  Ship the onboarding flow " }]);
   release();
 
-  // Focus goes back to the row, and the title stays after the list is read again.
   await expect(list.locator(".workspace-row")).toBeFocused();
   await page.reload();
   await expect(workspaces(page).locator(".workspace-title")).toHaveText("Ship the onboarding flow");
@@ -195,7 +188,6 @@ test("a refused title rolls back and shows the server's reason inline", async ({
   await field.fill("   ");
   await page.keyboard.press("Enter");
 
-  // Reopened on what was typed, with the reason, and the old title back in place.
   await expect(list.getByRole("alert")).toHaveText(
     "The title is empty; the current title is unchanged",
   );
@@ -206,7 +198,6 @@ test("a refused title rolls back and shows the server's reason inline", async ({
     page.getByRole("heading", { name: "Fix the flaky test", exact: true }),
   ).toBeVisible();
 
-  // Correcting it saves.
   await field.fill("Fix the flaky checkout test");
   await page.keyboard.press("Enter");
   await expect(list.locator(".workspace-title")).toHaveText("Fix the flaky checkout test");
@@ -228,7 +219,6 @@ test("renames the open session from its header", async ({ page }) => {
   expect(renames).toEqual([{ id: "fix", title: "Header rename" }]);
 });
 
-/** The session list as this browser cached it (localStorage), as text. */
 const cached = (page: Page) =>
   page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2") ?? "");
 
@@ -248,7 +238,6 @@ test("a title still saving is shown but never cached in the browser", async ({ p
   await list.getByRole("textbox").fill("Use sk-secret-draft here");
   await page.keyboard.press("Enter");
 
-  // On screen at once, but the cache keeps the confirmed title: the server may redact the draft.
   await expect(list.locator(".workspace-title")).toHaveText("Use sk-secret-draft here");
   await expect.poll(() => renames.length).toBe(1);
   expect(await cached(page)).not.toContain("sk-secret-draft");
@@ -279,7 +268,6 @@ test("two refused renames in flight fall back to the confirmed title", async ({ 
   await page.keyboard.press("Enter");
   await expect(list.locator(".workspace-title")).toHaveText("a".repeat(61));
 
-  // The row now reads the first draft; its Rename opens on it.
   const again = list.locator(".workspace-item").first();
 
   await again.hover();
@@ -290,7 +278,6 @@ test("two refused renames in flight fall back to the confirmed title", async ({ 
 
   release();
 
-  // The latest refusal reopens its editor; behind it, the title is the server's, not a draft.
   await expect(list.getByRole("alert")).toContainText("longer than 60 characters");
   await expect(list.getByRole("textbox")).toHaveValue("b".repeat(62));
   await expect(
@@ -319,7 +306,6 @@ test("a late refusal never reopens the header editor on another session", async 
   await page.keyboard.press("Enter");
   await expect.poll(() => renames.length).toBe(1);
 
-  // Open the other session and open and cancel its rename while the first one is pending.
   await list
     .locator(".workspace-item")
     .filter({ hasText: "Write the docs" })
@@ -332,7 +318,6 @@ test("a late refusal never reopens the header editor on another session", async 
 
   release();
 
-  // The refusal is for the first session's draft: nothing reopens here, and nothing is renamed.
   await expect(list.locator(".workspace-title").first()).toHaveText("Fix the flaky test");
   await expect(page.getByRole("textbox", { name: "Session title" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Write the docs", exact: true })).toBeVisible();

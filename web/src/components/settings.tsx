@@ -79,7 +79,6 @@ const sections = [
   { to: "/settings/automations", label: "Automations", Icon: BoltIcon },
 ] as const;
 
-/** Full-page settings with its own navigation; each section has its own URL. */
 export function SettingsLayout() {
   const navigate = useNavigate();
   const [auth, setAuth] = useState<AuthState | null>(null);
@@ -88,7 +87,6 @@ export function SettingsLayout() {
   useEffect(() => {
     authState().then(
       (state) => {
-        // Settings needs a signed-in user with the GitHub App set up; the workspace handles both.
         if (!state.user || !state.github.connected) void navigate({ to: "/", replace: true });
         else setAuth(state);
       },
@@ -404,7 +402,6 @@ function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOu
   );
 }
 
-/** The tracker's one switch: its routes exist only while it is on, and it starts off. */
 function IssueTrackerSetting() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [pending, setPending] = useState(false);
@@ -482,7 +479,6 @@ function IssueTrackerSetting() {
         cause instanceof Error ? cause.message : "Could not save the issue tracker setting.",
       );
 
-      // Leave the switch where the server says it is; a second read that fails keeps the last value.
       try {
         setEnabled(await readTrackerSetting());
       } catch {
@@ -587,7 +583,6 @@ function IssueTrackerSetting() {
   );
 }
 
-/** The chief of staff's name; it applies to that sidebar session only, not to Slack or GitHub. */
 function ChiefName() {
   const [saved, setSaved] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -610,7 +605,7 @@ function ChiefName() {
   }, []);
 
   const trimmed = name.trim();
-  // Counted in characters, as the server does: a native maxLength counts UTF-16 units.
+
   const length = [...trimmed].length;
 
   function save(event: FormEvent) {
@@ -719,7 +714,6 @@ export function ModelsSettings() {
   );
 }
 
-/** Saved on the server, so it applies to sessions from the web app, the API and Slack. */
 function DefaultModelSetting() {
   const [setting, setSetting] = useState<DefaultModel | null>(null);
   const { pending, run, alert } = useAction();
@@ -738,7 +732,6 @@ function DefaultModelSetting() {
     };
   }, []);
 
-  // The saved default can't run (its subscription isn't connected): sessions use the fallback or are refused.
   const unavailable = setting?.usable === false;
 
   const save = (change: DefaultModelChange, failure: string) =>
@@ -929,7 +922,6 @@ export function RepositoriesSettings() {
   );
 }
 
-/** Logins from a comma- or space-separated list, without a leading @. */
 function logins(value: string) {
   return value
     .split(/[\s,]+/)
@@ -996,7 +988,6 @@ export function GitHubSettings() {
 
       const next = logins(senders);
 
-      // Saved whenever it changed, including to empty, which stops every /dolly command.
       if (next.join(",") !== github.senders.join(",")) {
         await request("/integrations/github/webhook", { senders: next }, undefined, "PUT");
         update({ ...github, senders: next });
@@ -1113,10 +1104,6 @@ const loadSlack = async () =>
     await request("/integrations/slack"),
   );
 
-/**
- * Slack setup in the order Slack hands things out: create the app from Dolly's manifest,
- * install it, then copy the two credentials Slack generates into Dolly.
- */
 export function SlackSettings() {
   const { github, update } = useSettings();
   const [status, setStatus] = useState<SlackStatus | null>(null);
@@ -1165,7 +1152,6 @@ export function SlackSettings() {
     void run(async () => {
       const body: ApiBody = { enabled };
 
-      // Empty secret fields keep the saved values.
       if (botToken.trim()) body.botToken = botToken.trim();
 
       if (signingSecret.trim()) body.signingSecret = signingSecret.trim();
@@ -1365,7 +1351,6 @@ export function SlackSettings() {
   );
 }
 
-/** One row per person: everyone approved for /dolly commands, plus anyone given a Slack ID here. */
 function teammateRows(members: readonly SlackMember[], senders: readonly string[]) {
   const rows: { github: string | null; slackId: string | null }[] = members.map((member) => ({
     ...member,
@@ -1384,14 +1369,10 @@ type TeammateDraft = {
   github: string;
   slackId: string;
   original: SlackMember | null;
-  /** Fixed when the dialog opens, so typing a login does not rename it. */
+
   title: string;
 };
 
-/**
- * Who may message the chief of staff from Slack. Slack only proves a sender's member ID, so each person is a
- * GitHub login with the Slack member ID that stands for them.
- */
 function SlackTeammates({
   members,
   senders,

@@ -72,7 +72,7 @@ for (const width of [1280, 390]) {
       return route.fulfill({ json: { state: "connected" } });
     });
     await page.goto("/", { waitUntil: "networkidle" });
-    // With a model connected and no sessions, the composer opens first; the checklist is behind it.
+
     await page.getByRole("dialog", { name: "New session" }).press("Escape");
 
     const checklist = page.getByRole("region", { name: "Get dolly ready" });
@@ -82,7 +82,7 @@ for (const width of [1280, 390]) {
       "href",
       github.installUrl,
     );
-    // An older App is told exactly which settings to tick.
+
     await expect(checklist.getByRole("status")).toContainText("check_run, workflow_run");
     await expect(checklist.getByRole("link", { name: "App settings" })).toHaveAttribute(
       "href",
@@ -90,7 +90,6 @@ for (const width of [1280, 390]) {
     );
     await page.screenshot({ path: test.info().outputPath(`install-${width}.png`) });
 
-    // Installing happens on github.com; coming back to the tab refreshes the checklist.
     state = { ...state, installations: [{ login: "octocat", allowed: false }] };
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(checklist.getByText("Installed on octocat.")).toBeVisible();

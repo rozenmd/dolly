@@ -39,7 +39,6 @@ export const GITHUB_APP_CODE_PERMISSIONS = {
   statuses: "read",
 };
 
-/** Webhook events Dolly subscribes new Apps to: comments start agents, CI events wake waits early. */
 export const GITHUB_APP_EVENTS = [
   "issue_comment",
   "check_run",
@@ -60,7 +59,6 @@ function level(value: string | undefined): AccessLevel {
 
 const LEVELS: ReadonlyArray<AccessLevel> = ["none", "read", "write", "admin"];
 
-/** What a GitHub App, or one installation of it, grants below what Dolly's manifest asks for. */
 export function appGaps(granted: {
   permissions: Readonly<Record<string, string | undefined>>;
   events: ReadonlyArray<string>;

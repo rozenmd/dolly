@@ -8,7 +8,6 @@ import { useEffect, useRef, useState } from "react";
 import { closeImagePreview, useImagePreview, type PreviewImage } from "../lib/image-preview";
 import { usePhone } from "./threads";
 
-/** Draw any supported image as PNG, which is the only type every clipboard accepts. */
 async function asPng(blob: Blob) {
   if (blob.type === "image/png") return blob;
 
@@ -33,10 +32,6 @@ type Box = { top: number; bottom: number; left: number; right: number };
 
 type Viewport = { top: number; height: number; width: number };
 
-/**
- * The image preview: a full-window layer that leaves the current composer above it, bright and
- * usable. Not a modal dialog, so the owner can type and attach while the image is open.
- */
 export function ImagePreview({
   image,
   onClose,
@@ -45,9 +40,9 @@ export function ImagePreview({
 }: {
   image: PreviewImage | null;
   onClose: () => void;
-  /** Where focus goes when the opener is gone: the composer's text field. */
+
   fallback: () => HTMLElement | null;
-  /** Inside the new-session dialog, which is already the top layer. */
+
   withinDialog?: boolean;
 }) {
   const phone = usePhone();
@@ -69,8 +64,6 @@ export function ImagePreview({
     setCanCopy(Boolean(navigator.clipboard?.write) && "ClipboardItem" in globalThis);
   }, []);
 
-  // Chrome refuses a page-initiated top-level navigation to a data: URL. Draft images are data
-  // URLs, so open them through a blob URL; sent images already have an authenticated route.
   useEffect(() => {
     if (!image) {
       setTabHref(null);
@@ -118,7 +111,6 @@ export function ImagePreview({
     };
   }, [image?.src]);
 
-  // A new image starts loading; switching images refocuses Close.
   useEffect(() => {
     if (!image) return;
 
@@ -128,9 +120,6 @@ export function ImagePreview({
     closeButton.current?.focus();
   }, [image?.src, image?.name]);
 
-  // Everything except the composer and this layer is inert while the preview is open. Inside a
-  // new-session dialog the native modal already makes the page inert; its only other content is
-  // the hidden title, which must stay readable as the dialog's accessible name.
   useEffect(() => {
     if (!image || withinDialog) return;
 
@@ -154,7 +143,6 @@ export function ImagePreview({
     };
   }, [image, withinDialog]);
 
-  // The composer grows with the draft and shrinks under the phone keyboard, so measure it.
   useEffect(() => {
     if (!image) return;
 
@@ -192,7 +180,6 @@ export function ImagePreview({
     };
   }, [image]);
 
-  // Escape closes the preview first. Open composer menus and other dialogs keep their own Escape.
   useEffect(() => {
     if (!image) return;
 
@@ -225,7 +212,6 @@ export function ImagePreview({
   function close(returnFocus: boolean) {
     const opener = image?.opener;
 
-    // Focus cannot enter an inert subtree, so lift it before returning focus.
     for (const target of inerted.current) target.inert = false;
     inerted.current = [];
 
@@ -233,7 +219,6 @@ export function ImagePreview({
 
     if (!returnFocus) return;
 
-    // React removes the layer in this same event; focus once that has settled.
     requestAnimationFrame(() => {
       if (opener?.isConnected) opener.focus();
       else fallback()?.focus();
@@ -244,8 +229,6 @@ export function ImagePreview({
     if (!image) return;
 
     try {
-      // Safari requires write() to start during the click gesture, so hand ClipboardItem a
-      // promise for the bytes instead of awaiting them first.
       const png = fetch(image.src)
         .then((response) => {
           if (!response.ok) throw new Error("Could not read the image.");
@@ -398,10 +381,6 @@ export function ImagePreview({
   );
 }
 
-/**
- * The session view's preview, mounted outside the inert app shell. Its images come from a draft
- * thumbnail or an image in the conversation, and both share this one dialog.
- */
 export function SessionImagePreview() {
   const image = useImagePreview();
 

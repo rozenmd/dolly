@@ -4,7 +4,6 @@ import { SOCKET_SIGNED_OUT } from "../../../src/auth-contract";
 import { reportSignedOut } from "./auth-state";
 import { SavedSession, Snapshot } from "./api";
 
-/** Each connection starts with a fresh snapshot; timers only retry dropped sockets. */
 export function watchSession(
   id: string,
   onSnapshot: (snapshot: typeof Snapshot.Type) => void,
@@ -73,7 +72,7 @@ const SessionsMessageSchema = Schema.Struct({
   version: Schema.Number,
   previous: Schema.optional(Schema.Number),
   rows: Schema.optional(Schema.Array(SavedSession)),
-  // Mixed frames use a different key so old clients cannot apply only half their changes.
+
   activities: Schema.optional(Activities),
   sessions: Schema.optional(Activities),
 });
@@ -86,7 +85,6 @@ export function revokedFrame(text: string) {
   return Option.isSome(Schema.decodeUnknownOption(Schema.fromJsonString(AuthFrame))(text));
 }
 
-/** What a tab should do with one feed message, given the list version it holds. */
 export type SessionsAction = "ignore" | "apply-activity" | "apply-rows" | "refresh";
 
 export function sessionsAction(
@@ -106,12 +104,6 @@ export function sessionsAction(
   return "refresh";
 }
 
-/**
- * The sidebar's change feed: `onChange` runs when the session list changed on the server, and on
- * each reconnect, since changes made while disconnected were not announced. The first connection
- * needs no catch-up: the list's own startup fetch covers it. Contiguous `sessions` activity
- * changes and `rows` replacements preserve membership; a version alone invalidates the list.
- */
 export function watchSessions(onChange: (message?: SessionsMessage) => void) {
   let stopped = false;
   let socket: WebSocket;

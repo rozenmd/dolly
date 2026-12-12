@@ -10,30 +10,19 @@ import { exceptionDetails } from "./diagnostics";
 import { liveStepKey, sessionActivity } from "./session-activity";
 import { SignInGuard, signInFields, socketTags } from "./socket-sign-in";
 
-/** Hibernation tag for sidebar sockets, apart from the per-session transcript streams. */
 const TAG = "sessions";
 
-/** A single activity line the feed can update without rebuilding the list. */
 export type ActivityChange = { id: string; activity?: string | undefined };
 
-/** What the owner object announces: a version, and optionally the full rows or activity lines that moved. */
 export type SessionsAnnouncement = {
   version: number;
   previous: number;
-  /**
-   * For full rows, the corresponding canonical conversation IDs (rows themselves carry public IDs).
-   * A session that runs in its own object has no conversation ID here: its row and activity line are
-   * keyed by its public id (`SessionFacts`, session-facts.ts), and owner publishes them through
-   * `sessionsVersionBump` with the projection they push — never through `changed()`, which would mark
-   * a public id dirty for a rebuild this object cannot do, and never by watching it: its own object
-   * owns its live doc, so the feed only ever relays what it pushed.
-   */
+
   ids?: readonly string[] | undefined;
   rows?: readonly SavedSession[] | undefined;
   activity?: readonly ActivityChange[] | undefined;
 };
 
-/** A coalesced batch waiting for the trailing edge. */
 type Pending = {
   version: number;
   previous: number;
@@ -42,10 +31,8 @@ type Pending = {
   structural: boolean;
 };
 
-/** Statuses that show a session as running in the list (session-list.ts). */
 const LIVE = new Set(["running", "waiting", "sleeping"]);
 
-/** Canonical IDs with foreground work that contributes to the list's running flag. */
 function liveConversations(graph: TaskGraph) {
   const live = new Map<string, ConversationId>();
 
@@ -56,32 +43,18 @@ function liveConversations(graph: TaskGraph) {
   return live;
 }
 
-/** At most one activity check in this window, for all sessions together. */
 export const ACTIVITY_THROTTLE_MS = 2_000;
 
-/** Announcements are coalesced to at most one per second. */
 const ANNOUNCE_WINDOW_MS = 1_000;
 
-/** A busy session's live doc watch and the activity last seen for it. */
 type Watched = {
   id: ConversationId;
   stop: () => void;
   key?: string;
-  /** Absent until a redacted read succeeds; an own undefined means a known empty line. */
+
   text?: string | undefined;
 };
 
-/**
- * Tells open sidebars that the session list changed. Every write that can change a list row goes
- * through Agent.sessionsChanged, which bumps the version and calls announce(). This class owns the
- * socket side: it coalesces announcements (leading edge plus a guaranteed trailing edge) and sends
- * complete rows or activity-only changes as a delta; unknown changes tell the sidebar to refetch.
- *
- * Sockets hibernate, so an idle tab does not keep the Durable Object awake. Running dots follow the
- * task graph, watched only while a sidebar listens. Each busy session's live doc is watched too:
- * when its step may have moved (session-activity.ts liveStepKey), its activity is checked and, if
- * the text changed, sent in the next activity delta.
- */
 export class SessionsFeed {
   private graph?: AbortController | undefined;
   private checking = false;
@@ -97,16 +70,16 @@ export class SessionsFeed {
     private readonly ctx: DurableObjectState,
     private readonly signIns: SignInGuard,
     private readonly harness: () => Harness,
-    /** Agent.sessionsChanged: the one place that increments the version. */
+
     private readonly changed: (
       ids?: readonly string[],
       activity?: readonly ActivityChange[],
     ) => void,
-    /** The same secrets buildSessions redacts titles, statuses and activity against. */
+
     private readonly secrets: () => Promise<readonly string[]>,
-    /** The public sidebar IDs listSessions uses, keyed by canonical conversation ID. */
+
     private readonly publicIds: (ids: readonly string[]) => Promise<ReadonlyMap<string, string>>,
-    /** Foreground live-set transitions, keyed by canonical conversation ID. */
+
     private readonly runningChanged: (ids: readonly string[]) => void,
   ) {}
 
@@ -119,10 +92,6 @@ export class SessionsFeed {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /**
-   * Send a version to every sidebar. Leading edge is immediate; changes while the one-second window
-   * is open are folded into one trailing message, so the latest version always gets out.
-   */
   announce(change: SessionsAnnouncement) {
     if (!this.listening()) {
       this.clearTrailing();
@@ -130,8 +99,6 @@ export class SessionsFeed {
       return;
     }
 
-    // Activity checks compare against what a tab actually received, not just the last activity
-    // check. A row can publish an intermediate step (or clear) inside the throttled window.
     for (const [i, row] of change.rows?.entries() ?? []) {
       const key = change.ids?.[i] ?? row.id;
       const entry = this.watched.get(key);
@@ -139,7 +106,6 @@ export class SessionsFeed {
       if (!entry) continue;
       entry.text = row.activity;
 
-      // An older read, including an in-flight alias lookup, cannot overwrite this observation.
       if (this.checking) this.activityMoved(key);
     }
 
@@ -191,7 +157,6 @@ export class SessionsFeed {
     }
   }
 
-  /** Watch the task graph while a sidebar listens, including after the object wakes from hibernation. */
   resume() {
     if (this.graph || !this.listening()) return;
 
@@ -206,7 +171,6 @@ export class SessionsFeed {
       });
   }
 
-  /** A sidebar socket closed; stop the graph watch with the last one. */
   closed(socket: WebSocket) {
     if (this.ctx.getWebSockets(TAG).some((open) => open !== socket)) return;
 
@@ -239,7 +203,7 @@ export class SessionsFeed {
       version: batch.version,
       ...(!batch.structural && { previous: batch.previous }),
       ...(batch.rows.size > 0 && { rows: [...batch.rows.values()] }),
-      // Old clients understand only `sessions`. They must refetch, not apply a partial batch.
+
       ...(activity.length > 0 &&
         (batch.rows.size ? { activities: activity } : { sessions: activity })),
     });
@@ -282,7 +246,6 @@ export class SessionsFeed {
     await watch.closed;
   }
 
-  /** Watch the live docs of sessions that became busy, and stop those that settled. */
   private watchBusy(busy: Map<string, ConversationId>) {
     for (const key of this.watched.keys()) if (!busy.has(key)) this.unwatch(key);
 
@@ -312,8 +275,6 @@ export class SessionsFeed {
     entry.stop = () => void watch.stop();
     entry.key = liveStepKey(watch.value);
 
-    // Learn the baseline without a broadcast. A slow initial read must not overwrite a
-    // later step, including when a conversation settles and starts another watch.
     let moved = false;
     const current = () => !moved && this.watched.get(key) === entry;
     void this.secrets()
@@ -341,7 +302,6 @@ export class SessionsFeed {
     this.dirty.delete(key);
   }
 
-  /** A session's step may have moved: check it with the others in the next feed-wide window. */
   private activityMoved(key: string) {
     this.dirty.add(key);
     this.scheduleActivity();
@@ -373,9 +333,6 @@ export class SessionsFeed {
 
     this.dirty.clear();
 
-    // This text now goes over the socket and into the browser's list cache, so it needs the same
-    // credential redaction as GET /api/sessions. If the secrets cannot be loaded, announce a
-    // version-only change rather than an unredacted line.
     const secrets = await this.secrets().catch(() => undefined);
 
     const current = (entry: Watched) => {
@@ -397,11 +354,8 @@ export class SessionsFeed {
         try {
           const text = await sessionActivity(this.harness(), entry.id, secrets);
 
-          // A successful read of undefined clears the cached line. A failed read never does.
           if (!("text" in entry) || entry.text !== text) return { entry, text };
-        } catch {
-          // Leave the previous line alone until another step moves.
-        }
+        } catch {}
 
         return undefined;
       }),

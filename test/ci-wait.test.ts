@@ -15,11 +15,6 @@ import type { SavedSession } from "../src/session-contracts";
 import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 
-/**
- * Durable CI waits through the real Worker HTTP API, Agent Durable Object, Pi storage and alarms.
- * The model provider and api.github.com are faked at fetch; the clock is advanced with Date.now.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 const repository = "example/project";
@@ -120,7 +115,6 @@ const Message = Schema.Struct({
   content: Schema.Unknown,
 });
 
-/** The model's request: the latest user message and tool output. */
 async function modelRequest(init: RequestInit | undefined) {
   const request = Schema.decodeUnknownSync(
     Schema.fromJsonString(Schema.Struct({ input: Schema.Array(Schema.Unknown) })),
@@ -155,33 +149,32 @@ type Run = {
   }[];
 };
 
-/** What the fake GitHub API currently reports. */
 type FakeGitHub = {
   pull: {
     state: string;
     merged: boolean;
     sha: string;
-    /** REST's mergeable and mergeable_state; unset reads as clean. */
+
     mergeable?: boolean | null;
     mergeableState?: string;
-    /** Whether it is a draft, and who opened it: a Dolly session's PR, unless a test changes it. */
+
     draft?: boolean;
     user?: string;
   };
   checks: Check[];
   run?: Run;
-  /** Every API read, then the full PR reads and the cheap GraphQL count reads on their own. */
+
   reads: number;
   pulls: number;
   graphql: number;
-  /** Pull requests opened through the API. */
+
   opened: number;
-  /** Submitted reviews and review threads the GraphQL review read returns. */
+
   reviews: FakeReview[];
   threads: FakeThread[];
-  /** Review reads, counted apart from `reads` so the check-read counts above stay exact. */
+
   reviewReads: number;
-  /** The sidebar's summary read fails like a GitHub outage while set. */
+
   summaryDown?: boolean;
   pullUnavailable?: boolean;
 };
@@ -220,7 +213,6 @@ const github: FakeGitHub = {
 
 const actor = (login: string, bot = false) => ({ login, __typename: bot ? "Bot" : "User" });
 
-/** The GraphQL answer to github.ts pullReview's query, from the fake reviews and threads. */
 const reviewGraph = () => ({
   data: {
     repository: {
@@ -263,21 +255,18 @@ const reviewGraph = () => ({
   },
 });
 
-/** GraphQL's MergeableState for the fake PR. */
 function graphMergeable() {
   if (github.pull.mergeable === false) return "CONFLICTING";
 
   return github.pull.mergeable === null ? "UNKNOWN" : "MERGEABLE";
 }
 
-/** The GraphQL rollup state GitHub would count a fake check under. */
 function rollupState(check: Check) {
   if (check.status !== "completed") return "IN_PROGRESS";
 
   return (check.conclusion ?? "").toUpperCase();
 }
 
-/** The fake model's reply to a request; `undefined` falls through to the default. */
 let model: (request: Awaited<ReturnType<typeof modelRequest>>) => Response;
 let modelCalls = 0;
 
@@ -319,7 +308,6 @@ function fakeGitHub(url: URL, init?: RequestInit) {
     return Response.json(reviewGraph());
   }
 
-  // The App's own settings, read when a pull_request automation is turned on.
   if (path === "/app") return Response.json({ events: ["pull_request"] });
 
   if (path.endsWith("/installation")) return Response.json({ id: 7 });
@@ -332,7 +320,6 @@ function fakeGitHub(url: URL, init?: RequestInit) {
 
   github.reads += 1;
 
-  // The sidebar's pull request summary (GitHub.pullRequestSummary): counted as the REST read it replaced.
   if (path === "/graphql" && String(init?.body).includes("isDraft")) {
     github.pulls += 1;
 
@@ -529,7 +516,6 @@ const userEntries = async (id: string) =>
 const WEBHOOK_SECRET = "test-webhook-secret-at-least-32-characters";
 const entry = new GitHubIngress(createExecutionContext(), env);
 
-/** The event-specific part of a fake CI webhook payload; installation and repository are added. */
 type WebhookPayload = {
   action?: string;
   number?: number;
@@ -547,7 +533,6 @@ type WebhookPayload = {
   };
 };
 
-/** Deliver a signed GitHub webhook through the ingress Worker, as GitHub would. */
 async function webhook(event: string, payload: WebhookPayload) {
   const body = JSON.stringify({
     installation: { id: 7 },
@@ -596,12 +581,11 @@ const wait = async (id: string) =>
 const realNow = Date.now.bind(Date);
 const started = { at: 0 };
 
-/** Set the clock `ms` after the test started, evict the Agent and fire its alarm. */
 async function at(ms: number) {
   await abortAllDurableObjects();
   vi.spyOn(Date, "now").mockImplementation(() => started.at + ms);
   await runDurableObjectAlarm(env.AGENT.getByName("owner"));
-  // The poll's GitHub read and commit finish after the alarm handler returns.
+
   await new Promise((resolve) => setTimeout(resolve, 150));
 }
 
@@ -630,7 +614,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the advanced test clock, so no OAuth refresh is attempted.
+
       expires: Date.now() + 30 * 86_400_000,
     });
     await state.storage.put("github:connected", {
@@ -669,7 +653,6 @@ const done = (name: string, conclusion: string): Check => ({
   conclusion,
 });
 
-/** A model that registers `wait` on the first prompt and reports whatever wakes it. */
 function waiter(wait: WaitArguments) {
   const wakes: string[] = [];
   const outputs: string[] = [];
@@ -704,16 +687,12 @@ it("wakes the session on the first failed check, without the model running betwe
   expect(outputs[0]).toContain("End your turn now");
   const afterTurn = modelCalls;
 
-  // The turn has ended and the next alarm is the first poll, ~15s out: nothing keeps the
-  // Durable Object busy in between.
   expect(await alarm()).toBeLessThanOrEqual(realNow() + 16_000);
 
-  // Checks still running: several polls read GitHub, nothing is delivered, no model runs.
   const reads = github.reads;
   await at(20_000);
   expect(github.pulls).toBe(2);
 
-  // While checks plainly run, the next poll is one 1-point GraphQL count read, not the full read.
   await at(55_000);
   expect(github.graphql).toBe(1);
   expect(github.pulls).toBe(2);
@@ -721,9 +700,6 @@ it("wakes the session on the first failed check, without the model running betwe
   expect(await userEntries(id)).toBe(1);
   expect(modelCalls).toBe(afterTurn);
 
-  // A failed check is final for its commit: it wakes the agent while "test" still runs, once the
-  // result has held for the settle window.
-  // The count read sees the failure and falls through to the full read, which names it.
   github.checks = [done("lint", "failure"), pending("test")];
   await at(90_000);
   expect(github.graphql).toBe(2);
@@ -738,7 +714,6 @@ it("wakes the session on the first failed check, without the model running betwe
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
   expect(await userEntries(id)).toBe(2);
 
-  // Delivered exactly once: later alarms deliver nothing more.
   await at(400_000);
   expect(wakes).toHaveLength(1);
 });
@@ -756,7 +731,6 @@ it("doesn't wake a re-armed wait for results it already reported, but does once 
   expect(wakes[0]).toContain("passed · PR #8: checks passed");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
-  // Re-arm on the same PR with nothing changed: no second wake.
   await prompt(id, "Wait again");
   await expect
     .poll(async () => (await transcript(id)).split("Registered: ").length, { timeout: 10_000 })
@@ -765,11 +739,8 @@ it("doesn't wake a re-armed wait for results it already reported, but does once 
   for (const ms of [120_000, 160_000, 300_000, 450_000]) await at(ms);
   expect(wakes).toHaveLength(1);
 
-  // Unchanged results are re-read every 2 minutes, and the alarm sits there: the Durable Object
-  // isn't kept on the 60s heartbeat of an active turn while it waits.
   expect(await alarm()).toBeGreaterThan(started.at + 450_000 + 60_000);
 
-  // A new push changes the head: it wakes again once its checks settle.
   github.pull.sha = "c".repeat(40);
 
   for (const ms of [600_000, 640_000, 680_000]) await at(ms);
@@ -819,8 +790,6 @@ it(
     expect(github.reviewReads).toBeGreaterThan(0);
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
-    // A review of an older head whose thread is outdated, and an outsider's thread on this head:
-    // neither wakes the re-armed wait.
     github.reviews = [automaticReview(40, older, "Old findings.")];
     github.threads = [
       thread(401, { outdated: true }),
@@ -838,7 +807,6 @@ it(
     for (const ms of [120_000, 160_000, 300_000, 450_000]) await at(ms);
     expect(wakes).toHaveLength(1);
 
-    // The automatic review of this head lands with a finding: it wakes at once, naming the thread.
     github.reviews.push(automaticReview(41, head, "Safe once the P1 finding below is fixed."));
     github.threads.push(thread(501));
 
@@ -856,7 +824,6 @@ it(
     expect(wakes[1]).toContain(`Review round 1 of at most 5`);
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 2");
 
-    // Re-armed with the same review and thread still open (say, answered with reasoning): no wake.
     await prompt(id, "Wait once more");
     await expect
       .poll(async () => (await transcript(id)).split("Registered: ").length, { timeout: 10_000 })
@@ -865,7 +832,6 @@ it(
     for (const ms of [900_000, 1_050_000, 1_200_000, 1_350_000]) await at(ms);
     expect(wakes).toHaveLength(2);
 
-    // A new thread is new feedback: one more wake, counted as the next round.
     github.threads.push(thread(502));
 
     for (const ms of [1_500_000, 1_650_000]) await at(ms);
@@ -880,7 +846,7 @@ it(
   { timeout: 20_000 },
   async () => {
     github.checks = [pending("test")];
-    // GitHub hasn't computed mergeability yet.
+
     github.pull.mergeable = null;
     github.pull.mergeableState = "unknown";
     const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
@@ -892,7 +858,6 @@ it(
     for (const ms of [20_000, 55_000, 90_000]) await at(ms);
     expect(wakes).toHaveLength(0);
 
-    // The base moved ahead without a conflict: still nothing to act on.
     github.pull.mergeable = true;
     github.pull.mergeableState = "behind";
 
@@ -900,8 +865,6 @@ it(
     expect(wakes).toHaveLength(0);
     const fullReads = github.pulls;
 
-    // Now it conflicts: the cheap count read sees it and falls through to the full read, which wakes
-    // the session at once, while the check still runs.
     github.pull.mergeable = false;
     github.pull.mergeableState = "dirty";
     await at(200_000);
@@ -913,7 +876,6 @@ it(
     expect(wakes[0]).toContain("hand it to the owner");
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
-    // Re-armed on the same conflicted head: no second wake, not even when its checks settle.
     await prompt(id, "Wait again");
     await expect
       .poll(async () => (await transcript(id)).split("Registered: ").length, { timeout: 10_000 })
@@ -924,7 +886,6 @@ it(
     expect(wakes).toHaveLength(1);
     expect((await wait(id))?.last_seen).toContain("PR #8 conflicts with main on aaaaaaa");
 
-    // A new push that still conflicts wakes again.
     github.pull.sha = "c".repeat(40);
     github.checks = [];
 
@@ -933,7 +894,6 @@ it(
     expect(wakes[1]).toContain("PR #8 conflicts with main on ccccccc");
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 2");
 
-    // The conflict is resolved: the next head's checks run and settle as usual.
     await prompt(id, "Resolved, wait again");
     await expect
       .poll(async () => (await transcript(id)).split("Registered: ").length, { timeout: 10_000 })
@@ -956,7 +916,7 @@ it(
 
 it("passing checks wait for mergeability; a conflict found with review feedback doesn't settle them", async () => {
   github.checks = [done("lint", "success"), done("test", "success")];
-  // main just moved: GitHub is recomputing whether the head merges.
+
   github.pull.mergeable = null;
   github.pull.mergeableState = "unknown";
   const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
@@ -965,12 +925,10 @@ it("passing checks wait for mergeability; a conflict found with review feedback 
   await prompt(id, "Wait for CI");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
 
-  // The checks settle, but the wake waits for mergeability rather than reporting them as passed.
   for (const ms of [20_000, 55_000, 90_000, 130_000]) await at(ms);
   expect(wakes).toHaveLength(0);
   expect((await wait(id))?.last_seen).toContain("waiting for GitHub to compute mergeability");
 
-  // GitHub finds a conflict just as a review thread lands on the same head: one wake for both.
   github.pull.mergeable = false;
   github.pull.mergeableState = "dirty";
   github.threads = [thread(601)];
@@ -980,8 +938,6 @@ it("passing checks wait for mergeability; a conflict found with review feedback 
   expect(wakes[0]).toContain("comment 601");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
-  // main changes again and the conflict clears on the same head and checks: the green checks were
-  // never recorded as reported, so the re-armed wait still reports them.
   await prompt(id, "Wait again");
   await expect
     .poll(async () => (await transcript(id)).split("Registered: ").length, { timeout: 10_000 })
@@ -1112,7 +1068,6 @@ it("reports missing checks once per head without waiting for the automatic revie
   await expect.poll(() => wakes.length).toBe(4);
   expect(wakes[3]).toContain("no checks have appeared on bbbbbbb after 2 minutes");
 
-  // Even if the branch returns to an earlier head, its missing-check notice isn't new.
   github.pull.sha = head;
   await arm(4);
 
@@ -1139,12 +1094,10 @@ it("passing checks wait for the automatic review of their head, up to a timeout"
   await prompt(id, "Wait for CI");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
 
-  // Checks settle, but the review hasn't posted: no wake, and the wait says what it waits on.
   for (const ms of [20_000, 55_000, 90_000, 125_000, 160_000]) await at(ms);
   expect(wakes).toHaveLength(0);
   expect((await wait(id))?.last_seen).toContain("waiting for the automatic review");
 
-  // The review of the head posts with nothing to fix: that settles it.
   github.reviews = [automaticReview(60, head, "Safe to merge.")];
   await at(195_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
@@ -1157,7 +1110,6 @@ it("passing checks wait for the automatic review of their head, up to a timeout"
   expect(wakes[0]).toContain("No review threads are unresolved.");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
-  // A push the review never covers: after REVIEW_WAIT_MS the checks wake the session anyway.
   github.pull.sha = "c".repeat(40);
   await prompt(id, "Wait again");
   await expect
@@ -1185,7 +1137,7 @@ it("waits for the automatic review on a draft a session opened, like any other p
   });
 
   expect(created.status).toBe(201);
-  // The session's pull request opens as a draft; its checks run anyway, and its review does too.
+
   github.pull.draft = true;
   github.checks = [done("lint", "success"), done("test", "success")];
   const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
@@ -1194,12 +1146,10 @@ it("waits for the automatic review on a draft a session opened, like any other p
   await prompt(id, "Wait for CI");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
 
-  // Checks pass, but the review of this draft hasn't posted: the wait still holds.
   for (const ms of [20_000, 55_000, 90_000, 125_000, 160_000]) await at(ms);
   expect(wakes).toHaveLength(0);
   expect((await wait(id))?.last_seen).toContain("waiting for the automatic review");
 
-  // The review lands on the draft's head: that settles it.
   github.reviews = [automaticReview(61, head, "Draft: not ready to merge.")];
   await at(195_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
@@ -1218,7 +1168,7 @@ it("doesn't wait for a review that never comes on someone else's draft", async (
   });
 
   expect(created.status).toBe(201);
-  // A person's draft waits for ready_for_review, so nothing is coming: passing checks settle.
+
   github.pull.draft = true;
   github.pull.user = "trusted";
   github.checks = [done("lint", "success"), done("test", "success")];
@@ -1253,21 +1203,18 @@ it("another reviewer's feedback while the automatic review is awaited doesn't se
   await prompt(id, "Wait for CI");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Registered: ");
 
-  // The checks have settled and wait for the automatic review when another App approves.
   for (const ms of [20_000, 55_000, 90_000]) await at(ms);
   expect(wakes).toHaveLength(0);
   github.reviews = [
     { id: 70, login: "other-app", bot: true, state: "APPROVED", body: "", commit: head },
   ];
 
-  // The approval wakes the session, but not as passed: the checks aren't settled without the review.
   await at(125_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
   expect(wakes[0]).toContain("finished · PR #8: checks passed; new review feedback");
   expect(wakes[0]).toContain("Review 70 by @other-app[bot] on aaaaaaa (approved)");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
-  // Re-armed, the same checks still reach the review fallback instead of counting as reported.
   await prompt(id, "Wait again");
   await expect
     .poll(async () => (await transcript(id)).split("Registered: ").length, { timeout: 10_000 })
@@ -1276,7 +1223,6 @@ it("another reviewer's feedback while the automatic review is awaited doesn't se
   for (const ms of [160_000, 200_000, 400_000]) await at(ms);
   expect(wakes).toHaveLength(1);
 
-  // The gate opened at the 400s poll, so the fallback is due 15 minutes later.
   for (const ms of [1_350_000, 1_390_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
   expect(wakes[1]).toContain("passed · PR #8: checks passed; no automatic review yet");
@@ -1353,8 +1299,7 @@ it("opening a pull request subscribes the session to its checks, unasked", async
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
   expect(wakes[0]).toContain("failed · PR #8");
   expect(wakes[0]).toContain("This is the pull request you opened in this session.");
-  // The session marks the pull request ready before it calls it ready, and puts it back when it
-  // stops being ready: a draft never is ready.
+
   expect(wakes[0]).toContain("then mark it ready with github mark_pull_request_ready");
   expect(wakes[0]).toContain("a pull request in draft is not ready however green its checks are");
   expect(wakes[0]).toContain("put it back with github convert_pull_request_to_draft");
@@ -1460,8 +1405,7 @@ it("adopts a pre-existing owned draft after eviction and lets the opener use the
     if (opener === undefined) throw new Error("Missing session");
     await state.storage.put(`pr-owner:${repository}#8`, opener);
   });
-  // An idle object may have no alarm before the upgrade. Its first request after eviction
-  // discovers the ownership key and schedules the initial sweep.
+
   await abortAllDurableObjects();
   await transcript(id);
   expect(await alarm()).not.toBeNull();
@@ -1640,7 +1584,6 @@ it("a matching webhook pulls the next poll forward; others don't", async () => {
   expect(Date.parse(before?.next_poll ?? "")).toBe(started.at + 50_000);
   const pulls = github.pulls;
 
-  // Events for another PR and commit, a passing check run, or a pending status: no nudge.
   expect(
     await webhook("check_suite", {
       action: "completed",
@@ -1657,8 +1600,6 @@ it("a matching webhook pulls the next poll forward; others don't", async () => {
   expect(github.pulls).toBe(pulls);
   expect((await wait(id))?.id).toBe(before?.id);
 
-  // A failing check on the head the wait last saw: it reads GitHub now, at the same clock time,
-  // without waiting for the alarm. The settle window still applies before it wakes the agent.
   github.checks = [done("lint", "failure")];
   expect(
     await webhook("check_run", {
@@ -1685,7 +1626,6 @@ it("a matching webhook pulls the next poll forward; others don't", async () => {
   expect(wakes).toHaveLength(1);
 });
 
-/** The sidebar's change feed, as the web app opens it. */
 async function sidebarFeed() {
   const response = await SELF.fetch("https://worker/api/events", {
     headers: { ...headers, Upgrade: "websocket", Origin: "https://worker" },
@@ -1718,11 +1658,9 @@ it("the sidebar feed announces runs starting and ending, and archiving", async (
   await prompt(id, "Hello");
   await expect.poll(() => transcript(id)).toContain("Done");
   await expect.poll(async () => (await running())?.running).toBe(false);
-  // Restoring the session on prompt, the run starting and the run ending; coalescing may fold
-  // two of those into one trailing announcement.
+
   await expect.poll(() => feed.messages.length, { timeout: 4000 }).toBeGreaterThanOrEqual(2);
 
-  // Let the turn's trailing work (titling, checkpoints) finish announcing itself first.
   let before = -1;
 
   while (before !== feed.messages.length) {
@@ -1770,13 +1708,11 @@ it("a pull_request webhook updates the sidebar's PR state before the cache expir
     return sessions.find((session) => session.id === id)?.pullRequest;
   };
 
-  // The first list reads GitHub in the background; a later one shows what it found.
   await expect.poll(state, { timeout: 4000 }).toMatchObject({ number: 8, state: "open" });
 
   const feed = await sidebarFeed();
   await expect.poll(() => feed.messages.length).toBe(0);
 
-  // Merged on GitHub, well inside the 60 second cache: only the webhook can tell the sidebar.
   github.pull = { state: "closed", merged: true, sha: "a".repeat(40) };
   expect(
     await webhook("pull_request", {
@@ -1785,13 +1721,12 @@ it("a pull_request webhook updates the sidebar's PR state before the cache expir
       pull_request: { merged: true, head: { sha: "a".repeat(40) } },
     }),
   ).toBe(202);
-  // The feed announces it once the new state is stored, so the very next list shows it.
+
   await expect.poll(() => feed.messages.length, { timeout: 4000 }).toBeGreaterThan(0);
   expect(feed.messages.some((message) => JSON.parse(message).type === "sessions")).toBe(true);
   expect((await state())?.state).toBe("merged");
   feed.socket.close();
 
-  // A PR no session shows is not read at all.
   const after = github.reads;
   expect(
     await webhook("pull_request", {
@@ -1826,19 +1761,16 @@ it("marks a session whose own pull request is ready to merge, until the owner op
       await (await SELF.fetch("https://worker/api/sessions", { headers })).json<SavedSession[]>()
     ).find((session) => session.id === id);
 
-  // Checks still running: not ready, and the session still waits on CI anyway.
   await expect
     .poll(async () => (await listed())?.pullRequest?.state, { timeout: 4000 })
     .toBe("open");
   expect((await listed())?.attention).toBeUndefined();
 
-  // The checks pass: the wait settles and wakes the session, which then waits on the owner.
   github.checks = [done("test", "success")];
 
   for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Ready to merge");
 
-  // A completed check suite re-reads the PR now rather than when the cached summary expires.
   expect(
     await webhook("check_suite", {
       action: "completed",
@@ -1849,7 +1781,6 @@ it("marks a session whose own pull request is ready to merge, until the owner op
     .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
     .toBe("pr_ready");
 
-  // A trusted reviewer's open thread holds it back; an untrusted one or an outdated one doesn't.
   github.threads = [
     thread(701, { login: "stranger", bot: false }),
     thread(702, { outdated: true }),
@@ -1875,13 +1806,11 @@ it("marks a session whose own pull request is ready to merge, until the owner op
     .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
     .toBe("pr_ready");
 
-  // The owner prompting the session sees it (promptedAt), though the PR is unchanged.
   await prompt(id, "Thanks");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("You're welcome");
   await expect.poll(async () => (await listed())?.running, { timeout: 4000 }).toBe(false);
   expect((await listed())?.attention).toBeUndefined();
 
-  // A new head that goes ready later lights it again; the owner opening the session sees it.
   vi.spyOn(Date, "now").mockImplementation(() => started.at + 200_000);
   github.pull = { ...github.pull, sha: "b".repeat(40) };
   await webhook("pull_request", {
@@ -1893,7 +1822,6 @@ it("marks a session whose own pull request is ready to merge, until the owner op
     .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
     .toBe("pr_ready");
 
-  // A draft is not ready to merge, however green its checks are: pr_ready means what it says.
   github.pull = { ...github.pull, draft: true };
   await webhook("pull_request", {
     action: "ready_for_review",
@@ -1902,7 +1830,6 @@ it("marks a session whose own pull request is ready to merge, until the owner op
   });
   await expect.poll(async () => (await listed())?.attention, { timeout: 6000 }).toBeUndefined();
 
-  // Marked ready without a new head, it is.
   github.pull = { ...github.pull, draft: false };
   await webhook("pull_request", {
     action: "ready_for_review",
@@ -1913,7 +1840,6 @@ it("marks a session whose own pull request is ready to merge, until the owner op
     .poll(async () => (await listed())?.attention?.reason, { timeout: 6000 })
     .toBe("pr_ready");
 
-  // Another new head while GitHub is down: the old head's readiness never shows for it.
   github.pull = { ...github.pull, sha: "c".repeat(40) };
   github.summaryDown = true;
   await webhook("pull_request", {
@@ -1923,7 +1849,6 @@ it("marks a session whose own pull request is ready to merge, until the owner op
   });
   await expect.poll(async () => (await listed())?.attention, { timeout: 6000 }).toBeUndefined();
 
-  // GitHub is back and the new head is ready too.
   github.summaryDown = false;
   vi.spyOn(Date, "now").mockImplementation(() => started.at + 600_000);
   await webhook("pull_request", {
@@ -1962,7 +1887,6 @@ it("a pull request isn't ready until the automatic review of its head has posted
   github.checks = [done("test", "success")];
   model = ({ lastIsTool }) => (lastIsTool ? answer("Opened") : call("github", openPull));
 
-  // Enrolled, so the automatic review runs here (GitHub.verify reviews enrolled repositories only).
   await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
     state.storage.put("github:repositories", [
       { fullName: repository, defaultBranch: "main", private: true, description: null },
@@ -1972,7 +1896,7 @@ it("a pull request isn't ready until the automatic review of its head has posted
   const id = await root();
   await prompt(id, "Open a PR");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
-  // As after a wait that woke without the review (its 15 minute limit): nothing waits any more.
+
   await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
 
   const listed = async () =>
@@ -1986,7 +1910,6 @@ it("a pull request isn't ready until the automatic review of its head has posted
   expect((await listed())?.status?.waitingOn).toBe("owner");
   expect((await listed())?.attention).toBeUndefined();
 
-  // An automatic review of an older head doesn't count; one of this head does.
   github.reviews = [automaticReview(80, "d".repeat(40), "Safe.")];
   await webhook("check_suite", {
     action: "completed",
@@ -2020,7 +1943,6 @@ it("a pull request in a repository the automatic review skips doesn't wait for i
   github.checks = [done("test", "success")];
   model = ({ lastIsTool }) => (lastIsTool ? answer("Opened") : call("github", openPull));
 
-  // The repository isn't enrolled, so no automatic review will ever post on it.
   const id = await root();
   await prompt(id, "Open a PR");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
@@ -2048,7 +1970,7 @@ it("a pull request with no checks on its head is never ready", async () => {
   const id = await root();
   await prompt(id, "Open a PR");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
-  // Drop the CI wait, so only readiness decides.
+
   await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
 
   const listed = async () =>

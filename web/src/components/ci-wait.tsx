@@ -19,11 +19,6 @@ function countdown(at: number, now: number) {
   return seconds < 90 ? `next check in ${seconds}s` : `next check in ${Math.round(seconds / 60)}m`;
 }
 
-/**
- * Above the composer while the agent waits with wait_for, on CI or on another session's turn: what
- * it's watching, what the last check saw, and a way to stop waiting. The wait itself runs in the
- * Worker; nothing here polls GitHub.
- */
 export function CiWaitStrip({ session, activity }: { session: string; activity: number }) {
   const [wait, setWait] = useState<CiWait | null>(null);
   const [now, setNow] = useState(Date.now);

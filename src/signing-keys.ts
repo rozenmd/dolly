@@ -1,20 +1,8 @@
-/**
- * A key list with ids, and the isolate-side cache that reads one.
- *
- * The newest key signs; older keys keep verifying until everything they could have signed has
- * expired. Rotation happens on a schedule the caller sets, and every entry point takes `now` from
- * its caller, so the whole thing is deterministic under an injected clock. Nothing here knows what
- * the keys sign, so a second, unrelated key list (different material, different object) can use it
- * unchanged.
- */
-
-/** How one list behaves: where its state lives, how long a key signs and for how long old keys verify. */
 export type SigningKeyPolicy = {
-  /** Storage prefix. The signing key is `<prefix>current`, each key `<prefix>key:<kid>`. */
   readonly prefix: string;
-  /** How long one key signs before the next is minted. */
+
   readonly periodMs: number;
-  /** Extra time an old key keeps verifying after its period: the longest lifetime of one signature. */
+
   readonly retentionMs: number;
 };
 
@@ -26,11 +14,10 @@ export type SigningKey = {
   readonly verifyUntil: number;
 };
 
-/** The key signing now, plus every key that still verifies (the current one included). */
 export type SigningKeyRing = {
   readonly current: SigningKey;
   readonly keys: readonly SigningKey[];
-  /** A new key was minted for this ring, so whatever else expires on rotation may be swept. */
+
   readonly rotated: boolean;
 };
 
@@ -45,10 +32,6 @@ function base64url(bytes: Uint8Array) {
 
 const stored = (policy: SigningKeyPolicy, kid: string) => `${policy.prefix}key:${kid}`;
 
-/**
- * The ring at `now`: keep signing with the current key while its period lasts, otherwise mint one,
- * and drop every key whose retention is over. One storage read in the common case.
- */
 export async function signingKeyRing(
   storage: DurableObjectStorage,
   policy: SigningKeyPolicy,
@@ -100,17 +83,10 @@ type CachedList<T> = { readonly value: T; readonly loadedAt: number };
 export type KeyListCache<T, C> = {
   read(context: C, now: number, refresh?: boolean): Promise<CachedList<T> | undefined>;
   isUsable(list: CachedList<T>, now: number): boolean;
-  /** Start cold (tests do this; a Worker isolate's lifetime is the cache's lifetime). */
+
   reset(): void;
 };
 
-/**
- * One cached list per isolate, read at most once per floor window whatever the last attempt did.
- * A loader failure is not cached as an answer — the caller stays unauthenticated — but it still
- * counts as the window's attempt, so a failing object is asked once per window rather than once
- * per request, and a request inside the window is answered from whatever the cache holds.
- * Concurrent readers share one in-flight read.
- */
 export function keyListCache<T, C>(
   load: (context: C, now: number) => Promise<T | undefined>,
   maxAgeMs: number,

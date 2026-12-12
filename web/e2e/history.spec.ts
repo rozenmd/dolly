@@ -18,7 +18,6 @@ const PROMPT = "Implement the spec end to end";
 
 type Entry = { id: number; kind: string; model: object[] };
 
-/** A long running turn: its prompt, then `rounds` narrated tool calls with their results. */
 function transcript(rounds: number) {
   const start = Date.now() - 60 * 60_000;
 
@@ -68,10 +67,6 @@ function transcript(rounds: number) {
   return entries;
 }
 
-/**
- * Opens a session whose live window holds only its newest `window` entries, answering
- * history requests from the full transcript, and records each `through` asked for.
- */
 async function open(page: Page, { rounds, window }: { rounds: number; window: number }) {
   const entries = transcript(rounds);
   const shown = entries.slice(-window);
@@ -124,14 +119,12 @@ const scrollTop = (page: Page) =>
 test("scrolling back past a long turn's window loads it back to the prompt, keeping the reader's place", async ({
   page,
 }) => {
-  // 80 rounds of narration overflow the viewport, so nothing loads until the reader scrolls up.
   const asked = await open(page, { rounds: 80, window: 100 });
   await expect(page.getByText("Narration 79", { exact: true })).toBeVisible();
   await expect(page.getByText("Narration 30", { exact: true })).toBeVisible();
   expect(asked).toEqual([]);
   expect(await scrollTop(page)).toBeGreaterThan(0);
 
-  // Reading back: the oldest narration held stays where it was as each page goes in above it.
   const place = () =>
     page.evaluate(() => {
       const text = [...document.querySelectorAll("p")].find(
@@ -151,7 +144,6 @@ test("scrolling back past a long turn's window loads it back to the prompt, keep
   await expect.poll(async () => (await scrollTop(page)) > 0).toBe(true);
   expect(Math.abs((await place()) - before)).toBeLessThanOrEqual(2);
 
-  // Keep scrolling to the top until the prompt that started the turn is shown.
   await expect
     .poll(async () => {
       await page.evaluate(() => {
@@ -174,7 +166,6 @@ test("scrolling back past a long turn's window loads it back to the prompt, keep
 test("a window too short to scroll loads earlier messages until the prompt shows", async ({
   page,
 }) => {
-  // Two pages of 20 hold the 25 entries before this two-entry window.
   const asked = await open(page, { rounds: 12, window: 2 });
   await expect(page.getByText(PROMPT, { exact: true })).toBeVisible();
   expect(asked).toEqual([23, 3]);

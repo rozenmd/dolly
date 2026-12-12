@@ -1,7 +1,5 @@
 import { readFileSync } from "node:fs";
 
-// Feed this the downloaded ci-results.json artifacts. Never let timings choose coverage:
-// the sequencer uses them only to distribute every selected file exactly once.
 const timings = new Map();
 
 for (const path of process.argv.slice(2)) {
