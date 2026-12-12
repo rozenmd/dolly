@@ -13,6 +13,7 @@ import {
 } from "../src/auth-cookie";
 import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE, type AuthDeviceList } from "../src/auth-contract";
 import type { Env } from "../src/env";
+import { keyListCache } from "../src/signing-keys";
 import {
   SignInGuard,
   checkSocketHost,
@@ -964,6 +965,92 @@ describe("the signed-in browsers", () => {
     expect((await request(signedIn.Cookie)).status).toBe(404);
     expect(renew).toHaveBeenCalledTimes(2);
     expect(keyList).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards a failed-refresh key list on a partial clock rollback", async () => {
+    const start = Date.now();
+
+    const load = vi
+      .fn<() => Promise<string | undefined>>()
+      .mockResolvedValue(undefined)
+      .mockResolvedValueOnce("keys");
+
+    const cache = keyListCache(load, 60_000, 120_000);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+
+    const list = await cache.read(undefined, Date.now());
+
+    expect(list?.value).toBe("keys");
+
+    vi.setSystemTime(start + 119_999);
+    expect(await cache.read(undefined, Date.now())).toBe(list);
+    expect(load).toHaveBeenCalledTimes(2);
+
+    vi.setSystemTime(start + 89_999);
+    expect(await cache.read(undefined, Date.now())).toBeUndefined();
+
+    vi.setSystemTime(start + 119_999);
+    expect(await cache.read(undefined, Date.now())).toBeUndefined();
+    expect(cache.isUsable(list!, Date.now())).toBe(false);
+  });
+
+  it("discards an in-flight key-list refresh across a clock rollback", async () => {
+    const start = Date.now();
+    const reply = Promise.withResolvers<string>();
+    const load = vi.fn<() => Promise<string>>().mockResolvedValueOnce("old");
+    const cache = keyListCache(load, 60_000, 120_000);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+
+    const list = await cache.read(undefined, Date.now());
+
+    load.mockReturnValueOnce(reply.promise);
+    vi.setSystemTime(start + 60_000);
+
+    const refresh = cache.read(undefined, Date.now());
+
+    vi.setSystemTime(start + 30_000);
+    expect(cache.isUsable(list!, Date.now())).toBe(false);
+
+    vi.setSystemTime(start + 60_000);
+    reply.resolve("fresh");
+    expect(await refresh).toBeUndefined();
+
+    load.mockResolvedValueOnce("next");
+    vi.setSystemTime(start + 90_000);
+    expect((await cache.read(undefined, Date.now()))?.value).toBe("next");
+  });
+
+  it("refuses a revoked browser after a partial clock rollback during a key-list outage", async () => {
+    await signIn();
+    const other = await signInBrowser("second-browser");
+    const access = other.cookie.split(";")[0]!;
+    const start = Date.now();
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    resetAuthKeyCache();
+    await warm();
+    expect((await revokeDevice(other.sid)).status).toBe(200);
+
+    const keyList = vi.spyOn(Auth.prototype, "keyList").mockRejectedValue(new Error("unavailable"));
+    const renew = vi.spyOn(Auth.prototype, "renew");
+
+    vi.setSystemTime(start + 119_999);
+    expect((await request(access)).status).toBe(404);
+    expect(keyList).toHaveBeenCalledOnce();
+
+    vi.setSystemTime(start + 89_999);
+    expect((await request(access)).status).toBe(502);
+
+    vi.setSystemTime(start + 119_999);
+    expect((await request(access)).status).toBe(502);
+    expect(renew).not.toHaveBeenCalled();
+    expect((await request(other.cookie)).status).toBe(502);
+    expect(renew).toHaveBeenCalledExactlyOnceWith(expect.any(Number), "second-browser");
   });
 
   it.each([119_999, -1])(

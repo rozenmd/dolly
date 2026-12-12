@@ -117,15 +117,21 @@ export function keyListCache<T, C>(
   maxStaleAgeMs: number,
 ): KeyListCache<T, C> {
   let cached: CachedList<T> | undefined;
-  let highestAt = Number.NEGATIVE_INFINITY;
+  let observedAt = Number.NEGATIVE_INFINITY;
+  let generation = 0;
   let attemptedAt = Number.NEGATIVE_INFINITY;
   let loading: Promise<void> | undefined;
 
   function usable(now: number) {
-    highestAt = Math.max(highestAt, now);
-
-    if (cached && (now < cached.loadedAt || highestAt - cached.loadedAt >= maxStaleAgeMs))
+    if (now < observedAt) {
       cached = undefined;
+      generation += 1;
+      attemptedAt = Math.min(attemptedAt, now);
+    }
+
+    observedAt = now;
+
+    if (cached && now - cached.loadedAt >= maxStaleAgeMs) cached = undefined;
 
     return cached;
   }
@@ -134,19 +140,26 @@ export function keyListCache<T, C>(
     async read(context, now, refresh = false) {
       const current = usable(now);
 
-      if (current && !refresh && highestAt - current.loadedAt < maxAgeMs) return current;
+      if (current && !refresh && now - current.loadedAt < maxAgeMs) return current;
 
       if (loading === undefined) {
-        if (highestAt - attemptedAt < maxAgeMs) return current;
+        if (now - attemptedAt < maxAgeMs) return current;
 
-        attemptedAt = highestAt;
-        loading = load(context, now)
+        attemptedAt = now;
+        const startedIn = generation;
+
+        const pending = load(context, now)
           .then((loaded) => {
-            if (loaded !== undefined) cached = { value: loaded, loadedAt: now };
+            usable(Date.now());
+
+            if (loaded !== undefined && generation === startedIn)
+              cached = { value: loaded, loadedAt: now };
           })
           .finally(() => {
-            loading = undefined;
+            if (loading === pending) loading = undefined;
           });
+
+        loading = pending;
       }
 
       await loading;
@@ -158,7 +171,8 @@ export function keyListCache<T, C>(
     },
     reset() {
       cached = undefined;
-      highestAt = Number.NEGATIVE_INFINITY;
+      observedAt = Number.NEGATIVE_INFINITY;
+      generation += 1;
       attemptedAt = Number.NEGATIVE_INFINITY;
       loading = undefined;
     },
