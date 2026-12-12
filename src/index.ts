@@ -59,6 +59,7 @@ import { HISTORY_PAGE_LIMIT } from "./transcript-window";
 const CHIEF_NAME_RULE = `Expected a name of 1 to ${CHIEF_NAME_MAX} characters without control characters`;
 
 export { Agent } from "./agent";
+
 export { GitHubInbox } from "./github-inbox-object";
 
 export { Auth } from "./auth";

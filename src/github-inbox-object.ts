@@ -77,6 +77,7 @@ const STUCK_WEEK_MS = 7 * 24 * 60 * 60_000;
  */
 export function githubInboxName(threadKey: string): string {
   const encode = (text: string) => new TextEncoder().encode(text);
+
   const lane = (offset: bigint, prime: bigint) => {
     let hash = offset;
 
@@ -218,15 +219,18 @@ export class GitHubInbox extends DurableObject<Env> {
     if (drained) return;
 
     const pending = await this.ctx.storage.list<Pending>({ prefix: PENDING_PREFIX, limit: 1 });
+
     const oldest = [...pending.values()]
-      .map((value) => claimed(value)?.at)
+      .map((value) => Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value))?.at)
       .find((at) => at !== undefined);
 
     const state = Option.getOrUndefined(
       Schema.decodeUnknownOption(Drain)(await this.ctx.storage.get(DRAIN_KEY)),
     );
+
     const attempts = (state?.attempts ?? 0) + 1;
     const waited = oldest === undefined ? 0 : Date.now() - oldest;
+
     const base =
       waited >= DRAIN_SLOW_AFTER_MS
         ? DRAIN_SLOW_MS
@@ -282,11 +286,14 @@ export class GitHubInbox extends DurableObject<Env> {
 
       if (page.size === 0) {
         await this.ctx.storage.delete(DRAIN_KEY);
+
         return true;
       }
 
+      // SAFETY: `list` answers a map of the keys it was asked for, so its one entry is a string key
+      // and the value stored under it, which is decoded on the next line.
       const [pendingKey, value] = [...page.entries()][0] as [string, unknown];
-      const pending = claimed(value);
+      const pending = Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
 
       // A record this build cannot read is left exactly as it is, logged once, and skipped: it may be
       // a newer build's (a deploy's first minutes), and the deliveries after it still go.
@@ -328,7 +335,7 @@ export class GitHubInbox extends DurableObject<Env> {
     } catch (error) {
       console.warn("github_inbox_host_failed", {
         event: "github_inbox_host_failed",
-        ...details(error),
+        ...details(error instanceof Error ? error : new Error(String(error))),
       });
 
       return false;
@@ -357,7 +364,7 @@ export class GitHubInbox extends DurableObject<Env> {
       } catch (error) {
         console.warn("github_inbox_create_failed", {
           event: "github_inbox_create_failed",
-          ...details(error),
+          ...details(error instanceof Error ? error : new Error(String(error))),
         });
 
         return false;
@@ -384,7 +391,7 @@ export class GitHubInbox extends DurableObject<Env> {
     } catch (error) {
       console.warn("github_inbox_deliver_failed", {
         event: "github_inbox_deliver_failed",
-        ...details(error),
+        ...details(error instanceof Error ? error : new Error(String(error))),
       });
 
       return false;
@@ -408,14 +415,11 @@ export class GitHubInbox extends DurableObject<Env> {
   private readonly unreadable = new Set<string>();
 }
 
-/** One pending value as this build reads it, or undefined for a shape it cannot. */
-function claimed(value: unknown): Pending | undefined {
-  return Option.getOrUndefined(Schema.decodeUnknownOption(Pending)(value));
-}
+
 
 /** An error's class and message, never its stack: this goes to a log, not to a client. */
-function details(error: unknown) {
-  return error instanceof Error
-    ? { name: error.name, message: error.message }
-    : { message: "a value this build cannot read as an error" };
+function details(error: Error) {
+  return { name: error.name, message: error.message };
 }
+
+
