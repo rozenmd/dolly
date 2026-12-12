@@ -590,6 +590,8 @@ const StoredProject = Schema.Struct({
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   ownerSession: Schema.NullOr(Schema.String),
+  /** Absent from an answer recorded before it existed: then derived from the code and object. */
+  isGeneral: Schema.optional(Schema.Boolean),
   createdAt: Schema.Finite,
   archivedAt: Schema.NullOr(Schema.Finite),
   /** Absent from an answer recorded by version 1, which had no renames: it then meant `project-<code>`. */
@@ -716,6 +718,12 @@ export type ProjectRecord = {
   readonly title: string;
   readonly description: string | null;
   readonly ownerSession: string | null;
+  /**
+   * Whether this is the general project, by its code or after a rename. The object name is what
+   * makes a renamed GEN recognisable, so a caller (the web's Manage dialog) must not have to guess
+   * from the code it now shows.
+   */
+  readonly isGeneral: boolean;
   readonly createdAt: number;
   readonly archivedAt: number | null;
   /**
@@ -941,6 +949,7 @@ function projectRecord(row: ProjectRow): ProjectRecord {
     title: row.title,
     description: row.description,
     ownerSession: row.owner_session,
+    isGeneral: isGeneralProject(row),
     createdAt: row.created_at,
     archivedAt: row.archived_at,
     objectName: objectNameOf(row.code, row.object_name),
@@ -963,6 +972,11 @@ function storedProjectAnswer(stored: typeof StoredProjectAnswer.Type): ProjectAn
       title: project.title,
       description: project.description,
       ownerSession: project.ownerSession,
+      isGeneral:
+        project.isGeneral ??
+        (project.code === GENERAL_CODE ||
+          objectNameOf(project.code, project.objectName ?? null) ===
+            projectObjectName(GENERAL_CODE)),
       createdAt: project.createdAt,
       archivedAt: project.archivedAt,
       objectName: objectNameOf(project.code, project.objectName ?? null),
@@ -2110,6 +2124,8 @@ export class Projects extends DurableObject<Env> {
       title: decoded.value.title,
       description: decoded.value.description ?? null,
       ownerSession: owner ?? null,
+      // A created project is never the general one: GEN is reserved and only the bootstrap mints it.
+      isGeneral: false,
       createdAt: at,
       archivedAt: null,
       objectName: objectNameOf(code, null),
@@ -2202,6 +2218,7 @@ export class Projects extends DurableObject<Env> {
         title: GENERAL_TITLE,
         description: null,
         ownerSession: decoded.value.ownerSession ?? null,
+        isGeneral: true,
         createdAt: at,
         archivedAt: null,
         objectName: objectNameOf(GENERAL_CODE, null),
@@ -2356,14 +2373,18 @@ export class Projects extends DurableObject<Env> {
    * owner is what a session's `issues` tool resolves first (`issuesAccess`): a session that owns a
    * project writes there, and the workers it starts resolve to it through the family chain, so this
    * is how an EXISTING session is made the home of an EXISTING project. The project's object and
-   * its issues are not touched, and no member row moves.
+   * its issues are not touched: what the old owner already filed stays, and the member row its
+   * ownership wrote is removed, so a cleared or moved owner stops resolving there.
    *
    * Only the tracker's own HTTP route calls this, and that route is the signed-in owner's alone: a
    * session's `issues` tool has no action for it, so no session can make itself (or another) the
    * owner of a project. The session named must be an id a session's stored identity can be — a
    * public id in `parsePublicId`'s canonical form (`src/session-id.ts`) — and it is stored in that
    * canonical form, because `issuesAccess` compares the column with the id a session object
-   * records, byte for byte. Anything else is refused as a bad input, before storage is read.
+   * records, byte for byte. Anything else is refused as a bad input, before storage is read. A
+   * conversation with no public alias resolves by its decimal id (`issuesFamilyIds` in agent.ts),
+   * which is not a public id, so such a session cannot be named here; every orchestrator the web
+   * app starts is minted with one, which is the list the dialog offers.
    *
    * The general project is everyone's fallback and cannot be owned; an archived project is refused
    * until it is unarchived (the refusal says so), because changing who resolves to a project nobody
@@ -2434,8 +2455,17 @@ export class Projects extends DurableObject<Env> {
 
       const changed = row.owner_session !== session;
 
-      if (changed)
+      if (changed) {
+        // A member row written WHILE this session owned the project must not outlive that
+        // ownership: the member pass would otherwise still resolve the old owner — and only the
+        // old owner — into a project it no longer owns. Only the rows its ownership wrote are
+        // removed (`via = 'owner'`); a row an ordinary join or fallback wrote stays, exactly as the
+        // issues it already filed in the project stay.
+        if (row.owner_session !== null)
+          sql.exec("DELETE FROM member WHERE public_id = ? AND via = 'owner'", row.owner_session);
+
         sql.exec("UPDATE project SET owner_session = ? WHERE code = ?", session, row.code);
+      }
 
       const answer = { project: projectRecord({ ...row, owner_session: session }) };
 

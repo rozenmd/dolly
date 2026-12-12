@@ -1200,21 +1200,32 @@ forEachHome(
 
     const after = await issueResult(home);
 
-    // A worker it spawns resolves through the family chain: the owner of the orchestrator is the
-    // project of the worker, with no row or project of its own.
-    const worker = mintPublicId();
-
-    await runInDurableObject(env.AGENT.getByName("owner"), (_agent, state) =>
-      state.storage.put(remoteParentKey(worker), home.publicId),
+    // A worker it SPAWNS, through the real route and the object that hosts the orchestrator, then
+    // runs the tool itself: the owner of the orchestrator is the project of the worker.
+    home.script(
+      issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Filed"),
     );
 
-    const origin = await env.AGENT.getByName("owner").issuesOrigin(worker);
-
-    const workerAccess = await directory().issuesAccess({
-      actor: worker,
-      ancestors: origin.ancestors.filter((id) => id !== worker),
-      write: false,
+    const spawned = await home.route("POST", `/api/sessions/${home.publicId}/children`, {
+      content: "File it",
+      requestId: uuid(),
     });
+
+    // SAFETY: the spawn route answers `{ id, model, url }` for a child it started.
+    const spawnedBody = (await spawned.json()) as { id?: string };
+    const worker = spawnedBody.id ?? "";
+
+    // The worker's write lands in ACME, authored by the worker's own id (never the orchestrator's).
+    await expect
+      .poll(
+        async () =>
+          (await projectObject("ACME").listIssues({})).issues.map((issue) => [
+            issue.title,
+            issue.author,
+          ]),
+        { timeout: 30_000 },
+      )
+      .toContainEqual(["From the worker", worker]);
 
     return {
       ownerStatus: owned.status,
@@ -1222,14 +1233,17 @@ forEachHome(
       ownerIsSelf: ownerAnswer.project.ownerSession === home.publicId,
       before: before.body.project,
       after: after.body.project,
-      members: (await members()).map((row) => ({ project: row.project, via: row.via })),
+      members: (await members())
+        .map((row) => ({ project: row.project, via: row.via }))
+        .sort((left, right) =>
+          left.project === right.project
+            ? left.via.localeCompare(right.via)
+            : left.project.localeCompare(right.project),
+        ),
       gen: (await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title),
-      acme: (await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title),
-      ancestors: origin.ancestors.map((id) =>
-        id === worker ? "<worker>" : id === home.publicId ? "<self>" : "other",
-      ),
-      workerCanRead: origin.canRead,
-      workerProject: "code" in workerAccess ? workerAccess.code : "off",
+      acme: (await projectObject("ACME").listIssues({})).issues.map((issue) => issue.title).sort(),
+      spawned: spawned.status,
+      workerWrote: worker.length > 0,
     };
   },
   {
@@ -1240,12 +1254,16 @@ forEachHome(
         ownerIsSelf: true,
         before: "GEN",
         after: "ACME",
-        members: [{ project: "GEN", via: "general" }],
+        // The orchestrator's own row was written while it had no project (GEN); the worker's is the
+        // family row its write through the orchestrator's ownership claimed (ACME, via parent).
+        members: [
+          { project: "ACME", via: "parent" },
+          { project: "GEN", via: "general" },
+        ],
         gen: ["Before"],
-        acme: ["After"],
-        ancestors: ["<worker>", "<self>"],
-        workerCanRead: true,
-        workerProject: "ACME",
+        acme: ["After", "From the worker"],
+        spawned: 202,
+        workerWrote: true,
       });
     },
   },

@@ -215,6 +215,7 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
       title: "Acme work",
       description: "The launch",
       ownerSession: owner,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -310,6 +311,7 @@ it("keeps today's caps on the write path and reads a stored answer without them"
       title,
       description,
       ownerSession,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -405,6 +407,7 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
       title: "Acme work",
       description: null,
       ownerSession: null,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -680,4 +683,94 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
   await expect(
     directory().issuesAccess({ actor: owner, ancestors: [], write: false }),
   ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+});
+
+it("stops a cleared or moved owner resolving there, and leaves what it filed", async () => {
+  const first = mintPublicId();
+  const second = mintPublicId();
+  const requestId = crypto.randomUUID();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    requestId: crypto.randomUUID(),
+  });
+  await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: first,
+    requestId,
+  });
+  await directory().setSettings({ enabled: true });
+
+  const members = () =>
+    inObject("projects", (sql) =>
+      sql
+        .exec<{ public_id: string; project: string; via: string }>(
+          "SELECT public_id, project, via FROM member ORDER BY project, via",
+        )
+        .toArray(),
+    );
+
+  // Writing while it owns the project claims one member row, `via owner`.
+  await expect(
+    directory().issuesAccess({ actor: first, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "ACME" });
+  expect(await members()).toEqual([{ public_id: first, project: "ACME", via: "owner" }]);
+
+  // What it filed stays filed: the issues are the project's, not the ownership's.
+  const filed = await projectObject("ACME").createIssue(NOW, {
+    title: "Filed while owning",
+    author: first,
+    requestId: crypto.randomUUID(),
+  });
+
+  // Clearing the owner removes that row in the same write, so its next write resolves to GEN.
+  await expect(
+    directory().setProjectOwner(NOW + 1, {
+      code: "ACME",
+      session: null,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { ownerSession: null } });
+  expect(await members()).toEqual([]);
+
+  await expect(
+    directory().issuesAccess({ actor: first, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+  await expect(
+    projectObject("ACME").getIssue({ number: filed.issue.number }),
+  ).resolves.toMatchObject({ issue: { author: first, title: "Filed while owning" } });
+
+  // Moving the owner: the new session is in, the old one does not resolve to the project any more.
+  await directory().setProjectOwner(NOW + 2, {
+    code: "ACME",
+    session: second,
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(await members()).toEqual([{ public_id: first, project: "GEN", via: "general" }]);
+
+  await expect(
+    directory().issuesAccess({ actor: first, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+  await expect(
+    directory().issuesAccess({ actor: second, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "ACME" });
+
+  // A replay of the move writes nothing at all: a member row made after it is not deleted again.
+  await expect(
+    directory().setProjectOwner(NOW + 3, {
+      code: "ACME",
+      session: mintPublicId(),
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { ownerSession: expect.any(String) } });
+
+  const before = await members();
+
+  await expect(
+    directory().setProjectOwner(NOW + 4, { code: "ACME", session: null, requestId }),
+  ).resolves.toMatchObject({ project: { ownerSession: first } });
+
+  expect(await members()).toEqual(before);
 });

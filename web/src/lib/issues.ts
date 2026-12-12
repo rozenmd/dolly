@@ -49,6 +49,8 @@ const ProjectRecord = Schema.Struct({
    * "No owner", and saving an owner writes the one the user picks.
    */
   ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
+  /** The general project, by its code or after a rename; absent from an older Worker's answer. */
+  isGeneral: Schema.optional(Schema.Boolean),
   archived: Schema.Boolean,
   createdAt: Schema.Finite,
   counts: Schema.optional(ProjectCounts),
@@ -238,6 +240,15 @@ export function projectNeedsYou(projects: readonly Project[]): number | null {
   }
 
   return total;
+}
+
+/**
+ * Whether a project is the general one: the answer's own flag, or — from a Worker that answers no
+ * flag yet — its code. The Manage dialog hides the owner control for it, because the server refuses
+ * an owner for GEN however its code was renamed.
+ */
+export function isGeneralProject(project: Pick<Project, "code" | "isGeneral">): boolean {
+  return project.isGeneral ?? project.code === "GEN";
 }
 
 /** The project's name for an issue row, or its code when the list no longer holds it. */

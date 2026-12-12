@@ -9,6 +9,7 @@ import {
   epicPage,
   issuePage,
   issueThread,
+  isGeneralProject,
   mergeIssues,
   needsYouTotal,
   BODY_MAX,
@@ -616,5 +617,20 @@ describe("setProjectOwner", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("isGeneralProject", () => {
+  it("uses the answer's own flag, so a renamed general project is still general", () => {
+    expect(isGeneralProject({ code: "GEN" })).toBe(true);
+    expect(isGeneralProject({ code: "GENMAIN", isGeneral: true })).toBe(true);
+    expect(isGeneralProject({ code: "ACME", isGeneral: false })).toBe(false);
+  });
+
+  it("falls back to the code for an older Worker that answers no flag", () => {
+    expect(isGeneralProject({ code: "ACME" })).toBe(false);
+    // An older Worker cannot say a renamed GEN is general; the dialog then offers the control, and
+    // the server (which refuses GEN an owner) is still the authority on the write.
+    expect(isGeneralProject({ code: "GENMAIN" })).toBe(false);
   });
 });

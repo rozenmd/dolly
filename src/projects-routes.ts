@@ -360,6 +360,11 @@ const AnsweredProject = Schema.Struct({
    * below then says null rather than failing the whole answer.
    */
   ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
+  /**
+   * Whether this is the general project, by its code or after a rename. Optional for the same
+   * reason `ownerSession` is: a directory object still on the previous build answers none.
+   */
+  isGeneral: Schema.optional(Schema.Boolean),
   archivedAt: Schema.NullOr(Schema.Finite),
   createdAt: Schema.Finite,
   /**
@@ -393,6 +398,11 @@ export type ProjectView = {
    * writes it, which is the same answer an ownerless project gives.
    */
   readonly ownerSession: string | null;
+  /**
+   * Whether this is the general project, which can be renamed and still is the general project.
+   * Absent from an older answer: a client then falls back to the code it shows.
+   */
+  readonly isGeneral?: boolean;
   readonly archived: boolean;
   readonly createdAt: number;
   /** Absent means unknown, never zero: a client then reads that project's issues instead. */
@@ -412,6 +422,7 @@ export function projectView(project: {
   readonly title: string;
   readonly description: string | null;
   readonly ownerSession?: string | null;
+  readonly isGeneral?: boolean;
   readonly archivedAt: number | null;
   readonly createdAt: number;
   readonly counts?: CountsView3;
@@ -421,6 +432,7 @@ export function projectView(project: {
     title: project.title,
     description: project.description,
     ownerSession: project.ownerSession ?? null,
+    ...(project.isGeneral !== undefined && { isGeneral: project.isGeneral }),
     archived: project.archivedAt !== null,
     createdAt: project.createdAt,
     ...(project.counts !== undefined && { counts: project.counts }),

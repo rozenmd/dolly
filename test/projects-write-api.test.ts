@@ -97,6 +97,7 @@ type Body = {
     title: string;
     description: string | null;
     ownerSession?: string | null;
+    isGeneral?: boolean;
     archived: boolean;
   }[];
   project?: {
@@ -494,6 +495,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
         title: "Acme work",
         description: "The launch",
         ownerSession: null,
+        isGeneral: false,
         archived: false,
         createdAt: expect.any(Number),
         counts: { needsYou: 0, inReview: 0, done: 0 },
@@ -534,6 +536,7 @@ it("creates, renames, updates, archives and unarchives a project", async () => {
         title: "Zeno work",
         description: null,
         ownerSession: null,
+        isGeneral: false,
         archived: false,
         createdAt: expect.any(Number),
         counts: { needsYou: 0, inReview: 0, done: 0 },
@@ -1095,6 +1098,7 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
         title: "ACME work",
         description: null,
         ownerSession: owner,
+        isGeneral: false,
         archived: false,
         createdAt: NOW,
         counts: { needsYou: 0, inReview: 0, done: 0 },
@@ -1107,6 +1111,12 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "ACME")
       ?.ownerSession,
   ).toBe(owner);
+
+  // The general project says so, so a client never has to guess from the code it shows.
+  expect(
+    (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "GEN")
+      ?.isGeneral,
+  ).toBe(true);
   expect(
     await call("PUT", "/api/projects/ACME/owner", { session: owner, requestId: uuid() }),
   ).toMatchObject({ status: 200, body: { project: { ownerSession: owner } } });
@@ -1194,6 +1204,7 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     title: "Acme work",
     description: null,
     ownerSession: null,
+    // An answer written before the flag existed adds nothing to the view, rather than guessing.
     archived: false,
     createdAt: NOW,
   });
@@ -1221,6 +1232,7 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
       title: "Acme work",
       description: null,
       ownerSession: null,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "nonsense",
@@ -1248,6 +1260,7 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
       title: "Acme work",
       description: null,
       ownerSession: null,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",

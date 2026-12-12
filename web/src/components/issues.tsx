@@ -14,6 +14,7 @@ import {
   readNeedsYou,
   readProjects,
   epicDisplayKey,
+  isGeneralProject,
   liveCodesMatch,
   sectionFromPages,
   statusClass,
@@ -698,6 +699,7 @@ export function IssuesView({
                   title: emptyProject.title,
                   description: emptyProject.description ?? "",
                   ownerSession: emptyProject.ownerSession ?? null,
+                  isGeneral: isGeneralProject(emptyProject),
                 })
               }
             >
@@ -920,6 +922,7 @@ export function IssuesView({
                 title: project.title,
                 description: project.description ?? "",
                 ownerSession: project.ownerSession ?? null,
+                isGeneral: isGeneralProject(project),
               })
             }
           >

@@ -1201,6 +1201,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
     title: "General",
     description: null,
     ownerSession: "session-1",
+    isGeneral: true,
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-GEN",
@@ -1259,7 +1260,10 @@ it("creates the general project once and keeps GEN reserved", async () => {
 
   await expect(
     directory().ensureGeneralProject(LATER + 2, { requestId: uuid() }),
-  ).resolves.toMatchObject({ project: { code: "TEAM", objectName: "project-GEN" } });
+  ).resolves.toMatchObject({
+    // Renamed, still the general project: the object name is what says so.
+    project: { code: "TEAM", objectName: "project-GEN", isGeneral: true },
+  });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 });
 
@@ -1340,6 +1344,7 @@ it("renames a project's title, clears its description and refuses a reused reque
     title: "Acme product",
     description: "The launch",
     ownerSession: null,
+    isGeneral: false,
     createdAt: NOW,
     archivedAt: null,
     objectName: "project-ACME",
@@ -1424,6 +1429,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     title: "Acme work",
     description: null,
     ownerSession: null,
+    isGeneral: false,
     createdAt: NOW,
     archivedAt: null,
     // The object is named after the code the project had when it was created, for good.
@@ -1705,6 +1711,8 @@ it("upgrades a version 1 object in place and answers every new method", async ()
         title: "Acme work",
         description: "The launch",
         ownerSession: null,
+        // A version 1 row has no such column; the record derives it from the code and object.
+        isGeneral: false,
         createdAt: NOW,
         archivedAt: null,
         objectName: "project-ACME",
@@ -1720,6 +1728,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
       title: "Acme work",
       description: "The launch",
       ownerSession: null,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",

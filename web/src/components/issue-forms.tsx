@@ -46,6 +46,8 @@ export type IssueForm =
       description: string;
       /** The session the project's tracker belongs to, as the project answer gave it. */
       ownerSession: string | null;
+      /** The general project (by its code or after a rename), which cannot have an owner. */
+      isGeneral: boolean;
     };
 
 /** What a saved form tells the page to do next. */
@@ -116,6 +118,17 @@ export function IssueFormModal({
   const [ownerSession, setOwnerSession] = useState(
     form.kind === "project-manage" ? (form.ownerSession ?? "") : "",
   );
+
+  /** The owner the server last accepted, so a change or a clear is always sent, and only once. */
+  const [savedOwner, setSavedOwner] = useState(
+    form.kind === "project-manage" ? (form.ownerSession ?? null) : null,
+  );
+
+  /**
+   * The general project, which can be renamed and still is the general one: the server's own flag,
+   * falling back to its code for a Worker that answers no flag yet.
+   */
+  const general = form.kind === "project-manage" && form.isGeneral;
 
   const [newCode, setNewCode] = useState("");
   const [confirmArchive, setConfirmArchive] = useState(false);
@@ -271,20 +284,7 @@ export function IssueFormModal({
         return;
       }
 
-      // project-manage: the owner first, so a refusal (a session that already owns another project,
-      // a bad id, GEN) leaves the title and code untouched and shows the server's own message.
-      if (form.kind === "project-manage" && form.code !== "GEN") {
-        const owner = ownerSession || null;
-
-        if (owner !== (form.ownerSession ?? null))
-          await setProjectOwner(
-            form.code,
-            owner,
-            idFor(`project-owner\0${form.code}\0${owner ?? ""}`),
-          );
-      }
-
-      // project-manage: rename first, so a failed rename never leaves a title update behind.
+      // project-manage: every validation runs before any write, so a refused form changes nothing.
       const wanted = newCode.trim();
 
       if (wanted && !codePattern.test(wanted)) {
@@ -292,6 +292,25 @@ export function IssueFormModal({
 
         return;
       }
+
+      // The owner next, so its refusal (a session that already owns another project, a bad id, the
+      // general project) leaves the title and code untouched and shows the server's own message.
+      // `savedOwner` is what the server accepted, so a change made after a failed save, or a change
+      // back to "No owner", is still sent.
+      if (form.kind === "project-manage" && !general) {
+        const owner = ownerSession || null;
+
+        if (owner !== savedOwner) {
+          await setProjectOwner(
+            form.code,
+            owner,
+            idFor(`project-owner\0${form.code}\0${owner ?? ""}`),
+          );
+          setSavedOwner(owner);
+        }
+      }
+
+      // project-manage: rename before the title, so a failed rename never leaves a title update behind.
 
       if (wanted) {
         const renamed = await renameProject(
@@ -335,7 +354,7 @@ export function IssueFormModal({
   };
 
   const archive = async () => {
-    if (form.kind !== "project-manage" || form.code === "GEN") return;
+    if (form.kind !== "project-manage" || general) return;
 
     setBusy(true);
     setError("");
@@ -446,17 +465,19 @@ export function IssueFormModal({
               </select>
             </label>
             {status === "needs you" && (
-              <label className="issue-field">
-                <span>Comment</span>
+              <div className="issue-field">
+                <label htmlFor="issue-comment">Comment</label>
                 <textarea
+                  id="issue-comment"
                   className="input issue-comment-input"
                   value={comment}
+                  aria-describedby="issue-comment-hint"
                   onChange={(event) => setComment(event.target.value)}
                 />
-                <span className="issue-field-hint">
+                <span id="issue-comment-hint" className="issue-field-hint">
                   An issue that needs you says what needs doing.
                 </span>
-              </label>
+              </div>
             )}
             {projectEpics.length > 0 && (
               <label className="issue-field">
@@ -501,12 +522,14 @@ export function IssueFormModal({
           </label>
         )}
 
-        {form.kind === "project-manage" && form.code !== "GEN" && (
-          <label className="issue-field">
-            <span>Owner session</span>
+        {form.kind === "project-manage" && !general && (
+          <div className="issue-field">
+            <label htmlFor="project-owner">Owner session</label>
             <select
+              id="project-owner"
               className="input"
               value={ownerSession}
+              aria-describedby="project-owner-hint"
               onChange={(event) => setOwnerSession(event.target.value)}
             >
               {ownerChoices(owners, form.ownerSession).map((choice) => (
@@ -515,10 +538,10 @@ export function IssueFormModal({
                 </option>
               ))}
             </select>
-            <span className="issue-field-hint">
+            <span id="project-owner-hint" className="issue-field-hint">
               This session and the workers it starts file issues here.
             </span>
-          </label>
+          </div>
         )}
 
         {form.kind === "project-manage" && (
@@ -540,11 +563,9 @@ export function IssueFormModal({
           </p>
         )}
 
-        {form.kind === "project-manage" && form.code === "GEN" && (
-          <p className="muted">The general project cannot be archived.</p>
-        )}
+        {general && <p className="muted">The general project cannot be archived.</p>}
 
-        {form.kind === "project-manage" && form.code !== "GEN" && !confirmArchive && (
+        {form.kind === "project-manage" && !general && !confirmArchive && (
           <button
             type="button"
             className="secondary-button error-text archive-button"

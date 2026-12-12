@@ -48,6 +48,8 @@ const ProjectsAnswer = Schema.Struct({
     Schema.Struct({
       code: Schema.String,
       title: Schema.String,
+      ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
+      isGeneral: Schema.optional(Schema.Boolean),
       archived: Schema.Boolean,
       counts: Schema.optional(
         Schema.Struct({
@@ -1098,6 +1100,20 @@ test(
       await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
       await page.setViewportSize({ width: 1280, height: 900 });
 
+      // A refused form changes nothing, its owner included: the new code is validated before any
+      // write, so choosing an owner and then failing the code check leaves the project unowned.
+      await selectOwner(page, "Release manager");
+      await page.getByLabel("New code", { exact: true }).fill("AB");
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByText("A new code is 3 to 6 uppercase letters, like ACME.", { exact: true }),
+      ).toBeVisible();
+      expect(
+        (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
+      ).toBe(null);
+      await selectOwner(page, "No owner");
+      await page.getByLabel("New code", { exact: true }).fill("");
+
       if (capturing) {
         // The owner states the change introduces: one picked from the list, and the server's own
         // conflict message when that session already owns another project.
@@ -1157,6 +1173,24 @@ test(
       await expect(page).toHaveURL(/\/issues$/, { timeout: 15_000 });
       await expect(page.locator("#issues-project")).toContainText("All projects");
       await expect(page.getByRole("option", { name: renamedProject, exact: false })).toHaveCount(0);
+
+      if (capturing) {
+        // A renamed general project is still the general one: the owner row stays hidden, because
+        // the server says so by object name rather than by the code the project now shows.
+        const generalCode = newCode("G", taken);
+
+        taken.add(generalCode);
+        created.add(generalCode);
+        await write("POST", "/projects/GEN/rename", {
+          newCode: generalCode,
+          requestId: uuid(),
+        });
+        await open(page, `/issues?project=${generalCode}`, ".issues-inner");
+        await page.getByRole("button", { name: "Manage project", exact: true }).click();
+        await expect(page.getByLabel("Owner session", { exact: true })).toHaveCount(0);
+        await captureDialog(page, "dialog-manage-general");
+        await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      }
 
       // The archived project is listed in Settings and can be unarchived from there.
       await open(page, "/settings/account", "#issue-tracker");
