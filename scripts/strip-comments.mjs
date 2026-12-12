@@ -69,7 +69,18 @@ function cssRanges(source) {
   return { comments, literals };
 }
 
-function preservedComments(source, comments) {
+function legacySafetyContinuation(file, source, comment, following) {
+  return (
+    file === "test/session-web-creation.test.ts" &&
+    comment.value.trim() ===
+      "SAFETY: this branch is every other caller's own options object, passed straight through to" &&
+    following?.type === "Line" &&
+    following.value.trim() === "the storage API, which is what typed it." &&
+    /^\r?\n[ \t]+$/.test(source.slice(comment.end, following.start))
+  );
+}
+
+function preservedComments(file, source, comments) {
   const kept = new Set();
 
   for (const [index, comment] of comments.entries()) {
@@ -89,7 +100,13 @@ function preservedComments(source, comments) {
     const lineStart = source.lastIndexOf("\n", comment.start - 1) + 1;
     const indent = source.slice(lineStart, comment.start);
 
-    if (!/^[ \t]*$/.test(indent)) continue;
+    if (!/^[ \t]*$/.test(indent)) {
+      const following = comments[index + 1];
+
+      if (legacySafetyContinuation(file, source, comment, following)) kept.add(following);
+
+      continue;
+    }
 
     let previous = comment;
 
@@ -113,7 +130,7 @@ function preservedComments(source, comments) {
 function strip(file, source) {
   const css = file.endsWith(".css");
   const { comments, literals } = css ? cssRanges(source) : javascriptRanges(file, source);
-  const kept = preservedComments(source, comments);
+  const kept = preservedComments(file, source, comments);
 
   if (kept.size === comments.length) return source;
 

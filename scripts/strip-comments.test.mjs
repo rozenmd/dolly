@@ -167,3 +167,22 @@ test("keeps regex, nested template and JSX text bytes while removing CRLF commen
   );
   assert.equal(repo.run("--check").status, 0);
 });
+
+test("preserves the existing inline cast justification without exempting adjacent prose", (t) => {
+  const repo = checkout(t);
+  const file = "test/session-web-creation.test.ts";
+
+  const lines = [
+    "export const options = ready ? fallback : // SAFETY: this branch is every other caller's own options object, passed straight through to",
+    "  // the storage API, which is what typed it.",
+    "  // ordinary prose",
+    "  real(input as never);",
+    "",
+  ];
+
+  repo.write(file, lines.join("\n"));
+  const result = repo.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(repo.read(file), lines.with(2, "").join("\n"));
+  assert.equal(repo.run("--check").status, 0);
+});
