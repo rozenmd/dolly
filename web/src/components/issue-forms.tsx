@@ -293,24 +293,10 @@ export function IssueFormModal({
         return;
       }
 
-      // The owner next, so its refusal (a session that already owns another project, a bad id, the
-      // general project) leaves the title and code untouched and shows the server's own message.
-      // `savedOwner` is what the server accepted, so a change made after a failed save, or a change
-      // back to "No owner", is still sent.
-      if (form.kind === "project-manage" && !general) {
-        const owner = ownerSession || null;
-
-        if (owner !== savedOwner) {
-          await setProjectOwner(
-            form.code,
-            owner,
-            idFor(`project-owner\0${form.code}\0${owner ?? ""}`),
-          );
-          setSavedOwner(owner);
-        }
-      }
-
-      // project-manage: rename before the title, so a failed rename never leaves a title update behind.
+      // project-manage: rename before the title, so a failed rename never leaves a title update
+      // behind, and the owner LAST: a rename or title refusal must leave ownership exactly as it
+      // was, and an owner refusal after the project itself was saved says so.
+      let targetCode = form.code;
 
       if (wanted) {
         const renamed = await renameProject(
@@ -319,14 +305,14 @@ export function IssueFormModal({
           idFor(`project-rename\0${form.code}\0${wanted}`),
         );
 
-        try {
-          const updated = await updateProject(
-            renamed.code,
-            { title: cleanTitle, description: description.trim() || null },
-            idFor(`project-update\0${renamed.code}\0${cleanTitle}\0${description}`),
-          );
+        targetCode = renamed.code;
 
-          done({ kind: "project", code: updated.code });
+        try {
+          await updateProject(
+            targetCode,
+            { title: cleanTitle, description: description.trim() || null },
+            idFor(`project-update\0${targetCode}\0${cleanTitle}\0${description}`),
+          );
         } catch (cause) {
           setError(
             `The code was renamed to ${renamed.code}, but the title and description were not saved. ${errorText(
@@ -334,18 +320,45 @@ export function IssueFormModal({
               "Save them again after closing this dialog.",
             )}`,
           );
-        }
 
-        return;
+          return;
+        }
+      } else {
+        await updateProject(
+          form.code,
+          { title: cleanTitle, description: description.trim() || null },
+          idFor(`project-update\0${form.code}\0${cleanTitle}\0${description}`),
+        );
       }
 
-      const updated = await updateProject(
-        form.code,
-        { title: cleanTitle, description: description.trim() || null },
-        idFor(`project-update\0${form.code}\0${cleanTitle}\0${description}`),
-      );
+      // `savedOwner` is what the server accepted, so a change made after a failed save, or a change
+      // back to "No owner", is still sent — and only once.
+      if (!general) {
+        const owner = ownerSession || null;
 
-      done({ kind: "project", code: updated.code });
+        if (owner !== savedOwner) {
+          try {
+            await setProjectOwner(
+              targetCode,
+              owner,
+              idFor(`project-owner\0${targetCode}\0${owner ?? ""}`),
+            );
+          } catch (cause) {
+            setError(
+              `The project was saved, but its owner was not changed. ${errorText(
+                cause,
+                "Choose the owner and save again.",
+              )}`,
+            );
+
+            return;
+          }
+
+          setSavedOwner(owner);
+        }
+      }
+
+      done({ kind: "project", code: targetCode });
     } catch (cause) {
       setError(errorText(cause, "Could not save this."));
     } finally {

@@ -164,7 +164,9 @@ async function selectProject(page: Page, label: string) {
 
 test(
   "the issue tracker list, picker, badge and switch work against the real Worker",
-  { timeout: 180_000 },
+  // Longer than the other specs: it walks every tracker state, and each captured dialog is shot
+  // at four sizes, so the screenshots are part of what the budget has to cover.
+  { timeout: 300_000 },
   async () => {
     const previous = process.env.DOLLY_DEV_SIGNED_IN;
     let worker: Awaited<ReturnType<typeof startTestWorker>>;
@@ -1079,13 +1081,11 @@ test(
 
       taken.add(renamedProject);
 
-      // A live orchestrator, through the real API: the owner picker lists the sidebar's own
-      // orchestrators by title. Reloading after it is created is what puts it in that list.
-      const session = Schema.decodeUnknownSync(
-        Schema.fromJsonString(Schema.Struct({ id: Schema.String })),
-      )(await write("POST", "/sessions", { requestId: uuid(), orchestrator: true })).id;
+      // The owner's states, staged with a stored owner: a live orchestrator would need a connected
+      // model to start (this suite's Worker has none), and an owner the sidebar does not hold is
+      // exactly the case the select shows as `Session <id>`.
+      const ownerId = "aaaaaaaaaaaaaaaa";
 
-      await write("PUT", `/sessions/${session}/title`, { title: "Release manager" });
       await open(page, `/issues?project=${formProject}`, ".issues-inner");
       await page.getByRole("button", { name: "Manage project", exact: true }).click();
       await captureDialog(page, "dialog-manage-project");
@@ -1113,9 +1113,20 @@ test(
       await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
       await page.setViewportSize({ width: 1280, height: 900 });
 
+      // Give the project a stored owner, then open the dialog on it: the select answers the
+      // server's owner, spelled `Session <id>` because the sidebar holds no such orchestrator.
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await write("PUT", `/projects/${formProject}/owner`, {
+        session: ownerId,
+        requestId: uuid(),
+      });
+      await open(page, `/issues?project=${formProject}`, ".issues-inner");
+      await page.getByRole("button", { name: "Manage project", exact: true }).click();
+      await captureDialog(page, "dialog-manage-owner");
+      await selectOwner(page, "No owner");
+
       // A refused form changes nothing, its owner included: the new code is validated before any
-      // write, so choosing an owner and then failing the code check leaves the project unowned.
-      await selectOwner(page, "Release manager");
+      // write, so asking for no owner and then failing the code check leaves the project owned.
       await page.getByLabel("New code", { exact: true }).fill("AB");
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(
@@ -1123,33 +1134,19 @@ test(
       ).toBeVisible();
       expect(
         (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
-      ).toBe(null);
-      await selectOwner(page, "No owner");
+      ).toBe(ownerId);
+      // A rename conflict leaves ownership exactly as it was: the owner is written last, so a
+      // refused rename cannot have changed which session writes to the project.
+      await page.getByLabel("New code", { exact: true }).fill(bolt);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByText(`Project \`${bolt}\` already exists`, { exact: true }),
+      ).toBeVisible();
+      expect(
+        (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
+      ).toBe(ownerId);
+      await captureDialog(page, "dialog-manage-409");
       await page.getByLabel("New code", { exact: true }).fill("");
-
-      if (capturing) {
-        // The owner states the change introduces: one picked from the list, and the server's own
-        // conflict message when that session already owns another project.
-        await selectOwner(page, "Release manager");
-        await captureDialog(page, "dialog-manage-owner");
-
-        const elsewhere = newCode("O", taken);
-
-        created.add(elsewhere);
-        taken.add(elsewhere);
-        await createProject(elsewhere, "Owned elsewhere");
-        await write("PUT", `/projects/${elsewhere}/owner`, {
-          session,
-          requestId: uuid(),
-        });
-
-        await page.getByRole("button", { name: "Save", exact: true }).click();
-        await expect(page.getByText(/already owns project/)).toBeVisible({ timeout: 15_000 });
-        await captureDialog(page, "dialog-manage-owner-409");
-
-        // Back to no owner: the rest of this dialog is the save it was before.
-        await selectOwner(page, "No owner");
-      }
 
       await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");
       await page.getByLabel("New code", { exact: true }).fill(renamedProject);
@@ -1158,7 +1155,15 @@ test(
         timeout: 15_000,
       });
       await expect(page.locator("#issues-project")).toContainText(renamedProject);
+      // The clear chosen before the rename landed after it: the saved project has no owner left.
+      expect(
+        (await listProjects(false)).find((project) => project.code === renamedProject)
+          ?.ownerSession,
+      ).toBe(null);
 
+      // A fresh read of the renamed project before its dialog: the save above navigated, and the
+      // archive control lives in the dialog the toolbar button opens.
+      await open(page, `/issues?project=${renamedProject}`, ".issues-inner");
       await page.getByRole("button", { name: "Manage project", exact: true }).click();
       await page.getByRole("button", { name: "Archive project", exact: true }).click();
       await expect(
