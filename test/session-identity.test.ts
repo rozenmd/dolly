@@ -5,7 +5,9 @@ import { afterEach, expect, it, vi, beforeEach } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { OwnerServices } from "../src/owner-services";
-import { mintPublicId } from "../src/session-id";
+import { mintObjectSessionId, mintPublicId } from "../src/session-id";
+import { homeKey } from "../src/session-home";
+import { remoteParentKey } from "../src/session-facts";
 import { GitHubThreads, type GitHubThreadRecord } from "../src/github-inbox";
 import { IssuesToolInput } from "../src/issues-tool";
 import { Snapshot } from "../src/transcript";
@@ -277,11 +279,11 @@ it(
       .poll(async () => (await owner.remoteFact(bId))?.running, { timeout: 20_000 })
       .toBe(false);
 
-    const siblingSeq = (await owner.remoteFact(bId))?.seq ?? 0;
+    const unpublished = await unpublishedSibling(owner, bId);
 
     const observed = watch();
 
-    const aId = await drive(owner, DRIVE, bId);
+    const aId = await drive(owner, DRIVE, bId, unpublished);
 
     await expect
       .poll(async () => (await owner.remoteFact(aId))?.running, { timeout: 20_000 })
@@ -295,21 +297,6 @@ it(
     await expect
       .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
       .toBe(false);
-
-    await expect
-      .poll(() => home(bId).transcript(bId), { timeout: 20_000 })
-      .toContain("Reach the other session");
-    await settled(home(bId), bId);
-    await expect
-      .poll(
-        async () => {
-          const fact = await owner.remoteFact(bId);
-
-          return fact !== undefined && fact.seq > siblingSeq && !fact.running;
-        },
-        { timeout: 20_000 },
-      )
-      .toBe(true);
 
     const beforeAlone = observed.counts();
     const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
@@ -391,13 +378,17 @@ it(
 
     const results = await toolResults(home(aId), aId);
 
-    expect(observed.deliverFrom()).toContainEqual({ caller: aId, target: bId });
+    expect(observed.deliverFrom()).toContainEqual({ caller: aId, target: unpublished });
+    expect(results).toContainEqual({
+      tool: "send_to_session",
+      text: expect.stringContaining(`No task/session with id \`${unpublished}\``),
+    });
     expect(results.some((result) => result.tool === "dolly" && result.text.includes(bId))).toBe(
       true,
     );
 
-    expect(observed.with(bId)).toContain("sessionFacts");
-    expect(observed.with(bId).filter((rpc) => !CHILD_CALLS.has(rpc))).toEqual([]);
+    expect(observed.with(bId)).toEqual([]);
+    expect(observed.with(unpublished)).toEqual([]);
 
     expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
 
@@ -417,19 +408,82 @@ it(
         .sort(),
     ).toEqual([...CHILD_CALLS].sort());
 
-    expect(new Set(observed.callers())).toEqual(new Set([aId, bId, childId]));
+    expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
 
     expect(local.ownsB).toBe(false);
   },
 );
 
-async function sibling(owner: DurableObjectStub<Agent>) {
+it(
+  "names the sending session, not a published worker that receives its message",
+  { meta: { home: "session-object" }, timeout: 60_000 },
+  async () => {
+    const owner = env.AGENT.getByName("owner");
+    const recipient = await sibling(owner);
+    await settled(home(recipient), recipient);
+    await expect
+      .poll(async () => (await owner.remoteFact(recipient))?.running, { timeout: 20_000 })
+      .toBe(false);
+
+    const rpc = vi.spyOn(Agent.prototype, "deliverFrom");
+    const facts = vi.spyOn(Agent.prototype, "sessionFacts");
+    const prompt = "Send a greeting to the published worker";
+    const message = "Hello from another session";
+
+    mockFetch(async (_, init) => {
+      const { lastUser, lastOutput } = await modelRequest(init);
+
+      return lastUser.includes(prompt) && lastOutput === undefined
+        ? toolCall("send_to_session", { id: recipient, message })
+        : answer(NOTED);
+    });
+
+    const sender = await sibling(owner, prompt);
+
+    await expect
+      .poll(() => home(recipient).transcript(recipient), { timeout: 20_000 })
+      .toContain(message);
+    await settled(home(recipient), recipient);
+    await settled(home(sender), sender);
+
+    expect(rpc.mock.calls.map(([caller, target]) => [caller, target])).toEqual([
+      [sender, recipient],
+    ]);
+    await expect
+      .poll(() => new Set(facts.mock.calls.map(([input]) => input.publicId)), { timeout: 20_000 })
+      .toEqual(new Set([sender, recipient]));
+  },
+);
+
+async function unpublishedSibling(owner: DurableObjectStub<Agent>, sibling: string) {
+  const publicId = mintObjectSessionId();
+
+  await runInDurableObject(owner, async (_, state) => {
+    const parent = await state.storage.get<string>(remoteParentKey(sibling));
+
+    if (parent === undefined) throw new Error("the sibling has no recorded parent");
+
+    await state.storage.put({
+      [homeKey(publicId)]: sessionObjectNameOf(publicId),
+      [remoteParentKey(publicId)]: parent,
+    });
+  });
+
+  expect(await owner.remoteFact(publicId)).toBeUndefined();
+
+  return publicId;
+}
+
+async function sibling(
+  owner: DurableObjectStub<Agent>,
+  content = "Sibling task, hosted on its own",
+) {
   const parent = await owner.createSession({});
 
   if (!("id" in parent)) throw new Error("owner could not create a session");
 
   const spawned = await owner.spawnChild(parent.id, {
-    content: "Sibling task, hosted on its own",
+    content,
     requestId: crypto.randomUUID(),
   });
 
@@ -438,7 +492,12 @@ async function sibling(owner: DurableObjectStub<Agent>) {
   return spawned.id;
 }
 
-async function drive(owner: DurableObjectStub<Agent>, content: string, bId: string) {
+async function drive(
+  owner: DurableObjectStub<Agent>,
+  content: string,
+  bId: string,
+  unpublished: string,
+) {
   const parent = await owner.createSession({});
 
   if (!("id" in parent)) throw new Error("owner could not create a session");
@@ -471,7 +530,10 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
       arguments: { id: parentAddress, message: "Report to my parent" },
     }),
 
-    () => ({ name: "send_to_session", arguments: { id: bId, message: "Reach the other session" } }),
+    () => ({
+      name: "send_to_session",
+      arguments: { id: unpublished, message: "Reach the other session" },
+    }),
     () => ({ name: "dolly", arguments: { action: "read_session", session: bId } }),
     () => ({ name: "papercuts", arguments: { action: "log", message: "Identity drive papercut" } }),
     () => ({ name: "papercuts", arguments: { action: "resolve", id: bId } }),

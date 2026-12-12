@@ -1014,7 +1014,7 @@ it("adds no storage operation and no call between objects to a non-run session o
   parity(reads);
 
   expect(counters(reads.fromWeb.counts)).toEqual({
-    get: 12,
+    get: 11,
     put: 0,
     delete: 0,
     list: 1,
@@ -1040,7 +1040,7 @@ it("adds no storage operation and no call between objects to a non-run session o
   parity(hostedReads);
 
   expect(counters(hostedReads.fromWeb.counts)).toEqual({
-    get: 10,
+    get: 9,
     put: 0,
     delete: 0,
     list: 1,

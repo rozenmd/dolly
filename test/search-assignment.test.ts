@@ -269,7 +269,8 @@ it("reads the current number once per instance, and costs each creation one key 
 
   expect(await adoptionOf(two)).toMatchObject({ shard: "search-1" });
 
-  expect({ ...firstCost, get: firstCost.get - secondCost.get }).toEqual({ ...secondCost, get: 1 });
+  expect(firstCost).toEqual({ ...secondCost, get: secondCost.get + 1, alarms: 1 });
+  expect(secondCost.alarms).toBe(0);
   expect(
     second.get.mock.calls.filter((call) => getKeys(call).includes(SEARCH_SHARD_CURRENT_KEY)),
   ).toEqual([]);
@@ -708,6 +709,8 @@ it("keeps a worker's assignment in the put that first claims it, and never rewri
   const root = created(await createWebSession(crypto.randomUUID()));
   const requestId = crypto.randomUUID();
 
+  const puts = await countOwner();
+
   const died = vi
     .spyOn(Agent.prototype, "adopt")
     .mockResolvedValueOnce({ error: "the session object could not be reached" });
@@ -727,7 +730,15 @@ it("keeps a worker's assignment in the put that first claims it, and never rewri
   });
   expect(await adoptionOf(claim.publicId)).toBeUndefined();
 
-  const puts = await countOwner();
+  expect(puts.put.mock.calls.map(putKeys)).toEqual([
+    [
+      `spawn:${root}:${requestId}`,
+      homeKey(claim.publicId),
+      remoteParentKey(claim.publicId),
+      `child-branch:${claim.publicId}`,
+    ],
+  ]);
+  puts.put.mockClear();
 
   const retried = await home(root).spawnChild(root, {
     content: "Retry the same spawn",
@@ -737,18 +748,7 @@ it("keeps a worker's assignment in the put that first claims it, and never rewri
   if (!retried || "error" in retried) throw new Error("the retry was refused");
 
   expect(retried.id).toBe(claim.publicId);
-  expect(puts.put.mock.calls.map(putKeys)).toContainEqual(
-    expect.arrayContaining([`spawn:${root}:${requestId}`]),
-  );
-  expect(puts.put.mock.calls.map(putKeys)).toEqual([
-    [
-      `spawn:${root}:${requestId}`,
-      homeKey(claim.publicId),
-      remoteParentKey(claim.publicId),
-      `child-branch:${claim.publicId}`,
-      "homes:any",
-    ],
-  ]);
+  expect(puts.put.mock.calls.map(putKeys).flat()).not.toContain(`spawn:${root}:${requestId}`);
   expect(await adoptionOf(claim.publicId)).toMatchObject({ shard: "search-1" });
 }, 90_000);
 

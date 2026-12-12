@@ -663,6 +663,57 @@ it("builds a chief's delegation row from its own workspace, without the review m
   expect(root).not.toHaveProperty("parentId");
 });
 
+it("uses the facts prefix and checked lineage on a first worker push, then reuses trusted identity", async () => {
+  const publicId = mintPublicId();
+  const parent = mintPublicId();
+
+  const spies = await runInDurableObject(owner(), async (_, state) => {
+    await state.storage.put({
+      [`home:${publicId}`]: sessionObjectNameOf(publicId),
+      [remoteParentKey(publicId)]: parent,
+      "homes:any": true,
+    });
+
+    return { get: vi.spyOn(state.storage, "get").mockClear() };
+  });
+
+  const keys = () => spies.get.mock.calls.flatMap(storageKeys);
+  const at = Date.now();
+
+  const push = (seq: number) =>
+    owner().sessionFacts({
+      publicId,
+      seq,
+      at,
+      running: true,
+      row: {
+        id: publicId,
+        model: "gpt-6-sol",
+        title: "ACME worker",
+        repository: "",
+        updatedAt: at,
+      },
+    });
+
+  expect(await push(1)).toMatchObject({ stored: true });
+  expect.soft(keys()).not.toContain(remoteFactsKey(publicId));
+  expect.soft(keys().filter((key) => key === remoteParentKey(publicId))).toHaveLength(1);
+
+  await runInDurableObject(owner(), async (agent) => {
+    const view = await agent["remoteFacts"].view(true);
+    expect(view?.parents.get(publicId)).toBe(parent);
+  });
+  expect.soft(keys().filter((key) => key === remoteParentKey(publicId))).toHaveLength(1);
+
+  spies.get.mockClear();
+  expect(await push(2)).toMatchObject({ stored: true });
+  expect(
+    keys().filter(
+      (key) => key === `home:${publicId}` || key === remoteParentKey(publicId) || key === CHIEF_KEY,
+    ),
+  ).toEqual([]);
+});
+
 it("decides a chief's child from the record it already read, in one read and no write", async () => {
   mockFetch(async () => answer("Done"));
 
@@ -705,10 +756,13 @@ it("decides a chief's child from the record it already read, in one read and no 
     }),
   );
 
-  const spy = await runInDurableObject(owner(), (_, state) => ({
-    get: vi.spyOn(state.storage, "get"),
-    put: vi.spyOn(state.storage, "put"),
-  }));
+  const count = () =>
+    runInDurableObject(owner(), (_, state) => ({
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+    }));
+
+  let spy = await count();
 
   spy.get.mockClear();
   spy.put.mockClear();
@@ -734,6 +788,9 @@ it("decides a chief's child from the record it already read, in one read and no 
       chiefRecord(Number(parentConversation) as ConversationId),
     ),
   );
+
+  await abortAllDurableObjects();
+  spy = await count();
 
   spy.get.mockClear();
   spy.put.mockClear();

@@ -38,10 +38,9 @@ export default defineConfig({
   ],
   test: {
     isolate: false,
-    include: [
+    include:
       process.env.WEB_TEST_ACCESS === "required"
-        ? "test/worker/access.test.ts"
-        : "test/worker/http.test.ts",
-    ],
+        ? ["test/worker/access.test.ts"]
+        : ["test/worker/http.test.ts", "test/worker/session-objects.test.ts"],
   },
 });

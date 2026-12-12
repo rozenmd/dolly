@@ -260,7 +260,7 @@ it("accepts a parentless session's first push on owner's own origin record", asy
   expect(gets.filter((keys) => keys.includes(homeKey(id)))).toEqual([
     [expect.any(String), homeKey(id), sessionOriginKey(id), expect.any(String)],
   ]);
-  expect(counted).toEqual({ get: 4, put: 2, list: 1 });
+  expect(counted).toEqual({ get: 3, put: 2, list: 1 });
 });
 
 it("gives a parentless session a row with no parent, and writes its record once", async () => {
