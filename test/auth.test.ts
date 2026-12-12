@@ -1892,6 +1892,56 @@ describe("the legacy records in owner", () => {
 
     expect(await until(remaining, (left) => left === 0)).toBe(0);
   });
+
+  it("waits for the next hour instead of reporting an owner object from before the prune", async () => {
+    const lines: string[] = [];
+
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+
+    const prune = vi.spyOn(Agent.prototype, "authPruneLegacy").mockImplementation(() => {
+      throw new TypeError('The RPC receiver does not implement the method "authPruneLegacy".');
+    });
+
+    await hourly();
+
+    expect(
+      await until(
+        async () => prune.mock.calls.length,
+        (calls) => calls === 1,
+      ),
+    ).toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(lines.filter((line) => line.includes("auth_legacy_prune_failed"))).toEqual([]);
+
+    prune.mockRestore();
+  });
+
+  it("reports a prune the owner could not finish", async () => {
+    const lines: string[] = [];
+
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+
+    const prune = vi.spyOn(Agent.prototype, "authPruneLegacy").mockImplementation(() => {
+      throw new Error("the owner storage is unavailable");
+    });
+
+    await hourly();
+
+    expect(
+      await until(
+        async () => lines.find((line) => line.includes("auth_legacy_prune_failed")),
+        (line) => line !== undefined,
+      ),
+    ).toContain("the owner storage is unavailable");
+
+    prune.mockRestore();
+  });
 });
 
 async function authStorage() {

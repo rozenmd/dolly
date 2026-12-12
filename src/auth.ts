@@ -233,6 +233,14 @@ function cleanLabel(value: string | undefined) {
   return text.length > 0 ? text : undefined;
 }
 
+function missingRpc(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message.includes("does not implement the method") ||
+      error.message.includes('does not implement "'))
+  );
+}
+
 function cleanCountry(value: string | undefined) {
   if (value === undefined) return undefined;
 
@@ -410,6 +418,8 @@ export class Auth extends DurableObject<Env> {
         legacy: pruned.next ?? undefined,
       } satisfies Pruned);
     } catch (cause) {
+      if (missingRpc(cause)) return;
+
       console.error(
         JSON.stringify({
           event: "auth_legacy_prune_failed",
