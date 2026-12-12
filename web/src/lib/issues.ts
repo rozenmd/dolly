@@ -361,6 +361,13 @@ const CommentRecord = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+  /**
+   * Present only when the tracker tried to wake a session for this comment and could not:
+   * `unassigned`, `missing`, `gave-up` or `paused`. Absent for every other comment, and absent from
+   * an older Worker's answer. Read as a string, not those literals: a value this client does not
+   * know must still render a line (the generic one), never fail the whole thread's decode.
+   */
+  delivery: Schema.optional(Schema.String),
 });
 
 export type IssueComment = typeof CommentRecord.Type;
@@ -493,6 +500,122 @@ export function stableRequest(
   mint: () => string,
 ) {
   return held?.key === key ? held : { key, id: mint() };
+}
+
+/** What the sentence under an issue's comment box reads from a project. */
+export type ReplyProject = Pick<Project, "code" | "ownerSession" | "isGeneral">;
+
+/** The sentence when the project is assigned to a session: the reply wakes it. */
+export const REPLY_SENTENCE_SESSION = "Your reply is sent to this project's session.";
+
+/** The sentence for the general project, whose replies go to the chief of staff. */
+export const REPLY_SENTENCE_CHIEF = "Your reply is sent to the chief of staff.";
+
+/** The sentence when no session is assigned, so the reply wakes nobody. */
+export const REPLY_SENTENCE_NOBODY =
+  "No session is assigned to this project, so nobody is notified of your reply.";
+
+/**
+ * Who an owner's reply on this project's issue wakes, as one plain sentence: the general project's
+ * chief of staff, the assigned session, or nobody. The general project cannot have an owner (the
+ * server refuses one), so the two assigned cases cannot disagree. `undefined` — a project the
+ * loaded list does not hold — says nothing rather than claiming an assignment one way or the other.
+ */
+export function replySentence(project: ReplyProject | undefined): string | null {
+  if (project === undefined) return null;
+
+  if (isGeneralProject(project)) return REPLY_SENTENCE_CHIEF;
+
+  return project.ownerSession ? REPLY_SENTENCE_SESSION : REPLY_SENTENCE_NOBODY;
+}
+
+/** What a `delivery` value this client does not know still says: that it did not arrive. */
+export const REPLY_DELIVERY_UNKNOWN = "Not delivered.";
+
+/**
+ * One comment's delivery line, or null when it has no `delivery` (delivered, still pending, or an
+ * agent's comment). A value this client does not know still says "Not delivered." and offers Retry:
+ * the reply did not arrive, whatever the server called the reason.
+ */
+export function replyDeliveryLine(delivery: string | undefined): string | null {
+  switch (delivery) {
+    case undefined:
+      return null;
+    case "unassigned":
+      return "Not delivered: no session is assigned to this project.";
+    case "missing":
+      return "Not delivered: the project's session no longer exists.";
+    case "gave-up":
+      return "Not delivered: the session could not be reached.";
+    case "paused":
+      return "Not delivered: the project is archived or the tracker is off.";
+    default:
+      return REPLY_DELIVERY_UNKNOWN;
+  }
+}
+
+/** The answer a successful re-arm gives: the reply is pending again. */
+const ReplyRearmAnswer = Schema.Struct({
+  code: Schema.String,
+  commentId: Schema.Finite,
+  delivery: Schema.Literals(["pending"]),
+});
+
+/**
+ * `POST /api/projects/:code/issues/:number/comments/:comment/rearm`: retry one reply whose delivery
+ * failed. Only a reply in a failed state can be re-armed (anything else is the route's 409), and a
+ * comment the project does not hold is its 404. The request id makes the write replayable.
+ */
+export async function rearmIssueReply(
+  code: string,
+  number: number,
+  comment: number,
+  requestId: string = crypto.randomUUID(),
+): Promise<void> {
+  Schema.decodeUnknownSync(Schema.fromJsonString(ReplyRearmAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/issues/${number}/comments/${comment}/rearm`,
+      { requestId },
+    ),
+  );
+}
+
+/** What one Retry answer means for the line: clear it, reread the issue, or keep it and say so. */
+export type ReplyRetryOutcome = "pending" | "refetch" | "failed";
+
+/**
+ * Run one Retry and say what its answer means. Success clears the line (the reply is pending again).
+ * A 409 means the reply was no longer in a failed state, so the issue is reread and its own answer
+ * decides what shows. Every other failure (404, 5xx, a dropped connection) keeps the line and is
+ * reported beside it.
+ */
+export async function replyRetryOutcome(rearm: () => Promise<void>): Promise<ReplyRetryOutcome> {
+  try {
+    await rearm();
+
+    return "pending";
+  } catch (cause) {
+    return cause instanceof RequestError && cause.status === 409 ? "refetch" : "failed";
+  }
+}
+
+/**
+ * The Retry request id for one reply in one failed state. Retrying the same click again replays the
+ * same id (`stableRequest`), so a lost answer cannot turn into a second write; the shown state is
+ * part of the key, because a line that changed is a new intent.
+ */
+export function replyRetryRequest(
+  held: { readonly key: string; readonly id: string } | undefined,
+  code: string,
+  number: number,
+  comment: Pick<IssueComment, "id" | "delivery">,
+  mint: () => string,
+) {
+  return stableRequest(
+    held,
+    `${code}-${number}\u0000${comment.id}\u0000${comment.delivery ?? ""}`,
+    mint,
+  );
 }
 
 /** Comments oldest first by their own id, with a duplicate ignored. */

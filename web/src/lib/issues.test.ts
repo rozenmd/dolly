@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { RequestError } from "./api";
 import {
   ISSUE_STATUSES,
   STATUS_QUERIES,
@@ -21,6 +22,11 @@ import {
   parseIssueKey,
   parsePullReference,
   projectChoices,
+  rearmIssueReply,
+  replyDeliveryLine,
+  replyRetryOutcome,
+  replyRetryRequest,
+  replySentence,
   setProjectOwner,
   projectList,
   projectNeedsYou,
@@ -632,5 +638,180 @@ describe("isGeneralProject", () => {
     // An older Worker cannot say a renamed GEN is general; the dialog then offers the control, and
     // the server (which refuses GEN an owner) is still the authority on the write.
     expect(isGeneralProject({ code: "GENMAIN" })).toBe(false);
+  });
+});
+
+describe("reply sentence", () => {
+  const replyProject = (
+    ownerSession: string | null,
+    isGeneral = false,
+  ): Pick<Project, "code" | "ownerSession" | "isGeneral"> => ({
+    code: "ACME",
+    ownerSession,
+    isGeneral,
+  });
+
+  it("names the project's assigned session", () => {
+    expect(replySentence(replyProject("abcdefghijkl"))).toBe(
+      "Your reply is sent to this project's session.",
+    );
+  });
+
+  it("names the chief of staff for the general project, renamed or not", () => {
+    expect(replySentence(replyProject(null, true))).toBe(
+      "Your reply is sent to the chief of staff.",
+    );
+    expect(replySentence({ code: "GENMAIN", ownerSession: null, isGeneral: true })).toBe(
+      "Your reply is sent to the chief of staff.",
+    );
+  });
+
+  it("says nobody is notified when no session is assigned", () => {
+    expect(replySentence(replyProject(null))).toBe(
+      "No session is assigned to this project, so nobody is notified of your reply.",
+    );
+  });
+
+  it("says nothing about a project the loaded list does not hold", () => {
+    expect(replySentence(undefined)).toBeNull();
+  });
+});
+
+describe("reply delivery line", () => {
+  it("says each reason the tracker reports", () => {
+    expect(replyDeliveryLine("unassigned")).toBe(
+      "Not delivered: no session is assigned to this project.",
+    );
+    expect(replyDeliveryLine("missing")).toBe(
+      "Not delivered: the project's session no longer exists.",
+    );
+    expect(replyDeliveryLine("gave-up")).toBe("Not delivered: the session could not be reached.");
+    expect(replyDeliveryLine("paused")).toBe(
+      "Not delivered: the project is archived or the tracker is off.",
+    );
+  });
+
+  it("still says not delivered for a value this client does not know", () => {
+    expect(replyDeliveryLine("temporarily-unavailable")).toBe("Not delivered.");
+  });
+
+  it("says nothing without a delivery", () => {
+    expect(replyDeliveryLine(undefined)).toBeNull();
+  });
+
+  it("keeps the delivery field, known or unknown, when reading the thread", () => {
+    const base = threadWith([comment(1, "Delivered."), comment(2, "Unknown.")]);
+
+    expect(base.comments[0]?.delivery).toBeUndefined();
+
+    const answered = threadWith([
+      { ...comment(1, "Gave up."), delivery: "gave-up" },
+      { ...comment(2, "A newer reason."), delivery: "deferred" },
+    ]);
+
+    expect(answered.comments.map((entry) => entry.delivery)).toEqual(["gave-up", "deferred"]);
+  });
+});
+
+describe("reply retry", () => {
+  it("clears the line when the re-arm answers pending", async () => {
+    expect(await replyRetryOutcome(async () => undefined)).toBe("pending");
+  });
+
+  it("rereads the issue when the server says it was not in a failed state", async () => {
+    expect(
+      await replyRetryOutcome(async () => {
+        throw new RequestError("Only a reply whose delivery gave up can be retried", 409);
+      }),
+    ).toBe("refetch");
+  });
+
+  it("fails for a 404, a 5xx and a dropped connection", async () => {
+    for (const cause of [
+      new RequestError("Reply not found", 404),
+      new RequestError("The issue tracker is unavailable right now", 503),
+      new TypeError("Failed to fetch"),
+    ]) {
+      expect(
+        await replyRetryOutcome(async () => {
+          throw cause;
+        }),
+      ).toBe("failed");
+    }
+  });
+
+  it("keeps one request id for the same click and mints one for a changed line", () => {
+    let minted = 0;
+    const mint = () => `id-${(minted += 1)}`;
+    const failed = { id: 4, delivery: "gave-up" };
+
+    const first = replyRetryRequest(undefined, "ACME", 7, failed, mint);
+    const again = replyRetryRequest(first, "ACME", 7, failed, mint);
+    const changed = replyRetryRequest(again, "ACME", 7, { ...failed, delivery: "missing" }, mint);
+
+    expect(first.id).toBe("id-1");
+    expect(again.id).toBe("id-1");
+    expect(changed.id).toBe("id-2");
+    expect(minted).toBe(2);
+  });
+
+  it("POSTs the re-arm route with the request id and reads its pending answer", async () => {
+    const sent: { url: string; init?: RequestInit }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return new Response(JSON.stringify({ code: "ACME", commentId: 4, delivery: "pending" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      await rearmIssueReply("ACME", 7, 4, "request-one");
+
+      expect(sent[0]?.url).toBe("/api/projects/ACME/issues/7/comments/4/rearm");
+      expect(sent[0]?.init?.method).toBe("POST");
+      expect(JSON.parse(String(sent[0]?.init?.body))).toEqual({ requestId: "request-one" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("surfaces the server's 409 and refuses an answer that is not pending", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(
+          JSON.stringify({ error: "Only a reply whose delivery gave up can be retried" }),
+          {
+            status: 409,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    try {
+      await expect(rearmIssueReply("ACME", 7, 4, "request-one")).rejects.toMatchObject({
+        status: 409,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(JSON.stringify({ code: "ACME", commentId: 4, delivery: "delivered" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    try {
+      await expect(rearmIssueReply("ACME", 7, 4, "request-one")).rejects.toThrow();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
