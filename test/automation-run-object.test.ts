@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import {
   SELF,
+  createExecutionContext,
   abortAllDurableObjects,
   runDurableObjectAlarm,
   runInDurableObject,
@@ -27,6 +28,8 @@ import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
 import { remoteFactsKey } from "../src/session-facts";
 import { sessionDirKey } from "../src/session-directory";
+import { AutomationIngress } from "../src/automation-ingress";
+import ingress from "../src/ingress";
 import { AutomationDoc, failRun, recordRunSession } from "../src/automations";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
 import {
@@ -1758,6 +1761,40 @@ it("does not acknowledge a stop whose settle did not land, and settles it on the
     runEnd: { status: "succeeded" as const, summary: "The last turn's answer" },
   };
 
+  const fault = await runInDurableObject(owner(), (agent) => {
+    const snapshot = vi
+      .spyOn(agent["harness"], "snapshot")
+      .mockRejectedValueOnce(new Error("the settle's snapshot failed"));
+
+    const commit = agent["harness"].commit.bind(agent["harness"]);
+
+    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) =>
+      String(work).includes("settleRunBySession")
+        ? await commit(async (tx) => {
+            const doc = vi
+              .spyOn(tx, "doc")
+              .mockRejectedValueOnce(new Error("the settle's read failed"));
+
+            try {
+              return await work(tx);
+            } finally {
+              doc.mockRestore();
+            }
+          }, context)
+        : await commit(work, context);
+
+    return () => {
+      snapshot.mockRestore();
+      agent["harness"].commit = commit;
+    };
+  });
+
+  const readFailure = await owner().sessionFacts(stopped);
+
+  await runInDurableObject(owner(), () => fault());
+  expect(readFailure).toEqual({ stored: true, woke: false });
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+
   const real = await runInDurableObject(owner(), (agent) => {
     const commit = agent["harness"].commit.bind(agent["harness"]);
 
@@ -1769,7 +1806,7 @@ it("does not acknowledge a stop whose settle did not land, and settles it on the
     return commit;
   });
 
-  expect(await owner().sessionFacts(stopped)).toEqual({ stored: true, woke: false });
+  expect(await owner().sessionFacts(stopped)).toEqual({ stored: false, woke: false });
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
 
   await runInDurableObject(owner(), (agent) => {
@@ -1779,19 +1816,15 @@ it("does not acknowledge a stop whose settle did not land, and settles it on the
   expect(await owner().sessionFacts(stopped)).toEqual({ stored: false, woke: true });
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
 
-  await runInDurableObject(owner(), (agent) => {
-    const commit = agent["harness"].commit.bind(agent["harness"]);
-
-    agent["harness"].commit = async <T>(work: (tx: Tx) => T | Promise<T>, context: Context) =>
-      String(work).includes("settleRunBySession")
-        ? await Promise.reject(
-            new Error("a settled run's repeated push committed its settle again"),
-          )
-        : await commit(work, context);
-  });
+  const storage = await countStorage();
 
   expect(await owner().sessionFacts(stopped)).toEqual({ stored: false, woke: true });
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
+  expect(
+    storage.exec.mock.calls.filter(([sql]) =>
+      /^(insert|update|delete)\b/i.test(String(sql).trim()),
+    ),
+  ).toEqual([]);
 }, 60_000);
 
 it("never names a session on a row settled in the window between its put and its record", async () => {
@@ -3395,6 +3428,7 @@ it("answers the hosted duplicate when a stored creation loses its record race", 
       runKey: key,
       trigger: "webhook",
       at: now,
+      rowAt: now,
       startedAt: now,
       automation: state.automation,
       payload: '{"issue":"hosted race body"}',
@@ -3582,9 +3616,9 @@ it("releaseRun's row read stalls while a fall-back hosted commit lands", async (
   });
 
   const realRead = await runInDurableObject(owner(), (agent) => {
-    const real = agent["automationState"];
+    const real = agent["automationStateForRepair"];
 
-    agent["automationState"] = async (id) => {
+    agent["automationStateForRepair"] = async (id) => {
       const state = await real.call(agent, id);
 
       readReached();
@@ -3620,7 +3654,7 @@ it("releaseRun's row read stalls while a fall-back hosted commit lands", async (
   expect(await pending).toBe("open");
 
   await runInDurableObject(owner(), (agent) => {
-    agent["automationState"] = realRead;
+    agent["automationStateForRepair"] = realRead;
   });
 
   expect(requests).toHaveLength(1);
@@ -5034,3 +5068,225 @@ it("lets an object automation run and its worker use the tracker at a hosted run
     objectCost,
   );
 }, 90_000);
+
+it("repairs a one-off that crashed before its marker, after owner restarts", async () => {
+  model(() => answer("Repaired one-off"));
+  await switchOn();
+
+  const due = Date.now() + 120_000;
+  const fired = due + 1_000;
+
+  const automation = await create({
+    name: "Interrupted one-off",
+    prompt: "Do the thing",
+    runAt: new Date(due).toISOString(),
+  });
+
+  vi.spyOn(Date, "now").mockReturnValue(fired);
+  await runInDurableObject(owner(), async (agent) => {
+    const start = agent["startAutomationRun"];
+    agent["startAutomationRun"] = async () => {
+      throw new Error("owner died before its marker");
+    };
+
+    try {
+      await expect(agent["automations"].fireDue()).rejects.toThrow("owner died before its marker");
+    } finally {
+      agent["startAutomationRun"] = start;
+    }
+  });
+
+  expect(await stored("owner", `create-open:run:${automation.id}:schedule:${due}`)).toBeUndefined();
+  expect((await runsOf(automation.id))[0]).toMatchObject({
+    status: "running",
+    trigger: "schedule",
+  });
+
+  await abortAllDurableObjects();
+  vi.spyOn(Date, "now").mockReturnValue(fired + 60_000);
+  expect((await runByHand(automation.id)).body).toEqual({
+    error: "This automation is already running",
+  });
+
+  await alarmAt(fired + 60_000);
+
+  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+
+  const rows = await runInDurableObject(
+    owner(),
+    async (agent) =>
+      (await agent["harness"].snapshot(AutomationDoc, automation.id, BACKGROUND_CONTEXT))?.state
+        ?.runs,
+  );
+
+  expect(rows).toEqual([
+    expect.objectContaining({ key: `schedule:${due}`, trigger: "schedule", at: fired }),
+  ]);
+});
+
+it("bounds a hung inline begin and repairs the same session", async () => {
+  model(() => answer("Repaired begin"));
+  await switchOn();
+
+  const automation = await create({ name: "Hung begin", prompt: "Do the thing" });
+  const hung = Promise.withResolvers<never>();
+  const begin = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(() => hung.promise);
+  const realSetTimeout = globalThis.setTimeout;
+
+  const timer = vi
+    .spyOn(globalThis, "setTimeout")
+    .mockImplementation((handler, ms, ...args) =>
+      realSetTimeout(() => handler(...args), ms === RUN_CREATION_STALL_MS ? 1 : ms),
+    );
+
+  const inFlight = runByHand(automation.id);
+
+  try {
+    const response = await Promise.race([
+      inFlight,
+      new Promise<"hung">((resolve) => realSetTimeout(() => resolve("hung"), 1_000)),
+    ]);
+
+    expect(response).not.toBe("hung");
+    expect(begin).toHaveBeenCalledTimes(1);
+    const [row] = await runsOf(automation.id);
+
+    expect(row).toMatchObject({ status: "running", sessionId: expect.any(String) });
+    begin.mockRestore();
+    timer.mockRestore();
+    await alarmAt(Date.now() + 60_000);
+    await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+    expect(await runsOf(automation.id)).toEqual([
+      expect.objectContaining({ sessionId: row?.sessionId, summary: "Repaired begin" }),
+    ]);
+  } finally {
+    hung.reject(new Error("release hung begin"));
+    await inFlight.catch(() => undefined);
+  }
+});
+
+it("retries an unproven webhook body through ingress, including across a restart and after settle", async () => {
+  const requests = model(() => answer("Ingress answer"));
+  await switchOn();
+
+  const automation = await create({ name: "Ingress retry", prompt: "Triage", webhook: true });
+  const delivery = "ingress-restart";
+  const key = `webhook:${delivery}`;
+  const id = minted();
+  const at = Date.now();
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    await agent["harness"].commit(async (tx) => {
+      const current = (await tx.doc(AutomationDoc, automation.id, null)).state;
+
+      if (!current) throw new Error("missing automation");
+
+      current.runs.unshift({ key, trigger: "webhook", at, status: "running", publicId: id });
+      current.requests[key] = { at, publicId: id };
+    }, BACKGROUND_CONTEXT);
+    await state.storage.put({
+      [homeKey(id)]: sessionObjectNameOf(id),
+      [sessionOriginKey(id)]: { kind: "automation", automationId: automation.id, at },
+      [`create-open:run:${automation.id}:${key}`]: { broken: true },
+    });
+  });
+
+  const hook = (body: string) =>
+    ingress.request(
+      `https://ingress${automation.webhookPath!}`,
+      { method: "POST", body, headers: { "Idempotency-Key": delivery } },
+      { AUTOMATIONS: new AutomationIngress(createExecutionContext(), env) },
+    );
+
+  expect((await hook("Ingress body")).status).toBe(503);
+  expect(requests).toHaveLength(0);
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${automation.id}:${key}`, id),
+  );
+  await abortAllDurableObjects();
+
+  const accepted = await hook("Ingress body");
+
+  expect(accepted.status).toBe(200);
+  expect(await accepted.json()).toEqual({ sessionId: id });
+  await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+  await abortAllDurableObjects();
+
+  const duplicate = await hook("This duplicate must not run");
+
+  expect(duplicate.status).toBe(200);
+  expect(await duplicate.json()).toEqual({ sessionId: id });
+  expect(await runsOf(automation.id)).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+  expect(await transcript(id)).toContain("Ingress body");
+  expect(await transcript(id)).not.toContain("This duplicate must not run");
+});
+
+it("settles a pre-record claim only after the creation window and a definitive no-begin", async () => {
+  await switchOn();
+  const automation = await create({ name: "Pre-record fence", prompt: "Do the thing" });
+  const adopt = vi.spyOn(Agent.prototype, "adopt").mockResolvedValue({ error: "No adoption" });
+  const attempted = Date.now();
+  const run = await runByHand(automation.id);
+  const marker = `create-open:run:${automation.id}:manual:${run.requestId}`;
+
+  expect(run.body).toMatchObject({ error: "No adoption" });
+  expect(await stored("owner", marker)).toEqual(expect.any(String));
+  await alarmAt(attempted + 60_000);
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+
+  await alarmAt(attempted + RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 5_000);
+  expect((await runsOf(automation.id))[0]).toMatchObject({
+    status: "failed",
+    error: "No adoption",
+  });
+  expect(await stored("owner", marker)).toBeUndefined();
+  adopt.mockRestore();
+});
+
+it("reconciles an explicitly gone run home on its owner alarm but not a transient read failure", async () => {
+  await switchOn();
+  const automation = await create({ name: "Gone run home", prompt: "Do the thing" });
+  const id = minted();
+  const now = Date.now();
+
+  const restore = await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, automation.id, null)).state;
+
+      if (!state) throw new Error("missing automation");
+
+      state.runs.unshift({
+        key: "manual:gone",
+        trigger: "manual",
+        at: now,
+        status: "running",
+        publicId: id,
+      });
+    }, BACKGROUND_CONTEXT);
+
+    await agent["armWebCreationRepair"]();
+    const home = agent["homeStub"];
+    agent["homeStub"] = async (publicId) => {
+      if (publicId === id) throw new Error("home lookup interrupted");
+
+      return home.call(agent, publicId);
+    };
+
+    return () => {
+      agent["homeStub"] = home;
+    };
+  });
+
+  await alarmAt(now + 60_000);
+  expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+  await runInDurableObject(owner(), () => restore());
+
+  await alarmAt(now + 120_000);
+  expect((await runsOf(automation.id))[0]).toMatchObject({
+    status: "failed",
+    sessionId: id,
+    error: "The run ended without reporting back",
+  });
+});
