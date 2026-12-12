@@ -310,21 +310,31 @@ async function top(page: Page) {
   });
 }
 
-/** One evidence frame at 1440, a 2x crop at 1280, the same pair at 390, and the phone controls. */
-async function frames(page: Page, name: string, region: string) {
+/**
+ * One evidence frame at 1440, a 2x crop at 1280, the same pair at 390, and the phone controls. A
+ * `focus` scrolls that element into the phone frame, for a row a narrow screen puts below the fold.
+ */
+async function frames(page: Page, name: string, region: string, focus?: string) {
   if (!screens) return;
+
+  const place = async () => {
+    if (!focus) return top(page);
+
+    await page.locator(focus).evaluate((element) => element.scrollIntoView({ block: "center" }));
+    await sleep(150);
+  };
 
   await mkdir(dir, { recursive: true });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await top(page);
+  await place();
   await sleep(350);
   await page.screenshot({ path: join(dir, `${name}-after-1440.png`) });
   await page.setViewportSize({ width: 1280, height: 900 });
-  await top(page);
+  await place();
   await sleep(250);
   await crop(page, region, `${name}-after-1280-2x`);
   await page.setViewportSize({ width: 390, height: 844 });
-  await top(page);
+  await place();
   await sleep(350);
   await page.screenshot({ path: join(dir, `${name}-after-390.png`) });
   await measure(page, `${name}-after-390`, region);
@@ -666,7 +676,7 @@ test("the phone stacks the rows and keeps every target 44 tall", async ({ page }
   expect(confirm).toHaveLength(2);
 
   for (const target of confirm) expect(target.height).toBeGreaterThanOrEqual(44);
-  await frames(page, "phone-confirm", ".settings-section");
+  await frames(page, "phone-confirm", ".settings-section", ".device-confirm");
 });
 
 test("the phone's banner sits above the header, two lines at most", async ({ page }) => {
@@ -695,6 +705,16 @@ test("the phone's banner sits above the header, two lines at most", async ({ pag
   expect(layout.banner?.y ?? -1).toBe(0);
   expect(layout.banner?.y ?? -1).toBeLessThan(layout.header?.y ?? -1);
   expect(layout.lines).toBeLessThanOrEqual(2);
+
+  // The sentence keeps the room it needs; the button is full width under it and 44 tall.
+  const text = await page.locator(".auth-banner-text").evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+
+    return { width: rect.width, height: rect.height };
+  });
+
+  expect(text.width).toBeGreaterThan(100);
+  expect(text.height).toBeGreaterThan(0);
 
   const reload = (await boxes(page, ".auth-banner"))[0];
   expect(reload.height).toBeGreaterThanOrEqual(44);
