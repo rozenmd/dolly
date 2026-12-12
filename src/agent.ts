@@ -6186,6 +6186,171 @@ export class Agent extends DurableObject<Env> {
     return enabled ? { inbox: true } : {};
   }
 
+  /** The reviews waiting on this session's review: `github-waiters`, thread keys only. */
+  private static readonly GITHUB_WAITERS_KEY = "github-waiters";
+
+  /** How many waiting reviews one predecessor keeps, and how long one may sit there. */
+  private static readonly GITHUB_WAITERS_MAX = 32;
+  private static readonly GITHUB_WAITERS_TTL_MS = 7 * 24 * 60 * 60_000;
+
+  /**
+   * Register a review's thread as waiting on THIS session's review: called by the waiting review's
+   * `owner` (`githubPrompt`'s `notYet`) on the predecessor's own object, so the wait lives where the
+   * thing waited on lives. Thread keys only - no session id, no delivery, no secret - bounded, and
+   * cleaned on every write: an entry older than a week is dropped, because a review that has not run
+   * in a week is not going to be woken by this record.
+   */
+  async githubWaitForReview(waiter: string): Promise<{ waiting: true }> {
+    const now = Date.now();
+
+    await this.ctx.storage.transaction(async (tx) => {
+      const stored = await tx.get<{ threads: string[]; at: number }>(Agent.GITHUB_WAITERS_KEY);
+
+      const live = (stored?.threads ?? []).filter(
+        (thread) => now - (stored?.at ?? 0) < Agent.GITHUB_WAITERS_TTL_MS && thread !== undefined,
+      );
+
+      if (live.includes(waiter)) return;
+
+      await tx.put(Agent.GITHUB_WAITERS_KEY, {
+        threads: [...live, waiter].slice(-Agent.GITHUB_WAITERS_MAX),
+        at: now,
+      });
+    });
+
+    return { waiting: true };
+  }
+
+  /**
+   * Wake this object's own delivery task: the nudge a predecessor sends when it ends. The sleeping
+   * task is REPLACED by one with the same input and the same per-head request id (so the model sees
+   * one submission), exactly as a CI wait is nudged, and the old one is aborted. Nothing is created
+   * for a task that is not waiting.
+   */
+  async nudgeReview(): Promise<{ nudged: boolean }> {
+    if (this.role !== "session") return { nudged: false };
+
+    const adopted = this.adopted;
+
+    if (adopted === undefined) return { nudged: false };
+
+    const state = await this.harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+
+    for (const entry of Object.values(state?.deliveries ?? {})) {
+      // SAFETY: `tx.task` answers the record this object wrote for that id, which `githubDeliver`
+      // stored with the delivery as its input.
+      const task = await this.harness.commit(
+        async (tx) => (await tx.task(entry.task)) ?? undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      if (task === undefined) continue;
+
+      const status = task.state.status;
+
+      const input = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubDeliverySchema)(task.input),
+      );
+
+      if (status !== "sleeping" && status !== "waiting") continue;
+
+      if (input === undefined) continue;
+
+      const created: TaskId<null> = await this.harness.commit(
+        (tx) =>
+          tx.createTask(this.sessionGithubTask, input, {
+            conversationId: adopted.conversation,
+            ownership: { kind: "conversation" },
+            background: true,
+          }),
+        BACKGROUND_CONTEXT,
+      );
+
+      await this.harness.abortTask(entry.task, BACKGROUND_CONTEXT).catch(() => undefined);
+
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(GitHubDeliveries);
+        doc.deliveries[deliveryKey(input)] = { task: created, at: Date.now() };
+      }, BACKGROUND_CONTEXT);
+
+      await this.arm({ active: true });
+
+      return { nudged: true };
+    }
+
+    return { nudged: false };
+  }
+
+  /**
+   * `owner.githubReviewEnded(caller, threadKey)`: the predecessor's object says its review's delivery
+   * ended. `owner` authorises the caller from its own record (`threads[threadKey].publicId` must be
+   * the object named by `caller`), finds the reviews that name this one as their predecessor in its
+   * own records, and nudges each: an object-hosted waiter through its own object, an `owner`-hosted
+   * one by replacing its own sleeping task. It writes nothing.
+   */
+  async githubReviewEnded(caller: string, threadKey: string): Promise<{ ok: boolean }> {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const recorded = threads?.threads[threadKey]?.publicId;
+    const publicId = recorded === undefined ? undefined : parsePublicId(recorded);
+
+    if (publicId === undefined || sessionObjectName(publicId) !== caller) return { ok: false };
+
+    for (const [key, thread] of Object.entries(threads?.threads ?? {})) {
+      if (thread.previous !== threadKey) continue;
+
+      const waiting = thread.publicId === undefined ? undefined : parsePublicId(thread.publicId);
+
+      if (waiting !== undefined) {
+        await this.env.AGENT.getByName(sessionObjectName(waiting))
+          .nudgeReview()
+          .catch(() => undefined);
+
+        continue;
+      }
+
+      const delivery = reviewThreadDeliveryKey(key);
+      const task = delivery === undefined ? undefined : thread.events[delivery];
+
+      if (task !== undefined) await this.nudgeOwnTask(task).catch(() => undefined);
+    }
+
+    return { ok: true };
+  }
+
+  /** Replace one of `owner`'s own sleeping delivery tasks with one carrying the same input. */
+  private async nudgeOwnTask(taskId: TaskId<null>) {
+    const record = await this.harness.commit(async (tx) => (await tx.task(taskId)) ?? undefined, BACKGROUND_CONTEXT);
+
+    if (record === undefined) return;
+
+    const status = record.state.status;
+
+    const input = Option.getOrUndefined(
+      Schema.decodeUnknownOption(GitHubDeliverySchema)(record.input),
+    );
+
+    if (status !== "sleeping" && status !== "waiting") return;
+
+    if (input === undefined) return;
+
+    const conversationId = record.conversationId;
+
+    if (conversationId === undefined) return;
+
+    await this.harness.commit(
+      (tx) =>
+        tx.createTask(this.githubTask, input, {
+          conversationId,
+          ownership: { kind: "conversation" },
+          background: true,
+        }),
+      BACKGROUND_CONTEXT,
+    );
+
+    await this.harness.abortTask(taskId, BACKGROUND_CONTEXT).catch(() => undefined);
+    await this.arm({ active: true });
+  }
+
   /**
    * `owner.githubThreadHost`: which session hosts this thread, asked by its inbox before the inbox
    * delivers (`GitHubInbox.deliver`). Answered from `owner`'s own record, never from the caller.
