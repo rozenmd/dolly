@@ -1328,6 +1328,26 @@ it("keeps the creation refusal warning for a failed inbox creation", async () =>
   expect(await inbox.pending(key, "11")).toEqual({ pending: true });
 });
 
+it("keeps the creation failure warning for an exception during inbox creation", async () => {
+  await switchGitHubOn();
+  const held = holdAlarm();
+  const key = threadKey();
+  const inbox = inboxOf(key);
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(Agent.prototype, "begin").mockRejectedValueOnce(new Error("The setup did not finish."));
+
+  expect(await inbox.accept(key, comment(11))).toMatchObject({ accepted: true });
+  await held.drain(inbox);
+
+  expect(warnings).toHaveBeenCalledWith("github_inbox_create_failed", {
+    event: "github_inbox_create_failed",
+    name: "Error",
+    message: "The setup did not finish.",
+  });
+  expect(warnings).not.toHaveBeenCalledWith("github_inbox_host_failed", expect.anything());
+  expect(await inbox.pending(key, "11")).toEqual({ pending: true });
+});
+
 it("warns about an inbox thread mismatch outside the storage transaction", async () => {
   holdAlarm();
   const named = threadKey(8);
