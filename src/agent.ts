@@ -2450,6 +2450,13 @@ const webClaimKey = (requestId?: string) =>
 const WEB_OPEN_PREFIX = "create-open:";
 
 const webOpenKey = (publicId: string) => `${WEB_OPEN_PREFIX}${publicId}`;
+const isWebOpenKey = (key: string) => {
+  if (!key.startsWith(WEB_OPEN_PREFIX)) return false;
+
+  const id = key.slice(WEB_OPEN_PREFIX.length);
+
+  return parsePublicId(id) === id;
+};
 
 /**
  * The common prefix of the web, automation and GitHub creation markers in `owner`'s storage.
@@ -6184,11 +6191,7 @@ export class Agent extends DurableObject<Env> {
 
     // One batched read of the claims those markers name: the creation is rebuilt from its own record.
     const claimKeys = [...open].flatMap(([marker, value]) =>
-      !marker.startsWith(RUN_OPEN_PREFIX) &&
-      !marker.startsWith(GITHUB_CLAIM_PREFIX) &&
-      Predicate.isString(value)
-        ? [value]
-        : [],
+      isWebOpenKey(marker) && Predicate.isString(value) ? [value] : [],
     );
 
     const recorded =
@@ -6213,11 +6216,12 @@ export class Agent extends DurableObject<Env> {
         continue;
       }
 
-      if (!Predicate.isString(value)) continue;
-
-      // A web creation's marker names its claim: finish it from its own record, which is also what
-      // a chief's marker is (`finishOpenCreation`).
-      const outcome = await this.finishOpenCreation(value, recorded.get(value));
+      // A web creation's marker names its claim, including for chief. A later marker type may
+      // also contain a string, but must not accidentally dispatch work through the web handler.
+      const outcome =
+        isWebOpenKey(marker) && Predicate.isString(value)
+          ? await this.finishOpenCreation(value, recorded.get(value))
+          : "unreadable";
 
       if (outcome === "unreadable") {
         // Not a creation this build can finish: say so once, leave it exactly as it is, and count it for
@@ -6226,7 +6230,7 @@ export class Agent extends DurableObject<Env> {
           this.unreadableWebClaims.add(marker);
           console.warn("web_creation_unreadable", {
             event: "web_creation_unreadable",
-            claim: value,
+            marker,
           });
         }
 
@@ -10658,7 +10662,7 @@ export class Agent extends DurableObject<Env> {
         // adapter reads this refusal as `retry`: it would keep the watch on this rung every sweep, so
         // a stuck draft would never reach the owner's Feed. Automation keeps the path it had.
         if (
-          adopted.kind !== "automation" &&
+          (adopted.kind === "web" || adopted.kind === "github") &&
           adopted.parentPublicId === undefined &&
           input.automated !== true
         ) {
@@ -11298,7 +11302,8 @@ export class Agent extends DurableObject<Env> {
       if (resend !== undefined) {
         const answer = await this.sendRemoteFacts(resend);
 
-        if (resend.reviewOutcome !== undefined) this.reviewOutcomeSent = true;
+        if (!this.reviewOutcomeSent && resend.reviewOutcome !== undefined)
+          this.reviewOutcomeSent = true;
 
         // `woke` is absent only for a definitive answer (no home, or newer facts already stored):
         // there is nothing to converge on. `false` is owner not having completed the wake.
@@ -11351,7 +11356,9 @@ export class Agent extends DurableObject<Env> {
       // A stop's wake is owed from the moment the push is sent: `owner` may store it and then be
       // evicted before answering, which rejects this RPC. Keeping the push before the await is
       // what makes the retry replay the stop (and its wake) instead of a newer running state.
-      if (!pushed.running) {
+      if (!pushed.running || (!this.reviewOutcomeSent && pushed.reviewOutcome !== undefined)) {
+        // An unacknowledged terminal outcome also needs an exact retry if owner stored it but
+        // failed to answer, even if another task still makes the sidebar row look busy.
         this.factsWakePending = pushed;
         this.factsWakeAttempts = 1;
       }
@@ -11369,7 +11376,12 @@ export class Agent extends DurableObject<Env> {
         return;
       }
 
-      if (pushed.running) return;
+      if (pushed.running) {
+        this.factsWakePending = undefined;
+        this.factsWakeAttempts = 0;
+
+        return;
+      }
 
       // The row is stored; a stop is done only once its wake is confirmed. Keep this exact push,
       // same seq, so the resend cannot store a second row or bump the list again.
@@ -11380,13 +11392,18 @@ export class Agent extends DurableObject<Env> {
       } else retry = true;
     } catch {
       retry = true;
-      this.factsPending = true;
+      // Until the outcome is acknowledged, retry the same sequence even on RPC rejection. Creating
+      // a new sequence after an ambiguous reply could turn one terminal write into two.
+      const terminalRetry =
+        !this.reviewOutcomeSent && this.factsWakePending?.reviewOutcome !== undefined;
+
+      if (!terminalRetry) this.factsPending = true;
 
       // A rejected send is one attempt too: an unreachable `owner` must not hold the row for ever.
       if (this.factsWakePending !== undefined) {
         this.factsWakeAttempts += 1;
 
-        if (this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
+        if (!terminalRetry && this.factsWakeAttempts >= REMOTE_FACTS_WAKE_ATTEMPTS) {
           this.factsWakePending = undefined;
           this.factsWakeAttempts = 0;
         }

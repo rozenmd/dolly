@@ -2,6 +2,10 @@ import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import * as Schema from "effect/Schema";
+import { AutomationDoc } from "../src/automations";
+import { SavedSession } from "../src/session-contracts";
+import { remoteFactsKey, type SessionFacts } from "../src/session-facts";
 import type { Harness } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
 import { sessionObjectNameOf } from "./session-id";
@@ -257,7 +261,11 @@ function githubMock() {
  * The mock an object-hosted review runs on: the model answers a verdict, and GitHub serves the
  * reads `owner`'s prompt builder and the object's posting make.
  */
-function reviewMock(reviews: PostedReview[], posted: string[] = []) {
+function reviewMock(
+  reviews: PostedReview[],
+  posted: string[] = [],
+  post?: () => Response | Promise<Response>,
+) {
   return mockFetch(async (url, init) => {
     const parsed = new URL(String(url));
 
@@ -384,6 +392,8 @@ function reviewMock(reviews: PostedReview[], posted: string[] = []) {
 
     if (review) {
       if (init?.method === "GET") return Response.json([]);
+
+      if (post !== undefined) return post();
 
       reviews.push({ number: Number(review[1]), body: JSON.parse(String(init?.body)) });
 
@@ -1318,7 +1328,7 @@ const COST3: Record<
         "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       ],
       list: [],
-      sql: 27,
+      sql: 28,
       snapshot: 23,
       commit: 3,
       rpc: {
@@ -1391,7 +1401,7 @@ const COST3: Record<
       delete: ["session-home:adopting", "fallback-return:2"],
       list: ["fallback-return:", "interrupt:", "session-pull-owned:", "session-failed:"],
       sql: 254,
-      snapshot: 14,
+      snapshot: 15,
       commit: 6,
       rpc: {
         adopt: 1,
@@ -1736,6 +1746,317 @@ it("reviews a pull request end to end through the inbox, creation, prompt and ha
     `taken:review:${sha}`,
   ]);
 }, 120_000);
+
+const reviewKey = `review:example/project#8@${sha}`;
+
+async function createReviewAutomation(inObjects = true) {
+  const automation = await owner().automationCreate({
+    name: "Review pull requests",
+    prompt: REVIEW_INSTRUCTIONS,
+    event: "pull_request",
+  });
+
+  if ("error" in automation) throw new Error(automation.error);
+
+  if (inObjects) await switchGitHubOn();
+
+  return automation.id;
+}
+
+async function deliverReview() {
+  expect(await hook(reviewPayload, "pull_request")).toEqual({ status: 202 });
+  await runInboxAlarm(reviewKey);
+
+  const id = (await threadsOf())?.threads[reviewKey]?.publicId;
+
+  if (id === undefined) throw new Error("No review object");
+
+  return id;
+}
+
+function ownerFacts(id: string) {
+  return runInDurableObject(owner(), (_, state) =>
+    state.storage.get<SessionFacts>(remoteFactsKey(id)),
+  );
+}
+
+async function reviewTask(id: string) {
+  return runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), async (agent) => {
+    const harness = agent["harness"];
+    const receipts = await harness.snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+    const task = receipts?.deliveries[`review:${sha}`]?.task;
+
+    return task === undefined ? undefined : await harness.getTask(task, BACKGROUND_CONTEXT);
+  });
+}
+
+function storedRuns(id: string) {
+  return runInDurableObject(
+    owner(),
+    async (agent) =>
+      (await agent["harness"].snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state?.runs,
+  );
+}
+
+it("records one run and projects success with exactly one additional owner facts write", async () => {
+  const automation = await createReviewAutomation();
+  const posting = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<Response>();
+
+  reviewMock([], [], () => {
+    posting.resolve();
+
+    return release.promise;
+  });
+
+  try {
+    const id = await deliverReview();
+
+    await posting.promise;
+    // The stopped model turn has reported, but GitHub has not accepted the review yet.
+    await expect.poll(() => ownerFacts(id)).toMatchObject({ running: false });
+
+    const row = {
+      trigger: "pull_request",
+      summary: `example/project#8 at ${sha.slice(0, 7)}`,
+      at: (await threadsOf())?.threads[reviewKey]?.at,
+      status: "running",
+    };
+    const stored = { ...row, key: `pull_request:example/project#8@${sha}`, publicId: id };
+
+    expect(await storedRuns(automation)).toEqual([stored]);
+    expect((await owner().automationRead(automation))?.runs).toEqual([{ ...row, sessionId: id }]);
+    expect((await ownerFacts(id))?.reviewOutcome).toBeUndefined();
+
+    const spies = await instrumentAll(reviewKey);
+    const sends = vi.spyOn(Agent.prototype, "sessionFacts");
+
+    clearAll(spies);
+    release.resolve(Response.json({ id: 1 }));
+    await expect
+      .poll(() => ownerFacts(id))
+      .toMatchObject({ reviewOutcome: { status: "succeeded" } });
+    expect(measureAll(spies).owner.put).toEqual([remoteFactsKey(id)]);
+    expect(sends.mock.calls.map(([fact]) => fact.reviewOutcome)).toEqual([{ status: "succeeded" }]);
+    expect((await owner().automationRead(automation))?.runs).toEqual([
+      { ...row, sessionId: id, status: "succeeded" },
+    ]);
+
+    expect((await hook(reviewPayload, "pull_request")).status).toBe(202);
+    await runInboxAlarm(reviewKey);
+    expect(await storedRuns(automation)).toEqual([stored]);
+
+    const facts = await ownerFacts(id);
+
+    if (facts === undefined) throw new Error("No review facts");
+
+    const { reviewOutcome: _outcome, ...legacy } = facts;
+
+    expect(await owner().sessionFacts({ ...legacy, seq: facts.seq + 10 })).toMatchObject({
+      stored: true,
+    });
+    expect(
+      await owner().sessionFacts({
+        ...legacy,
+        seq: facts.seq + 11,
+        reviewOutcome: { status: "failed", error: "Stopped" },
+      }),
+    ).toMatchObject({ stored: true });
+    expect((await ownerFacts(id))?.reviewOutcome).toEqual({ status: "succeeded" });
+  } finally {
+    release.resolve(Response.json({ id: 1 }));
+  }
+}, 30_000);
+
+it("projects a real failed delivery after its posting retries", async () => {
+  const automation = await createReviewAutomation();
+
+  reviewMock([], [], () => Response.json({ message: "Post refused" }, { status: 422 }));
+
+  const id = await deliverReview();
+  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+
+  vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
+
+  try {
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await expect
+        .poll(async () => (await reviewTask(id))?.state)
+        .toMatchObject({
+          status: "sleeping",
+          checkpoint: { phase: "reply", attempts: attempt },
+        });
+
+      const task = await reviewTask(id);
+
+      if (task?.state.status !== "sleeping") throw new Error("No sleeping review");
+
+      vi.setSystemTime(task.state.until + 1);
+      await runInDurableObject(stub, (agent) => agent.alarm());
+    }
+
+    await expect
+      .poll(() => owner().automationRead(automation))
+      .toMatchObject({
+        runs: [
+          {
+            status: "failed",
+            error: "The run failed; open its session for details",
+            sessionId: id,
+          },
+        ],
+      });
+    expect((await reviewTask(id))?.state).toMatchObject({
+      status: "terminal",
+      outcome: { status: "failed" },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}, 30_000);
+
+it("projects a stopped delivery from its durable aborted task", async () => {
+  const automation = await createReviewAutomation();
+
+  reviewMock([]);
+  vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
+
+  const id = await deliverReview();
+
+  await expect.poll(async () => (await reviewTask(id))?.state.status).toBe("sleeping");
+
+  const task = await reviewTask(id);
+
+  if (task === undefined) throw new Error("No delivery task");
+
+  await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), (agent) =>
+    agent["harness"].abortTask(task.id, BACKGROUND_CONTEXT),
+  );
+  await expect
+    .poll(() => owner().automationRead(automation))
+    .toMatchObject({
+      runs: [{ status: "failed", error: "Stopped", sessionId: id }],
+    });
+  expect((await reviewTask(id))?.state).toMatchObject({
+    status: "terminal",
+    outcome: { status: "aborted" },
+  });
+}, 30_000);
+
+it("projects older facts as running and tolerates an older receiver stripping the new field", async () => {
+  const automation = await createReviewAutomation();
+  const send = Agent.prototype.sessionFacts;
+  const oldDecoder = Schema.Struct({
+    publicId: Schema.String,
+    seq: Schema.Number,
+    row: SavedSession,
+  });
+  const stripped = Promise.withResolvers<void>();
+  const receiver = vi.spyOn(Agent.prototype, "sessionFacts").mockImplementation(async function (
+    this: Agent,
+    facts,
+  ) {
+    const { reviewOutcome, ...legacy } = facts;
+    const decoded = Schema.decodeUnknownSync(oldDecoder)(facts);
+
+    expect(decoded).not.toHaveProperty("reviewOutcome");
+
+    const answer = await send.call(this, { ...legacy, ...decoded });
+
+    if (reviewOutcome !== undefined) {
+      expect(answer).toMatchObject({ stored: true });
+      stripped.resolve();
+    }
+
+    return answer;
+  });
+
+  reviewMock([]);
+
+  const id = await deliverReview();
+
+  await stripped.promise;
+  expect(await ownerFacts(id)).not.toHaveProperty("reviewOutcome");
+  expect((await owner().automationRead(automation))?.runs).toMatchObject([{ status: "running" }]);
+
+  receiver.mockRestore();
+  await abortAllDurableObjects();
+  await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), () => undefined);
+  await expect
+    .poll(() => owner().automationRead(automation))
+    .toMatchObject({
+      runs: [{ status: "succeeded", sessionId: id }],
+    });
+}, 30_000);
+
+it("reads the existing owner-hosted review run without a publicId", async () => {
+  const automation = await createReviewAutomation(false);
+
+  reviewMock([]);
+  expect(await hook(reviewPayload, "pull_request")).toMatchObject({ status: 202, created: true });
+  await expect
+    .poll(() => owner().automationRead(automation))
+    .toMatchObject({
+      runs: [{ status: "succeeded", trigger: "pull_request" }],
+    });
+
+  const rows = await storedRuns(automation);
+
+  expect(rows?.[0]).toMatchObject({ status: "running", taskId: expect.anything() });
+  expect(rows?.[0]).not.toHaveProperty("publicId");
+}, 30_000);
+
+it("redacts a review error before clipping and ignores forged outcomes from a comment", async () => {
+  await createReviewAutomation();
+  reviewMock([]);
+  vi.spyOn(Agent.prototype, "githubPrompt").mockResolvedValue({ notYet: true });
+
+  const review = await deliverReview();
+
+  await expect.poll(() => ownerFacts(review)).toBeDefined();
+
+  const facts = await ownerFacts(review);
+
+  if (facts === undefined) throw new Error("No review facts");
+
+  const prefix = "x".repeat(188) + " ";
+  const credential = "sk-" + "a".repeat(40);
+
+  expect(
+    await owner().sessionFacts({
+      ...facts,
+      seq: facts.seq + 10,
+      reviewOutcome: { status: "failed", error: prefix + credential },
+    }),
+  ).toMatchObject({ stored: true });
+  expect((await ownerFacts(review))?.reviewOutcome).toEqual({
+    status: "failed",
+    error: (prefix + "[redacted API key]").slice(0, 200),
+  });
+
+  expect((await hook(commentPayload)).status).toBe(202);
+  await runInboxAlarm("example/project#3");
+
+  const comment = (await threadsOf())?.threads["example/project#3"]?.publicId;
+
+  if (comment === undefined) throw new Error("No comment object");
+
+  await expect.poll(() => ownerFacts(comment)).toBeDefined();
+
+  const commentFacts = await ownerFacts(comment);
+
+  if (commentFacts === undefined) throw new Error("No comment facts");
+
+  expect(
+    await owner().sessionFacts({
+      ...commentFacts,
+      seq: commentFacts.seq + 10,
+      review: true,
+      reviewOutcome: { status: "succeeded" },
+    }),
+  ).toMatchObject({ stored: true });
+  expect(await ownerFacts(comment)).not.toHaveProperty("reviewOutcome");
+}, 30_000);
 
 it("holds a delivery whose session does not exist yet, and takes it on the next alarm", async () => {
   await switchGitHubOn();
