@@ -14,6 +14,7 @@ import {
   GENERAL_OWNER_REFUSAL,
   isProjectCode,
   isProjectObjectName,
+  TRACKER_OWNER,
   type IssueStatus,
 } from "./projects";
 import type { Env } from "./env";
@@ -39,6 +40,8 @@ const CODE_RULE = "Expected a project code of 3 to 6 letters A-Z";
 
 const NUMBER_RULE = "Expected an issue number of 1 or more";
 
+const COMMENT_ID_RULE = "Expected a comment id of 1 or more";
+
 const CURSOR_RULE = "Expected a cursor this route answered";
 
 const STATUS_RULE = "Expected status=needs-you, in-review or done";
@@ -49,7 +52,7 @@ const ARCHIVED_RULE = "Expected archived=1";
 
 const UNAVAILABLE = "The issue tracker is unavailable right now";
 
-const OWNER = "owner";
+const OWNER = TRACKER_OWNER;
 
 const directory = (c: Context<{ Bindings: Env }>) => c.env.PROJECTS.getByName(DIRECTORY);
 
@@ -127,7 +130,7 @@ type Refused = {
 const INVALID_INPUT = /\(failed: | is a reserved project code$/;
 
 const CONFLICT =
-  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;/;
+  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;|^Only a reply that was not delivered can be retried$/;
 
 async function callWrite<A>(
   operation: string,
@@ -311,6 +314,7 @@ const AnsweredComment = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+  delivery: Schema.optional(Schema.Literals(["unassigned", "missing", "gave-up", "paused"])),
 });
 
 const AnsweredPull = Schema.Struct({
@@ -1173,7 +1177,7 @@ projectsRoutes.patch("/api/projects/:code/issues/:number", async (c) => {
   const write = await callWrite(
     "issues.update",
     () =>
-      c.env.PROJECTS.getByName(project.value.objectName).updateIssue(Date.now(), {
+      c.env.PROJECTS.getByName(project.value.objectName).ownerUpdateIssue(Date.now(), {
         number: issueNumber,
         ...(input.value.title !== undefined && { title: input.value.title }),
         ...(input.value.description !== undefined && { description: input.value.description }),
@@ -1223,7 +1227,7 @@ projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => 
   const write = await callWrite(
     "issues.comment",
     () =>
-      c.env.PROJECTS.getByName(project.value.objectName).addComment(Date.now(), {
+      c.env.PROJECTS.getByName(project.value.objectName).ownerReply(Date.now(), {
         itemKind: "issue",
         itemNumber: issueNumber,
         body: input.value.text,
@@ -1242,6 +1246,62 @@ projectsRoutes.post("/api/projects/:code/issues/:number/comments", async (c) => 
   announceProjects(c, [project.value.code]);
 
   return c.json({ code: project.value.code, comment: answer.value.comment }, 201);
+});
+
+const OwnerReplyRetryAnswer = Schema.Struct({
+  commentId: Schema.Finite,
+  delivery: Schema.Literals(["pending"]),
+});
+
+const REARM_RULE = "Expected { requestId: UUID }";
+
+projectsRoutes.post("/api/projects/:code/issues/:number/comments/:comment/rearm", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (!isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const issueNumber = issueNumberParam(c.req.param("number"));
+
+  if (issueNumber === undefined) return c.json({ error: NUMBER_RULE }, 400);
+
+  const comment = issueNumberParam(c.req.param("comment"));
+
+  if (comment === undefined) return c.json({ error: COMMENT_ID_RULE }, 400);
+
+  const input = await readBody(c, RequestBody);
+
+  if (Option.isNone(input)) return c.json({ error: REARM_RULE }, 400);
+
+  const project = await resolveProject(c, code);
+
+  if (!project.ok) return c.json({ error: project.error }, project.status);
+
+  const write = await callWrite(
+    "issues.comment.retry",
+    () =>
+      c.env.PROJECTS.getByName(project.value.objectName).ownerReplyRetry(Date.now(), {
+        issue: issueNumber,
+        comment,
+        requestId: input.value.requestId,
+      }),
+    "Reply not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(OwnerReplyRetryAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "issues.comment.retry");
+
+  announceProjects(c, [project.value.code]);
+
+  return c.json({
+    code: project.value.code,
+    commentId: answer.value.commentId,
+    delivery: answer.value.delivery,
+  });
 });
 
 const AnsweredEpic = Schema.Struct({

@@ -176,7 +176,7 @@ it("reads an issue written before session_id, then links it after the upgrade", 
       .map((row) => row.name),
   }));
 
-  expect(schema.version).toBe("4");
+  expect(schema.version).toBe("5");
   expect(schema.columns).toContain("session_id");
 });
 

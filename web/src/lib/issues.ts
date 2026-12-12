@@ -291,6 +291,7 @@ const CommentRecord = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+  delivery: Schema.optional(Schema.String),
 });
 
 export type IssueComment = typeof CommentRecord.Type;
@@ -409,6 +410,87 @@ export function stableRequest(
   mint: () => string,
 ) {
   return held?.key === key ? held : { key, id: mint() };
+}
+
+export type ReplyProject = Pick<Project, "code" | "ownerSession" | "isGeneral">;
+
+export const REPLY_SENTENCE_SESSION = "Your reply is sent to this project's session.";
+
+export const REPLY_SENTENCE_CHIEF = "Your reply is sent to the chief of staff.";
+
+export const REPLY_SENTENCE_NOBODY = "No session is assigned, so nobody is notified of your reply.";
+
+export function replySentence(project: ReplyProject | undefined): string | null {
+  if (project === undefined) return null;
+
+  if (isGeneralProject(project)) return REPLY_SENTENCE_CHIEF;
+
+  return project.ownerSession ? REPLY_SENTENCE_SESSION : REPLY_SENTENCE_NOBODY;
+}
+
+export const REPLY_DELIVERY_UNKNOWN = "Not delivered.";
+
+export function replyDeliveryLine(delivery: string | undefined): string | null {
+  switch (delivery) {
+    case undefined:
+      return null;
+    case "unassigned":
+      return "Not delivered: no session is assigned to this project.";
+    case "missing":
+      return "Not delivered: the project's session no longer exists.";
+    case "gave-up":
+      return "Not delivered: the session could not be reached.";
+    case "paused":
+      return "Not delivered: the project is archived or the tracker is off.";
+    default:
+      return REPLY_DELIVERY_UNKNOWN;
+  }
+}
+
+const ReplyRearmAnswer = Schema.Struct({
+  code: Schema.String,
+  commentId: Schema.Finite,
+  delivery: Schema.Literals(["pending"]),
+});
+
+export async function rearmIssueReply(
+  code: string,
+  number: number,
+  comment: number,
+  requestId: string = crypto.randomUUID(),
+): Promise<void> {
+  Schema.decodeUnknownSync(Schema.fromJsonString(ReplyRearmAnswer))(
+    await request(
+      `/projects/${encodeURIComponent(code)}/issues/${number}/comments/${comment}/rearm`,
+      { requestId },
+    ),
+  );
+}
+
+export type ReplyRetryOutcome = "pending" | "refetch" | "failed";
+
+export async function replyRetryOutcome(rearm: () => Promise<void>): Promise<ReplyRetryOutcome> {
+  try {
+    await rearm();
+
+    return "pending";
+  } catch (cause) {
+    return cause instanceof RequestError && cause.status === 409 ? "refetch" : "failed";
+  }
+}
+
+export function replyRetryRequest(
+  held: { readonly key: string; readonly id: string } | undefined,
+  code: string,
+  number: number,
+  comment: Pick<IssueComment, "id" | "delivery">,
+  mint: () => string,
+) {
+  return stableRequest(
+    held,
+    `${code}-${number}\u0000${comment.id}\u0000${comment.delivery ?? ""}`,
+    mint,
+  );
 }
 
 function insertComment(

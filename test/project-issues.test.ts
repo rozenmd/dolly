@@ -230,7 +230,7 @@ it("creates an issue, numbering it from the sequence epics share", async () => {
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 4,
+    schemaVersion: 5,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 3, done: 1, epics: 1 },
   });
@@ -1146,7 +1146,7 @@ it("creates the general project once and keeps GEN reserved", async () => {
 
   await expect(projectObject("GEN").describe()).resolves.toEqual({
     code: "GEN",
-    schemaVersion: 4,
+    schemaVersion: 5,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 0, done: 0, epics: 0 },
   });
@@ -1375,7 +1375,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
 
   await expect(projectObject("ACME").describe()).resolves.toMatchObject({
     code: "ZENO",
-    schemaVersion: 4,
+    schemaVersion: 5,
     codeRevision: 1,
   });
   await expect(projectObject("ACME").describe({ code: "ZENO" })).resolves.toMatchObject({
@@ -1649,7 +1649,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 4,
+    schemaVersion: 5,
     codeRevision: 0,
     counts: { needsYou: 0, inReview: 1, done: 0, epics: 0 },
   });
@@ -1680,7 +1680,7 @@ it("upgrades a version 1 object in place and answers every new method", async ()
         .sort(),
     })),
   ).toEqual({
-    version: "4",
+    version: "5",
     versions: 2,
     columns: [
       "archived_at",
@@ -1714,5 +1714,5 @@ it("upgrades a version 1 object in place and answers every new method", async ()
     ),
   ).toHaveLength(1);
 
-  await expect(projectObject("ACME").describe()).resolves.toMatchObject({ schemaVersion: 4 });
+  await expect(projectObject("ACME").describe()).resolves.toMatchObject({ schemaVersion: 5 });
 });

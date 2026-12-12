@@ -19,14 +19,22 @@ import {
   parsePullReference,
   readEpics,
   readIssueThread,
+  rearmIssueReply,
+  replyDeliveryLine,
+  replyRetryOutcome,
+  replyRetryRequest,
+  replySentence,
   stableRequest,
   unlinkIssuePull,
   withPendingEpic,
   withPendingStatus,
   type Epic,
+  type IssueComment,
   type IssuePull,
   type IssueStatus,
   type IssueThread,
+  type Project,
+  type ReplyProject,
 } from "../lib/issues";
 import { ago } from "../lib/time";
 import { IconButton } from "./ui";
@@ -38,13 +46,53 @@ function errorText(cause: unknown, fallback: string) {
   return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
+const REPLY_NOTICE_ID = "issue-reply-notice";
+
+export function ReplySentence({ project }: { project: ReplyProject | undefined }) {
+  const sentence = replySentence(project);
+
+  return sentence === null ? null : (
+    <p className="issue-reply-notice" id={REPLY_NOTICE_ID}>
+      {sentence}
+    </p>
+  );
+}
+
+export function ReplyDelivery({
+  comment,
+  retrying,
+  failed,
+  onRetry,
+}: {
+  comment: Pick<IssueComment, "id" | "delivery">;
+  retrying: boolean;
+  failed: boolean;
+  onRetry: () => void;
+}) {
+  const line = replyDeliveryLine(comment.delivery);
+
+  if (line === null) return null;
+
+  return (
+    <div className="issue-reply-delivery">
+      <span className="error-text">{line}</span>
+      <button type="button" className="secondary-button" disabled={retrying} onClick={onRetry}>
+        {retrying ? "Retrying…" : "Retry"}
+      </button>
+      {failed && <span className="error-text">Could not retry. Try again.</span>}
+    </div>
+  );
+}
+
 export function IssueDetail({
   issueKey,
+  projects = [],
   live,
   onChanged,
   onClose,
 }: {
   issueKey: string;
+  projects?: readonly Project[];
 
   live?: IssueTracker["live"];
 
@@ -67,15 +115,21 @@ export function IssueDetail({
   const epicRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const [editing, setEditing] = useState(false);
   const [reloadVersion, setReloadVersion] = useState(0);
+  const [retrying, setRetrying] = useState<number | null>(null);
+  const [retryFailed, setRetryFailed] = useState<number | null>(null);
   const loaded = useRef(false);
   const pendingStatus = useRef<IssueStatus | undefined>(undefined);
   const pendingEpic = useRef<number | null | undefined>(undefined);
   const statusRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const commentRequest = useRef<{ key: string; id: string } | undefined>(undefined);
+  const retryRefresh = useRef(false);
+  const retryRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const linkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const unlinkRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const epicCode = thread?.code;
   const parsed = parseIssueKey(issueKey);
+  const project = projects.find((entry) => entry.code === (thread?.code ?? parsed?.code));
+  const replyNotice = replySentence(project);
 
   const epicOptions = [
     { value: "", label: "No epic" },
@@ -136,8 +190,15 @@ export function IssueDetail({
       setThread(null);
     }
 
+    const finishesRetry = retryRefresh.current;
+
     setError("");
-    void load(controller.signal);
+    void load(controller.signal).then(() => {
+      if (controller.signal.aborted || !finishesRetry) return;
+
+      retryRefresh.current = false;
+      setRetrying(null);
+    });
 
     return () => controller.abort();
   }, [load, reloadVersion, issueKey]);
@@ -262,6 +323,41 @@ export function IssueDetail({
     } finally {
       setCommentBusy(false);
     }
+  };
+
+  const retryReply = async (entry: IssueComment) => {
+    if (!thread || !parsed || retrying !== null) return;
+
+    const request = replyRetryRequest(retryRequest.current, parsed.code, parsed.number, entry, () =>
+      crypto.randomUUID(),
+    );
+
+    retryRequest.current = request;
+    setRetrying(entry.id);
+    setRetryFailed(null);
+
+    const outcome = await replyRetryOutcome(() =>
+      rearmIssueReply(parsed.code, parsed.number, entry.id, request.id),
+    );
+
+    if (outcome === "pending") {
+      retryRequest.current = undefined;
+      retryRefresh.current = true;
+      setReloadVersion((held) => held + 1);
+
+      return;
+    }
+
+    setRetrying(null);
+
+    if (outcome === "refetch") {
+      retryRequest.current = undefined;
+      setReloadVersion((held) => held + 1);
+
+      return;
+    }
+
+    setRetryFailed(entry.id);
   };
 
   const changeEpic = async (next: string) => {
@@ -579,6 +675,12 @@ export function IssueDetail({
                         </time>
                       </div>
                       <p>{entry.body}</p>
+                      <ReplyDelivery
+                        comment={entry}
+                        retrying={retrying === entry.id}
+                        failed={retryFailed === entry.id}
+                        onRetry={() => void retryReply(entry)}
+                      />
                     </li>
                   ))}
                 </ol>
@@ -592,6 +694,7 @@ export function IssueDetail({
               <textarea
                 id="issue-comment"
                 aria-label="Comment"
+                aria-describedby={replyNotice === null ? undefined : REPLY_NOTICE_ID}
                 maxLength={BODY_MAX}
                 placeholder={
                   thread.issue.status === "needs you"
@@ -617,6 +720,7 @@ export function IssueDetail({
               >
                 {commentBusy ? "Adding…" : "Add comment"}
               </button>
+              <ReplySentence project={project} />
             </div>
           </>
         )}

@@ -21,7 +21,7 @@ const GENERAL_CODE = "GEN";
 
 const GENERAL_TITLE = "General";
 
-const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const VERSION_KEY = "schema_version";
 
@@ -53,6 +53,7 @@ const LINK_PULL = "link-pull";
 const UNLINK_PULL = "unlink-pull";
 const LINK_SESSION = "link-session";
 const SET_CODE = "set-code";
+const RETRY_OWNER_REPLY = "retry-owner-reply";
 
 const TITLE_MAX = 200;
 const PROJECT_DESCRIPTION_MAX = 4_000;
@@ -70,6 +71,30 @@ const FEED_MAX = 64;
 const EVENT_CODES_MAX = 8;
 
 const PULL_LINKS_MAX = 20;
+
+const OWNER_REPLY_PENDING = "pending";
+const OWNER_REPLY_CLAIMED = "claimed";
+const OWNER_REPLY_DELIVERED = "delivered";
+const OWNER_REPLY_FAILED = "failed";
+
+const OWNER_REPLY_UNASSIGNED = "unassigned";
+const OWNER_REPLY_MISSING = "missing";
+const OWNER_REPLY_GAVE_UP = "gave-up";
+const OWNER_REPLY_PAUSED = "paused";
+
+const OWNER_REPLY_LEASE = 30_000;
+
+const OWNER_REPLY_GIVE_UP = 24 * 60 * 60 * 1000;
+
+const OWNER_REPLY_BACKOFF: readonly number[] = [1_000, 5_000, 30_000, 120_000, 600_000, 1_800_000];
+const OWNER_REPLY_BACKOFF_MAX = 3_600_000;
+
+const OWNER_REPLY_PER_ALARM = 10;
+
+const OWNER_REPLY_DELIVERED_KEPT = 7 * 24 * 60 * 60 * 1000;
+const OWNER_REPLY_FAILED_KEPT = 30 * 24 * 60 * 60 * 1000;
+
+const OWNER_REPLY_PRUNE_MAX = 100;
 
 const COUNT_MAX = 1_000_000_000;
 
@@ -94,6 +119,8 @@ const GENERAL_ARCHIVED =
 export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived.";
 
 export const GENERAL_OWNER_REFUSAL = "The general project cannot have an owner.";
+
+export const TRACKER_OWNER = "owner";
 
 function isGeneralProject(row: ProjectRow) {
   return row.code === GENERAL_CODE || row.object_name === projectObjectName(GENERAL_CODE);
@@ -405,6 +432,33 @@ const AddComment = Schema.Struct({
   requestId: RequestId,
 });
 
+const OwnerReplyRef = Schema.Struct({
+  issue: IssueNumber,
+  comment: CommentId,
+  session: Schema.NullOr(Schema.String),
+});
+
+const ProjectObject = Schema.String.check(
+  Schema.isMaxLength(200),
+  Schema.makeFilter((value: string) => PROJECT_NAME.test(value), {
+    message: "Expected `project-<CODE>` with a code of 3 to 6 letters A-Z",
+  }),
+);
+
+const ProjectOwner = Schema.Struct({ project: ProjectObject });
+
+const SettleOwnerReply = Schema.Struct({
+  comment: CommentId,
+  attempt: Schema.Int.check(Schema.isGreaterThan(0)),
+  outcome: Schema.Literals(["delivered", "none", "gone", "transient", "paused"]),
+});
+
+const RetryOwnerReply = Schema.Struct({
+  issue: IssueNumber,
+  comment: CommentId,
+  requestId: RequestId,
+});
+
 interface SentBody {
   readonly [field: string]: FieldValue;
 }
@@ -482,7 +536,10 @@ const StoredComment = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+  delivery: Schema.optional(Schema.Literals(["unassigned", "missing", "gave-up", "paused"])),
 });
+
+export type OwnerReplyDelivery = "unassigned" | "missing" | "gave-up" | "paused";
 
 const StoredIssueAnswer = Schema.Struct({
   ...StoredIssueAnswerBase.fields,
@@ -652,6 +709,39 @@ export type IssueUpdateAnswer = {
 
 export type CommentAnswer = { readonly comment: CommentRecord };
 
+export type ProjectOwnerAnswer =
+  | { readonly found: false }
+  | {
+      readonly found: true;
+      readonly ownerSession: string | null;
+      readonly isGeneral: boolean;
+      readonly enabled: boolean;
+      readonly archivedAt: number | null;
+    };
+
+export type OwnerReplyClaimAnswer =
+  | { readonly state: "none" }
+  | {
+      readonly state: "claimed";
+      readonly attempt: number;
+      readonly session: string | null;
+      readonly canRetarget: boolean;
+      readonly code: string;
+      readonly issue: {
+        readonly number: number;
+        readonly title: string;
+        readonly status: IssueStatus;
+      };
+      readonly comment: CommentRecord;
+    };
+
+export type OwnerReplySettleAnswer = { readonly applied: boolean };
+
+export type OwnerReplyRetryAnswer = {
+  readonly commentId: number;
+  readonly delivery: "pending";
+};
+
 export type EpicAnswer = {
   readonly epic: EpicRecord;
   readonly comment?: CommentRecord | null;
@@ -693,7 +783,8 @@ type StoredResponse =
   | CodeAnswer
   | EpicAnswer
   | EpicUpdateAnswer
-  | LinkedPullsAnswer;
+  | LinkedPullsAnswer
+  | OwnerReplyRetryAnswer;
 
 type Role = { readonly kind: "directory" } | { readonly kind: "project"; readonly code: string };
 
@@ -1130,6 +1221,125 @@ function insertComment(
   return { id: row.id, itemKind, itemNumber, body, author, authorTitle, createdAt: at };
 }
 
+type OwnerReplyRow = {
+  comment_id: number;
+  at: number;
+  attempts: number;
+  claim: number;
+  session: string | null;
+  rearmed: number;
+  next_at: number;
+  state: "pending" | "claimed" | "delivered" | "failed";
+  reason: string | null;
+  claimed_at: number | null;
+  settled_at: number | null;
+};
+
+const OWNER_REPLY_COLUMNS =
+  "comment_id, at, attempts, claim, session, rearmed, next_at, state, reason, claimed_at, settled_at";
+
+function insertOwnerReply(sql: SqlStorage, commentId: number, at: number): void {
+  sql.exec(
+    `INSERT OR IGNORE INTO owner_reply (comment_id, at, attempts, next_at, state)
+     VALUES (?, ?, 0, ?, ?)`,
+    commentId,
+    at,
+    at,
+    OWNER_REPLY_PENDING,
+  );
+}
+
+function ownerReplyBackoff(attempts: number): number {
+  return OWNER_REPLY_BACKOFF[attempts - 1] ?? OWNER_REPLY_BACKOFF_MAX;
+}
+
+function ownerReplyFailureTime(at: number, at0: number, attempts: number): number {
+  return Math.min(at + ownerReplyBackoff(attempts), at0 + OWNER_REPLY_GIVE_UP);
+}
+
+type CommentReplyRow = CommentRow & {
+  reply_state: string | null;
+  reply_reason: string | null;
+};
+
+function ownerReplyDelivery(
+  state: string | null,
+  reason: string | null,
+): OwnerReplyDelivery | undefined {
+  if (state !== OWNER_REPLY_FAILED) return undefined;
+
+  if (
+    reason === OWNER_REPLY_UNASSIGNED ||
+    reason === OWNER_REPLY_MISSING ||
+    reason === OWNER_REPLY_GAVE_UP ||
+    reason === OWNER_REPLY_PAUSED
+  )
+    return reason;
+
+  return undefined;
+}
+
+type OwnerReplyWithComment = OwnerReplyRow & {
+  author: string;
+  author_title: string | null;
+  item_kind: "issue" | "epic";
+  item_number: number;
+  body: string;
+  created_at: number;
+};
+
+function ownerReplyRow(sql: SqlStorage, commentId: number): OwnerReplyWithComment | undefined {
+  return sql
+    .exec<OwnerReplyWithComment>(
+      `SELECT ${OWNER_REPLY_COLUMNS}, c.author, c.author_title, c.item_kind, c.item_number,
+              c.body, c.created_at
+       FROM owner_reply r JOIN comment c ON c.id = r.comment_id
+       WHERE r.comment_id = ?`,
+      commentId,
+    )
+    .toArray()[0];
+}
+
+type OwnerReplyDueRow = OwnerReplyRow & { item_number: number };
+
+const ONLY_FAILED_RETRY = "Only a reply that was not delivered can be retried";
+
+function failOwnerReply(sql: SqlStorage, commentId: number, reason: string, at: number): boolean {
+  return (
+    sql.exec(
+      `UPDATE owner_reply SET state = ?, reason = ?, claimed_at = NULL, settled_at = ?
+     WHERE comment_id = ? AND state IN (?, ?)`,
+      OWNER_REPLY_FAILED,
+      reason,
+      at,
+      commentId,
+      OWNER_REPLY_PENDING,
+      OWNER_REPLY_CLAIMED,
+    ).rowsWritten > 0
+  );
+}
+
+function pruneOwnerReplies(sql: SqlStorage, at: number): void {
+  sql.exec(
+    `DELETE FROM owner_reply WHERE comment_id IN (
+       SELECT comment_id FROM owner_reply
+       WHERE (state = ? AND settled_at IS NOT NULL AND settled_at < ?)
+          OR (state = ? AND settled_at IS NOT NULL AND settled_at < ?)
+       LIMIT ?
+     )`,
+    OWNER_REPLY_DELIVERED,
+    at - OWNER_REPLY_DELIVERED_KEPT,
+    OWNER_REPLY_FAILED,
+    at - OWNER_REPLY_FAILED_KEPT,
+    OWNER_REPLY_PRUNE_MAX,
+  );
+}
+
+const StoredRetryAnswer = Schema.Struct({
+  commentId: Schema.Finite,
+  delivery: Schema.Literals(["pending"]),
+});
+
 function pageLimit(limit: number | undefined): number {
   return Math.min(limit ?? DEFAULT_LIMIT, LIMIT_MAX);
 }
@@ -1244,6 +1454,25 @@ export class Projects extends DurableObject<Env> {
       checked_at INTEGER,
       PRIMARY KEY(issue_number, repository, number)
     )`);
+
+    sql.exec(`CREATE TABLE IF NOT EXISTS owner_reply (
+      comment_id INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      claim INTEGER NOT NULL DEFAULT 0,
+      -- The recipient this row was claimed for, recorded once: a lease retry after an ownership
+      -- change still wakes the session that may already have the prompt, never a second one.
+      session TEXT,
+      -- Set by the owner's Retry: a failure after a retry must reach the open issue (see settle).
+      rearmed INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','claimed','delivered','failed')),
+      reason TEXT,
+      claimed_at INTEGER,
+      settled_at INTEGER
+    )`);
+
+    sql.exec(`CREATE INDEX IF NOT EXISTS owner_reply_due ON owner_reply (state, next_at)`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS request (
       request_key TEXT PRIMARY KEY,
@@ -2292,10 +2521,11 @@ export class Projects extends DurableObject<Env> {
     const limit = pageLimit(decoded.value.limit);
 
     const rows = project.sql
-      .exec<CommentRow>(
-        `SELECT ${COMMENT_COLUMNS} FROM comment
-         WHERE item_kind = 'issue' AND item_number = ? AND id > ?
-         ORDER BY id
+      .exec<CommentReplyRow>(
+        `SELECT ${COMMENT_COLUMNS}, r.state AS reply_state, r.reason AS reply_reason
+         FROM comment c LEFT JOIN owner_reply r ON r.comment_id = c.id
+         WHERE c.item_kind = 'issue' AND c.item_number = ? AND c.id > ?
+         ORDER BY c.id
          LIMIT ?`,
         decoded.value.number,
         decoded.value.after ?? 0,
@@ -2304,6 +2534,13 @@ export class Projects extends DurableObject<Env> {
       .toArray();
 
     const comments = rows.slice(0, limit).map(commentRecord);
+
+    const thread = rows.slice(0, limit).map((row) => {
+      const comment = commentRecord(row);
+      const delivery = ownerReplyDelivery(row.reply_state, row.reply_reason);
+
+      return delivery === undefined ? comment : { ...comment, delivery };
+    });
 
     const pulls = project.sql
       .exec<PullRow>(
@@ -2316,7 +2553,7 @@ export class Projects extends DurableObject<Env> {
 
     return {
       issue: issueRecord(row, project.code),
-      comments,
+      comments: thread,
       pulls,
       nextAfter: rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
     };
@@ -2377,8 +2614,38 @@ export class Projects extends DurableObject<Env> {
     if (Option.isNone(decoded))
       throw new Error(`${UPDATE_ISSUE_RULE} (failed: ${failedFields(UpdateIssue.fields, value)})`);
 
-    const input = decoded.value;
+    const result = this.issueWrite(project, decoded.value, at, false);
 
+    await this.pushProjectCounts(project.code, result.counts, at);
+
+    return result.answer;
+  }
+
+  async ownerUpdateIssue(now: number, value: typeof UpdateIssue.Type): Promise<IssueUpdateAnswer> {
+    const project = this.project("ownerUpdateIssue");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(UpdateIssue)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${UPDATE_ISSUE_RULE} (failed: ${failedFields(UpdateIssue.fields, value)})`);
+
+    await this.armOwnerReplyAt(at);
+
+    const result = this.issueWrite(project, decoded.value, at, true);
+
+    await this.armOwnerReplies();
+
+    await this.pushProjectCounts(project.code, result.counts, at);
+
+    return result.answer;
+  }
+
+  private issueWrite(
+    project: { code: string; sql: SqlStorage },
+    input: typeof UpdateIssue.Type,
+    at: number,
+    wake: boolean,
+  ): { answer: IssueUpdateAnswer; counts: ProjectStatusCounts } {
     const result = this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, UPDATE_ISSUE);
 
@@ -2463,14 +2730,17 @@ export class Projects extends DurableObject<Env> {
 
       const answer = { issue, comment };
 
+      if (wake && comment !== null && input.by === TRACKER_OWNER) {
+        insertOwnerReply(project.sql, comment.id, at);
+        pruneOwnerReplies(project.sql, at);
+      }
+
       this.record(project.sql, input.requestId, UPDATE_ISSUE, answer, at);
 
       return { answer, counts: projectStatusCounts(project.sql) };
     });
 
-    await this.pushProjectCounts(project.code, result.counts, at);
-
-    return result.answer;
+    return result;
   }
 
   async linkSession(now: number, value: typeof LinkSession.Type): Promise<IssueAnswer> {
@@ -2525,8 +2795,52 @@ export class Projects extends DurableObject<Env> {
     if (Option.isNone(decoded))
       throw new Error(`${ADD_COMMENT_RULE} (failed: ${failedFields(AddComment.fields, value)})`);
 
+    return this.commentWrite(project, decoded.value, at, false);
+  }
+
+  async ownerReply(now: number, value: typeof AddComment.Type): Promise<CommentAnswer> {
+    const project = this.project("ownerReply");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(AddComment)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${ADD_COMMENT_RULE} (failed: ${failedFields(AddComment.fields, value)})`);
+
     const input = decoded.value;
 
+    const wake =
+      input.itemKind === "issue" &&
+      input.author === TRACKER_OWNER &&
+      !(await this.isIssueCreateComment(project.sql, input.itemNumber, input.requestId));
+
+    if (wake) await this.armOwnerReplyAt(at);
+
+    const answer = this.commentWrite(project, input, at, wake);
+
+    await this.armOwnerReplies();
+
+    return answer;
+  }
+
+  private async isIssueCreateComment(sql: SqlStorage, issue: number, requestId: string) {
+    const create = sql
+      .exec<{ request_key: string }>(
+        `SELECT request_key FROM request
+       WHERE kind = ? AND json_extract(result, '$.issue.number') = ? LIMIT 1`,
+        CREATE_ISSUE,
+        issue,
+      )
+      .toArray()[0];
+
+    return create !== undefined && requestId === (await commentRequestIdFor(create.request_key));
+  }
+
+  private commentWrite(
+    project: { code: string; sql: SqlStorage },
+    input: typeof AddComment.Type,
+    at: number,
+    wake: boolean,
+  ): CommentAnswer {
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, ADD_COMMENT);
 
@@ -2560,6 +2874,11 @@ export class Projects extends DurableObject<Env> {
           at,
           input.itemNumber,
         );
+
+      if (wake && input.itemKind === "issue" && input.author === TRACKER_OWNER) {
+        insertOwnerReply(project.sql, comment.id, at);
+        pruneOwnerReplies(project.sql, at);
+      }
 
       const answer = { comment };
 
@@ -2876,5 +3195,420 @@ export class Projects extends DurableObject<Env> {
 
       return answer;
     });
+  }
+
+  async projectOwner(value: typeof ProjectOwner.Type): Promise<ProjectOwnerAnswer> {
+    const { sql } = this.directory("projectOwner");
+    const decoded = Schema.decodeUnknownOption(ProjectOwner)(value);
+
+    if (Option.isNone(decoded)) throw new Error("Expected { project: `project-<CODE>` }");
+
+    const match = PROJECT_NAME.exec(decoded.value.project);
+    const code = match?.[1];
+
+    if (code === undefined) throw new Error("Expected { project: `project-<CODE>` }");
+
+    const row = sql
+      .exec<ProjectRow>(
+        `SELECT ${PROJECT_COLUMNS} FROM project
+         WHERE object_name = ? OR (object_name IS NULL AND code = ?)
+         LIMIT 1`,
+        decoded.value.project,
+        code,
+      )
+      .toArray()[0];
+
+    if (row === undefined) return { found: false };
+
+    return {
+      found: true,
+      ownerSession: row.owner_session,
+      isGeneral: objectNameOf(row.code, row.object_name) === projectObjectName(GENERAL_CODE),
+      enabled: enabledSetting(sql),
+      archivedAt: row.archived_at,
+    };
+  }
+
+  async ownerReplyClaim(
+    now: number,
+    value: typeof OwnerReplyRef.Type,
+  ): Promise<OwnerReplyClaimAnswer> {
+    const project = this.project("ownerReplyClaim");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(OwnerReplyRef)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `Expected { issue: positive integer, comment: positive integer } (failed: ${failedFields(OwnerReplyRef.fields, value)})`,
+      );
+
+    const { issue, comment, session: resolved } = decoded.value;
+
+    await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
+    let failed = false;
+
+    const answer = this.ctx.storage.transactionSync((): OwnerReplyClaimAnswer => {
+      const row = ownerReplyRow(project.sql, comment);
+
+      if (row === undefined) return { state: "none" };
+
+      if (row.author !== TRACKER_OWNER || row.item_kind !== "issue" || row.item_number !== issue)
+        return { state: "none" };
+
+      if (row.state === OWNER_REPLY_DELIVERED || row.state === OWNER_REPLY_FAILED)
+        return { state: "none" };
+
+      if (
+        row.state === OWNER_REPLY_CLAIMED &&
+        row.claimed_at !== null &&
+        row.claimed_at + OWNER_REPLY_LEASE > at
+      )
+        return { state: "none" };
+
+      if (at - row.at >= OWNER_REPLY_GIVE_UP) {
+        failed = failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
+
+        return { state: "none" };
+      }
+
+      if (row.state === OWNER_REPLY_PENDING && row.next_at > at) return { state: "none" };
+
+      const attempt = row.claim + 1;
+      const session = row.session ?? resolved;
+      const canRetarget = row.state === OWNER_REPLY_PENDING && row.rearmed === 1;
+
+      project.sql.exec(
+        `UPDATE owner_reply SET state = ?, claim = ?, session = ?, claimed_at = ?,
+                               settled_at = NULL, rearmed = ?
+         WHERE comment_id = ?`,
+        OWNER_REPLY_CLAIMED,
+        attempt,
+        session,
+        at,
+        canRetarget ? 1 : 0,
+        comment,
+      );
+
+      const issueRowNow = issueRow(project.sql, issue);
+
+      if (issueRowNow === undefined) {
+        failed = failOwnerReply(project.sql, comment, OWNER_REPLY_MISSING, at);
+
+        return { state: "none" };
+      }
+
+      return {
+        state: "claimed",
+        attempt,
+        session,
+        canRetarget,
+        code: project.code,
+        issue: {
+          number: issue,
+          title: issueRowNow.title,
+          status: issueRowNow.status,
+        },
+        comment: {
+          id: row.comment_id,
+          itemKind: "issue",
+          itemNumber: row.item_number,
+          body: row.body,
+          author: row.author,
+          authorTitle: row.author_title,
+          createdAt: row.created_at,
+        },
+      };
+    });
+
+    if (failed) await this.announceOwnerReplyFailure(project.code);
+
+    await this.armOwnerReplies();
+
+    return answer;
+  }
+
+  async ownerReplyRetarget(
+    now: number,
+    value: { comment: number; attempt: number; session: string },
+  ) {
+    const { sql } = this.project("ownerReplyRetarget");
+    const at = instant(now);
+
+    return this.ctx.storage.transactionSync(
+      () =>
+        sql.exec(
+          `UPDATE owner_reply SET session = ?, rearmed = 0
+           WHERE comment_id = ? AND state = ? AND claim = ? AND rearmed = 1
+             AND claimed_at + ? > ? AND at + ? > ?`,
+          value.session,
+          value.comment,
+          OWNER_REPLY_CLAIMED,
+          value.attempt,
+          OWNER_REPLY_LEASE,
+          at,
+          OWNER_REPLY_GIVE_UP,
+          at,
+        ).rowsWritten > 0,
+    );
+  }
+
+  async ownerReplySettle(
+    now: number,
+    value: typeof SettleOwnerReply.Type,
+  ): Promise<OwnerReplySettleAnswer> {
+    const project = this.project("ownerReplySettle");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(SettleOwnerReply)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `Expected { comment: positive integer, attempt: positive integer, outcome: \`delivered\` | \`none\` | \`gone\` | \`transient\` } (failed: ${failedFields(SettleOwnerReply.fields, value)})`,
+      );
+
+    const { comment, attempt, outcome } = decoded.value;
+
+    await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
+    let failed = false;
+
+    const applied = this.ctx.storage.transactionSync((): boolean => {
+      const row = ownerReplyRow(project.sql, comment);
+
+      if (row === undefined || row.state !== OWNER_REPLY_CLAIMED || row.claim !== attempt)
+        return false;
+
+      if (outcome === "delivered") {
+        project.sql.exec(
+          `UPDATE owner_reply SET state = ?, reason = NULL, claimed_at = NULL, settled_at = ?
+           WHERE comment_id = ?`,
+          OWNER_REPLY_DELIVERED,
+          at,
+          comment,
+        );
+
+        return true;
+      }
+
+      if (outcome === "none" || outcome === "gone" || outcome === "paused") {
+        const terminal = {
+          none: OWNER_REPLY_UNASSIGNED,
+          gone: OWNER_REPLY_MISSING,
+          paused: row.session === null ? OWNER_REPLY_PAUSED : OWNER_REPLY_GAVE_UP,
+        } as const;
+
+        failed = failOwnerReply(project.sql, comment, terminal[outcome], at);
+
+        return true;
+      }
+
+      if (at - row.at >= OWNER_REPLY_GIVE_UP)
+        failed = failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
+      else {
+        const attempts = row.attempts + 1;
+
+        project.sql.exec(
+          `UPDATE owner_reply SET state = ?, attempts = ?, claimed_at = NULL, next_at = ?,
+                                 settled_at = NULL, rearmed = 0
+           WHERE comment_id = ?`,
+          OWNER_REPLY_PENDING,
+          attempts,
+          ownerReplyFailureTime(at, row.at, attempts),
+          comment,
+        );
+      }
+
+      return true;
+    });
+
+    if (failed) await this.announceOwnerReplyFailure(project.code);
+
+    await this.armOwnerReplies();
+
+    return { applied };
+  }
+
+  async ownerReplyRetry(
+    now: number,
+    value: typeof RetryOwnerReply.Type,
+  ): Promise<OwnerReplyRetryAnswer> {
+    const project = this.project("ownerReplyRetry");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(RetryOwnerReply)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `Expected { issue: positive integer, comment: positive integer, requestId: UUID } (failed: ${failedFields(RetryOwnerReply.fields, value)})`,
+      );
+
+    const { issue, comment, requestId } = decoded.value;
+
+    await this.armOwnerReplyAt(at);
+
+    const answer = this.ctx.storage.transactionSync((): OwnerReplyRetryAnswer => {
+      const prior = this.priorAnswer(project.sql, requestId, RETRY_OWNER_REPLY);
+
+      if (prior !== undefined) return replay(StoredRetryAnswer, prior, requestId);
+
+      const row = ownerReplyRow(project.sql, comment);
+
+      if (row === undefined || row.item_kind !== "issue" || row.item_number !== issue)
+        throw new Error(`Reply \`${comment}\` was not found`);
+
+      if (row.state !== OWNER_REPLY_FAILED) throw new Error(ONLY_FAILED_RETRY);
+
+      project.sql.exec(
+        `UPDATE owner_reply
+         SET state = ?, at = ?, attempts = 0, next_at = ?, reason = NULL,
+             claimed_at = NULL, settled_at = NULL, session = ?, rearmed = ?
+         WHERE comment_id = ?`,
+        OWNER_REPLY_PENDING,
+        at,
+        at,
+        row.reason === OWNER_REPLY_GAVE_UP ? row.session : null,
+        row.reason === OWNER_REPLY_GAVE_UP && row.session !== null ? 1 : 0,
+        comment,
+      );
+
+      const rearmed: OwnerReplyRetryAnswer = { commentId: comment, delivery: "pending" };
+
+      this.record(project.sql, requestId, RETRY_OWNER_REPLY, rearmed, at);
+
+      return rearmed;
+    });
+
+    await this.armOwnerReplies();
+
+    return answer;
+  }
+
+  async alarm(): Promise<void> {
+    const project = this.project("alarm");
+    const sql = project.sql;
+    const name = this.ctx.id.name;
+
+    if (name === undefined) return;
+
+    const at = Date.now();
+
+    this.ctx.storage.transactionSync(() => pruneOwnerReplies(sql, at));
+
+    const rows = sql
+      .exec<OwnerReplyDueRow>(
+        `SELECT r.comment_id, r.at, r.attempts, r.next_at, r.state, r.reason, r.claimed_at,
+                r.settled_at, c.item_number
+         FROM owner_reply r JOIN comment c ON c.id = r.comment_id
+         WHERE (r.state = ? AND r.next_at <= ?)
+            OR (r.state = ? AND COALESCE(r.claimed_at, r.at) + ? <= ?)
+         ORDER BY r.next_at, r.comment_id
+         LIMIT ?`,
+        OWNER_REPLY_PENDING,
+        at,
+        OWNER_REPLY_CLAIMED,
+        OWNER_REPLY_LEASE,
+        at,
+        OWNER_REPLY_PER_ALARM + 1,
+      )
+      .toArray();
+
+    let drained = 0;
+
+    for (const row of rows) {
+      if (drained >= OWNER_REPLY_PER_ALARM) break;
+
+      drained += 1;
+
+      if (at - row.at >= OWNER_REPLY_GIVE_UP) {
+        const failed = this.ctx.storage.transactionSync(() => {
+          const current = ownerReplyRow(sql, row.comment_id);
+
+          return (
+            current !== undefined &&
+            at - current.at >= OWNER_REPLY_GIVE_UP &&
+            failOwnerReply(sql, row.comment_id, OWNER_REPLY_GAVE_UP, at)
+          );
+        });
+
+        if (failed) await this.announceOwnerReplyFailure(project.code);
+
+        continue;
+      }
+
+      try {
+        await this.env.AGENT.getByName("owner").trackerReply({
+          project: name,
+          issue: row.item_number,
+          comment: row.comment_id,
+        });
+      } catch (cause) {
+        console.warn("projects_owner_reply_failed", exceptionDetails(cause).message);
+      }
+
+      const failed = this.ctx.storage.transactionSync(() =>
+        this.ownerReplyRetryOrGiveUp(sql, row.comment_id, at),
+      );
+
+      if (failed) await this.announceOwnerReplyFailure(project.code);
+    }
+
+    await this.armOwnerReplies();
+  }
+
+  private ownerReplyRetryOrGiveUp(sql: SqlStorage, comment: number, at: number): boolean {
+    const current = ownerReplyRow(sql, comment);
+
+    if (current?.state !== OWNER_REPLY_PENDING || current.next_at > at) return false;
+
+    const attempts = current.attempts + 1;
+
+    if (at - current.at >= OWNER_REPLY_GIVE_UP)
+      return failOwnerReply(sql, comment, OWNER_REPLY_GAVE_UP, at);
+
+    sql.exec(
+      `UPDATE owner_reply SET attempts = ?, next_at = ? WHERE comment_id = ? AND state = ?`,
+      attempts,
+      ownerReplyFailureTime(at, current.at, attempts),
+      comment,
+      OWNER_REPLY_PENDING,
+    );
+
+    return false;
+  }
+
+  private async announceOwnerReplyFailure(code: string) {
+    await this.env.PROJECTS.getByName(DIRECTORY)
+      .announceProjects({ codes: [code] })
+      .catch((cause) =>
+        console.warn("projects_owner_reply_announce_failed", exceptionDetails(cause).message),
+      );
+  }
+
+  private async armOwnerReplyAt(when: number) {
+    const current = await this.ctx.storage.getAlarm();
+
+    if (current === null || when < current) await this.ctx.storage.setAlarm(when);
+  }
+
+  private async armOwnerReplies() {
+    const due = this.nextOwnerReplyAt();
+
+    if (due === undefined) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(due);
+  }
+
+  private nextOwnerReplyAt(): number | undefined {
+    const row = this.ctx.storage.sql
+      .exec<{ due: number | null }>(
+        `SELECT MIN(CASE WHEN state = ? THEN next_at
+                         WHEN state = ? THEN COALESCE(claimed_at, at) + ?
+                    END) AS due
+         FROM owner_reply`,
+        OWNER_REPLY_PENDING,
+        OWNER_REPLY_CLAIMED,
+        OWNER_REPLY_LEASE,
+      )
+      .toArray()[0];
+
+    return row?.due ?? undefined;
   }
 }

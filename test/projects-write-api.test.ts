@@ -151,6 +151,9 @@ const TRACKER_METHODS = [
   "createIssue",
   "updateIssue",
   "addComment",
+  "ownerUpdateIssue",
+  "ownerReply",
+  "ownerReplyRetry",
   "listIssues",
   "getIssue",
 ] as const;
@@ -173,6 +176,9 @@ const NONE: Record<TrackerMethod, number> = {
   createIssue: 0,
   updateIssue: 0,
   addComment: 0,
+  ownerUpdateIssue: 0,
+  ownerReply: 0,
+  ownerReplyRetry: 0,
   listIssues: 0,
   getIssue: 0,
 };
@@ -194,6 +200,9 @@ function trackerCalls() {
     createIssue: vi.spyOn(Projects.prototype, "createIssue"),
     updateIssue: vi.spyOn(Projects.prototype, "updateIssue"),
     addComment: vi.spyOn(Projects.prototype, "addComment"),
+    ownerUpdateIssue: vi.spyOn(Projects.prototype, "ownerUpdateIssue"),
+    ownerReply: vi.spyOn(Projects.prototype, "ownerReply"),
+    ownerReplyRetry: vi.spyOn(Projects.prototype, "ownerReplyRetry"),
     listIssues: vi.spyOn(Projects.prototype, "listIssues"),
     getIssue: vi.spyOn(Projects.prototype, "getIssue"),
   };
@@ -241,6 +250,7 @@ it("requires the owner's sign-in on every new route", async () => {
     ["POST", "/api/projects/ACME/issues"],
     ["PATCH", "/api/projects/ACME/issues/1"],
     ["POST", "/api/projects/ACME/issues/1/comments"],
+    ["POST", "/api/projects/ACME/issues/1/comments/1/rearm"],
   ];
 
   for (const [method, path] of routes) {
@@ -300,6 +310,12 @@ it("refuses a cross-origin write before any tracker object is asked", async () =
       "POST",
       "/api/projects/ACME/issues/1/comments",
       { text: "A comment", requestId: uuid() },
+      crossOrigin,
+    ),
+    await request(
+      "POST",
+      "/api/projects/ACME/issues/1/comments/1/rearm",
+      { requestId: uuid() },
       crossOrigin,
     ),
   ]) {
@@ -1599,7 +1615,7 @@ it("calls the directory and the project object exactly as many times as the cont
       path: "/api/projects/ACME/issues/1",
       body: { title: "An issue, retitled", requestId: uuid() },
       status: 200,
-      calls: { settings: 1, resolve: 1, updateIssue: 1 },
+      calls: { settings: 1, resolve: 1, ownerUpdateIssue: 1 },
     },
     {
       name: "a comment",
@@ -1607,7 +1623,15 @@ it("calls the directory and the project object exactly as many times as the cont
       path: "/api/projects/ACME/issues/1/comments",
       body: { text: "A comment", requestId: uuid() },
       status: 201,
-      calls: { settings: 1, resolve: 1, addComment: 1 },
+      calls: { settings: 1, resolve: 1, ownerReply: 1 },
+    },
+    {
+      name: "a re-arm the object refuses",
+      method: "POST",
+      path: "/api/projects/ACME/issues/1/comments/1/rearm",
+      body: { requestId: uuid() },
+      status: 409,
+      calls: { settings: 1, resolve: 1, ownerReplyRetry: 1 },
     },
     {
       name: "an archive",
