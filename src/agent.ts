@@ -19709,13 +19709,23 @@ export class Agent extends DurableObject<Env> {
 
     const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
 
-    for (const [marker, value] of open) {
+    for (const marker of open.keys()) {
       const run = openedRun(marker);
 
       // Not a key this build writes: left exactly as it is, and counted for nobody.
       if (run === undefined) continue;
 
-      const decoded = this.decodeRunMarker(value);
+      // The list is only a key inventory. Every decision is made from a fresh read: the marker may
+      // have been deleted or rewritten by a fall-back, a record or another repair since the list.
+      let decoded: RunMarker | "unreadable" | undefined;
+
+      try {
+        decoded = await this.runMarker(run.automationId, run.runKey);
+      } catch {
+        this.runCycleOpen += 1;
+
+        continue;
+      }
 
       // An unreadable value is logged once, left exactly as it is, never begun and never deleted.
       // It is not counted open: the alarm must not spin on a value no pass can settle.
@@ -19725,6 +19735,7 @@ export class Agent extends DurableObject<Env> {
         continue;
       }
 
+      // Gone since the list: there is no marker left to repair.
       if (decoded === undefined) continue;
 
       try {
@@ -19900,6 +19911,24 @@ export class Agent extends DurableObject<Env> {
     marker: RunMarker,
     error: string,
   ): Promise<"settled" | "open" | "left"> {
+    // The caller's marker is the page's listed snapshot, not the marker now. Re-read it before any
+    // release or begin: a fall-back may have deleted it (c), a record may have cleared it, or a
+    // take-over may have completed between the list and here. An absent marker never begins; an
+    // unreadable or failed read is open, never absent.
+    let current: RunMarker | "unreadable" | undefined;
+
+    try {
+      current = await this.runMarker(run.automationId, run.runKey);
+    } catch {
+      return "open";
+    }
+
+    if (current === "unreadable") return "open";
+
+    if (current === undefined) return "settled";
+
+    marker = current;
+
     const answered = marker.publicId;
     const publicId = answered;
     const requestId = `automation:${run.automationId}:${run.runKey}`;

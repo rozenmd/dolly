@@ -3625,6 +3625,129 @@ it("answers the hosted duplicate when a stored creation loses its record race", 
   expect(requests).toHaveLength(0);
 }, 90_000);
 
+it("never begins a hosted copy when the marker vanished between list and abandon", async () => {
+  let now = Date.UTC(2035, 1, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Stale marker body"));
+
+  await switchOn();
+
+  const created = await create({ name: "Stale marker", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-stale-marker";
+  const key = `webhook:${delivery}`;
+  const markerKey = `create-open:run:${created.id}:${key}`;
+
+  let abandoned: string | undefined;
+  let finishDiscard: () => void = () => {};
+
+  const discardPending = new Promise<void>((resolve) => {
+    finishDiscard = resolve;
+  });
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const lost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+
+    throw new Error("the adoption committed, its answer was lost");
+  });
+
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await discardPending);
+
+  const answered = await deliver(created.id, secret, '{"issue":"stale marker body"}', delivery);
+
+  expect(answered.status).toBe(202);
+
+  lost.mockRestore();
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  const abandonedId = abandoned;
+
+  // The fall-back completed and deleted its marker; the copy stays because the discard never
+  // answers. The automation (and its row) then goes away.
+  expect(await stored("owner", markerKey)).toBeUndefined();
+  expect((await api(`/automations/${created.id}`, "DELETE")).status).toBe(200);
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  // The stale snapshot is the bare marker the repair listed before the fall-back. The re-read sees
+  // no marker, so the hosted run's copy is never begun.
+  const outcome = await runInDurableObject(owner(), (agent) =>
+    agent["abandonAutomationRun"](
+      { automationId: created.id, runKey: key },
+      { publicId: asPublicId(abandonedId) },
+      "stale marker",
+    ),
+  );
+
+  expect(outcome).toBe("settled");
+  await expect.poll(async () => requests.length, { timeout: 20_000 }).toBe(1);
+  expect(await stored("owner", markerKey)).toBeUndefined();
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+
+  finishDiscard();
+  discard.mockRestore();
+}, 90_000);
+
+it("leaves the marker open when the abandon's re-read fails", async () => {
+  await connect();
+
+  const requests = model(() => answer("Faulted re-read"));
+
+  await switchOn();
+
+  const created = await create({ name: "Faulted re-read", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-faulted-reread";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Faulted re-read body");
+
+  const real = await runInDurableObject(owner(), (agent) => {
+    const real = agent["runMarker"];
+
+    agent["runMarker"] = async () => {
+      throw new Error("marker storage fault");
+    };
+
+    return real;
+  });
+
+  const outcome = await runInDurableObject(owner(), (agent) =>
+    agent["abandonAutomationRun"](
+      { automationId: created.id, runKey: key },
+      { publicId: id, takeover: true },
+      "faulted reread",
+    ),
+  );
+
+  expect(outcome).toBe("open");
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toEqual({
+    publicId: id,
+    takeover: true,
+  });
+  expect(requests).toHaveLength(0);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["runMarker"] = real;
+  });
+}, 90_000);
+
 it("keeps a hosted fall-back run going after its automation is deleted", async () => {
   await connect();
 
