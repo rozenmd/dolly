@@ -426,7 +426,7 @@ it("writes nothing for a push the home guard refuses", async () => {
   expect(await stored("owner", sessionDirKey(id))).toBeUndefined();
 });
 
-it("adds no storage operation to a session object's first push", async () => {
+it("cuts reads on first and subsequent facts pushes without adding writes", async () => {
   const id = mintObjectSessionId();
 
   await recordSpawn(id, "2");
@@ -439,7 +439,7 @@ it("adds no storage operation to a session object's first push", async () => {
     get: spies.get.mock.calls.length,
     put: spies.put.mock.calls.length,
     list: spies.list.mock.calls.length,
-  }).toEqual({ get: 5, put: 2, list: 1 });
+  }).toEqual({ get: 4, put: 2, list: 1 });
 
   spies.get.mockClear();
   spies.put.mockClear();
@@ -451,7 +451,7 @@ it("adds no storage operation to a session object's first push", async () => {
     get: spies.get.mock.calls.length,
     put: spies.put.mock.calls.length,
     list: spies.list.mock.calls.length,
-  }).toEqual({ get: 1, put: 2, list: 0 });
+  }).toEqual({ get: 0, put: 2, list: 0 });
 });
 
 it("writes nothing when the spawn is claimed: a worker's record waits for its object to report", async () => {
