@@ -23767,7 +23767,7 @@ export class Agent extends DurableObject<Env> {
             };
           }
 
-          if (access.code !== target.code)
+          if (access.objectName !== target.objectName)
             return {
               linked: false,
               reason: await safeReason(issuesOtherProjectRefusal(access.code)),
@@ -23781,6 +23781,12 @@ export class Agent extends DurableObject<Env> {
         });
 
         if (!joined.enabled) return { linked: false, reason: ISSUES_OFF };
+
+        if (joined.objectName !== target.objectName)
+          return {
+            linked: false,
+            reason: await safeReason(issuesOtherProjectRefusal(joined.code)),
+          };
 
         objectName = target.objectName;
         code = target.code;
@@ -23911,7 +23917,6 @@ export class Agent extends DurableObject<Env> {
       throw new Error(redact(message, secrets));
     };
 
-    // Validate before claiming membership or calling an object that may drop the comment.
     let firstComment: string | undefined;
 
     if (input.action === "create" || input.action === "epic_create") {
@@ -24005,21 +24010,22 @@ export class Agent extends DurableObject<Env> {
         if (namedWrite) {
           // Compare first: an exact current-code match needs no resolve at all. The archive state
           // is deliberately ignored here, exactly as it is for the same session's unnamed write.
-          if (input.project!.toUpperCase() === access.code) {
-            await accessFor(true);
-            writeTarget = { code: access.code, objectName: access.objectName };
-          } else {
-            const target = await targetFor(input.project!, false);
+          const target =
+            input.project!.toUpperCase() === access.code
+              ? access
+              : await targetFor(input.project!, false);
 
-            if (target.code !== access.code) refuse(issuesOtherProjectRefusal(access.code));
+          if (target.objectName !== access.objectName)
+            refuse(issuesOtherProjectRefusal(access.code));
 
-            // A named alias of the session's own project is still a write: claim its member row
-            // exactly as an unnamed write does.
-            await accessFor(true);
-            writeTarget = target;
-          }
+          // A named alias of the session's own project is still a write: claim its member row
+          // exactly as an unnamed write does.
+          const joined = await accessFor(true);
 
-          if (writeTarget === undefined) throw new Error(ISSUES_UNAVAILABLE);
+          if (joined.objectName !== target.objectName)
+            refuse(issuesOtherProjectRefusal(joined.code));
+
+          writeTarget = target;
         } else {
           writeTarget = { code: access.code, objectName: access.objectName };
         }
@@ -24118,9 +24124,6 @@ export class Agent extends DurableObject<Env> {
           requestId: call,
         });
 
-        // An older project object drops a `comment` its schema does not know. The issue is already
-        // created, so the tool adds the comment itself, under a request id derived from the
-        // create's: a retry of the same create derives the same one and writes it once.
         let storedComment = answer.comment;
 
         if (comment !== undefined && storedComment === undefined) {
@@ -24212,7 +24215,6 @@ export class Agent extends DurableObject<Env> {
           requestId: call,
         });
 
-        // The same skew the `create` case covers, for an epic's first comment.
         let storedComment = answer.comment;
 
         if (comment !== undefined && storedComment === undefined) {

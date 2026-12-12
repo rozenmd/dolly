@@ -864,7 +864,6 @@ it("stores the comment an issue or an epic is created with, in the same transact
     requestId,
   });
 
-  // The comment is the issue's own first one, read back through the thread that a `get` serves.
   await expect(
     projectObject("ACME").getIssue({ number: first.issue.number }),
   ).resolves.toMatchObject({
@@ -881,15 +880,12 @@ it("stores the comment an issue or an epic is created with, in the same transact
     ],
   });
 
-  // The answer names the comment it stored, which is how a caller knows this build understood the
-  // field; an older object answers no comment and the caller finishes the job itself.
   expect(first.comment).toMatchObject({
     body: "What needs doing",
     itemKind: "issue",
     itemNumber: first.issue.number,
   });
 
-  // A retry replays the recorded answer and writes no second comment, whatever it now says.
   await expect(
     projectObject("ACME").createIssue(LATER, {
       title: "Ignored on replay",
@@ -903,9 +899,6 @@ it("stores the comment an issue or an epic is created with, in the same transact
     (await projectObject("ACME").getIssue({ number: first.issue.number })).comments,
   ).toHaveLength(1);
 
-  // An issue opened `needs you` needs the comment that says what needs doing: the refusal is the
-  // update path's own words, and nothing is written at all (no issue, no comment, no request row,
-  // and the shared number sequence does not move).
   const written = () =>
     inObject(projectObjectName("ACME"), (sql) => ({
       issues: count(sql, "issue"),
@@ -932,7 +925,6 @@ it("stores the comment an issue or an epic is created with, in the same transact
   );
   expect(await written()).toEqual(before);
 
-  // The same create with the comment succeeds, and the issue and its comment arrive together.
   const needs = await projectObject("ACME").createIssue(NOW, {
     title: "Needs the owner",
     status: "needs you",
@@ -948,7 +940,6 @@ it("stores the comment an issue or an epic is created with, in the same transact
     comments: [{ body: "Say what needs doing", author: "owner" }],
   });
 
-  // A comment past the cap is refused by field name, and that refusal writes nothing either.
   const afterNeeds = await written();
 
   await expect(
@@ -963,7 +954,6 @@ it("stores the comment an issue or an epic is created with, in the same transact
   ).rejects.toThrow(/failed: comment/);
   expect(await written()).toEqual(afterNeeds);
 
-  // An epic create keeps its comment exactly the same way.
   const epicRequest = uuid();
 
   const epic = await projectObject("ACME").createEpic(NOW, {
@@ -1269,7 +1259,6 @@ it("creates the general project once and keeps GEN reserved", async () => {
   await expect(
     directory().ensureGeneralProject(LATER + 2, { requestId: uuid() }),
   ).resolves.toMatchObject({
-    // Renamed, still the general project: the object name is what says so.
     project: { code: "TEAM", objectName: "project-GEN", isGeneral: true },
   });
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
@@ -1719,7 +1708,6 @@ it("upgrades a version 1 object in place and answers every new method", async ()
         title: "Acme work",
         description: "The launch",
         ownerSession: null,
-        // A version 1 row has no such column; the record derives it from the code and object.
         isGeneral: false,
         createdAt: NOW,
         archivedAt: null,

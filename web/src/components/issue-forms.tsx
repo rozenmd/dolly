@@ -11,6 +11,7 @@ import {
   epicDisplayKey,
   overLimit,
   ownerChoices,
+  readProjects,
   renameProject,
   setProjectOwner,
   stableRequest,
@@ -23,6 +24,7 @@ import {
   type OwnerChoice,
   type Project,
 } from "../lib/issues";
+import { RequestError } from "../lib/api";
 import { Modal } from "./ui";
 
 /** Which create/edit dialog is open, and the values it starts from. */
@@ -44,9 +46,7 @@ export type IssueForm =
       code: string;
       title: string;
       description: string;
-      /** The session the project's tracker belongs to, as the project answer gave it. */
       ownerSession: string | null;
-      /** The general project (by its code or after a rename), which cannot have an owner. */
       isGeneral: boolean;
     };
 
@@ -76,7 +76,6 @@ export function IssueFormModal({
   form: IssueForm;
   projects: readonly Project[];
   epics: readonly Epic[];
-  /** The orchestrators a project can be made the tracker of (the sidebar's own list). */
   owners?: readonly OwnerChoice[];
   onClose: () => void;
   onSaved: (result: IssueFormResult) => void;
@@ -106,7 +105,6 @@ export function IssueFormModal({
 
   const [status, setStatus] = useState<IssueStatus>("needs you");
 
-  /** A new issue's first comment: the server requires one for `needs you`, and stores any. */
   const [comment, setComment] = useState("");
 
   const [epic, setEpic] = useState(
@@ -119,19 +117,12 @@ export function IssueFormModal({
     form.kind === "project-manage" ? (form.ownerSession ?? "") : "",
   );
 
-  /** The owner the server last accepted, so a change or a clear is always sent, and only once. */
-  const [savedOwner, setSavedOwner] = useState(
+  const [savedOwner, setSavedOwner] = useState<string | null | undefined>(
     form.kind === "project-manage" ? (form.ownerSession ?? null) : null,
   );
 
-  /**
-   * The general project, which can be renamed and still is the general one: the server's own flag,
-   * falling back to its code for a Worker that answers no flag yet.
-   */
   const general = form.kind === "project-manage" && form.isGeneral;
 
-  // The owner select's choices, computed once so the closed control can also carry its full label
-  // as a tooltip: a long orchestrator title ellipsizes in a 420px dialog.
   const ownerOptions =
     form.kind === "project-manage" ? ownerChoices(owners, form.ownerSession) : [];
 
@@ -165,6 +156,8 @@ export function IssueFormModal({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+
+    if (savedOwner === undefined) return;
 
     const cleanTitle = title.trim();
 
@@ -291,7 +284,6 @@ export function IssueFormModal({
         return;
       }
 
-      // project-manage: every validation runs before any write, so a refused form changes nothing.
       const wanted = newCode.trim();
 
       if (wanted && !codePattern.test(wanted)) {
@@ -300,9 +292,7 @@ export function IssueFormModal({
         return;
       }
 
-      // project-manage: rename before the title, so a failed rename never leaves a title update
-      // behind, and the owner LAST: a rename or title refusal must leave ownership exactly as it
-      // was, and an owner refusal after the project itself was saved says so.
+      // project-manage: rename first, so a failed rename never leaves a title update behind.
       let targetCode = form.code;
 
       if (wanted) {
@@ -338,8 +328,6 @@ export function IssueFormModal({
         );
       }
 
-      // `savedOwner` is what the server accepted, so a change made after a failed save, or a change
-      // back to "No owner", is still sent — and only once.
       if (!general) {
         const owner = ownerSession || null;
 
@@ -351,14 +339,28 @@ export function IssueFormModal({
               idFor(`project-owner\0${targetCode}\0${owner ?? ""}`),
             );
           } catch (cause) {
-            setError(
-              `The project was saved, but its owner was not changed. ${errorText(
-                cause,
-                "Choose the owner and save again.",
-              )}`,
-            );
+            if (cause instanceof RequestError && [400, 404, 409].includes(cause.status)) {
+              setError(`The project was saved, but its owner was not changed. ${cause.message}`);
 
-            return;
+              return;
+            }
+
+            const projects = await readProjects().catch(() => undefined);
+
+            const actual = projects?.enabled
+              ? projects.projects.find((entry) => entry.code === targetCode)?.ownerSession
+              : undefined;
+
+            if (actual !== owner) {
+              setSavedOwner(actual);
+              setError(
+                actual === undefined
+                  ? "The project was saved, but its owner could not be confirmed. Reload the page before trying again."
+                  : "The project was saved, but the requested owner is not set. Check the selection and save again.",
+              );
+
+              return;
+            }
           }
 
           setSavedOwner(owner);
@@ -484,10 +486,7 @@ export function IssueFormModal({
                 ))}
               </select>
             </label>
-            {/* Always shown: a note typed for one status must stay visible (and removable) when
-                the status changes, or a Save would publish text the form no longer shows. */}
             <div className="issue-field">
-              {/* Its own id: the issue detail panel's comment box is `#issue-comment`. */}
               <label htmlFor="issue-create-comment">Comment</label>
               <textarea
                 id="issue-create-comment"
@@ -641,7 +640,11 @@ export function IssueFormModal({
             <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="primary-button" disabled={busy}>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={busy || savedOwner === undefined}
+            >
               {busy ? "Saving…" : "Save"}
             </button>
           </div>

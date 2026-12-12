@@ -203,10 +203,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/**
- * The one scenario that starts from a full reset says so with `meta.home`, so the reset runs in the
- * hook's 10 s budget instead of the test's 5 s one.
- */
 beforeEach(async (context) => {
   if (context.task.meta.home !== "session-object") return;
 

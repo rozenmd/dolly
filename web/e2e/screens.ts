@@ -206,11 +206,6 @@ export async function captureState(
 }
 
 /** A dialog at 1440/390 and a 2x crop of it at 1280/390. Restores the 1280 desktop viewport. */
-/**
- * One shot at the width the page is at now. A dialog's error text does not survive a re-layout at
- * another width (the modal is re-rendered), so a state that exists only just after a refused save
- * has to be caught here before any resize.
- */
 export async function captureHere(page: Page, name: string, selector?: string) {
   if (!screens) return;
 

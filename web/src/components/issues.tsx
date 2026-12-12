@@ -318,7 +318,6 @@ export function IssuesView({
   tracker: IssueTracker;
   /** The project code the URL names, or "" for all projects. */
   selected: string;
-  /** The orchestrators a project can be made the tracker of (the sidebar's own list). */
   owners?: readonly OwnerChoice[];
   /** The issue the detail panel shows, so its list row reads as the current page. */
   activeKey?: string;

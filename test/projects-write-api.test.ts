@@ -721,7 +721,6 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
     { body: "The note", author: "owner" },
   ]);
 
-  // The same request id again is one issue and one comment: a retry replays the answer.
   expect(
     await call("POST", "/api/projects/ACME/issues", {
       title: "Opened with a note",
@@ -740,8 +739,6 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
 
   const before = await written();
 
-  // An issue opened `needs you` with no comment is refused in the update path's own words, and
-  // writes nothing at all.
   const refused = await call("POST", "/api/projects/ACME/issues", {
     title: "Needs the owner",
     status: "needs you",
@@ -754,7 +751,6 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
   );
   expect(await written()).toEqual(before);
 
-  // With the comment it opens, and the thread shows it.
   expect(
     await call("POST", "/api/projects/ACME/issues", {
       title: "Needs the owner",
@@ -768,7 +764,6 @@ it("keeps the comment an issue or an epic is opened with over HTTP", async () =>
     comments: [{ body: "Say what needs doing" }],
   });
 
-  // An epic create keeps its comment too, on the epic's own thread.
   const epicRequest = uuid();
 
   const epic = await call("POST", "/api/projects/ACME/epics", {
@@ -820,8 +815,6 @@ it("finishes a comment an older project object dropped from a create", async () 
     { body: "Kept anyway" },
   ]);
 
-  // A retry converges: the create replays, and the comment's derived request id is the same, so
-  // there is one issue and one comment.
   expect(
     await call("POST", "/api/projects/ACME/issues", {
       title: "Opened by an older object",
@@ -831,7 +824,6 @@ it("finishes a comment an older project object dropped from a create", async () 
   ).toMatchObject({ status: 201, body: { issue: { number: 1 } } });
   expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toHaveLength(1);
 
-  // The epic route covers the same skew on its own answer.
   const epic = await call("POST", "/api/projects/ACME/epics", {
     title: "An epic from an older object",
     comment: "The plan",
@@ -852,6 +844,112 @@ it("finishes a comment an older project object dropped from a create", async () 
     (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
   ).toMatchObject([{ body: "The plan" }]);
 });
+
+it.each(["issue", "epic"] as const)(
+  "finishes a failed %s create comment after the project object upgrades",
+  async (kind) => {
+    await trackerOn();
+    await newProject("ACME");
+
+    const stub = env.PROJECTS.getByName(projectObjectName("ACME"));
+    const path = `/api/projects/ACME/${kind === "issue" ? "issues" : "epics"}`;
+    const { requestId, commentId } = createCommentVector;
+    const at = Date.now();
+    const title = "Opened on the old build";
+
+    const common = {
+      number: 1,
+      code: "ACME",
+      key: "ACME-1",
+      title,
+      description: null,
+      author: "owner",
+      authorTitle: null,
+      createdAt: at,
+      updatedAt: at,
+    };
+
+    const issue = {
+      ...common,
+      status: "in review" as const,
+      statusBy: null,
+      doneAt: null,
+      epicNumber: null,
+      sessionId: null,
+    };
+
+    const epic = { ...common, status: "needs you" as const, counts: { issues: 0, done: 0 } };
+    const answer = kind === "issue" ? { issue } : { epic };
+
+    await stub.listIssues({});
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+
+      if (kind === "issue") {
+        sql.exec(
+          "INSERT INTO issue (number, title, status, author, created_at, updated_at) VALUES (1, ?, 'in review', 'owner', ?, ?)",
+          title,
+          at,
+          at,
+        );
+      } else {
+        sql.exec(
+          "INSERT INTO epic (number, title, author, created_at, updated_at) VALUES (1, ?, 'owner', ?, ?)",
+          title,
+          at,
+          at,
+        );
+      }
+
+      sql.exec("INSERT INTO seq (name, value) VALUES ('item', 1)");
+      sql.exec(
+        "INSERT INTO request (request_key, kind, result, at) VALUES (?, ?, ?, ?)",
+        requestId,
+        `create-${kind}`,
+        JSON.stringify(answer),
+        at,
+      );
+    });
+
+    const oldCreate =
+      kind === "issue"
+        ? vi.spyOn(Projects.prototype, "createIssue").mockResolvedValueOnce({ issue })
+        : vi.spyOn(Projects.prototype, "createEpic").mockResolvedValueOnce({ epic });
+
+    const followUp = vi
+      .spyOn(Projects.prototype, "addComment")
+      .mockRejectedValueOnce(new Error("Object unavailable"));
+
+    const input = { title, requestId, comment: "Finish this note" };
+
+    expect(await call("POST", path, input)).toMatchObject({ status: 503 });
+    expect(await call("GET", `${path}/1`)).toMatchObject({ status: 200, body: { comments: [] } });
+    oldCreate.mockRestore();
+
+    const replay =
+      kind === "issue"
+        ? await stub.createIssue(at, { ...input, author: "owner" })
+        : await stub.createEpic(at, { ...input, author: "owner" });
+
+    expect(replay).toEqual(answer);
+    expect(replay).not.toHaveProperty("comment");
+
+    const recovered = await call("POST", path, input);
+
+    expect(recovered).toMatchObject({
+      status: 201,
+      body: { [kind]: { number: 1 }, comment: { body: input.comment } },
+    });
+    expect(await call("POST", path, input)).toEqual(recovered);
+    expect(followUp.mock.calls.map(([, value]) => value.requestId)).toEqual([
+      commentId,
+      commentId,
+      commentId,
+    ]);
+    expect((await call("GET", `${path}/1`)).body.comments).toMatchObject([{ body: input.comment }]);
+    expect(await call("GET", `${path}/2`)).toMatchObject({ status: 404 });
+  },
+);
 
 it.each(["issues", "epics"])(
   "replays a create without a comment on %s without publishing the retry's note",
@@ -1190,7 +1288,6 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
 
   await newProject("BETA");
 
-  // 400: the body's shape is the route's, and the id's form is the object's own rule.
   for (const body of [
     {},
     { session: null },
@@ -1212,12 +1309,10 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
       session,
     ).toMatchObject({ status: 400, body: { error: expect.stringMatching(/failed: session/) } });
 
-  // 404: a well-formed code that names nothing is the route's own words.
   expect(
     await call("PUT", "/api/projects/GONE/owner", { session: owner, requestId: uuid() }),
   ).toEqual({ status: 404, body: { error: "Project not found" } });
 
-  // 200: the answer is the project as the read routes show it, owner included.
   expect(
     await call("PUT", "/api/projects/ACME/owner", { session: owner, requestId: uuid() }),
   ).toEqual({
@@ -1236,13 +1331,11 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     },
   });
 
-  // The list carries it too, and setting the owner it already has is a no-op success.
   expect(
     (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "ACME")
       ?.ownerSession,
   ).toBe(owner);
 
-  // The general project says so, so a client never has to guess from the code it shows.
   expect(
     (await call("GET", "/api/projects")).body.projects?.find((project) => project.code === "GEN")
       ?.isGeneral,
@@ -1251,7 +1344,6 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     await call("PUT", "/api/projects/ACME/owner", { session: owner, requestId: uuid() }),
   ).toMatchObject({ status: 200, body: { project: { ownerSession: owner } } });
 
-  // 409: one project per session (the same sentence a create answers).
   expect(
     await call("PUT", "/api/projects/BETA/owner", { session: owner, requestId: uuid() }),
   ).toEqual({
@@ -1259,12 +1351,10 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     body: { error: `Session \`${owner}\` already owns project \`ACME\`` },
   });
 
-  // 409: GEN is every session's fallback and cannot be owned.
   expect(
     await call("PUT", "/api/projects/GEN/owner", { session: owner, requestId: uuid() }),
   ).toEqual({ status: 409, body: { error: "The general project cannot have an owner." } });
 
-  // 409: an archived project is refused until it is unarchived.
   expect(
     await call("PUT", "/api/projects/BETA/owner", { session: other, requestId: uuid() }),
   ).toMatchObject({ status: 200, body: { project: { ownerSession: other } } });
@@ -1278,7 +1368,6 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     await call("PUT", "/api/projects/BETA/owner", { session: null, requestId: uuid() }),
   ).toMatchObject({ status: 200, body: { project: { archived: true, ownerSession: null } } });
 
-  // Replay: one request id, one answer, whatever the retry now says.
   const requestId = uuid();
 
   const set = await call("PUT", "/api/projects/ACME/owner", {
@@ -1290,7 +1379,6 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
   expect(set.body.project?.ownerSession).toBe(null);
   expect(await call("PUT", "/api/projects/ACME/owner", { session: other, requestId })).toEqual(set);
 
-  // POST /api/projects applies the same canonical-id rule to the owner it is given.
   expect(
     await call("POST", "/api/projects", {
       code: "GOLF",
@@ -1308,8 +1396,6 @@ it("sets a project's owner over HTTP, and answers 400, 404, 409 and an older obj
     }),
   ).toMatchObject({ status: 201, body: { project: { ownerSession: other } } });
 
-  // A directory object still on the previous build has no method at all: the route answers the
-  // app's 503, never a 500 or a stack, and the project is unchanged.
   vi.spyOn(Projects.prototype, "setProjectOwner").mockRejectedValueOnce(
     new Error('The RPC receiver does not implement "setProjectOwner".'),
   );
@@ -1406,7 +1492,6 @@ it("reads an older answer as the shape it is, refuses one it cannot, and answers
     title: "Acme work",
     description: null,
     ownerSession: null,
-    // An answer written before the flag existed adds nothing to the view, rather than guessing.
     archived: false,
     createdAt: NOW,
   });

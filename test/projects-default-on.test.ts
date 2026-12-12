@@ -69,12 +69,6 @@ beforeEach(signIn);
 
 afterEach(() => vi.restoreAllMocks());
 
-/**
- * The two scenarios that start from a full reset declare it with `meta.home`: the reset runs in
- * the hook's 10 s budget rather than the test's 5 s one, which a loaded CI machine can spend on
- * storage alone. Every other test in this file continues the same running deployment on purpose
- * (they assert what an upgrade, a switch or a race leaves behind), so it keeps its state.
- */
 beforeEach(async (context) => {
   const home = context.task.meta.home;
 
