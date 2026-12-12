@@ -17,6 +17,7 @@ import {
   SignInGuard,
   checkSocketHost,
   signInInForce,
+  sidTag,
   untaggedRefusal,
 } from "../src/socket-sign-in";
 import { BUILD } from "../src/build";
@@ -2217,6 +2218,38 @@ describe("sockets accepted before a build enforced sign-in", () => {
     expect(result.closed).toEqual([]);
   });
 
+  it("serves an attachment an older build wrote, `acceptedAt` and all", async () => {
+    const mine = await signIn();
+
+    const result = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const { 0: client, 1: server } = new WebSocketPair();
+
+      state.acceptWebSocket(server, [sidTag(mine.sid)]);
+      // The shape the build before this one stored: `acceptedAt` beside `checkedAt`.
+      server.serializeAttachment({
+        sid: mine.sid,
+        checkedAt: Date.now(),
+        acceptedAt: Date.now() - 1_000,
+      });
+      client.accept();
+
+      const frames: string[] = [];
+      const closed: { code: number }[] = [];
+
+      client.addEventListener("message", (event) => frames.push(String(event.data)));
+      client.addEventListener("close", (event) => closed.push({ code: event.code }));
+
+      new SignInGuard(state, env, "agent").send([server], '{"type":"sessions"}');
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      return { frames, closed };
+    });
+
+    expect(result.frames).toEqual(['{"type":"sessions"}']);
+    expect(result.closed).toEqual([]);
+  });
+
   it("knows seeded mode by the same predicate the seed itself uses", async () => {
     // `devSignedIn` requires both bindings, and both are the string "true"; the launcher's `1` is
     // not what the Worker reads.
@@ -2241,6 +2274,43 @@ describe("sockets accepted before a build enforced sign-in", () => {
     expect(untaggedRefusal(seeded, undefined)).toBeUndefined();
     expect(untaggedRefusal(production, "s".repeat(22))).toBeUndefined();
     expect(untaggedRefusal(seeded, "s".repeat(22))).toBeUndefined();
+  });
+});
+
+describe("a registration that names someone else's record", () => {
+  it("refuses a re-check whose record belongs to a different sid", async () => {
+    const first = await signIn();
+    const hash = await sha256(token);
+
+    // The same token registered again: a replayed exchange replaces the record, and its sid is a
+    // new one. The older registration still points at that key.
+    const second = await env.AUTH.getByName("auth").register(Date.now(), {
+      token,
+      ownerId: 1,
+      login: "octocat",
+    });
+
+    expect(second.state).toBe("ok");
+
+    if (second.state !== "ok") throw new Error("the second sign-in was refused");
+
+    expect(second.sid).not.toBe(first.sid);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.put(`auth:sockets:${first.sid}`, {
+        hosts: ["agent:owner"],
+        until: Date.now() + 86_400_000,
+        record: `auth:renewal:${hash}`,
+      });
+    });
+
+    // The record is live, but it is not this sid's: the frame must not reach that browser.
+    expect(
+      await env.AUTH.getByName("auth").socketHost(Date.now(), first.sid, "agent:owner", "recheck"),
+    ).toEqual({ state: "refused" });
+    expect(
+      await env.AUTH.getByName("auth").socketHost(Date.now(), second.sid, "agent:owner", "recheck"),
+    ).toEqual({ state: "ok" });
   });
 });
 

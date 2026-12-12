@@ -712,6 +712,38 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
   }
 }, 60_000);
 
+it("closes an evicted host's still-open socket at its next frame after a revoke", async () => {
+  const feed = sessionsFeed();
+  const live = await open(feed.path, mine.cookie);
+
+  expect(await feed.sockets(mine.sid)).toBe(1);
+
+  // The registration holds the 64 most recent hosts: `agent:owner` is the oldest here, so the
+  // flood evicts it. A revoke can no longer ask it to close.
+  for (let index = 0; index < 64; index += 1)
+    await env.AUTH.getByName("auth").socketHost(Date.now(), mine.sid, `agent:session-${index}`);
+
+  expect(
+    (await SELF.fetch(`${worker}/api/auth/devices/${mine.sid}`, { method: "DELETE", headers }))
+      .status,
+  ).toBe(200);
+
+  // Nothing closed it directly; the frame path is what stops it, once the check is due again.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(Date.now() + 61_000));
+
+  try {
+    await feed.frame(mine.cookie);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  await expect
+    .poll(() => live.closed(), { timeout: 5_000 })
+    .toEqual({ code: 4001, reason: "Signed out" });
+  expect(live.frames.filter((frame) => frame.includes('"sessions"'))).toEqual([]);
+}, 60_000);
+
 it("refuses an upgrade from an older Worker that carries no sign-in", async () => {
   const response = await env.AGENT.getByName("owner").fetch(
     new Request("https://agent/sessions", { headers: { Upgrade: "websocket" } }),

@@ -88,6 +88,7 @@ async function signInAs(
   user: { id: number; login: string },
   beforeResult?: () => void,
   requestHeaders: Record<string, string> = {},
+  accessToken = "private-user-token",
 ) {
   let fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://github.com/login/device/code");
@@ -126,12 +127,12 @@ async function signInAs(
     expect(init?.redirect).toBe("manual");
     expect(String(init?.body)).toContain("device_code=private-device-code");
 
-    return json({ access_token: "private-user-token", token_type: "bearer" });
+    return json({ access_token: accessToken, token_type: "bearer" });
   });
   fetch.mockImplementationOnce(async (url, init) => {
     expect(String(url)).toBe("https://api.github.com/user");
     expect(init?.redirect).toBe("manual");
-    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer private-user-token");
+    expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${accessToken}`);
 
     return json(user);
   });
@@ -696,4 +697,50 @@ describe("a sign-in across a deploy, while `owner` still runs the previous versi
     expect(afterDeploy.status).toBe(200);
     expect(await afterDeploy.json()).toMatchObject({ user: { login: "octocat" } });
   });
+});
+
+it("lets a fresh GitHub sign-in through after signing out everywhere", async () => {
+  await connectApp();
+
+  const first = await signInAs({ id: 7, login: "octocat" });
+
+  // A browser that has not visited since the migration: its only credential is `owner`'s record.
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put(`auth:session:${"l".repeat(43)}`, {
+      ownerId: 7,
+      expires: Date.now() + 86_400_000,
+    });
+  });
+
+  const signedOut = await SELF.fetch("https://worker/api/auth/devices", {
+    method: "DELETE",
+    headers: { Cookie: cookie(first, RENEWAL_COOKIE) ?? "" },
+  });
+
+  expect(signedOut.status).toBe(200);
+
+  // GitHub hands a new exchange a new token: it is neither a legacy record nor a tombstoned one.
+  const again = await signInAs({ id: 7, login: "octocat" }, undefined, {}, "fresh-user-token");
+
+  expect(await again.clone().json()).toEqual({ state: "signed_in", login: "octocat" });
+
+  const access = cookie(again, ACCESS_COOKIE) ?? "";
+
+  expect(
+    (await SELF.fetch("https://worker/api/sessions/missing", { headers: { Cookie: access } }))
+      .status,
+  ).toBe(404);
+
+  const upgrade = await SELF.fetch("https://worker/api/events", {
+    headers: { Cookie: access, Upgrade: "websocket", Origin: "https://worker" },
+  });
+
+  expect(upgrade.status).toBe(101);
+
+  const socket = upgrade.webSocket;
+
+  if (socket !== null) {
+    socket.accept();
+    socket.close();
+  }
 });

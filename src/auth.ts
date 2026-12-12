@@ -995,7 +995,8 @@ export class Auth extends DurableObject<Env> {
     // existed has none and pays one scan, without a write.
     if (purpose === "recheck" && Option.isSome(existing) && existing.value.record !== undefined) {
       // The sign-in, not this host's place in the list: an evicted host still serves a live one.
-      if (!(await this.liveRecord(existing.value.record, at))) return { state: "refused" as const };
+      if (!(await this.liveRecord(existing.value.record, sid, at)))
+        return { state: "refused" as const };
 
       return { state: "ok" as const };
     }
@@ -1086,11 +1087,16 @@ export class Auth extends DurableObject<Env> {
     return undefined;
   }
 
-  /** Whether one record named by its key is still a live sign-in: no scan, two reads. */
-  private async liveRecord(key: string, now: number) {
+  /**
+   * Whether the record named by `key` is still a live sign-in for `sid`: no scan, two reads. The
+   * sid is checked here, not only at upgrade: one token can be registered twice (a replayed
+   * exchange), and the older sid must not read the newer record as its own.
+   */
+  private async liveRecord(key: string, sid: string, now: number) {
     const record = Schema.decodeUnknownOption(Renewal)(await this.ctx.storage.get(key));
 
-    if (Option.isNone(record) || record.value.expires <= now) return false;
+    if (Option.isNone(record) || record.value.signInId !== sid || record.value.expires <= now)
+      return false;
 
     const tombstone = Schema.decodeUnknownOption(Tombstone)(
       await this.ctx.storage.get(`${REVOKED_PREFIX}${key.slice(RENEWAL_PREFIX.length)}`),

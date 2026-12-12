@@ -70,6 +70,25 @@ it("carries the build stamp on every API answer, and reports it from /api/auth",
   expect(listed.headers.get(BUILD_HEADER)).toBe(stamp);
 });
 
+it("accepts a seeded dev feed upgrade untagged, instead of refusing it", async () => {
+  // The seeded sandbox (both bindings "true") signs in as `dev-seed`, whose sid is not a contract
+  // sid: its sockets are untagged on purpose, and must not be refused as "no sign-in".
+  if (env.DEV_SIGNED_IN !== "true") return;
+
+  const upgrade = await SELF.fetch("https://worker/api/events", {
+    headers: { Upgrade: "websocket" },
+  });
+
+  expect(upgrade.status).toBe(101);
+
+  const socket = upgrade.webSocket;
+
+  if (socket !== null) {
+    socket.accept();
+    socket.close();
+  }
+});
+
 it("refuses a replayed MCP connect callback without touching the owner", async () => {
   await signIn();
 
