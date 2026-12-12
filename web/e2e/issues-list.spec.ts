@@ -141,6 +141,7 @@ async function open(page: Page, path: string, ready: string) {
  */
 async function selectOwner(page: Page, label: string) {
   await page.getByLabel("Owner session", { exact: true }).evaluate((element, wanted) => {
+    // SAFETY: the label is the dialog's own owner field, which is a native select.
     const select = element as HTMLSelectElement;
     const option = Array.from(select.options).find((entry) => entry.textContent === wanted);
 
