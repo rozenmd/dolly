@@ -165,11 +165,11 @@ if (process.argv.length !== (check ? 3 : 2))
 
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 
-const files = execFileSync(
-  "git",
-  ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-  { encoding: "utf8" },
-).split("\0");
+const args = ["ls-files", "-z", "--cached"];
+
+if (check) args.push("--others", "--exclude-standard");
+
+const files = execFileSync("git", args, { encoding: "utf8" }).split("\0");
 
 const changed = [];
 
