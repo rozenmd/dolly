@@ -4984,36 +4984,81 @@ it("backs a stuck aged-bare run repair off from 30 s to the 15 min cap, once per
 
     await alarmAt(at);
 
-    return await runInDurableObject(owner(), (agent) => ({
-      at: agent["webRepairAt"],
-      stage: agent["runCycleOpen"],
-    }));
+    return await runInDurableObject(owner(), (agent) => ({ at: agent["webRepairAt"] }));
   };
 
   // The first no-progress pass leaves the 30 s arm; each completed pass doubles it, capped at 15
   // minutes after six completed passes. The fake clock is the code's own alarm time.
   const delays = [30_000, 60_000, 120_000, 240_000, 480_000, 900_000];
 
-  for (const [index, delay] of delays.entries()) {
+  for (const delay of delays) {
     const next = await due(now);
 
     expect(next.at).toBe(now + delay);
-    expect(next.stage).toBe(index + 1);
 
     now += delay;
   }
 
   // A seventh pass at the cap keeps the cap and logs the marker once, not every pass.
-  expect(await due(now)).toEqual({ at: now + 900_000, stage: 6 });
+  expect(await due(now)).toEqual({ at: now + 900_000 });
 
   now += 900_000;
 
-  expect(await due(now)).toEqual({ at: now + 900_000, stage: 6 });
+  expect(await due(now)).toEqual({ at: now + 900_000 });
   expect(
     warned.mock.calls.filter((call) =>
       String(call[0]).includes("automation_run_repair_backoff_capped"),
     ),
   ).toHaveLength(1);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["startAutomationRun"] = realStart;
+  });
+}, 120_000);
+
+it("keeps earlier pages' unfinished run repairs when the last page ends the cycle", async () => {
+  let now = Date.UTC(2035, 6, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+  await switchOn();
+
+  const automations = [];
+
+  for (const name of ["Page one", "Page two", "Page three"])
+    automations.push(await create({ name, prompt: "Triage", webhook: true }));
+
+  for (const [index, automation] of automations.entries())
+    for (let slot = 0; slot < 3; slot += 1)
+      await plantBareCopy(
+        automation,
+        `webhook:delivery-page-${index}-${slot}`,
+        minted(),
+        `Page body ${index}-${slot}`,
+      );
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  const realStart = await runInDurableObject(owner(), (agent) => {
+    const real = agent["startAutomationRun"];
+
+    agent["startAutomationRun"] = async () => ({ error: "still stuck" });
+
+    return real;
+  });
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 8,
+    more: true,
+  });
+
+  // The first page was full, but its eight open markers are still unfinished on the short last
+  // page: the alarm must not disarm with one accepted delivery still unable to begin.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 9,
+    more: false,
+  });
 
   await runInDurableObject(owner(), (agent) => {
     agent["startAutomationRun"] = realStart;
@@ -5052,10 +5097,7 @@ it("keeps a web creation on main's 30 s cadence while the aged-bare repair is ca
 
     await alarmAt(at);
 
-    return await runInDurableObject(owner(), (agent) => ({
-      at: agent["webRepairAt"],
-      stage: agent["runCycleOpen"],
-    }));
+    return await runInDurableObject(owner(), (agent) => ({ at: agent["webRepairAt"] }));
   };
 
   // Reach the cap on the run marker alone.
@@ -5097,7 +5139,6 @@ it("keeps a web creation on main's 30 s cadence while the aged-bare repair is ca
 
   const afterWeb = await due(now);
 
-  expect(afterWeb.stage).toBe(0);
   expect(afterWeb.at).toBe(now + 30_000);
 
   await runInDurableObject(owner(), (agent) => {
@@ -5140,10 +5181,7 @@ it("resets a capped aged-bare repair when another marker makes progress", async 
 
     await alarmAt(at);
 
-    return await runInDurableObject(owner(), (agent) => ({
-      at: agent["webRepairAt"],
-      stage: agent["runCycleOpen"],
-    }));
+    return await runInDurableObject(owner(), (agent) => ({ at: agent["webRepairAt"] }));
   };
 
   for (let pass = 0; pass < 6; pass += 1) {
@@ -5184,7 +5222,6 @@ it("resets a capped aged-bare repair when another marker makes progress", async 
 
   const afterProgress = await due(now);
 
-  expect(afterProgress.stage).toBe(0);
   expect(afterProgress.at).toBe(now + 30_000);
 
   await runInDurableObject(owner(), (agent) => {

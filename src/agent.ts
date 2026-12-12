@@ -3280,12 +3280,10 @@ export class Agent extends DurableObject<Env> {
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
   /**
-   * The runs of automations in objects of their own (`repairAutomationRuns`) that have ended a pass
-   * with no progress, clamped at six: that many consecutive passes are what the next arm backs off
-   * from 30 s through 60, 120, 240, 480 to the 15 min cap. Progress, a newly seen marker, any other
-   * open creation that needs the main cadence, or an eviction resets it. It is not the open-row
-   * count: the page returns that itself, so a newer stuck marker can still be walked while the
-   * backoff lasts.
+   * The open run markers this repair cycle has found across all its pages. It is cumulative until a
+   * short page ends the cycle, then reset: the last page must still report an earlier page's stuck
+   * run, or a later full page would disarm the retry. The backoff stage is in the existing marker-seen
+   * set, not here, so this count and the stage cannot overwrite each other.
    */
   private runCycleOpen = 0;
   private runRepairAfter: string | undefined;
@@ -5855,9 +5853,12 @@ export class Agent extends DurableObject<Env> {
   private async armWebCreationRepair() {
     // A creation, a progress path or a different open creation is activity on the main cadence: it
     // resets the run repair's in-memory backoff. A repair's own failed attempt deliberately does not
-    // call this, so its consecutive no-progress count survives to the end of the alarm and chooses the
+    // call this, so its consecutive no-progress stage survives to the end of the alarm and chooses the
     // next delay.
     this.runCycleOpen = 0;
+
+    for (let stage = 0; stage <= 6; stage += 1)
+      this.unreadableWebClaims.delete(`run-backoff-stage:${stage}`);
 
     // Never later than it already is: a marker a start probe found is due now, and a create must not push
     // that repair a window out from under it.
@@ -14612,14 +14613,27 @@ export class Agent extends DurableObject<Env> {
               const webOpen = pass.unfinished > 0 || pass.more;
               const runOpen = runs.unfinished > 0 || runs.more;
 
+              let stage = 0;
+
+              for (let seen = 6; seen >= 0; seen -= 1)
+                if (this.unreadableWebClaims.has(`run-backoff-stage:${seen}`)) {
+                  stage = seen;
+
+                  break;
+                }
+
               if (webOpen) {
                 this.runCycleOpen = 0;
+
+                for (let seen = 0; seen <= 6; seen += 1)
+                  this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
+
                 this.webRepairAt = Math.min(
                   this.webRepairAt ?? Infinity,
                   now + WEB_CREATION_REPAIR_MS,
                 );
               } else if (runOpen) {
-                const completed = Math.min(this.runCycleOpen, 6);
+                const completed = Math.min(stage, 6);
 
                 const delay =
                   completed === 0
@@ -19750,13 +19764,45 @@ export class Agent extends DurableObject<Env> {
       });
 
       this.runRepairAfter = undefined;
-      this.runCycleOpen = Math.min(this.runCycleOpen + 1, 6);
+      this.runCycleOpen = 0;
+
+      let stage = 0;
+
+      for (let seen = 6; seen >= 0; seen -= 1)
+        if (this.unreadableWebClaims.has(`run-backoff-stage:${seen}`)) {
+          stage = seen;
+
+          break;
+        }
+
+      stage = Math.min(stage + 1, 6);
+
+      for (let seen = 0; seen <= 6; seen += 1)
+        this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
+
+      if (stage > 0) this.unreadableWebClaims.add(`run-backoff-stage:${stage}`);
 
       return { unfinished: 1, more: true };
     }
   }
 
   private async repairAutomationRunPage(): Promise<WebRepairPass> {
+    // A short page ends a cycle and resets the cumulative count; a full page continues it, so the
+    // last page reports every open marker found by the earlier pages too.
+    if (this.runRepairAfter === undefined) {
+      this.runCycleOpen = 0;
+      this.unreadableWebClaims.delete("run-backoff-non-stuck");
+    }
+
+    let stage = 0;
+
+    for (let seen = 6; seen >= 0; seen -= 1)
+      if (this.unreadableWebClaims.has(`run-backoff-stage:${seen}`)) {
+        stage = seen;
+
+        break;
+      }
+
     const open = await this.ctx.storage.list<StoredRunMarker>({
       prefix: RUN_OPEN_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
@@ -19771,8 +19817,12 @@ export class Agent extends DurableObject<Env> {
 
     const countOpen = (marker: string, stuckBare: boolean) => {
       openKeys.push(marker);
+      this.runCycleOpen += 1;
 
-      if (!stuckBare) onlyStuckAgedBare = false;
+      if (!stuckBare) {
+        onlyStuckAgedBare = false;
+        this.unreadableWebClaims.add("run-backoff-non-stuck");
+      }
     };
 
     for (const marker of open.keys()) {
@@ -19934,12 +19984,20 @@ export class Agent extends DurableObject<Env> {
     // The pass's own outcome: progress or a new marker resets the sequence; no open marker at all
     // clears it; only a pass whose every open marker is the aged-bare take-over advances it. Six
     // completed no-progress passes put the next arm at the 15 min cap.
-    if (sawNewMarker) this.runCycleOpen = 0;
+    if (sawNewMarker) stage = 0;
 
-    if (progress || openKeys.length === 0 || !onlyStuckAgedBare) this.runCycleOpen = 0;
-    else this.runCycleOpen = Math.min(this.runCycleOpen + 1, 6);
+    const onlyStuckCycle =
+      onlyStuckAgedBare && !this.unreadableWebClaims.has("run-backoff-non-stuck");
 
-    if (this.runCycleOpen === 6 && onlyStuckAgedBare) {
+    if (progress || this.runCycleOpen === 0 || !onlyStuckCycle) stage = 0;
+    else stage = Math.min(stage + 1, 6);
+
+    for (let seen = 0; seen <= 6; seen += 1)
+      this.unreadableWebClaims.delete(`run-backoff-stage:${seen}`);
+
+    if (stage > 0) this.unreadableWebClaims.add(`run-backoff-stage:${stage}`);
+
+    if (stage === 6 && onlyStuckCycle) {
       for (const marker of openKeys) {
         const logged = `run-backoff:${marker}`;
 
@@ -19963,12 +20021,17 @@ export class Agent extends DurableObject<Env> {
     if (more) {
       this.runRepairAfter = [...open.keys()].at(-1);
 
-      return { unfinished: openKeys.length, more: true };
+      return { unfinished: this.runCycleOpen, more: true };
     }
 
     this.runRepairAfter = undefined;
+    this.unreadableWebClaims.delete("run-backoff-non-stuck");
 
-    return { unfinished: openKeys.length, more: false };
+    const unfinished = this.runCycleOpen;
+
+    this.runCycleOpen = 0;
+
+    return { unfinished, more: false };
   }
 
   /**
