@@ -188,9 +188,10 @@ const PULL_LINKS_MAX = 20;
  * forged `Agent.trackerReply` cannot turn an older comment into a new prompt.
  *
  * State machine: `pending` (due at `next_at`) → `claimed` (a delivery attempt is running; the
- * attempt number in `attempts` is its token) → `delivered` (done), `failed` (terminal and visible:
- * `reason` is `unassigned`, `missing` or `gave-up`), or back to `pending` with a later `next_at`
- * after a transient failure. A claim that is not settled within {@link OWNER_REPLY_LEASE} may be
+ * incrementing value in `claim` is its token) → `delivered` (done), `failed` (terminal and visible:
+ * `reason` is `unassigned`, `missing`, `gave-up` or `paused`), or back to `pending` with a later
+ * `next_at` after a transient failure. `attempts` counts transient failures only, so the backoff
+ * ladder never skips a rung. A claim that is not settled within {@link OWNER_REPLY_LEASE} may be
  * claimed again (same request id, so the prompt path dedupes it), which is how a crash after the
  * claim still delivers.
  */
@@ -263,8 +264,10 @@ export const GENERAL_OWNER_REFUSAL = "The general project cannot have an owner."
  * The author every HUMAN tracker write is attributed to: the signed-in owner of the web app, as the
  * tracker routes spell it. It is the ONE stored field that tells a person's comment from an agent's:
  * a session's `issues` tool writes its own public id here, so a comment whose `author` is this
- * constant was written by the person, and one written by any session is never woken by
- * `Agent.trackerReply`.
+ * constant was written by the signed-in person through the tracker's routes. The object cannot
+ * verify that attribution (Durable Object RPC carries no caller identity); it only compares the
+ * stored value, and a direct RPC can spell it too — see the `residual:` test. One written by any
+ * session is never woken by `Agent.trackerReply`.
  */
 export const TRACKER_OWNER = "owner";
 
@@ -3566,10 +3569,10 @@ export class Projects extends DurableObject<Env> {
    * human constant).
    *
    * The object cannot tell its callers apart: a direct RPC to this method spelling
-   * `author: TRACKER_OWNER` writes a deliverable row exactly as the route does. The guarantee is
-   * the route's own provenance (the signed-in handler sets the author and never reads one from the
-   * body), checked by a review tripwire over `src/`, and the fact that the `issues` tool cannot
-   * reach this author. See test/project-reply.test.ts's `residual:` case.
+   * `author: TRACKER_OWNER` writes a deliverable row exactly as the route does. What is true is
+   * narrower: the signed-in route sets the author and never reads one from the body, and the
+   * `issues` tool cannot reach this author. A review tripwire over `src/` checks that caller rule;
+   * it is not a provenance proof. See test/project-reply.test.ts's `residual:` case.
    *
    * The alarm is armed BEFORE the transaction commits (`armOwnerReply`): a crash between the commit
    * and any later bookkeeping still leaves one alarm set, and an alarm that finds nothing is a
@@ -4099,6 +4102,11 @@ export class Projects extends DurableObject<Env> {
 
         return { state: "none" };
       }
+
+      // A row before its next due instant is not claimable, and this writes nothing: only the
+      // owner's Retry (which sets `next_at` to now) may pull a failed reply forward, so a direct
+      // caller cannot jump the backoff and walk `attempts` to `gave-up` inside the 24 h window.
+      if (row.state === OWNER_REPLY_PENDING && row.next_at > at) return { state: "none" };
 
       // `claim` is the token; `attempts` counts transient failures only, so the backoff ladder
       // never skips a rung because a claim was made. `session` is recorded once, so a lease retry

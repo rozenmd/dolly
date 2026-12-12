@@ -18,6 +18,13 @@ import { readdir, readFile } from "node:fs/promises";
  * residual is pinned truthfully in `test/project-reply.test.ts`). What the real-path test proves is
  * narrower and exact: the `issues` tool cannot create a deliverable reply.
  *
+ * Its known gaps, stated so nobody reads more into a pass than it is: `src/projects.ts` is exempt
+ * as a whole (it DEFINES the writers, and other methods there legitimately name them); dynamic
+ * property access is only partly caught — a bracket form with a string literal is (the bare-string
+ * test below), a variable method name is not; and a helper that a non-`/api` route reuses is not
+ * distinguished from the route itself. The bare-string test also catches the three names quoted
+ * anywhere outside the two allowed files, which is the bracket-call form.
+ *
  * It also classifies the ONE cross-object call this feature adds, `trackerReply`: it is made by a
  * PROJECT object (`src/projects.ts`'s alarm), not by a session object, so it belongs in neither
  * list of `scripts/session-identity.test.mjs` (which inventories session-object → `owner` calls).
@@ -145,4 +152,21 @@ test("trackerReply is a project object's identifiers-only call", () => {
       false,
       `TrackerReplyInput must not accept ${forbidden}`,
     );
+});
+
+test("the outbox writers' names are not quoted outside the routes and their definition", () => {
+  // The bracket-call form (`object["ownerReply"](...)`) names no call site the regexes above see,
+  // so the bare strings themselves are flagged wherever they appear outside the two allowed files.
+  const names = ["ownerReply", "ownerUpdateIssue", "ownerReplyRetry"];
+
+  for (const [path, text] of sources) {
+    if (path === "projects-routes.ts" || path === "projects.ts") continue;
+
+    for (const name of names)
+      assert.equal(
+        text.includes(`"${name}"`) || text.includes(`'${name}'`) || text.includes(`\`${name}\``),
+        false,
+        `${path} must not quote the outbox writer \`${name}\``,
+      );
+  }
 });
