@@ -2513,6 +2513,8 @@ export class Agent extends DurableObject<Env> {
   private reviewStartup = false;
 
   private factsWakePending: SessionFacts | undefined;
+  private factsAck: string | undefined;
+  private factsRevision = 0;
 
   private runEnd: SessionFacts["runEnd"];
 
@@ -4652,18 +4654,20 @@ export class Agent extends DurableObject<Env> {
 
   private createSessionObject(
     creation: SessionCreation,
+    access?: Effect.Success<Agent["modelAccess"]>,
   ): Promise<CreatedObjectSession | { error: string }> {
     this.ownerOnly();
 
     const { permit, done } = this.remoteCreatePermit(creation.claimKey);
 
     return Effect.runPromise(
-      permit.withPermit(Effect.promise(() => this.createSessionObjectNow(creation))),
+      permit.withPermit(Effect.promise(() => this.createSessionObjectNow(creation, access))),
     ).finally(done);
   }
 
   private async createSessionObjectNow(
     creation: SessionCreation,
+    access?: Effect.Success<Agent["modelAccess"]>,
   ): Promise<CreatedObjectSession | { error: string }> {
     if (creation.kind === "github") return await this.createGitHubSessionNow(creation);
 
@@ -4712,7 +4716,7 @@ export class Agent extends DurableObject<Env> {
         if (plan.startedOn !== undefined && plan.startedOn.to !== modelId)
           return { error: "A fallback start has to end on the session's own model." };
 
-        const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+        const { connected, goModels } = access ?? (await Effect.runPromise(this.modelAccess));
         const unavailable = modelUnavailable(modelId, connected, goModels);
 
         if (unavailable) return { error: unavailable };
@@ -4741,7 +4745,7 @@ export class Agent extends DurableObject<Env> {
 
       await this.armWebCreationRepair();
 
-      if (recorded === undefined)
+      if (recorded === undefined) {
         await this.ctx.storage.put({
           [plan.claimKey]: {
             ...plan.claim(publicId),
@@ -4761,8 +4765,11 @@ export class Agent extends DurableObject<Env> {
           }),
 
           [webOpenKey(publicId)]: plan.claimKey,
-          [HOMES_KEY]: true,
+          ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
         });
+
+        if (plan.chief === true) this.chiefRecordCache = { session: publicId };
+      }
 
       this.homesRecorded = true;
 
@@ -4788,7 +4795,7 @@ export class Agent extends DurableObject<Env> {
       [homeKey(publicId)]: sessionObjectName(publicId),
       [remoteParentKey(publicId)]: plan.parent,
       [childBranchKey(publicId)]: branchesOf(publicId, config),
-      [HOMES_KEY]: true,
+      ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
     });
 
     this.homesRecorded = true;
@@ -5376,7 +5383,7 @@ export class Agent extends DurableObject<Env> {
             review: claim.review === true,
             at: claim.at,
           }),
-          [HOMES_KEY]: true,
+          ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
         });
 
         return claim;
@@ -5656,8 +5663,13 @@ export class Agent extends DurableObject<Env> {
     return "error" in answered ? answered : { publicId: answered.publicId };
   }
 
-  async createWebSession(
+  createWebSession(input: CreateWebSession) {
+    return this.createWebSessionWithAccess(input);
+  }
+
+  private async createWebSessionWithAccess(
     input: CreateWebSession,
+    access?: Effect.Success<Agent["modelAccess"]>,
   ): Promise<
     { publicId: PublicSessionId; workspaceId: string; finished: boolean } | { error: string }
   > {
@@ -5680,7 +5692,7 @@ export class Agent extends DurableObject<Env> {
       };
 
     const creation = webCreation(input);
-    const answered = await this.createSessionObject(creation);
+    const answered = await this.createSessionObject(creation, access);
 
     if ("error" in answered) return answered;
 
@@ -7894,11 +7906,14 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
+    if (!initial) this.invalidateFactsAck();
+
     if (!initial || !this.reviewStartup) this.remoteFactsChanged();
   }
 
   refreshSidebarFacts() {
     this.sessionOnly();
+    this.invalidateFactsAck();
     this.remoteFactsChanged();
 
     return { ok: true as const };
@@ -8063,6 +8078,11 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  private invalidateFactsAck() {
+    this.factsAck = undefined;
+    this.factsRevision += 1;
+  }
+
   private remoteFactsChanged() {
     if (this.role !== "session" || this.adopted?.begun !== true) return;
 
@@ -8131,6 +8151,7 @@ export class Agent extends DurableObject<Env> {
 
       this.factsSeq ??= (await this.ctx.storage.get<number>(REMOTE_FACTS_SEQ_KEY)) ?? 0;
 
+      const revision = this.factsRevision;
       const facts = await this.buildRemoteFacts(adopted);
 
       if (facts === undefined) {
@@ -8147,6 +8168,14 @@ export class Agent extends DurableObject<Env> {
         return;
       }
 
+      const { at: _at, ...effective } = facts;
+      const payload = JSON.stringify(effective);
+      const waiters = facts.running ? [] : await this.storedWaiters();
+
+      if (payload === this.factsAck && waiters.length === 0 && !this.reviewOutcomeReady()) return;
+
+      this.factsAck = undefined;
+
       const outcome =
         this.reviewFactsReplay === undefined && this.reviewOutcomeReady() && this.reviewOutcome
           ? await this.maskedReviewOutcome(this.reviewOutcome).catch(() => {
@@ -8162,7 +8191,6 @@ export class Agent extends DurableObject<Env> {
         this.factsSeq = seq;
       }
 
-      const waiters = facts.running ? [] : await this.storedWaiters();
       const pushed = { ...facts, seq, ...(waiters.length > 0 && { waiters }) };
 
       if (!pushed.running) {
@@ -8183,6 +8211,9 @@ export class Agent extends DurableObject<Env> {
 
         return;
       }
+
+      if ((pushed.running || answer.woke === true) && revision === this.factsRevision)
+        this.factsAck = payload;
 
       if (pushed.running) {
         this.factsWakePending = undefined;
@@ -11323,7 +11354,11 @@ export class Agent extends DurableObject<Env> {
               attempt("alarm.prearm", async () => {
                 const current = await this.ctx.storage.getAlarm();
 
-                if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+                if (current === null || current > at) {
+                  this.armedAt = undefined;
+                  await this.ctx.storage.setAlarm(at);
+                  this.armedAt = at;
+                }
               }),
             ),
           );
@@ -11856,6 +11891,8 @@ export class Agent extends DurableObject<Env> {
     return this.writePapercut({ action: "recordToolFailure", input });
   }
 
+  private armedAt: number | undefined;
+
   private arm = Effect.fn("Agent.arm")(function* (this: Agent, wake: Wake) {
     yield* this.alarmPermit.withPermit(
       Effect.gen({ self: this }, function* () {
@@ -11910,14 +11947,20 @@ export class Agent extends DurableObject<Env> {
           this.role === "owner" ? this.draftWatchAt : Infinity,
         );
 
+        if (at === this.armedAt) return;
+
+        this.armedAt = undefined;
         yield* at === Infinity
           ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
           : attempt("alarm.write", () => this.ctx.storage.setAlarm(at));
+        this.armedAt = at;
       }),
     );
   });
 
   override alarm() {
+    this.armedAt = undefined;
+
     return this.rows.scope("alarm", () =>
       Effect.runPromise(
         Effect.gen({ self: this }, function* () {
@@ -15644,6 +15687,7 @@ export class Agent extends DurableObject<Env> {
                 ...(startedOn !== undefined && { startedOn }),
                 worker,
               }),
+              { connected, goModels },
             ),
           );
 
@@ -15660,22 +15704,25 @@ export class Agent extends DurableObject<Env> {
           )
         ) {
           const created = yield* attempt("session.create.web", () =>
-            this.createWebSession({
-              ...(input.requestId !== undefined && { requestId: input.requestId }),
-              model: modelId,
-              thinkingLevel,
-              speed,
-              autoFallback,
+            this.createWebSessionWithAccess(
+              {
+                ...(input.requestId !== undefined && { requestId: input.requestId }),
+                model: modelId,
+                thinkingLevel,
+                speed,
+                autoFallback,
 
-              ...(input.orchestrator === true && { orchestrator: true }),
+                ...(input.orchestrator === true && { orchestrator: true }),
 
-              workspaceId,
-              ...(workspace !== undefined && { workspace }),
+                workspaceId,
+                ...(workspace !== undefined && { workspace }),
 
-              ...(!joined && { workspaceSource: workspaceSourceRecord(workspace) }),
-              worker,
-              ...(startedOn !== undefined && { startedOn }),
-            }),
+                ...(!joined && { workspaceSource: workspaceSourceRecord(workspace) }),
+                worker,
+                ...(startedOn !== undefined && { startedOn }),
+              },
+              { connected, goModels },
+            ),
           );
 
           if ("error" in created) return created;
@@ -16265,7 +16312,7 @@ export class Agent extends DurableObject<Env> {
                 at: run.at,
               }),
               [markerKey]: id,
-              [HOMES_KEY]: true,
+              ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
             });
 
             minted = true;
@@ -17632,12 +17679,24 @@ export class Agent extends DurableObject<Env> {
   }
 
   private chiefCreation?: Promise<ChiefRecord | undefined>;
+  private chiefRecordCache: ChiefRecord | null | undefined;
+  private readonly chiefNamePermit = Semaphore.makeUnsafe(1);
+  private chiefNameNotified: { home: string; name: string } | undefined;
+
+  private async chiefRecord(): Promise<ChiefRecord | undefined> {
+    if (this.chiefRecordCache === undefined) {
+      const read = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+      this.chiefRecordCache ??= read ?? null;
+    }
+
+    return this.chiefRecordCache ?? undefined;
+  }
 
   private ensureChief() {
     if (this.role === "session") return Promise.resolve(undefined);
 
     this.chiefCreation ??= (async () => {
-      const existing = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+      const existing = await this.chiefRecord();
 
       if (existing) return existing;
 
@@ -17647,7 +17706,7 @@ export class Agent extends DurableObject<Env> {
         );
 
         if ("error" in created) {
-          return await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+          return await this.chiefRecord();
         }
 
         return { session: created.id } satisfies ChiefRecord;
@@ -17663,6 +17722,7 @@ export class Agent extends DurableObject<Env> {
 
       const record: ChiefRecord = { session: created.id, conversation };
       await this.ctx.storage.put(CHIEF_KEY, record);
+      this.chiefRecordCache = record;
 
       return record;
     })().finally(() => {
@@ -17676,30 +17736,47 @@ export class Agent extends DurableObject<Env> {
     return { name: storedChiefName(await this.ctx.storage.get<string>(CHIEF_NAME_KEY)) };
   }
 
-  private async tellChiefName(home: string, name: string) {
-    await this.env.AGENT.getByName(home)
-      .chiefNameChanged(name)
-      .catch(() => undefined);
-  }
-
   async setChiefName(input: string) {
     const name = chiefName(input);
 
     if (name === undefined) return undefined;
 
-    await this.ctx.storage.put(CHIEF_NAME_KEY, name);
+    return Effect.runPromise(
+      this.chiefNamePermit.withPermit(
+        Effect.promise(async () => {
+          const changed = (await this.chiefSettings()).name !== name;
 
-    const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
+          if (changed) {
+            await this.ctx.storage.put(CHIEF_NAME_KEY, name);
+            this.chiefNameNotified = undefined;
+          }
 
-    if (chief !== undefined && chief.conversation === undefined) {
-      const home = await this.homeOf(chief.session);
+          const chief = await this.chiefRecord();
 
-      if (home !== undefined) await this.tellChiefName(home, name);
-    }
+          if (chief !== undefined && chief.conversation === undefined) {
+            const home = await this.homeOf(chief.session);
 
-    this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
+            if (
+              home !== undefined &&
+              (this.chiefNameNotified?.home !== home || this.chiefNameNotified.name !== name)
+            ) {
+              const notified = await this.env.AGENT.getByName(home)
+                .chiefNameChanged(name)
+                .then(
+                  () => true,
+                  () => false,
+                );
 
-    return { name };
+              if (notified) this.chiefNameNotified = { home, name };
+            }
+          }
+
+          if (changed) this.sessionsChanged("writer:chief", chief ? [chief.session] : undefined);
+
+          return { name };
+        }),
+      ),
+    );
   }
 
   async preferences() {
