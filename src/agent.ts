@@ -18712,7 +18712,6 @@ export class Agent extends DurableObject<Env> {
       signInFields(
         { session: id } satisfies typeof StreamAttachment.Type,
         sid,
-        Date.now(),
         seededUpgrade(request),
       ),
     );

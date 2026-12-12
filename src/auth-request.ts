@@ -6,6 +6,7 @@ import {
   verifyAccess,
   type Identity,
 } from "./auth-cookie";
+import { SIGN_IN_FRESH_MS, waitForSignIn } from "./auth-contract";
 import { DEV_OWNER, devSignedIn } from "./dev-seed";
 import type { Env } from "./env";
 import { rpc } from "./operations";
@@ -75,9 +76,22 @@ async function resolveOnce(request: Request, env: Env): Promise<Resolution> {
     return revoked ? { state: "revoked" } : { state: unchecked ? "failed" : "signed-out" };
 
   try {
-    const renewed = await env.AUTH.getByName("auth").renew(now, renewal);
+    const startedAt = Date.now();
 
-    if (renewed.state === "unavailable") return { state: "failed" };
+    const renewed = await waitForSignIn(
+      env.AUTH.getByName("auth").renew(startedAt, renewal),
+      SIGN_IN_FRESH_MS,
+    );
+
+    const at = Date.now();
+
+    if (
+      !renewed ||
+      at < startedAt ||
+      at - startedAt >= SIGN_IN_FRESH_MS ||
+      renewed.state === "unavailable"
+    )
+      return { state: "failed" };
 
     if (renewed.state !== "ok")
       return revoked ? { state: "revoked" } : { state: unchecked ? "failed" : "signed-out" };

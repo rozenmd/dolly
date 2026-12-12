@@ -1334,7 +1334,7 @@ export class Projects extends DurableObject<Env> {
 
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, socketTags(FEED_TAG, sid));
-    server.serializeAttachment(signInFields({}, sid, Date.now(), seededUpgrade(request)));
+    server.serializeAttachment(signInFields({}, sid, seededUpgrade(request)));
 
     return new Response(null, { status: 101, webSocket: client });
   }

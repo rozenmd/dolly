@@ -47,3 +47,22 @@ export type AuthLegacyPrune = {
 };
 
 export const REVOKED_SID_TTL_MS = 15 * 60_000;
+
+export const SIGN_IN_FRESH_MS = 60_000;
+
+export async function waitForSignIn<T extends PromiseLike<unknown>>(
+  call: T,
+  timeoutMs: number,
+): Promise<Awaited<T> | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+    });
+
+    return await Promise.race([call, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

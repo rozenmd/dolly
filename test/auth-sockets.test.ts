@@ -321,7 +321,6 @@ it("registers one socket per sign-in per host, and a second socket adds no regis
         expect(socket.tags).toContain(host.tag);
         expect(socket.tags).toContain(`sid:${mine.sid}`);
         expect(socket.attachment.sid).toBe(mine.sid);
-        expect(socket.attachment.checkedAt).toBeGreaterThan(0);
       }
 
       const registration = await registered(mine.sid);
@@ -656,33 +655,39 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
   }
 }, 60_000);
 
-it("closes an evicted host's still-open socket at its next frame after a revoke", async () => {
+it("withholds a protected payload at 60 seconds after revoke when immediate close misses the host", async () => {
+  const start = Date.now();
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+
   const feed = sessionsFeed();
   const live = await open(feed.path, mine.cookie);
 
-  expect(await feed.sockets(mine.sid)).toBe(1);
-
-  for (let index = 0; index < 64; index += 1)
-    await env.AUTH.getByName("auth").socketHost(Date.now(), mine.sid, `agent:session-${index}`);
-
-  expect(
-    (await SELF.fetch(`${worker}/api/auth/devices/${mine.sid}`, { method: "DELETE", headers }))
-      .status,
-  ).toBe(200);
-
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date(Date.now() + 61_000));
-
   try {
     await feed.frame(mine.cookie);
-  } finally {
-    vi.useRealTimers();
-  }
+    await frames(live);
+    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(start);
 
-  await expect
-    .poll(() => live.closed(), { timeout: 5_000 })
-    .toEqual({ code: 4001, reason: "Signed out" });
-  expect(live.frames.filter((frame) => frame.includes('"sessions"'))).toEqual([]);
+    for (let index = 0; index < 64; index += 1)
+      await env.AUTH.getByName("auth").socketHost(Date.now(), mine.sid, `agent:session-${index}`);
+
+    expect(await env.AUTH.getByName("auth").revokeSid(Date.now(), mine.sid)).toEqual({
+      state: "ok",
+    });
+    expect(live.closed()).toBeUndefined();
+
+    vi.setSystemTime(start + 59_000);
+    await feed.frame(mine.cookie);
+    await frames(live, 2);
+
+    vi.setSystemTime(start + 60_000);
+    await feed.frame(mine.cookie);
+    await expect.poll(() => live.closed()).toEqual({ code: 4001, reason: "Signed out" });
+    expect(live.frames.filter((frame) => frame.includes('"sessions"'))).toHaveLength(2);
+  } finally {
+    live.socket.close();
+  }
 }, 60_000);
 
 it("refuses an upgrade from an older Worker that carries no sign-in", async () => {
@@ -800,7 +805,7 @@ it("keeps a close that never lands owed until the sign-in's own window ends", as
   }
 }, 30_000);
 
-it("costs exactly one Auth call per upgrade and none per message on an open stream", async () => {
+it("checks the first protected payload, then reuses its verdict on an open stream", async () => {
   const { hosted } = await sessions();
   const host = stream(hosted, "owner", mine.cookie);
   const calls = countChecks();
@@ -810,13 +815,14 @@ it("costs exactly one Auth call per upgrade and none per message on an open stre
   try {
     await frames(socket);
 
-    expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(1);
+    expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(2);
     expect(calls[0]?.host).toBe("agent:owner");
 
     const second = await open(host.path, mine.cookie);
 
     try {
-      expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(2);
+      await frames(second);
+      expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(4);
       expect((await registered(mine.sid))?.hosts).toEqual(["agent:owner"]);
     } finally {
       second.socket.close();
@@ -825,7 +831,7 @@ it("costs exactly one Auth call per upgrade and none per message on an open stre
     for (let sent = 0; sent < 3; sent += 1) await host.frame(mine.cookie);
 
     await frames(socket, 4);
-    expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(2);
+    expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(4);
 
     const access = mine.cookie.split(";")[0]?.split("=")[1] ?? "no-access-cookie";
 
@@ -1239,6 +1245,66 @@ it("timestamps a successful delayed re-check at its start, not receipt", async (
     await feed.frame(mine.cookie);
     await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
     expect(calls).toBe(2);
+  } finally {
+    live.socket.close();
+  }
+});
+
+it("withholds the first protected payload when the check has aged out before it answers", async () => {
+  const feed = sessionsFeed();
+  const live = await open(feed.path, mine.cookie);
+  const start = Date.now();
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+  socketHostForTests(async () => {
+    vi.setSystemTime(start + SID_RECHECK_MS);
+
+    return { state: "ok" };
+  });
+
+  try {
+    await feed.frame(mine.cookie);
+    await expect.poll(() => live.closed()).toMatchObject({ code: 1001 });
+    expect(live.frames).toEqual([]);
+  } finally {
+    live.socket.close();
+  }
+});
+
+it("rechecks a protected socket after an observed partial clock rollback", async () => {
+  const start = Date.now();
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+
+  const feed = sessionsFeed();
+  const live = await open(feed.path, mine.cookie);
+
+  try {
+    await feed.frame(mine.cookie);
+    await frames(live);
+
+    socketCloseForTests(async () => {
+      throw new Error("host is unavailable for immediate close");
+    });
+
+    expect(await env.AUTH.getByName("auth").revokeSid(Date.now(), mine.sid)).toEqual({
+      state: "ok",
+    });
+    vi.setSystemTime(start + 59_000);
+    await feed.frame(mine.cookie);
+    await frames(live, 2);
+
+    vi.setSystemTime(start + 29_000);
+    await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
+      const feed = agent["sessionsFeed"];
+
+      feed.announce({ previous: 0, version: start + 59_001 });
+      feed["flush"]();
+    });
+    await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
+    expect(live.frames.filter((frame) => frame.includes('"sessions"'))).toHaveLength(2);
   } finally {
     live.socket.close();
   }

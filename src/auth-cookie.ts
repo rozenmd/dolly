@@ -1,5 +1,5 @@
 import type { Env } from "./env";
-import { SID } from "./auth-contract";
+import { SID, SIGN_IN_FRESH_MS, waitForSignIn } from "./auth-contract";
 import { keyListCache } from "./signing-keys";
 
 export const ACCESS_TTL_MS = 10 * 60_000;
@@ -8,9 +8,9 @@ export const RENEWAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const SIGNING_PERIOD_MS = 7 * 24 * 60 * 60 * 1000;
 
-export const KEY_LIST_MAX_AGE_MS = 60_000;
+export const KEY_LIST_MAX_AGE_MS = SIGN_IN_FRESH_MS;
 
-const KEY_LIST_MAX_STALE_AGE_MS = 2 * KEY_LIST_MAX_AGE_MS;
+const KEY_LIST_TIMEOUT_MS = 2_000;
 
 export const ACCESS_COOKIE = "__Host-dolly-access";
 export const RENEWAL_COOKIE = "__Host-dolly-session";
@@ -209,9 +209,8 @@ async function fetchKeySet(env: Env, now: number): Promise<VerificationKeys | un
 }
 
 const keyCache = keyListCache<VerificationKeys, Env>(
-  fetchKeySet,
+  (env, now) => waitForSignIn(fetchKeySet(env, now), KEY_LIST_TIMEOUT_MS),
   KEY_LIST_MAX_AGE_MS,
-  KEY_LIST_MAX_STALE_AGE_MS,
 );
 
 export const resetAuthKeyCache = () => keyCache.reset();

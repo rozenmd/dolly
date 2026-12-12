@@ -913,24 +913,111 @@ describe("the signed-in browsers", () => {
     expect(renew).not.toHaveBeenCalled();
 
     vi.setSystemTime(start + 60_000);
-    expect((await request(access)).status).toBe(404);
-    vi.setSystemTime(start + 119_999);
-    expect((await request(access)).status).toBe(404);
+    expect((await request(access)).status).toBe(502);
+    vi.setSystemTime(start + 60_001);
+    expect((await request(access)).status).toBe(502);
     expect(keyList).toHaveBeenCalledTimes(1);
     expect(renew).not.toHaveBeenCalled();
-
-    vi.setSystemTime(start + 120_000);
-    expect((await request(access)).status).toBe(502);
-    vi.setSystemTime(start + 119_999);
-    expect((await request(access)).status).toBe(502);
     expect((await request(other.cookie)).status).toBe(502);
     expect(renew).toHaveBeenCalledWith(expect.any(Number), "second-browser");
     expect((await request(signedIn.Cookie)).status).toBe(404);
     expect(renew).toHaveBeenCalledTimes(2);
-    expect(keyList).toHaveBeenCalledTimes(2);
   });
 
-  it("discards a failed-refresh key list on a partial clock rollback", async () => {
+  it("fails closed at a minute when the signing-key refresh hangs", async () => {
+    await signIn();
+    const other = await signInBrowser("second-browser");
+    const access = other.cookie.split(";")[0]!;
+    const start = Date.now();
+    let release = false;
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    resetAuthKeyCache();
+    await warm();
+    expect((await revokeDevice(other.sid)).status).toBe(200);
+
+    const keyList = vi.spyOn(Auth.prototype, "keyList").mockImplementation(async () => {
+      while (!release) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+      throw new Error("unavailable");
+    });
+
+    vi.setSystemTime(start + 59_999);
+    expect((await request(access)).status).toBe(404);
+    expect(keyList).not.toHaveBeenCalled();
+
+    try {
+      vi.setSystemTime(start + 60_000);
+      expect((await request(access)).status).toBe(502);
+      expect(keyList).toHaveBeenCalledOnce();
+    } finally {
+      release = true;
+    }
+  });
+
+  it("rejects a pre-revoke signing-key snapshot received more than a minute after its read starts", async () => {
+    const mine = await signIn();
+    const access = signedIn.Cookie.split(";")[0]!;
+    const start = Date.now();
+    const original = Auth.prototype.keyList;
+    let sampled = false;
+    let release = false;
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    resetAuthKeyCache();
+    vi.spyOn(Auth.prototype, "keyList").mockImplementationOnce(async function (this: Auth, now) {
+      const snapshot = await original.call(this, now);
+
+      sampled = true;
+
+      while (!release) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+      return snapshot;
+    });
+
+    const pending = request(access);
+
+    try {
+      await expect.poll(() => sampled).toBe(true);
+      expect(await env.AUTH.getByName("auth").revokeSid(Date.now(), mine.sid)).toEqual({
+        state: "ok",
+      });
+      vi.setSystemTime(start + 60_001);
+    } finally {
+      release = true;
+    }
+
+    expect((await pending).status).toBe(502);
+  });
+
+  it("rejects a successful renewal reply that outlives its check window", async () => {
+    await signIn();
+    const start = Date.now();
+    const original = Auth.prototype.renew;
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    vi.spyOn(Auth.prototype, "renew").mockImplementationOnce(async function (
+      this: Auth,
+      now,
+      token,
+    ) {
+      const snapshot = await original.call(this, now, token);
+
+      vi.setSystemTime(start + 60_000);
+
+      return snapshot;
+    });
+
+    const answer = await request(renewalCookie());
+
+    expect(answer.status).toBe(502);
+    expect(setAccess(answer)).toBeUndefined();
+  });
+
+  it("discards a still-fresh key list on a partial clock rollback", async () => {
     const start = Date.now();
 
     const load = vi
@@ -938,7 +1025,7 @@ describe("the signed-in browsers", () => {
       .mockResolvedValue(undefined)
       .mockResolvedValueOnce("keys");
 
-    const cache = keyListCache(load, 60_000, 120_000);
+    const cache = keyListCache(load, 60_000);
 
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(start);
@@ -947,14 +1034,14 @@ describe("the signed-in browsers", () => {
 
     expect(list?.value).toBe("keys");
 
-    vi.setSystemTime(start + 119_999);
+    vi.setSystemTime(start + 59_999);
     expect(await cache.read(undefined, Date.now())).toBe(list);
-    expect(load).toHaveBeenCalledTimes(2);
+    expect(load).toHaveBeenCalledOnce();
 
-    vi.setSystemTime(start + 89_999);
+    vi.setSystemTime(start + 29_999);
     expect(await cache.read(undefined, Date.now())).toBeUndefined();
 
-    vi.setSystemTime(start + 119_999);
+    vi.setSystemTime(start + 59_999);
     expect(await cache.read(undefined, Date.now())).toBeUndefined();
     expect(cache.isUsable(list!, Date.now())).toBe(false);
   });
@@ -963,7 +1050,7 @@ describe("the signed-in browsers", () => {
     const start = Date.now();
     const reply = Promise.withResolvers<string>();
     const load = vi.fn<() => Promise<string>>().mockResolvedValueOnce("old");
-    const cache = keyListCache(load, 60_000, 120_000);
+    const cache = keyListCache(load, 60_000);
 
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(start);
@@ -1002,21 +1089,21 @@ describe("the signed-in browsers", () => {
     const keyList = vi.spyOn(Auth.prototype, "keyList").mockRejectedValue(new Error("unavailable"));
     const renew = vi.spyOn(Auth.prototype, "renew");
 
-    vi.setSystemTime(start + 119_999);
+    vi.setSystemTime(start + 59_999);
     expect((await request(access)).status).toBe(404);
-    expect(keyList).toHaveBeenCalledOnce();
+    expect(keyList).not.toHaveBeenCalled();
 
-    vi.setSystemTime(start + 89_999);
+    vi.setSystemTime(start + 29_999);
     expect((await request(access)).status).toBe(502);
 
-    vi.setSystemTime(start + 119_999);
+    vi.setSystemTime(start + 59_999);
     expect((await request(access)).status).toBe(502);
     expect(renew).not.toHaveBeenCalled();
     expect((await request(other.cookie)).status).toBe(502);
     expect(renew).toHaveBeenCalledExactlyOnceWith(expect.any(Number), "second-browser");
   });
 
-  it.each([119_999, -1])(
+  it.each([59_999, -1])(
     "checks key-list age again after HMAC (clock offset: %s)",
     async (offset) => {
       await signIn();
@@ -1044,7 +1131,7 @@ describe("the signed-in browsers", () => {
       });
 
       expect((await request(access)).status).toBe(502);
-      expect(keyList).toHaveBeenCalledTimes(offset > 0 ? 1 : 0);
+      expect(keyList).not.toHaveBeenCalled();
 
       vi.setSystemTime(start + 1);
       expect((await request(access)).status).toBe(502);

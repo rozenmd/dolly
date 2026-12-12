@@ -90,7 +90,6 @@ export type KeyListCache<T, C> = {
 export function keyListCache<T, C>(
   load: (context: C, now: number) => Promise<T | undefined>,
   maxAgeMs: number,
-  maxStaleAgeMs: number,
 ): KeyListCache<T, C> {
   let cached: CachedList<T> | undefined;
   let observedAt = Number.NEGATIVE_INFINITY;
@@ -107,7 +106,7 @@ export function keyListCache<T, C>(
 
     observedAt = now;
 
-    if (cached && now - cached.loadedAt >= maxStaleAgeMs) cached = undefined;
+    if (cached && now - cached.loadedAt >= maxAgeMs) cached = undefined;
 
     return cached;
   }
@@ -126,9 +125,11 @@ export function keyListCache<T, C>(
 
         const pending = load(context, now)
           .then((loaded) => {
-            usable(Date.now());
+            const at = Date.now();
 
-            if (loaded !== undefined && generation === startedIn)
+            usable(at);
+
+            if (loaded !== undefined && generation === startedIn && at - now < maxAgeMs)
               cached = { value: loaded, loadedAt: now };
           })
           .finally(() => {

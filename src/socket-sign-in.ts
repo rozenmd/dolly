@@ -5,6 +5,7 @@ import {
   SID,
   DEV_SEED_HEADER,
   SID_HEADER,
+  SIGN_IN_FRESH_MS,
   SOCKET_SIGNED_OUT,
   SOCKET_SIGNED_OUT_REASON,
   type AuthFeedFrame,
@@ -15,7 +16,7 @@ import type { Env } from "./env";
 
 const SID_TAG = "sid:";
 
-export const SID_RECHECK_MS = 60_000;
+export const SID_RECHECK_MS = SIGN_IN_FRESH_MS;
 
 export const SID_CHECK_TIMEOUT_MS = 2_000;
 
@@ -90,10 +91,9 @@ export function signInOfRequest(request: Request): string | undefined {
 export function signInFields(
   fields: SocketAttachment,
   sid: string | undefined,
-  now: number,
   devSeed = false,
 ): SocketAttachment {
-  if (sid !== undefined) return { ...fields, sid, checkedAt: now };
+  if (sid !== undefined) return { ...fields, sid };
 
   return devSeed ? { ...fields, devSeed: true } : fields;
 }
@@ -229,7 +229,14 @@ export async function checkSocketHost(env: Env, sid: string, host: string): Prom
 type Group = { readonly sid: string | undefined; readonly sockets: readonly WebSocket[] };
 
 export class SignInGuard {
-  private readonly inflight = new Map<string, Promise<{ verdict: Verdict; startedAt: number }>>();
+  private readonly inflight = new Map<
+    string,
+    Promise<{ verdict: Verdict; startedAt: number; generation: number }>
+  >();
+
+  private readonly checked = new WeakMap<WebSocket, number>();
+  private lastObservedAt = Number.NEGATIVE_INFINITY;
+  private generation = 0;
 
   private readonly chains = new Map<string, Promise<void>>();
 
@@ -268,10 +275,18 @@ export class SignInGuard {
     const next = prior.then(async () => {
       const deliverable = await this.deliverable(group, frame);
 
-      for (const socket of deliverable)
+      const now = this.observeClock();
+
+      for (const socket of deliverable) {
+        if (group.sid !== undefined && !this.isFresh(socket, now)) {
+          closeSignInSockets([socket], UNVERIFIED_CODE, UNVERIFIED_REASON);
+          continue;
+        }
+
         try {
           socket.send(body);
         } catch {}
+      }
     });
 
     const settled = next.then(
@@ -288,14 +303,21 @@ export class SignInGuard {
   private async deliverable(group: Group, frame: boolean): Promise<readonly WebSocket[]> {
     if (group.sid === undefined) return this.untaggedDeliverable(group);
 
-    const now = Date.now();
+    const now = this.observeClock();
 
-    if (group.sockets.every((socket) => freshCheck(checkedAtOf(socket), now))) return group.sockets;
+    if (group.sockets.every((socket) => this.isFresh(socket, now))) return group.sockets;
 
-    const { verdict, startedAt } = await this.check(group.sid);
+    const { verdict, startedAt, generation } = await this.check(group.sid);
 
-    if (verdict === "ok" && freshCheck(startedAt, Date.now())) {
-      for (const socket of group.sockets) markChecked(socket, startedAt);
+    if (
+      verdict === "ok" &&
+      freshCheck(startedAt, this.observeClock()) &&
+      generation === this.generation
+    ) {
+      for (const socket of group.sockets) {
+        this.checked.set(socket, generation);
+        markChecked(socket, startedAt);
+      }
 
       return group.sockets;
     }
@@ -333,16 +355,32 @@ export class SignInGuard {
     return deliver;
   }
 
+  private observeClock() {
+    const now = Date.now();
+
+    if (now < this.lastObservedAt) this.generation += 1;
+
+    this.lastObservedAt = now;
+
+    return now;
+  }
+
+  private isFresh(socket: WebSocket, now: number) {
+    return this.checked.get(socket) === this.generation && freshCheck(checkedAtOf(socket), now);
+  }
+
   private check(sid: string) {
     const running = this.inflight.get(sid);
 
     if (running !== undefined) return running;
 
-    const startedAt = Date.now();
+    const startedAt = this.observeClock();
+    const generation = this.generation;
 
     const call = ask(this.env, this.host(), sid, "recheck").then((verdict) => ({
       verdict,
       startedAt,
+      generation,
     }));
 
     this.inflight.set(sid, call);
