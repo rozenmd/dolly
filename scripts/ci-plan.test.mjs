@@ -2,9 +2,10 @@ import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { createVitest } from "vite-plus/test/node";
 
 const script = fileURLToPath(new URL("./ci-plan.mjs", import.meta.url));
 const runner = fileURLToPath(new URL("./ci-run.mjs", import.meta.url));
@@ -71,8 +72,54 @@ test("CI planner does not use imports to select dynamic Worker/DO entrypoints", 
       jobs.some((job) => job.suite === suite && job.mode === "full"),
       suite,
     );
-  assert.equal(jobs.filter((job) => job.suite === "root").length, 2);
+  assert.deepEqual(
+    jobs.filter((job) => job.suite === "root").map((job) => job.shard),
+    ["1/3", "2/3", "3/3"],
+  );
   assert.equal(jobs.filter((job) => job.suite === "sandbox").length, 2);
+});
+
+test("CI root shards cover the full Vitest file list once using checked-in timings", async (t) => {
+  const { plan } = fixture(t);
+  const jobs = plan("push").matrix.include.filter((job) => job.suite === "root");
+  const root = fileURLToPath(new URL("..", import.meta.url));
+
+  const timings = new Map(
+    Object.entries(JSON.parse(readFileSync(join(root, "tools/ci/timings.json"), "utf8"))),
+  );
+
+  const weight = (file) => (timings.get(file) ?? 5_000) + 3_000;
+  const assigned = [];
+  const totals = [];
+  const firstWeights = [];
+  let full = [];
+
+  for (const { shard } of jobs) {
+    const ctx = await createVitest({ mode: "test", root, shard, watch: false });
+
+    try {
+      const specs = await ctx.getRelevantTestSpecifications();
+      const path = ({ moduleId }) => relative(root, moduleId).replaceAll("\\", "/");
+      const sequencer = new ctx.config.sequence.sequencer(ctx);
+      const files = (await sequencer.shard(specs)).map(path);
+      assert.ok(files.length > 0, shard);
+      assigned.push(...files);
+      totals.push(files.reduce((sum, file) => sum + weight(file), 0));
+      firstWeights.push(weight(files[0]));
+      full = specs.map(path);
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  assert.equal(new Set(assigned).size, assigned.length);
+  assert.deepEqual(assigned.toSorted(), full.toSorted());
+  const weights = full.map(weight).sort((a, b) => b - a);
+  assert.deepEqual(
+    firstWeights.toSorted((a, b) => b - a),
+    weights.slice(0, 3),
+  );
+  assert.ok(Math.max(...totals) - Math.min(...totals) <= weights[0], totals.join(", "));
 });
 
 test("CI planner runs everything for configs, non-imported and generated inputs", (t) => {
@@ -92,7 +139,7 @@ test("CI planner runs everything for configs, non-imported and generated inputs"
     const result = plan();
     assert.equal(result.full, true, path);
     assert.ok(result.matrix.include.some((job) => job.suite === "claude-bridge"));
-    assert.equal(result.matrix.include.length, 14);
+    assert.equal(result.matrix.include.length, 15);
     assert.ok(result.matrix.include.every((job) => job.mode === "full"));
   }
 });
@@ -108,7 +155,7 @@ test("CI planner fails safe for missing history, main and merge queue", (t) => {
   ]) {
     const result = plan(event, base);
     assert.equal(result.full, true);
-    assert.equal(result.matrix.include.length, 14);
+    assert.equal(result.matrix.include.length, 15);
   }
 });
 
