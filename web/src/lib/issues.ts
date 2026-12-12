@@ -829,9 +829,41 @@ export async function setProjectOwner(
   ).project;
 }
 
-const CreatedIssueAnswer = Schema.Struct({ issue: IssueRecord });
+/** A create answer: the issue, and the first comment when the Worker confirms it stored one. */
+const CreatedIssueAnswer = Schema.Struct({
+  issue: IssueRecord,
+  comment: Schema.optional(Schema.Unknown),
+});
 
-/** `POST /api/projects/:code/issues`: open an issue. */
+/**
+ * The request id a create posts a comment under when the Worker it reached did not store it: a UUID
+ * derived from the create's own id, so a retried save derives the same one and the comment lands
+ * once. The server has the same derivation (src/projects.ts) for the object and tool paths.
+ */
+async function commentRequestIdFor(requestId: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`create-comment:${requestId}`),
+  );
+
+  const bytes = new Uint8Array(digest).subarray(0, 16);
+
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * `POST /api/projects/:code/issues`: open an issue.
+ *
+ * An older Worker's body schema does not know `comment`, so it drops it while creating the issue.
+ * The answer then carries no comment: the page posts it itself, under an id derived from the
+ * create's, rather than losing text the person typed. A failure posting it is thrown, so the dialog
+ * keeps the text and shows why.
+ */
 export async function createIssue(
   code: string,
   fields: {
@@ -844,9 +876,19 @@ export async function createIssue(
   },
   requestId: string = crypto.randomUUID(),
 ): Promise<Issue> {
-  return Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssueAnswer))(
+  const answer = Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssueAnswer))(
     await request(`/projects/${encodeURIComponent(code)}/issues`, { ...fields, requestId }),
-  ).issue;
+  );
+
+  if (fields.comment !== undefined && answer.comment === undefined)
+    await addIssueComment(
+      code,
+      answer.issue.number,
+      fields.comment,
+      await commentRequestIdFor(requestId),
+    );
+
+  return answer.issue;
 }
 
 /** `PATCH /api/projects/:code/issues/:number`: change an issue's title, description or epic. */

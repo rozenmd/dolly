@@ -322,7 +322,13 @@ import {
   IssuesToolInput,
   issuesOtherProjectRefusal,
 } from "./issues-tool";
-import { DIRECTORY, isProjectObjectName, TRACKER_OWNER, type Projects } from "./projects";
+import {
+  commentRequestIdFor,
+  DIRECTORY,
+  isProjectObjectName,
+  TRACKER_OWNER,
+  type Projects,
+} from "./projects";
 import {
   Papercuts,
   PapercutRequest,
@@ -21189,6 +21195,8 @@ export class Agent extends DurableObject<Env> {
 
       case "create": {
         const title = required(input.title, "`create` needs a title");
+        const comment = input.comment === undefined ? undefined : await redactText(input.comment);
+        const call = requestId();
 
         const answer = await object.createIssue(now, {
           title: await redactText(title),
@@ -21196,11 +21204,23 @@ export class Agent extends DurableObject<Env> {
             description: input.description === null ? null : await redactText(input.description),
           }),
           ...(input.status !== undefined && { status: input.status }),
-          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
+          ...(comment !== undefined && { comment }),
           ...(input.epic !== undefined && input.epic !== null && { epicNumber: input.epic }),
           author: actor.id,
-          requestId: requestId(),
+          requestId: call,
         });
+
+        // An older project object drops a `comment` its schema does not know. The issue is already
+        // created, so the tool adds the comment itself, under a request id derived from the
+        // create's: a retry of the same create derives the same one and writes it once.
+        if (comment !== undefined && answer.comment === undefined)
+          await object.addComment(now, {
+            itemKind: "issue",
+            itemNumber: answer.issue.number,
+            body: comment,
+            author: actor.id,
+            requestId: await commentRequestIdFor(call),
+          });
 
         announce(code);
 
@@ -21266,16 +21286,28 @@ export class Agent extends DurableObject<Env> {
 
       case "epic_create": {
         const title = required(input.title, "`epic_create` needs a title");
+        const comment = input.comment === undefined ? undefined : await redactText(input.comment);
+        const call = requestId();
 
         const answer = await object.createEpic(now, {
           title: await redactText(title),
           ...(input.description !== undefined && {
             description: input.description === null ? null : await redactText(input.description),
           }),
-          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
+          ...(comment !== undefined && { comment }),
           author: actor.id,
-          requestId: requestId(),
+          requestId: call,
         });
+
+        // The same skew the `create` case covers, for an epic's first comment.
+        if (comment !== undefined && answer.comment === undefined)
+          await object.addComment(now, {
+            itemKind: "epic",
+            itemNumber: answer.epic.number,
+            body: comment,
+            author: actor.id,
+            requestId: await commentRequestIdFor(call),
+          });
 
         announce(code);
 

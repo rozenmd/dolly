@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
 import {
+  commentRequestIdFor,
   DIRECTORY,
   GENERAL_BOOTSTRAP_REQUEST,
   GENERAL_ARCHIVE_REFUSAL,
@@ -1218,7 +1219,11 @@ const CommentBody = Schema.Struct({
 });
 
 /** A created issue, an updated one with the comment it may have written, and one comment. */
-const IssueAnswer = Schema.Struct({ issue: AnsweredIssue });
+/** A create's answer: the issue, and the first comment when the object confirms it stored one. */
+const IssueAnswer = Schema.Struct({
+  issue: AnsweredIssue,
+  comment: Schema.optional(AnsweredComment),
+});
 
 const IssueUpdateAnswer = Schema.Struct({
   issue: AnsweredIssue,
@@ -1525,6 +1530,45 @@ projectsRoutes.post("/api/projects/:code/rename", async (c) => {
 });
 
 /**
+ * The comment an older project object dropped from a create. The create has committed by the time
+ * this runs, so the route adds the comment itself under a request id derived from the create's: a
+ * retried create derives the same one and the comment lands once (the object replays a request id
+ * it has already answered). A build that understood `comment` confirms it in the create answer, and
+ * this never runs.
+ */
+async function addCreateComment(
+  c: Context<{ Bindings: Env }>,
+  objectName: string,
+  value: {
+    readonly itemKind: "issue" | "epic";
+    readonly itemNumber: number;
+    readonly body: string;
+    readonly requestId: string;
+  },
+): Promise<
+  | { readonly ok: true; readonly value: typeof AnsweredComment.Type }
+  | { readonly ok: false; readonly error: string; readonly status: Refused["status"] }
+> {
+  const write = await callWrite("issues.comment", () =>
+    c.env.PROJECTS.getByName(objectName).addComment(Date.now(), {
+      itemKind: value.itemKind,
+      itemNumber: value.itemNumber,
+      body: value.body,
+      author: OWNER,
+      requestId: value.requestId,
+    }),
+  );
+
+  if (!write.ok) return write;
+
+  const answer = Schema.decodeUnknownOption(CommentAnswer)(write.value);
+
+  if (Option.isNone(answer)) return { ok: false, error: UNAVAILABLE, status: 503 };
+
+  return { ok: true, value: answer.value.comment };
+}
+
+/**
  * `POST /api/projects/:code/issues`: open an issue in a project.
  *
  * The project is resolved through the directory first, so a retired code still finds its issues and
@@ -1569,10 +1613,33 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "issues.create");
 
+  // An older project object drops a `comment` its schema does not know, and the create has already
+  // committed. The route finishes the job itself with a request id derived from the create's, so a
+  // retried create adds the comment exactly once. A build that understood the field confirms it in
+  // the answer, and this does nothing.
+  let comment = answer.value.comment;
+
+  if (input.value.comment !== undefined && comment === undefined) {
+    const completed = await addCreateComment(c, project.value.objectName, {
+      itemKind: "issue",
+      itemNumber: answer.value.issue.number,
+      body: input.value.comment,
+      requestId: await commentRequestIdFor(input.value.requestId),
+    });
+
+    if (!completed.ok) return c.json({ error: completed.error }, completed.status);
+
+    comment = completed.value;
+  }
+
   announceProjects(c, [project.value.code]);
 
   return c.json(
-    { code: project.value.code, issue: issueView(answer.value.issue, project.value.code) },
+    {
+      code: project.value.code,
+      issue: issueView(answer.value.issue, project.value.code),
+      ...(comment !== undefined && { comment }),
+    },
     201,
   );
 });
@@ -1803,7 +1870,11 @@ export const EpicThreadAnswer = Schema.Struct({
   nextAfter: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
 });
 
-const EpicAnswer = Schema.Struct({ epic: AnsweredEpic });
+/** An epic create's answer: the epic, and the first comment when the object confirms one. */
+const EpicAnswer = Schema.Struct({
+  epic: AnsweredEpic,
+  comment: Schema.optional(AnsweredComment),
+});
 
 const EpicUpdateAnswer = Schema.Struct({
   epic: AnsweredEpic,
@@ -1986,10 +2057,31 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "epics.create");
 
+  // The same skew the issue route covers: an older object drops the comment, so the route adds it
+  // once, under a request id derived from the create's.
+  let comment = answer.value.comment;
+
+  if (input.value.comment !== undefined && comment === undefined) {
+    const completed = await addCreateComment(c, project.value.objectName, {
+      itemKind: "epic",
+      itemNumber: answer.value.epic.number,
+      body: input.value.comment,
+      requestId: await commentRequestIdFor(input.value.requestId),
+    });
+
+    if (!completed.ok) return c.json({ error: completed.error }, completed.status);
+
+    comment = completed.value;
+  }
+
   announceProjects(c, [project.value.code]);
 
   return c.json(
-    { code: project.value.code, epic: epicView(answer.value.epic, project.value.code) },
+    {
+      code: project.value.code,
+      epic: epicView(answer.value.epic, project.value.code),
+      ...(comment !== undefined && { comment }),
+    },
     201,
   );
 });

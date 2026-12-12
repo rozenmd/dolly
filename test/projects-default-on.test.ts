@@ -6,6 +6,7 @@ import { IssuesToolDescription, IssuesToolInput } from "../src/issues-tool";
 import { GENERAL_BOOTSTRAP_REQUEST, Projects, projectObjectName } from "../src/projects";
 import { mintPublicId } from "../src/session-id";
 import { Home, prepare, scripted } from "./parity";
+import "./meta";
 import { headers, signIn } from "./session";
 
 /**
@@ -67,6 +68,20 @@ function seedOlder(choice: "true" | "false" | undefined) {
 beforeEach(signIn);
 
 afterEach(() => vi.restoreAllMocks());
+
+/**
+ * The two scenarios that start from a full reset declare it with `meta.home`: the reset runs in
+ * the hook's 10 s budget rather than the test's 5 s one, which a loaded CI machine can spend on
+ * storage alone. Every other test in this file continues the same running deployment on purpose
+ * (they assert what an upgrade, a switch or a race leaves behind), so it keeps its state.
+ */
+beforeEach(async (context) => {
+  const home = context.task.meta.home;
+
+  if (home !== "owner" && home !== "session-object") return;
+
+  await prepare(home);
+});
 
 it("turns a fresh deployment on with its first request and writes GEN in the directory", async () => {
   const response = await setting();
@@ -434,42 +449,19 @@ it("answers 503 and retries when the bootstrap write fails", async () => {
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(1);
 });
 
-it("counts the one-time session migration and the first tracker request", async () => {
-  await prepare("session-object");
+it(
+  "counts the one-time session migration and the first tracker request",
+  { meta: { home: "session-object" } },
+  async () => {
+    const home = new Home("session-object");
 
-  const home = new Home("session-object");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
+      await home.startWeb("Ready?", { answer: "Ready" });
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
-    await home.startWeb("Ready?", { answer: "Ready" });
+      const sessionOps = await runInDurableObject(home.stub, async (agent, state) => {
+        await state.storage.delete("migration:session-issues-tool");
 
-    const sessionOps = await runInDurableObject(home.stub, async (agent, state) => {
-      await state.storage.delete("migration:session-issues-tool");
-
-      const get = vi.spyOn(state.storage, "get");
-      const put = vi.spyOn(state.storage, "put");
-      const list = vi.spyOn(state.storage, "list");
-      const exec = vi.spyOn(state.storage.sql, "exec");
-      const snapshot = vi.spyOn(agent["harness"], "snapshot");
-      const commit = vi.spyOn(agent["harness"], "commit");
-
-      await agent["upgradeIssuesTool"]();
-
-      return {
-        get: get.mock.calls.length,
-        put: put.mock.calls.length,
-        list: list.mock.calls.length,
-        sql: exec.mock.calls.length,
-        snapshot: snapshot.mock.calls.length,
-        commit: commit.mock.calls.length,
-      };
-    });
-
-    expect(sessionOps).toEqual({ get: 1, put: 1, list: 0, sql: 0, snapshot: 0, commit: 1 });
-
-    const ownerOps = await runInDurableObject(
-      env.AGENT.getByName("owner"),
-      async (agent, state) => {
         const get = vi.spyOn(state.storage, "get");
         const put = vi.spyOn(state.storage, "put");
         const list = vi.spyOn(state.storage, "list");
@@ -477,58 +469,87 @@ it("counts the one-time session migration and the first tracker request", async 
         const snapshot = vi.spyOn(agent["harness"], "snapshot");
         const commit = vi.spyOn(agent["harness"], "commit");
 
+        await agent["upgradeIssuesTool"]();
+
         return {
-          get: () => get.mock.calls.length,
-          put: () => put.mock.calls.length,
-          list: () => list.mock.calls.length,
-          sql: () => exec.mock.calls.length,
-          snapshot: () => snapshot.mock.calls.length,
-          commit: () => commit.mock.calls.length,
+          get: get.mock.calls.length,
+          put: put.mock.calls.length,
+          list: list.mock.calls.length,
+          sql: exec.mock.calls.length,
+          snapshot: snapshot.mock.calls.length,
+          commit: commit.mock.calls.length,
         };
-      },
-    );
+      });
 
-    await setting();
+      expect(sessionOps).toEqual({ get: 1, put: 1, list: 0, sql: 0, snapshot: 0, commit: 1 });
 
-    expect({
-      get: ownerOps.get(),
-      put: ownerOps.put(),
-      list: ownerOps.list(),
-      sql: ownerOps.sql(),
-      snapshot: ownerOps.snapshot(),
-      commit: ownerOps.commit(),
-    }).toEqual({ get: 0, put: 0, list: 0, sql: 0, snapshot: 0, commit: 0 });
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      const ownerOps = await runInDurableObject(
+        env.AGENT.getByName("owner"),
+        async (agent, state) => {
+          const get = vi.spyOn(state.storage, "get");
+          const put = vi.spyOn(state.storage, "put");
+          const list = vi.spyOn(state.storage, "list");
+          const exec = vi.spyOn(state.storage.sql, "exec");
+          const snapshot = vi.spyOn(agent["harness"], "snapshot");
+          const commit = vi.spyOn(agent["harness"], "commit");
 
-it("does no tracker work on a normal turn without the issues tool", async () => {
-  await prepare("owner");
+          return {
+            get: () => get.mock.calls.length,
+            put: () => put.mock.calls.length,
+            list: () => list.mock.calls.length,
+            sql: () => exec.mock.calls.length,
+            snapshot: () => snapshot.mock.calls.length,
+            commit: () => commit.mock.calls.length,
+          };
+        },
+      );
 
-  const home = new Home("owner");
+      await setting();
 
-  try {
-    home.script(scripted([{ say: "Ready" }]));
+      expect({
+        get: ownerOps.get(),
+        put: ownerOps.put(),
+        list: ownerOps.list(),
+        sql: ownerOps.sql(),
+        snapshot: ownerOps.snapshot(),
+        commit: ownerOps.commit(),
+      }).toEqual({ get: 0, put: 0, list: 0, sql: 0, snapshot: 0, commit: 0 });
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
-    await home.startWeb("Ready?", { answer: "Ready" });
+it(
+  "does no tracker work on a normal turn without the issues tool",
+  { meta: { home: "owner" } },
+  async () => {
+    const home = new Home("owner");
 
-    const settings = vi.spyOn(Projects.prototype, "settings");
-    const list = vi.spyOn(Projects.prototype, "listProjects");
-    const access = vi.spyOn(Projects.prototype, "issuesAccess");
-    const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
+    try {
+      home.script(scripted([{ say: "Ready" }]));
 
-    home.script(scripted([{ say: "Just text" }]));
+      await home.startWeb("Ready?", { answer: "Ready" });
 
-    await home.prompt("Say something", { answer: "Just text" });
+      const settings = vi.spyOn(Projects.prototype, "settings");
+      const list = vi.spyOn(Projects.prototype, "listProjects");
+      const access = vi.spyOn(Projects.prototype, "issuesAccess");
+      const origin = vi.spyOn(Agent.prototype, "issuesOrigin");
 
-    expect([settings, list, access, origin].every((spy) => spy.mock.calls.length === 0)).toBe(true);
-  } finally {
-    await abortAllDurableObjects();
-    vi.restoreAllMocks();
-  }
-});
+      home.script(scripted([{ say: "Just text" }]));
+
+      await home.prompt("Say something", { answer: "Just text" });
+
+      expect([settings, list, access, origin].every((spy) => spy.mock.calls.length === 0)).toBe(
+        true,
+      );
+    } finally {
+      await abortAllDurableObjects();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it("keeps the issues tool description short, generic and free of repository names", () => {
   const description = IssuesToolDescription;

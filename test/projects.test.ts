@@ -594,7 +594,13 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     ),
   ).rejects.toThrow(/The general project cannot have an owner/);
 
-  // An archived project is refused until it is unarchived, and its row is unchanged.
+  // An archived project takes no new owner, but it lets one go: a session may own only one
+  // project, so refusing to clear would strand it on a project nobody lists.
+  await directory().setProjectOwner(NOW, {
+    code: "BETA",
+    session: objectHosted,
+    requestId: crypto.randomUUID(),
+  });
   await directory().archiveProject(NOW, { code: "BETA", requestId: crypto.randomUUID() });
   await expect(
     call("projects", (object) =>
@@ -605,6 +611,13 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
       }),
     ),
   ).rejects.toThrow(/Project `BETA` is archived; unarchive it first/);
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "BETA",
+      session: null,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: null } });
   expect((await directory().listProjects({ includeArchived: true })).projects).toMatchObject([
     { code: "ACME", ownerSession: legacy },
     { code: "BETA", ownerSession: null },
@@ -773,4 +786,56 @@ it("stops a cleared or moved owner resolving there, and leaves what it filed", a
   ).resolves.toMatchObject({ project: { ownerSession: first } });
 
   expect(await members()).toEqual(before);
+});
+
+it("revokes every membership that resolved into the project, and leaves a fallback row alone", async () => {
+  const owner = mintPublicId();
+  const worker = mintPublicId();
+  const alone = mintPublicId();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    requestId: crypto.randomUUID(),
+  });
+  await directory().setSettings({ enabled: true });
+  await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: owner,
+    requestId: crypto.randomUUID(),
+  });
+
+  const members = () =>
+    inObject("projects", (sql) =>
+      sql
+        .exec<{ public_id: string; project: string; via: string }>(
+          "SELECT public_id, project, via FROM member ORDER BY project, via",
+        )
+        .toArray(),
+    );
+
+  // Three ways to land in a project: owning it, resolving through the session that owns it, and
+  // having no project at all (GEN, everyone's fallback).
+  await directory().issuesAccess({ actor: owner, ancestors: [], write: true });
+  await directory().issuesAccess({ actor: worker, ancestors: [owner], write: true });
+  await directory().issuesAccess({ actor: alone, ancestors: [], write: true });
+
+  expect(await members()).toEqual([
+    { public_id: owner, project: "ACME", via: "owner" },
+    { public_id: worker, project: "ACME", via: "parent" },
+    { public_id: alone, project: "GEN", via: "general" },
+  ]);
+
+  await directory().setProjectOwner(NOW + 1, {
+    code: "ACME",
+    session: null,
+    requestId: crypto.randomUUID(),
+  });
+
+  // Every row that resolved into the project goes with the ownership that let it in: the owner's
+  // own row and the worker's `parent` row. A row for another project (GEN's fallback) was never
+  // this project's and stays.
+  expect(await members()).toEqual([
+    { public_id: alone, project: "GEN", via: "general" },
+  ]);
 });

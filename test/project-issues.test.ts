@@ -881,6 +881,14 @@ it("stores the comment an issue or an epic is created with, in the same transact
     ],
   });
 
+  // The answer names the comment it stored, which is how a caller knows this build understood the
+  // field; an older object answers no comment and the caller finishes the job itself.
+  expect(first.comment).toMatchObject({
+    body: "What needs doing",
+    itemKind: "issue",
+    itemNumber: first.issue.number,
+  });
+
   // A retry replays the recorded answer and writes no second comment, whatever it now says.
   await expect(
     projectObject("ACME").createIssue(LATER, {
@@ -920,7 +928,7 @@ it("stores the comment an issue or an epic is created with, in the same transact
       }),
     ),
   ).rejects.toThrow(
-    "(failed: comment): moving an issue to `needs you` needs a comment in the same call",
+    "(failed: comment): creating a `needs you` issue needs a comment in the same call",
   );
   expect(await written()).toEqual(before);
 
