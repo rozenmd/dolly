@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it } from "vite-plus/test";
-import { projectObjectName, type Projects } from "../src/projects";
+import { GENERAL_BOOTSTRAP_REQUEST, projectObjectName, type Projects } from "../src/projects";
+import { mintObjectSessionId, mintPublicId } from "../src/session-id";
 
 const NOW = 1_700_000_000_000;
 
@@ -172,12 +173,13 @@ it("describes a fresh project object with zero counts", async () => {
 
 it("claims a code once, and answers a repeated requestId with the same answer", async () => {
   const requestId = crypto.randomUUID();
+  const owner = mintPublicId();
 
   const first = await directory().createProject(NOW, {
     code: "ACME",
     title: "Acme work",
     description: "The launch",
-    ownerSession: "session-1",
+    ownerSession: owner,
     requestId,
   });
 
@@ -186,7 +188,8 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
       code: "ACME",
       title: "Acme work",
       description: "The launch",
-      ownerSession: "session-1",
+      ownerSession: owner,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -277,6 +280,7 @@ it("keeps today's caps on the write path and reads a stored answer without them"
       title,
       description,
       ownerSession,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -365,6 +369,7 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
       title: "Acme work",
       description: null,
       ownerSession: null,
+      isGeneral: false,
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
@@ -472,4 +477,293 @@ it("rejects an issue status the tracker does not have, and counts the three it d
     codeRevision: 0,
     counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
   });
+});
+
+it("sets, moves and clears a project's owner session, and refuses one it cannot own", async () => {
+  const owner = mintPublicId();
+  const legacy = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const objectHosted = mintObjectSessionId();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    requestId: crypto.randomUUID(),
+  });
+  await directory().createProject(NOW, {
+    code: "BETA",
+    title: "Beta",
+    requestId: crypto.randomUUID(),
+  });
+
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "GONE",
+        session: owner,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Project `GONE` was not found/);
+
+  for (const bad of [
+    "",
+    "session-1",
+    "123456789012",
+    "abcdefghijklm",
+    `session-${owner}`,
+    "not a session",
+  ])
+    await expect(
+      call("projects", (object) =>
+        object.setProjectOwner(NOW, {
+          code: "ACME",
+          session: bad,
+          requestId: crypto.randomUUID(),
+        }),
+      ),
+      bad,
+    ).rejects.toThrow(/failed: session/);
+
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "ACME",
+      session: legacy.toUpperCase(),
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { ownerSession: legacy } });
+
+  await directory().ensureGeneralProject(NOW, {
+    requestId: GENERAL_BOOTSTRAP_REQUEST,
+    bootstrap: true,
+  });
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "GEN",
+        session: owner,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/The general project cannot have an owner/);
+
+  await directory().setProjectOwner(NOW, {
+    code: "BETA",
+    session: objectHosted,
+    requestId: crypto.randomUUID(),
+  });
+  await directory().archiveProject(NOW, { code: "BETA", requestId: crypto.randomUUID() });
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "BETA",
+        session: owner,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Project `BETA` is archived; unarchive it first/);
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "BETA",
+      session: null,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: null } });
+  expect((await directory().listProjects({ includeArchived: true })).projects).toMatchObject([
+    { code: "ACME", ownerSession: legacy },
+    { code: "BETA", ownerSession: null },
+    { code: "GEN", ownerSession: null },
+  ]);
+
+  await directory().unarchiveProject(NOW, { code: "BETA", requestId: crypto.randomUUID() });
+  await expect(
+    call("projects", (object) =>
+      object.setProjectOwner(NOW, {
+        code: "BETA",
+        session: legacy,
+        requestId: crypto.randomUUID(),
+      }),
+    ),
+  ).rejects.toThrow(/Session `aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee` already owns project `ACME`/);
+
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "BETA",
+      session: objectHosted,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: objectHosted } });
+
+  await expect(
+    directory().setProjectOwner(NOW, {
+      code: "BETA",
+      session: null,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: null } });
+
+  const held = crypto.randomUUID();
+
+  const settled = await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: owner,
+    requestId: held,
+  });
+
+  await expect(
+    directory().setProjectOwner(NOW + 1, { code: "ACME", session: owner, requestId: held }),
+  ).resolves.toEqual(settled);
+  await expect(
+    directory().setProjectOwner(NOW + 2, { code: "BETA", session: owner, requestId: held }),
+  ).resolves.toEqual(settled);
+
+  expect(await inObject("projects", (sql) => count(sql, "member"))).toBe(0);
+  expect(await inObject("projects", (sql) => count(sql, "code_alias"))).toBe(0);
+
+  await directory().setSettings({ enabled: true });
+
+  await expect(
+    directory().issuesAccess({ actor: owner, ancestors: [], write: false }),
+  ).resolves.toEqual({ enabled: true, code: "ACME", objectName: "project-ACME" });
+  await expect(
+    directory().issuesAccess({ actor: mintPublicId(), ancestors: [], write: false }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+
+  await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: null,
+    requestId: crypto.randomUUID(),
+  });
+  await expect(
+    directory().issuesAccess({ actor: owner, ancestors: [], write: false }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+});
+
+it("stops a cleared or moved owner resolving there, and leaves what it filed", async () => {
+  const first = mintPublicId();
+  const second = mintPublicId();
+  const requestId = crypto.randomUUID();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    requestId: crypto.randomUUID(),
+  });
+  await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: first,
+    requestId,
+  });
+  await directory().setSettings({ enabled: true });
+
+  const members = () =>
+    inObject("projects", (sql) =>
+      sql
+        .exec<{ public_id: string; project: string; via: string }>(
+          "SELECT public_id, project, via FROM member ORDER BY project, via",
+        )
+        .toArray(),
+    );
+
+  await expect(
+    directory().issuesAccess({ actor: first, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "ACME" });
+  expect(await members()).toEqual([{ public_id: first, project: "ACME", via: "owner" }]);
+
+  const filed = await projectObject("ACME").createIssue(NOW, {
+    title: "Filed while owning",
+    author: first,
+    requestId: crypto.randomUUID(),
+  });
+
+  await expect(
+    directory().setProjectOwner(NOW + 1, {
+      code: "ACME",
+      session: null,
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { ownerSession: null } });
+  expect(await members()).toEqual([]);
+
+  await expect(
+    directory().issuesAccess({ actor: first, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+  await expect(
+    projectObject("ACME").getIssue({ number: filed.issue.number }),
+  ).resolves.toMatchObject({ issue: { author: first, title: "Filed while owning" } });
+
+  await directory().setProjectOwner(NOW + 2, {
+    code: "ACME",
+    session: second,
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(await members()).toEqual([{ public_id: first, project: "GEN", via: "general" }]);
+
+  await expect(
+    directory().issuesAccess({ actor: first, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "GEN" });
+  await expect(
+    directory().issuesAccess({ actor: second, ancestors: [], write: true }),
+  ).resolves.toMatchObject({ enabled: true, code: "ACME" });
+
+  await expect(
+    directory().setProjectOwner(NOW + 3, {
+      code: "ACME",
+      session: mintPublicId(),
+      requestId: crypto.randomUUID(),
+    }),
+  ).resolves.toMatchObject({ project: { ownerSession: expect.any(String) } });
+
+  const before = await members();
+
+  await expect(
+    directory().setProjectOwner(NOW + 4, { code: "ACME", session: null, requestId }),
+  ).resolves.toMatchObject({ project: { ownerSession: first } });
+
+  expect(await members()).toEqual(before);
+});
+
+it("revokes every membership that resolved into the project, and leaves a fallback row alone", async () => {
+  const owner = mintPublicId();
+  const worker = mintPublicId();
+  const alone = mintPublicId();
+
+  await directory().createProject(NOW, {
+    code: "ACME",
+    title: "Acme",
+    requestId: crypto.randomUUID(),
+  });
+  await directory().setSettings({ enabled: true });
+  await directory().setProjectOwner(NOW, {
+    code: "ACME",
+    session: owner,
+    requestId: crypto.randomUUID(),
+  });
+
+  const members = () =>
+    inObject("projects", (sql) =>
+      sql
+        .exec<{ public_id: string; project: string; via: string }>(
+          "SELECT public_id, project, via FROM member ORDER BY project, via",
+        )
+        .toArray(),
+    );
+
+  await directory().issuesAccess({ actor: owner, ancestors: [], write: true });
+  await directory().issuesAccess({ actor: worker, ancestors: [owner], write: true });
+  await directory().issuesAccess({ actor: alone, ancestors: [], write: true });
+
+  expect(await members()).toEqual([
+    { public_id: owner, project: "ACME", via: "owner" },
+    { public_id: worker, project: "ACME", via: "parent" },
+    { public_id: alone, project: "GEN", via: "general" },
+  ]);
+
+  await directory().setProjectOwner(NOW + 1, {
+    code: "ACME",
+    session: null,
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(await members()).toEqual([{ public_id: alone, project: "GEN", via: "general" }]);
 });

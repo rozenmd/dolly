@@ -178,6 +178,13 @@ export async function captureState(
   await page.setViewportSize({ width: 1280, height: 900 });
 }
 
+export async function captureHere(page: Page, name: string, selector?: string) {
+  if (!screens) return;
+
+  if (selector === undefined) await shot(page, name);
+  else await shotClip(page, selector, name);
+}
+
 export async function captureDialog(page: Page, name: string) {
   if (!screens) return;
 

@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { exceptionDetails } from "./diagnostics";
 import type { Env } from "./env";
+import { parsePublicId } from "./session-id";
 
 export const DIRECTORY = "projects";
 
@@ -41,6 +42,7 @@ const ENSURE_GENERAL = "ensure-general";
 const UPDATE_PROJECT = "update-project";
 const ARCHIVE_PROJECT = "archive-project";
 const UNARCHIVE_PROJECT = "unarchive-project";
+const SET_PROJECT_OWNER = "set-project-owner";
 const RENAME_PROJECT = "rename-project";
 const CREATE_ISSUE = "create-issue";
 const UPDATE_ISSUE = "update-issue";
@@ -81,7 +83,7 @@ const NAME_RULE =
   "Expected the object name `projects` (the directory) or `project-<CODE>` with a code of 3 to 6 letters A-Z";
 
 const CREATE_PROJECT_RULE =
-  "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }, with well-formed text";
+  "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: a session public id, requestId: UUID }, with well-formed text";
 
 const ENSURE_GENERAL_RULE =
   "Expected { ownerSession?: string, requestId: UUID, bootstrap?: boolean }, with well-formed text";
@@ -90,6 +92,8 @@ const GENERAL_ARCHIVED =
   "The general project is archived; unarchive it in Settings before turning the issue tracker on.";
 
 export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived.";
+
+export const GENERAL_OWNER_REFUSAL = "The general project cannot have an owner.";
 
 function isGeneralProject(row: ProjectRow) {
   return row.code === GENERAL_CODE || row.object_name === projectObjectName(GENERAL_CODE);
@@ -100,13 +104,16 @@ const UPDATE_PROJECT_RULE =
 
 const ARCHIVE_PROJECT_RULE = "Expected { code: 3 to 6 letters A-Z, requestId: UUID }";
 
+const SET_PROJECT_OWNER_RULE =
+  "Expected { code: 3 to 6 letters A-Z, session: a session public id or null, requestId: UUID }";
+
 const RENAME_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, newCode: 3 to 6 letters A-Z, requestId: UUID }";
 
 const RESOLVE_RULE = "Expected { code: 3 to 6 letters A-Z }";
 
 const CREATE_ISSUE_RULE =
-  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, epicNumber?: positive integer, requestId: UUID }, with well-formed text";
+  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, comment?: string up to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, epicNumber?: positive integer, requestId: UUID }, with well-formed text";
 
 const GET_ISSUE_RULE =
   "Expected { number: positive integer, after?: positive integer (a comment id), limit?: positive integer (capped at 100) }";
@@ -118,7 +125,7 @@ const UPDATE_ISSUE_RULE =
   "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, epicNumber?: positive integer or null (null clears it), by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
 
 const CREATE_EPIC_RULE =
-  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
+  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, comment?: string up to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
 
 const UPDATE_EPIC_RULE =
   "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
@@ -175,7 +182,7 @@ const Description = Schema.String.check(Schema.isMaxLength(PROJECT_DESCRIPTION_M
 
 const Body = Schema.String.check(Schema.isMaxLength(BODY_MAX), WellFormed);
 
-const CommentBody = Schema.Trim.check(
+export const CommentBody = Schema.Trim.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(BODY_MAX),
   WellFormed,
@@ -232,6 +239,12 @@ const UpdateProject = Schema.Struct({
 
 const ArchiveProject = Schema.Struct({ code: Code, requestId: RequestId });
 
+const SetProjectOwner = Schema.Struct({
+  code: Code,
+  session: Schema.NullOr(Schema.String),
+  requestId: RequestId,
+});
+
 const RenameProjectCode = Schema.Struct({
   code: Code,
   newCode: Code,
@@ -257,6 +270,7 @@ const CreateIssue = Schema.Struct({
   title: Title,
   description: Schema.optional(Schema.NullOr(Body)),
   status: Schema.optional(IssueStatus),
+  comment: Schema.optional(CommentBody),
   author: SessionName,
   authorTitle: Schema.optional(Title),
   epicNumber: Schema.optional(IssueNumber),
@@ -290,6 +304,7 @@ const UpdateIssue = Schema.Struct({
 const CreateEpic = Schema.Struct({
   title: Title,
   description: Schema.optional(Schema.NullOr(Body)),
+  comment: Schema.optional(CommentBody),
   author: SessionName,
   authorTitle: Schema.optional(Title),
   requestId: RequestId,
@@ -414,6 +429,7 @@ const StoredProject = Schema.Struct({
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   ownerSession: Schema.NullOr(Schema.String),
+  isGeneral: Schema.optional(Schema.Boolean),
   createdAt: Schema.Finite,
   archivedAt: Schema.NullOr(Schema.Finite),
 
@@ -445,7 +461,7 @@ const StoredIssue = Schema.Struct({
   doneAt: Schema.NullOr(Schema.Finite),
 });
 
-const StoredIssueAnswer = Schema.Struct({ issue: StoredIssue });
+const StoredIssueAnswerBase = Schema.Struct({ issue: StoredIssue });
 
 function storedIssueAnswer(stored: typeof StoredIssueAnswer.Type): IssueAnswer {
   return {
@@ -454,6 +470,7 @@ function storedIssueAnswer(stored: typeof StoredIssueAnswer.Type): IssueAnswer {
       epicNumber: stored.issue.epicNumber ?? null,
       sessionId: stored.issue.sessionId ?? null,
     },
+    ...(stored.comment !== undefined && { comment: stored.comment }),
   };
 }
 
@@ -465,6 +482,11 @@ const StoredComment = Schema.Struct({
   author: Schema.String,
   authorTitle: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
+});
+
+const StoredIssueAnswer = Schema.Struct({
+  ...StoredIssueAnswerBase.fields,
+  comment: Schema.optional(Schema.NullOr(StoredComment)),
 });
 
 const StoredUpdateAnswer = Schema.Struct({
@@ -499,7 +521,12 @@ const StoredEpic = Schema.Struct({
   counts: Schema.Struct({ issues: Schema.Finite, done: Schema.Finite }),
 });
 
-const StoredEpicAnswer = Schema.Struct({ epic: StoredEpic });
+const StoredEpicAnswerBase = Schema.Struct({ epic: StoredEpic });
+
+const StoredEpicAnswer = Schema.Struct({
+  ...StoredEpicAnswerBase.fields,
+  comment: Schema.optional(Schema.NullOr(StoredComment)),
+});
 
 const StoredEpicUpdateAnswer = Schema.Struct({
   epic: StoredEpic,
@@ -532,6 +559,7 @@ export type ProjectRecord = {
   readonly title: string;
   readonly description: string | null;
   readonly ownerSession: string | null;
+  readonly isGeneral: boolean;
   readonly createdAt: number;
   readonly archivedAt: number | null;
 
@@ -597,7 +625,10 @@ export type LinkedPullRecord = typeof StoredPull.Type;
 
 export type EpicRecord = typeof StoredEpic.Type;
 
-export type IssueAnswer = { readonly issue: IssueRecord };
+export type IssueAnswer = {
+  readonly issue: IssueRecord;
+  readonly comment?: CommentRecord | null;
+};
 
 export type IssueThreadAnswer = {
   readonly issue: IssueRecord;
@@ -621,7 +652,10 @@ export type IssueUpdateAnswer = {
 
 export type CommentAnswer = { readonly comment: CommentRecord };
 
-export type EpicAnswer = { readonly epic: EpicRecord };
+export type EpicAnswer = {
+  readonly epic: EpicRecord;
+  readonly comment?: CommentRecord | null;
+};
 
 export type EpicUpdateAnswer = {
   readonly epic: EpicRecord;
@@ -726,6 +760,7 @@ function projectRecord(row: ProjectRow): ProjectRecord {
     title: row.title,
     description: row.description,
     ownerSession: row.owner_session,
+    isGeneral: isGeneralProject(row),
     createdAt: row.created_at,
     archivedAt: row.archived_at,
     objectName: objectNameOf(row.code, row.object_name),
@@ -746,6 +781,11 @@ function storedProjectAnswer(stored: typeof StoredProjectAnswer.Type): ProjectAn
       title: project.title,
       description: project.description,
       ownerSession: project.ownerSession,
+      isGeneral:
+        project.isGeneral ??
+        (project.code === GENERAL_CODE ||
+          objectNameOf(project.code, project.objectName ?? null) ===
+            projectObjectName(GENERAL_CODE)),
       createdAt: project.createdAt,
       archivedAt: project.archivedAt,
       objectName: objectNameOf(project.code, project.objectName ?? null),
@@ -787,6 +827,30 @@ function kept<T>(next: T | undefined, current: T): T {
 
 function projectNotFound(code: string) {
   return new Error(`Project \`${code}\` was not found`);
+}
+
+function needsYouNeedsComment(rule: string, what = "moving an issue to `needs you`") {
+  return new Error(`${rule} (failed: comment): ${what} needs a comment in the same call`);
+}
+
+export function createNeedsYouCommentError() {
+  return needsYouNeedsComment(CREATE_ISSUE_RULE, "creating a `needs you` issue");
+}
+
+export async function commentRequestIdFor(requestId: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`create-comment:${requestId}`),
+  );
+
+  const bytes = new Uint8Array(digest).subarray(0, 16);
+
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function issueNotFound(code: string, number: number) {
@@ -1623,24 +1687,26 @@ export class Projects extends DurableObject<Env> {
     if (RESERVED.has(code)) throw new Error(`\`${code}\` is a reserved project code`);
 
     const ownerSession = decoded.value.ownerSession;
+    const owner = ownerSession === undefined ? undefined : parsePublicId(ownerSession);
 
-    if (ownerSession !== undefined) {
+    if (ownerSession !== undefined && owner === undefined)
+      throw new Error(`${CREATE_PROJECT_RULE} (failed: ownerSession)`);
+
+    if (owner !== undefined) {
       const owned = sql
-        .exec<{ code: string }>(
-          "SELECT code FROM project WHERE owner_session = ? LIMIT 1",
-          ownerSession,
-        )
+        .exec<{ code: string }>("SELECT code FROM project WHERE owner_session = ? LIMIT 1", owner)
         .toArray()[0];
 
       if (owned !== undefined)
-        throw new Error(`Session \`${ownerSession}\` already owns project \`${owned.code}\``);
+        throw new Error(`Session \`${owner}\` already owns project \`${owned.code}\``);
     }
 
     const project: ProjectRecord = {
       code,
       title: decoded.value.title,
       description: decoded.value.description ?? null,
-      ownerSession: decoded.value.ownerSession ?? null,
+      ownerSession: owner ?? null,
+      isGeneral: false,
       createdAt: at,
       archivedAt: null,
       objectName: objectNameOf(code, null),
@@ -1719,6 +1785,7 @@ export class Projects extends DurableObject<Env> {
         title: GENERAL_TITLE,
         description: null,
         ownerSession: decoded.value.ownerSession ?? null,
+        isGeneral: true,
         createdAt: at,
         archivedAt: null,
         objectName: objectNameOf(GENERAL_CODE, null),
@@ -1851,6 +1918,80 @@ export class Projects extends DurableObject<Env> {
       };
 
       this.record(sql, requestId, kind, answer, at);
+
+      return answer;
+    });
+  }
+
+  async setProjectOwner(now: number, value: typeof SetProjectOwner.Type): Promise<ProjectAnswer> {
+    const { sql } = this.directory("setProjectOwner");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(SetProjectOwner)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${SET_PROJECT_OWNER_RULE} (failed: ${failedFields(SetProjectOwner.fields, value)})`,
+      );
+
+    const { requestId } = decoded.value;
+    const code = decoded.value.code.toUpperCase();
+    const named = decoded.value.session;
+    let session: string | null = null;
+
+    if (named !== null) {
+      const parsed = parsePublicId(named);
+
+      if (parsed === undefined) throw new Error(`${SET_PROJECT_OWNER_RULE} (failed: session)`);
+
+      session = parsed;
+    }
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(sql, requestId, SET_PROJECT_OWNER);
+
+      if (prior !== undefined)
+        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
+
+      const row = findProject(sql, code);
+
+      if (row === undefined) throw projectNotFound(code);
+
+      if (isGeneralProject(row)) throw new Error(GENERAL_OWNER_REFUSAL);
+
+      if (row.archived_at !== null && session !== null)
+        throw new Error(`Project \`${row.code}\` is archived; unarchive it first`);
+
+      if (session !== null) {
+        const owned = sql
+          .exec<{ code: string }>(
+            "SELECT code FROM project WHERE owner_session = ? LIMIT 1",
+            session,
+          )
+          .toArray()[0];
+
+        if (owned !== undefined && owned.code !== row.code)
+          throw new Error(`Session \`${session}\` already owns project \`${owned.code}\``);
+      }
+
+      const changed = row.owner_session !== session;
+
+      if (changed) {
+        const object = objectNameOf(row.code, row.object_name);
+
+        sql.exec(
+          `DELETE FROM member
+           WHERE project = ?
+              OR project IN (SELECT code FROM code_alias WHERE project_object = ?)`,
+          row.code,
+          object,
+        );
+
+        sql.exec("UPDATE project SET owner_session = ? WHERE code = ?", session, row.code);
+      }
+
+      const answer = { project: projectRecord({ ...row, owner_session: session }) };
+
+      this.record(sql, requestId, SET_PROJECT_OWNER, answer, at);
 
       return answer;
     });
@@ -2071,8 +2212,11 @@ export class Projects extends DurableObject<Env> {
       if (input.epicNumber !== undefined && epicRow(project.sql, input.epicNumber) === undefined)
         throw epicNotFound(project.code, input.epicNumber);
 
-      const number = nextNumber(project.sql);
       const status = input.status ?? "in review";
+
+      if (status === "needs you" && input.comment === undefined) throw createNeedsYouCommentError();
+
+      const number = nextNumber(project.sql);
 
       const issue: IssueRecord = {
         number,
@@ -2109,7 +2253,20 @@ export class Projects extends DurableObject<Env> {
         issue.doneAt,
       );
 
-      const answer = { issue };
+      const comment =
+        input.comment === undefined
+          ? null
+          : insertComment(
+              project.sql,
+              "issue",
+              number,
+              input.comment,
+              input.author,
+              input.authorTitle ?? null,
+              at,
+            );
+
+      const answer = { issue, comment };
 
       this.record(project.sql, input.requestId, CREATE_ISSUE, answer, at);
 
@@ -2250,9 +2407,7 @@ export class Projects extends DurableObject<Env> {
       const epicChanged = epicNumber !== current.epicNumber;
 
       if (statusChanged && status === "needs you" && input.comment === undefined)
-        throw new Error(
-          `${UPDATE_ISSUE_RULE} (failed: comment): moving an issue to \`needs you\` needs a comment in the same call`,
-        );
+        throw needsYouNeedsComment(UPDATE_ISSUE_RULE);
 
       const comment =
         input.comment === undefined
@@ -2443,11 +2598,24 @@ export class Projects extends DurableObject<Env> {
         at,
       );
 
+      const comment =
+        input.comment === undefined
+          ? null
+          : insertComment(
+              project.sql,
+              "epic",
+              number,
+              input.comment,
+              input.author,
+              input.authorTitle ?? null,
+              at,
+            );
+
       const row = epicAggregateRow(project.sql, number);
 
       if (row === undefined) throw new Error("The epic did not read back");
 
-      const answer = { epic: epicRecord(row, project.code) };
+      const answer = { epic: epicRecord(row, project.code), comment };
 
       this.record(project.sql, input.requestId, CREATE_EPIC, answer, at);
 

@@ -40,6 +40,7 @@ async function newProject(code = "ACME") {
 type Extra = {
   description?: string;
   status?: "needs you" | "in review" | "done";
+  comment?: string;
   epicNumber?: number;
 };
 
@@ -590,6 +591,8 @@ it("reads rows an earlier build left: no counts, a stored epic, a plain link and
           code: "ACME",
           title: "Acme",
           description: null,
+          ownerSession: null,
+          isGeneral: false,
           archived: false,
           createdAt: NOW,
           counts: { needsYou: 0, inReview: 1, done: 0 },
@@ -598,6 +601,8 @@ it("reads rows an earlier build left: no counts, a stored epic, a plain link and
           code: "GEN",
           title: "General",
           description: null,
+          ownerSession: null,
+          isGeneral: true,
           archived: false,
           createdAt: expect.any(Number),
           counts: { needsYou: 0, inReview: 0, done: 0 },
@@ -659,7 +664,10 @@ it("keeps the project list's counts exact after each issue write", async () => {
 
   expect(await counts()).toEqual({ needsYou: 0, inReview: 0, done: 1 });
 
-  await newIssue("ACME", "Second", LATER + 1, { status: "needs you" });
+  await newIssue("ACME", "Second", LATER + 1, {
+    status: "needs you",
+    comment: "Who signs this off?",
+  });
 
   expect(await counts()).toEqual({ needsYou: 1, inReview: 0, done: 1 });
 

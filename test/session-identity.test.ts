@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
-import { afterEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, expect, it, vi, beforeEach } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { OwnerServices } from "../src/owner-services";
@@ -11,6 +11,7 @@ import { IssuesToolInput } from "../src/issues-tool";
 import { Snapshot } from "../src/transcript";
 import { sessionObjectNameOf } from "./session-id";
 import { answer, messageText, prepare, toolCall, type ToolArguments } from "./parity";
+import "./meta";
 import { mockFetch } from "./titles";
 import { Agent } from "../src/agent";
 
@@ -134,6 +135,12 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+beforeEach(async (context) => {
+  if (context.task.meta.home !== "session-object") return;
+
+  await prepare("session-object");
+});
+
 it("lists every RPC a session object makes to owner, and the seam is exactly that list", async () => {
   const publicId = mintPublicId();
   const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
@@ -224,150 +231,154 @@ const DRIVE = "Identity drive: pass another session's id to every tool that take
 
 const NOTED = "Noted";
 
-it("names its own id, never another session's, on every call its tools make to owner", async () => {
-  await prepare("session-object");
+it(
+  "names its own id, never another session's, on every call its tools make to owner",
+  { meta: { home: "session-object" }, timeout: 180_000 },
+  async () => {
+    const owner = env.AGENT.getByName("owner");
 
-  const owner = env.AGENT.getByName("owner");
-
-  await runInDurableObject(owner, (_, state) =>
-    state.storage.put("github:connected", {
-      app: { id: 42, slug: "dolly-test", pem: "test-pem", owner: { login: "example" } },
-    }),
-  );
-
-  const bId = await sibling(owner);
-
-  await settled(home(bId), bId);
-  await expect
-    .poll(async () => (await owner.remoteFact(bId))?.running, { timeout: 20_000 })
-    .toBe(false);
-
-  const observed = watch();
-
-  const aId = await drive(owner, DRIVE, bId);
-
-  await expect
-    .poll(async () => (await owner.remoteFact(aId))?.running, { timeout: 20_000 })
-    .toBe(false);
-
-  const childId = (await spawnedBy(home(aId)))[0];
-
-  if (childId === undefined) throw new Error("A spawned no child, so its spawn path did not run");
-
-  await settled(home(childId), childId);
-  await expect
-    .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
-    .toBe(false);
-
-  const beforeAlone = observed.counts();
-  const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
-
-  const beforeWait = observed.remoteChildStatus().length;
-
-  await runInDurableObject(home(aId), async (agent: Agent) => {
-    const adopted = agent["adopted"];
-
-    if (adopted === undefined) throw new Error("A adopted no session");
-
-    await agent["ciWaiter"].waitFor(
-      adopted.conversation,
-      { kind: "session_turn", session_id: childId, timeout_minutes: 5 },
-      BACKGROUND_CONTEXT,
+    await runInDurableObject(owner, (_, state) =>
+      state.storage.put("github:connected", {
+        app: { id: 42, slug: "dolly-test", pem: "test-pem", owner: { login: "example" } },
+      }),
     );
-  });
 
-  await runInDurableObject(home(aId), async (agent: Agent) => {
-    const adopted = agent["adopted"];
+    const bId = await sibling(owner);
 
-    if (adopted === undefined) throw new Error("A adopted no session");
+    await settled(home(bId), bId);
+    await expect
+      .poll(async () => (await owner.remoteFact(bId))?.running, { timeout: 20_000 })
+      .toBe(false);
 
-    await agent["ciWaiter"].waitFor(
-      adopted.conversation,
-      { kind: "session_turn", session_id: bId, timeout_minutes: 5 },
-      BACKGROUND_CONTEXT,
-    );
-  });
+    const observed = watch();
 
-  const waited = observed.remoteChildStatus().slice(beforeWait);
+    const aId = await drive(owner, DRIVE, bId);
 
-  expect(waited.some((call) => call.target === childId)).toBe(true);
-  expect(waited.filter((call) => call.caller !== aId)).toEqual([]);
+    await expect
+      .poll(async () => (await owner.remoteFact(aId))?.running, { timeout: 20_000 })
+      .toBe(false);
 
-  const local = await runInDurableObject(home(aId), async (agent: Agent) => {
-    const adopted = agent["adopted"];
+    const childId = (await spawnedBy(home(aId)))[0];
 
-    if (adopted === undefined) throw new Error("A adopted no session");
+    if (childId === undefined) throw new Error("A spawned no child, so its spawn path did not run");
 
-    agent["remoteFactsChanged"]();
+    await settled(home(childId), childId);
+    await expect
+      .poll(async () => (await owner.remoteFact(childId))?.running, { timeout: 20_000 })
+      .toBe(false);
 
-    const ownsB = await agent["spawnedByThis"](bId);
+    const beforeAlone = observed.counts();
+    const factsSeq = (await owner.remoteFact(aId))?.seq ?? 0;
 
-    agent["adopted"] = { ...adopted, begun: false };
-    await agent["healPublication"]();
+    const beforeWait = observed.remoteChildStatus().length;
 
-    await agent["reportRunFailed"]("identity-run", "the run failed");
+    await runInDurableObject(home(aId), async (agent: Agent) => {
+      const adopted = agent["adopted"];
 
-    agent["pullOwnedClaims"].set("example/project#8", {
-      repository: "example/project",
-      number: 8,
-      branch: "dolly/session-a",
-      attempts: 0,
-      at: Date.now(),
-    });
-    await agent["flushPullOwned"]();
+      if (adopted === undefined) throw new Error("A adopted no session");
 
-    await agent["ownerServices"].mcp();
-    await agent["ownerServices"].mcpRefresh("linear", {
-      serverId: "server-1",
-      epoch: 1,
-      serverUrl: "https://mcp.example/sse",
+      await agent["ciWaiter"].waitFor(
+        adopted.conversation,
+        { kind: "session_turn", session_id: childId, timeout_minutes: 5 },
+        BACKGROUND_CONTEXT,
+      );
     });
 
-    await agent["ownerServices"].automations({ action: "list" }).catch(() => undefined);
-    await agent["ownerServices"].rowOrigin();
-    await agent["ownerServices"].rowPull({ repository: "example/project", number: 8 });
+    await runInDurableObject(home(aId), async (agent: Agent) => {
+      const adopted = agent["adopted"];
 
-    return { ownsB };
-  });
+      if (adopted === undefined) throw new Error("A adopted no session");
 
-  await expect
-    .poll(async () => (await owner.remoteFact(aId))?.seq ?? 0, { timeout: 10_000 })
-    .toBeGreaterThan(factsSeq);
+      await agent["ciWaiter"].waitFor(
+        adopted.conversation,
+        { kind: "session_turn", session_id: bId, timeout_minutes: 5 },
+        BACKGROUND_CONTEXT,
+      );
+    });
 
-  expect(await home(aId).sessionRow(bId)).toBeUndefined();
-  expect((await home(aId).sessionRow(aId))?.id).toBe(aId);
+    const waited = observed.remoteChildStatus().slice(beforeWait);
 
-  const results = await toolResults(home(aId), aId);
+    expect(waited.some((call) => call.target === childId)).toBe(true);
+    expect(waited.filter((call) => call.caller !== aId)).toEqual([]);
 
-  expect(
-    results.some((result) => result.tool === "send_to_session" && result.text.includes(bId)),
-  ).toBe(true);
-  expect(results.some((result) => result.tool === "dolly" && result.text.includes(bId))).toBe(true);
+    const local = await runInDurableObject(home(aId), async (agent: Agent) => {
+      const adopted = agent["adopted"];
 
-  expect(observed.with(bId)).toEqual([]);
+      if (adopted === undefined) throw new Error("A adopted no session");
 
-  expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
+      agent["remoteFactsChanged"]();
 
-  for (const [rpc, seen] of Object.entries(observed.byRpc()))
-    if (!CHILD_CALLS.has(rpc))
-      expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
+      const ownsB = await agent["spawnedByThis"](bId);
 
-  for (const [rpc, seen] of Object.entries(observed.byRpc()))
-    expect({
-      rpc,
-      since: seen.slice(beforeAlone[rpc] ?? 0).filter((caller) => caller !== aId),
-    }).toEqual({ rpc, since: [] });
+      agent["adopted"] = { ...adopted, begun: false };
+      await agent["healPublication"]();
 
-  expect(
-    [...CHILD_CALLS]
-      .filter((rpc) => (observed.byRpc()[rpc]?.length ?? 0) > (beforeAlone[rpc] ?? 0))
-      .sort(),
-  ).toEqual([...CHILD_CALLS].sort());
+      await agent["reportRunFailed"]("identity-run", "the run failed");
 
-  expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
+      agent["pullOwnedClaims"].set("example/project#8", {
+        repository: "example/project",
+        number: 8,
+        branch: "dolly/session-a",
+        attempts: 0,
+        at: Date.now(),
+      });
+      await agent["flushPullOwned"]();
 
-  expect(local.ownsB).toBe(false);
-}, 180_000);
+      await agent["ownerServices"].mcp();
+      await agent["ownerServices"].mcpRefresh("linear", {
+        serverId: "server-1",
+        epoch: 1,
+        serverUrl: "https://mcp.example/sse",
+      });
+
+      await agent["ownerServices"].automations({ action: "list" }).catch(() => undefined);
+      await agent["ownerServices"].rowOrigin();
+      await agent["ownerServices"].rowPull({ repository: "example/project", number: 8 });
+
+      return { ownsB };
+    });
+
+    await expect
+      .poll(async () => (await owner.remoteFact(aId))?.seq ?? 0, { timeout: 10_000 })
+      .toBeGreaterThan(factsSeq);
+
+    expect(await home(aId).sessionRow(bId)).toBeUndefined();
+    expect((await home(aId).sessionRow(aId))?.id).toBe(aId);
+
+    const results = await toolResults(home(aId), aId);
+
+    expect(
+      results.some((result) => result.tool === "send_to_session" && result.text.includes(bId)),
+    ).toBe(true);
+    expect(results.some((result) => result.tool === "dolly" && result.text.includes(bId))).toBe(
+      true,
+    );
+
+    expect(observed.with(bId)).toEqual([]);
+
+    expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
+
+    for (const [rpc, seen] of Object.entries(observed.byRpc()))
+      if (!CHILD_CALLS.has(rpc))
+        expect({ rpc, named: seen.filter((caller) => caller !== aId) }).toEqual({ rpc, named: [] });
+
+    for (const [rpc, seen] of Object.entries(observed.byRpc()))
+      expect({
+        rpc,
+        since: seen.slice(beforeAlone[rpc] ?? 0).filter((caller) => caller !== aId),
+      }).toEqual({ rpc, since: [] });
+
+    expect(
+      [...CHILD_CALLS]
+        .filter((rpc) => (observed.byRpc()[rpc]?.length ?? 0) > (beforeAlone[rpc] ?? 0))
+        .sort(),
+    ).toEqual([...CHILD_CALLS].sort());
+
+    expect(new Set(observed.callers())).toEqual(new Set([aId, childId]));
+
+    expect(local.ownsB).toBe(false);
+  },
+);
 
 async function sibling(owner: DurableObjectStub<Agent>) {
   const parent = await owner.createSession({});

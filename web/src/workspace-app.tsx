@@ -288,6 +288,14 @@ export function WorkspaceApp() {
     [connected, sessions, pendingTitles, selected, selectedRunning],
   );
 
+  const issueOwners = useMemo(
+    () =>
+      rows
+        .filter((row) => row.orchestrator && !row.chief && !row.archived)
+        .map((row) => ({ id: row.id, title: row.title })),
+    [rows],
+  );
+
   const workspace = session ? workspaceOf(sessions, session.id) : "";
 
   const sidebarRows = useMemo(
@@ -1837,6 +1845,7 @@ export function WorkspaceApp() {
                   selected={issuesProject}
                   activeKey={issueOpen ? issueKey : ""}
                   refreshKey={issuesRefresh}
+                  owners={issueOwners}
                   detail={
                     issueOpen && tracker.enabled === true ? (
                       parseEpicKey(issueKey) ? (
