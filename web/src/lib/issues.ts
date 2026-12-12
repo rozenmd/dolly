@@ -710,7 +710,7 @@ export async function setProjectOwner(
 /** A create answer: the issue, and the first comment when the Worker confirms it stored one. */
 const CreatedIssueAnswer = Schema.Struct({
   issue: IssueRecord,
-  comment: Schema.optional(Schema.Unknown),
+  comment: Schema.optional(Schema.NullOr(CommentRecord)),
 });
 
 /**
@@ -754,17 +754,27 @@ export async function createIssue(
   },
   requestId: string = crypto.randomUUID(),
 ): Promise<Issue> {
+  const comment = fields.comment?.trim();
+
+  if (
+    comment !== undefined &&
+    (comment.length === 0 || comment.length > 20_000 || !comment.isWellFormed())
+  )
+    throw new Error("Expected a comment of 1 to 20,000 characters, with well-formed text");
+
+  if (fields.status === "needs you" && comment === undefined)
+    throw new Error("Creating a `needs you` issue needs a comment in the same call");
+
   const answer = Schema.decodeUnknownSync(Schema.fromJsonString(CreatedIssueAnswer))(
-    await request(`/projects/${encodeURIComponent(code)}/issues`, { ...fields, requestId }),
+    await request(`/projects/${encodeURIComponent(code)}/issues`, {
+      ...fields,
+      comment,
+      requestId,
+    }),
   );
 
-  if (fields.comment !== undefined && answer.comment === undefined)
-    await addIssueComment(
-      code,
-      answer.issue.number,
-      fields.comment,
-      await commentRequestIdFor(requestId),
-    );
+  if (comment !== undefined && answer.comment === undefined)
+    await addIssueComment(code, answer.issue.number, comment, await commentRequestIdFor(requestId));
 
   return answer.issue;
 }

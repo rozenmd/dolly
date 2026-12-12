@@ -322,7 +322,14 @@ import {
   IssuesToolInput,
   issuesOtherProjectRefusal,
 } from "./issues-tool";
-import { commentRequestIdFor, DIRECTORY, isProjectObjectName, type Projects } from "./projects";
+import {
+  CommentBody,
+  commentRequestIdFor,
+  createNeedsYouCommentError,
+  DIRECTORY,
+  isProjectObjectName,
+  type Projects,
+} from "./projects";
 import {
   Papercuts,
   PapercutRequest,
@@ -20543,6 +20550,25 @@ export class Agent extends DurableObject<Env> {
       throw new Error(redact(message, secrets));
     };
 
+    // Validate before claiming membership or calling an object that may drop the comment.
+    let firstComment: string | undefined;
+
+    if (input.action === "create" || input.action === "epic_create") {
+      if (input.comment !== undefined) {
+        const decodeComment = Schema.decodeUnknownOption(CommentBody);
+        const comment = decodeComment(input.comment);
+        const masked = Option.flatMap(comment, (value) => decodeComment(redact(value, secrets)));
+
+        if (Option.isNone(masked))
+          throw new Error("Expected a comment of 1 to 20,000 characters, with well-formed text");
+
+        firstComment = masked.value;
+      }
+
+      if (input.status === "needs you" && firstComment === undefined)
+        throw createNeedsYouCommentError();
+    }
+
     const targetFor = async (code: string, refuseArchived: boolean) => {
       try {
         return await this.namedIssuesTarget(code, refuseArchived);
@@ -20714,7 +20740,7 @@ export class Agent extends DurableObject<Env> {
 
       case "create": {
         const title = required(input.title, "`create` needs a title");
-        const comment = input.comment === undefined ? undefined : await redactText(input.comment);
+        const comment = firstComment;
         const call = requestId();
 
         const answer = await object.createIssue(now, {
@@ -20732,8 +20758,10 @@ export class Agent extends DurableObject<Env> {
         // An older project object drops a `comment` its schema does not know. The issue is already
         // created, so the tool adds the comment itself, under a request id derived from the
         // create's: a retry of the same create derives the same one and writes it once.
-        if (comment !== undefined && answer.comment === undefined)
-          await object.addComment(now, {
+        let storedComment = answer.comment;
+
+        if (comment !== undefined && storedComment === undefined) {
+          const completed = await object.addComment(now, {
             itemKind: "issue",
             itemNumber: answer.issue.number,
             body: comment,
@@ -20741,9 +20769,12 @@ export class Agent extends DurableObject<Env> {
             requestId: await commentRequestIdFor(call),
           });
 
+          storedComment = completed.comment;
+        }
+
         announce(code);
 
-        return finish({ project: code, ...answer });
+        return finish({ project: code, ...answer, comment: storedComment ?? null });
       }
 
       case "update": {
@@ -20805,7 +20836,7 @@ export class Agent extends DurableObject<Env> {
 
       case "epic_create": {
         const title = required(input.title, "`epic_create` needs a title");
-        const comment = input.comment === undefined ? undefined : await redactText(input.comment);
+        const comment = firstComment;
         const call = requestId();
 
         const answer = await object.createEpic(now, {
@@ -20819,8 +20850,10 @@ export class Agent extends DurableObject<Env> {
         });
 
         // The same skew the `create` case covers, for an epic's first comment.
-        if (comment !== undefined && answer.comment === undefined)
-          await object.addComment(now, {
+        let storedComment = answer.comment;
+
+        if (comment !== undefined && storedComment === undefined) {
+          const completed = await object.addComment(now, {
             itemKind: "epic",
             itemNumber: answer.epic.number,
             body: comment,
@@ -20828,9 +20861,12 @@ export class Agent extends DurableObject<Env> {
             requestId: await commentRequestIdFor(call),
           });
 
+          storedComment = completed.comment;
+        }
+
         announce(code);
 
-        return finish({ project: code, ...answer });
+        return finish({ project: code, ...answer, comment: storedComment ?? null });
       }
 
       case "epic_update": {

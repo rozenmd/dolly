@@ -788,7 +788,7 @@ it("stops a cleared or moved owner resolving there, and leaves what it filed", a
   expect(await members()).toEqual(before);
 });
 
-it("revokes only what an ownership wrote, and leaves a join and a fallback row alone", async () => {
+it("revokes every membership that resolved into the project, and leaves a fallback row alone", async () => {
   const owner = mintPublicId();
   const worker = mintPublicId();
   const alone = mintPublicId();
@@ -832,11 +832,8 @@ it("revokes only what an ownership wrote, and leaves a join and a fallback row a
     requestId: crypto.randomUUID(),
   });
 
-  // Only the row the ownership wrote is deleted. The worker keeps resolving through the project it
-  // joined (a member row outlives no join by being deleted), and the fallback row was never the
-  // ownership's.
-  expect(await members()).toEqual([
-    { public_id: worker, project: "ACME", via: "parent" },
-    { public_id: alone, project: "GEN", via: "general" },
-  ]);
+  // Every row that resolved into the project goes with the ownership that let it in: the owner's
+  // own row and the worker's `parent` row. A row for another project (GEN's fallback) was never
+  // this project's and stays.
+  expect(await members()).toEqual([{ public_id: alone, project: "GEN", via: "general" }]);
 });

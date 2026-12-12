@@ -312,7 +312,7 @@ const Description = Schema.String.check(Schema.isMaxLength(PROJECT_DESCRIPTION_M
 const Body = Schema.String.check(Schema.isMaxLength(BODY_MAX), WellFormed);
 
 /** A comment's body: the same bound, and it must say something. */
-const CommentBody = Schema.Trim.check(
+export const CommentBody = Schema.Trim.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(BODY_MAX),
   WellFormed,
@@ -654,7 +654,7 @@ const StoredComment = Schema.Struct({
 /** A create's answer: the issue, and the first comment when the call stored one. */
 const StoredIssueAnswer = Schema.Struct({
   ...StoredIssueAnswerBase.fields,
-  comment: Schema.optional(StoredComment),
+  comment: Schema.optional(Schema.NullOr(StoredComment)),
 });
 
 const StoredUpdateAnswer = Schema.Struct({
@@ -695,7 +695,7 @@ const StoredEpicAnswerBase = Schema.Struct({ epic: StoredEpic });
 /** An epic create's answer: the epic, and the first comment when the call stored one. */
 const StoredEpicAnswer = Schema.Struct({
   ...StoredEpicAnswerBase.fields,
-  comment: Schema.optional(StoredComment),
+  comment: Schema.optional(Schema.NullOr(StoredComment)),
 });
 
 const StoredEpicUpdateAnswer = Schema.Struct({
@@ -813,8 +813,8 @@ export type EpicRecord = typeof StoredEpic.Type;
 
 export type IssueAnswer = {
   readonly issue: IssueRecord;
-  /** The first comment the call stored, when it was given one (and the object understood it). */
-  readonly comment?: CommentRecord;
+  /** Null means no comment was stored; a legacy object can omit the field. */
+  readonly comment?: CommentRecord | null;
 };
 
 export type IssueThreadAnswer = {
@@ -841,8 +841,8 @@ export type CommentAnswer = { readonly comment: CommentRecord };
 
 export type EpicAnswer = {
   readonly epic: EpicRecord;
-  /** The first comment the call stored, when it was given one (and the object understood it). */
-  readonly comment?: CommentRecord;
+  /** Null means no comment was stored; a legacy object can omit the field. */
+  readonly comment?: CommentRecord | null;
 };
 
 export type EpicUpdateAnswer = {
@@ -1053,6 +1053,11 @@ function projectNotFound(code: string) {
  */
 function needsYouNeedsComment(rule: string, what = "moving an issue to `needs you`") {
   return new Error(`${rule} (failed: comment): ${what} needs a comment in the same call`);
+}
+
+/** Preflight for callers that may reach a project object from before this rule. */
+export function createNeedsYouCommentError() {
+  return needsYouNeedsComment(CREATE_ISSUE_RULE, "creating a `needs you` issue");
 }
 
 /**
@@ -2500,13 +2505,22 @@ export class Projects extends DurableObject<Env> {
       const changed = row.owner_session !== session;
 
       if (changed) {
-        // A member row written WHILE this session owned the project must not outlive that
-        // ownership: the member pass would otherwise still resolve the old owner — and only the
-        // old owner — into a project it no longer owns. Only the rows its ownership wrote are
-        // removed (`via = 'owner'`); a row an ordinary join or fallback wrote stays, exactly as the
-        // issues it already filed in the project stay.
-        if (row.owner_session !== null)
-          sql.exec("DELETE FROM member WHERE public_id = ? AND via = 'owner'", row.owner_session);
+        // This assumes no direct-join feature: every membership here comes from ownership.
+        // Changing (or clearing) the owner revokes EVERY member row that resolves into this
+        // project: a worker's `via = 'parent'` row was written because its parent owned the
+        // project, so leaving it would let the old owner's workers keep writing there after the
+        // move. Rows for other projects (GEN's fallback included) are untouched. A former member
+        // that still resolves to the project — the new owner or one of its workers — writes a
+        // fresh row on its next write; anyone else falls back to general.
+        const object = objectNameOf(row.code, row.object_name);
+
+        sql.exec(
+          `DELETE FROM member
+           WHERE project = ?
+              OR project IN (SELECT code FROM code_alias WHERE project_object = ?)`,
+          row.code,
+          object,
+        );
 
         sql.exec("UPDATE project SET owner_session = ? WHERE code = ?", session, row.code);
       }
@@ -2796,11 +2810,14 @@ export class Projects extends DurableObject<Env> {
     const result = this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, CREATE_ISSUE);
 
-      if (prior !== undefined)
+      if (prior !== undefined) {
+        const answer = storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId));
+
         return {
-          answer: storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId)),
+          answer: { ...answer, comment: answer.comment ?? null },
           counts: projectStatusCounts(project.sql),
         };
+      }
 
       // An epic this call names must exist before a number is spent on the issue.
       if (input.epicNumber !== undefined && epicRow(project.sql, input.epicNumber) === undefined)
@@ -2810,8 +2827,7 @@ export class Projects extends DurableObject<Env> {
 
       // The same rule an update enforces, in the same words, before a number is spent or a row is
       // written: an issue that needs the person says what it needs.
-      if (status === "needs you" && input.comment === undefined)
-        throw needsYouNeedsComment(CREATE_ISSUE_RULE, "creating a `needs you` issue");
+      if (status === "needs you" && input.comment === undefined) throw createNeedsYouCommentError();
 
       const number = nextNumber(project.sql);
 
@@ -2857,7 +2873,7 @@ export class Projects extends DurableObject<Env> {
       // job itself (src/projects-routes.ts, src/agent.ts, web/src/lib/issues.ts).
       const comment =
         input.comment === undefined
-          ? undefined
+          ? null
           : insertComment(
               project.sql,
               "issue",
@@ -2868,7 +2884,7 @@ export class Projects extends DurableObject<Env> {
               at,
             );
 
-      const answer = { issue, ...(comment !== undefined && { comment }) };
+      const answer = { issue, comment };
 
       this.record(project.sql, input.requestId, CREATE_ISSUE, answer, at);
 
@@ -3268,7 +3284,11 @@ export class Projects extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, CREATE_EPIC);
 
-      if (prior !== undefined) return replay(StoredEpicAnswer, prior, input.requestId);
+      if (prior !== undefined) {
+        const answer = replay(StoredEpicAnswer, prior, input.requestId);
+
+        return { ...answer, comment: answer.comment ?? null };
+      }
 
       const number = nextNumber(project.sql);
 
@@ -3286,7 +3306,7 @@ export class Projects extends DurableObject<Env> {
 
       const comment =
         input.comment === undefined
-          ? undefined
+          ? null
           : insertComment(
               project.sql,
               "epic",
@@ -3301,10 +3321,7 @@ export class Projects extends DurableObject<Env> {
 
       if (row === undefined) throw new Error("The epic did not read back");
 
-      const answer = {
-        epic: epicRecord(row, project.code),
-        ...(comment !== undefined && { comment }),
-      };
+      const answer = { epic: epicRecord(row, project.code), comment };
 
       this.record(project.sql, input.requestId, CREATE_EPIC, answer, at);
 
