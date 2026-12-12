@@ -167,7 +167,11 @@ function versionOneSchema(sql: SqlStorage, role: "directory" | "project") {
 }
 
 it("does not bootstrap GEN from resolve while the tracker is disabled", async () => {
-  await expect(directory().resolve({ code: "GEN" })).rejects.toThrow(/Project `GEN` was not found/);
+  // Run the refusal on the object itself: this runtime also reports an RPC rejection as an
+  // uncaught error, even when the awaiting test catches it.
+  await expect(call("projects", (object) => object.resolve({ code: "GEN" }))).rejects.toThrow(
+    /Project `GEN` was not found/,
+  );
 
   expect(await inObject("projects", (sql) => count(sql, "project"))).toBe(0);
   expect(
