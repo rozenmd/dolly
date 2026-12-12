@@ -677,6 +677,56 @@ it("a review handed off to an older owner keeps its post and records no round", 
   expect(recorded?.pulls[handoffKey(delivery.repository, delivery.number)]).toBeUndefined();
 }, 90_000);
 
+it("an older owner without githubReviewEnded still ends the review, and the wake is best effort", async () => {
+  expect(
+    await owner().automationCreate({
+      name: "Review pull requests",
+      prompt: REVIEW_INSTRUCTIONS,
+      event: "pull_request",
+    }),
+  ).not.toHaveProperty("error");
+
+  const delivery = review();
+  const publicId = await created(delivery);
+  const reviews: PostedReview[] = [];
+
+  reviewMock(reviews);
+
+  // The older `owner` has no `githubReviewEnded`: the wake a review's own object sends when it ends
+  // is a rejected RPC. It is best effort - the task ends on its own, and the next review's join has
+  // its own slow sleep as the backstop.
+  const ended = vi
+    .spyOn(Agent.prototype, "githubReviewEnded")
+    .mockRejectedValue(new TypeError('The RPC receiver does not implement "githubReviewEnded".'));
+
+  const stub = session(publicId);
+
+  expect(await stub.githubDeliver(delivery)).toEqual({ task: expect.any(String) });
+
+  await expect.poll(() => reviews.length, { timeout: 30_000 }).toBe(1);
+  await expect
+    .poll(
+      async () => {
+        const task = Number((await deliveriesOf(publicId))?.[deliveryKey(delivery)]?.task);
+
+        return (await taskOf(publicId, task))?.state.status;
+      },
+      { timeout: 30_000 },
+    )
+    .toBe("terminal");
+
+  expect(ended).toHaveBeenCalled();
+
+  // The call was marked before it was made, once, so the object's own end-of-run sweep does not ask
+  // the older owner again: one attempt, no retry loop against a method that cannot exist.
+  expect(
+    await runInDurableObject(stub, (_, state) =>
+      state.storage.get(`github-notified:${deliveryKey(delivery)}`),
+    ),
+  ).toBeGreaterThan(0);
+  expect(Object.keys((await deliveriesOf(publicId)) ?? {})).toEqual([deliveryKey(delivery)]);
+}, 90_000);
+
 it("older stored shapes are read as what they are, not guessed at", async () => {
   // (1) A creation marker without `startedOn`: the shape a build before that field wrote. A first
   // delivery on main's own path (the switch off) dies at its adoption, leaving exactly that marker,
