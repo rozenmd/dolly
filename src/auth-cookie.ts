@@ -21,13 +21,11 @@ export const RENEWAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** How long one signing key signs before the `auth` object starts using a new one. */
 export const SIGNING_PERIOD_MS = 7 * 24 * 60 * 60 * 1000;
 
-/**
- * How long an isolate may keep verifying against the key list it already holds: the cache's max age
- * and the floor between two reads are the same window, so a Worker isolate asks the `auth` object
- * at most once a minute whatever a request presents. It is also the longest a sign-out recorded
- * somewhere else can go unnoticed here.
- */
+/** Refresh the revocation list every minute at most, whatever a request presents. */
 export const KEY_LIST_MAX_AGE_MS = 60_000;
+
+/** A failed refresh may reuse the last list only until it is two minutes old. */
+const KEY_LIST_MAX_STALE_AGE_MS = 2 * KEY_LIST_MAX_AGE_MS;
 
 /**
  * The access cookie: `__Host-`, so it must be Secure, Path=/ and carry no Domain. The renewal
@@ -251,7 +249,11 @@ async function fetchKeySet(env: Env, now: number): Promise<VerificationKeys | un
 }
 
 /** One cache per isolate: its lifetime is a Worker isolate's lifetime. Tests start cold. */
-const keyCache = keyListCache<VerificationKeys, Env>(fetchKeySet, KEY_LIST_MAX_AGE_MS);
+const keyCache = keyListCache<VerificationKeys, Env>(
+  fetchKeySet,
+  KEY_LIST_MAX_AGE_MS,
+  KEY_LIST_MAX_STALE_AGE_MS,
+);
 
 /**
  * The cached key set. A cold isolate reads it once; a list older than the window is re-read before
@@ -284,7 +286,10 @@ export async function verifyAccess(value: string, env: Env, now: number): Promis
   if (!parsed) return { state: "none" };
 
   let keys = await keyCache.read(env, now);
-  let key = keys?.keys.get(parsed.claim.kid);
+
+  if (!keys) return { state: "unavailable" };
+
+  let key = keys.keys.get(parsed.claim.kid);
 
   if (!key || key.verifyUntil <= now) {
     keys = await keyCache.read(env, now, true);

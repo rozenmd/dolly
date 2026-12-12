@@ -859,22 +859,44 @@ describe("the signed-in browsers", () => {
     void mine;
   });
 
-  it("keeps verifying against a stale list while the auth object cannot answer", async () => {
+  it("stops accepting a revoked access cookie even when every refresh fails", async () => {
     await signIn();
-    await warm();
+    const other = await signInBrowser("second-browser");
+    const access = other.cookie.split(";")[0]!;
+    const start = Date.now();
 
     vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(Date.now() + 61_000));
+    vi.setSystemTime(start);
+    resetAuthKeyCache();
+    await warm();
+    expect((await revokeDevice(other.sid)).status).toBe(200);
 
     const keyList = vi.spyOn(Auth.prototype, "keyList").mockImplementation(async () => {
       throw new Error("auth object unavailable");
     });
 
-    // The window is over and the re-read fails: the list this isolate holds keeps verifying.
-    for (let index = 0; index < 5; index++)
-      expect((await request(signedIn.Cookie)).status).toBe(404);
+    const renew = vi.spyOn(Auth.prototype, "renew");
 
+    vi.setSystemTime(start + 59_999);
+    expect((await request(access)).status).toBe(404);
+    expect(keyList).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
+
+    // The last successful list can answer during one missed refresh, but not after two windows.
+    vi.setSystemTime(start + 60_000);
+    expect((await request(access)).status).toBe(404);
+    vi.setSystemTime(start + 119_999);
+    expect((await request(access)).status).toBe(404);
     expect(keyList).toHaveBeenCalledTimes(1);
+    expect(renew).not.toHaveBeenCalled();
+
+    vi.setSystemTime(start + 120_000);
+    expect((await request(access)).status).toBe(502);
+    expect((await request(other.cookie)).status).toBe(502);
+    expect(renew).toHaveBeenCalledWith(expect.any(Number), "second-browser");
+    expect((await request(signedIn.Cookie)).status).toBe(404);
+    expect(renew).toHaveBeenCalledTimes(2);
+    expect(keyList).toHaveBeenCalledTimes(2);
   });
 
   it("clears both cookies when the caller revokes its own sign-in", async () => {
