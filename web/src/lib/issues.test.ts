@@ -1,0 +1,518 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  ISSUE_STATUSES,
+  STATUS_QUERIES,
+  STATUS_TITLES,
+  countsFor,
+  applyComment,
+  applyStatus,
+  epicPage,
+  issuePage,
+  issueThread,
+  mergeIssues,
+  needsYouTotal,
+  BODY_MAX,
+  PROJECT_DESCRIPTION_MAX,
+  liveCodesMatch,
+  overLimit,
+  parseEpicKey,
+  parseIssueKey,
+  parsePullReference,
+  projectChoices,
+  projectList,
+  projectNeedsYou,
+  sectionFromPages,
+  stableRequest,
+  type Issue,
+  type IssueComment,
+  withPendingEpic,
+  withPendingStatus,
+  type IssuePage,
+  type Project,
+} from "./issues";
+
+const project = (code: string, title: string, archived = false): Project => ({
+  code,
+  title,
+  description: null,
+  archived,
+  createdAt: 1_700_000_000_000,
+});
+
+const issue = (fields: Partial<Issue> & { code: string; number: number }): Issue => ({
+  key: `${fields.code}-${fields.number}`,
+  epicNumber: null,
+  title: `Issue ${fields.number}`,
+  description: null,
+  status: "needs you",
+  statusBy: null,
+  author: "owner",
+  authorTitle: null,
+  createdAt: 1_700_000_000_000,
+  updatedAt: 1_700_000_000_000,
+  doneAt: null,
+  ...fields,
+});
+
+const page = (fields: Partial<IssuePage> & { code: string }): IssuePage => ({
+  issues: [],
+  nextCursor: null,
+  ...fields,
+});
+
+const counts = (needsYou: number, inReview: number, done: number) => ({
+  needsYou,
+  inReview,
+  done,
+  epics: 0,
+});
+
+describe("issue tracker wire mapping", () => {
+  it("reads the projects list the API answers, archived flag included", () => {
+    const projects = projectList(
+      JSON.stringify({
+        projects: [
+          {
+            code: "ACME",
+            title: "Acme",
+            description: "The main one",
+            archived: false,
+            createdAt: 10,
+          },
+          {
+            code: "BOLT",
+            title: "Bolt",
+            description: null,
+            archived: true,
+            createdAt: 20,
+          },
+        ],
+      }),
+    );
+
+    expect(projects.map((value) => [value.code, value.archived])).toEqual([
+      ["ACME", false],
+      ["BOLT", true],
+    ]);
+  });
+
+  it("maps a page of issues with its counts and next cursor exactly as the API spells them", () => {
+    const decoded = issuePage(
+      JSON.stringify({
+        code: "ACME",
+        issues: [
+          {
+            number: 128,
+            code: "ACME",
+            key: "ACME-128",
+            epicNumber: null,
+            title: "Fix the login redirect",
+            description: null,
+            status: "needs you",
+            statusBy: "owner",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_050_000,
+            doneAt: null,
+          },
+        ],
+        counts: { needsYou: 3, inReview: 1, done: 2, epics: 0 },
+        nextCursor: "cursor-1",
+      }),
+    );
+
+    expect(decoded.issues[0]).toMatchObject({
+      key: "ACME-128",
+      status: "needs you",
+      updatedAt: 1_700_000_050_000,
+    });
+    expect(decoded.counts).toEqual({ needsYou: 3, inReview: 1, done: 2, epics: 0 });
+    expect(decoded.nextCursor).toBe("cursor-1");
+  });
+
+  it("uses the stored status spellings and their query spellings", () => {
+    expect(ISSUE_STATUSES).toEqual(["needs you", "in review", "done"]);
+    expect(STATUS_QUERIES).toEqual({
+      "needs you": "needs-you",
+      "in review": "in-review",
+      done: "done",
+    });
+    expect(STATUS_TITLES).toEqual({
+      "needs you": "Needs you",
+      "in review": "In review",
+      done: "Done",
+    });
+  });
+});
+
+describe("issue list sections", () => {
+  it("merges projects by last activity and sums the whole-project counts", () => {
+    const section = sectionFromPages("needs you", [
+      page({
+        code: "ACME",
+        issues: [
+          issue({ code: "ACME", number: 1, updatedAt: 300 }),
+          issue({ code: "ACME", number: 2, updatedAt: 100 }),
+        ],
+        counts: counts(4, 2, 1),
+        nextCursor: "acme-next",
+      }),
+      page({
+        code: "BOLT",
+        issues: [issue({ code: "BOLT", number: 1, updatedAt: 200 })],
+        counts: counts(2, 0, 3),
+      }),
+    ]);
+
+    expect(section.issues.map((row) => row.key)).toEqual(["ACME-1", "BOLT-1", "ACME-2"]);
+    expect(section.count).toBe(6);
+    expect(section.cursors).toEqual({ ACME: "acme-next" });
+  });
+
+  it("orders equal activity by issue number, newest first", () => {
+    expect(
+      mergeIssues([
+        [
+          issue({ code: "ACME", number: 2, updatedAt: 5 }),
+          issue({ code: "ACME", number: 9, updatedAt: 5 }),
+        ],
+      ]).map((row) => row.key),
+    ).toEqual(["ACME-9", "ACME-2"]);
+  });
+
+  it("counts a status from the counts, falling back to the rows an older object answered", () => {
+    const withCounts = page({ code: "ACME", counts: counts(7, 3, 2), issues: [] });
+
+    const withoutCounts = page({
+      code: "BOLT",
+      issues: [issue({ code: "BOLT", number: 1 }), issue({ code: "BOLT", number: 2 })],
+    });
+
+    expect(countsFor([withCounts, withoutCounts], "needs you")).toBe(9);
+    expect(countsFor([withCounts, withoutCounts], "in review")).toBe(3);
+    expect(countsFor([withCounts, withoutCounts], "done")).toBe(2);
+  });
+
+  it("counts the sidebar badge from one-row pages by their counts", () => {
+    expect(
+      needsYouTotal([
+        page({
+          code: "ACME",
+          issues: [issue({ code: "ACME", number: 1 })],
+          counts: counts(3, 0, 0),
+        }),
+        page({ code: "BOLT", counts: counts(0, 0, 0) }),
+      ]),
+    ).toBe(3);
+
+    // An older object answers no counts: its one-row page still names one issue.
+    expect(
+      needsYouTotal([page({ code: "ACME", issues: [issue({ code: "ACME", number: 1 })] })]),
+    ).toBe(1);
+  });
+
+  it("lists every project after All projects, spelled CODE · Name", () => {
+    expect(projectChoices([project("ACME", "Acme"), project("BOLT", "Bolt")])).toEqual([
+      { value: "", label: "All projects" },
+      { value: "ACME", label: "ACME · Acme" },
+      { value: "BOLT", label: "BOLT · Bolt" },
+    ]);
+  });
+});
+
+describe("issue detail", () => {
+  it("names a project and number from CODE-123, and nothing from a looser spelling", () => {
+    expect(parseIssueKey("ACME-12")).toEqual({ code: "ACME", number: 12 });
+    expect(parseIssueKey("ABC-1")).toEqual({ code: "ABC", number: 1 });
+    expect(parseIssueKey("ABCDEF-999")).toEqual({ code: "ABCDEF", number: 999 });
+    expect(parseIssueKey("acme-12")).toBeNull();
+    expect(parseIssueKey("ACME-0")).toBeNull();
+    expect(parseIssueKey("ACME-012")).toBeNull();
+    expect(parseIssueKey("TOOLONG-1")).toBeNull();
+    expect(parseIssueKey("ACME")).toBeNull();
+    expect(parseIssueKey("ACME-1/comments")).toBeNull();
+  });
+
+  it("reads a thread with its comments and linked pull requests", () => {
+    const thread = issueThread(
+      JSON.stringify({
+        code: "ACME",
+        issue: issue({ code: "ACME", number: 7, title: "Fix the redirect" }),
+        comments: [
+          {
+            id: 1,
+            itemKind: "issue",
+            itemNumber: 7,
+            body: "First look.",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_000_000,
+          },
+          {
+            id: 2,
+            itemKind: "issue",
+            itemNumber: 7,
+            body: "Still failing.",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_100_000,
+          },
+        ],
+        pulls: [
+          {
+            repository: "acme/web",
+            number: 41,
+            url: null,
+            state: null,
+            title: null,
+            checkedAt: null,
+          },
+        ],
+        nextCommentId: null,
+      }),
+    );
+
+    expect(thread.issue.key).toBe("ACME-7");
+    expect(thread.comments.map((comment) => comment.body)).toEqual([
+      "First look.",
+      "Still failing.",
+    ]);
+    expect(thread.pulls[0]).toMatchObject({ repository: "acme/web", number: 41 });
+    expect(thread.nextCommentId).toBeNull();
+  });
+});
+
+describe("project counts", () => {
+  it("sums the project answers when every count is known", () => {
+    const listed = [
+      { ...project("ACME", "Acme"), counts: { needsYou: 2, inReview: 1, done: 3 } },
+      { ...project("BOLT", "Bolt"), counts: { needsYou: 1, inReview: 0, done: 0 } },
+    ];
+
+    expect(projectNeedsYou(listed)).toBe(3);
+  });
+
+  it("answers null when any project's count is unknown, so the badge falls back", () => {
+    const listed = [
+      { ...project("ACME", "Acme"), counts: { needsYou: 2, inReview: 1, done: 3 } },
+      project("BOLT", "Bolt"),
+    ];
+
+    expect(projectNeedsYou(listed)).toBeNull();
+  });
+
+  it("reads an optional counts object from the projects answer", () => {
+    const listed = projectList(
+      JSON.stringify({
+        projects: [
+          {
+            code: "ACME",
+            title: "Acme",
+            description: null,
+            archived: false,
+            createdAt: 1,
+            counts: { needsYou: 4, inReview: 2, done: 9 },
+          },
+          {
+            code: "BOLT",
+            title: "Bolt",
+            description: null,
+            archived: false,
+            createdAt: 1,
+          },
+        ],
+      }),
+    );
+
+    expect(projectNeedsYou(listed)).toBeNull();
+    expect(listed[0]?.counts).toEqual({ needsYou: 4, inReview: 2, done: 9 });
+  });
+});
+
+const comment = (id: number, body: string): IssueComment => ({
+  id,
+  itemKind: "issue",
+  itemNumber: 1,
+  body,
+  author: "owner",
+  authorTitle: null,
+  createdAt: 1_700_000_000_000 + id,
+});
+
+const threadWith = (comments: IssueComment[]) =>
+  issueThread(
+    JSON.stringify({
+      code: "ACME",
+      issue: issue({ code: "ACME", number: 1, title: "Fix the redirect" }),
+      comments,
+      pulls: [],
+      nextCommentId: null,
+    }),
+  );
+
+describe("detail writes", () => {
+  it("reuses one request id while the payload is unchanged and mints on a change", () => {
+    const first = stableRequest(undefined, "ACME-1\u0000Checked.", () => "id-one");
+    const retry = stableRequest(first, "ACME-1\u0000Checked.", () => "id-two");
+    const edited = stableRequest(retry, "ACME-1\u0000Checked again.", () => "id-three");
+
+    expect(first.id).toBe("id-one");
+    expect(retry.id).toBe("id-one");
+    expect(edited.id).toBe("id-three");
+  });
+
+  it("keeps a comment that landed during a move and a move that landed after a comment", () => {
+    const base = threadWith([comment(1, "First."), comment(2, "Second.")]);
+
+    const moved = {
+      code: "ACME",
+      issue: { ...base.issue, status: "in review" as const },
+      comment: comment(3, "Back to review."),
+    };
+
+    const later = comment(4, "Landed during the move.");
+
+    const commentThenMove = applyComment(base, later);
+    const moveAfterComment = applyStatus(commentThenMove, moved);
+
+    expect(moveAfterComment.issue.status).toBe("in review");
+    expect(moveAfterComment.comments.map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
+
+    const moveThenComment = applyComment(applyStatus(base, moved), later);
+
+    expect(moveThenComment.issue.status).toBe("in review");
+    expect(moveThenComment.comments.map((entry) => entry.id)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("does not append the same comment twice", () => {
+    const base = threadWith([comment(1, "First.")]);
+
+    expect(applyComment(base, comment(1, "First.")).comments).toHaveLength(1);
+  });
+});
+
+describe("epics", () => {
+  it("reads an epic page with its derived status and done count", () => {
+    const epics = epicPage(
+      JSON.stringify({
+        code: "ACME",
+        epics: [
+          {
+            number: 4,
+            code: "ACME",
+            key: "ACME-4",
+            title: "Ship the export",
+            description: "One export a week.",
+            author: "owner",
+            authorTitle: null,
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_100_000,
+            status: "needs you",
+            counts: { issues: 5, done: 2 },
+          },
+        ],
+        nextCursor: null,
+      }),
+    );
+
+    expect(epics).toHaveLength(1);
+    expect(epics[0]).toMatchObject({ key: "ACME-4", status: "needs you" });
+    expect(epics[0]?.counts).toEqual({ issues: 5, done: 2 });
+  });
+
+  it("rejects a page without the counts an epic needs", () => {
+    expect(() =>
+      epicPage(
+        JSON.stringify({
+          code: "ACME",
+          epics: [{ number: 4, code: "ACME", key: "ACME-4", title: "No counts" }],
+          nextCursor: null,
+        }),
+      ),
+    ).toThrow();
+  });
+});
+
+it("keeps a move's optimistic status over a live reread", () => {
+  const base = threadWith([comment(1, "First.")]);
+  const reread = { ...base, issue: { ...base.issue, status: "needs you" as const } };
+
+  expect(withPendingStatus(reread, "done").issue.status).toBe("done");
+  expect(withPendingStatus(reread, undefined).issue.status).toBe("needs you");
+});
+
+it("parses epic addresses and pull references, and keeps a session link optional", () => {
+  expect(parseEpicKey("ACME-E12")).toEqual({ code: "ACME", number: 12 });
+  expect(parseEpicKey("ACME-12")).toBeNull();
+  expect(parseEpicKey("acme-e12")).toBeNull();
+
+  expect(parsePullReference("acme/web#41")).toEqual({ repository: "acme/web", number: 41 });
+  expect(parsePullReference("ACME/Web#7")).toEqual({ repository: "acme/web", number: 7 });
+  expect(parsePullReference("https://github.com/acme/web/pull/41")).toEqual({
+    repository: "acme/web",
+    number: 41,
+  });
+  expect(parsePullReference("acme/web/pull/41")).toEqual({ repository: "acme/web", number: 41 });
+  expect(parsePullReference("acme/web#0")).toBeNull();
+  expect(parsePullReference("acme#41")).toBeNull();
+  expect(parsePullReference("not a pull request")).toBeNull();
+
+  const answer = {
+    code: "ACME",
+    comments: [],
+    pulls: [],
+    nextCommentId: null,
+  };
+
+  const issue = {
+    number: 1,
+    code: "ACME",
+    key: "ACME-1",
+    epicNumber: null,
+    title: "Fix the redirect",
+    description: null,
+    status: "needs you",
+    statusBy: null,
+    author: "owner",
+    authorTitle: null,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    doneAt: null,
+  };
+
+  expect(issueThread(JSON.stringify({ ...answer, issue })).issue.sessionId).toBeUndefined();
+  expect(
+    issueThread(JSON.stringify({ ...answer, issue: { ...issue, sessionId: "session-7" } })).issue
+      .sessionId,
+  ).toBe("session-7");
+  expect(
+    issueThread(JSON.stringify({ ...answer, issue: { ...issue, sessionId: null } })).issue
+      .sessionId,
+  ).toBeNull();
+});
+
+it("keeps an epic choice over a live reread until its write answers", () => {
+  const base = threadWith([comment(1, "First.")]);
+
+  expect(withPendingEpic(base, 4).issue.epicNumber).toBe(4);
+  expect(withPendingEpic(base, null).issue.epicNumber).toBeNull();
+  expect(withPendingEpic(base, undefined)).toBe(base);
+});
+
+it("refuses text past the server caps", () => {
+  expect(overLimit("x".repeat(BODY_MAX), BODY_MAX)).toBe(false);
+  expect(overLimit("x".repeat(BODY_MAX + 1), BODY_MAX)).toBe(true);
+  expect(overLimit("x".repeat(PROJECT_DESCRIPTION_MAX), PROJECT_DESCRIPTION_MAX)).toBe(false);
+  expect(overLimit("x".repeat(PROJECT_DESCRIPTION_MAX + 1), PROJECT_DESCRIPTION_MAX)).toBe(true);
+});
+
+it("matches a live frame by the URL code or the loaded canonical code", () => {
+  expect(liveCodesMatch(undefined, "ACME")).toBe(true);
+  expect(liveCodesMatch(["ACME"], "")).toBe(true);
+  expect(liveCodesMatch(["BOLT"], "ACME")).toBe(false);
+  // Without an alias in the list answer, an old URL code cannot match a renamed frame.
+  expect(liveCodesMatch(["NEW"], "OLD", undefined)).toBe(false);
+  expect(liveCodesMatch(["ACME"], "OLD", "ACME")).toBe(true);
+  expect(liveCodesMatch(["GEN"], "ACME", undefined)).toBe(false);
+});

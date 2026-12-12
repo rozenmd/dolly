@@ -6,7 +6,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { OwnerServices } from "../src/owner-services";
 import { mintPublicId } from "../src/session-id";
-import { GitHubThreads } from "../src/github-inbox";
+import { GitHubThreads, type GitHubThreadRecord } from "../src/github-inbox";
+import { IssuesToolInput } from "../src/issues-tool";
 import { Snapshot } from "../src/transcript";
 import { sessionObjectNameOf } from "./session-id";
 import { answer, messageText, prepare, toolCall, type ToolArguments } from "./parity";
@@ -133,6 +134,52 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "selfQueryFor", caller: { at: "field", field: "caller" } },
 ];
 
+/**
+ * Every call a session makes on a tracker object, and where (if anywhere) the acting session's id
+ * sits. This is the tracker half of the same rule, kept separate from the `owner` inventory above
+ * on purpose: the tracker is not `owner`, and the lists must not be mixed.
+ *
+ * The tool schema has no actor, session, parent, author or by field, so no value a model chooses can
+ * reach one of these; `scripts/session-identity.test.mjs` checks each call site's expression is
+ * `actor.id`, bound from `issuesActor` (the object's own adoption record in a session object, or
+ * `owner`'s own family records in `owner`).
+ */
+type TrackerCall = {
+  /** The tracker RPC, exactly as the calling code invokes it. */
+  readonly rpc: string;
+  readonly caller: { readonly at: "field"; readonly field: string } | { readonly at: "none" };
+};
+
+const TRACKER_CALLS: readonly TrackerCall[] = [
+  // One call resolves the switch and the session's project; the caller is the field it names.
+  { rpc: "issuesAccess", caller: { at: "field", field: "actor" } },
+  // Writes are attributed to the actor; the field is the object's own `author`/`by` slot.
+  { rpc: "createIssue", caller: { at: "field", field: "author" } },
+  { rpc: "updateIssue", caller: { at: "field", field: "by" } },
+  { rpc: "addComment", caller: { at: "field", field: "author" } },
+  { rpc: "createEpic", caller: { at: "field", field: "author" } },
+  { rpc: "updateEpic", caller: { at: "field", field: "by" } },
+  // Reads and links name a project, an issue or a pull request, never a caller.
+  { rpc: "settings", caller: { at: "none" } },
+  { rpc: "listProjects", caller: { at: "none" } },
+  { rpc: "resolve", caller: { at: "none" } },
+  { rpc: "announceProjects", caller: { at: "none" } },
+  { rpc: "getIssue", caller: { at: "none" } },
+  { rpc: "listIssues", caller: { at: "none" } },
+  { rpc: "linkPull", caller: { at: "none" } },
+  { rpc: "unlinkPull", caller: { at: "none" } },
+  // A spawn link names the child it created, never the session that spawned it.
+  { rpc: "linkSession", caller: { at: "none" } },
+];
+
+/** The tracker calls that carry a caller identity, sorted by RPC. */
+const TRACKER_IDENTITY_CALLS = TRACKER_CALLS.filter((call) => call.caller.at === "field");
+
+/** The identity fields the tracker calls name, which the tool input must not offer. */
+const TRACKER_IDENTITY_FIELDS = TRACKER_IDENTITY_CALLS.map((call) =>
+  call.caller.at === "field" ? call.caller.field : "",
+);
+
 /** The seam part of the inventory: every `OwnerServices` method, and the RPC behind each. */
 const SEAM_CALLS = OWNER_CALLS.filter((call) => call.seam !== undefined);
 
@@ -200,6 +247,15 @@ it("lists every RPC a session object makes to owner, and the seam is exactly tha
   }
 });
 
+it("offers no issues tool field a model could use to name a session or its parent", () => {
+  const fields = Object.keys(IssuesToolInput.fields);
+
+  for (const field of TRACKER_IDENTITY_FIELDS) expect(fields).not.toContain(field);
+
+  for (const field of ["session", "sessionId", "parent", "parentId", "actor", "author", "by"])
+    expect(fields).not.toContain(field);
+});
+
 it("refuses to adopt as a session the object is not, and writes nothing", async () => {
   const publicId = mintPublicId();
   const name = sessionObjectNameOf(publicId);
@@ -228,7 +284,8 @@ it("refuses to adopt as a session the object is not, and writes nothing", async 
  * The review-end RPC a GitHub delivery's session makes at its turn end: `owner` authorises it from
  * its own `GitHubThreads` record (`threads[threadKey].publicId`), and nothing in the call can say
  * otherwise. Both calls below are made from real session objects, each with the identity it reads
- * from its own adoption record, which is how `notifyReviewEnded` writes the call.
+ * from its own adoption record, which is how `notifyReviewEnded` writes the call: the thread's own
+ * session is accepted and wakes the review waiting on it, a stranger is refused and wakes nobody.
  */
 it("refuses a review end from a session object its thread record does not name", async () => {
   // One reviewed head's thread key, the form `githubThreadKey` writes: `review:<repo>#<n>@<sha>`.
@@ -238,6 +295,10 @@ it("refuses a review end from a session object its thread record does not name",
   const stranger = await adoptedSession();
 
   await recordReviewThread(thread, host.publicId);
+
+  // The review waiting on this one: `owner`'s own record of the same pull request's next head, whose
+  // object is what an accepted review end nudges — and what a stranger's end must not reach.
+  await recordReviewThread(`review:octo/app#7@${"b".repeat(40)}`, mintPublicId(), thread);
 
   const rpc = vi.spyOn(Agent.prototype, "githubReviewEnded");
   const nudged = vi.spyOn(Agent.prototype, "nudgeReview");
@@ -266,6 +327,11 @@ it("refuses a review end from a session object its thread record does not name",
   });
 
   expect(rpc.mock.calls.map(([caller]) => caller)).toEqual([strangerCaller.caller, hostCaller]);
+
+  // And the host's end was accepted, not merely sent: `owner` nudged the waiting review's object. A
+  // call it refuses nudges nobody, so this is what says the authorisation above can say yes — the
+  // refusal test alone would also pass if `owner` refused everyone.
+  expect(nudged.mock.calls).toHaveLength(1);
 });
 
 /**
@@ -710,14 +776,18 @@ async function adoptedSession() {
 /**
  * Record that `thread`'s session lives in an object of its own, as the creation path does before its
  * publication: the `GitHubThreads` record with `publicId` and no conversation. It is the only thing
- * `owner` authorises a review end by.
+ * `owner` authorises a review end by; `waitingOn` names the thread whose end this review waits for,
+ * the record an accepted end nudges that session's object by.
  */
-function recordReviewThread(thread: string, publicId: string) {
+function recordReviewThread(thread: string, publicId: string, waitingOn?: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), (agent: Agent) =>
     agent["harness"].commit(async (tx) => {
       const state = await tx.doc(GitHubThreads);
+      const record: GitHubThreadRecord = { publicId, events: {} };
 
-      state.threads[thread] = { publicId, events: {} };
+      if (waitingOn !== undefined) record.previous = waitingOn;
+
+      state.threads[thread] = record;
     }, BACKGROUND_CONTEXT),
   );
 }

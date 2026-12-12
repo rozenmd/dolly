@@ -34,6 +34,14 @@ import { Picker } from "./picker";
 import { Input, Modal } from "./ui";
 import { UsageLimits } from "./usage";
 import { SLACK_SENDER_RULE, slackSenderHelp } from "../../../src/slack-message";
+import {
+  announceTrackerSetting,
+  readArchivedProjects,
+  readTrackerSetting,
+  unarchiveProject,
+  writeTrackerSetting,
+  type Project,
+} from "../lib/issues";
 
 type Connected = Extract<AuthState["github"], { connected: true }>;
 
@@ -197,7 +205,191 @@ export function AccountSettings() {
       </div>
       {alert}
       <ChiefName />
+      <IssueTrackerSetting />
     </Section>
+  );
+}
+
+/** The tracker's one switch: its routes exist only while it is on, and it starts off. */
+function IssueTrackerSetting() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [archived, setArchived] = useState<readonly Project[]>([]);
+  const [archivedError, setArchivedError] = useState("");
+  const [archivedVersion, setArchivedVersion] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    readTrackerSetting(controller.signal).then(setEnabled, (cause) => {
+      if (!controller.signal.aborted)
+        setError(
+          cause instanceof Error ? cause.message : "Could not load the issue tracker setting.",
+        );
+    });
+
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (enabled !== true) {
+      setArchived([]);
+
+      return;
+    }
+
+    const controller = new AbortController();
+
+    readArchivedProjects(controller.signal).then(
+      (list) => {
+        if (!controller.signal.aborted) {
+          setArchived(list);
+          setArchivedError("");
+        }
+      },
+      (cause) => {
+        if (!controller.signal.aborted)
+          setArchivedError(
+            cause instanceof Error ? cause.message : "Could not load archived projects.",
+          );
+      },
+    );
+
+    return () => controller.abort();
+  }, [enabled, archivedVersion]);
+
+  async function unarchive(code: string) {
+    setPending(true);
+    setArchivedError("");
+
+    try {
+      await unarchiveProject(code);
+      announceTrackerSetting();
+      setArchivedVersion((held) => held + 1);
+    } catch (cause) {
+      setArchivedError(cause instanceof Error ? cause.message : "Could not unarchive the project.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function toggle(wanted: boolean) {
+    const before = enabled ?? false;
+
+    setPending(true);
+    setError("");
+
+    try {
+      setEnabled(await writeTrackerSetting(wanted));
+      announceTrackerSetting();
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : "Could not save the issue tracker setting.",
+      );
+
+      // Leave the switch where the server says it is; a second read that fails keeps the last value.
+      try {
+        setEnabled(await readTrackerSetting());
+      } catch {
+        setEnabled(before);
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function unarchiveGeneral() {
+    setPending(true);
+    setError("");
+
+    try {
+      await unarchiveProject("GEN");
+      setEnabled(await writeTrackerSetting(true));
+      announceTrackerSetting();
+      setArchivedVersion((held) => held + 1);
+    } catch (cause) {
+      setError(
+        `The general project is still archived. ${
+          cause instanceof Error ? cause.message : "Could not unarchive it."
+        }`,
+      );
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <>
+      <label className="connection-row issue-tracker-row">
+        <span className="connection-label">
+          Issue tracker
+          <span className="muted">
+            {enabled === false
+              ? "Projects and issues inside Dolly. Turn it on to show Issues in the sidebar."
+              : "Projects and issues inside Dolly. On by default; turn it off here."}
+          </span>
+        </span>
+        <input
+          id="issue-tracker"
+          type="checkbox"
+          className="switch"
+          checked={enabled ?? false}
+          disabled={enabled === null || pending}
+          onChange={(event) => void toggle(event.target.checked)}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="error-text">
+          {error}
+        </p>
+      )}
+      {(error.includes("general project is archived") || error.includes("still archived")) && (
+        <button
+          type="button"
+          className="secondary-button"
+          disabled={pending}
+          onClick={() => void unarchiveGeneral()}
+        >
+          Unarchive General project
+        </button>
+      )}
+      {enabled === true && (
+        <div className="archived-projects">
+          <span className="connection-label">
+            Archived projects
+            <span className="muted">Unarchive one to show it in the project picker again.</span>
+          </span>
+          {archivedError && (
+            <p role="alert" className="error-text">
+              {archivedError}
+            </p>
+          )}
+          {archived.length === 0 ? (
+            <p className="muted">No archived projects.</p>
+          ) : (
+            <ul>
+              {archived.map((project) => (
+                <li key={project.code}>
+                  <span>
+                    {project.code} · {project.title}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    aria-label={`Unarchive ${project.code}`}
+                    disabled={pending}
+                    onClick={() => void unarchive(project.code)}
+                  >
+                    Unarchive
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 

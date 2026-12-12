@@ -402,6 +402,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   await abortAllDurableObjects();
 });
@@ -962,20 +963,10 @@ it("delivers the delivery behind a full page of unreadable pending records", asy
   expect(logged).toHaveLength(unreadable.length);
 }, 90_000);
 
-// FAULT in this branch's `src/` (reported to the owner of `src/`, not fixed here): the resume cursor
-// the drain keeps in `inbox:drain` never survives a run. `drain()` writes it only when `inbox:drain`
-// already holds a decodable value (`src/github-inbox-object.ts:381-386`, `if (now !== undefined)`),
-// and on the first failing run that key does not exist yet - `alarm()` writes it after the drain
-// returns. And `alarm()` then puts its own record over it (`:271-276`, no `after` field), so even a
-// cursor that was written is erased. A run looks at most `PAGES_PER_DRAIN` pages (`:319`,
-// `PAGES_PER_DRAIN = 5` at `:58`), so more than `PAGES_PER_DRAIN * PENDING_PER_DRAIN` unreadable
-// records hide every delivery behind them for ever - the opposite of what the drain's own comment
-// promises ("no number of unreadable records can hide a readable delivery behind them"). The test
-// asserts that promise with 51 of them: every record left byte for byte and logged once, and the
-// delivery behind them taken - so it passes once the cursor is written on the first failing run and
-// `alarm()` carries it forward (or once one run keeps paging until it finds a readable record or the
-// list ends).
-it.fails("delivers the delivery behind more unreadable records than one run can page past", async () => {
+// A run looks at most `PAGES_PER_DRAIN` pages (`src/github-inbox-object.ts`, `drain()`), so a run that
+// finds nothing readable keeps its resume point in `inbox:drain` and the next run starts past it: more
+// unreadable records than one run can look at still do not hide the delivery behind them.
+it("delivers the delivery behind more unreadable records than one run can page past", async () => {
   await switchGitHubOn();
 
   const held = holdAlarm();
@@ -1019,6 +1010,81 @@ it.fails("delivers the delivery behind more unreadable records than one run can 
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:103"]);
 
   // Each unreadable record is logged once, not once per run.
+  const logged = warnings.mock.calls.filter((call) => call[0] === "github_inbox_unreadable");
+
+  expect(logged).toHaveLength(unreadable.length);
+}, 120_000);
+
+it("delivers a delivery whose key sorts before the cursor once a run pages past the end", async () => {
+  await switchGitHubOn();
+
+  const held = holdAlarm();
+  const inbox = inboxOf(threadKey());
+  const { order } = recordDeliveries();
+
+  // The same full bound of unreadable records, plus one, in front of a delivery that is taken once
+  // the cursor has been moved past all of them.
+  const unreadable = Array.from(
+    { length: DRAIN_PAGES * DRAIN_PAGE + 1 },
+    (_, index) => `pending:${String(index + 1).padStart(15, "0")}:junk${index}`,
+  );
+
+  const junk = { not: "a delivery" };
+
+  await runInDurableObject(inbox, (_, state) =>
+    state.storage.put(Object.fromEntries(unreadable.map((key) => [key, junk]))),
+  );
+
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const cursorOf = async () => (await inboxValue<{ after?: string }>(inbox, "inbox:drain"))?.after;
+
+  expect(await inbox.accept(threadKey(), comment(103))).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+
+  // Two runs: one walks the first five pages, the next starts past them and takes the delivery.
+  await held.drain(inbox);
+  await held.drain(inbox);
+
+  expect(order).toEqual(["103"]);
+  // The resume point is the key the run resolved last: the delivery it took.
+  expect(await cursorOf()).toMatch(/^pending:\d{15}:103$/);
+
+  // A delivery whose key sorts BEFORE that cursor: accepted with the clock a minute back, which is
+  // the same shape a delivery written before the cursor existed has.
+  vi.useFakeTimers({ now: Date.now() - 60_000, toFake: ["Date"] });
+
+  expect(await inbox.accept(threadKey(), comment(104))).toEqual({
+    accepted: true,
+    duplicate: false,
+  });
+
+  vi.useRealTimers();
+
+  // One run starts past the cursor, reaches the end of the list, and lets the cursor go with it: a
+  // delivery that sorts before it can never be skipped for ever.
+  await held.drain(inbox);
+
+  expect(await cursorOf()).toBeUndefined();
+  expect(order).toEqual(["103"]);
+
+  // From the first page again, the walk reaches the delivery that waited in front of the cursor and
+  // takes it, exactly once.
+  await held.drain(inbox);
+  await held.drain(inbox);
+
+  expect(order).toEqual(["103", "104"]);
+
+  const publicId = await hostedSession(threadKey());
+
+  expect(await tasksOf(publicId)).toHaveLength(2);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:103", "taken:104"]);
+
+  // Every unreadable record is still there, byte for byte...
+  for (const key of unreadable) expect(await inboxValue(inbox, key)).toEqual(junk);
+
+  // ...and each was logged once across all five runs.
   const logged = warnings.mock.calls.filter((call) => call[0] === "github_inbox_unreadable");
 
   expect(logged).toHaveLength(unreadable.length);
