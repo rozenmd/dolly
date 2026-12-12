@@ -1817,8 +1817,15 @@ it("does not acknowledge a stop whose settle did not land, and settles it on the
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
 
   const storage = await countStorage();
+  const repeated = await runInDurableObject(owner(), (agent) =>
+    vi.spyOn(agent["harness"], "commit"),
+  );
 
   expect(await owner().sessionFacts(stopped)).toEqual({ stored: false, woke: true });
+  expect(
+    repeated.mock.calls.filter(([work]) => String(work).includes("settleRunBySession")),
+  ).toEqual([]);
+  repeated.mockRestore();
   expect((await runsOf(automation.id))[0]).toMatchObject({ status: "succeeded" });
   expect(
     storage.exec.mock.calls.filter(([sql]) =>
@@ -5309,4 +5316,180 @@ it("reconciles an explicitly gone run home on its owner alarm but not a transien
     sessionId: id,
     error: "The run ended without reporting back",
   });
+});
+
+it.for([false, true])(
+  "does not acknowledge a webhook cleared during the marker read (claim reread: %s)",
+  async (lateClaim) => {
+    const requests = model(() => answer("Never admitted"));
+    await switchOn();
+    const automation = await create({
+      name: "Webhook repair race",
+      prompt: "Triage",
+      webhook: true,
+    });
+    const delivery = "repair-race";
+    const key = `webhook:${delivery}`;
+    const marker = `create-open:run:${automation.id}:${key}`;
+    const id = minted();
+    const at = Date.now() - RUN_CREATION_WINDOW_MS - RUN_CREATION_STALL_MS - 1_000;
+
+    await runInDurableObject(owner(), async (agent, state) => {
+      const host = agent["automations"]["host"];
+      const plant = async () => {
+        await agent["harness"].commit(async (tx) => {
+          const current = (await tx.doc(AutomationDoc, automation.id, null)).state;
+
+          if (!current) throw new Error("missing automation");
+
+          current.runs.unshift({ key, trigger: "webhook", at, status: "running", publicId: id });
+          current.requests[key] = { at, publicId: id };
+        }, BACKGROUND_CONTEXT);
+        await state.storage.put({
+          [homeKey(id)]: sessionObjectNameOf(id),
+          [sessionOriginKey(id)]: { kind: "automation", automationId: automation.id, at },
+          [marker]: id,
+        });
+      };
+
+      if (lateClaim) {
+        const intake = host.agent;
+
+        vi.spyOn(host, "agent").mockImplementationOnce(async (definition) => {
+          await plant();
+
+          return await intake(definition);
+        });
+      } else await plant();
+      const runs = agent["automations"]["host"].objectRuns;
+      const read = runs.marker;
+
+      vi.spyOn(runs, "marker").mockImplementationOnce(async (automationId, runKey) => {
+        expect([automationId, runKey]).toEqual([automation.id, key]);
+        expect(await read(automationId, runKey)).toBe(id);
+        expect(await agent["repairAutomationRuns"]()).toEqual({ unfinished: 0, more: false });
+
+        return await read(automationId, runKey);
+      });
+    });
+
+    const response = await ingress.request(
+      `https://ingress${automation.webhookPath!}`,
+      { method: "POST", body: "Never admitted", headers: { "Idempotency-Key": delivery } },
+      { AUTOMATIONS: new AutomationIngress(createExecutionContext(), env) },
+    );
+
+    expect(await stored("owner", marker)).toBeUndefined();
+    expect((await runsOf(automation.id))[0]).toMatchObject({ status: "failed" });
+    expect((await runsOf(automation.id))[0]?.sessionId).toBeUndefined();
+    expect(requests).toHaveLength(0);
+    expect(response.status).toBe(503);
+  },
+);
+
+it("keeps an indexed repair alarm for unfinished claims from earlier pages", async () => {
+  const automation = await create({ name: "Indexed repair pages", prompt: "Triage" });
+  const now = Date.now();
+  const ids = Array.from({ length: 9 }, () => minted());
+  const stalled = ids[0];
+
+  await runInDurableObject(owner(), async (agent) => {
+    await agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, automation.id, null)).state;
+
+      if (!state) throw new Error("missing automation");
+
+      for (const [i, publicId] of ids.entries())
+        state.runs.push({
+          key: `manual:${i}`,
+          trigger: "manual",
+          at: now,
+          status: "running",
+          publicId,
+        });
+    }, BACKGROUND_CONTEXT);
+
+    const lookup = agent["homeStub"].bind(agent);
+    vi.spyOn(agent, "homeStub").mockImplementation(async (id) => {
+      if (id === stalled) throw new Error("home temporarily unreadable");
+
+      return await lookup(id);
+    });
+    await agent["armWebCreationRepair"]();
+  });
+
+  await alarmAt(now + 60_000);
+  expect((await runsOf(automation.id)).filter((run) => run.status === "running")).toHaveLength(2);
+  await alarmAt(now + 90_000);
+  expect((await runsOf(automation.id)).filter((run) => run.status === "running")).toHaveLength(1);
+  expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBe(now + 120_000);
+});
+
+it("does not queue run repair on cold start for an index with only definitions", async () => {
+  await create({ name: "Definition only", prompt: "Triage" });
+  await abortAllDurableObjects();
+
+  expect(await runInDurableObject(owner(), (agent) => agent["webRepairAt"])).toBeUndefined();
+});
+
+it("retires a markerless recorded run with a gone home on its next admission after restart", async () => {
+  model(() => answer("New admission"));
+  const automation = await create({ name: "Gone before next admission", prompt: "Triage" });
+  const publicId = minted();
+  const now = Date.now();
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, automation.id, null)).state;
+
+      if (!state) throw new Error("missing automation");
+      state.runs.push({
+        key: "manual:gone",
+        trigger: "manual",
+        at: now,
+        status: "running",
+        publicId,
+      });
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await abortAllDurableObjects();
+  vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+
+  expect((await runByHand(automation.id)).status).toBe(202);
+  expect((await runsOf(automation.id)).find((run) => run.sessionId === publicId)?.status).toBe(
+    "failed",
+  );
+});
+
+it("retires an aged markerless schedule on its next admission after restart", async () => {
+  model(() => answer("New admission"));
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const automation = await create({
+    name: "Aged one-off",
+    prompt: "Triage",
+    runAt: new Date(due).toISOString(),
+  });
+
+  vi.spyOn(Date, "now").mockReturnValue(due);
+  await runInDurableObject(owner(), async (agent) => {
+    const start = vi
+      .spyOn(agent, "startAutomationRun")
+      .mockRejectedValueOnce(new Error("before marker"));
+
+    await expect(agent["automations"].fireDue()).rejects.toThrow("before marker");
+    start.mockRestore();
+  });
+
+  await switchOff();
+  await abortAllDurableObjects();
+  vi.spyOn(Date, "now").mockReturnValue(
+    due + RUN_CREATION_UNANSWERED_MS + RUN_CREATION_STALL_MS + 1_000,
+  );
+
+  expect((await runByHand(automation.id)).status).toBe(202);
+  expect((await runsOf(automation.id)).find((run) => run.trigger === "schedule")?.status).toBe(
+    "failed",
+  );
 });

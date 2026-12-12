@@ -179,7 +179,9 @@ export const AutomationDoc = defineDocFamily<{ state: State | null }, null>({
   checkpointWhen: (_value, _ops, { deltasSinceBase }) => deltasSinceBase >= CHECKPOINT_EVERY,
 });
 
-export const AutomationIndex = defineDoc<{ automations: Record<string, { nextRunAt?: number }> }>({
+type Index = { automations: Record<string, { nextRunAt?: number; claimedAt?: number }> };
+
+export const AutomationIndex = defineDoc<Index>({
   kind: "app.automation-index",
   version: 1,
   scope: "session",
@@ -657,6 +659,23 @@ function admitted(state: State, key: string) {
   };
 }
 
+async function stillAdmitted(
+  harness: Harness,
+  id: string,
+  key: string,
+  sessionId: string | undefined,
+) {
+  if (sessionId === undefined) return false;
+
+  try {
+    const state = (await harness.snapshot(AutomationDoc, id, BACKGROUND_CONTEXT))?.state;
+
+    return state != null && admitted(state, key)?.sessionId === sessionId;
+  } catch {
+    return false;
+  }
+}
+
 function remember(
   state: State,
   key: string,
@@ -672,8 +691,6 @@ function remember(
     ...(session.publicId !== undefined && { publicId: session.publicId }),
   };
 }
-
-type Index = { automations: Record<string, { nextRunAt?: number }> };
 
 function setNext(index: Index, state: State, at: number | undefined) {
   const listed = index.automations[state.automation.id];
@@ -730,6 +747,7 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
   prearmScheduled: () => Promise<void>;
+  scheduledRepairHorizonMs: number;
 
   start: (request: {
     automationId: string;
@@ -760,7 +778,7 @@ export type AutomationObjectRuns = {
 type AdmissionRuntime = {
   objectRuns: AutomationObjectRuns;
 
-  objectLive: Map<string, boolean>;
+  objectLive: Map<string, { at: number; publicId?: string; live: boolean }>;
 };
 
 async function stillRunning(tx: Tx, run: AutomationRun) {
@@ -799,7 +817,9 @@ async function admit(
   const claim: Claim = await harness.commit(async (tx): Promise<Claim> => {
     const index = await tx.doc(AutomationIndex);
 
-    if (!Object.hasOwn(index.automations, id)) return { status: "stale" };
+    const indexed = index.automations[id];
+
+    if (indexed === undefined || !Object.hasOwn(index.automations, id)) return { status: "stale" };
     const state = (await tx.doc(AutomationDoc, id, null)).state;
 
     if (!state) return { status: "stale" };
@@ -847,14 +867,18 @@ async function admit(
         continue;
       }
 
+      const observed = runtime.objectLive.get(run.key);
+      const dead =
+        observed?.live === false && observed.at === run.at && observed.publicId === run.publicId;
+
       if (run.trigger === "pull_request" && run.publicId !== undefined) {
-        if (runtime.objectLive.get(run.key) !== false) running.push(run);
+        if (!dead) running.push(run);
 
         continue;
       }
 
       if (run.taskId === undefined) {
-        if (runtime.objectLive.get(run.key) !== false) running.push(run);
+        if (!dead) running.push(run);
         else {
           run.status = "failed";
           run.finishedAt = at;
@@ -889,6 +913,7 @@ async function admit(
       record(state, { key, trigger, at, status: "running" });
 
       if (due === undefined) remember(state, key, at);
+      else indexed.claimedAt = at;
 
       return { status: "claimed" };
     }
@@ -961,7 +986,8 @@ async function admit(
           };
 
         if (payload !== undefined) return { status: "pending" };
-      }
+      } else if (payload !== undefined && !(await stillAdmitted(harness, id, key, claim.sessionId)))
+        return { status: "pending" };
     }
 
     return claim;
@@ -1108,7 +1134,7 @@ export class Automations {
             doc.state.automation = automation;
             doc.state.revision = revision + 1;
           } else doc.state = { automation, revision: 1, runs: [], requests: {} };
-          index.automations[id] = {};
+          index.automations[id] ??= {};
           setNext(index, doc.state, pending);
 
           return { saved: detach(view(doc.state)) };
@@ -1264,14 +1290,16 @@ export class Automations {
   }
 
   private async objectLive(id: string, state: Readonly<State>) {
-    const live = new Map<string, boolean>();
+    const live = new Map<string, { at: number; publicId?: string; live: boolean }>();
     const now = this.host.now();
 
     for (const run of state.runs) {
       if (run.status !== "running" || run.taskId !== undefined) continue;
+      const recordLive = (answer: boolean) =>
+        live.set(run.key, { at: run.at, publicId: run.publicId, live: answer });
 
       if (run.trigger === "pull_request" && run.publicId !== undefined) {
-        live.set(run.key, (await this.host.reviewOutcome(run.publicId)) === undefined);
+        recordLive((await this.host.reviewOutcome(run.publicId)) === undefined);
 
         continue;
       }
@@ -1280,9 +1308,10 @@ export class Automations {
         now - run.at < OBJECT_RUN_LIVENESS_GRACE_MS ||
         (run.trigger === "schedule" &&
           run.publicId === undefined &&
-          run.conversationId === undefined)
+          run.conversationId === undefined &&
+          now - run.at < this.host.objectRuns.scheduledRepairHorizonMs)
       ) {
-        live.set(run.key, true);
+        recordLive(true);
 
         continue;
       }
@@ -1293,7 +1322,7 @@ export class Automations {
         if (answer === undefined) continue;
 
         if (answer) {
-          live.set(run.key, true);
+          recordLive(true);
 
           continue;
         }
@@ -1306,7 +1335,7 @@ export class Automations {
           dead = false;
         }
 
-        live.set(run.key, !dead);
+        recordLive(!dead);
 
         continue;
       }
@@ -1319,7 +1348,7 @@ export class Automations {
         dead = false;
       }
 
-      live.set(run.key, !dead);
+      recordLive(!dead);
     }
 
     return live;
@@ -1391,14 +1420,12 @@ export class Automations {
     return { error: "Run not started; try again" };
   }
 
-  async nextWake(onIndexed?: () => void) {
-    const entries = Object.values(await this.index());
+  async nextWake(onClaimed?: (at: number) => void) {
+    const times = Object.values(await this.index()).flatMap((entry) => {
+      if (entry.claimedAt !== undefined) onClaimed?.(entry.claimedAt);
 
-    if (entries.length > 0) onIndexed?.();
-
-    const times = entries.flatMap((entry) =>
-      entry.nextRunAt === undefined ? [] : [entry.nextRunAt],
-    );
+      return entry.nextRunAt === undefined ? [] : [entry.nextRunAt];
+    });
 
     return times.length ? Math.min(...times) : undefined;
   }
@@ -1456,6 +1483,9 @@ export class Automations {
                 "conversationId" in resumed ? String(resumed.conversationId) : resumed.publicId,
             };
           }
+
+          if (!(await stillAdmitted(this.host.harness(), id, key, seen.sessionId)))
+            return { status: 503, error: "This delivery has not run yet; retry it" };
         }
 
         const sessionId = await this.duplicateSession(id, key, seen.sessionId);

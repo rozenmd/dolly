@@ -2141,6 +2141,8 @@ export const RUN_CREATION_WINDOW_MS = 120_000;
 
 export const RUN_CREATION_UNANSWERED_MS = 4 * RUN_CREATION_WINDOW_MS;
 
+const SCHEDULED_REPAIR_HORIZON_MS = RUN_CREATION_UNANSWERED_MS + RUN_CREATION_STALL_MS;
+
 const WEB_CREATION_REPAIR_CLAIMS = 8;
 
 const AUTOMATION_RPC_TIMEOUT = new Error("The automation operation did not answer");
@@ -3984,6 +3986,12 @@ export class Agent extends DurableObject<Env> {
       value === undefined ? undefined : redact(value, secrets).slice(0, RUN_SUMMARY_CHARS);
 
     try {
+      const read = await this.automationStateForRepair(automationId);
+
+      if (read.fault) return false;
+      if (!read.state?.runs.some((run) => run.publicId === publicId && run.status === "running"))
+        return true;
+
       await this.harness.commit(
         (tx) =>
           settleRunBySession(
@@ -11607,8 +11615,11 @@ export class Agent extends DurableObject<Env> {
     this.automationWake =
       this.role === "owner"
         ? yield* attempt("automations.wake", () =>
-            this.automations.nextWake(() => {
-              this.webRepairAt = Date.now();
+            this.automations.nextWake((claimedAt) => {
+              const now = Date.now();
+
+              if (now - claimedAt < SCHEDULED_REPAIR_HORIZON_MS)
+                this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now);
             }),
           )
         : undefined;
@@ -16195,6 +16206,7 @@ export class Agent extends DurableObject<Env> {
     return {
       enabled: async () =>
         sessionObjectKindEnabled(await this.sessionObjectsSetting(), "automation"),
+      scheduledRepairHorizonMs: SCHEDULED_REPAIR_HORIZON_MS,
       prearmScheduled: async () => {
         this.queueAutomationRunRepair();
         await Effect.runPromise(this.arm({ active: true }));
@@ -16496,11 +16508,14 @@ export class Agent extends DurableObject<Env> {
 
   private async objectRunLive(publicId: string) {
     try {
-      const status = await this.waitForAutomationRpc(() =>
-        this.remoteStatus(publicId, 1, { stateOnly: true }),
-      );
+      return await this.waitForAutomationRpc(async () => {
+        const stub = await this.homeStub(publicId);
 
-      return status.state === "running";
+        if (stub === undefined) return false;
+        const outcome = await stub.automationRepairOutcome(publicId);
+
+        return outcome.gone !== true && outcome.end === undefined;
+      });
     } catch {
       return undefined;
     }
@@ -17155,6 +17170,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private indexedRunRepairAfter?: string;
+  private indexedRunCycleOpen = 0;
 
   private async repairIndexedAutomationRuns(limit: number): Promise<WebRepairPass> {
     const index = await this.harness.snapshot(AutomationIndex, BACKGROUND_CONTEXT);
@@ -17163,7 +17179,6 @@ export class Agent extends DurableObject<Env> {
       .sort()
       .slice(0, MAX_AUTOMATIONS + 1);
 
-    let unfinished = 0;
     let checked = 0;
     let last: string | undefined;
 
@@ -17191,7 +17206,7 @@ export class Agent extends DurableObject<Env> {
         if (checked >= limit) {
           this.indexedRunRepairAfter = last;
 
-          return { unfinished, more: true };
+          return { unfinished: this.indexedRunCycleOpen, more: true };
         }
 
         checked++;
@@ -17207,12 +17222,13 @@ export class Agent extends DurableObject<Env> {
               repair: true,
             });
 
-            if ("error" in result || "pending" in result || "publicId" in result) unfinished++;
+            if ("error" in result || "pending" in result || "publicId" in result)
+              this.indexedRunCycleOpen++;
             continue;
           }
 
           if (Date.now() - row.at < OBJECT_RUN_LIVENESS_GRACE_MS) {
-            unfinished++;
+            this.indexedRunCycleOpen++;
             continue;
           }
 
@@ -17233,14 +17249,16 @@ export class Agent extends DurableObject<Env> {
             end === undefined ||
             !(await this.settleRunFromPush(automationId, publicId, end, await this.titleSecrets()))
           )
-            unfinished++;
+            this.indexedRunCycleOpen++;
         } catch {
-          unfinished++;
+          this.indexedRunCycleOpen++;
         }
       }
     }
 
     this.indexedRunRepairAfter = undefined;
+    const unfinished = this.indexedRunCycleOpen;
+    this.indexedRunCycleOpen = 0;
 
     return { unfinished, more: false };
   }
@@ -17256,6 +17274,7 @@ export class Agent extends DurableObject<Env> {
 
     const indexed = await this.repairIndexedAutomationRuns(available).catch(() => {
       this.indexedRunRepairAfter = undefined;
+      this.indexedRunCycleOpen = 0;
 
       return { unfinished: 1, more: false };
     });
