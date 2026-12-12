@@ -712,34 +712,21 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
   }
 }, 60_000);
 
-it("accepts a socket from an older Worker untagged, as before", async () => {
+it("refuses an upgrade from an older Worker that carries no sign-in", async () => {
   const response = await env.AGENT.getByName("owner").fetch(
     new Request("https://agent/sessions", { headers: { Upgrade: "websocket" } }),
   );
 
-  expect(response.status).toBe(101);
+  // Sign-in is in force here: an untagged socket could never be found by a revoke, so the upgrade
+  // is refused instead of being accepted as it was before this change.
+  expect(response.status).toBe(503);
 
-  const socket = response.webSocket;
+  const stored = await runInDurableObject(
+    env.AGENT.getByName("owner"),
+    (_, state) => state.getWebSockets("sessions").length,
+  );
 
-  if (socket === null) throw new Error("No WebSocket on the direct upgrade");
-
-  socket.accept();
-
-  try {
-    const stored = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
-      state.getWebSockets("sessions").map((open) => ({
-        tags: state.getTags(open),
-        // SAFETY: the attachment is the fieldless one sessions-feed.ts writes for an untagged socket.
-        attachment: Schema.decodeUnknownSync(Stored)(open.deserializeAttachment()),
-      })),
-    );
-
-    expect(stored).toHaveLength(1);
-    expect(stored[0]?.tags).toEqual(["sessions"]);
-    expect(stored[0]?.attachment).toEqual({});
-  } finally {
-    socket.close();
-  }
+  expect(stored).toBe(0);
 });
 
 it("refuses an upgrade the auth object answers `refused`, even with a live cookie", async () => {

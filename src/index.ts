@@ -436,6 +436,10 @@ app.get("/api/auth/github", async (c) => {
 
   if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);
 
+  // The token was signed out before this exchange finished: nothing was recorded and no cookie is
+  // set, so the browser lands signed out rather than half signed in with a dead credential.
+  if (registered.state === "refused") return c.json({ error: "Sign-in refused" }, 403);
+
   c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
   c.header("Set-Cookie", accessCookieHeader(registered.access), { append: true });
 

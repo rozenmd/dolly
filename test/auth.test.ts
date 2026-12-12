@@ -12,6 +12,8 @@ import {
   resetAuthKeyCache,
 } from "../src/auth-cookie";
 import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE, type AuthDeviceList } from "../src/auth-contract";
+import type { Env } from "../src/env";
+import { SignInGuard, checkSocketHost, untaggedRefusal } from "../src/socket-sign-in";
 import { BUILD } from "../src/build";
 import { headers as signedIn, signIn, signInBrowser } from "./session";
 
@@ -928,6 +930,34 @@ describe("the signed-in browsers", () => {
     expect(await renewals()).toBe(0);
   });
 
+  it("lets a fresh sign-in through after signing out everywhere, and still refuses the legacy one", async () => {
+    const legacy = "legacy-session-token";
+    const hash = await sha256(legacy);
+
+    await signIn();
+
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put(`auth:session:${hash}`, {
+        ownerId: 1,
+        expires: Date.now() + 86_400_000,
+      });
+    });
+
+    expect((await revokeEveryDevice()).status).toBe(200);
+
+    // The barrier is one-way for legacy records, but it must not lock the owner out: a new GitHub
+    // sign-in arrives with a new token, so it is not a legacy record and not a tombstoned one.
+    const fresh = await signInBrowser("fresh-browser");
+
+    expect((await SELF.fetch(missing, { headers: { Cookie: fresh.cookie } })).status).toBe(404);
+    expect(
+      await env.AUTH.getByName("auth").socketHost(Date.now(), fresh.sid, "agent:owner", "upgrade"),
+    ).toEqual({ state: "ok" });
+
+    // The legacy credential is still refused, before and after that sign-in.
+    expect((await request(renewalCookie(legacy))).status).toBe(401);
+  });
+
   it("answers 404 for an id that names no sign-in, and touches nothing", async () => {
     await signIn();
 
@@ -1064,7 +1094,9 @@ describe("the socket registry", () => {
     expect(await auth.socketHost(Date.now(), "not-a-sid", "agent:owner")).toEqual({
       state: "refused",
     });
-    expect(await auth.socketHost(Date.now(), mine.sid, "not a host")).toEqual({ state: "refused" });
+    // A name that addresses no object is a failure, not a "signed out elsewhere": a refusal would
+    // clear the browser's cookies for a browser that is signed in perfectly well.
+    expect(await checkSocketHost(env, mine.sid, "not a host")).toBe("unavailable");
   });
 
   it("answers a send-time check with one read, and refuses every sign-in that is over", async () => {
@@ -1763,6 +1795,8 @@ describe("the security review's cases", () => {
         .status,
     ).toBe(200);
 
+    const before = await (await listDevices()).json<AuthDeviceList>();
+
     // The same token is offered again — the one way a tombstone could be undone.
     const again = await env.AUTH.getByName("auth").register(Date.now(), {
       token,
@@ -1770,11 +1804,16 @@ describe("the security review's cases", () => {
       login: "octocat",
     });
 
-    expect(again.state).toBe("ok");
+    expect(again).toEqual({ state: "refused" });
     expect((await request(renewalCookie())).status).toBe(401);
+
+    // Nothing came back: no record, no device row, no access cookie to hand the browser.
+    expect(await (await listDevices()).json<AuthDeviceList>()).toEqual({ devices: [] });
+    expect(before.devices).toEqual([]);
 
     await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
       expect(await state.storage.get(`auth:revoked:${hash}`)).toBeDefined();
+      expect(await state.storage.get(`auth:renewal:${hash}`)).toBeUndefined();
     });
   });
 
@@ -2125,5 +2164,124 @@ describe("signing out everywhere at scale", () => {
 
     expect(elapsed).toBeLessThan(10_000);
     void mine;
+  });
+});
+
+describe("sockets accepted before a build enforced sign-in", () => {
+  /** One untagged socket in the owner's own state: an upgrade an older Worker forwarded. */
+  const untagged = async (guard: (state: DurableObjectState) => SignInGuard) =>
+    runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      const { 0: client, 1: server } = new WebSocketPair();
+
+      state.acceptWebSocket(server);
+      client.accept();
+
+      const frames: string[] = [];
+      const closed: { code: number; reason: string }[] = [];
+
+      client.addEventListener("message", (event) => frames.push(String(event.data)));
+      client.addEventListener("close", (event) =>
+        closed.push({ code: event.code, reason: event.reason }),
+      );
+
+      guard(state).send([server], '{"type":"sessions"}', { frame: true });
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      return { frames, closed };
+    });
+
+  it("closes an untagged socket at its next frame, without delivering the frame", async () => {
+    const result = await untagged((state) => new SignInGuard(state, env, "agent"));
+
+    expect(result.frames).toEqual([]);
+    expect(result.closed).toEqual([{ code: 1001, reason: "Sign-in check failed" }]);
+  });
+
+  it("leaves dev-seed mode alone, where there is no sign-in to enforce", async () => {
+    const result = await untagged(
+      (state) => new SignInGuard(state, { ...env, DEV_SIGNED_IN: "1" }, "agent"),
+    );
+
+    expect(result.frames).toEqual(['{"type":"sessions"}']);
+    expect(result.closed).toEqual([]);
+  });
+
+  it("refuses an upgrade that carries no sign-in wherever sign-in is in force", async () => {
+    // SAFETY: `untaggedRefusal` reads `DEV_SIGNED_IN` and nothing else.
+    const production = {} as Env;
+
+    expect(untaggedRefusal(production, undefined)?.status).toBe(503);
+    expect(untaggedRefusal({ ...env, DEV_SIGNED_IN: "1" }, undefined)).toBeUndefined();
+    expect(untaggedRefusal(production, "s".repeat(22))).toBeUndefined();
+    expect(untaggedRefusal({ ...env, DEV_SIGNED_IN: "1" }, "s".repeat(22))).toBeUndefined();
+  });
+});
+
+describe("the cost of a send-time check", () => {
+  it("reads a fixed number of records and writes nothing, once the registration names its record", async () => {
+    const mine = await signIn();
+    const auth = env.AUTH.getByName("auth");
+
+    await auth.socketHost(Date.now(), mine.sid, "agent:owner", "upgrade");
+
+    let counted: (() => { reads: number; lists: number; writes: number }) | undefined;
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      const get = vi.spyOn(state.storage, "get");
+      const list = vi.spyOn(state.storage, "list");
+      const put = vi.spyOn(state.storage, "put");
+
+      counted = () => ({
+        reads: get.mock.calls.length,
+        lists: list.mock.calls.length,
+        writes: put.mock.calls.length,
+      });
+    });
+
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "recheck")).toEqual({
+      state: "ok",
+    });
+
+    // The revoked-sid marker, the registration, the record it names, and that record's tombstone.
+    expect(counted?.()).toEqual({ reads: 4, lists: 0, writes: 0 });
+  });
+
+  it("pays one scan for a registration written before the field existed, and still no write", async () => {
+    const mine = await signIn();
+    const auth = env.AUTH.getByName("auth");
+    const hash = await sha256(token);
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      await state.storage.put(`auth:sockets:${mine.sid}`, {
+        hosts: ["agent:owner"],
+        until: Date.now() + 86_400_000,
+      });
+    });
+
+    let counted: (() => { lists: number; writes: number }) | undefined;
+
+    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+      const list = vi.spyOn(state.storage, "list");
+      const put = vi.spyOn(state.storage, "put");
+
+      counted = () => ({ lists: list.mock.calls.length, writes: put.mock.calls.length });
+    });
+
+    expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "recheck")).toEqual({
+      state: "ok",
+    });
+    expect(counted?.()).toEqual({ lists: 1, writes: 0 });
+    expect(hash).toBeTruthy();
+  });
+
+  it("answers a host name that addresses no object as a failure, not a refusal", async () => {
+    const mine = await signIn();
+
+    // `unavailable` is the 503 an upgrade gets: never `refused`, which is the 401 that clears a
+    // browser's cookies and has the page say it was signed out somewhere else.
+    expect(await checkSocketHost(env, mine.sid, "owner")).toBe("unavailable");
+    expect(await checkSocketHost(env, mine.sid, "agent:owner")).toBe("ok");
+    expect(await checkSocketHost(env, "s".repeat(22), "agent:owner")).toBe("refused");
   });
 });

@@ -41,6 +41,25 @@ export const SID_RECHECK_MS = 60_000;
 /** How long one check may take. Past this the sign-in is unverified, which is never a delivery. */
 export const SID_CHECK_TIMEOUT_MS = 2_000;
 
+/**
+ * Whether this deployment signs browsers in at all. Seeded dev mode (`DEV_SIGNED_IN`) has no
+ * sign-in: its sockets are untagged on purpose and nothing can close them.
+ */
+export function signInInForce(env: Env): boolean {
+  return env.DEV_SIGNED_IN !== "1";
+}
+
+/**
+ * The refusal an upgrade without a sign-in gets where sign-in is in force: an older Worker during a
+ * deploy, or an internal caller. Never an untagged socket that a revoke cannot find. Dev-seed mode
+ * answers nothing and the upgrade is accepted exactly as before.
+ */
+export function untaggedRefusal(env: Env, sid: string | undefined): Response | undefined {
+  if (!signInInForce(env) || sid !== undefined) return undefined;
+
+  return new Response("Sign-in required", { status: 503 });
+}
+
 /** What a revoked socket's feed publishes before it closes, where its protocol carries frames. */
 export const REVOKED_FRAME: AuthFeedFrame = { type: "auth", state: "revoked" };
 
@@ -57,16 +76,14 @@ const Attachment = Schema.Struct({
   session: Schema.optional(Schema.String),
   sid: Schema.optional(Schema.String),
   checkedAt: Schema.optional(Schema.Finite),
-  acceptedAt: Schema.optional(Schema.Finite),
 });
 
 /** The attachment fields this module owns: which sign-in, and when it was last confirmed. */
 export type SocketAttachment = {
   readonly session?: string;
   readonly sid?: string;
-  /** A moment from the host's clock, never from a client. */
+  /** A moment from the host's clock, never from a client: when this sign-in was last confirmed. */
   readonly checkedAt?: number;
-  readonly acceptedAt?: number;
 };
 
 /** `agent:<object name>` / `projects:<object name>`: how `auth` names an object that hosts sockets. */
@@ -110,7 +127,7 @@ export function signInFields(
   sid: string | undefined,
   now: number,
 ): SocketAttachment {
-  return sid === undefined ? fields : { ...fields, sid, checkedAt: now, acceptedAt: now };
+  return sid === undefined ? fields : { ...fields, sid, checkedAt: now };
 }
 
 /** What a socket's attachment decodes to: absent for a socket that carries none. */
@@ -354,8 +371,17 @@ export class SignInGuard {
 
   /** Whether this group may still receive a frame: a due check runs here, once per sign-in. */
   private async allowed(group: Group, frame: boolean): Promise<boolean> {
-    // A socket an older build accepted (or a dev-seed one) carries no sign-in: today's behaviour.
-    if (group.sid === undefined) return true;
+    // A socket with no sign-in is one an older build accepted during a deploy, or a dev-seed one.
+    // Where sign-in is in force no revoke can find it and no check can clear it, so it is closed
+    // here: the frame is not delivered and the reconnect is tagged. Dev-seed mode has no sign-in to
+    // enforce and keeps its behaviour.
+    if (group.sid === undefined) {
+      if (!signInInForce(this.env)) return true;
+
+      closeSignInSockets(group.sockets, UNVERIFIED_CODE, UNVERIFIED_REASON);
+
+      return false;
+    }
 
     const now = Date.now();
 

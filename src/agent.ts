@@ -501,6 +501,7 @@ import {
   closeSignInSockets,
   signInFields,
   signInOfRequest,
+  untaggedRefusal,
   sidTag,
   socketTags,
 } from "./socket-sign-in";
@@ -2647,7 +2648,6 @@ const StreamAttachment = Schema.Struct({
   session: Schema.String,
   sid: Schema.optional(Schema.String),
   checkedAt: Schema.optional(Schema.Finite),
-  acceptedAt: Schema.optional(Schema.Finite),
 });
 
 /** A conversation handle as the harness hands one out: a session's own, or one it writes into. */
@@ -21891,6 +21891,9 @@ export class Agent extends DurableObject<Env> {
     // The Worker registered this upgrade for one sign-in and named it here; a request that reached
     // this object without one came from an older Worker during a deploy and is served as before.
     const sid = signInOfRequest(request);
+    const untagged = untaggedRefusal(this.env, sid);
+
+    if (untagged !== undefined) return untagged;
 
     if (new URL(request.url).pathname === "/sessions") return this.sessionsFeed.accept(sid);
 

@@ -117,6 +117,12 @@ const SOCKET_HOSTS_MAX = 64;
 const Sockets = Schema.Struct({
   hosts: Schema.Array(Schema.String),
   until: Instant,
+  /**
+   * The renewal record this sign-in was found behind at its last upgrade (`auth:renewal:<hash>`).
+   * A send-time re-check reads it directly instead of scanning the prefix; a registration written
+   * before this field existed has none and falls back to the scan.
+   */
+  record: Schema.optional(Schema.String),
   /** Hosts a close was asked for and has not confirmed: retried by the alarm, never dropped. */
   pending: Schema.optional(Schema.Array(Schema.String)),
   /** Retry passes so far, which is what indexes the backoff. */
@@ -595,8 +601,8 @@ export class Auth extends DurableObject<Env> {
 
   /**
    * A finished GitHub sign-in: record the renewal credential the browser is about to hold and mint
-   * its first access cookie. A tombstone from an earlier sign-out of the same token is cleared: a
-   * sign-in is authoritative.
+   * its first access cookie. A tombstone from an earlier sign-out of the same token is not cleared:
+   * offering it again is refused, and nothing is recorded.
    *
    * The label and country are the request's own (User-Agent and `request.cf.country`), kept for the
    * device list. They are display text: nothing reads them to decide anything.
@@ -618,6 +624,16 @@ export class Auth extends DurableObject<Env> {
 
     const hash = await tokenHash(input.value.token);
 
+    // A sign-out tombstoned this token: recording it again would put a row in the device list for a
+    // credential that no longer works, and hand the browser an access cookie for a dead sign-in.
+    // A new sign-in gets a new token from GitHub, so nothing legitimate needs a revival.
+    const tombstone = Schema.decodeUnknownOption(Tombstone)(
+      await this.ctx.storage.get(`${REVOKED_PREFIX}${hash}`),
+    );
+
+    if (Option.isSome(tombstone) && tombstone.value.expires > at)
+      return { state: "refused" as const };
+
     const renewal: Renewal = {
       signInId: base64url(crypto.getRandomValues(new Uint8Array(16))),
       ownerId: input.value.ownerId,
@@ -628,8 +644,6 @@ export class Auth extends DurableObject<Env> {
       lastUsedAt: at,
     };
 
-    // No tombstone is cleared here: a token that was signed out stays refused. A new sign-in gets
-    // a new token from GitHub, so nothing legitimate needs to revive one.
     await this.ctx.storage.put(`${RENEWAL_PREFIX}${hash}`, renewal);
 
     return this.issue(at, renewal, input.value.login);
@@ -955,12 +969,17 @@ export class Auth extends DurableObject<Env> {
    * new host. The renewal list is read because a sign-in is keyed by the hash of its token, not by
    * its sid: its size is the number of signed-in browsers.
    */
-  async socketHost(now: number, sid: string, host: string, purpose: SocketHostPurpose = "recheck") {
+  async socketHost(now: number, sid: string, host: string, purpose: SocketHostPurpose = "upgrade") {
     instant(now);
 
     const at = Date.now();
 
-    if (!SID.test(sid) || !SOCKET_HOST.test(host)) return { state: "refused" as const };
+    if (!SID.test(sid)) return { state: "refused" as const };
+
+    // A name that addresses no object is a failure, not a refusal: a refusal clears the browser's
+    // cookies as "signed out elsewhere", and this browser is signed in perfectly well.
+    if (!SOCKET_HOST.test(host))
+      throw new Error("The socket host is not an object this build addresses");
 
     const revoked = Schema.decodeUnknownOption(RevokedSid)(
       await this.ctx.storage.get(`${REVOKED_SID_PREFIX}${sid}`),
@@ -968,10 +987,25 @@ export class Auth extends DurableObject<Env> {
 
     if (Option.isSome(revoked) && revoked.value.until > at) return { state: "refused" as const };
 
-    if (!(await this.liveSignIn(sid, at))) return { state: "refused" as const };
-
     const key = `${SOCKETS_PREFIX}${sid}`;
     const existing = Schema.decodeUnknownOption(Sockets)(await this.ctx.storage.get(key));
+
+    // A send-time re-check is a fixed number of reads: the registration names the record it was
+    // registered behind, so nothing lists a prefix. A registration written before that field
+    // existed has none and pays one scan, without a write.
+    if (purpose === "recheck" && Option.isSome(existing) && existing.value.record !== undefined) {
+      // The sign-in, not this host's place in the list: an evicted host still serves a live one.
+      if (!(await this.liveRecord(existing.value.record, at))) return { state: "refused" as const };
+
+      return { state: "ok" as const };
+    }
+
+    const found = await this.signInRecord(sid, at);
+
+    if (found === undefined) return { state: "refused" as const };
+
+    // A re-check of a registration written before `record` existed: one scan, still no write.
+    if (purpose === "recheck") return { state: "ok" as const };
 
     if (Option.isSome(existing) && existing.value.hosts.includes(host)) {
       // A send-time re-check reads and nothing more: an upgrade of a host that is already newest
@@ -979,7 +1013,7 @@ export class Auth extends DurableObject<Env> {
       const position = existing.value.hosts.indexOf(host);
       const newest = position === existing.value.hosts.length - 1;
 
-      if (purpose === "recheck" || newest) return { state: "ok" as const };
+      if (newest) return { state: "ok" as const };
 
       // An upgrade moves its host to the newest end: the list is ordered by last registration,
       // which is what decides who is evicted first.
@@ -989,7 +1023,11 @@ export class Auth extends DurableObject<Env> {
         host,
       ];
 
-      await this.ctx.storage.put(key, { ...existing.value, hosts } satisfies Sockets);
+      await this.ctx.storage.put(key, {
+        ...existing.value,
+        hosts,
+        record: found.key,
+      } satisfies Sockets);
 
       return { state: "ok" as const };
     }
@@ -1010,6 +1048,7 @@ export class Auth extends DurableObject<Env> {
     await this.ctx.storage.put(key, {
       hosts: registered,
       until: at + RENEWAL_TTL_MS,
+      record: found.key,
       attempts: Option.isSome(existing) ? existing.value.attempts : undefined,
       pending: Option.isSome(existing) ? existing.value.pending : undefined,
       nextAt: Option.isSome(existing) ? existing.value.nextAt : undefined,
@@ -1024,7 +1063,11 @@ export class Auth extends DurableObject<Env> {
    * record was pruned all answer no — which is what keeps a socket from streaming after its
    * sign-in is over, whatever state a marker is in.
    */
-  private async liveSignIn(sid: string, now: number) {
+  /**
+   * The live renewal record behind a sign-in, or undefined when there is none. This is the scan a
+   * registration does once, at its upgrade: the key it finds is what a re-check reads directly.
+   */
+  private async signInRecord(sid: string, now: number) {
     for (const [key, raw] of await this.ctx.storage.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
       const record = Schema.decodeUnknownOption(Renewal)(raw);
 
@@ -1037,10 +1080,23 @@ export class Auth extends DurableObject<Env> {
 
       if (Option.isSome(tombstone) && tombstone.value.expires > now) continue;
 
-      return true;
+      return { key, record: record.value };
     }
 
-    return false;
+    return undefined;
+  }
+
+  /** Whether one record named by its key is still a live sign-in: no scan, two reads. */
+  private async liveRecord(key: string, now: number) {
+    const record = Schema.decodeUnknownOption(Renewal)(await this.ctx.storage.get(key));
+
+    if (Option.isNone(record) || record.value.expires <= now) return false;
+
+    const tombstone = Schema.decodeUnknownOption(Tombstone)(
+      await this.ctx.storage.get(`${REVOKED_PREFIX}${key.slice(RENEWAL_PREFIX.length)}`),
+    );
+
+    return !(Option.isSome(tombstone) && tombstone.value.expires > now);
   }
 
   /**
