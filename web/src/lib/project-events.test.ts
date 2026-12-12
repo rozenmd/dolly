@@ -6,7 +6,7 @@ class Socket {
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event?: { code: number }) => void) | null = null;
   close = vi.fn();
   constructor(readonly url: URL) {
     Socket.instances.push(this);
@@ -84,6 +84,20 @@ it("applies a newer event and ignores versions a connection already passed", () 
     data: JSON.stringify({ type: "projects", version: 1 }),
   });
   expect(event).toHaveBeenCalledTimes(2);
+  stop();
+});
+
+it("reports a tracker-off close once and does not reconnect", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", { location: { href: "https://dolly.example/issues" } });
+  vi.stubGlobal("WebSocket", Socket);
+  const close = vi.fn();
+  const stop = watchProjects(vi.fn(), vi.fn(), (code) => close(code));
+
+  Socket.instances[0].onclose!({ code: 1000 });
+  expect(close).toHaveBeenCalledWith(1000);
+  vi.advanceTimersByTime(30_000);
+  expect(Socket.instances).toHaveLength(1);
   stop();
 });
 

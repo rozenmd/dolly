@@ -220,6 +220,9 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
         reloadRef.current();
       },
       (event) => burst.add(event.codes),
+      (code) => {
+        if (code === 1000) reloadRef.current();
+      },
     );
 
     return () => {
@@ -351,12 +354,13 @@ export function IssuesView({
     setSearch("");
   }, [effective]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    live.current = true;
+
+    return () => {
       live.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const load = useCallback(
     async (signal: AbortSignal) => {
@@ -929,7 +933,7 @@ export function IssuesView({
   return layout(
     <div className="issues-inner">
       {toolbar}
-      {filtering && shownTotal === 0 ? (
+      {filtering && shownTotal === 0 && loadedAll ? (
         <div className="empty-state">
           <p>No matching issues</p>
           <button

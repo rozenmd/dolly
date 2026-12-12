@@ -714,7 +714,7 @@ export function WorkspaceApp() {
       undefined,
       "PUT",
     ).catch(() => undefined);
-  }, [selected, connected, feed, attentionAt]);
+  }, [selected, connected, feed, issuesArea, attentionAt]);
 
   function save(next: readonly SavedSession[]) {
     updateSessions(() => next);
@@ -1990,8 +1990,6 @@ export function WorkspaceApp() {
                           epicKey={issueKey}
                           live={tracker.live}
                           onChanged={() => {
-                            if (tracker.live) return;
-
                             setIssuesRefresh((held) => held + 1);
                             tracker.reload();
                           }}
@@ -2004,13 +2002,10 @@ export function WorkspaceApp() {
                         />
                       ) : (
                         <IssueDetail
+                          key={issueKey}
                           issueKey={issueKey}
                           live={tracker.live}
                           onChanged={() => {
-                            // The live feed rereads the badge and list after a write; only a page
-                            // without a connection needs the explicit refresh.
-                            if (tracker.live) return;
-
                             setIssuesRefresh((held) => held + 1);
                             tracker.reload();
                           }}

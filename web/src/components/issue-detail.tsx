@@ -13,6 +13,7 @@ import {
   changeIssueStatus,
   epicDisplayKey,
   linkIssuePull,
+  liveCodesMatch,
   overLimit,
   parseIssueKey,
   parsePullReference,
@@ -149,14 +150,19 @@ export function IssueDetail({
   useEffect(() => {
     if (!epicCode) return;
 
-    const controller = new AbortController();
+    let active = true;
 
-    void readEpics(epicCode, controller.signal)
-      .then((list) => setEpics(list))
-      .catch(() => {});
+    void readEpics(epicCode).then(
+      (list) => {
+        if (active) setEpics(list);
+      },
+      () => {},
+    );
 
-    return () => controller.abort();
-  }, [epicCode]);
+    return () => {
+      active = false;
+    };
+  }, [epicCode, reloadVersion]);
 
   const liveSequence = live?.sequence ?? 0;
   const liveKind = live?.kind;
@@ -173,10 +179,10 @@ export function IssueDetail({
 
     if (!target) return;
 
-    if (liveCodes && !liveCodes.split(",").includes(target.code)) return;
+    if (!liveCodesMatch(liveCodes.split(","), target.code, thread?.issue.code)) return;
 
     setReloadVersion((held) => held + 1);
-  }, [liveSequence, liveKind, liveCodes, issueKey]);
+  }, [liveSequence, liveKind, liveCodes, issueKey, thread?.issue.code]);
 
   const move = async (status: IssueStatus) => {
     if (!thread || !parsed || thread.issue.status === status) return;
@@ -498,6 +504,29 @@ export function IssueDetail({
 
             <section className="issue-pulls" aria-label="Linked pull requests">
               <h3>Pull requests</h3>
+              <div className="issue-pull-form">
+                <input
+                  className="input issue-pull-ref"
+                  aria-label="Pull request"
+                  placeholder="owner/repo#41 or a GitHub URL"
+                  value={pullRef}
+                  disabled={thread.pulls.length >= PULL_LIMIT}
+                  onChange={(event) => setPullRef(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={thread.pulls.length >= PULL_LIMIT || pullBusy !== ""}
+                  onClick={() => void linkPull()}
+                >
+                  {pullBusy === "link" ? "Linking…" : "Link"}
+                </button>
+              </div>
+              {thread.pulls.length >= PULL_LIMIT && (
+                <p className="issue-pull-hint">
+                  {PULL_LIMIT} linked pull requests is the limit. Unlink one to add another.
+                </p>
+              )}
               {thread.pulls.length === 0 ? (
                 <p className="issue-pulls-empty">No pull requests linked.</p>
               ) : (
@@ -529,29 +558,6 @@ export function IssueDetail({
                     </li>
                   ))}
                 </ul>
-              )}
-              <div className="issue-pull-form">
-                <input
-                  className="input issue-pull-ref"
-                  aria-label="Pull request"
-                  placeholder="owner/repo#41 or a GitHub URL"
-                  value={pullRef}
-                  disabled={thread.pulls.length >= PULL_LIMIT}
-                  onChange={(event) => setPullRef(event.target.value)}
-                />
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={thread.pulls.length >= PULL_LIMIT || pullBusy !== ""}
-                  onClick={() => void linkPull()}
-                >
-                  {pullBusy === "link" ? "Linking…" : "Link"}
-                </button>
-              </div>
-              {thread.pulls.length >= PULL_LIMIT && (
-                <p className="issue-pull-hint">
-                  {PULL_LIMIT} linked pull requests is the limit. Unlink one to add another.
-                </p>
               )}
               {pullError && (
                 <p className="error-text" role="alert">
@@ -632,7 +638,7 @@ export function IssueDetail({
             epic: thread.issue.epicNumber ?? null,
           }}
           projects={[]}
-          epics={[]}
+          epics={epics}
           onClose={() => setEditing(false)}
           onSaved={(result) => {
             if (result.kind === "issue-updated") {

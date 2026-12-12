@@ -69,7 +69,7 @@ export function IssueFormModal({
   const initialProject =
     form.kind === "issue-create"
       ? form.project || projects[0]?.code || ""
-      : form.kind === "epic-create" || form.kind === "epic-edit"
+      : form.kind === "issue-edit" || form.kind === "epic-create" || form.kind === "epic-edit"
         ? form.code
         : form.kind === "project-manage"
           ? form.code
@@ -426,14 +426,24 @@ export function IssueFormModal({
 
         {form.kind === "issue-edit" && (
           <label className="issue-field">
-            <span>Epic number</span>
-            <input
+            <span>Epic</span>
+            <select
               className="input"
-              inputMode="numeric"
-              placeholder="No epic"
               value={epic}
               onChange={(event) => setEpic(event.target.value)}
-            />
+            >
+              <option value="">No epic</option>
+              {projectEpics.map((entry) => (
+                <option key={entry.key} value={entry.number}>
+                  {epicDisplayKey(entry)} · {entry.title}
+                </option>
+              ))}
+              {epic !== "" && !projectEpics.some((entry) => String(entry.number) === epic) && (
+                <option value={epic}>
+                  {form.code}-E{epic}
+                </option>
+              )}
+            </select>
           </label>
         )}
 

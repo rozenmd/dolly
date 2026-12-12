@@ -1,5 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import type { Page } from "./browser/page";
+import { sleep, type Page } from "./browser/page";
 
 /**
  * Optional evidence capture for the issue tracker spec. `E2E_SCREENS=1` writes full viewport
@@ -11,12 +11,16 @@ const screens = process.env.E2E_SCREENS === "1";
 export async function shot(page: Page, name: string) {
   if (!screens) return;
 
+  // A viewport change animates the sidebar and panes; capture once that layout has settled.
+  await sleep(350);
   await mkdir("/tmp/dolly-screens", { recursive: true });
   await page.screenshot({ path: `/tmp/dolly-screens/${name}.png` });
 }
 
 export async function shotClip(page: Page, selector: string, name: string) {
   if (!screens) return;
+
+  await sleep(350);
 
   const box = await page.locator(selector).evaluate((element) => {
     const rect = element.getBoundingClientRect();

@@ -3623,6 +3623,16 @@ code.summary-label {
   .gate-form .input {
     font-size: 16px;
   }
+  .connection-row:has(.chief-name-input) {
+    flex-wrap: wrap;
+  }
+  .connection-row:has(.chief-name-input) .connection-label {
+    flex: 1 0 100%;
+  }
+  .connection-row:has(.chief-name-input) .chief-name-input {
+    flex: 1;
+    min-width: 0;
+  }
 }
 .repository-picker:has(.repository-toolbar) {
   display: grid;

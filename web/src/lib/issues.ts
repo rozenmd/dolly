@@ -155,6 +155,18 @@ export type Section = {
   readonly cursors: Readonly<Record<string, string>>;
 };
 
+/** Whether a live frame's project codes include a page's URL code or its loaded canonical code. */
+export function liveCodesMatch(
+  codes: readonly string[] | undefined,
+  ...wanted: readonly (string | undefined)[]
+) {
+  return (
+    !codes ||
+    codes.length === 0 ||
+    wanted.some((code) => code !== undefined && codes.includes(code))
+  );
+}
+
 /** The section one status's first pages make: rows merged across projects, counts summed. */
 export function sectionFromPages(status: IssueStatus, pages: readonly IssuePage[]): Section {
   return {

@@ -27,7 +27,11 @@ export function projectEvent(text: string): ProjectsEvent | null {
  * is off, 429 past the socket limit, a network failure) retries with the same capped backoff as
  * the session feed, never in a tight loop.
  */
-export function watchProjects(onOpen: () => void, onEvent: (event: ProjectsEvent) => void) {
+export function watchProjects(
+  onOpen: () => void,
+  onEvent: (event: ProjectsEvent) => void,
+  onClose?: (code: number | undefined) => void,
+) {
   let stopped = false;
   let socket: WebSocket;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -60,8 +64,15 @@ export function watchProjects(onOpen: () => void, onEvent: (event: ProjectsEvent
     };
 
     socket.onerror = () => socket.close();
-    socket.onclose = () => {
-      if (!stopped) timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));
+    socket.onclose = (event?: { code: number }) => {
+      if (stopped) return;
+
+      onClose?.(event?.code);
+
+      // The Worker closes 1000 when the tracker is switched off; the caller rereads the switch and
+      // hides the feed. Any other close is a dropped connection and retries with the capped backoff.
+      if (event?.code !== 1000)
+        timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));
     };
   }
 

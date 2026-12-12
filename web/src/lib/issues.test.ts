@@ -13,6 +13,7 @@ import {
   needsYouTotal,
   BODY_MAX,
   PROJECT_DESCRIPTION_MAX,
+  liveCodesMatch,
   overLimit,
   parseEpicKey,
   parseIssueKey,
@@ -504,4 +505,11 @@ it("refuses text past the server caps", () => {
   expect(overLimit("x".repeat(BODY_MAX + 1), BODY_MAX)).toBe(true);
   expect(overLimit("x".repeat(PROJECT_DESCRIPTION_MAX), PROJECT_DESCRIPTION_MAX)).toBe(false);
   expect(overLimit("x".repeat(PROJECT_DESCRIPTION_MAX + 1), PROJECT_DESCRIPTION_MAX)).toBe(true);
+});
+
+it("matches a live frame by the URL code or the loaded canonical code", () => {
+  expect(liveCodesMatch(undefined, "ACME")).toBe(true);
+  expect(liveCodesMatch(["BOLT"], "ACME")).toBe(false);
+  expect(liveCodesMatch(["ACME"], "OLD", "ACME")).toBe(true);
+  expect(liveCodesMatch(["GEN"], "ACME", undefined)).toBe(false);
 });

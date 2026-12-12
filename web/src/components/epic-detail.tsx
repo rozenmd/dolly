@@ -16,6 +16,7 @@ import {
   type EpicThread,
   type Issue,
   type IssueComment,
+  type IssueStatus,
 } from "../lib/issues";
 import { ago } from "../lib/time";
 import { IconButton } from "./ui";
@@ -50,6 +51,9 @@ export function EpicDetail({
 }) {
   const [thread, setThread] = useState<EpicThread | null>(null);
   const [issues, setIssues] = useState<readonly Issue[]>([]);
+  const [cursors, setCursors] = useState<Partial<Record<IssueStatus, string>>>({});
+  const [moreBusy, setMoreBusy] = useState(false);
+  const [moreError, setMoreError] = useState("");
   const [error, setError] = useState("");
   const [comment, setComment] = useState("");
   const [commentBusy, setCommentBusy] = useState(false);
@@ -84,6 +88,13 @@ export function EpicDetail({
             .filter((issue) => issue.epicNumber === target.number)
             .sort((left, right) => left.number - right.number),
         );
+        setCursors(
+          Object.fromEntries(
+            pages.flatMap((page, index) =>
+              page.nextCursor ? [[ISSUE_STATUSES[index], page.nextCursor] as const] : [],
+            ),
+          ),
+        );
         setError("");
       } catch (cause) {
         if (!signal.aborted) setError(errorText(cause, "Could not load the epic."));
@@ -99,6 +110,54 @@ export function EpicDetail({
 
     return () => controller.abort();
   }, [load, reloadVersion]);
+
+  const hasMore = ISSUE_STATUSES.some((status) => cursors[status]);
+
+  const loadMore = async () => {
+    const target = parseEpicKey(epicKey);
+
+    const wanted = ISSUE_STATUSES.flatMap((status) => {
+      const cursor = cursors[status];
+
+      return cursor ? [{ status, cursor }] : [];
+    });
+
+    if (!target || wanted.length === 0 || moreBusy) return;
+
+    setMoreBusy(true);
+    setMoreError("");
+
+    try {
+      const pages = await Promise.all(
+        wanted.map((entry) =>
+          readIssuePage(target.code, entry.status, entry.cursor, undefined, 100),
+        ),
+      );
+
+      setIssues((held) => {
+        const known = new Set(held.map((issue) => issue.key));
+
+        const added = pages
+          .flatMap((page) => page.issues)
+          .filter((issue) => issue.epicNumber === target.number && !known.has(issue.key));
+
+        return [...held, ...added].sort((left, right) => left.number - right.number);
+      });
+      setCursors(
+        Object.fromEntries(
+          wanted.flatMap((entry, index) => {
+            const next = pages[index]?.nextCursor;
+
+            return next ? [[entry.status, next] as const] : [];
+          }),
+        ),
+      );
+    } catch (cause) {
+      setMoreError(errorText(cause, "Could not load more issues."));
+    } finally {
+      setMoreBusy(false);
+    }
+  };
 
   const liveSequence = live?.sequence ?? 0;
   const liveCodes = live?.codes?.join(",") ?? "";
@@ -219,7 +278,7 @@ export function EpicDetail({
 
             <section className="epic-issues" aria-label="Issues in this epic">
               <h3>Issues</h3>
-              {issues.length === 0 ? (
+              {issues.length === 0 && !hasMore ? (
                 <p className="issue-comments-empty">No issues in this epic yet.</p>
               ) : (
                 <ul className="epic-issue-list">
@@ -240,6 +299,21 @@ export function EpicDetail({
                     </li>
                   ))}
                 </ul>
+              )}
+              {hasMore && (
+                <button
+                  type="button"
+                  className="secondary-button epic-more"
+                  disabled={moreBusy}
+                  onClick={() => void loadMore()}
+                >
+                  {moreBusy ? "Loading…" : "Load more issues"}
+                </button>
+              )}
+              {moreError && (
+                <p className="error-text" role="alert">
+                  {moreError}
+                </p>
               )}
             </section>
 
