@@ -15,6 +15,7 @@ import {
   previousReviewOf,
   REMOTE_HANDOFF_ATTEMPTS,
 } from "../src/github-inbox";
+import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
 import { sessionObjectName } from "../src/session-id";
@@ -29,11 +30,14 @@ import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
  * is not the session `owner`'s own thread record names, and nothing else in the call can say who the
  * caller is; an authorised prompt answers a comment's text and the skip main decides for a review
  * whose automation is off; an authorised hand-off runs main's own code in `owner` and records the
- * review's verdict where main records it. The end-to-end delivery (the task in the object, and the
- * join that waits for a live previous review) is the next stage's test.
+ * review's verdict where main records it. The end-to-end delivery (the task in the object) is the
+ * next stage's test.
  *
  * Real Durable Objects and real storage throughout. No test calls a model, runs a command or reaches
- * GitHub: each call refuses or finishes before either would be needed.
+ * GitHub: each call refuses or finishes before either would be needed. The states the review join
+ * reads are set up the way the real path produces them — the real creation writes `owner`'s thread
+ * record, and the thread's own inbox is accepted into and drained — never by writing that record's
+ * delivery state by hand.
  */
 
 /** A reviewed head's delivery, as a webhook admission builds it. */
@@ -100,11 +104,77 @@ function handoffsOf(repository: string, number: number) {
   );
 }
 
+/** `owner`'s record of one reviewed head, as the real creation writes it. */
+function threadOf(delivery: GitHubDelivery) {
+  return runInDurableObject(owner(), (agent) =>
+    agent["harness"]
+      .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
+      .then((state) => state?.threads[githubThreadKey(delivery)]),
+  );
+}
+
+/** The thread's own inbox: the durable acceptance point for its delivery. */
+const inboxOf = (key: string) => env.GITHUB_INBOX.getByName(githubInboxName(key));
+
+/**
+ * A reviewed head's session through the real creation: the session-objects switch on (the creation
+ * refuses while it is off), `owner`'s `GitHubThreads` record written by the creation itself, and the
+ * session adopted and begun in an object of its own.
+ */
+async function createdThread(delivery: GitHubDelivery): Promise<PublicSessionId> {
+  await owner().setSessionObjects(false, undefined, { github: true });
+
+  const answered = await runInDurableObject(owner(), (agent) =>
+    agent["createGitHubSession"](delivery, {
+      model: { provider: "openai" as const, modelId: "gpt-6-luna" },
+      thinkingLevel: "medium" as const,
+    }),
+  );
+
+  if ("error" in answered) throw new Error(`owner refused the GitHub creation: ${answered.error}`);
+
+  return answered.publicId;
+}
+
+/**
+ * Hold one thread's inbox alarm: this runtime fires an armed alarm by itself, and the state between
+ * acceptance and the drain is what these cases read. `drain` is the real handler, run on purpose —
+ * `test/github-inbox-object.test.ts`'s `holdAlarm`, for the same reason. The file's `afterEach` puts
+ * the spy back (`vi.restoreAllMocks`).
+ */
+function holdInboxAlarm() {
+  const real = GitHubInbox.prototype.alarm;
+
+  vi.spyOn(GitHubInbox.prototype, "alarm").mockResolvedValue(undefined);
+
+  return {
+    drain: (stub: DurableObjectStub<GitHubInbox>) =>
+      runInDurableObject(stub, (inbox) => real.call(inbox)),
+  };
+}
+
+/** The join's question about a review that lives in an object of its own (`previousLive`). */
+function previousLive(thread: string) {
+  return runInDurableObject(owner(), (agent) => {
+    const ask = agent["githubHandoffDeps"].previousLive;
+
+    if (ask === undefined) throw new Error("owner has no previous-review join");
+
+    return Effect.runPromise(ask(thread));
+  });
+}
+
+/** Whether the session object that took a head's delivery still runs it (`githubDeliveryLive`). */
+function deliveryLive(publicId: PublicSessionId, delivery: GitHubDelivery) {
+  return env.AGENT.getByName(sessionObjectName(publicId)).githubDeliveryLive(deliveryKey(delivery));
+}
+
 beforeEach(async () => {
   await reset();
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await abortAllDurableObjects();
 });
 
@@ -433,48 +503,136 @@ it("orders reviews of one pull request across both kinds of host", () => {
   ).toEqual({});
 });
 
-it("tells a hosted review whether the previous review in an object is still coming", async () => {
+it("says a review in its own object is still coming while its inbox still holds it", async () => {
   const previous = review("e".repeat(40));
-  const previousSession = mintObjectSessionId();
 
-  // `owner`'s record names the session before it has a receipt: the creation window, still coming.
-  await runInDurableObject(owner(), (agent) =>
-    agent["harness"].commit(async (tx) => {
-      const state = await tx.doc(GitHubThreads);
+  // The predecessor's session through the real creation: `owner`'s record names it and carries no
+  // receipt, because `admitGitHub` hands an object-hosted thread's delivery to its inbox and returns
+  // before writing one (the only receipt it writes is for a thread it hosts itself). No real path
+  // writes a receipt for a thread housed elsewhere, so these cases set up the records that do exist:
+  // the thread's inbox and the object these records name.
+  const previousSession = await createdThread(previous);
 
-      state.threads[githubThreadKey(previous)] = {
-        publicId: previousSession,
-        events: {},
-        at: Date.now(),
-      };
-    }, BACKGROUND_CONTEXT),
-  );
+  expect(await threadOf(previous)).toMatchObject({ publicId: previousSession, events: {} });
 
-  const live = (key: string) =>
-    runInDurableObject(owner(), (agent) => {
-      const ask = agent["githubHandoffDeps"].previousLive;
+  holdInboxAlarm();
 
-      if (ask === undefined) throw new Error("owner has no previous-review join");
+  // Its delivery, accepted into the thread's own inbox exactly as `owner` hands one over, and not
+  // taken yet: the window in which the review has not run and must not be overtaken.
+  expect(
+    await inboxOf(githubThreadKey(previous)).accept(githubThreadKey(previous), previous),
+  ).toEqual({ accepted: true, duplicate: false });
 
-      return Effect.runPromise(ask(key));
-    });
-
-  expect(await live(githubThreadKey(previous))).toBe(true);
-
-  // With a receipt and an object that has no such delivery, it ended: the next review proceeds.
-  await runInDurableObject(owner(), (agent) =>
-    agent["harness"].commit(async (tx) => {
-      const state = await tx.doc(GitHubThreads);
-
-      // SAFETY: a taken delivery's receipt is a task id, a number.
-      state.threads[githubThreadKey(previous)].events = {
-        [deliveryKey(previous)]: 1 as TaskId<null>,
-      };
-    }, BACKGROUND_CONTEXT),
-  );
-
-  expect(await live(githubThreadKey(previous))).toBe(false);
+  expect(await previousLive(githubThreadKey(previous))).toBe(true);
 });
+
+it("says it is still coming once taken, while its object still runs the task", async () => {
+  const older = review("e".repeat(40));
+  const newer = review("f".repeat(40));
+
+  // Two reviewed heads of one pull request, both through the real creation: the newer one's record
+  // names the older as the review it follows, so its own delivery waits on that one instead of
+  // running straight through.
+  await createdThread(older);
+
+  const newerSession = await createdThread(newer);
+
+  expect(await threadOf(newer)).toMatchObject({ previous: githubThreadKey(older) });
+
+  const held = holdInboxAlarm();
+
+  // The older review's delivery is accepted and still waiting in its own inbox, which is what keeps
+  // the newer review's task waiting — and therefore running.
+  expect(await inboxOf(githubThreadKey(older)).accept(githubThreadKey(older), older)).toMatchObject(
+    {
+      accepted: true,
+    },
+  );
+
+  const inbox = inboxOf(githubThreadKey(newer));
+
+  await inbox.accept(githubThreadKey(newer), newer);
+  await held.drain(inbox);
+
+  // Taken, and the object it was handed to still runs the task: the inbox alone would say "not
+  // pending", which is exactly the fall-through the join has to make.
+  expect(await inbox.pending(githubThreadKey(newer), deliveryKey(newer))).toEqual({
+    pending: false,
+  });
+  expect(await deliveryLive(newerSession, newer)).toEqual({ live: true });
+  expect(await previousLive(githubThreadKey(newer))).toBe(true);
+});
+
+it("says it ended only once the delivery was taken and its task ended", async () => {
+  const previous = review("e".repeat(40));
+
+  const previousSession = await createdThread(previous);
+
+  const held = holdInboxAlarm();
+  const inbox = inboxOf(githubThreadKey(previous));
+
+  await inbox.accept(githubThreadKey(previous), previous);
+  await held.drain(inbox);
+
+  // Taken: `taken:` is written in the same commit that drops the pending entry, and with no review
+  // automation stored the task's prompt is the skip, so it ends at once.
+  await expect
+    .poll(() => deliveryLive(previousSession, previous), { timeout: 40_000 })
+    .toEqual({ live: false });
+
+  expect(await inbox.pending(githubThreadKey(previous), deliveryKey(previous))).toEqual({
+    pending: false,
+  });
+
+  // Both records answering: the delivery was taken and nothing runs for it, so the review has ended
+  // and the next review of the pull request proceeds.
+  expect(await previousLive(githubThreadKey(previous))).toBe(false);
+
+  // The record still holds no receipt: the answer above came from the two records, not from one.
+  expect(await threadOf(previous)).toMatchObject({ events: {} });
+}, 90_000);
+
+it("never says it ended from a read it could not make", async () => {
+  const previous = review("e".repeat(40));
+
+  const previousSession = await createdThread(previous);
+
+  const held = holdInboxAlarm();
+  const inbox = inboxOf(githubThreadKey(previous));
+
+  await inbox.accept(githubThreadKey(previous), previous);
+  await held.drain(inbox);
+
+  await expect
+    .poll(() => deliveryLive(previousSession, previous), { timeout: 40_000 })
+    .toEqual({ live: false });
+
+  // An object this build cannot read — an older build without the method, or an unreachable one. The
+  // inbox has taken the delivery and the object cannot say whether anything runs: `undefined`, which
+  // the join's own `=== false` test reads as still coming.
+  const silent = vi
+    .spyOn(Agent.prototype, "githubDeliveryLive")
+    .mockRejectedValue(new Error("The RPC receiver does not implement the method"));
+
+  expect(await previousLive(githubThreadKey(previous))).toBeUndefined();
+
+  silent.mockRestore();
+
+  // And an inbox answering a shape this build cannot read: the object says the task has ended, and
+  // that alone must not end the successor's wait either.
+  // SAFETY: the RPC boundary carries whatever the object on the other side answered; this is that
+  // value's shape, and the test asserts the join refuses it.
+  const unreadable = vi
+    .spyOn(GitHubInbox.prototype, "pending")
+    .mockResolvedValue({ pending: "taken" } as never);
+
+  expect(await previousLive(githubThreadKey(previous))).toBeUndefined();
+
+  unreadable.mockRestore();
+
+  // Both records answering again: ended, and only then.
+  expect(await previousLive(githubThreadKey(previous))).toBe(false);
+}, 90_000);
 
 it("runs a posted review's hand-off in owner for the session its thread records", async () => {
   const delivery = review();
