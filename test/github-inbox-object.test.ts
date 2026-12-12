@@ -214,10 +214,9 @@ function conversationsOf(name: string) {
 
 /** Every key `owner` holds under a prefix: what a per-delivery write would leave behind. */
 function ownerKeysUnder(prefix: string) {
-  return runInDurableObject(
-    owner(),
-    async (_, state) => [...(await state.storage.list({ prefix })).keys()],
-  );
+  return runInDurableObject(owner(), async (_, state) => [
+    ...(await state.storage.list({ prefix })).keys(),
+  ]);
 }
 
 /** The switch this change is gated by, on and alone: every other switch stays off. */
@@ -628,20 +627,23 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
 
     await held.drain(inbox);
 
-    const state = await inboxValue<{ attempts: number; nextAt: number }>(inbox, "inbox:drain");
-    const alarm = await runInDurableObject(inbox, (_, storage) => storage.storage.getAlarm());
+    const drain = await inboxValue<{ attempts: number; nextAt: number }>(inbox, "inbox:drain");
+
+    if (drain === undefined) throw new Error("the drain recorded no backoff");
+
+    const alarm = await runInDurableObject(inbox, (_, state) => state.storage.getAlarm());
     const now = Date.now();
     const waiting = 5_000 * 2 ** runs.length;
 
     expect(await inboxKeysOf(inbox, "pending:")).toHaveLength(1);
     expect(await tasksOf(publicId)).toEqual([]);
     // Backoff, and an alarm to run it: 5 s doubling, jittered by up to a fifth either way.
-    expect(state.attempts).toBe(runs.length + 1);
-    expect(state.nextAt - now).toBeGreaterThan(0.8 * waiting - 1);
-    expect(state.nextAt - now).toBeLessThan(1.2 * waiting + 1);
-    expect(alarm).toBe(state.nextAt);
+    expect(drain.attempts).toBe(runs.length + 1);
+    expect(drain.nextAt - now).toBeGreaterThan(0.8 * waiting - 1);
+    expect(drain.nextAt - now).toBeLessThan(1.2 * waiting + 1);
+    expect(alarm).toBe(drain.nextAt);
 
-    runs.push(state.attempts);
+    runs.push(drain.attempts);
   };
 
   // An older object without the method at all: the measured runtime's own words.
@@ -654,8 +656,11 @@ it("keeps the delivery and backs off while the session cannot take it, then deli
   await stuck(() => delver.mockRejectedValueOnce(new Error("the session object is unreachable")));
   // An object that answers a refusal this build reads.
   await stuck(() => delver.mockResolvedValueOnce({ error: "The session is shutting down" }));
-  // An answer in a shape this build cannot read (`task` is not a string).
-  await stuck(() => delver.mockResolvedValueOnce({ task: 7 }));
+  // An answer in a shape this build cannot read (`task` is not a string): what an object of another
+  // build could answer, and the inbox must retry rather than trust.
+  // SAFETY: the RPC boundary carries whatever the object on the other side answered; this is that
+  // value's shape, and the test asserts the inbox refuses it.
+  await stuck(() => delver.mockResolvedValueOnce({ task: 7 } as never));
 
   // With the object answering, the retry delivers the same delivery, once, and clears the pending
   // entry; the backoff is no longer armed past it.
@@ -681,6 +686,7 @@ it("loses nothing and creates one session when a creation step dies, and deliver
 
   // (1) `owner` cannot answer where the thread lives: nothing is created and the delivery stays.
   const host = inboxOf(threadKey(7));
+
   const hostSpy = vi
     .spyOn(Agent.prototype, "githubThreadHost")
     .mockRejectedValueOnce(new TypeError("the owner is unreachable"));
@@ -707,6 +713,7 @@ it("loses nothing and creates one session when a creation step dies, and deliver
   // (2) `owner` cannot create the thread's session: the pending delivery stays, and the retry
   // creates exactly one session and delivers once.
   const create = inboxOf(threadKey(8));
+
   const createSpy = vi
     .spyOn(Agent.prototype, "githubCreateFor")
     .mockRejectedValueOnce(new Error("the owner cannot create right now"));
@@ -737,17 +744,15 @@ it("loses nothing and creates one session when a creation step dies, and deliver
   const originalCreate = Agent.prototype.githubCreateFor;
   const made: string[] = [];
 
-  const lostSpy = vi.spyOn(Agent.prototype, "githubCreateFor").mockImplementationOnce(async function (
-    this: Agent,
-    key: string,
-    event: GitHubDelivery,
-  ) {
-    const answer = await originalCreate.call(this, key, event);
+  const lostSpy = vi
+    .spyOn(Agent.prototype, "githubCreateFor")
+    .mockImplementationOnce(async function (this: Agent, key: string, event: GitHubDelivery) {
+      const answer = await originalCreate.call(this, key, event);
 
-    if ("publicId" in answer) made.push(answer.publicId);
+      if ("publicId" in answer) made.push(answer.publicId);
 
-    throw new TypeError("the answer was lost on the way back");
-  });
+      throw new TypeError("the answer was lost on the way back");
+    });
 
   expect(await lost.accept(threadKey(9), comment(31, 9))).toEqual({
     accepted: true,
