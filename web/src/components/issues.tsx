@@ -471,6 +471,10 @@ export function IssuesView({
 
     if (liveCodes && effective && !liveCodes.split(",").includes(effective)) return;
 
+    // A matching event can change an epic's derived counts and status; refetch the toolbar with
+    // the rows rather than serving a stale cache hit.
+    if (effective) epicCache.current.delete(effective);
+
     setReloadVersion((held) => held + 1);
   }, [liveSequence, liveKind, liveCodes, effective]);
 

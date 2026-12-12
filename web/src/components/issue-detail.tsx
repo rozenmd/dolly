@@ -179,7 +179,7 @@ export function IssueDetail({
 
     if (!target) return;
 
-    if (!liveCodesMatch(liveCodes.split(","), target.code, thread?.issue.code)) return;
+    if (liveCodes && !liveCodesMatch(liveCodes.split(","), target.code, thread?.issue.code)) return;
 
     setReloadVersion((held) => held + 1);
   }, [liveSequence, liveKind, liveCodes, issueKey, thread?.issue.code]);
@@ -408,7 +408,9 @@ export function IssueDetail({
         <div className="issue-detail-header">
           <div className="issue-detail-heading">
             <span className="issue-key">{thread?.issue.key ?? issueKey}</span>
-            <h2>{thread?.issue.title ?? "Loading issue"}</h2>
+            <h2>
+              {thread?.issue.title ?? (error ? "Could not load this issue" : "Loading issue")}
+            </h2>
           </div>
           <div className="issue-detail-actions">
             {thread && (
