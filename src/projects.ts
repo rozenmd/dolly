@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { exceptionDetails } from "./diagnostics";
 import type { Env } from "./env";
 
 /**
@@ -10,12 +11,17 @@ import type { Env } from "./env";
  * object in the system, so nothing about projects, issues or epics lives there. The tracker is one
  * directory object named `projects` plus one object per project named `project-<CODE>`:
  *
- * - `projects` is the directory: which projects exist, who joined one, and the requests that
- *   already have an answer.
+ * - `projects` is the directory: which projects exist, who joined one, the requests that already
+ *   have an answer, and a cache of each project's issue counts for the list's badge. That cache is
+ *   the only derived thing stored, and it is never the authority: the project object keeps the
+ *   issues, reports its counts after every issue write, and a list repairs a row it has not heard
+ *   from by asking the project itself.
  * - `project-<CODE>` holds that project's issues, epics, comments, linked pull requests, its
- *   number sequence and its own request log. A code is 3 to 6 letters A-Z and is also the object's
- *   name when the project is created, so the name is the identity: a code passed to a call never
- *   decides which project answers.
+ *   number sequence and its own request log. An epic's status is derived from its issues at every
+ *   read and stored nowhere; linking a pull request stores only the `owner/repository` and number a
+ *   caller names, with no GitHub call. A code is 3 to 6 letters A-Z and is also the object's name
+ *   when the project is created, so the name is the identity: a code passed to a call never decides
+ *   which project answers.
  *
  * Each object's name decides its role once, in the constructor. Any other name, and any method the
  * object's role does not serve, is refused before storage is touched.
@@ -29,24 +35,35 @@ import type { Env } from "./env";
  * it, and always accepts that name's code too. The directory is the only authority on which code
  * names which object, and the sync call only changes what the object displays.
  *
- * The tracker's read routes (`GET /api/projects…`, src/projects-routes.ts) are its only callers,
- * and they answer only while this directory's own switch says the tracker is on (`settings`, off by
- * default). There is no agent tool and no web view yet, and nothing in `owner` reads or writes the
- * tracker: the switch lives in this object's `meta` table beside the schema version, so a tracker
- * request never costs `owner` a call. The switch needs no table and no schema version of its own,
- * and an object written before it existed answers off.
+ * The tracker's callers are the read/write routes (`GET/POST/PATCH /api/projects…`,
+ * src/projects-routes.ts) and the sessions' `issues` tool (src/agent.ts). They answer only while
+ * this directory's own switch says the tracker is on (`settings`, ON by default, only an explicit
+ * false is off). The switch lives in this object's `meta` table beside the schema version, so an
+ * HTTP tracker request never costs `owner` a call. A session object's `issues` tool does ask
+ * `owner` for its own identity/family once per instance and for redaction secrets once per call;
+ * that is the session's identity, never tracker data. The switch needs no table and no schema
+ * version of its own, and an object written before it existed answers ON.
+ *
+ * Live updates are this directory's own, too (`fetch` and `announceProjects` below): web clients
+ * hold a hibernatable WebSocket to the directory, and every successful tracker write tells it which
+ * project codes moved so it can push one small event to them. Nothing about a socket is stored, no
+ * read ever announces anything, and `owner` is not on that path either. A client whose tracker is
+ * off gets no socket at all (the route answers the unmatched-path 404), and turning the switch off
+ * closes the sockets that were open.
  *
  * Adding a Durable Object class cannot be rolled back on Cloudflare: an object's storage outlives
  * the Worker version that created it. So the class name (`Projects`), the binding (`PROJECTS`) and
  * the meaning of every table and column below are fixed for good; a later `schema_version` may only
- * ADD tables and columns, never rename or repurpose one. Version 2 adds the directory's
- * `project.object_name` and `project.code_revision` columns and its `code_alias` table and nothing
- * else: `init` applies them to an object created at version 1 in the same transaction that creates
- * any missing table, so an object written by the Worker version before this one is upgraded in
- * place the first time this code touches it. Every answer is plain JSON-safe data and later fields are added as optional
- * ones, so objects and Workers running different versions during a deploy still understand each
- * other: a version 1 Worker reading a version 2 object records that version (its `describe` answer
- * says 2) and keeps using the tables and columns it knows.
+ * ADD tables and columns, never rename or repurpose one. Version 2 added the directory's
+ * `project.object_name` and `project.code_revision` columns and its `code_alias` table; version 3
+ * adds the directory's four nullable status-count columns (`counts_needs_you`,
+ * `counts_in_review`, `counts_done`, `counts_at`); version 4 adds the issue's nullable
+ * `issue.session_id` link. `init` applies them to an object created by an earlier version in the
+ * same transaction that creates any missing table, so such an object is upgraded in place the first
+ * time this code touches it. Every answer is plain JSON-safe data and later fields are added as
+ * optional ones, so objects and Workers running different versions during a deploy still understand
+ * each other: an older Worker reading a newer object records the newer version (its `describe`
+ * answer says 4) and keeps using the tables and columns it knows.
  */
 
 /**
@@ -78,10 +95,12 @@ const GENERAL_TITLE = "General";
 
 /**
  * The schema this code creates. Version 2 added the directory's `project.object_name` and
- * `project.code_revision` columns and its `code_alias` table; version 1 objects are upgraded in
- * place (see `init`), and nothing a version 1 Worker wrote is renamed, repurposed or dropped.
+ * `project.code_revision` columns and its `code_alias` table; version 3 adds the directory's
+ * nullable status counts and the instant they were read; version 4 adds the issue's nullable
+ * `session_id` link. Older objects are upgraded in place (see `init`), and nothing an earlier
+ * Worker wrote is renamed, repurposed or dropped.
  */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 4;
 
 const VERSION_KEY = "schema_version";
 
@@ -91,6 +110,17 @@ const VERSION_KEY = "schema_version";
  * schema version of its own, and an object created before it existed simply has no row.
  */
 const ENABLED_KEY = "enabled";
+
+/**
+ * The fixed request id internal bootstrap calls pass. The id is validated like any other write, but
+ * the bootstrap itself is recorded in `meta` under {@link GENERAL_BOOTSTRAP_KEY}, never in the
+ * clients' request log: a client request can never be mistaken for the bootstrap marker, and the
+ * marker cannot collide with or delete a client's answer.
+ */
+export const GENERAL_BOOTSTRAP_REQUEST = "00000000-0000-4000-8000-000000000001";
+
+/** The `meta` key marking that the default-on bootstrap filed GEN. */
+const GENERAL_BOOTSTRAP_KEY = "general_bootstrap";
 
 /** A project object's `meta` key holding the code it currently answers under. */
 const CODE_KEY = "code";
@@ -111,6 +141,11 @@ const RENAME_PROJECT = "rename-project";
 const CREATE_ISSUE = "create-issue";
 const UPDATE_ISSUE = "update-issue";
 const ADD_COMMENT = "add-comment";
+const CREATE_EPIC = "create-epic";
+const UPDATE_EPIC = "update-epic";
+const LINK_PULL = "link-pull";
+const UNLINK_PULL = "unlink-pull";
+const LINK_SESSION = "link-session";
 const SET_CODE = "set-code";
 
 const TITLE_MAX = 200;
@@ -120,6 +155,32 @@ const PROJECT_DESCRIPTION_MAX = 4_000;
 const BODY_MAX = 20_000;
 
 const SESSION_MAX = 128;
+
+/**
+ * The tracker's live-update feed. A web client opens one hibernatable WebSocket to the DIRECTORY
+ * object and the directory pushes one event per successful tracker write; nothing is stored for it
+ * (hibernation keeps the accepted sockets itself), so a tracker read never touches it and an idle
+ * client does not keep the object awake.
+ */
+const FEED_PATH = "/events";
+
+/** The hibernation tag of feed sockets, apart from any other socket the object may accept. */
+const FEED_TAG = "projects-feed";
+
+/** The most live feed sockets one directory keeps; past it a new upgrade is refused (429). */
+const FEED_MAX = 64;
+
+/** The most project codes one event names; a change naming more says "refetch" instead. */
+const EVENT_CODES_MAX = 8;
+
+/** The most pull requests one issue may link; the next distinct link is refused. */
+const PULL_LINKS_MAX = 20;
+
+/** A status count is bounded so a decoded cached answer cannot hold nonsense. */
+const COUNT_MAX = 1_000_000_000;
+
+/** The most ancestors a tracker access call may name besides the acting session. */
+const ISSUES_ANCESTORS_MAX = 8;
 
 /** A page of issues or of a thread's comments: this many unless the caller asks for fewer. */
 const DEFAULT_LIMIT = 20;
@@ -134,7 +195,19 @@ const CREATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title: 1 to 200 characters, description?: string, ownerSession?: string, requestId: UUID }, with well-formed text";
 
 const ENSURE_GENERAL_RULE =
-  "Expected { ownerSession?: string, requestId: UUID }, with well-formed text";
+  "Expected { ownerSession?: string, requestId: UUID, bootstrap?: boolean }, with well-formed text";
+
+/** An archived GEN is never silently unarchived: the tracker says what to do instead. */
+const GENERAL_ARCHIVED =
+  "The general project is archived; unarchive it in Settings before turning the issue tracker on.";
+
+/** The general project is the tracker's home and can never be archived. */
+export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived.";
+
+/** Whether a project row is the general project, including one renamed to another code. */
+function isGeneralProject(row: ProjectRow) {
+  return row.code === GENERAL_CODE || row.object_name === projectObjectName(GENERAL_CODE);
+}
 
 const UPDATE_PROJECT_RULE =
   "Expected { code: 3 to 6 letters A-Z, title?: 1 to 200 characters, description?: string or null (null clears it), requestId: UUID }, with well-formed text";
@@ -156,15 +229,44 @@ const LIST_ISSUES_RULE =
   "Expected { status?: `needs you` | `in review` | `done`, after?: { updatedAt, number } (the previous page's nextAfter), limit?: positive integer (capped at 100) }";
 
 const UPDATE_ISSUE_RULE =
-  "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
+  "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, epicNumber?: positive integer or null (null clears it), by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
+
+const CREATE_EPIC_RULE =
+  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
+
+const UPDATE_EPIC_RULE =
+  "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
+
+const GET_EPIC_RULE =
+  "Expected { number: positive integer, after?: positive integer (a comment id), limit?: positive integer (capped at 100) }";
+
+const LIST_EPICS_RULE =
+  "Expected { after?: positive integer (the previous page's nextAfter), limit?: positive integer (capped at 100) }";
+
+const LINK_PULL_RULE =
+  "Expected { number: positive integer, repository: `owner/repo`, pullNumber: positive integer (at most 2147483647), requestId: UUID }";
+
+const UNLINK_PULL_RULE = LINK_PULL_RULE;
+
+const LINK_SESSION_RULE =
+  "Expected { number: positive integer, session: 1 to 128 characters, requestId: UUID }, with well-formed text";
+
+const RECORD_COUNTS_RULE =
+  "Expected { code: 3 to 6 letters A-Z, counts: { needsYou, inReview, done } non-negative integers, at: positive number }";
+
+const ISSUES_ACCESS_RULE =
+  "Expected { actor: 1 to 200 characters, ancestors: at most 8 session ids, write: boolean }, with well-formed text";
 
 const ADD_COMMENT_RULE =
-  "Expected { itemKind: `issue`, itemNumber: positive integer, body: 1 to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
+  "Expected { itemKind: `issue` | `epic`, itemNumber: positive integer, body: 1 to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
 
 const SET_CODE_RULE =
   "Expected { code: 3 to 6 letters A-Z, revision: positive integer (the codeRevision a rename answered), requestId: UUID }";
 
 const SET_SETTINGS_RULE = "Expected { enabled: boolean }";
+
+/** The one argument `announceProjects` reads: the project codes a write moved, if it names any. */
+const AnnounceProjects = Schema.Struct({ codes: Schema.optional(Schema.Array(Schema.String)) });
 
 const Instant = Schema.Finite.check(Schema.isGreaterThan(0));
 
@@ -254,6 +356,8 @@ const CreateProject = Schema.Struct({
 const EnsureGeneralProject = Schema.Struct({
   ownerSession: Schema.optional(SessionName),
   requestId: RequestId,
+  /** Internal bootstrap: bypass the switch while it is turned on, and record in `meta`. */
+  bootstrap: Schema.optional(Schema.Boolean),
 });
 
 const UpdateProject = Schema.Struct({
@@ -313,11 +417,110 @@ const UpdateIssue = Schema.Struct({
   title: Schema.optional(Title),
   description: Schema.optional(Schema.NullOr(Body)),
   status: Schema.optional(IssueStatus),
+  epicNumber: Schema.optional(Schema.NullOr(IssueNumber)),
   by: SessionName,
   byTitle: Schema.optional(Title),
   comment: Schema.optional(CommentBody),
   requestId: RequestId,
 });
+
+const CreateEpic = Schema.Struct({
+  title: Title,
+  description: Schema.optional(Schema.NullOr(Body)),
+  author: SessionName,
+  authorTitle: Schema.optional(Title),
+  requestId: RequestId,
+});
+
+const UpdateEpic = Schema.Struct({
+  number: IssueNumber,
+  title: Schema.optional(Title),
+  description: Schema.optional(Schema.NullOr(Body)),
+  by: SessionName,
+  byTitle: Schema.optional(Title),
+  comment: Schema.optional(CommentBody),
+  requestId: RequestId,
+});
+
+const GetEpic = Schema.Struct({
+  number: IssueNumber,
+  after: Schema.optional(CommentId),
+  limit: Schema.optional(PageLimit),
+});
+
+const ListEpics = Schema.Struct({
+  after: Schema.optional(IssueNumber),
+  limit: Schema.optional(PageLimit),
+});
+
+/** GitHub's pull request numbers are 32-bit; anything past that is not one. */
+const PullNumber = Schema.Int.check(
+  Schema.isGreaterThan(0),
+  Schema.isLessThanOrEqualTo(2_147_483_647),
+);
+
+/** An `owner/repository` spelling: GitHub allows letters, digits, `_`, `.` and `-` in both. */
+const PullRepository = Schema.String.check(
+  Schema.isMinLength(3),
+  Schema.isMaxLength(201),
+  Schema.isPattern(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+  Schema.makeFilter(
+    (value: string) => {
+      const [owner, name] = value.split("/");
+
+      return (owner?.length ?? 0) <= 100 && (name?.length ?? 0) <= 100;
+    },
+    { message: "Expected an owner and a repository of at most 100 characters each" },
+  ),
+  WellFormed,
+);
+
+const LinkPull = Schema.Struct({
+  number: IssueNumber,
+  repository: PullRepository,
+  pullNumber: PullNumber,
+  requestId: RequestId,
+});
+
+const UnlinkPull = Schema.Struct({
+  number: IssueNumber,
+  repository: PullRepository,
+  pullNumber: PullNumber,
+  requestId: RequestId,
+});
+
+const LinkSession = Schema.Struct({
+  number: IssueNumber,
+  session: SessionName,
+  requestId: RequestId,
+});
+
+/** One status count as a project object may report it: non-negative and bounded. */
+const StatusCount = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(0),
+  Schema.isLessThanOrEqualTo(COUNT_MAX),
+);
+
+const RecordProjectCounts = Schema.Struct({
+  code: Code,
+  counts: Schema.Struct({ needsYou: StatusCount, inReview: StatusCount, done: StatusCount }),
+  at: Instant,
+});
+
+/** A session id the access call names: bounded text, never authenticated (see `issuesAccess`). */
+const Actor = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(SESSION_MAX),
+  WellFormed,
+);
+
+const Ancestors = Schema.Array(Actor).check(
+  Schema.makeFilter((value: readonly string[]) => value.length <= ISSUES_ANCESTORS_MAX, {
+    message: `Expected at most ${ISSUES_ANCESTORS_MAX} ancestor session ids`,
+  }),
+);
+
+const IssuesAccess = Schema.Struct({ actor: Actor, ancestors: Ancestors, write: Schema.Boolean });
 
 const AddComment = Schema.Struct({
   itemKind: Schema.Literals(["issue", "epic"]),
@@ -334,7 +537,7 @@ interface SentBody {
 }
 
 /** A value an RPC body can carry for one field: what a caller can send whatever the schema says. */
-type FieldValue = string | number | boolean | null | undefined | SentBody;
+type FieldValue = string | number | boolean | null | undefined | SentBody | readonly FieldValue[];
 
 /**
  * Which of a call's fields fail their own schema: names only, never a value. A caller can send
@@ -369,6 +572,10 @@ const StoredProject = Schema.Struct({
   archivedAt: Schema.NullOr(Schema.Finite),
   /** Absent from an answer recorded by version 1, which had no renames: it then meant `project-<code>`. */
   objectName: Schema.optional(Schema.String),
+  /** Absent from an answer recorded before the directory cached counts: then unknown, not zero. */
+  counts: Schema.optional(
+    Schema.Struct({ needsYou: Schema.Finite, inReview: Schema.Finite, done: Schema.Finite }),
+  ),
 });
 
 const StoredProjectAnswer = Schema.Struct({ project: StoredProject });
@@ -381,7 +588,10 @@ const StoredIssue = Schema.Struct({
   number: Schema.Finite,
   code: Schema.String,
   key: Schema.String,
-  epicNumber: Schema.NullOr(Schema.Finite),
+  /** Absent from an answer written before epics existed, which then had no epic. */
+  epicNumber: Schema.optional(Schema.NullOr(Schema.Finite)),
+  /** Absent from an answer written before a spawn could name an issue. */
+  sessionId: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   status: IssueStatus,
@@ -394,6 +604,17 @@ const StoredIssue = Schema.Struct({
 });
 
 const StoredIssueAnswer = Schema.Struct({ issue: StoredIssue });
+
+/** An issue answer recorded by any version, read as the current record (a missing epic is null). */
+function storedIssueAnswer(stored: typeof StoredIssueAnswer.Type): IssueAnswer {
+  return {
+    issue: {
+      ...stored.issue,
+      epicNumber: stored.issue.epicNumber ?? null,
+      sessionId: stored.issue.sessionId ?? null,
+    },
+  };
+}
 
 const StoredComment = Schema.Struct({
   id: Schema.Finite,
@@ -410,7 +631,56 @@ const StoredUpdateAnswer = Schema.Struct({
   comment: Schema.NullOr(StoredComment),
 });
 
+function storedUpdateAnswer(stored: typeof StoredUpdateAnswer.Type): IssueUpdateAnswer {
+  return {
+    issue: {
+      ...stored.issue,
+      epicNumber: stored.issue.epicNumber ?? null,
+      sessionId: stored.issue.sessionId ?? null,
+    },
+    comment: stored.comment,
+  };
+}
+
 const StoredCommentAnswer = Schema.Struct({ comment: StoredComment });
+
+/** An epic as it is answered and stored; its status and counts are derived when it is read. */
+const StoredEpic = Schema.Struct({
+  number: Schema.Finite,
+  code: Schema.String,
+  key: Schema.String,
+  title: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorTitle: Schema.NullOr(Schema.String),
+  createdAt: Schema.Finite,
+  updatedAt: Schema.Finite,
+  status: IssueStatus,
+  counts: Schema.Struct({ issues: Schema.Finite, done: Schema.Finite }),
+});
+
+const StoredEpicAnswer = Schema.Struct({ epic: StoredEpic });
+
+const StoredEpicUpdateAnswer = Schema.Struct({
+  epic: StoredEpic,
+  comment: Schema.NullOr(StoredComment),
+});
+
+/** One pull request linked to an issue, as the last read of it left it. */
+const StoredPull = Schema.Struct({
+  repository: Schema.String,
+  number: Schema.Finite,
+  url: Schema.NullOr(Schema.String),
+  state: Schema.NullOr(Schema.String),
+  title: Schema.NullOr(Schema.String),
+  checkedAt: Schema.NullOr(Schema.Finite),
+});
+
+/** The links an issue has after a link or unlink call, and whether an unlink removed one. */
+const StoredPullsAnswer = Schema.Struct({
+  pulls: Schema.Array(StoredPull),
+  removed: Schema.optional(Schema.Boolean),
+});
 
 const StoredCodeAnswer = Schema.Struct({ code: Schema.String, revision: Schema.Finite });
 
@@ -431,14 +701,22 @@ export type ProjectRecord = {
    * the original code's object after that. A caller resolves a code here rather than deriving it.
    */
   readonly objectName: string;
+  /**
+   * The project's issue counts, as its own object last told the directory. Absent when no one has
+   * told it yet (a project from before this cache existed, or one no issue write reached since):
+   * a caller then shows no badge until a list repairs it, rather than inventing zeroes.
+   */
+  readonly counts?: ProjectStatusCounts;
 };
 
-export type ProjectCounts = {
-  needsYou: number;
-  inReview: number;
-  done: number;
-  epics: number;
+/** The three issue statuses' counts: what a project list row shows as its badge. */
+export type ProjectStatusCounts = {
+  readonly needsYou: number;
+  readonly inReview: number;
+  readonly done: number;
 };
+
+export type ProjectCounts = ProjectStatusCounts & { readonly epics: number };
 
 /** The tracker's switch: `true` only when the directory was told to turn its routes on. */
 export type SettingsAnswer = { readonly enabled: boolean };
@@ -458,25 +736,37 @@ export type ResolveAnswer = {
   readonly objectName: string;
   /** How many times this project's code has changed: what a `setCode` sync must name. */
   readonly codeRevision: number;
+  /** The project's archive moment, or null when it is live. */
+  readonly archivedAt: number | null;
 };
 
 export type CodeAnswer = { readonly code: string; readonly revision: number };
 
 export type RenameAnswer = ProjectAnswer & { readonly codeRevision: number };
 
-export type IssueRecord = typeof StoredIssue.Type;
+export type IssueRecord = {
+  readonly number: number;
+  readonly code: string;
+  readonly key: string;
+  readonly epicNumber: number | null;
+  /** The public id of the last session spawned from this issue, or null. */
+  readonly sessionId: string | null;
+  readonly title: string;
+  readonly description: string | null;
+  readonly status: IssueStatus;
+  readonly statusBy: string | null;
+  readonly author: string;
+  readonly authorTitle: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly doneAt: number | null;
+};
 
 export type CommentRecord = typeof StoredComment.Type;
 
-/** A pull request linked to an issue, as the last read of it left it. Linking is a later step. */
-export type LinkedPullRecord = {
-  readonly repository: string;
-  readonly number: number;
-  readonly url: string | null;
-  readonly state: string | null;
-  readonly title: string | null;
-  readonly checkedAt: number | null;
-};
+export type LinkedPullRecord = typeof StoredPull.Type;
+
+export type EpicRecord = typeof StoredEpic.Type;
 
 export type IssueAnswer = { readonly issue: IssueRecord };
 
@@ -502,8 +792,51 @@ export type IssueUpdateAnswer = {
 
 export type CommentAnswer = { readonly comment: CommentRecord };
 
+export type EpicAnswer = { readonly epic: EpicRecord };
+
+export type EpicUpdateAnswer = {
+  readonly epic: EpicRecord;
+  readonly comment: CommentRecord | null;
+};
+
+export type EpicThreadAnswer = {
+  readonly epic: EpicRecord;
+  readonly comments: CommentRecord[];
+  /** The comment id to pass as `after` for the next page, or null when this is the last one. */
+  readonly nextAfter: number | null;
+};
+
+export type EpicListAnswer = {
+  readonly epics: EpicRecord[];
+  /** The epic number to pass as `after` for the next page, or null when this is the last one. */
+  readonly nextAfter: number | null;
+};
+
+export type LinkedPullsAnswer = {
+  readonly pulls: readonly LinkedPullRecord[];
+  /** Whether an unlink removed a link; a link call never carries it. */
+  readonly removed?: boolean;
+};
+
+/**
+ * The project a session's `issues` tool may act in, or that the tracker is off. `code` is the
+ * project's current code and `objectName` the object holding it, so the caller never derives one
+ * from the other.
+ */
+export type IssuesAccessAnswer =
+  | { readonly enabled: false }
+  | { readonly enabled: true; readonly code: string; readonly objectName: string };
+
 /** Every shape a write records as the answer its request id got. */
-type StoredResponse = ProjectAnswer | IssueAnswer | IssueUpdateAnswer | CommentAnswer | CodeAnswer;
+type StoredResponse =
+  | ProjectAnswer
+  | IssueAnswer
+  | IssueUpdateAnswer
+  | CommentAnswer
+  | CodeAnswer
+  | EpicAnswer
+  | EpicUpdateAnswer
+  | LinkedPullsAnswer;
 
 type Role = { readonly kind: "directory" } | { readonly kind: "project"; readonly code: string };
 
@@ -560,12 +893,27 @@ type ProjectRow = {
   archived_at: number | null;
   object_name: string | null;
   code_revision: number;
+  counts_needs_you: number | null;
+  counts_in_review: number | null;
+  counts_done: number | null;
+  counts_at: number | null;
 };
 
 const PROJECT_COLUMNS =
-  "code, title, description, owner_session, created_at, archived_at, object_name, code_revision";
+  "code, title, description, owner_session, created_at, archived_at, object_name, code_revision, counts_needs_you, counts_in_review, counts_done, counts_at";
+
+/** The counts a stored row holds, or undefined when it holds none yet (an older row). */
+function storedCounts(row: ProjectRow): ProjectStatusCounts | undefined {
+  const { counts_needs_you: needsYou, counts_in_review: inReview, counts_done: done } = row;
+
+  if (needsYou === null || inReview === null || done === null) return undefined;
+
+  return { needsYou, inReview, done };
+}
 
 function projectRecord(row: ProjectRow): ProjectRecord {
+  const counts = storedCounts(row);
+
   return {
     code: row.code,
     title: row.title,
@@ -574,6 +922,7 @@ function projectRecord(row: ProjectRow): ProjectRecord {
     createdAt: row.created_at,
     archivedAt: row.archived_at,
     objectName: objectNameOf(row.code, row.object_name),
+    ...(counts !== undefined && { counts }),
   };
 }
 
@@ -595,6 +944,13 @@ function storedProjectAnswer(stored: typeof StoredProjectAnswer.Type): ProjectAn
       createdAt: project.createdAt,
       archivedAt: project.archivedAt,
       objectName: objectNameOf(project.code, project.objectName ?? null),
+      ...(project.counts !== undefined && {
+        counts: {
+          needsYou: project.counts.needsYou,
+          inReview: project.counts.inReview,
+          done: project.counts.done,
+        },
+      }),
     },
   };
 }
@@ -613,7 +969,8 @@ function findProject(sql: SqlStorage, code: string): ProjectRow | undefined {
   return sql
     .exec<ProjectRow>(
       `SELECT p.code, p.title, p.description, p.owner_session, p.created_at, p.archived_at,
-              p.object_name, p.code_revision
+              p.object_name, p.code_revision, p.counts_needs_you, p.counts_in_review,
+              p.counts_done, p.counts_at
        FROM code_alias a
        JOIN project p ON COALESCE(p.object_name, ? || p.code) = a.project_object
        WHERE a.code = ?`,
@@ -649,6 +1006,7 @@ function epicNotFound(code: string, number: number) {
 type IssueRow = {
   number: number;
   epic_number: number | null;
+  session_id: string | null;
   title: string;
   description: string | null;
   status: IssueStatus;
@@ -680,7 +1038,7 @@ type PullRow = {
 };
 
 const ISSUE_COLUMNS =
-  "number, epic_number, title, description, status, status_by, author, author_title, created_at, updated_at, done_at";
+  "number, epic_number, session_id, title, description, status, status_by, author, author_title, created_at, updated_at, done_at";
 
 const COMMENT_COLUMNS = "id, item_kind, item_number, body, author, author_title, created_at";
 
@@ -690,6 +1048,7 @@ function issueRecord(row: IssueRow, code: string): IssueRecord {
     code,
     key: `${code}-${row.number}`,
     epicNumber: row.epic_number,
+    sessionId: row.session_id,
     title: row.title,
     description: row.description,
     status: row.status,
@@ -725,9 +1084,82 @@ function pullRecord(row: PullRow): LinkedPullRecord {
   };
 }
 
+/** One epic row as SQLite returns it. */
+type EpicRow = {
+  number: number;
+  title: string;
+  description: string | null;
+  author: string;
+  author_title: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+/** One epic row with the issue totals its derived status and counts need. */
+type EpicAggregateRow = EpicRow & {
+  issues: number;
+  done: number;
+  needs_you: number;
+  in_review: number;
+};
+
+const EPIC_COLUMNS = "number, title, description, author, author_title, created_at, updated_at";
+
+/**
+ * An epic's folded status, derived from its issues at every read and never stored: a person is
+ * being asked for something when any issue says so, otherwise work in review, otherwise done once
+ * at least one issue exists and all of them are done. An epic with no issues has nothing done, so
+ * it needs attention like a new one.
+ */
+function epicStatus(row: EpicAggregateRow): IssueStatus {
+  if (row.needs_you > 0) return "needs you";
+
+  if (row.in_review > 0) return "in review";
+
+  if (row.issues > 0 && row.done === row.issues) return "done";
+
+  return "needs you";
+}
+
+function epicRecord(row: EpicAggregateRow, code: string): EpicRecord {
+  return {
+    number: row.number,
+    code,
+    key: `${code}-${row.number}`,
+    title: row.title,
+    description: row.description,
+    author: row.author,
+    authorTitle: row.author_title,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    status: epicStatus(row),
+    counts: { issues: row.issues, done: row.done },
+  };
+}
+
+/** The subqueries an epic's answer folds from its issues, correlated on the epic's own number. */
+const EPIC_AGGREGATES = `e.number, e.title, e.description, e.author, e.author_title,
+  e.created_at, e.updated_at,
+  (SELECT COUNT(*) FROM issue i WHERE i.epic_number = e.number) AS issues,
+  (SELECT COUNT(*) FROM issue i WHERE i.epic_number = e.number AND i.status = 'done') AS done,
+  (SELECT COUNT(*) FROM issue i WHERE i.epic_number = e.number AND i.status = 'needs you') AS needs_you,
+  (SELECT COUNT(*) FROM issue i WHERE i.epic_number = e.number AND i.status = 'in review') AS in_review`;
+
+function epicRow(sql: SqlStorage, number: number): EpicRow | undefined {
+  return sql
+    .exec<EpicRow>(`SELECT ${EPIC_COLUMNS} FROM epic WHERE number = ?`, number)
+    .toArray()[0];
+}
+
+function epicAggregateRow(sql: SqlStorage, number: number): EpicAggregateRow | undefined {
+  return sql
+    .exec<EpicAggregateRow>(`SELECT ${EPIC_AGGREGATES} FROM epic e WHERE e.number = ?`, number)
+    .toArray()[0];
+}
+
 /** The counts a project's header shows: one per status, plus how many epics it has. */
-function statusCounts(sql: SqlStorage): ProjectCounts {
-  const counts: ProjectCounts = { needsYou: 0, inReview: 0, done: 0, epics: 0 };
+function projectStatusCounts(sql: SqlStorage): ProjectStatusCounts {
+  const counts = { needsYou: 0, inReview: 0, done: 0 };
 
   for (const row of sql
     .exec<{ status: string; count: number }>(
@@ -739,22 +1171,28 @@ function statusCounts(sql: SqlStorage): ProjectCounts {
     else if (row.status === "done") counts.done = row.count;
   }
 
-  counts.epics =
-    sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM epic").toArray()[0]?.count ?? 0;
-
   return counts;
 }
 
+function statusCounts(sql: SqlStorage): ProjectCounts {
+  const epics =
+    sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM epic").toArray()[0]?.count ?? 0;
+
+  return { ...projectStatusCounts(sql), epics };
+}
+
 /**
- * The tracker's switch as the directory's `meta` table holds it: `"true"` is on, and a missing row
- * or any other value is off. Nothing else about the switch is stored, and nothing is written here.
+ * The tracker's switch as the directory's `meta` table holds it: a deployment that has never chosen
+ * is ON (this is the change that turns the tracker on for everyone), an explicit `"false"` is OFF,
+ * and an explicit `"true"` is ON. A read never rewrites the row, so a choice survives a restart and
+ * an upgrade; only `setSettings` writes it, and it stores both choices.
  */
 function enabledSetting(sql: SqlStorage): boolean {
   const stored = sql
     .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", ENABLED_KEY)
     .toArray()[0]?.value;
 
-  return stored === "true";
+  return stored === undefined ? true : stored === "true";
 }
 
 /** The newest rename revision a project object has applied; 0 until the first sync. */
@@ -775,6 +1213,46 @@ function currentCode(sql: SqlStorage, nameCode: string): string {
   const upper = stored?.toUpperCase();
 
   return upper !== undefined && CODE.test(upper) ? upper : nameCode;
+}
+
+/** One live-update event: the shape the web app reads on `/api/projects/events`. */
+export type ProjectsEvent = {
+  readonly type: "projects";
+  /**
+   * Orders the events one connection saw. It is this object instance's counter lifted to the clock
+   * (`Math.max(last + 1, Date.now())`), so it keeps moving up across an eviction and a client may
+   * compare two events it received, but it is not stored and two different objects' events are not
+   * comparable.
+   */
+  readonly version: number;
+  /** The projects whose data moved; absent means "the tracker changed, refetch what you show". */
+  readonly codes?: readonly string[];
+};
+
+/**
+ * The codes one event names, or undefined to mean "the tracker changed, refetch what you show".
+ *
+ * The event is sent to browsers, so nothing a caller passes is trusted: a list naming a value that
+ * is not a distinct upper-case project code, or naming more than `EVENT_CODES_MAX` projects, names
+ * no project at all rather than a partial (misleading) set. The RPC boundary decodes the list as
+ * strings first (`AnnounceProjects`), so this only has to decide what may be published.
+ */
+export function projectEventCodes(
+  value: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+
+  const codes: string[] = [];
+
+  for (const entry of value) {
+    const code = entry.toUpperCase();
+
+    if (!CODE.test(code)) return undefined;
+
+    if (!codes.includes(code)) codes.push(code);
+  }
+
+  return codes.length > 0 && codes.length <= EVENT_CODES_MAX ? codes : undefined;
 }
 
 /** The next number in the sequence issues and epics share, claimed inside the caller's transaction. */
@@ -852,6 +1330,12 @@ export class Projects extends DurableObject<Env> {
   /** The schema version the database holds; version 1 objects are upgraded on first use. */
   private version = SCHEMA_VERSION;
 
+  /**
+   * The last live-update version this instance sent. Memory only: the version is lifted to the
+   * clock when it is used, so an eviction cannot move it backwards and nothing needs storing.
+   */
+  private feedVersion = 0;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.role = roleOf(ctx.id.name);
@@ -866,6 +1350,12 @@ export class Projects extends DurableObject<Env> {
    * rename records it: null means `project-<code>`, which is how every project is born.
    * `project.code_revision` counts that project's renames, so a delayed `setCode` can be recognised
    * as older than the one already applied.
+   *
+   * `project.counts_*` are the project's issue counts as its own object last reported them, and
+   * `project.counts_at` the write instant they describe: a later report replaces an earlier one,
+   * and a row written before they existed has NULLs, which answer as "unknown" rather than zero.
+   * They are a cache of the project object's own numbers, never an authority: the object keeps the
+   * issues, and every issue write tells the directory its new counts.
    */
   private createDirectoryTables(sql: SqlStorage) {
     sql.exec(`CREATE TABLE IF NOT EXISTS project (
@@ -876,7 +1366,11 @@ export class Projects extends DurableObject<Env> {
       created_at INTEGER NOT NULL,
       archived_at INTEGER,
       object_name TEXT,
-      code_revision INTEGER NOT NULL DEFAULT 0
+      code_revision INTEGER NOT NULL DEFAULT 0,
+      counts_needs_you INTEGER,
+      counts_in_review INTEGER,
+      counts_done INTEGER,
+      counts_at INTEGER
     )`);
 
     sql.exec(`CREATE TABLE IF NOT EXISTS member (
@@ -925,6 +1419,7 @@ export class Projects extends DurableObject<Env> {
     sql.exec(`CREATE TABLE IF NOT EXISTS issue (
       number INTEGER PRIMARY KEY,
       epic_number INTEGER,
+      session_id TEXT,
       title TEXT NOT NULL,
       description TEXT,
       status TEXT NOT NULL CHECK(status IN ('needs you','in review','done')),
@@ -992,12 +1487,26 @@ export class Projects extends DurableObject<Env> {
     if (stored !== undefined && !/^[1-9][0-9]*$/.test(stored))
       throw new Error(`Invalid ${VERSION_KEY} in \`${this.ctx.id.name}\``);
 
-    const version = stored === undefined ? SCHEMA_VERSION : Number(stored);
+    // No version row is version 1, never the current version: the first build wrote a row, so a
+    // table without one predates versioning and needs every additive change. Treating it as
+    // current (as this did before) left an old directory without the columns later builds read.
+    const version = stored === undefined ? 1 : Number(stored);
 
     if (version >= SCHEMA_VERSION) return;
 
     // Version 2: the directory records where a renamed project's data lives, how many times it was
     // renamed, and which codes it used to answer to. Nothing version 1 wrote changes meaning.
+    // Version 3: the directory caches each project's issue counts and the instant they describe.
+    // An object from either earlier version gets the columns it lacks, all nullable, so every row
+    // it already holds reads as "counts unknown" rather than as zeroes.
+    if (role.kind === "project") {
+      // Version 4: the session a spawn named from this issue. Additive and nullable, so an issue
+      // written before it reads as "no session" rather than as a missing field.
+      const columns = this.columnsOf(sql, "issue");
+
+      if (!columns.has("session_id")) sql.exec("ALTER TABLE issue ADD COLUMN session_id TEXT");
+    }
+
     if (role.kind === "directory") {
       const columns = this.columnsOf(sql, "project");
 
@@ -1005,6 +1514,17 @@ export class Projects extends DurableObject<Env> {
 
       if (!columns.has("code_revision"))
         sql.exec("ALTER TABLE project ADD COLUMN code_revision INTEGER NOT NULL DEFAULT 0");
+
+      if (!columns.has("counts_needs_you"))
+        sql.exec("ALTER TABLE project ADD COLUMN counts_needs_you INTEGER");
+
+      if (!columns.has("counts_in_review"))
+        sql.exec("ALTER TABLE project ADD COLUMN counts_in_review INTEGER");
+
+      if (!columns.has("counts_done"))
+        sql.exec("ALTER TABLE project ADD COLUMN counts_done INTEGER");
+
+      if (!columns.has("counts_at")) sql.exec("ALTER TABLE project ADD COLUMN counts_at INTEGER");
     }
 
     sql.exec(
@@ -1062,6 +1582,113 @@ export class Projects extends DurableObject<Env> {
       );
 
     return this.role;
+  }
+
+  /**
+   * The tracker's own live-update WebSocket, on the directory object: `/api/projects/events` in the
+   * Worker forwards its upgrade here after checking the switch, and this handler checks it again
+   * before accepting anything, so an object reached directly cannot hand a socket to a client whose
+   * tracker is off.
+   *
+   * A socket is hibernatable (`acceptWebSocket` with `FEED_TAG`): an idle tab does not keep this
+   * object resident, and nothing about the connection is written to storage. At most `FEED_MAX`
+   * are kept; past that a new upgrade is refused with a 429 rather than evicting a live one, and a
+   * client retries on its own schedule.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    if (this.role?.kind !== "directory" || new URL(request.url).pathname !== FEED_PATH)
+      return new Response("Not found", { status: 404 });
+
+    this.init(this.role);
+
+    const sql = this.ctx.storage.sql;
+
+    if (!enabledSetting(sql)) return new Response("Not found", { status: 404 });
+
+    // On means a readable general project, the socket included: the first event request bootstraps
+    // it like the list does, and a failed write is a 503 the client retries rather than a socket
+    // opened for a tracker with no home.
+    const general = findProject(sql, GENERAL_CODE);
+
+    if (general === undefined || general.archived_at !== null) {
+      try {
+        await this.ensureGeneralProject(Date.now(), {
+          requestId: GENERAL_BOOTSTRAP_REQUEST,
+          bootstrap: true,
+        });
+      } catch (cause) {
+        console.error("projects_events_failed", exceptionDetails(cause).message);
+
+        return new Response("The issue tracker is unavailable right now", { status: 503 });
+      }
+    }
+
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+      return new Response("Expected a WebSocket upgrade", { status: 426 });
+
+    if (this.ctx.getWebSockets(FEED_TAG).length >= FEED_MAX)
+      return new Response("Too many tracker connections", { status: 429 });
+
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server, [FEED_TAG]);
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /**
+   * Tell every open tracker feed that a write moved `codes` — or, with none, that the tracker
+   * changed in a way no one project code names (its switch moved). The write routes call this once
+   * after a successful write; a read never does.
+   *
+   * This is not a write: nothing is stored, the switch is re-read from this object's own `meta`
+   * (off sends nothing, and closes any socket that outlived it), and there is no work here for any
+   * request that is not a tracker write. A directory object from the build before this method
+   * existed refuses the RPC, which the caller catches: the write it already made stays made.
+   */
+  async announceProjects(value: typeof AnnounceProjects.Type = {}): Promise<void> {
+    const { sql } = this.directory("announceProjects");
+
+    if (!enabledSetting(sql)) {
+      this.closeFeed("The issue tracker is off");
+
+      return;
+    }
+
+    if (this.ctx.getWebSockets(FEED_TAG).length === 0) return;
+
+    const decoded = Schema.decodeUnknownOption(AnnounceProjects)(value);
+    const codes = projectEventCodes(Option.isSome(decoded) ? decoded.value.codes : undefined);
+    const version = (this.feedVersion = Math.max(this.feedVersion + 1, Date.now()));
+
+    this.sendToFeed({
+      type: "projects",
+      version,
+      ...(codes !== undefined && { codes }),
+    });
+  }
+
+  /** One event to every open feed socket; a socket closing as we send is not a failure. */
+  private sendToFeed(event: ProjectsEvent) {
+    const body = JSON.stringify(event);
+
+    for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
+      try {
+        socket.send(body);
+      } catch {
+        // A socket closing as we send; hibernation drops it from the list itself.
+      }
+    }
+  }
+
+  /** Close every feed socket: the tracker was turned off, or this object no longer serves it. */
+  private closeFeed(reason: string) {
+    for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
+      try {
+        socket.close(1000, reason);
+      } catch {
+        // Already closing.
+      }
+    }
   }
 
   /** The answer an earlier request with this id recorded, or a refusal that it answered another kind. */
@@ -1141,6 +1768,24 @@ export class Projects extends DurableObject<Env> {
   }
 
   /**
+   * Tell the directory this project's issue counts, after a write that changed them, and wait for
+   * the answer. The directory keeps them so a project list can show a badge without asking every
+   * project object, and waiting is what makes a successful write mean the list already shows it.
+   *
+   * It is not part of the write's transaction — the issues are committed here before the call —
+   * and a directory that cannot be told is logged, never turned into a failed write: the issues
+   * are the authority and the next successful write reports again. The next list also repairs a
+   * project whose counts are unknown.
+   */
+  private async pushProjectCounts(code: string, counts: ProjectStatusCounts, at: number) {
+    try {
+      await this.env.PROJECTS.getByName(DIRECTORY).recordProjectCounts({ code, counts, at });
+    } catch (cause) {
+      console.warn("projects_counts_failed", exceptionDetails(cause).message);
+    }
+  }
+
+  /**
    * The projects the directory knows, by code. Archived projects are hidden by default — the same
    * answer version 1 gave for every project it could create, since nothing then could archive one —
    * and `includeArchived: true` lists them too.
@@ -1158,6 +1803,19 @@ export class Projects extends DurableObject<Env> {
 
     if (Option.isNone(decoded)) throw new Error("Expected { includeArchived?: boolean }");
 
+    const enabled = enabledSetting(sql);
+
+    // The general project is part of "on": a list that says on must be able to show it. A missing
+    // one is created once by the internal bootstrap; an archived one is not silently unarchived —
+    // the call throws and the route answers 503 instead of claiming the tracker is readable.
+    const general = findProject(sql, GENERAL_CODE);
+
+    if (enabled && (general === undefined || general.archived_at !== null))
+      await this.ensureGeneralProject(Date.now(), {
+        requestId: GENERAL_BOOTSTRAP_REQUEST,
+        bootstrap: true,
+      });
+
     const projects = sql
       .exec<ProjectRow>(
         `SELECT ${PROJECT_COLUMNS} FROM project
@@ -1167,13 +1825,14 @@ export class Projects extends DurableObject<Env> {
       .toArray()
       .map(projectRecord);
 
-    return { projects, enabled: enabledSetting(sql) };
+    return { projects, enabled };
   }
 
   /**
-   * The tracker's switch as this directory stores it, OFF unless it was turned on. The tracker's
-   * routes are the only readers: they exist only while it says on, and `false` answers exactly what
-   * a path the Worker does not know answers.
+   * The tracker's switch as this directory stores it: ON when no choice was stored (the default-on
+   * deploy), and otherwise exactly the stored boolean. The tracker's routes are the only readers;
+   * `false` answers exactly what a path the Worker does not know answers. This method only reads:
+   * the route that answers "on" ensures the general project before it does.
    *
    * It lives here and not in `owner` on purpose: `owner` is the busiest object in the system, and a
    * tracker request must not put the tracker on its hot path. This object is asked once per tracker
@@ -1207,7 +1866,166 @@ export class Projects extends DurableObject<Env> {
       enabled ? "true" : "false",
     );
 
+    // A client whose tracker is off holds no tracker socket: the route refuses a new upgrade while
+    // off, and a socket opened while it was on is closed here rather than left receiving nothing.
+    if (!enabled) this.closeFeed("The issue tracker is off");
+
     return { enabled };
+  }
+
+  /**
+   * Remember a project's issue counts, as that project's own object reported them after a write.
+   * This is the directory's cache for the project list's badge, not an authority: the counts live
+   * with the issues in the project object, and this row only saves a list from asking every project
+   * on every load.
+   *
+   * It is not a request and claims no request id: two reports of the same write are the same
+   * numbers, and a report only moves the row forward in `at`, so two writes racing (or a retried
+   * report) cannot put an older count back. A code a rename retired resolves like any other, so a
+   * project object still displaying the old code keeps its own row current.
+   */
+  async recordProjectCounts(value: typeof RecordProjectCounts.Type): Promise<void> {
+    const { sql } = this.directory("recordProjectCounts");
+    const decoded = Schema.decodeUnknownOption(RecordProjectCounts)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${RECORD_COUNTS_RULE} (failed: ${failedFields(RecordProjectCounts.fields, value)})`,
+      );
+
+    const { code, counts, at } = decoded.value;
+    const row = findProject(sql, code.toUpperCase());
+
+    if (row === undefined) throw projectNotFound(code.toUpperCase());
+
+    sql.exec(
+      `UPDATE project
+       SET counts_needs_you = ?, counts_in_review = ?, counts_done = ?, counts_at = ?
+       WHERE code = ? AND (counts_at IS NULL OR counts_at <= ?)`,
+      counts.needsYou,
+      counts.inReview,
+      counts.done,
+      at,
+      row.code,
+      at,
+    );
+  }
+
+  /**
+   * The project a session's `issues` tool acts in, or that the tracker is off.
+   *
+   * This is the one tracker call that names a session, and it is not authentication: Durable Object
+   * RPC carries no caller identity, so `actor` is the calling object's own recorded public id (the
+   * tool never takes it from model input), `ancestors` the same object's stored parent chain, and
+   * the directory trusts them exactly as it trusts the session name a write records. What that can
+   * choose is bounded: a session can only name a project it owns, a project an ancestor owns or
+   * joined, or GEN — never a project another session owns unless it is in that chain.
+   *
+   * Resolution is two passes over [actor, ...ancestors]: an OWNED project (`owner_session`) first,
+   * then a MEMBER row, then GEN. The actor's own row cannot beat an ancestor's project, so a worker
+   * whose first write went to GEN follows its orchestrator once the orchestrator owns a project. A
+   * member row is written at most once per session, and only by a write call; a read never writes
+   * one, so a session that resolves through its parent or to GEN costs no storage.
+   *
+   * An active GEN is ensured here if it is somehow missing, so the tool always has a readable home;
+   * an archived GEN is not silently unarchived and refuses with a sentence saying so. Off answers
+   * `{ enabled: false }` and touches nothing else; a directory object from the build before this
+   * method has none of it, and the tool refuses as it does for any unreadable answer.
+   */
+  async issuesAccess(value: typeof IssuesAccess.Type): Promise<IssuesAccessAnswer> {
+    const { sql } = this.directory("issuesAccess");
+    const decoded = Schema.decodeUnknownOption(IssuesAccess)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(
+        `${ISSUES_ACCESS_RULE} (failed: ${failedFields(IssuesAccess.fields, value)})`,
+      );
+
+    if (!enabledSetting(sql)) return { enabled: false };
+
+    const ids: string[] = [];
+
+    for (const id of [decoded.value.actor, ...decoded.value.ancestors])
+      if (!ids.includes(id)) ids.push(id);
+
+    let code: string | undefined;
+    let objectName: string | undefined;
+    let via = "parent";
+
+    // Two passes over the same family list, in the decided order: an OWNED project anywhere in
+    // [actor, ...ancestors] first, then a MEMBER row anywhere in that list, then GEN. An actor's
+    // member row (for example one written by its first write to GEN) must never beat a project its
+    // orchestrator owns now.
+    for (const [index, id] of ids.entries()) {
+      const owned = sql
+        .exec<ProjectRow>(
+          `SELECT ${PROJECT_COLUMNS} FROM project WHERE owner_session = ?
+           ORDER BY archived_at IS NOT NULL, code LIMIT 1`,
+          id,
+        )
+        .toArray()[0];
+
+      if (owned === undefined) continue;
+
+      code = owned.code;
+      objectName = objectNameOf(owned.code, owned.object_name);
+      via = index === 0 ? "owner" : "parent";
+      break;
+    }
+
+    if (code === undefined) {
+      for (const [index, id] of ids.entries()) {
+        const member = sql
+          .exec<{ project: string }>("SELECT project FROM member WHERE public_id = ?", id)
+          .toArray()[0];
+
+        if (member === undefined) continue;
+
+        const joined = findProject(sql, member.project);
+
+        if (joined === undefined) continue;
+
+        code = joined.code;
+        objectName = objectNameOf(joined.code, joined.object_name);
+        via = index === 0 ? "member" : "parent";
+        break;
+      }
+    }
+
+    // Only a session with no owned or member project needs GEN. An archived GEN therefore blocks
+    // that fallback (and list/settings/feed), while a session in its own project and per-project
+    // routes keep working.
+    if (code === undefined || objectName === undefined) {
+      const general = findProject(sql, GENERAL_CODE);
+
+      if (general !== undefined) {
+        if (general.archived_at !== null) throw new Error(GENERAL_ARCHIVED);
+
+        code = general.code;
+        objectName = objectNameOf(general.code, general.object_name);
+      } else {
+        const created = await this.ensureGeneralProject(Date.now(), {
+          requestId: GENERAL_BOOTSTRAP_REQUEST,
+          bootstrap: true,
+        });
+
+        code = created.project.code;
+        objectName = created.project.objectName;
+      }
+
+      via = "general";
+    }
+
+    if (decoded.value.write)
+      sql.exec(
+        "INSERT OR IGNORE INTO member (public_id, project, via, at) VALUES (?, ?, ?, ?)",
+        decoded.value.actor,
+        code,
+        via,
+        Date.now(),
+      );
+
+    return { enabled: true, code, objectName };
   }
 
   /**
@@ -1233,6 +2051,23 @@ export class Projects extends DurableObject<Env> {
 
     if (RESERVED.has(code)) throw new Error(`\`${code}\` is a reserved project code`);
 
+    const ownerSession = decoded.value.ownerSession;
+
+    // One project per orchestrator: a second project naming the same session would make "the
+    // project this session owns" ambiguous, and the lookup that resolves it would answer one of
+    // them by accident.
+    if (ownerSession !== undefined) {
+      const owned = sql
+        .exec<{ code: string }>(
+          "SELECT code FROM project WHERE owner_session = ? LIMIT 1",
+          ownerSession,
+        )
+        .toArray()[0];
+
+      if (owned !== undefined)
+        throw new Error(`Session \`${ownerSession}\` already owns project \`${owned.code}\``);
+    }
+
     const project: ProjectRecord = {
       code,
       title: decoded.value.title,
@@ -1241,6 +2076,8 @@ export class Projects extends DurableObject<Env> {
       createdAt: at,
       archivedAt: null,
       objectName: objectNameOf(code, null),
+      // A project is born with no issues: its counts are known, and they are zero.
+      counts: { needsYou: 0, inReview: 0, done: 0 },
     };
 
     return this.ctx.storage.transactionSync(() => {
@@ -1262,8 +2099,9 @@ export class Projects extends DurableObject<Env> {
 
       sql.exec(
         `INSERT INTO project (code, title, description, owner_session, created_at, archived_at,
-                             object_name, code_revision)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+                             object_name, code_revision, counts_needs_you, counts_in_review,
+                             counts_done, counts_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?)`,
         project.code,
         project.title,
         project.description,
@@ -1271,6 +2109,7 @@ export class Projects extends DurableObject<Env> {
         project.createdAt,
         project.archivedAt,
         null,
+        at,
       );
 
       this.record(sql, decoded.value.requestId, CREATE_PROJECT, answer, at);
@@ -1298,22 +2137,27 @@ export class Projects extends DurableObject<Env> {
         `${ENSURE_GENERAL_RULE} (failed: ${failedFields(EnsureGeneralProject.fields, value)})`,
       );
 
-    const { requestId } = decoded.value;
+    const { requestId, bootstrap } = decoded.value;
+
+    // Only the internal bootstrap id may bypass the switch; a caller cannot spell a new one.
+    if (bootstrap === true && requestId !== GENERAL_BOOTSTRAP_REQUEST)
+      throw new Error("The bootstrap request id is reserved.");
+
+    // An ordinary call is a tracker request: off creates nothing. The internal bootstrap is the
+    // one exception, because turning the switch on has to file GEN just before it stores `true`.
+    if (bootstrap !== true && !enabledSetting(sql)) throw new Error("The issue tracker is off.");
 
     return this.ctx.storage.transactionSync(() => {
-      const prior = this.priorAnswer(sql, requestId, ENSURE_GENERAL);
-
-      if (prior !== undefined)
-        return storedProjectAnswer(replay(StoredProjectAnswer, prior, requestId));
-
+      // The project is the authority, not the request log: a GEN that is missing is recreated even
+      // if a previous answer was recorded for this request id (a rollback or a manual delete must
+      // not leave "on" with no general project). An archived GEN is not "on": it is never
+      // unarchived silently, and the request that asked answers what to do.
       const existing = findProject(sql, GENERAL_CODE);
 
       if (existing !== undefined) {
-        const answer = { project: projectRecord(existing) };
+        if (existing.archived_at !== null) throw new Error(GENERAL_ARCHIVED);
 
-        this.record(sql, requestId, ENSURE_GENERAL, answer, at);
-
-        return answer;
+        return { project: projectRecord(existing) };
       }
 
       const project: ProjectRecord = {
@@ -1324,12 +2168,14 @@ export class Projects extends DurableObject<Env> {
         createdAt: at,
         archivedAt: null,
         objectName: objectNameOf(GENERAL_CODE, null),
+        counts: { needsYou: 0, inReview: 0, done: 0 },
       };
 
       sql.exec(
         `INSERT INTO project (code, title, description, owner_session, created_at, archived_at,
-                             object_name, code_revision)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+                             object_name, code_revision, counts_needs_you, counts_in_review,
+                             counts_done, counts_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?)`,
         project.code,
         project.title,
         project.description,
@@ -1337,11 +2183,19 @@ export class Projects extends DurableObject<Env> {
         project.createdAt,
         project.archivedAt,
         null,
+        at,
       );
 
       const answer = { project };
 
-      this.record(sql, requestId, ENSURE_GENERAL, answer, at);
+      if (bootstrap === true)
+        sql.exec(
+          `INSERT INTO meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          GENERAL_BOOTSTRAP_KEY,
+          String(at),
+        );
+      else this.record(sql, requestId, ENSURE_GENERAL, answer, at);
 
       return answer;
     });
@@ -1436,6 +2290,11 @@ export class Projects extends DurableObject<Env> {
       const row = findProject(sql, code);
 
       if (row === undefined) throw projectNotFound(code);
+
+      // GEN is the tracker's home, by its current code or after a rename; unarchive is still
+      // allowed for a store an older build left archived.
+      if (kind === ARCHIVE_PROJECT && isGeneralProject(row))
+        throw new Error(GENERAL_ARCHIVE_REFUSAL);
 
       const wanted = moment(at);
 
@@ -1565,9 +2424,11 @@ export class Projects extends DurableObject<Env> {
   }
 
   /**
-   * The code a caller should use, the object holding that project's data, and the rename revision
-   * that code is at: the one call that answers a current code and a retired one alike. A code
-   * nothing ever had is refused like any other missing project.
+   * The code a caller should use, the object holding that project's data, the rename revision
+   * that code is at, and its archive moment: the one call that answers a current code and a
+   * retired one alike. A missing GEN is bootstrapped when the tracker is enabled, so a direct
+   * route does not depend on another request creating it; a code nothing ever had is refused like
+   * any other missing project.
    */
   async resolve(value: typeof Resolve.Type): Promise<ResolveAnswer> {
     const { sql } = this.directory("resolve");
@@ -1579,12 +2440,31 @@ export class Projects extends DurableObject<Env> {
     const code = decoded.value.code.toUpperCase();
     const row = findProject(sql, code);
 
+    // A fresh deployment can be asked for GEN before any tracker path has bootstrapped it. Reuse
+    // the internal bootstrap here, but only while the tracker is enabled: `resolve` is the one
+    // directory call a project route makes before its object, and it must not mint a tracker home
+    // for an off deployment.
+    if (row === undefined && code === GENERAL_CODE && enabledSetting(sql)) {
+      const created = await this.ensureGeneralProject(Date.now(), {
+        requestId: GENERAL_BOOTSTRAP_REQUEST,
+        bootstrap: true,
+      });
+
+      return {
+        code: created.project.code,
+        objectName: created.project.objectName,
+        codeRevision: 0,
+        archivedAt: created.project.archivedAt,
+      };
+    }
+
     if (row === undefined) throw projectNotFound(code);
 
     return {
       code: row.code,
       objectName: objectNameOf(row.code, row.object_name),
       codeRevision: row.code_revision,
+      archivedAt: row.archived_at,
     };
   }
 
@@ -1702,17 +2582,17 @@ export class Projects extends DurableObject<Env> {
 
     const input = decoded.value;
 
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, CREATE_ISSUE);
 
-      if (prior !== undefined) return replay(StoredIssueAnswer, prior, input.requestId);
+      if (prior !== undefined)
+        return {
+          answer: storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId)),
+          counts: projectStatusCounts(project.sql),
+        };
 
       // An epic this call names must exist before a number is spent on the issue.
-      if (
-        input.epicNumber !== undefined &&
-        project.sql.exec("SELECT 1 FROM epic WHERE number = ?", input.epicNumber).toArray()[0] ===
-          undefined
-      )
+      if (input.epicNumber !== undefined && epicRow(project.sql, input.epicNumber) === undefined)
         throw epicNotFound(project.code, input.epicNumber);
 
       const number = nextNumber(project.sql);
@@ -1723,6 +2603,7 @@ export class Projects extends DurableObject<Env> {
         code: project.code,
         key: `${project.code}-${number}`,
         epicNumber: input.epicNumber ?? null,
+        sessionId: null,
         title: input.title,
         description: input.description ?? null,
         status,
@@ -1735,11 +2616,12 @@ export class Projects extends DurableObject<Env> {
       };
 
       project.sql.exec(
-        `INSERT INTO issue (number, epic_number, title, description, status, status_by, author,
-                            author_title, created_at, updated_at, done_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO issue (number, epic_number, session_id, title, description, status, status_by,
+                            author, author_title, created_at, updated_at, done_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         issue.number,
         issue.epicNumber,
+        issue.sessionId,
         issue.title,
         issue.description,
         issue.status,
@@ -1755,15 +2637,19 @@ export class Projects extends DurableObject<Env> {
 
       this.record(project.sql, input.requestId, CREATE_ISSUE, answer, at);
 
-      return answer;
+      return { answer, counts: projectStatusCounts(project.sql) };
     });
+
+    await this.pushProjectCounts(project.code, result.counts, at);
+
+    return result.answer;
   }
 
   /**
    * One issue, its thread and the pull requests linked to it. The thread is paged by comment id,
    * oldest first, `limit` comments a page (20 unless the caller asks for fewer, never more than
    * 100): the answer's `nextAfter` is the id to pass back, or null for the last page. Linked pulls
-   * are read only here; linking them arrives in a later step.
+   * are read here and written by `linkPull`/`unlinkPull`.
    */
   async getIssue(value: typeof GetIssue.Type): Promise<IssueThreadAnswer> {
     const project = this.project("getIssue");
@@ -1909,10 +2795,14 @@ export class Projects extends DurableObject<Env> {
 
     const input = decoded.value;
 
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, UPDATE_ISSUE);
 
-      if (prior !== undefined) return replay(StoredUpdateAnswer, prior, input.requestId);
+      if (prior !== undefined)
+        return {
+          answer: storedUpdateAnswer(replay(StoredUpdateAnswer, prior, input.requestId)),
+          counts: projectStatusCounts(project.sql),
+        };
 
       const row = issueRow(project.sql, input.number);
 
@@ -1923,6 +2813,16 @@ export class Projects extends DurableObject<Env> {
       const description = input.description === undefined ? current.description : input.description;
       const status = input.status ?? current.status;
       const statusChanged = status !== current.status;
+
+      // An epic this call names must exist in this project before the issue joins it; null clears
+      // the membership, and omitting the field keeps the one the issue already has.
+      if (input.epicNumber !== undefined && input.epicNumber !== null) {
+        if (epicRow(project.sql, input.epicNumber) === undefined)
+          throw epicNotFound(project.code, input.epicNumber);
+      }
+
+      const epicNumber = input.epicNumber === undefined ? current.epicNumber : input.epicNumber;
+      const epicChanged = epicNumber !== current.epicNumber;
 
       // The one transition that has to explain itself: a person is being asked for something.
       if (statusChanged && status === "needs you" && input.comment === undefined)
@@ -1944,23 +2844,28 @@ export class Projects extends DurableObject<Env> {
             );
 
       const changed =
-        title !== current.title || description !== current.description || statusChanged;
+        title !== current.title ||
+        description !== current.description ||
+        statusChanged ||
+        epicChanged;
 
       if (!changed && comment === null) {
         const answer = { issue: current, comment: null };
 
         this.record(project.sql, input.requestId, UPDATE_ISSUE, answer, at);
 
-        return answer;
+        return { answer, counts: projectStatusCounts(project.sql) };
       }
 
       // A write never lowers `updated_at`, even when the caller's clock is behind: the list is
       // ordered by it, so a value that went backwards would move an issue below a cursor an open
       // traversal has already passed and the same traversal would return it twice. `done_at` is
       // NOT clamped: it says when the issue moved to `done`, nothing orders by it, and clamping it
-      // would report a moment the transition did not happen.
+      // would report a moment the transition did not happen. `epic_number` is not `done_at`: it is
+      // just a field of the row, so `null` clears it exactly.
       const issue: IssueRecord = {
         ...current,
+        epicNumber,
         title,
         description,
         status,
@@ -1970,9 +2875,10 @@ export class Projects extends DurableObject<Env> {
       };
 
       project.sql.exec(
-        `UPDATE issue SET title = ?, description = ?, status = ?, status_by = ?, done_at = ?,
-                          updated_at = ?
+        `UPDATE issue SET epic_number = ?, title = ?, description = ?, status = ?,
+                          status_by = ?, done_at = ?, updated_at = ?
          WHERE number = ?`,
+        issue.epicNumber,
         issue.title,
         issue.description,
         issue.status,
@@ -1986,15 +2892,71 @@ export class Projects extends DurableObject<Env> {
 
       this.record(project.sql, input.requestId, UPDATE_ISSUE, answer, at);
 
+      return { answer, counts: projectStatusCounts(project.sql) };
+    });
+
+    await this.pushProjectCounts(project.code, result.counts, at);
+
+    return result.answer;
+  }
+
+  /**
+   * Link the session a spawn started from this issue. The spawn names a session's public id; this
+   * object does not authenticate it, exactly as it does not authenticate an author. One session is
+   * remembered per issue, so a retry of the same spawn (the same request id) is the same answer and
+   * a later spawn from the same issue replaces the link. Linking is activity: `updated_at` moves
+   * forward, never back, so the issue list shows it where a status change would.
+   */
+  async linkSession(now: number, value: typeof LinkSession.Type): Promise<IssueAnswer> {
+    const project = this.project("linkSession");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(LinkSession)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${LINK_SESSION_RULE} (failed: ${failedFields(LinkSession.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, LINK_SESSION);
+
+      if (prior !== undefined)
+        return storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId));
+
+      const row = issueRow(project.sql, input.number);
+
+      if (row === undefined) throw issueNotFound(project.code, input.number);
+
+      if (row.session_id === input.session) return { issue: issueRecord(row, project.code) };
+
+      const updatedAt = Math.max(row.updated_at, at);
+
+      project.sql.exec(
+        "UPDATE issue SET session_id = ?, updated_at = ? WHERE number = ?",
+        input.session,
+        updatedAt,
+        input.number,
+      );
+
+      const answer = {
+        issue: issueRecord(
+          { ...row, session_id: input.session, updated_at: updatedAt },
+          project.code,
+        ),
+      };
+
+      this.record(project.sql, input.requestId, LINK_SESSION, answer, at);
+
       return answer;
     });
   }
 
   /**
-   * Say something on an issue, in a transaction that also moves the issue's `updated_at` forward (a
-   * comment is activity, and the list is ordered by it; a clock behind the current value leaves it
-   * where it is). Comments on epics arrive in a later step, with the epic calls they belong to; the
-   * table already accepts them.
+   * Say something on an issue or an epic, in a transaction that also moves that item's
+   * `updated_at` forward (a comment is activity, and both the issue list and the epic list are
+   * ordered by it; a clock behind the current value leaves it where it is). The item must exist:
+   * an issue number and an epic number share one sequence, so the kind a caller names decides
+   * which one it meant, and a missing one is that kind's "not found".
    */
   async addComment(now: number, value: typeof AddComment.Type): Promise<CommentAnswer> {
     const project = this.project("addComment");
@@ -2006,23 +2968,20 @@ export class Projects extends DurableObject<Env> {
 
     const input = decoded.value;
 
-    if (input.itemKind === "epic")
-      throw new Error(
-        'Comments on epics arrive in a later step: pass `itemKind: "issue"`, which this call supports today',
-      );
-
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, ADD_COMMENT);
 
       if (prior !== undefined) return replay(StoredCommentAnswer, prior, input.requestId);
 
-      const row = issueRow(project.sql, input.itemNumber);
-
-      if (row === undefined) throw issueNotFound(project.code, input.itemNumber);
+      if (input.itemKind === "epic") {
+        if (epicRow(project.sql, input.itemNumber) === undefined)
+          throw epicNotFound(project.code, input.itemNumber);
+      } else if (issueRow(project.sql, input.itemNumber) === undefined)
+        throw issueNotFound(project.code, input.itemNumber);
 
       const comment = insertComment(
         project.sql,
-        "issue",
+        input.itemKind,
         input.itemNumber,
         input.body,
         input.author,
@@ -2030,18 +2989,355 @@ export class Projects extends DurableObject<Env> {
         at,
       );
 
-      // MAX, never the argument: a comment written with a clock behind the issue's own activity
-      // must not move the issue below a cursor it has already been paged past. The comment's
-      // `created_at` stays as given — a thread is ordered by comment id, not by time.
-      project.sql.exec(
-        "UPDATE issue SET updated_at = MAX(updated_at, ?) WHERE number = ?",
-        at,
-        input.itemNumber,
-      );
+      // MAX, never the argument: a comment written with a clock behind the item's own activity
+      // must not move it below a cursor it has already been paged past. The comment's `created_at`
+      // stays as given — a thread is ordered by comment id, not by time.
+      if (input.itemKind === "epic")
+        project.sql.exec(
+          "UPDATE epic SET updated_at = MAX(updated_at, ?) WHERE number = ?",
+          at,
+          input.itemNumber,
+        );
+      else
+        project.sql.exec(
+          "UPDATE issue SET updated_at = MAX(updated_at, ?) WHERE number = ?",
+          at,
+          input.itemNumber,
+        );
 
       const answer = { comment };
 
       this.record(project.sql, input.requestId, ADD_COMMENT, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Open an epic. Its number comes from the sequence issues and epics share, so one number names
+   * exactly one item in the project. An epic has no status of its own: every read folds one from
+   * its issues (`epicStatus`), and it starts with none, which reads as `needs you`.
+   */
+  async createEpic(now: number, value: typeof CreateEpic.Type): Promise<EpicAnswer> {
+    const project = this.project("createEpic");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(CreateEpic)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${CREATE_EPIC_RULE} (failed: ${failedFields(CreateEpic.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, CREATE_EPIC);
+
+      if (prior !== undefined) return replay(StoredEpicAnswer, prior, input.requestId);
+
+      const number = nextNumber(project.sql);
+
+      project.sql.exec(
+        `INSERT INTO epic (number, title, description, author, author_title, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        number,
+        input.title,
+        input.description ?? null,
+        input.author,
+        input.authorTitle ?? null,
+        at,
+        at,
+      );
+
+      const row = epicAggregateRow(project.sql, number);
+
+      if (row === undefined) throw new Error("The epic did not read back");
+
+      const answer = { epic: epicRecord(row, project.code) };
+
+      this.record(project.sql, input.requestId, CREATE_EPIC, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Change an epic's title or description and, optionally, say why in the same call. There is no
+   * status to set: an epic's status is derived from its issues on every read, so moving it means
+   * moving its issues. An update that changes nothing is a no-op answer, not an error, and still
+   * claims its request id.
+   */
+  async updateEpic(now: number, value: typeof UpdateEpic.Type): Promise<EpicUpdateAnswer> {
+    const project = this.project("updateEpic");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(UpdateEpic)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${UPDATE_EPIC_RULE} (failed: ${failedFields(UpdateEpic.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, UPDATE_EPIC);
+
+      if (prior !== undefined) return replay(StoredEpicUpdateAnswer, prior, input.requestId);
+
+      const row = epicRow(project.sql, input.number);
+
+      if (row === undefined) throw epicNotFound(project.code, input.number);
+
+      const title = input.title ?? row.title;
+      const description = input.description === undefined ? row.description : input.description;
+
+      const comment =
+        input.comment === undefined
+          ? null
+          : insertComment(
+              project.sql,
+              "epic",
+              input.number,
+              input.comment,
+              input.by,
+              input.byTitle ?? null,
+              at,
+            );
+
+      const changed = title !== row.title || description !== row.description;
+
+      if (changed)
+        project.sql.exec(
+          "UPDATE epic SET title = ?, description = ?, updated_at = MAX(updated_at, ?) WHERE number = ?",
+          title,
+          description,
+          at,
+          input.number,
+        );
+
+      if (!changed && comment === null) {
+        const current = epicAggregateRow(project.sql, input.number);
+
+        if (current === undefined) throw epicNotFound(project.code, input.number);
+
+        const answer = { epic: epicRecord(current, project.code), comment: null };
+
+        this.record(project.sql, input.requestId, UPDATE_EPIC, answer, at);
+
+        return answer;
+      }
+
+      const updated = epicAggregateRow(project.sql, input.number);
+
+      if (updated === undefined) throw epicNotFound(project.code, input.number);
+
+      const answer = { epic: epicRecord(updated, project.code), comment };
+
+      this.record(project.sql, input.requestId, UPDATE_EPIC, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * One epic, its derived status and counts, and one page of its comments (paged by comment id
+   * exactly as an issue's thread is). Epics have no linked pull requests of their own: a pull
+   * request belongs to an issue.
+   */
+  async getEpic(value: typeof GetEpic.Type): Promise<EpicThreadAnswer> {
+    const project = this.project("getEpic");
+    const decoded = Schema.decodeUnknownOption(GetEpic)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${GET_EPIC_RULE} (failed: ${failedFields(GetEpic.fields, value)})`);
+
+    const row = epicAggregateRow(project.sql, decoded.value.number);
+
+    if (row === undefined) throw epicNotFound(project.code, decoded.value.number);
+
+    const limit = pageLimit(decoded.value.limit);
+
+    const rows = project.sql
+      .exec<CommentRow>(
+        `SELECT ${COMMENT_COLUMNS} FROM comment
+         WHERE item_kind = 'epic' AND item_number = ? AND id > ?
+         ORDER BY id
+         LIMIT ?`,
+        decoded.value.number,
+        decoded.value.after ?? 0,
+        limit + 1,
+      )
+      .toArray();
+
+    const comments = rows.slice(0, limit).map(commentRecord);
+
+    return {
+      epic: epicRecord(row, project.code),
+      comments,
+      nextAfter: rows.length > limit ? (comments.at(-1)?.id ?? null) : null,
+    };
+  }
+
+  /**
+   * A page of epics, newest number first (the order they were opened in), 20 unless the caller
+   * asks for fewer and never more than 100. `after` is the previous page's `nextAfter` — an epic
+   * number — so a traversal sees every epic that existed when it started and nothing twice.
+   */
+  async listEpics(value: typeof ListEpics.Type = {}): Promise<EpicListAnswer> {
+    const project = this.project("listEpics");
+    const decoded = Schema.decodeUnknownOption(ListEpics)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${LIST_EPICS_RULE} (failed: ${failedFields(ListEpics.fields, value)})`);
+
+    const limit = pageLimit(decoded.value.limit);
+    const after = decoded.value.after;
+
+    const rows = project.sql
+      .exec<EpicAggregateRow>(
+        `SELECT ${EPIC_AGGREGATES} FROM epic e
+         ${after === undefined ? "" : "WHERE e.number < ?"}
+         ORDER BY e.number DESC
+         LIMIT ?`,
+        ...(after === undefined ? [limit + 1] : [after, limit + 1]),
+      )
+      .toArray();
+
+    const epics = rows.slice(0, limit).map((row) => epicRecord(row, project.code));
+    const last = epics.at(-1);
+
+    return {
+      epics,
+      nextAfter: rows.length > limit && last !== undefined ? last.number : null,
+    };
+  }
+
+  /**
+   * Link a pull request to an issue. The link is the `owner/repository` and number a caller names:
+   * no GitHub call is made and no state is read, so the rest of the record stays null until a
+   * read-back step fills it. Repository names are case-insensitive on GitHub, so the stored
+   * spelling is lower-case and the same pull request linked twice is one link, not two.
+   *
+   * One issue links at most `PULL_LINKS_MAX` pull requests: a twenty-first distinct link is
+   * refused rather than letting the thread grow without a bound.
+   */
+  async linkPull(now: number, value: typeof LinkPull.Type): Promise<LinkedPullsAnswer> {
+    const project = this.project("linkPull");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(LinkPull)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${LINK_PULL_RULE} (failed: ${failedFields(LinkPull.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, LINK_PULL);
+
+      if (prior !== undefined) return replay(StoredPullsAnswer, prior, input.requestId);
+
+      if (issueRow(project.sql, input.number) === undefined)
+        throw issueNotFound(project.code, input.number);
+
+      const repository = input.repository.toLowerCase();
+
+      const existing = project.sql
+        .exec(
+          "SELECT 1 FROM issue_pull WHERE issue_number = ? AND repository = ? AND number = ?",
+          input.number,
+          repository,
+          input.pullNumber,
+        )
+        .toArray()[0];
+
+      if (existing === undefined) {
+        const count =
+          project.sql
+            .exec<{ count: number }>(
+              "SELECT COUNT(*) AS count FROM issue_pull WHERE issue_number = ?",
+              input.number,
+            )
+            .toArray()[0]?.count ?? 0;
+
+        if (count >= PULL_LINKS_MAX)
+          throw new Error(`An issue links at most ${PULL_LINKS_MAX} pull requests (failed: pull)`);
+
+        project.sql.exec(
+          `INSERT INTO issue_pull (issue_number, repository, number)
+           VALUES (?, ?, ?)`,
+          input.number,
+          repository,
+          input.pullNumber,
+        );
+      }
+
+      const pulls = project.sql
+        .exec<PullRow>(
+          `SELECT repository, number, url, state, title, checked_at FROM issue_pull
+           WHERE issue_number = ? ORDER BY repository, number`,
+          input.number,
+        )
+        .toArray()
+        .map(pullRecord);
+
+      const answer = { pulls };
+
+      this.record(project.sql, input.requestId, LINK_PULL, answer, at);
+
+      return answer;
+    });
+  }
+
+  /**
+   * Remove a pull request link from an issue. Unlinking one that is not linked is a no-op answer
+   * (`removed: false`), not an error: the end state the caller asked for is the state it gets.
+   */
+  async unlinkPull(now: number, value: typeof UnlinkPull.Type): Promise<LinkedPullsAnswer> {
+    const project = this.project("unlinkPull");
+    const at = instant(now);
+    const decoded = Schema.decodeUnknownOption(UnlinkPull)(value);
+
+    if (Option.isNone(decoded))
+      throw new Error(`${UNLINK_PULL_RULE} (failed: ${failedFields(UnlinkPull.fields, value)})`);
+
+    const input = decoded.value;
+
+    return this.ctx.storage.transactionSync(() => {
+      const prior = this.priorAnswer(project.sql, input.requestId, UNLINK_PULL);
+
+      if (prior !== undefined) return replay(StoredPullsAnswer, prior, input.requestId);
+
+      if (issueRow(project.sql, input.number) === undefined)
+        throw issueNotFound(project.code, input.number);
+
+      const repository = input.repository.toLowerCase();
+
+      const removed =
+        project.sql
+          .exec(
+            "SELECT 1 FROM issue_pull WHERE issue_number = ? AND repository = ? AND number = ?",
+            input.number,
+            repository,
+            input.pullNumber,
+          )
+          .toArray()[0] !== undefined;
+
+      if (removed)
+        project.sql.exec(
+          "DELETE FROM issue_pull WHERE issue_number = ? AND repository = ? AND number = ?",
+          input.number,
+          repository,
+          input.pullNumber,
+        );
+
+      const pulls = project.sql
+        .exec<PullRow>(
+          `SELECT repository, number, url, state, title, checked_at FROM issue_pull
+           WHERE issue_number = ? ORDER BY repository, number`,
+          input.number,
+        )
+        .toArray()
+        .map(pullRecord);
+
+      const answer = { pulls, removed };
+
+      this.record(project.sql, input.requestId, UNLINK_PULL, answer, at);
 
       return answer;
     });

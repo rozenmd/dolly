@@ -144,8 +144,13 @@ export class Home {
    * transcript. Without it, the run is over when the transcript's last model message is an
    * assistant message, which is also how a failed run ends.
    */
-  async start(content: string, options: { answer?: string } = {}): Promise<void> {
-    const created = await this.owner.createSession({});
+  async start(
+    content: string,
+    options: { answer?: string; orchestrator?: boolean } = {},
+  ): Promise<void> {
+    const created = await this.owner.createSession({
+      ...(options.orchestrator === true && { orchestrator: true }),
+    });
 
     if (!("id" in created)) throw new Error(`owner refused to create a session: ${created.error}`);
 

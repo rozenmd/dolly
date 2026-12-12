@@ -2135,6 +2135,825 @@ code.summary-label {
   white-space: nowrap;
 }
 
+/* Issues: the tracker's read-only list, one section per status and one row per issue. */
+.issues-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 24px;
+  overflow-y: auto;
+}
+.issues-inner {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+}
+.issues-loading {
+  display: flex;
+  flex-direction: column;
+}
+.issues-section {
+  margin-bottom: 18px;
+}
+.issues-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 4px 28px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.issues-heading-done {
+  padding-left: 8px;
+}
+.issues-list:empty {
+  display: none;
+}
+.issues-empty {
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 24px 0 0;
+  text-align: left;
+}
+.issues-heading .thread-count {
+  font-size: 12px;
+}
+/* The Done heading is its section's collapse control; the other two are plain headings. */
+.issues-collapse {
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.issues-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* The list's own display would otherwise win over the hidden attribute while Done is collapsed. */
+.issues-list[hidden] {
+  display: none;
+}
+.issues-row {
+  display: grid;
+  grid-template-areas: "key title project time";
+  grid-template-columns: 80px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 12px;
+  height: 40px;
+  padding: 0 8px;
+  border-top: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+.issues-row:hover,
+.issues-row.active {
+  background: var(--surface-hover);
+}
+/* The list and the detail panel share the width on a desktop, and the panel is the page below it. */
+.issues-view.issues-with-detail {
+  flex-direction: row;
+  padding: 0;
+  overflow: hidden;
+}
+.issues-list-pane {
+  min-width: 0;
+}
+.issues-with-detail .issues-list-pane {
+  flex: 1;
+  min-height: 0;
+  padding: 24px;
+  overflow-y: auto;
+}
+.issue-detail {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 18px;
+  width: 440px;
+  min-height: 0;
+  padding: 24px;
+  border-left: 1px solid var(--line);
+  overflow-y: auto;
+}
+.issue-detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.issue-detail-heading {
+  min-width: 0;
+}
+.issue-detail-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+.issue-detail-heading h2 {
+  margin: 4px 0 0;
+  font-size: 20px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.issue-detail .issue-key {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.issue-description {
+  margin: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.issue-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.issue-status-button {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+}
+.issue-status-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.issue-status-button.active {
+  border-color: var(--blue);
+  background: rgb(59 130 246 / 15%);
+  color: var(--text);
+}
+.issue-status-button:disabled {
+  opacity: 0.6;
+}
+.issue-pulls h3,
+.issue-comments h3 {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.issue-pulls ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.issue-pulls a {
+  color: var(--blue);
+  text-decoration: none;
+}
+.issue-pull-title {
+  display: block;
+  color: var(--text);
+  font-size: 13px;
+}
+.issue-pull-state {
+  color: var(--muted);
+  font-size: 12px;
+}
+.issue-comments ol {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.issue-comment {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.issue-comment:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.issue-comment-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.issue-comment p {
+  margin: 4px 0 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.issue-comments-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.issue-comment-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+}
+.epic-detail .issue-comment-box {
+  margin-top: 12px;
+}
+.issue-comment-box textarea {
+  min-height: 88px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+.issue-comment-box textarea:focus-visible {
+  border-color: var(--blue);
+  outline: none;
+}
+.issue-comment-box .primary-button {
+  align-self: flex-end;
+}
+.issue-detail .inline-alert {
+  margin: 0;
+}
+.issue-detail-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.issue-detail-skeleton span {
+  height: 16px;
+  border-radius: 6px;
+  background: var(--surface);
+}
+.issue-detail-skeleton span:nth-child(1) {
+  width: 72%;
+}
+.issue-detail-skeleton span:nth-child(2) {
+  width: 100%;
+}
+.issue-detail-skeleton span:nth-child(3) {
+  width: 54%;
+}
+@media (max-width: 959px) {
+  .issues-with-detail .issues-list-pane {
+    display: none;
+  }
+  .issue-detail {
+    width: 100%;
+    border-left: 0;
+  }
+}
+.issues-key {
+  grid-area: key;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issues-title {
+  grid-area: title;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issues-project {
+  grid-area: project;
+  max-width: 180px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.issues-time {
+  grid-area: time;
+  justify-self: end;
+  width: 44px;
+  min-width: 44px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.issues-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 8px 12px;
+}
+.issues-search {
+  max-width: 280px;
+}
+.issues-epics {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.issue-epic {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.issue-epic:hover,
+.issue-epic.active {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.issue-epic.active {
+  border-color: var(--blue);
+  background: rgb(59 130 246 / 15%);
+}
+.issue-epic-key {
+  font-variant-numeric: tabular-nums;
+}
+.issue-epic-title {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.issue-epic-count {
+  color: var(--faint);
+}
+.issues-filter-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.issues-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.issues-actions .secondary-button {
+  min-height: 32px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.issue-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.issue-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.issue-field .input {
+  width: 100%;
+}
+.issue-description-input {
+  min-height: 90px;
+  resize: vertical;
+}
+.issue-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.issue-form-actions .error-text {
+  margin-right: auto;
+}
+.issue-project-pill {
+  display: inline-block;
+  max-width: 180px;
+  overflow: hidden;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+.issue-pulls-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.issue-pulls li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.issue-pull-link {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-self: stretch;
+  min-width: 0;
+}
+.issue-pull-unlink {
+  flex: none;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+}
+.issue-pull-unlink:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.issue-pull-form {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+.issue-pull-repo {
+  flex: 1;
+  min-width: 0;
+}
+.issue-pull-number {
+  flex: none;
+  width: 72px;
+}
+.issue-pull-form .secondary-button {
+  flex: none;
+  min-height: 34px;
+}
+.issue-epic-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.issue-epic-picker {
+  min-width: 0;
+  max-width: 260px;
+}
+.issue-epic-picker .picker-trigger {
+  min-height: 34px;
+}
+.issue-epic-open {
+  color: var(--blue);
+  font-size: 13px;
+  text-decoration: none;
+}
+.issue-epic-open:hover {
+  text-decoration: underline;
+}
+.issue-session {
+  margin: 0;
+  font-size: 13px;
+}
+.issue-session a {
+  color: var(--blue);
+  text-decoration: none;
+}
+.issue-session a:hover {
+  text-decoration: underline;
+}
+.issue-pull-ref {
+  flex: 1;
+  min-width: 0;
+}
+.issue-pull-hint {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.issue-epic-status {
+  flex: none;
+  font-size: 11px;
+}
+.epic-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.epic-status-pill,
+.epic-issue-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.status-needs-you {
+  color: var(--amber);
+}
+.status-in-review {
+  color: var(--blue);
+}
+.status-done {
+  color: var(--green);
+}
+.epic-counts {
+  color: var(--muted);
+  font-size: 12px;
+}
+.epic-issues {
+  margin-top: 16px;
+}
+.epic-issues h3 {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.epic-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.epic-issue-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+.epic-issue-row:hover {
+  background: var(--surface-hover);
+}
+.epic-issue-row .issues-key {
+  grid-area: auto;
+}
+.epic-issue-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.issues-more {
+  margin: 8px 8px 0;
+}
+.issues-more-error {
+  margin: 8px;
+}
+.field-count {
+  margin: -4px 0 0;
+  color: var(--faint);
+  font-size: 12px;
+  text-align: right;
+}
+.field-count.at-limit {
+  color: var(--amber);
+}
+.archive-confirm {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.archive-confirm p {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.archive-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.archive-confirm-yes {
+  background: #b42318;
+  border-color: #b42318;
+  color: #fff;
+}
+.archive-confirm-yes:hover:not(:disabled) {
+  background: #912018;
+  border-color: #912018;
+}
+.issue-pull-form .input:disabled,
+.issue-pull-form .secondary-button:disabled {
+  opacity: 0.4;
+  background: #161616;
+  color: var(--faint);
+  cursor: not-allowed;
+}
+.archived-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.archived-projects ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.archived-projects li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+@media (max-width: 760px) {
+  .issues-view {
+    padding: 24px;
+  }
+  /* The Done caption is the section's control, so it keeps a full-height tap target. */
+  .issues-collapse {
+    min-height: 44px;
+  }
+  /* Two lines: key and time first, then the title, with the whole row a 44px tap target. */
+  .issues-row {
+    grid-template-areas:
+      "key project time"
+      "title title title";
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    height: auto;
+    min-height: 44px;
+    padding: 9px 8px;
+    row-gap: 2px;
+  }
+  .issue-status-button {
+    min-height: 44px;
+  }
+  .issue-epic {
+    min-height: 44px;
+  }
+  .issues-epics {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+  .issues-search,
+  .issue-pull-ref,
+  .issue-epic-picker .picker-trigger {
+    min-height: 44px;
+    max-width: none;
+  }
+  .epic-issue-row {
+    min-height: 44px;
+  }
+  .issue-pull-form {
+    flex-wrap: wrap;
+  }
+  .issue-pull-repo {
+    flex: 1 1 100%;
+  }
+  .issue-pull-number {
+    flex: 1;
+    width: auto;
+  }
+  .issue-pull-form .secondary-button,
+  .issue-pull-unlink {
+    min-height: 44px;
+  }
+  .issues-actions .secondary-button {
+    min-height: 44px;
+  }
+  .issue-detail .icon-button,
+  .epic-detail .icon-button,
+  .modal .icon-button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  /* Every tracker control this PR adds or touches, including the dialog actions that do not
+     use .secondary-button. `height` is explicit so a more specific desktop rule cannot win. */
+  .issues-view .secondary-button,
+  .issues-view .primary-button,
+  .issues-view .issues-search,
+  .issues-view .issue-epic,
+  .issues-view .issues-project,
+  .issues-view .picker-trigger,
+  .issues-project-picker .picker-trigger,
+  .issues-view .issues-more,
+  .issues-view .inline-alert button,
+  .issues-view .empty-state button,
+  .issues-view .issue-pull-unlink,
+  .modal .issue-form-actions button,
+  .modal .archive-confirm-actions button,
+  .modal .issue-form .archive-button,
+  .archived-projects button,
+  .connection-row:has(.chief-name-input) button {
+    min-height: 44px;
+    height: 44px;
+  }
+  .issues-view .icon-button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .issues-search::-webkit-search-cancel-button {
+    width: 44px;
+    height: 44px;
+  }
+  .issue-pull-link {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-self: stretch;
+  }
+  /* A 44x44 checkbox hit area; the 36x20 switch drawing sits centered inside it. */
+  .issue-tracker-row {
+    min-height: 44px;
+  }
+  .issue-tracker-row input.switch {
+    width: 44px;
+    height: 44px;
+    background: transparent;
+  }
+  .issue-tracker-row input.switch::before {
+    content: "";
+    position: absolute;
+    top: 12px;
+    left: 4px;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 14%);
+    transition: background 120ms ease;
+  }
+  .issue-tracker-row input.switch::after {
+    top: 14px;
+    left: 6px;
+  }
+  .issue-tracker-row input.switch:checked {
+    background: transparent;
+  }
+  .issue-tracker-row input.switch:checked::before {
+    background: var(--blue);
+  }
+  .issue-tracker-row input.switch:checked::after {
+    transform: translateX(16px);
+  }
+  .issues-actions .secondary-button,
+  .issues-search {
+    height: 44px;
+  }
+  .issue-form .input {
+    min-height: 44px;
+  }
+  .issue-form-actions button,
+  .archive-confirm-actions button {
+    min-height: 44px;
+  }
+  .issue-comment-box .primary-button {
+    width: 100%;
+    min-height: 44px;
+  }
+  .issues-project {
+    max-width: 100%;
+  }
+  .issues-title {
+    display: -webkit-box;
+    overflow: hidden;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+  }
+}
+
 /* Dialogs */
 .modal {
   width: calc(100% - 32px);
@@ -2895,6 +3714,16 @@ code.summary-label {
 @media (max-width: 760px) {
   .gate-form .input {
     font-size: 16px;
+  }
+  .connection-row:has(.chief-name-input) {
+    flex-wrap: wrap;
+  }
+  .connection-row:has(.chief-name-input) .connection-label {
+    flex: 1 0 100%;
+  }
+  .connection-row:has(.chief-name-input) .chief-name-input {
+    flex: 1;
+    min-width: 0;
   }
 }
 .repository-picker:has(.repository-toolbar) {
