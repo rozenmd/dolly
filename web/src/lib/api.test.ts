@@ -1,10 +1,21 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import type { Live } from "../../../src/transcript";
+import { onBuildChanged, onSignedOut } from "./auth-state";
 import { sessionNoticeMessage, workerReportMessage } from "../../../src/child-report-message";
 import { sessionWaitMessage } from "../../../src/ci-wait-message";
 import { INTERRUPT_NOTE_BLOCK } from "../../../src/interrupt-message";
-import { readSessions, Snapshot, turnsFromSnapshot, sessionBody, queueFromSnapshot } from "./api";
+import {
+  authDevices,
+  authState,
+  readSessions,
+  request,
+  RequestError,
+  Snapshot,
+  turnsFromSnapshot,
+  sessionBody,
+  queueFromSnapshot,
+} from "./api";
 import { spawnedThreadId } from "./session-threads";
 import {
   COMPACTION_ENTRY_KIND,
@@ -1197,5 +1208,224 @@ describe("browser session index", () => {
         updatedAt: 1,
       },
     ]);
+  });
+});
+
+/** One API answer, as the Worker sends it: JSON, a status, and whatever headers it carries. */
+function answer<Body>(
+  body: Body,
+  { status = 200, headers = {} }: { status?: number; headers?: Record<string, string> } = {},
+) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("sign-in answers", () => {
+  it("raises the reload prompt only for a build that differs from the first one seen", async () => {
+    const builds: string[] = [];
+    const stop = onBuildChanged((build) => builds.push(build));
+
+    const send = async (build?: string) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          answer({ ok: true }, build ? { headers: { "X-Dolly-Build": build } } : {}),
+        ),
+      );
+
+      await request("/anything").catch(() => undefined);
+    };
+
+    // The first answer's value is the baseline this page runs; two answers later, a different one
+    // is a deploy and an answer with no stamp at all is not.
+    await send("wiring-one");
+    const baseline = builds.length;
+
+    await send();
+    expect(builds).toHaveLength(baseline);
+
+    await send("wiring-two");
+    expect(builds.slice(baseline)).toEqual(["wiring-two"]);
+
+    await send("wiring-two");
+    await send();
+    expect(builds.slice(baseline)).toEqual(["wiring-two"]);
+
+    stop();
+  });
+
+  it("reads the build from /api/auth's answer when the header is missing", async () => {
+    const builds: string[] = [];
+    const stop = onBuildChanged((build) => builds.push(build));
+    const github = { connected: false } as const;
+
+    const read = async (build?: string) => {
+      const body =
+        build === undefined
+          ? { github, ownerClaimed: false, user: null }
+          : { github, ownerClaimed: false, user: null, build };
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => answer(body)),
+      );
+
+      await authState();
+    };
+
+    await read("auth-one");
+    const baseline = builds.length;
+
+    await read("auth-one");
+    await read();
+    expect(builds).toHaveLength(baseline);
+
+    await read("auth-two");
+    expect(builds.slice(baseline)).toEqual(["auth-two"]);
+
+    stop();
+  });
+
+  it("names a revoked sign-in's code and tells the app, and leaves other 401s alone", async () => {
+    const signedOut = vi.fn();
+    const stop = onSignedOut(signedOut);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        answer({ error: "Signed out on another device", code: "session_revoked" }, { status: 401 }),
+      ),
+    );
+
+    const revoked = await request("/auth").catch((cause: Error) => cause);
+
+    expect(revoked).toBeInstanceOf(RequestError);
+
+    if (!(revoked instanceof RequestError)) throw new Error("expected a RequestError");
+
+    expect(revoked.status).toBe(401);
+    expect(revoked.code).toBe("session_revoked");
+    expect(revoked.message).toBe("Signed out on another device");
+    expect(signedOut).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => answer({ error: "Sign in to dolly." }, { status: 401 })),
+    );
+
+    const plain = await request("/auth").catch((cause: Error) => cause);
+
+    if (!(plain instanceof RequestError)) throw new Error("expected a RequestError");
+
+    expect(plain.status).toBe(401);
+    expect(plain.code).toBeUndefined();
+    // Today's behaviour: a 401 without the code changes nothing about the sign-in.
+    expect(signedOut).toHaveBeenCalledTimes(1);
+
+    stop();
+  });
+
+  it("reads an older server's /api/auth answer, which names neither a build nor a sid", async () => {
+    const builds = vi.fn();
+    const stop = onBuildChanged(builds);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        answer({
+          github: {
+            connected: true,
+            owner: "octocat",
+            appSlug: "dolly-test",
+            installUrl: "https://github.com/apps/dolly-test/installations/new",
+            settingsUrl: "https://github.com/settings/apps/dolly-test",
+            ingress: null,
+            senders: ["octocat"],
+          },
+          ownerClaimed: true,
+          user: { login: "octocat" },
+        }),
+      ),
+    );
+
+    const state = await authState();
+
+    expect(state.user).toEqual({ login: "octocat" });
+    expect(state.build).toBeUndefined();
+    expect(state.sid).toBeUndefined();
+    // No build anywhere in the answer, so no reload prompt: a new page on an older server is quiet.
+    expect(builds).not.toHaveBeenCalled();
+
+    stop();
+  });
+
+  it("reads the device list as the contract names it", async () => {
+    const calls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        calls.push(String(input));
+
+        return answer({
+          devices: [
+            {
+              id: "currentbrowserid000022",
+              label: "Firefox on macOS",
+              country: "IE",
+              createdAt: 1,
+              lastUsedAt: 2,
+              adopted: false,
+              current: true,
+            },
+            {
+              id: "otherbrowserid00000002",
+              label: "",
+              country: null,
+              createdAt: 3,
+              lastUsedAt: 4,
+              adopted: true,
+              current: false,
+            },
+          ],
+        });
+      }),
+    );
+
+    const list = await authDevices();
+
+    // The contract names the route with its `/api` prefix once: `request` adds the one on the wire.
+    expect(calls).toEqual(["/api/auth/devices"]);
+    expect(list.devices.map((device) => [device.id, device.current, device.country])).toEqual([
+      ["currentbrowserid000022", true, "IE"],
+      ["otherbrowserid00000002", false, null],
+    ]);
+  });
+
+  it("refuses an answer that is not a device list, and keeps the outage's status", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => answer({ error: "Unavailable" }, { status: 502 })),
+    );
+
+    const failure = await authDevices().catch((cause: Error) => cause);
+
+    expect(failure).toBeInstanceOf(RequestError);
+
+    if (!(failure instanceof RequestError)) throw new Error("expected a RequestError");
+
+    expect(failure.status).toBe(502);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => answer({ devices: "one" })),
+    );
+    await expect(authDevices()).rejects.toThrow();
   });
 });

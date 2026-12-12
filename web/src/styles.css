@@ -228,9 +228,15 @@ select.input {
 }
 
 /* Layout */
+.app-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
 .app-shell {
   display: flex;
-  height: 100dvh;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
 }
 .sidebar {
@@ -3724,6 +3730,7 @@ code.summary-label {
   .connection-row:has(.chief-name-input) .chief-name-input {
     flex: 1;
     min-width: 0;
+    min-height: 44px;
   }
 }
 .repository-picker:has(.repository-toolbar) {
@@ -5304,5 +5311,150 @@ label.connection-row {
   }
   .prompt-images.multiple .prompt-image img {
     max-height: 120px;
+  }
+}
+
+/* Sign-in: the banner above the shell, and Account's "Browsers signed in" block. */
+.auth-banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  background: #3a2f16;
+  color: #f4e8cd;
+}
+.auth-banner.signed-out {
+  background: #3a1c1c;
+  color: #ffdcdc;
+}
+.auth-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+/* Inside the sign-in card the notice is a block of its own, not a band across the window. */
+.gate-card .auth-banner {
+  border: 1px solid rgb(255 120 120 / 45%);
+  border-radius: 8px;
+}
+.auth-banner .secondary-button {
+  flex: none;
+}
+.signed-in-browsers {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.device-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.device-row {
+  margin-bottom: 0;
+}
+.device-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  /* The label is the server's reading of a User-Agent: long and unbroken is still text. */
+  overflow-wrap: anywhere;
+}
+.device-current {
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #232323;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.device-skeleton {
+  display: grid;
+  gap: 8px;
+}
+.device-skeleton .connection-row {
+  margin-bottom: 0;
+  min-height: 56px;
+  opacity: 0.4;
+}
+.device-error {
+  margin-bottom: 0;
+}
+.device-confirm {
+  margin-bottom: 0;
+}
+.device-confirm-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+.danger-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 7px 14px;
+  border: 1px solid rgb(255 120 120 / 45%);
+  border-radius: 8px;
+  background: #4a1d1d;
+  color: #ffdede;
+  font-weight: 500;
+}
+.danger-button:hover {
+  background: #5a2323;
+}
+.device-everywhere {
+  justify-self: start;
+}
+@media (max-width: 760px) {
+  /* Rows stack and every control in this block is a full-width, 44-tall target. */
+  .device-row,
+  .device-confirm {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .device-confirm-actions {
+    flex-direction: column;
+  }
+  .signed-in-browsers button,
+  .auth-banner button {
+    width: 100%;
+    min-height: 44px;
+  }
+  /* The GitHub row's Sign out is the same action as a browser row's: the same target size. */
+  .account-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .account-row .secondary-button {
+    width: 100%;
+    min-height: 44px;
+  }
+  /* The gate's own buttons are the one thing a signed-out phone can press. */
+  .gate-card button,
+  .gate-card a.primary-button {
+    min-height: 44px;
+  }
+  .device-everywhere {
+    justify-self: stretch;
+  }
+  /* Two lines at most: the banner never pushes the header off a phone screen. */
+  .auth-banner {
+    align-items: stretch;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .auth-banner-text {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
   }
 }

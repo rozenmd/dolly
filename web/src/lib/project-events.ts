@@ -1,5 +1,7 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SOCKET_SIGNED_OUT } from "../../../src/auth-contract";
+import { reportSignedOut } from "./auth-state";
 
 /** One change to the tracker, as `GET /api/projects/events` announces it. */
 const ProjectsEventSchema = Schema.Struct({
@@ -70,7 +72,16 @@ export function watchProjects(
       onClose?.(event?.code);
 
       // The Worker closes 1000 when the tracker is switched off; the caller rereads the switch and
-      // hides the feed. Any other close is a dropped connection and retries with the capped backoff.
+      // hides the feed. A revoked sign-in (4001) is not retried either: the page shows the gate, and
+      // a new socket would only be refused. Any other close is a dropped connection and retries
+      // with the capped backoff.
+      if (event?.code === SOCKET_SIGNED_OUT) {
+        stopped = true;
+        reportSignedOut();
+
+        return;
+      }
+
       if (event?.code !== 1000)
         timer = setTimeout(connect, Math.min(1000 * 2 ** attempts++, 30_000));
     };
