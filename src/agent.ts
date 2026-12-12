@@ -6169,7 +6169,10 @@ export class Agent extends DurableObject<Env> {
    * A `publicId` this build cannot read names no object, so the thread takes `owner`'s own path,
    * which rewrites the record with a conversation (`admitGitHub`).
    */
-  private async githubObjectHost(key: string): Promise<{ publicId?: string; inbox?: true }> {
+  private async githubObjectHost(
+    key: string,
+    enabled: boolean,
+  ): Promise<{ publicId?: string; inbox?: true }> {
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const thread = threads?.threads[key];
 
@@ -6180,8 +6183,6 @@ export class Agent extends DurableObject<Env> {
 
       return publicId === undefined ? {} : { publicId };
     }
-
-    const enabled = sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github");
 
     return enabled ? { inbox: true } : {};
   }
@@ -15423,9 +15424,17 @@ export class Agent extends DurableObject<Env> {
         // thread's inbox, which stores it before this answers GitHub and retries it until its
         // session took it. The switch gates CREATION only: an object-hosted thread keeps working
         // with it off, because its own record still names its session.
-        const host = yield* attempt("github.host", () =>
-          this.githubObjectHost(githubThreadKey(delivery)),
+        // The switch is read ONCE, here. With it off, the routing question is answered by the
+        // admission's own read of the thread record (`hostedElsewhere` below), so a switch-off
+        // webhook keeps main's exact numbers - no snapshot of its own, no second sql statement.
+        const enabled = sessionObjectKindEnabled(
+          yield* attempt("github.switch", () => this.sessionObjectsSetting()),
+          "github",
         );
+
+        const host = enabled
+          ? yield* attempt("github.host", () => this.githubObjectHost(githubThreadKey(delivery), enabled))
+          : {};
 
         if (host.inbox === true || host.publicId !== undefined) {
           const key = githubThreadKey(delivery);
@@ -15477,6 +15486,20 @@ export class Agent extends DurableObject<Env> {
         );
 
         if ("error" in admitted) return { status: 503 as const };
+
+        // Switch off, and the admission found a thread whose session lives in an object: that is
+        // still the inbox's delivery (the thread keeps working with the switch off), and the
+        // record it was routed from is the one read admission already made.
+        const elsewhere = "hostedElsewhere" in admitted ? String(admitted.id) : undefined;
+
+        if (elsewhere !== undefined) {
+          const key = githubThreadKey(delivery);
+          const accepted = yield* attempt("github.inbox", () => this.acceptInbox(key, delivery));
+
+          if (accepted === undefined || "error" in accepted) return { status: 503 as const };
+
+          return { status: 202 as const };
+        }
 
         const delivered = admitted;
 
