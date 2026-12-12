@@ -821,7 +821,7 @@ it("leaves a stopped turn as it is: no reply, and :eyes: still on (main's behavi
   ).toEqual(["reactions.add:eyes"]);
 }, 90_000);
 
-it("costs the chief owner hosts exactly what it did: one counted Slack event, no new state", async () => {
+it("handles one counted owner-hosted chief Slack event without rereading the chief", async () => {
   const { replies, chief } = fake();
 
   await SELF.fetch("https://worker/api/sessions", { headers });
@@ -870,7 +870,7 @@ it("costs the chief owner hosts exactly what it did: one counted Slack event, no
     delete: ops.delete.mock.calls.length,
     snapshot: snapshot.mock.calls.length,
     commit: commit.mock.calls.length,
-  }).toEqual({ get: 22, put: 3, list: 0, delete: 1, snapshot: 19, commit: 1 });
+  }).toEqual({ get: 21, put: 3, list: 0, delete: 1, snapshot: 19, commit: 1 });
 
   // SAFETY: a storage `get` spy records either one key or the array of keys it batched.
   const keys = ops.get.mock.calls.map((call) =>

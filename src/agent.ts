@@ -2516,10 +2516,21 @@ export class Agent extends DurableObject<Env> {
   >();
 
   private homesRecorded: boolean | undefined;
+  private homesFlagStored = false;
 
   private sessionObjectsCache: SessionObjectsSetting | undefined;
 
   private readonly remoteFacts: RemoteFacts;
+
+  private readonly trustedFacts = new Map<
+    string,
+    {
+      source: { parent: string } | { origin: SessionOriginRecord };
+      claim?: { key: string; owner: PullOwner | undefined; revision: number };
+    }
+  >();
+  private factsClaimRevision = 0;
+  private factsHomeRevision = 0;
 
   private readonly sidebarParents = new Map<string, string>();
 
@@ -3668,9 +3679,12 @@ export class Agent extends DurableObject<Env> {
   private async homesExist() {
     if (this.homesRecorded === true) return true;
 
-    this.homesRecorded = (await this.ctx.storage.get<boolean>(HOMES_KEY)) === true;
+    if ((await this.ctx.storage.get<boolean>(HOMES_KEY)) === true) {
+      this.homesRecorded = true;
+      this.homesFlagStored = true;
+    }
 
-    return this.homesRecorded;
+    return this.homesRecorded ?? false;
   }
 
   published() {
@@ -3749,34 +3763,60 @@ export class Agent extends DurableObject<Env> {
     const claimKey = pushedPullOwnerKey(pushedPull);
     const summaryKey = pushedPull === undefined ? undefined : pullSummaryKey(pushedPull);
 
-    const recorded = await this.ctx.storage.get<
-      string | ChiefRecord | SessionOriginRecord | CachedPullSummary
-    >([
-      remoteParentKey(publicId),
-      homeKey(publicId),
-      sessionOriginKey(publicId),
-      CHIEF_KEY,
-      ...(claimKey === undefined ? [] : [claimKey]),
-      ...(summaryKey === undefined ? [] : [summaryKey]),
-    ]);
+    const trusted = this.trustedFacts.get(publicId);
+    const revision = this.factsClaimRevision;
+    const homeRevision = this.factsHomeRevision;
+    const currentClaim = trusted?.claim;
+
+    const warmClaim =
+      currentClaim !== undefined &&
+      currentClaim.key === claimKey &&
+      currentClaim.revision === revision
+        ? currentClaim
+        : undefined;
+
+    const keys = [
+      ...(trusted === undefined
+        ? [remoteParentKey(publicId), homeKey(publicId), sessionOriginKey(publicId)]
+        : []),
+      ...(this.chiefRecordCache === undefined ? [CHIEF_KEY] : []),
+      ...(claimKey === undefined || warmClaim !== undefined ? [] : [claimKey]),
+      ...(summaryKey === undefined ||
+      (warmClaim !== undefined && canonicalSessionId(String(warmClaim.owner)) !== publicId)
+        ? []
+        : [summaryKey]),
+    ];
+
+    const recorded =
+      keys.length > 0
+        ? await this.ctx.storage.get<
+            PullOwner | ChiefRecord | SessionOriginRecord | CachedPullSummary
+          >(keys)
+        : undefined;
 
     // SAFETY: `remoteParentKey` holds the string `owner` recorded when it minted the home.
-    const parent = recorded.get(remoteParentKey(publicId)) as string | undefined;
+    const readParent = recorded?.get(remoteParentKey(publicId)) as string | undefined;
     // SAFETY: `homeKey` holds the session object's name, a string.
-    const home = recorded.get(homeKey(publicId)) as string | undefined;
+    const home = recorded?.get(homeKey(publicId)) as string | undefined;
     // SAFETY: `sessionOriginKey` holds `owner`'s own `SessionOriginRecord` (session-origin.ts).
-    const origin = recorded.get(sessionOriginKey(publicId)) as SessionOriginRecord | undefined;
+    const origin = recorded?.get(sessionOriginKey(publicId)) as SessionOriginRecord | undefined;
     // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts).
-    const chief = recorded.get(CHIEF_KEY) as ChiefRecord | undefined;
+    const readChief = recorded?.get(CHIEF_KEY) as ChiefRecord | undefined;
+
     // SAFETY: `claimKey` names `owner`'s `pr-owner:` record, a `PullOwner` (github.ts): written
     // only by `pullOwned`, and only after GitHub confirmed the head branch.
-    const claimed = claimKey === undefined ? undefined : recorded.get(claimKey);
+    const claimed =
+      warmClaim !== undefined
+        ? warmClaim.owner
+        : claimKey === undefined
+          ? undefined
+          : (recorded?.get(claimKey) as PullOwner | undefined);
 
     // SAFETY: `summaryKey` names a `pull-summary:` value `owner` itself stores (pull-summary.ts).
     const cached =
       summaryKey === undefined
         ? undefined
-        : (recorded.get(summaryKey) as CachedPullSummary | undefined);
+        : (recorded?.get(summaryKey) as CachedPullSummary | undefined);
 
     const pullClaimed =
       pushedPull !== undefined &&
@@ -3784,13 +3824,40 @@ export class Agent extends DurableObject<Env> {
       canonicalSessionId(String(claimed)) === publicId;
 
     const provenance =
-      parent !== undefined
-        ? ({ parent } as const)
+      trusted?.source ??
+      (readParent !== undefined
+        ? ({ parent: readParent } as const)
         : origin !== undefined
           ? ({ origin } as const)
-          : undefined;
+          : undefined);
 
-    if (home !== sessionObjectName(publicId) || provenance === undefined) return { stored: false };
+    if ((trusted === undefined && home !== sessionObjectName(publicId)) || provenance === undefined)
+      return { stored: false };
+
+    this.chiefRecordCache ??= readChief ?? null;
+    const chief = this.chiefRecordCache ?? undefined;
+    const parent = "parent" in provenance ? provenance.parent : undefined;
+
+    if (homeRevision === this.factsHomeRevision) {
+      const claim =
+        claimKey === undefined || revision !== this.factsClaimRevision
+          ? trusted?.claim
+          : { key: claimKey, owner: claimed, revision };
+
+      this.trustedFacts.delete(publicId);
+      this.trustedFacts.set(publicId, {
+        source: provenance,
+        ...(claim !== undefined && { claim }),
+      });
+
+      if (this.trustedFacts.size > 512) {
+        const oldest = this.trustedFacts.keys().next();
+
+        if (!oldest.done) this.trustedFacts.delete(oldest.value);
+      }
+    }
+
+    this.remoteFacts.checkParent(publicId, parent);
 
     const parentId = parent === undefined ? undefined : await this.sidebarParentOf(parent);
 
@@ -4803,8 +4870,10 @@ export class Agent extends DurableObject<Env> {
           }),
 
           [webOpenKey(publicId)]: plan.claimKey,
-          ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
+          ...(!this.homesFlagStored && { [HOMES_KEY]: true }),
         });
+
+        this.homesFlagStored = true;
 
         if (plan.chief === true) this.chiefRecordCache = { session: publicId };
       }
@@ -4819,22 +4888,72 @@ export class Agent extends DurableObject<Env> {
     const config = resolvedConfig(plan, publicId);
     const prompt = resolveRemoteIds(plan.prompt, publicId);
 
-    if (recorded === undefined)
-      searchShard =
-        (await this.parentSearchShard(
-          creation.kind === "worker" ? creation.searchShard : undefined,
-        )) ?? (await this.currentSearchShard());
+    const branches = branchesOf(publicId, config);
 
-    await this.ctx.storage.put({
-      [plan.claimKey]: {
-        ...plan.claim(publicId),
-        ...(searchShard !== undefined && { searchShard }),
-      },
-      [homeKey(publicId)]: sessionObjectName(publicId),
-      [remoteParentKey(publicId)]: plan.parent,
-      [childBranchKey(publicId)]: branchesOf(publicId, config),
-      ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
-    });
+    if (recorded === undefined) {
+      searchShard =
+        (await this.parentSearchShard(plan.searchShard)) ?? (await this.currentSearchShard());
+
+      await this.ctx.storage.put({
+        [plan.claimKey]: {
+          ...plan.claim(publicId),
+          ...(searchShard !== undefined && { searchShard }),
+        },
+        [homeKey(publicId)]: sessionObjectName(publicId),
+        [remoteParentKey(publicId)]: plan.parent,
+        [childBranchKey(publicId)]: branches,
+        ...(!this.homesFlagStored && { [HOMES_KEY]: true }),
+      });
+
+      this.homesFlagStored = true;
+    } else {
+      const home = sessionObjectName(publicId);
+
+      const records = await this.ctx.storage.get<string | string[]>([
+        homeKey(publicId),
+        remoteParentKey(publicId),
+        childBranchKey(publicId),
+      ]);
+
+      const assigned = records.get(childBranchKey(publicId));
+      const unchangedHome = records.get(homeKey(publicId)) === home;
+      const unchangedParent = records.get(remoteParentKey(publicId)) === plan.parent;
+
+      const unchangedClaim =
+        claimed !== undefined &&
+        !Predicate.isString(claimed) &&
+        "parentPublicId" in claimed &&
+        claimed.parentPublicId === plan.parent &&
+        "model" in claimed &&
+        claimed.model === plan.model &&
+        recorded.contentDigest === plan.contentDigest &&
+        recorded.searchShard === searchShard;
+
+      const unchangedBranches =
+        Array.isArray(assigned) &&
+        assigned.length === branches.length &&
+        assigned.every((branch, index) => branch === branches[index]);
+
+      if (!unchangedClaim || !unchangedBranches || !unchangedHome || !unchangedParent) {
+        this.trustedFacts.delete(publicId);
+        this.factsHomeRevision += 1;
+
+        await this.ctx.storage.put({
+          ...(!unchangedClaim && {
+            [plan.claimKey]: {
+              ...plan.claim(publicId),
+              ...(searchShard !== undefined && { searchShard }),
+            },
+          }),
+          ...(!unchangedBranches && { [childBranchKey(publicId)]: branches }),
+          ...(!unchangedHome && { [homeKey(publicId)]: home }),
+          ...(!unchangedParent && { [remoteParentKey(publicId)]: plan.parent }),
+        });
+
+        this.trustedFacts.delete(publicId);
+        this.factsHomeRevision += 1;
+      }
+    }
 
     this.homesRecorded = true;
 
@@ -5522,8 +5641,11 @@ export class Agent extends DurableObject<Env> {
 
     await this.armWebCreationRepair();
 
+    let minted = false;
+
     const answer = await this.ctx.storage.transaction(
       async (tx): Promise<GitHubSessionClaim | { error: string }> => {
+        minted = false;
         const recorded = await tx.get<string | GitHubSessionClaim>(plan.claimKey);
         const raced = claimedGitHubSession(recorded);
 
@@ -5566,8 +5688,10 @@ export class Agent extends DurableObject<Env> {
             review: claim.review === true,
             at: claim.at,
           }),
-          ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
+          ...(!this.homesFlagStored && { [HOMES_KEY]: true }),
         });
+
+        minted = true;
 
         return claim;
       },
@@ -5577,15 +5701,23 @@ export class Agent extends DurableObject<Env> {
 
     this.homesRecorded = true;
 
+    if (minted) this.homesFlagStored = true;
+
     await this.armWebCreationRepair();
 
     return { publicId: answer.publicId, claim: answer };
   }
 
   private async dropGitHubCreation(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
+    this.trustedFacts.delete(claim.publicId);
+    this.factsHomeRevision += 1;
+
     await this.ctx.storage.transaction(async (tx) => {
       await tx.delete([plan.claimKey, homeKey(claim.publicId), sessionOriginKey(claim.publicId)]);
     });
+
+    this.trustedFacts.delete(claim.publicId);
+    this.factsHomeRevision += 1;
   }
 
   private async beginGitHubCreation(
@@ -5907,18 +6039,15 @@ export class Agent extends DurableObject<Env> {
     return this.role === "owner" && this.homesRecorded === true;
   }
 
-  private async homedTarget(id: string): Promise<string | undefined> {
-    if (!this.homedPossible(id)) return undefined;
-
-    const publicId = parsePublicId(id);
-
-    if (publicId === undefined) return undefined;
+  private async homedIdentity(publicId: PublicSessionId) {
+    const factsKey = remoteFactsKey(publicId);
+    const cached = this.remoteFacts.cachedPresence(publicId);
 
     const recorded = await this.ctx.storage.get<unknown>([
       homeKey(publicId),
       remoteParentKey(publicId),
       sessionOriginKey(publicId),
-      remoteFactsKey(publicId),
+      ...(cached === undefined ? [factsKey] : []),
     ]);
 
     const home = recorded.get(homeKey(publicId));
@@ -5930,10 +6059,20 @@ export class Agent extends DurableObject<Env> {
       ),
     );
 
+    return { home, parent, origin, published: cached ?? recorded.has(factsKey) };
+  }
+
+  private async homedTarget(id: string): Promise<string | undefined> {
+    if (!this.homedPossible(id)) return undefined;
+
+    const publicId = parsePublicId(id);
+
+    if (publicId === undefined) return undefined;
+
+    const { home, parent, origin, published } = await this.homedIdentity(publicId);
+
     const known =
-      parent === undefined
-        ? origin !== undefined
-        : Schema.is(Schema.String)(parent) && recorded.has(remoteFactsKey(publicId));
+      parent === undefined ? origin !== undefined : Schema.is(Schema.String)(parent) && published;
 
     if (home !== sessionObjectName(publicId) || !known) return undefined;
 
@@ -6238,30 +6377,12 @@ export class Agent extends DurableObject<Env> {
     if (publicId === undefined || !isObjectSessionId(publicId))
       return { ok: false, error: noSuchSession(String(toId)) };
 
-    const recorded = await this.ctx.storage.get<unknown>([
-      homeKey(publicId),
-      remoteParentKey(publicId),
-      sessionOriginKey(publicId),
-      remoteFactsKey(publicId),
-    ]);
-
-    const home = recorded.get(homeKey(publicId));
-    const parent = recorded.get(remoteParentKey(publicId));
-
-    const origin = Option.getOrUndefined(
-      Schema.decodeUnknownOption(StoredCreatedSessionOrigin)(
-        recorded.get(sessionOriginKey(publicId)),
-      ),
-    );
+    const { home, parent, origin, published } = await this.homedIdentity(publicId);
 
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || edges.parent;
 
-    const publishedWorker =
-      web &&
-      !readOnly &&
-      Schema.is(Schema.String)(parent) &&
-      recorded.has(remoteFactsKey(publicId));
+    const publishedWorker = web && !readOnly && Schema.is(Schema.String)(parent) && published;
 
     if (home !== sessionObjectName(publicId) || (!created && !edge && !publishedWorker))
       return { ok: false, error: noSuchSession(String(toId)) };
@@ -7050,6 +7171,7 @@ export class Agent extends DurableObject<Env> {
           });
 
     await this.ctx.storage.put(key, publicId);
+    this.factsClaimRevision += 1;
 
     this.ctx.waitUntil(
       this.env.AGENT.getByName(sessionObjectName(publicId))
@@ -8959,6 +9081,11 @@ export class Agent extends DurableObject<Env> {
 
         const answer = await this.sendPullOwned(adopted.publicId, record);
 
+        if (answer.ok) {
+          this.invalidateFactsAck();
+          this.remoteFactsChanged();
+        }
+
         if (!answer.ok && answer.retry && attempts < PULL_OWNED_ATTEMPTS) {
           this.pullOwnedClaims.set(key, { ...record, attempts });
 
@@ -9900,7 +10027,10 @@ export class Agent extends DurableObject<Env> {
 
     const savedExpiry = startup?.get(SESSIONS_EXPIRY_KEY);
 
-    if (startup?.get(HOMES_KEY) === true) this.homesRecorded = true;
+    if (startup?.get(HOMES_KEY) === true) {
+      this.homesRecorded = true;
+      this.homesFlagStored = true;
+    }
 
     this.nextListExpiry =
       Schema.is(Schema.Number)(savedExpiry) && Number.isFinite(savedExpiry)
@@ -12786,6 +12916,7 @@ export class Agent extends DurableObject<Env> {
       await this.ctx.storage.put(records);
 
       if (this.role === "owner") {
+        this.factsClaimRevision += 1;
         this.draftWatchAt = nextDraftWatch;
         await Effect.runPromise(this.arm(this.harness.wake()));
         await this.draftWatch().opened({ repository, number, opener: String(id) });
@@ -16588,6 +16719,7 @@ export class Agent extends DurableObject<Env> {
       run.publicId !== undefined
         ? parsePublicId(run.publicId)
         : await this.ctx.storage.transaction(async (tx) => {
+            minted = false;
             const seen = this.decodeRunMarker(await tx.get<StoredRunMarker>(markerKey));
 
             if (seen === "unreadable") return undefined;
@@ -16604,7 +16736,7 @@ export class Agent extends DurableObject<Env> {
                 at: run.at,
               }),
               [markerKey]: id,
-              ...(this.homesRecorded !== true && { [HOMES_KEY]: true }),
+              ...(!this.homesFlagStored && { [HOMES_KEY]: true }),
             });
 
             minted = true;
@@ -16617,6 +16749,7 @@ export class Agent extends DurableObject<Env> {
 
     if (minted) {
       this.homesRecorded = true;
+      this.homesFlagStored = true;
 
       await this.armWebCreationRepair();
     }

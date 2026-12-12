@@ -540,6 +540,10 @@ export class RemoteFacts {
     return this.loaded ? { ...this.counted } : undefined;
   }
 
+  cachedPresence(publicId: string): boolean | undefined {
+    return this.facts.has(publicId) ? true : this.loaded ? false : undefined;
+  }
+
   async one(publicId: string, homes: boolean): Promise<SessionFacts | undefined> {
     if (!homes) return undefined;
 
@@ -554,7 +558,9 @@ export class RemoteFacts {
   ): Promise<{ stored: boolean; counted: boolean; reviewOutcome?: true }> {
     const stored =
       this.facts.get(facts.publicId) ??
-      (await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
+      (this.loaded
+        ? undefined
+        : await this.storage.get<SessionFacts>(remoteFactsKey(facts.publicId)));
 
     const reviewOutcome = facts.reviewOutcome;
 
@@ -754,6 +760,13 @@ export class RemoteFacts {
     } while (start);
   }
 
+  checkParent(publicId: string, parent: string | undefined) {
+    this.checked.add(publicId);
+
+    if (parent === undefined) this.parents.delete(publicId);
+    else this.parents.set(publicId, parent);
+  }
+
   private async loadParents() {
     if (!this.parentsPending) return;
 
@@ -772,9 +785,7 @@ export class RemoteFacts {
       for (const id of batch) {
         const parent = found.get(remoteParentKey(id));
 
-        this.checked.add(id);
-
-        if (parent !== undefined) this.parents.set(id, parent);
+        this.checkParent(id, parent);
       }
     }
 

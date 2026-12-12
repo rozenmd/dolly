@@ -1180,11 +1180,11 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
   expect(count("slack:profile")).toBe(5);
 
   expect(count(homeKey(id))).toBe(1);
-  expect(count(CHIEF_KEY)).toBe(1);
+  expect(count(CHIEF_KEY)).toBe(0);
   expect(count(identity)).toBe(4);
 
-  expect(keys.length - 11).toBeGreaterThanOrEqual(0);
-  expect(keys.length - 11).toBeLessThanOrEqual(6);
+  expect(keys.length - 10).toBeGreaterThanOrEqual(0);
+  expect(keys.length - 10).toBeLessThanOrEqual(6);
 
   expect(
     await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>

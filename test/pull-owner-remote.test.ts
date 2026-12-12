@@ -1,6 +1,7 @@
 import { createPrivateKey } from "node:crypto";
 import { env } from "cloudflare:workers";
 import {
+  SELF,
   createExecutionContext,
   reset,
   runDurableObjectAlarm,
@@ -13,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { mockFetch } from "./titles";
+import { headers, signIn } from "./session";
 import { ingress } from "../src/ingress";
 import { GitHubIngress } from "../src/github-ingress";
 import type { GitHubRequest } from "../src/github-contracts";
@@ -21,6 +23,7 @@ import { mintObjectSessionId } from "../src/session-id";
 import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { sessionStatusKey } from "../src/session-status";
 import { PullWatches } from "../src/pull-watch";
+import { PR_SETTLE_MS } from "../src/ci-wait";
 import { Agent } from "../src/agent";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -73,6 +76,7 @@ let sent: Sent[] = [];
 const pull = { number: 8, draft: true, merged: false };
 
 let conclusion = "success";
+let checksPending = false;
 
 let opened = 0;
 
@@ -159,11 +163,29 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
   if (path === `/repos/${repository}/commits/${HEAD}/check-runs`)
     return Response.json({
       total_count: 1,
-      check_runs: [{ ...checkRun, conclusion }],
+      check_runs: [
+        {
+          ...checkRun,
+          ...(checksPending ? { status: "in_progress", conclusion: null } : { conclusion }),
+        },
+      ],
     });
 
   if (path === `/repos/${repository}/commits/${HEAD}/status`)
     return Response.json({ state: "success", statuses: [] });
+
+  if (path === `/repos/${repository}/actions/runs/99`)
+    return Response.json({
+      id: 99,
+      name: "Release",
+      status: checksPending ? "in_progress" : "completed",
+      conclusion: checksPending ? null : "success",
+      head_sha: HEAD,
+      run_attempt: 1,
+      html_url: `https://github.com/${repository}/actions/runs/99`,
+    });
+
+  if (path === `/repos/${repository}/actions/runs/99/jobs`) return Response.json({ jobs: [] });
 
   if (path === "/graphql") {
     if (body.includes("markPullRequestReadyForReview")) {
@@ -438,6 +460,7 @@ beforeEach(async () => {
   refs.clear();
   foreign.clear();
   conclusion = "success";
+  checksPending = false;
   pull.number = 8;
   pull.draft = true;
   pull.merged = false;
@@ -1581,3 +1604,156 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
 
   Agent.prototype.ownerPullAuthority = realAuthority;
 }, 120_000);
+
+it("reconciles acknowledged facts when a retried PR claim succeeds despite a failed reverse refresh", async () => {
+  const refresh = vi
+    .spyOn(Agent.prototype, "refreshSidebarFacts")
+    .mockRejectedValue(new Error("refresh interrupted"));
+
+  let blocked = true;
+  mockFetch(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    if (url.hostname === "api.github.com") {
+      if (blocked && url.pathname === `/repos/${repository}/pulls/${pull.number}`)
+        return new Response("Not available yet", { status: 404 });
+
+      return fakeGitHub(url, init);
+    }
+
+    return model(await modelRequest(init));
+  });
+
+  const { publicId, stub } = await remoteChild();
+
+  await expect.poll(() => occurrences(stub, publicId, "Opened"), { timeout: 10_000 }).toBe(1);
+  await expect
+    .poll(() => runInDurableObject(stub, (agent) => agent["factsAck"]), { timeout: 10_000 })
+    .toContain(`"number":${pull.number}`);
+  expect((await owner().remoteFact(publicId))?.row.pullRequest).toBeUndefined();
+  expect(await ownerStored(prOwnerKey())).toBeUndefined();
+
+  blocked = false;
+  await runInDurableObject(stub, (agent) => agent["flushPullOwned"]());
+  expect(await ownerStored(prOwnerKey())).toBe(publicId);
+  await expect.poll(() => refresh.mock.calls.length).toBe(1);
+  await expect
+    .poll(() => owner().remoteFact(publicId), { timeout: 5_000 })
+    .toMatchObject({ pullClaimed: true, row: { pullRequest: { number: pull.number } } });
+}, 30_000);
+
+it.each([
+  { kind: "pr_checks", timeout: false },
+  { kind: "pr_checks", timeout: true },
+  { kind: "workflow_run", timeout: false },
+  { kind: "workflow_run", timeout: true },
+] as const)(
+  "resumes a homed $kind wait once after eviction (timeout: $timeout)",
+  async ({ kind, timeout }) => {
+    await signIn();
+    await owner().setSessionObjects(false, undefined, { web: true });
+    checksPending = true;
+    const publicId = await createSession();
+    expect(publicId).toHaveLength(16);
+
+    const stub = () => env.AGENT.getByName(sessionObjectNameOf(publicId));
+
+    const wait = () =>
+      runInDurableObject(stub(), (agent) => {
+        const conversation = agent["adopted"]?.conversation;
+
+        if (conversation === undefined) throw new Error("No adopted web session");
+
+        return agent["ciWaiter"].current(conversation);
+      });
+
+    const wakes: string[] = [];
+    const marker = "Restarted session handled CI";
+    mockFetch(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+
+      if (url.hostname === "api.github.com") return fakeGitHub(url, init);
+
+      const { lastUser, lastIsTool } = await modelRequest(init);
+
+      if (lastIsTool) return answer("Registered the CI wait");
+
+      if (lastUser.includes("[CI wait ")) {
+        wakes.push(lastUser);
+
+        return answer(marker);
+      }
+
+      return sse({
+        type: "function_call",
+        id: "fc_wait",
+        call_id: "call_wait",
+        name: "wait_for",
+        arguments: JSON.stringify({
+          kind,
+          repository,
+          timeout_minutes: 2,
+          ...(kind === "pr_checks" ? { number: pull.number } : { run_id: 99 }),
+        }),
+      });
+    });
+
+    const response = await SELF.fetch(`https://worker/api/sessions/${publicId}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content: "Wait for CI then report", requestId: crypto.randomUUID() }),
+    });
+
+    expect(response.status).toBe(202);
+    await expect
+      .poll(() => occurrences(stub(), publicId, "Registered the CI wait"), { timeout: 2_500 })
+      .toBe(1);
+
+    const pending = await wait();
+
+    if (pending === undefined) throw new Error("The web session did not persist its CI wait");
+
+    await abortAllDurableObjects();
+    expect((await wait())?.id).toBe(pending.id);
+    expect(await ownerStored(prOwnerKey())).toBeUndefined();
+    checksPending = timeout;
+
+    if (kind === "pr_checks" && !timeout) {
+      const nudges = vi.spyOn(Agent.prototype, "nudgeCi");
+      expect(
+        await githubHook("check_suite", {
+          action: "completed",
+          installation: { id: 7 },
+          repository: { full_name: repository },
+          check_suite: { head_sha: HEAD, pull_requests: [] },
+        }),
+      ).toBe(202);
+      expect(nudges).not.toHaveBeenCalled();
+      expect((await wait())?.id).toBe(pending.id);
+    }
+
+    await abortAllDurableObjects();
+    const firstAlarm = Date.parse(timeout ? pending.timeout : pending.next_poll) + 1_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(firstAlarm);
+    expect(await runDurableObjectAlarm(stub())).toBe(true);
+
+    if (kind === "pr_checks" && !timeout) {
+      await expect.poll(async () => (await wait())?.last_seen).toContain("1 passed");
+      expect(wakes).toEqual([]);
+      await abortAllDurableObjects();
+      clock.mockReturnValue(firstAlarm + PR_SETTLE_MS + 1_000);
+      expect(await runDurableObjectAlarm(stub())).toBe(true);
+    }
+
+    await expect.poll(() => occurrences(stub(), publicId, marker), { timeout: 2_500 }).toBe(1);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toContain(
+      timeout ? "Timed out" : kind === "pr_checks" ? "checks passed" : "success",
+    );
+    expect(await wait()).toBeUndefined();
+
+    await abortAllDurableObjects();
+    await runDurableObjectAlarm(stub());
+    expect(await occurrences(stub(), publicId, marker)).toBe(1);
+  },
+);

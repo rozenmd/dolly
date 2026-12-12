@@ -363,6 +363,47 @@ it("sends to a published worker spawned by another session", async () => {
   expect(await occurrences(sessionObjectNameOf(target.id), target.id, message)).toBe(1);
 }, 60_000);
 
+it("reads publication once in a cold identity batch, and omits it when facts are loaded", async () => {
+  const parent = await webSessionInOwner();
+  await owner().setSessionObjects(true);
+
+  const target = await owner().spawnChild(parent.publicId, {
+    content: "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  if (!target || "error" in target) throw new Error(`spawn refused: ${JSON.stringify(target)}`);
+
+  await expect.poll(() => owner().remoteFact(target.id)).toMatchObject({ running: false });
+
+  const unpublished = mintObjectSessionId();
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [homeKey(unpublished)]: sessionObjectNameOf(unpublished),
+      [`child-parent:${unpublished}`]: parent.publicId,
+    }),
+  );
+  await abortAllDurableObjects();
+
+  const spies = await countStorage();
+  const targetOf = (id: string) => runInDurableObject(owner(), (agent) => agent["homedTarget"](id));
+
+  const factsReads = (id: string) =>
+    spies.get.mock.calls.map(getKeys).filter((keys) => keys.includes(remoteFactsKey(id)));
+
+  expect(await targetOf(target.id)).toBe(target.id);
+  expect(await targetOf(unpublished)).toBeUndefined();
+  expect(factsReads(target.id)).toHaveLength(1);
+  expect(factsReads(unpublished)).toHaveLength(1);
+
+  expect(await owner().remoteFact(target.id)).toBeDefined();
+  spies.get.mockClear();
+  expect(await targetOf(target.id)).toBe(target.id);
+  expect(await targetOf(unpublished)).toBeUndefined();
+  expect(factsReads(target.id)).toEqual([]);
+  expect(factsReads(unpublished)).toEqual([]);
+}, 60_000);
+
 it("refuses an unpublished worker, and writes nothing", async () => {
   const sender = await webSessionInOwner();
   const target = mintObjectSessionId();
@@ -504,7 +545,7 @@ it("reads one batched get on a miss, and nothing on a hit", async () => {
   expect(reads).toEqual([
     [`session:${target}`],
     [`child-parent:${target}`],
-    [homeKey(target), `child-parent:${target}`, sessionOriginKey(target), remoteFactsKey(target)],
+    [homeKey(target), `child-parent:${target}`, sessionOriginKey(target)],
     [homeKey(target)],
   ]);
   expect(total).toEqual({ get: 4, put: 0, list: 0, delete: 0 });
