@@ -795,7 +795,7 @@ export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 
 export type AutomationObjectRuns = {
   enabled: () => Promise<boolean>;
-  prearmRunRepair: () => Promise<number | undefined>;
+  prearmRunRepair: () => Promise<{ alarm: number; release: () => void }>;
   fenceRunPlacement: <T>(work: () => Promise<T>) => Promise<T>;
   scheduledRepairHorizonMs: number;
 
@@ -862,7 +862,8 @@ async function admit(
 
   const objectRuns = await runtime.objectRuns.enabled();
 
-  const claimAlarmAt = objectRuns ? await runtime.objectRuns.prearmRunRepair() : undefined;
+  const repair = objectRuns ? await runtime.objectRuns.prearmRunRepair() : undefined;
+  const claimAlarmAt = repair?.alarm;
 
   const retiringSchedule = [...runtime.objectLive].some(
     ([runKey, observed]) =>
@@ -872,10 +873,14 @@ async function admit(
       !observed.live,
   );
 
-  const commitClaim = (work: (tx: Tx) => Promise<Claim>) => {
+  const commitClaim = async (work: (tx: Tx) => Promise<Claim>) => {
     const commit = () => harness.commit(work, BACKGROUND_CONTEXT);
 
-    return retiringSchedule ? runtime.objectRuns.fenceRunPlacement(commit) : commit();
+    try {
+      return await (retiringSchedule ? runtime.objectRuns.fenceRunPlacement(commit) : commit());
+    } finally {
+      repair?.release();
+    }
   };
 
   const claim = await commitClaim(async (tx): Promise<Claim> => {

@@ -12312,6 +12312,7 @@ export class Agent extends DurableObject<Env> {
   private reconcileIndexedRepairs = false;
   private indexedRepairAt?: number;
   private indexedRepairRetryAt?: number;
+  private runRepairLeases = 0;
   private lateScheduledRepair?: Map<string, number>;
   private lateScheduleAlarmAt?: number;
 
@@ -12417,7 +12418,10 @@ export class Agent extends DurableObject<Env> {
 
     if (indexedDue) {
       this.indexedRepairRetryAt = firedAt;
-      this.indexedRepairAt = undefined;
+      this.indexedRepairAt =
+        this.runRepairLeases > 0
+          ? Math.max(Date.now(), firedAt ?? 0) + WEB_CREATION_REPAIR_MS
+          : undefined;
     }
 
     this.armedAt = undefined;
@@ -16473,9 +16477,20 @@ export class Agent extends DurableObject<Env> {
         );
 
         this.indexedRepairAt = alarm;
-        await Effect.runPromise(this.arm({ active: true }));
+        this.runRepairLeases++;
 
-        return alarm;
+        const release = () => {
+          this.runRepairLeases--;
+        };
+
+        try {
+          await Effect.runPromise(this.arm({ active: true }));
+
+          return { alarm, release };
+        } catch (error) {
+          release();
+          throw error;
+        }
       },
       start: (request) => this.startAutomationRun(request),
       marker: (automationId, runKey) =>
@@ -17565,13 +17580,13 @@ export class Agent extends DurableObject<Env> {
           const publicId = row.publicId;
           const stub = await this.homeStub(publicId);
 
-          const outcome =
+          const outcome: Awaited<ReturnType<Agent["automationRepairOutcome"]>> =
             stub === undefined
               ? { gone: true as const }
               : await this.waitForAutomationRpc(() => stub.automationRepairOutcome(publicId));
 
           const end =
-            outcome.gone === true
+            outcome.gone === true && marker !== "unreadable"
               ? { status: "failed" as const, error: "The run ended without reporting back" }
               : outcome.end;
 

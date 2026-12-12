@@ -5656,6 +5656,129 @@ it("clears a stale obligation left by an old-build settlement on a cold wake exa
   expect(await fireCold(next)).toEqual({ scans: 0, writes: 0 });
 });
 
+it.for([false, true])(
+  "keeps the claim's alarm when it fires before the claim commits (rollback: %s)",
+  async (rollback) => {
+    const requests = model(() => answer("Recovered the admitted run"));
+    await switchOn();
+
+    const automation = await create({ name: "Prearm claim race", prompt: "Do the thing" });
+    const request = "alarm-before-admission";
+
+    const deadline = await runInDurableObject(owner(), async (agent, state) => {
+      const objectRuns = agent["automations"]["host"].objectRuns;
+      const prearm = objectRuns.prearmRunRepair;
+      const paused = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+
+      const pause = vi.spyOn(objectRuns, "prearmRunRepair").mockImplementationOnce(async () => {
+        const armed = await prearm();
+        paused.resolve();
+        await resume.promise;
+
+        return armed;
+      });
+
+      const interrupt = vi
+        .spyOn(agent, "startAutomationRun")
+        .mockRejectedValueOnce(new Error("owner interrupted before placement"));
+
+      const admission = expect(agent.automationRun(automation.id, request)).rejects.toThrow(
+        "owner interrupted before placement",
+      );
+
+      try {
+        await paused.promise;
+
+        const pending = await state.storage.getAlarm();
+
+        if (pending === null) throw new Error("the claim was not pre-armed");
+        vi.spyOn(Date, "now").mockReturnValue(pending);
+        await agent.alarm({ scheduledTime: pending, isRetry: false, retryCount: 0 });
+
+        const index = await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+        expect(index?.automations[automation.id]?.repairAt).toBeUndefined();
+      } finally {
+        resume.resolve();
+
+        try {
+          await admission;
+        } finally {
+          pause.mockRestore();
+          interrupt.mockRestore();
+        }
+      }
+
+      const index = await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+      expect(index?.automations[automation.id]?.repairAt).toEqual(expect.any(Number));
+
+      return await state.storage.getAlarm();
+    });
+
+    expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
+
+    if (deadline === null) throw new Error("the committed repair obligation has no alarm");
+
+    if (rollback) await switchOff();
+    await abortAllDurableObjects();
+    vi.spyOn(Date, "now").mockReturnValue(deadline);
+    await runInDurableObject(owner(), (agent) =>
+      agent.alarm({ scheduledTime: deadline, isRetry: false, retryCount: 0 }),
+    );
+
+    await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
+    expect(await runsOf(automation.id)).toHaveLength(1);
+    expect(requests).toHaveLength(1);
+  },
+);
+
+it.for([false, true])(
+  "keeps a begun run live when its marker is unreadable and the local home is missing (rollback: %s)",
+  async (rollback) => {
+    const requests = model((_, request) => hang(request));
+    await switchOn();
+
+    const automation = await create({ name: "Unknown creation evidence", prompt: "Do the thing" });
+    const run = await runByHand(automation.id);
+    const id = run.body.sessionId;
+
+    expect(run.status).toBe(202);
+
+    if (id === undefined) throw new Error("missing recorded session");
+
+    const key = `manual:${run.requestId}`;
+    await expect
+      .poll(() => object(id).automationBeginState(`automation:${automation.id}:${key}`))
+      .toBe("begun");
+    await expect.poll(() => requests.length).toBe(1);
+
+    const deadline = await runInDurableObject(owner(), async (_, state) => {
+      await state.storage.put(`create-open:run:${automation.id}:${key}`, { unknown: true });
+      await state.storage.delete(homeKey(id));
+
+      return await state.storage.getAlarm();
+    });
+
+    if (deadline === null) throw new Error("missing recovery alarm");
+
+    if (rollback) await switchOff();
+    await abortAllDurableObjects();
+    const now = deadline + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    await runInDurableObject(owner(), (agent) =>
+      agent.alarm({ scheduledTime: deadline, isRetry: false, retryCount: 0 }),
+    );
+
+    expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running", sessionId: id });
+    expect(
+      await runInDurableObject(owner(), (_, state) => state.storage.getAlarm()),
+    ).toBeGreaterThan(now);
+    expect(requests).toHaveLength(1);
+  },
+);
+
 const recoveryOrigins = ["manual", "webhook", "one-off", "recurring"] as const;
 
 it.for(
