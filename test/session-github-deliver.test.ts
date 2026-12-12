@@ -181,7 +181,8 @@ it("keeps the newest deliveries, and reads liveness from the delivery's own task
     agent["harness"].commit(async (tx) => {
       const state = await tx.doc(GitHubDeliveries);
 
-      for (let i = 0; i < GITHUB_DELIVERY_KEYS_MAX; i += 1)
+      // Entries OLDER than the reply window: only the bounded count applies to them.
+      for (let i = 0; i < GITHUB_DELIVERY_KEYS_MAX + 8; i += 1)
         state.deliveries[`old:${i}`] = {
           task: state.deliveries[deliveryKey(delivery)]!.task,
           at: i,
@@ -193,9 +194,11 @@ it("keeps the newest deliveries, and reads liveness from the delivery's own task
 
   const record = await deliveriesOf(publicId);
 
-  expect(Object.keys(record ?? {})).toHaveLength(GITHUB_DELIVERY_KEYS_MAX);
+  // Everything younger than the reply window, plus at most `GITHUB_DELIVERY_KEYS_MAX` older keys.
+  expect(Object.keys(record ?? {})).toHaveLength(GITHUB_DELIVERY_KEYS_MAX + 2);
   expect(record?.[deliveryKey(comment(12))]).toBeDefined();
   expect(record?.["old:0"]).toBeUndefined();
+  expect(record?.[`old:${GITHUB_DELIVERY_KEYS_MAX + 7}`]).toBeDefined();
 
   // Live is the task's own state: the delivery just taken is pending, so it is live; a key this
   // object has no record of is not live at all.

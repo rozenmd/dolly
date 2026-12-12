@@ -186,6 +186,7 @@ import {
   previousReviewOf,
   reviewThreadDeliveryKey,
   GITHUB_DELIVERY_KEYS_MAX,
+  GITHUB_DELIVERY_REPLY_MS,
   readGitHubHandoffAnswer,
   REMOTE_HANDOFF_ATTEMPTS,
   readGitHubPromptAnswer,
@@ -15060,14 +15061,21 @@ export class Agent extends DurableObject<Env> {
       });
 
       const at = Date.now();
-      // The newest keys only, oldest dropped: a redelivery GitHub still retries is days old, not
-      // hundreds of deliveries old (see GitHubDeliveries).
+      // A REPLY CACHE, not the dedupe: the inbox's `seen` decides whether a delivery runs at all.
+      // Everything younger than the reply window is kept, and at most `GITHUB_DELIVERY_KEYS_MAX`
+      // older entries beyond it (oldest dropped first), so a retried call always finds its task and
+      // the doc stays bounded.
 
-      const kept = Object.entries({ ...state.deliveries, [key]: { task: created, at } })
-        .sort(([, left], [, right]) => right.at - left.at)
+      const entries = Object.entries({ ...state.deliveries, [key]: { task: created, at } }).sort(
+        ([, left], [, right]) => right.at - left.at,
+      );
+
+      const fresh = entries.filter(([, entry]) => at - entry.at < GITHUB_DELIVERY_REPLY_MS);
+      const older = entries
+        .filter(([, entry]) => at - entry.at >= GITHUB_DELIVERY_REPLY_MS)
         .slice(0, GITHUB_DELIVERY_KEYS_MAX);
 
-      state.deliveries = Object.fromEntries(kept);
+      state.deliveries = Object.fromEntries([...fresh, ...older]);
 
       return created;
     }, BACKGROUND_CONTEXT);

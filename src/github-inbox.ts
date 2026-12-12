@@ -118,8 +118,11 @@ export const GitHubDeliveries = defineDoc<{
   checkpointWhen: () => false,
 });
 
-/** How many deliveries one session object remembers. */
-export const GITHUB_DELIVERY_KEYS_MAX = 256;
+/** How many deliveries one session object remembers beyond the reply window below. */
+export const GITHUB_DELIVERY_KEYS_MAX = 1_024;
+
+/** The reply window: every delivery younger than this is remembered, whatever the count. */
+export const GITHUB_DELIVERY_REPLY_MS = 7 * 24 * 60 * 60_000;
 
 /**
  * What `Agent.githubDeliver` answers `owner`: the task running this delivery, "not yet" while this
