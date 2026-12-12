@@ -15482,11 +15482,14 @@ export class Agent extends DurableObject<Env> {
 
     const inObject = await this.previousReviewObject(review);
 
-    if (
-      inObject !== undefined &&
-      (!inObject.delivered ||
-        (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) !== false)
-    ) {
+    // Read once, before the branch: whether the predecessor's object still runs its delivery.
+    // `undefined` is "it could not answer" - a restart, a crash, an older build.
+    const live =
+      inObject === undefined || !inObject.delivered
+        ? undefined
+        : await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey);
+
+    if (inObject !== undefined && (!inObject.delivered || live !== false)) {
       // Register on the predecessor's own object before answering "not yet": its turn end calls
       // `owner.githubReviewEnded`, which wakes this review at once. The waiting task's own
       // 15-minute sleep is only the backstop, for the one end a notification cannot cover (an
@@ -15495,7 +15498,17 @@ export class Agent extends DurableObject<Env> {
         .githubWaitForReview(githubThreadKey(review))
         .catch(() => undefined);
 
-      return { notYet: true };
+      // Registering runs that object's own sweep (`sweepEndedReviews`), which is where an end it
+      // never managed to report is found and sent. The send is a nudge, and a nudge cannot replace
+      // the task it lands in while that task is awake - this call IS that task, running its own ask.
+      // So when this pass could not read whether the predecessor was live, ask once more now that the
+      // sweep has run: an end that landed here is used here, and the review runs instead of sleeping
+      // another backoff (a quarter of an hour for a review `owner` hosts).
+      const ended =
+        live === undefined &&
+        (await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey)) === false;
+
+      if (!ended) return { notYet: true };
     }
 
     return await Effect.runPromise(
