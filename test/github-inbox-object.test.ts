@@ -742,6 +742,37 @@ it("delivers a delivery accepted while the alarm was disarmed once the next acce
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:101", "taken:102"]);
 }, 90_000);
 
+it("re-arms a lost inbox alarm on redelivery without running the delivery twice", async () => {
+  await switchGitHubOn();
+
+  const key = threadKey();
+  const inbox = inboxOf(key);
+  const { order } = recordDeliveries();
+
+  await runInDurableObject(inbox, async (object, state) => {
+    expect(await object.accept(key, comment(101))).toEqual({ accepted: true, duplicate: false });
+    await state.storage.deleteAlarm();
+  });
+  expect(await runDurableObjectAlarm(inbox)).toBe(false);
+  expect(await inboxKeysOf(inbox, "pending:")).toHaveLength(1);
+
+  await runInDurableObject(inbox, async (object, state) => {
+    expect(await object.accept(key, comment(101))).toEqual({ accepted: true, duplicate: true });
+    expect(await state.storage.getAlarm()).not.toBeNull();
+  });
+  await expect
+    .poll(async () => (await inboxKeysOf(inbox, "pending:")).length, { timeout: 25_000 })
+    .toBe(0);
+  expect(order).toEqual(["101"]);
+  expect(await tasksOf(await hostedSession(key))).toHaveLength(1);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:101"]);
+
+  await runInDurableObject(inbox, async (object, state) => {
+    expect(await object.accept(key, comment(101))).toEqual({ accepted: true, duplicate: true });
+    expect(await state.storage.getAlarm()).toBeNull();
+  });
+}, 90_000);
+
 it("logs an unreadable pending record once, leaves it as it is, and still delivers the rest", async () => {
   await switchGitHubOn();
 

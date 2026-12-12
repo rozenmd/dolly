@@ -32,6 +32,10 @@ const DRAIN_SLOW_AFTER_MS = 24 * 60 * 60_000;
 const STUCK_LOG_MS = 24 * 60 * 60_000;
 const STUCK_WEEK_MS = 7 * 24 * 60 * 60_000;
 
+function pendingKey(key: string, at: number): string {
+  return `${PENDING_PREFIX}${String(at).padStart(15, "0")}:${key}`;
+}
+
 export function githubInboxName(threadKey: string): string {
   const encode = (text: string) => new TextEncoder().encode(text);
 
@@ -122,21 +126,26 @@ export class GitHubInbox extends DurableObject<Env> {
     const seenKey = `${SEEN_PREFIX}${key}`;
 
     const duplicate = await this.ctx.storage.transaction(async (tx) => {
-      if ((await tx.get(seenKey)) !== undefined) return true;
+      const seenAt = await tx.get<number>(seenKey);
+
+      if (seenAt !== undefined) {
+        if ((await tx.getAlarm()) === null && (await tx.get(pendingKey(key, seenAt))) !== undefined)
+          await tx.setAlarm(Date.now());
+
+        return true;
+      }
 
       const at = Date.now();
-      const pendingKey = `${PENDING_PREFIX}${String(at).padStart(15, "0")}:${key}`;
 
       await tx.put({
         [seenKey]: at,
-        [pendingKey]: { thread: threadKey, delivery, at } satisfies Pending,
+        [pendingKey(key, at)]: { thread: threadKey, delivery, at } satisfies Pending,
         ...(stored === undefined && { [THREAD_KEY]: threadKey }),
       });
+      await tx.setAlarm(at);
 
       return false;
     });
-
-    if (!duplicate) await this.ctx.storage.setAlarm(Date.now());
 
     return { accepted: true, duplicate };
   }
