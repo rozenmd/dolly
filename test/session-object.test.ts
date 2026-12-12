@@ -2,6 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import { env } from "cloudflare:workers";
 import {
   reset,
+  SELF,
   runInDurableObject,
   runDurableObjectAlarm,
   abortAllDurableObjects,
@@ -12,12 +13,12 @@ import * as Schema from "effect/Schema";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { attachmentPath } from "../src/attachment-files";
+import { signInBrowser } from "./session";
 import { mockFetch } from "./titles";
 import { mintPublicId, type PublicSessionId } from "../src/session-id";
 import { sessionObjectNameOf } from "./session-id";
 import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
-import { NOT_IN_A_SESSION } from "../src/owner-services";
 import { sessionMetadataKey } from "../src/model-defaults";
 import { AutomationRunDoc } from "../src/automations";
 import { OwnerInputDoc } from "../src/automation-tool";
@@ -529,7 +530,7 @@ it("offers an adopted session its own children, and records no second conversati
   expect(offered.filter((tool) => CHILD_TOOLS.has(tool)).sort()).toEqual([...CHILD_TOOLS].sort());
 
   expect(offered).toContain("mcp");
-  expect(offered).not.toContain("connections");
+  expect(offered).toContain("connections");
 
   expect(await stub.children(publicId)).toMatchObject({ children: [], total: 0 });
 
@@ -743,9 +744,13 @@ it("checks out, attaches and opens a pull request with the App state owner lends
     throw new Error(`unexpected GitHub request ${url.pathname}`);
   });
 
-  const { publicId, name, stub } = spawned();
+  await owner().setSessionObjects(false, undefined, { web: true });
+  const created = await owner().createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
 
-  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  if ("error" in created) throw new Error(created.error);
+  const { publicId } = created;
+  const { name, stub } = spawned(publicId);
+  const { cookie } = await signInBrowser("workspace-route");
 
   const prepared: string[] = [];
   const ran: Array<{ sandbox: string; command: string }> = [];
@@ -785,23 +790,20 @@ it("checks out, attaches and opens a pull request with the App state owner lends
 
   await stub.workspace(publicId, { action: "checkout", repository });
 
-  expect(
-    await stub.workspace(publicId, { action: "open_pull_request", title: "Fix", body: "Details" }),
-  ).toEqual({
-    error:
-      "Opening a pull request from this route is not available for this session yet; push the branch and open the pull request with the github tool",
-  });
-  expect(ran).toEqual([]);
+  const openDraft = (sessionCookie: string) =>
+    SELF.fetch(`https://worker/api/sessions/${publicId}/workspace`, {
+      method: "POST",
+      headers: { Cookie: sessionCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "open_pull_request", title: "Fix", body: "Details" }),
+    });
 
-  expect(
-    await runInDurableObject(stub, (agent) =>
-      agent["runWorkspace"](agent["adopted"]!.conversation, {
-        action: "open_pull_request",
-        title: "Fix",
-        body: "Details",
-      }),
-    ),
-  ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 428, draft: true } });
+  expect((await openDraft("")).status).toBe(401);
+  const response = await openDraft(cookie);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    ok: true,
+    result: { kind: "pull_request", number: 428, draft: true },
+  });
 
   expect(ran).toEqual([
     { sandbox: publicId, command: `git push origin HEAD:'refs/heads/dolly/session-${publicId}'` },
@@ -824,7 +826,96 @@ it("checks out, attaches and opens a pull request with the App state owner lends
   expect(recorded.owner).toBeDefined();
   expect(recorded.created).toMatchObject({ repository, number: 428 });
 
+  await runInDurableObject(stub, (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const workspace = await tx.doc(ConversationWorkspace, agent["adopted"]!.conversation);
+
+      workspace.config = workspaceConfig({ repository }, publicId, { readOnly: true });
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(await (await openDraft(cookie)).json()).toMatchObject({ ok: false, code: "read_only" });
+  expect(creates).toHaveLength(1);
+
   expect((await keys(name)).filter((key) => key.startsWith("github:"))).toEqual([]);
+}, 30_000);
+
+it("refuses to restart a shared workspace from an owner-hosted worker", async () => {
+  const parent = await webParent();
+  const worker = await webParent();
+  const conversation = await ownerConversationOf(worker);
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = await tx.doc(ConversationWorkspace, conversation);
+      state.config = workspaceConfig({ repository: "example/project" }, worker);
+      state.sharedWith = parent;
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(
+    await owner().workspace(worker, { action: "restart", discardUncheckpointed: true }),
+  ).toEqual({
+    error:
+      "This session works in another session's checkout; restart that session's workspace instead",
+  });
+}, 30_000);
+
+it("uses the owner's public base in links to children of a homed session", async () => {
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("slack:public-base-url", "https://dolly.example/"),
+  );
+  await owner().setSessionObjects(false, undefined, { web: true });
+  const created = await owner().createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
+
+  if ("error" in created) throw new Error(created.error);
+  const { stub } = spawned(created.publicId);
+
+  const worker = await stub.spawnChild(created.publicId, {
+    content: "Do the worker's thing",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(worker).toMatchObject({
+    url: expect.stringMatching(/^https:\/\/dolly\.example\/session\//),
+  });
+}, 30_000);
+
+it("lets an owner-typed turn list connections from a homed web session", async () => {
+  const requests: string[] = [];
+  mockFetch(async (_, init) => {
+    requests.push(await new Response(init?.body).text());
+
+    return requests.length === 1
+      ? toolCall("connections", { action: "list" })
+      : answer("Listed connections");
+  });
+  await owner().setSessionObjects(false, undefined, { web: true });
+  const created = await owner().createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
+
+  if ("error" in created) throw new Error(created.error);
+  const { stub } = spawned(created.publicId);
+
+  await runInDurableObject(stub, async (agent) => {
+    const conversation = agent["adopted"]?.conversation;
+
+    if (conversation === undefined) throw new Error("No adopted conversation");
+
+    await agent["harness"].commit(async (tx) => {
+      const doc = await tx.doc(AgentDoc, conversation);
+
+      if (Array.isArray(doc.tools)) doc.tools = doc.tools.filter((name) => name !== "connections");
+
+      if (Array.isArray(doc.modelTools))
+        doc.modelTools = doc.modelTools.filter((name) => name !== "connections");
+    }, BACKGROUND_CONTEXT);
+  });
+  await stub.prompt(created.publicId, "List connections", crypto.randomUUID());
+
+  await expect
+    .poll(() => requests.at(-1), { timeout: 8000 })
+    .toContain(JSON.stringify(JSON.stringify({ mcpServers: [] })));
+  expect(requests[0]).toContain('"name":"connections"');
 }, 30_000);
 
 it("restarts a checkout it owns, and never one it shares with another session", async () => {
@@ -1308,7 +1399,7 @@ it("offers a session object the mcp tool and the owner's servers in its prompt",
   expect(prompts[0]).toContain("Connected MCP servers, usable through the mcp tool");
   expect(prompts[0]).toContain(`- linear (Linear, ${MCP_URL}): tools not loaded yet`);
   expect(prompts[0]).toContain('"name":"mcp"');
-  expect(prompts[0]).not.toContain('"name":"connections"');
+  expect(prompts[0]).toContain('"name":"connections"');
 
   expect((await keys(name)).filter((key) => key.startsWith("mcp:"))).toEqual([]);
   expect(await storageText(name)).not.toContain(MCP_HEADER);
@@ -2055,7 +2146,11 @@ it("keeps a fresh borrow's header value out of the title it saves", async () => 
   });
 }, 20_000);
 
-it("forwards papercut writes and reads to the owner's one log, and still refuses resolving", async () => {
+it("forwards papercut writes and reads to the owner's one log, and resolves in the owner log", async () => {
+  const seeded = await runInDurableObject(owner(), (agent) =>
+    agent["papercuts"].log({ kind: "improvement", message: "An owner papercut", source: "agent" }),
+  );
+
   const requests: string[] = [];
 
   mockFetch(async (_, init) => {
@@ -2066,9 +2161,9 @@ it("forwards papercut writes and reads to the owner's one log, and still refuses
 
     if (requests.length === 2) return toolCall("papercuts", { action: "list" });
 
-    if (requests.length === 3) return toolCall("papercuts", { action: "resolve", id: "unknown" });
+    if (requests.length === 3) return toolCall("papercuts", { action: "resolve", id: seeded.id });
 
-    return answer("Logged, listed and refused");
+    return answer("Logged, listed and resolved");
   });
 
   const { publicId, name, stub } = spawned();
@@ -2078,13 +2173,18 @@ it("forwards papercut writes and reads to the owner's one log, and still refuses
 
   await expect
     .poll(() => transcriptOf(stub, publicId), { timeout: 8000 })
-    .toContain("Logged, listed and refused");
+    .toContain("Logged, listed and resolved");
 
   const transcript = await transcriptOf(stub, publicId);
 
   expect(transcript).toContain(`worker:${publicId}:agent`);
 
-  expect(transcript).toContain(NOT_IN_A_SESSION);
+  expect(
+    await row(
+      "owner",
+      "SELECT resolution_reason FROM app_papercuts WHERE message = 'An owner papercut'",
+    ),
+  ).toEqual({ resolution_reason: "fixed" });
 
   expect(
     await row(
