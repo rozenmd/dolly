@@ -1331,6 +1331,33 @@ describe("sign-in answers", () => {
     stop();
   });
 
+  it("reads a signed-out answer, which names the build and a null sid", async () => {
+    const github = {
+      connected: true,
+      owner: "octocat",
+      appSlug: "dolly-test",
+      installUrl: "https://github.com/apps/dolly-test/installations/new",
+      settingsUrl: "https://github.com/settings/apps/dolly-test",
+      ingress: null,
+      senders: ["octocat"],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        answer({ github, ownerClaimed: true, user: null, sid: null, build: "a1b2c3d" }),
+      ),
+    );
+
+    const state = await authState();
+
+    // The Worker sends `sid: null` when nothing is signed in; the page has to parse that, or the
+    // gate it just reached would read as an unreachable server.
+    expect(state.user).toBeNull();
+    expect(state.sid).toBeNull();
+    expect(state.build).toBe("a1b2c3d");
+  });
+
   it("reads an older server's /api/auth answer, which names neither a build nor a sid", async () => {
     const builds = vi.fn();
     const stop = onBuildChanged(builds);

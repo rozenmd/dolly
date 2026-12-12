@@ -56,8 +56,8 @@ type Settings = {
   github: Connected;
   update: (github: Connected) => void;
   signOut: () => void;
-  /** This sign-in's sid, from the answer the page loaded with; absent on an older server. */
-  sid: string | undefined;
+  /** This sign-in's sid, from the answer the page loaded with; null or absent when it has none. */
+  sid: string | null | undefined;
 };
 
 const SettingsContext = createContext<Settings | null>(null);
@@ -213,7 +213,7 @@ export function AccountSettings() {
         </button>
       </div>
       {alert}
-      <SignedInBrowsers hasSid={sid !== undefined} onSignedOut={signOut} />
+      <SignedInBrowsers hasSid={Boolean(sid)} onSignedOut={signOut} />
       <ChiefName />
       <IssueTrackerSetting />
     </Section>
