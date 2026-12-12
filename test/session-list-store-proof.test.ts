@@ -9,8 +9,6 @@ import { headers, signIn } from "./session";
 const owner = () => env.AGENT.getByName("owner");
 const testSetting = env.DOLLY_TEST;
 
-// The production decision matters: DOLLY_TEST normally forces both a live comparison and a list
-// rebuild even inside the trust window. Set the binding again after a forced object restart.
 const production = () =>
   runInDurableObject(owner(), (agent) => {
     agent["env"].DOLLY_TEST = "0";
@@ -49,8 +47,6 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
       }, BACKGROUND_CONTEXT),
     );
 
-    // A full first listing establishes the complete SQL table. A pinned baseline can have an empty
-    // body and still require a 200 for changed counts after the trust window.
     expect((await list("all")).status).toBe(200);
     const scope = when !== "trust expiry" ? "active" : "pinned";
     const first = await list(scope);
@@ -72,8 +68,7 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
     await runInDurableObject(owner(), async (agent, state) => {
       const key = sessionMetadataKey(id);
       const metadata = await state.storage.get<SessionMetadata>(key);
-      // Deliberately bypass the writer. The fingerprint still matches and no dirty mark warns the
-      // SQL reader, so comparing SQL with the already-served body would silently re-certify it.
+
       await state.storage.put(key, {
         ...metadata,
         ...(when !== "trust expiry" ? { title: "Missed rename" } : { archived: true }),
@@ -88,7 +83,6 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
     });
 
     if (when === "trust expiry") {
-      // The fast production path is allowed to trust its existing in-memory baseline until expiry.
       expect((await list(scope, tag)).status).toBe(304);
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
     }
@@ -107,8 +101,7 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
         active: 0,
         archived: 1,
       });
-      // The authoritative pinned rebuild contains no rows to write back. A second tab carrying
-      // the old validator must not replace the repaired counts with the stale SQL counts.
+
       const secondTab = await list(scope, tag);
       expect(secondTab.status).toBe(200);
       expect(secondTab.headers.get("X-Dolly-Counts")).toBe(fresh.headers.get("X-Dolly-Counts"));
@@ -117,8 +110,6 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
 );
 
 it("preserves proven scope versions when a second cold tab or a lazy scope loads", async () => {
-  // Two tabs can share a validator. A startup that cannot offer one still needs a body,
-  // not a new generation. Warm both scopes first, as a prior tab with Pinned open would.
   const active = await list("active");
   const pinned = await list("pinned");
   const tags = { active: active.headers.get("ETag")!, pinned: pinned.headers.get("ETag")! };

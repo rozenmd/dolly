@@ -2,7 +2,6 @@ import { expect, test } from "./browser";
 
 type Feed = { send(message: string): void; close(): void };
 
-/** The sidebar's change feed as the page opened it, once it has. */
 let feeds: Feed[] = [];
 let state = "open";
 let lists = 0;
@@ -85,7 +84,6 @@ test("a reconnected feed catches up on changes it missed", async ({ page }) => {
   await expect(workspaces.getByLabel("Pull request open #8")).toBeVisible();
   await expect.poll(() => feeds.length).toBe(1);
 
-  // Merged while the feed was down: nothing announced it.
   state = "merged";
   feeds[0].close();
   await expect.poll(() => feeds.length, { timeout: 4000 }).toBe(2);

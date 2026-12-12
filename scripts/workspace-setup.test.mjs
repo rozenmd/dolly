@@ -16,7 +16,6 @@ import { test } from "node:test";
 
 const script = fileURLToPath(new URL("../container/setup.py", import.meta.url));
 
-/** npx's argv from container/dolly-npx: started from /, re-entering the caller's directory. */
 const launched = (npx, directory) => {
   const split = npx.indexOf("--") + 1;
 
@@ -95,7 +94,6 @@ fs.writeFileSync(process.env.SETUP_RESULT, JSON.stringify(process.argv.slice(2))
     assert.equal(result.status, 0, result.stderr);
     assertInstall(output, expected, root);
 
-    // Later shells run the same pinned release through the PATH shim.
     const name = manager.split("@")[0];
     const shim = join(shims, name);
     assert.equal(statSync(shim).mode & 0o111, 0o111);
@@ -129,7 +127,7 @@ for (const [name, hook, mode, reported] of [
     mkdirSync(join(root, ".agents"));
     writeFileSync(join(root, ".agents/setup"), hook, { mode });
     writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "npm@11.0.0" }));
-    // npx runs from /: record the install in the fixture.
+
     writeFileSync(join(root, "npx"), '#!/bin/sh\ntouch "$SETUP_ROOT/installed"\n', { mode: 0o755 });
     const shims = join(root, "shims");
     mkdirSync(shims);
@@ -214,7 +212,7 @@ test("keeps installing when the shim directory is not writable", (t) => {
   const root = mkdtempSync(join(tmpdir(), "dolly-setup-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@10.2.3" }));
-  // npx runs from /: record the install in the fixture.
+
   writeFileSync(join(root, "npx"), '#!/bin/sh\ntouch "$SETUP_ROOT/installed"\n', { mode: 0o755 });
 
   const result = spawnSync("python3", [script], {
@@ -233,7 +231,6 @@ test("keeps installing when the shim directory is not writable", (t) => {
   assert.ok(statSync(join(root, "installed")).isFile());
 });
 
-// The registry's releases for `npm view`, so yarn ranges resolve without the network.
 const published = {
   yarn: ["1.22.21", "1.22.22"],
   "@yarnpkg/cli-dist": ["4.0.0", "4.19.0"],
@@ -241,7 +238,6 @@ const published = {
 
 const realNpm = spawnSync("sh", ["-c", "command -v npm"], { encoding: "utf8" }).stdout.trim();
 
-/** A fake npm on PATH: answers `view` from {@link published}, passes anything else to npm. */
 function fakeNpm(root) {
   writeFileSync(
     join(root, "npm"),
@@ -311,7 +307,7 @@ for (const [name, manifest, lockfiles, expected] of [
     for (const lockfile of lockfiles) writeFileSync(join(root, lockfile), "");
 
     const output = join(root, "install.json");
-    // Answer the shim's --version probe; record the install.
+
     writeFileSync(
       join(root, "npx"),
       `#!${process.execPath}
@@ -379,7 +375,6 @@ test("keeps the checkout's .npmrc for npm, out of reach of its devEngines", (t) 
   const launcher = fileURLToPath(new URL("../container/dolly-npx", import.meta.url));
   const env = { ...process.env, XDG_CACHE_HOME: join(root, "cache") };
 
-  // Real npm: run in the checkout it refuses outright.
   const vetoed = spawnSync(realNpm, ["config", "get", "registry"], {
     cwd: root,
     env,
@@ -401,7 +396,6 @@ test("keeps the checkout's .npmrc for npm, out of reach of its devEngines", (t) 
   }
 });
 
-/** An npx that fails `times` calls (printing `error` when it does) and then behaves normally. */
 function failingNpx(root, times, error) {
   writeFileSync(
     join(root, "npx"),
@@ -422,7 +416,6 @@ else fs.writeFileSync(process.env.SETUP_RESULT, JSON.stringify(process.argv.slic
   );
 }
 
-/** A pnpm checkout whose install would run `--frozen-lockfile`, as setup builds it. */
 function pnpmCheckout(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "dolly-setup-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -436,7 +429,7 @@ function pnpmCheckout(t) {
 
 test("retries once without npx's cache when a fetch fails, keeping the real error", (t) => {
   const { root, shims, output } = pnpmCheckout(t);
-  // A fetch that failed leaves a half-written entry behind, which the retry must not reuse.
+
   mkdirSync(join(root, "npm-cache", "_npx", "half-written"), { recursive: true });
   writeFileSync(join(root, ".npmrc"), `cache=${join(root, "npm-cache")}\n`);
   failingNpx(root, 1, "npm error code EJSONPARSE\nnpm error Unexpected end of JSON input");
@@ -533,8 +526,7 @@ test("returns the installer's status while a background child still holds stderr
   const { root, shims } = pnpmCheckout(t);
   writeFileSync(join(root, "package.json"), "{}");
   rmSync(join(root, "pnpm-lock.yaml"));
-  // Block the descendant on a private FIFO, not a race against a short sleep.
-  // Its stdout must not keep the test runner's spawnSync pipe open either.
+
   assert.equal(spawnSync("mkfifo", [join(root, "hold")]).status, 0);
   writeFileSync(
     join(root, "npm"),

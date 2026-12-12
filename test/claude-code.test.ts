@@ -92,7 +92,6 @@ it("runs Claude sessions through Claude Code without the setup token or the Clau
   const bodies: string[] = [];
 
   vi.spyOn(ClaudeCode.prototype, "fetch").mockImplementation(async (request: Request) => {
-    // The session's automatic title takes the same transport; it isn't the turn under test.
     const title = await titleResponse(request);
 
     if (title) return title;
@@ -129,7 +128,7 @@ it("runs Claude sessions through Claude Code without the setup token or the Clau
   if (!request) throw new Error("Expected a request to Claude Code");
 
   expect(new URL(request.url).pathname).toBe("/v1/messages");
-  // No credential travels to the bridge: Claude Code's own token is swapped in on the way out.
+
   expect(JSON.stringify([...request.headers])).not.toContain("sk-ant-oat");
   expect(request.headers.get("x-api-key")).toBe(CLAUDE_CODE_API_KEY);
   expect(request.headers.get("x-dolly-session")).toBeTruthy();
@@ -138,16 +137,14 @@ it("runs Claude sessions through Claude Code without the setup token or the Clau
   const body = JSON.parse(bodies[0] ?? "{}");
   expect(body.model).toBe("claude-sonnet-5-5");
   expect(body.thread).toBeUndefined();
-  // Sonnet's default effort rides in output_config, not in a mid-conversation system message:
-  // the bridge accepts only user and assistant messages.
+
   expect(body.messages.map((message: { role: string }) => message.role)).toEqual(["user"]);
   expect(body.output_config?.effort).toBeTruthy();
   expect(JSON.stringify(body.messages)).toContain("hi there");
-  // Dolly's own tool names and prompt: Claude Code adds its identity itself.
+
   expect(body.tools.map((tool: { name: string }) => tool.name)).toContain("workspace");
   expect(JSON.stringify(body.system)).not.toContain("You are Claude Code");
 
-  // Switching back sends the next request straight to Anthropic again.
   await call("/auth/anthropic/transport", "PUT", { transport: "direct" });
   direct.mockImplementation(async () => reply("Hello directly"));
 
@@ -200,7 +197,6 @@ it("lets Claude Code reach only Anthropic, with the owner's token swapped in", a
     body: JSON.stringify({ model: "claude-haiku-5-5" }),
   };
 
-  // Not connected: nothing leaves.
   expect(
     (await outbound("https://api.anthropic.com/v1/messages?beta=true", claudeRequest)).status,
   ).toBe(401);
@@ -220,7 +216,6 @@ it("lets Claude Code reach only Anthropic, with the owner's token swapped in", a
   expect(upstream?.headers.get("anthropic-beta")).toContain("claude-code-20250219");
   expect(upstream?.body).toBe(JSON.stringify({ model: "claude-haiku-5-5" }));
 
-  // Claude Code's limit headers still feed the usage display.
   await expect
     .poll(async () => JSON.stringify(await (await call("/usage")).json()), { timeout: 4000 })
     .toContain('"usedPercent":25');
@@ -235,7 +230,6 @@ it("lets Claude Code reach only Anthropic, with the owner's token swapped in", a
   expect(sent).toHaveLength(1);
 });
 
-/** Rewrite every saved retitle_session declaration as the build before a deploy had it. */
 async function declareOldRetitle() {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const previous = (value: Json): Json => {
@@ -316,14 +310,12 @@ it("sends Claude Code the deployed tool definitions on an existing session's nex
   expect((await send("First")).status).toBe(202);
   await expect.poll(() => bodies.length, { timeout: 4000 }).toBe(1);
 
-  // The session declared its tools under the build before a deploy; the deploy restarts the object.
   await declareOldRetitle();
   await abortAllDurableObjects();
 
   expect((await send("Second")).status).toBe(202);
   await expect.poll(() => bodies.length, { timeout: 4000 }).toBe(2);
 
-  // The bridge gets one current list, which its Claude Code process is started with.
   const retitle = bodies[1]?.tools.filter((tool) => tool.name === "retitle_session");
 
   expect(retitle).toHaveLength(1);

@@ -101,8 +101,6 @@ it("keeps a readiness-expired warm list on the bounded stored path", async () =>
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
     const second = await list(tag, "all");
 
-    // The stored refresh proves the same rows; a 304 after that refresh is valid. What matters
-    // is that the due request did not take the full live path.
     expect([200, 304]).toContain(second.status);
 
     const page = log.mock.calls.find(([message]) => message === "session_list_page")?.[1];
@@ -139,7 +137,6 @@ it("rebuilds only the requested scope after restart before returning a bodyless 
   expect(await cold.text()).toBe("");
   expect(builds).toBe(1);
 
-  // The verified active scope cannot vouch for an unproven archived baseline.
   const log = vi.spyOn(console, "info").mockImplementation(() => {});
 
   const missing = await SELF.fetch("https://worker/api/sessions?scope=archived", {
@@ -187,8 +184,6 @@ it.each(["active", "pinned"])(
         digest: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
 
-      // Bypass the writer. The active case changes only row text; pinned's body remains [] while
-      // its counts change. Neither difference is allowed to hide behind an unchanged generation.
       if (scope === "pinned") await state.storage.put("sessions-expires-at", Date.now() - 1);
 
       const key = `session-meta:${id}`;

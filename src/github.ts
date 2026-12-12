@@ -88,7 +88,6 @@ import {
 
 const Connected = Schema.Struct({ app: App });
 
-/** The webhook profile a session object reads: its senders, never its signing secret. */
 const WebhookAccess = Schema.Struct({
   senders: WebhookProfile.fields.senders,
   reviews: WebhookProfile.fields.reviews,
@@ -127,10 +126,8 @@ const RepoVisibility = Schema.Struct({
   visibility: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-/** How long the list of repositories the App can reach (and their visibility) is reused. */
 const KNOWN_REPOSITORIES_MS = 5 * 60_000;
 
-/** A read_file result; lines, nextOffset and note describe a window of a longer file. */
 type FileRead = {
   kind: "file";
   path: string;
@@ -150,12 +147,10 @@ const FileResponse = Schema.Struct({
   size: Schema.Number,
 });
 
-/** A directory listing's files with their blob shas, for a file too large to inline. */
 const BlobListing = Schema.Array(
   Schema.Struct({ path: Schema.String, type: Schema.String, sha: Sha }),
 );
 
-/** A read_file result for one window of a file. */
 function fileRead(path: string, sha: string, window: FileWindow, totalLines?: number): FileRead {
   const note = describeWindow(window, totalLines).slice(window.text.length).trim();
   const result: FileRead = { kind: "file", path, sha, content: window.text };
@@ -196,7 +191,7 @@ const PullDetails = Schema.Struct({
   head: Schema.Struct({
     ref: Schema.String,
     sha: Sha,
-    // null when the fork the PR came from has been deleted.
+
     repo: Schema.optional(Schema.NullOr(Schema.Struct({ full_name: Schema.String }))),
   }),
   labels: Schema.Array(Schema.Struct({ name: Schema.String })),
@@ -265,24 +260,21 @@ const CheckRunOutput = Schema.NullOr(
 );
 
 const CheckRuns = Schema.Struct({
-  /** Every check run on the commit, so a page knows whether more follow. */
   total_count: Schema.optional(Schema.Number),
   check_runs: Schema.Array(
     Schema.Struct({
-      /** For GitHub Actions, the check run id is the job id read_job_log takes. */
       id: Schema.optional(Schema.Number),
       name: Schema.String,
       status: Schema.String,
       conclusion: Schema.NullOr(Schema.String),
       details_url: Schema.optional(Schema.NullOr(Schema.String)),
-      /** The GitHub App that reported the check: github-actions for Actions jobs. */
+
       app: Schema.optional(CheckRunApp),
       output: Schema.optional(CheckRunOutput),
     }),
   ),
 });
 
-/** The check run behind a check run id, to tell a non-Actions check from an absent job. */
 const CheckRun = Schema.Struct({
   id: Schema.Number,
   name: Schema.String,
@@ -302,14 +294,13 @@ const CombinedStatus = Schema.Struct({
 });
 
 const PullHead = Schema.Struct({
-  /** GitHub's GraphQL node id, for the draft-state mutations. */
   node_id: Schema.optional(Schema.String),
   html_url: Schema.optional(Schema.String),
   state: Schema.String,
   merged: Schema.optional(Schema.Boolean),
   merged_at: Schema.optional(Schema.NullOr(Schema.String)),
   draft: Schema.optional(Schema.Boolean),
-  /** Who opened it: this App's bot for a Dolly session's pull request. */
+
   user: Schema.optional(Schema.Struct({ login: Schema.String })),
   mergeable: Schema.optional(Schema.NullOr(Schema.Boolean)),
   mergeable_state: Schema.optional(Schema.String),
@@ -348,7 +339,6 @@ const WorkflowJobs = Schema.Struct({
   ),
 });
 
-/** One Actions job as list_workflow_jobs and read_job_log describe it. */
 const ActionsJob = Schema.Struct({
   id: Schema.Number,
   run_id: Schema.Number,
@@ -413,7 +403,6 @@ const CheckCountsResponse = Schema.Struct({
   ),
 });
 
-/** State, head and check counts by state from one 1-point GraphQL query. */
 const CHECK_COUNTS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -436,7 +425,6 @@ const CHECK_COUNTS_QUERY = `query($owner: String!, $name: String!, $number: Int!
   }
 }`;
 
-/** A pull request's state, size, mergeability, head checks and review threads in one read. */
 const PullSummaryResponse = Schema.Struct({
   data: Schema.NullOr(
     Schema.Struct({
@@ -541,13 +529,8 @@ const PULL_SUMMARY_QUERY = `query($owner: String!, $name: String!, $number: Int!
   }
 }`;
 
-/**
- * GraphQL's BigInt, as GitHub sends `fullDatabaseId`: the REST id, which outgrew the 32-bit
- * `databaseId`. Comment ids stay well below 2^53, so a number holds them exactly.
- */
 const GraphId = Schema.Union([Schema.String, Schema.Number]);
 
-/** A REST id from GraphQL's `fullDatabaseId`, or undefined when GitHub sent none usable. */
 function restId(value: string | number | null) {
   if (value === null) return undefined;
   const id = Number(value);
@@ -557,7 +540,6 @@ function restId(value: string | number | null) {
 
 const GraphActor = Schema.Struct({ login: Schema.String, __typename: Schema.String });
 
-/** One page of a pull request's review threads. */
 const ReviewThreadPage = Schema.Struct({
   pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean, endCursor: Schema.NullOr(Schema.String) }),
   nodes: Schema.Array(
@@ -594,7 +576,6 @@ const ReviewThreadsResponse = Schema.Struct({
   ),
 });
 
-/** Review threads past the first page; long-running PRs collect many resolved ones. */
 const REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -614,14 +595,11 @@ const REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: In
   }
 }`;
 
-/** Thread pages read at most, so a pathological PR can't stall a review. */
 const MAX_THREAD_PAGES = 20;
 
-/** Check runs GitHub serves in one page, and the pages a head's checks are read over. */
 const CHECKS_PER_PAGE = 100;
 const MAX_CHECK_PAGES = 10;
 
-/** Whether each review thread is resolved or outdated, keyed by its first comment's REST id. */
 const THREAD_STATES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -665,7 +643,6 @@ const ThreadStatesResponse = Schema.Struct({
   ),
 });
 
-/** Each review thread's node id, resolution and comments, to find the thread a comment is in. */
 const THREAD_LOOKUP_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -712,11 +689,6 @@ const ThreadLookupResponse = Schema.Struct({
   ),
 });
 
-/**
- * One page of a pull request's review threads with the author of each thread's first comment, for
- * the ready gate: it needs the author to tell a trusted finding from an outsider's, and the cursor
- * to read past the first 100 threads.
- */
 const TRUSTED_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -766,11 +738,6 @@ const RESOLVE_THREAD_MUTATION = `mutation($thread: ID!) {
   resolveReviewThread(input: { threadId: $thread }) { thread { isResolved } }
 }`;
 
-/**
- * The two mutations that change whether a pull request is a draft (docs.github.com GraphQL
- * reference: markPullRequestReadyForReview and convertPullRequestToDraft, "Pull requests"). Each
- * takes the pull request's node id; there is no REST endpoint for either.
- */
 const DRAFT_STATE_MUTATIONS = {
   mark_pull_request_ready: `mutation($pull: ID!) {
   markPullRequestReadyForReview(input: { pullRequestId: $pull }) { pullRequest { isDraft } }
@@ -819,7 +786,6 @@ const ResolveThreadResponse = Schema.Struct({
 
 type ThreadState = { resolved: boolean; outdated: boolean };
 
-/** One read of a pull request's conversation, held for its cursor's later pages. */
 type CommentSnapshot = {
   repository: string;
   number: number;
@@ -830,10 +796,10 @@ type CommentSnapshot = {
     reviews: number;
     threads: number;
     unresolved_threads: number | null;
-    /** Images in every body of the conversation, which list_pull_request_images reads. */
+
     images: number;
   };
-  /** The bodies as written, with their authors: what list_pull_request_images looks through. */
+
   sources: ImageSource[];
   note: string;
   pages: Json[][];
@@ -906,29 +872,21 @@ const PULL_REVIEW_QUERY = `query($owner: String!, $name: String!, $number: Int!)
   }
 }`;
 
-/** A GraphQL PullRequestState as the REST-shaped state waits compare. */
 function pullState(state: string): PullRequestState {
   if (state === "MERGED") return "merged";
 
   return state === "CLOSED" ? "closed" : "open";
 }
 
-/** A PR's cheap read: enough to see that checks are plainly still running, nothing more. */
 export type PullCheckCounts = {
   state: PullRequestState;
   headSha: string;
-  /** Count per uppercase GraphQL state (QUEUED, IN_PROGRESS, SUCCESS, FAILURE, PENDING...). */
+
   counts: { state: string; count: number }[];
-  /** GraphQL's MergeableState: MERGEABLE, CONFLICTING or UNKNOWN (not computed yet). */
+
   mergeable?: string;
 };
 
-/**
- * Whether a PR's head merges cleanly into its base, from REST's `mergeable` and `mergeable_state`.
- * GitHub computes it lazily after a push to either side: `mergeable: null` (or state "unknown")
- * means not known yet, never "fine". Only "dirty" is a conflict; "behind", "blocked" or "unstable"
- * still merge without one.
- */
 export type Mergeability = "conflicting" | "mergeable" | "unknown";
 
 export function mergeability(
@@ -944,33 +902,20 @@ export function mergeability(
   return "unknown";
 }
 
-/** One CI check as a wait sees it: a check run or a commit status, by name. */
 export type CiCheck = {
   name: string;
-  /** GitHub's raw status (check runs) or state (commit statuses), lowercase. */
+
   status: string;
   conclusion: string | null;
   url?: string;
 };
 
-/** A completed check run's conclusions that neither pass nor fail: the same rule pullReady uses. */
 const NEUTRAL_CONCLUSIONS = new Set(["neutral", "skipped"]);
 
-/**
- * Why a head commit's checks do not count as verified: one phrase per check that isn't a pass, or
- * a single phrase when the head has no checks at all. A completed check run passes with `success`,
- * `neutral` or `skipped` (the rule attention.ts pullReady applies to a rollup), and a commit status
- * passes with `success`. Pending, failed and waiting for a person's approval are not passes.
- *
- * It judges the checks that have reported on the head. A required check that has not reported at
- * all yet is invisible here: Dolly doesn't read branch protection, so a check nobody has started
- * cannot be waited for.
- */
 export function checkGaps(checks: readonly CiCheck[]): string[] {
   if (checks.length === 0)
     return ["no checks have run on the head commit, so nothing verified this change"];
 
-  // pullReady needs one check that actually passed, not only checks nobody ran.
   const passed = checks.some(
     (check) =>
       check.conclusion?.toLowerCase() === "success" ||
@@ -1004,15 +949,11 @@ export type PullChecks = {
   state: PullRequestState;
   headSha: string;
   checks: CiCheck[];
-  /**
-   * Whether the automatic review would skip this PR whatever its automation says: a draft this App
-   * did not open (a session's PR is reviewed while it is a draft), or a head branch in another
-   * repository (github-webhook.ts reviewEvent). Unset when unknown.
-   */
+
   unreviewable?: boolean;
-  /** Whether the head merges cleanly into the base (see mergeability). Unset when not read. */
+
   mergeability?: Mergeability;
-  /** The base branch, for a conflict wake's message. */
+
   baseRef?: string;
 };
 
@@ -1033,7 +974,6 @@ export type CiWorkflowRun = {
   }[];
 };
 
-/** Which run a workflow_run wait watches: an id, or a workflow plus the ref it ran for. */
 export type WorkflowRunTarget =
   | { runId: number }
   | { workflow: string; ref: string; createdAfter: number };
@@ -1044,23 +984,16 @@ function truncate(text: string, limit: number) {
     : `${text.slice(0, limit)}\n…[truncated ${text.length - limit} characters]`;
 }
 
-/** How much of one check run's output summary read_pull_request_checks returns. */
 const CHECK_SUMMARY_LIMIT = 1_500;
 
-/**
- * How many summary characters one read_pull_request_checks reply holds in all, so a pull request
- * with many checks still fits the tool's reply: the agent keeps only the first 51,200 bytes.
- */
 const CHECK_SUMMARIES_BUDGET = 12_000;
 
-/** Check run titles are short in practice, but GitHub doesn't bound them tightly. */
 const CHECK_TITLE_LIMIT = 200;
 
 const ACTIONS_APP = "github-actions";
 
 const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
 
-/** Where to read a check another GitHub App reported, since read_job_log reads only Actions jobs. */
 export function nonActionsCheckHint(app: string) {
   return `read_job_log reads only GitHub Actions jobs, and ${app} reported this check. Look at the check's own output (its title and summary in read_pull_request_checks) and its details_url, or use the provider's own tooling: if this session has a connected MCP server for that provider, read the build or run log through it.`;
 }
@@ -1078,12 +1011,6 @@ type CheckRunInput = {
     | undefined;
 };
 
-/**
- * Check runs as read_pull_request_checks returns them: failed checks first (other Apps' before
- * Actions', since read_job_log can't read theirs), so a reply cut short still shows them. Each
- * summary is cut to {@link CHECK_SUMMARY_LIMIT} and all of them share
- * {@link CHECK_SUMMARIES_BUDGET} in that order; a summary left out for it says so.
- */
 export function checkRunViews(runs: readonly CheckRunInput[]) {
   const ranked = runs
     .map((run, index) => {
@@ -1164,13 +1091,8 @@ const jwt = Effect.fn("GitHub.jwt")(function* (app: typeof App.Type) {
   return `${input}.${base64url(new Uint8Array(signature))}`;
 });
 
-/** Logs are streamed and windowed, but a runaway job's log still stops being read past this. */
 const MAX_JOB_LOG_BYTES = 64 * 1_048_576;
 
-/**
- * Download one Actions job log and window it. GitHub answers the API request with a redirect to a
- * short-lived signed URL, which is fetched without the installation token so it never leaves GitHub.
- */
 const downloadJobLog = (repository: string, jobId: number, token: string, range: JobLogRange) =>
   attempt("github.job_log", async (signal) => {
     const headers = new Headers({
@@ -1240,43 +1162,23 @@ const decode = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) =>
     ),
   );
 
-/** Reactions Dolly leaves on a /pi comment: eyes once admitted, rocket once answered. */
 export type CommentReaction = "eyes" | "rocket";
 
-/** The only pull request fields update_pull_request may send. */
 type PullRequestEdit = { title?: string; body?: string };
 
-/**
- * What a caller adds to an operation besides the request itself. The draft-state operations allow
- * only the session that opened a pull request, that session's parent session and the chief of
- * staff, so they need to know which session is asking and how to find a session's parent (an edge
- * the harness owns, which is why the caller supplies it). An automatic review passes its own
- * threads and the head it reviewed; a session read passes whether its model can look at images (a
- * text-only model gets a list instead of pictures) and the owner's stored secrets, which an image
- * URL may never contain (as web_fetch refuses).
- */
 export type ExecuteOptions = {
   ownThreadsOnly?: boolean;
   head?: string;
-  /** The session running the tool; absent for a request that isn't a session's. */
+
   caller?: number;
-  /** A session's parent session, or undefined for a top-level one. */
+
   parentOf?: ParentOf;
-  /**
-   * Cross-object draft authority, asked only when this object's own records would refuse: a
-   * session object holds no `pr-owner:` record for a pull request its child opened, so it asks
-   * `owner`, which holds every claim and every `child-parent:` edge. Absent in `owner` itself.
-   */
+
   authority?: DraftAuthority;
   canViewImages?: boolean;
   secrets?: readonly string[];
 };
 
-/**
- * Whether a session may change the draft state of a pull request this object's own records cannot
- * vouch for. The caller is that object's adopted public id, never tool input, and the answer comes
- * from `owner`'s own `pr-owner:`, `child-parent:` and `home:` records.
- */
 export type DraftAuthority = (
   repository: string,
   number: number,
@@ -1303,7 +1205,6 @@ type GitHubBody =
       comments: ReadonlyArray<Readonly<Record<string, string | number>>>;
     };
 
-/** The ingress Worker's webhook URL for a base URL, with or without the `/hooks/github` path. */
 export function ingressHook(url: string) {
   const base = url
     .trim()
@@ -1313,13 +1214,8 @@ export function ingressHook(url: string) {
   return Schema.decodeUnknownOption(WebhookUrl)(`${base}/hooks/github`);
 }
 
-/** How much of an image URL the text block shows: a signed link can be far longer than a line. */
 const MAX_SHOWN_URL_CHARS = 512;
 
-/**
- * The URL as displayed: the fetch always uses the whole one, but a URL that carries one of the
- * owner's stored secrets (which is refused, never fetched) must not print it either.
- */
 function shownImageUrl(url: string, secrets: readonly string[]) {
   const safe = secrets.reduce(
     (text, secret) => (secret.length >= 8 ? text.split(secret).join("[redacted]") : text),
@@ -1329,17 +1225,8 @@ function shownImageUrl(url: string, secrets: readonly string[]) {
   return safe.length > MAX_SHOWN_URL_CHARS ? `${safe.slice(0, MAX_SHOWN_URL_CHARS)}…` : safe;
 }
 
-/**
- * GitHub's refusal of a draft this repository can't have (its plan offers drafts in public
- * repositories only). Matched on the sentence GitHub sends, not on the word "draft": a branch named
- * `draft-…` or a title mentioning one must not turn a real 422 into a silent retry.
- */
 const DRAFT_UNSUPPORTED = /draft pull requests? (?:are|is) not supported/i;
 
-/**
- * Whether a create_pull_request failure is GitHub refusing a draft because this repository can't
- * have one: a 422 with that sentence, so the same request without the draft works.
- */
 export function draftUnsupported(error: OperationError) {
   const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
     error.details,
@@ -1350,36 +1237,14 @@ export function draftUnsupported(error: OperationError) {
   );
 }
 
-/**
- * Which session opened a pull request, in the Agent durable object's storage: written when a
- * session opens one, and the link a pull request's review findings are handed back through
- * (review-handoff.ts). The draft-state operations read it to find the sessions allowed to change
- * whether a pull request is a draft, and absent means a person opened it.
- *
- * `owner` is the only object that tells another session's pull request from its own, so a session
- * object writes its own copy for its own reads and registers the pull request with `owner`
- * (`pullOwned`), which is the copy every other reader uses.
- */
 export function pullOwnerKey(repository: string, number: number) {
   return `pr-owner:${repository.toLowerCase()}#${number}`;
 }
 
-/**
- * The value a `pr-owner:` key holds: the conversation ID of the session that opened the pull
- * request when that session lives in the object holding the key, or the public ID of one that
- * lives in its own object. An existing value — always a conversation ID — keeps reading as one.
- *
- * A schema as well as a type: every read of the key parses it at that boundary, so a value written
- * in either shape reads as what it is rather than as whichever half the caller expected.
- */
 export const PullOwner = Schema.Union([Schema.Number, Schema.String]);
 
 export type PullOwner = typeof PullOwner.Type;
 
-/**
- * A session's parent session, for the draft-state gate: a conversation ID in the object that
- * holds the pull request's owner, or that parent's public ID when it too lives elsewhere.
- */
 export type ParentOf = (session: PullOwner) => Promise<PullOwner | undefined>;
 
 function makeGitHub(
@@ -1389,44 +1254,27 @@ function makeGitHub(
   const setupPermit = Semaphore.makeUnsafe(1);
   const tokens = new Map<string, { value: string; expires: number }>();
 
-  /**
-   * list_pull_request_comments reads by cursor, so later pages never re-read GitHub. Cleared
-   * with the token cache, so a cursor never outlives the access that made its read.
-   */
   const commentSnapshots = new Map<string, CommentSnapshot>();
 
-  /**
-   * The last conversation read per pull request, for list_pull_request_images: it looks through
-   * the bodies a comments read already fetched instead of reading them again.
-   */
   const lastComments = new Map<string, CommentSnapshot>();
 
-  /**
-   * Drop expired conversation reads and keep both caches bounded: they live in this Durable Object
-   * for the session's life, so a cache that only ever grew would never shrink.
-   */
   const sweepComments = (now: number) => {
     pruneSnapshots(commentSnapshots, now, MAX_COMMENT_SNAPSHOTS);
     pruneSnapshots(lastComments, now, MAX_LAST_COMMENTS);
   };
 
-  /** Remember this pull request's conversation, newest last, within the cache's limit. */
   const keepComment = (key: string, snapshot: CommentSnapshot) => {
     lastComments.delete(key);
     lastComments.set(key, snapshot);
     pruneSnapshots(lastComments, Date.now(), MAX_LAST_COMMENTS);
   };
 
-  /** The allowlist this layer last read, so a borrowed policy change can clear what it built. */
   let allowedAccounts: readonly string[] | undefined;
 
-  // Stored policy is authoritative: absence or an empty list denies every owner.
   const accounts = Effect.gen(function* () {
     const raw = yield* attempt("github.accounts.read", () => storage.get("github:accounts"));
     const next = raw === undefined ? [] : yield* decode(GitHubAccounts.fields.accounts)(raw);
 
-    // A session object borrows this policy from `owner`, which can revoke an account at any time.
-    // Answers built under the old list must not answer for the new one: drop them when it changes.
     if (storage.refreshBorrowed !== undefined) {
       const changed =
         allowedAccounts !== undefined &&
@@ -1479,7 +1327,6 @@ function makeGitHub(
     return raw === undefined ? "" : yield* decode(WebhookUrl)(raw);
   });
 
-  // Who may run /dolly commands (and whose new PRs get reviewed). The secret stays server-side.
   const webhookAccess = Effect.gen(function* () {
     const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
 
@@ -1530,7 +1377,6 @@ function makeGitHub(
       }),
   );
 
-  /** A line window of a GET's raw body (`application/vnd.github.raw+json`), of any size. */
   const rawWindow = (range: FileRange) => (path: string, token: string) =>
     integrationWindow(
       `https://api.github.com${path}`,
@@ -1538,7 +1384,6 @@ function makeGitHub(
       range,
     );
 
-  /** The refusal every GitHub call gives for a repository owner `owner` has not allowed. */
   const accountRefusal = (repository: string) =>
     new OperationError({
       operation: "github.account",
@@ -1588,12 +1433,6 @@ function makeGitHub(
     return result.token;
   });
 
-  /**
-   * Names the guard has known to be non-public, kept across visibility rebuilds and allowlist
-   * changes: revoking an account does not erase what a session already read, so a name the guard
-   * once refused must not start looking safe to publish. It grants no access; only
-   * `knownRepositories()` reads it, for redaction and visibility labels.
-   */
   const guardInventory = new Map<string, KnownRepository>();
 
   const repositories = Effect.fn("GitHub.repositories")(function* () {
@@ -1651,8 +1490,6 @@ function makeGitHub(
           for (const repository of result.repositories) {
             const key = repository.full_name.toLowerCase();
 
-            // Every repository the App can reach, for the public-write guard: one whose
-            // visibility GitHub left out counts as private.
             const entry = {
               fullName: repository.full_name,
               private: repository.private ?? true,
@@ -1661,8 +1498,6 @@ function makeGitHub(
 
             seen.set(key, entry);
 
-            // A repository this rebuild cannot see keeps the guard's last answer: only an account
-            // that is still allowed can tell the guard a name has become public.
             if (entry.private) guardInventory.set(key, entry);
             else guardInventory.delete(key);
 
@@ -1690,17 +1525,13 @@ function makeGitHub(
     return [...found.values()].sort((a, b) => a.fullName.localeCompare(b.fullName));
   });
 
-  /** Every repository the App can reach and its visibility, listed at most every few minutes. */
   let known: { repositories: KnownRepository[]; expires: number } | undefined;
 
-  /** The list `knownRepositories()` last merged (`known` plus the guard inventory), until either moves. */
   let mergedKnown: KnownRepository[] | undefined;
 
   const knownRepositories = Effect.fn("GitHub.knownRepositories")(function* () {
     if (!known || known.expires <= Date.now()) yield* repositories();
 
-    // The guard runs on every prompt and public write: build the merged list once, until a
-    // rebuild or an inventory change says it moved.
     if (mergedKnown !== undefined) return mergedKnown;
 
     const listed = new Map<string, KnownRepository>();
@@ -1708,7 +1539,6 @@ function makeGitHub(
     for (const repository of known?.repositories ?? [])
       listed.set(repository.fullName.toLowerCase(), repository);
 
-    // A name seen non-public stays guarded after a rebuild that no longer lists its account.
     for (const [key, repository] of guardInventory)
       if (!listed.has(key)) listed.set(key, repository);
 
@@ -1717,7 +1547,6 @@ function makeGitHub(
     return mergedKnown;
   });
 
-  /** A repository's visibility as GitHub reports it now. */
   const repositoryVisibility = Effect.fn("GitHub.repositoryVisibility")(function* (
     repository: string,
     token: string,
@@ -1729,11 +1558,6 @@ function makeGitHub(
     return visibilityOf(repo);
   });
 
-  /**
-   * Why text written to `repository` is refused, or undefined when it may go ahead: a public
-   * repository's pull requests, reviews, comments, commits and files never name a repository the
-   * App can reach that isn't public (see repository-privacy.ts).
-   */
   const publicWriteRefusal = Effect.fn("GitHub.publicWriteRefusal")(function* (
     repository: string,
     token: string,
@@ -1748,10 +1572,6 @@ function makeGitHub(
     return names.length ? privacyRefusal(repository, where, names) : undefined;
   });
 
-  /**
-   * For text the sandbox publishes (workspace commits and pushes): whether `repository` is public
-   * and the repositories the App can reach, to check that text with privateMentions.
-   */
   const publicWriteContext = Effect.fn("GitHub.publicWriteContext")(function* (repository: string) {
     const token = yield* tokenFor(yield* read(), repository, "read");
 
@@ -1761,7 +1581,6 @@ function makeGitHub(
     return { public: true as const, repositories: yield* knownRepositories() };
   });
 
-  /** `text` with names of repositories that aren't public redacted when `repository` is public. */
   const redactForPublic = Effect.fn("GitHub.redactForPublic")(function* (
     connected: typeof Connected.Type,
     repository: string,
@@ -1774,7 +1593,6 @@ function makeGitHub(
     return redactPrivate(text, repository, yield* knownRepositories());
   });
 
-  /** The visibility of each of `names` the App can reach; others are unknown. */
   const visibilities = Effect.fn("GitHub.visibilities")(function* (names: readonly string[]) {
     const repositories = yield* knownRepositories();
     const result: Record<string, Visibility> = {};
@@ -1815,11 +1633,6 @@ function makeGitHub(
     }));
   });
 
-  /**
-   * Where first-run setup stands: which accounts installed the App and whether each is allowed,
-   * how many repositories are enrolled, and what the App or an installation lacks compared with
-   * the manifest, so older Apps learn which settings to tick.
-   */
   const onboarding = Effect.gen(function* () {
     const connected = yield* read();
     const appToken = yield* jwt(connected.app);
@@ -1847,7 +1660,7 @@ function makeGitHub(
         return {
           login: installation.account.login,
           allowed: allowed.includes(installation.account.login.toLowerCase()),
-          // Changes the App asks for that this installation has not approved yet.
+
           pendingApproval:
             pending.permissions.length > gaps.permissions.length ||
             pending.events.length > gaps.events.length,
@@ -1931,14 +1744,8 @@ function makeGitHub(
     ),
   );
 
-  // Only a resolved id is remembered: a transient lookup failure must not pin the id-less address.
   let bot: { login: string; identity: { name: string; email: string } } | undefined;
 
-  /**
-   * The git author and committer for agent commits: the App's bot user, with GitHub's noreply
-   * address so commits link to the bot account. Null when no App is connected; the checkout's
-   * own git config then decides.
-   */
   const botIdentity = Effect.gen(function* () {
     const raw = yield* attempt("github.read", () => storage.get("github:connected"));
 
@@ -2030,7 +1837,7 @@ function makeGitHub(
       };
 
     const format = op.image.split("/")[3];
-    // A fresh, unguessable key avoids exposing private content-addressed references.
+
     const key = `${crypto.randomUUID()}.${format}`;
     const bytes = yield* attempt("github.screenshot.bytes", () => image.arrayBuffer());
     yield* attempt("github.screenshot.publish", () =>
@@ -2045,8 +1852,6 @@ function makeGitHub(
     const caption = op.caption.replace(/[\\`*_[\]<>!]/g, "\\$&").replace(/[\r\n]/g, " ");
     const markdown = `![${caption}](${imageUrl})`;
 
-    // Publishing only: the caller embeds the image where it belongs, normally the
-    // PR description via update_pull_request. Nothing is posted to the PR here.
     return {
       ok: true as const,
       result: {
@@ -2056,7 +1861,6 @@ function makeGitHub(
     };
   });
 
-  /** The App's OAuth client ID, which runs the device sign-in. Older setups did not store it. */
   const clientId = Effect.gen(function* () {
     const connected = yield* read();
 
@@ -2100,9 +1904,6 @@ function makeGitHub(
         );
         yield* attempt("github.ingress.save", () => storage.put("github:ingress", hook.value));
 
-        // GitHub now signs deliveries with this secret; without a profile dolly would refuse them
-        // all, so pull requests Dolly sessions open couldn't be reviewed until the sender list was
-        // saved. An empty list allows no /dolly commands.
         if (!profile)
           yield* attempt("github.webhook.save", () =>
             storage.put("github:webhook", { secret, senders: [] }),
@@ -2193,7 +1994,7 @@ function makeGitHub(
         public: true,
         redirect_url: `${value.origin}/api/setup/github/callback`,
         default_permissions: GITHUB_APP_GRANT_PERMISSIONS,
-        // CI events let durable waits wake as soon as checks change, instead of at the next poll.
+
         default_events: GITHUB_APP_EVENTS,
         hook_attributes: { url: hook, active: true },
       },
@@ -2229,10 +2030,6 @@ function makeGitHub(
           onSome: (profile) => profile.senders,
         });
 
-        // The manifest turned the App's webhook on at the ingress URL, signed with this App's
-        // secret. Saving it as the webhook profile lets dolly accept those deliveries at once, so
-        // pull requests Dolly sessions open can be reviewed before any sender is listed (an empty
-        // list allows no /dolly commands). Senders saved for an earlier App are kept.
         yield* attempt("github.save", () =>
           storage.put({
             "github:connected": { app },
@@ -2252,12 +2049,6 @@ function makeGitHub(
     ),
   );
 
-  // Public reads use an App installation token narrowed to metadata:read, so they
-  // count against the installation's rate limit instead of the shared anonymous
-  // per-IP limit (which Workers exhaust, surfacing as HTTP 403/429). Metadata-only
-  // tokens cannot read private contents, and every repository is additionally
-  // confirmed public before data is returned. Without a usable App installation,
-  // reads fall back to anonymous requests.
   let publicToken: { value: string; expires: number } | undefined;
   let publicTokenRetry = 0;
   const publicRepositories = new Map<string, number>();
@@ -2333,16 +2124,12 @@ function makeGitHub(
 
         return yield* get(path, token);
       }).pipe(
-        // A renamed or transferred repository: credentialed requests never follow its redirect,
-        // so read it anonymously, which follows within api.github.com and sees only public data.
         Effect.catchTag("OperationError", (error) =>
           moved(error) ? get(path, "") : Effect.fail(error),
         ),
       );
     }).pipe(Effect.withSpan("GitHub.publicApi"));
 
-  // Only a confirmed-public repository is readable for unapproved owners. Approved
-  // owners fall back to a full read token after a public 404.
   const readWith = <A>(repository: string, path: string, get: Get<A>) =>
     publicApi(repository, path, get).pipe(
       Effect.catchTag("OperationError", (error) =>
@@ -2368,11 +2155,6 @@ function makeGitHub(
 
   const readApi = (repository: string, path: string) => readWith(repository, path, json);
 
-  /**
-   * A 404 from this request itself, never from the reads around it (the repository check, token
-   * minting), marked `object` so execute can tell an absent file, pull request, run or job from
-   * a failure anywhere else in the operation.
-   */
   const objectJson: Get<unknown> = (path, token) =>
     api(path, token).pipe(
       Effect.mapError((error) =>
@@ -2388,14 +2170,8 @@ function makeGitHub(
       ),
     );
 
-  /** Read the one object an action asks for: see {@link objectJson}. */
   const readObject = (repository: string, path: string) => readWith(repository, path, objectJson);
 
-  /**
-   * Items `[(page - 1) * perPage, page * perPage)` of a REST list. A batch over the 1 MiB
-   * response bound is read again as ten smaller batches, down to single items: GitHub caps a
-   * comment at 65,536 characters, so one always fits.
-   */
   const readBatch = (
     repository: string,
     path: string,
@@ -2424,7 +2200,6 @@ function makeGitHub(
       ),
     );
 
-  /** Every item of a REST list. A failed batch fails the read: it never returns part of one. */
   const readPaged = Effect.fn("GitHub.readPaged")(function* (repository: string, path: string) {
     const items: unknown[] = [];
 
@@ -2437,11 +2212,6 @@ function makeGitHub(
     }
   });
 
-  /**
-   * Resolved/outdated state per review thread, from GraphQL (REST doesn't have it). Tries the
-   * public read token, then the owner's read token for an allowed account. Undefined when neither
-   * can read it, as for anonymous reads without a connected App.
-   */
   const threadStates = Effect.fn("GitHub.threadStates")(function* (
     repository: string,
     number: number,
@@ -2488,11 +2258,6 @@ function makeGitHub(
     );
   });
 
-  /**
-   * Trust as the review handoff and pr_checks waits decide it: this App, any installed App's bot,
-   * or an allowed sender. Without a connected App nothing can be told apart (`trusted` is
-   * undefined and `self` absent).
-   */
   const trustOf = Effect.fn("GitHub.trustOf")(function* () {
     const config = yield* read().pipe(Effect.option);
     const { senders } = yield* webhookAccess.pipe(Effect.orElseSucceed(() => ({ senders: [] })));
@@ -2509,10 +2274,6 @@ function makeGitHub(
     };
   });
 
-  /**
-   * One complete read of a pull request's conversation, paged for list_pull_request_comments.
-   * Resolution state is best effort (GraphQL needs a token); everything else must read in full.
-   */
   const readComments = Effect.fn("GitHub.readComments")(function* (
     repository: string,
     number: number,
@@ -2536,8 +2297,6 @@ function makeGitHub(
       { concurrency: "unbounded" },
     );
 
-    // Trust as the review handoff and pr_checks waits decide it: this App, any installed App's
-    // bot, or an allowed sender. Without a connected App nothing can be told apart.
     const { self, trusted } = yield* trustOf();
 
     const threads = new Map<number, Array<typeof InlineComment.Type>>();
@@ -2547,8 +2306,6 @@ function makeGitHub(
       threads.set(id, [...(threads.get(id) ?? []), comment]);
     }
 
-    // A thread with no known state (none at all, or one started after GraphQL was read) counts
-    // as open, so "unresolved" never hides one.
     const open = new Set([...threads.keys()].filter((id) => states?.get(id)?.resolved !== true));
     const unknown = states ? [...threads.keys()].filter((id) => !states.has(id)).length : 0;
 
@@ -2581,7 +2338,7 @@ function makeGitHub(
         fields: {},
         posts: [post(comment)],
       })),
-      // A bodiless COMMENTED review only wraps inline comments, which its threads already show.
+
       ...reviews
         .filter((review) => review.body || review.state !== "COMMENTED")
         .map((review) => ({
@@ -2617,8 +2374,6 @@ function makeGitHub(
       }),
     ].filter((item) => filter === "all" || (item.type === "thread" && open.has(item.id)));
 
-    // Every body as written, for list_pull_request_images: the filtered items may hold only
-    // threads, and an image is worth finding in a resolved thread or a regular comment too.
     const sources: ImageSource[] = [
       ...discussion.map((comment) => ({
         where: `comment ${comment.id}`,
@@ -2685,7 +2440,6 @@ function makeGitHub(
     } satisfies CommentSnapshot;
   });
 
-  /** The API path whose rendered body (`body_html`) holds a source's image URLs. */
   const renderedPath = (repository: string, number: number, placement: ImagePlacement) => {
     switch (placement.kind) {
       case "description":
@@ -2699,12 +2453,6 @@ function makeGitHub(
     }
   };
 
-  /**
-   * The `<img src>` GitHub itself renders for a body, in document order: for a private repository
-   * that is the signed URL its own page uses. The rendered body is read with the installation
-   * token, on api.github.com only; every other read of an image carries no credential at all.
-   * Empty when GitHub won't render the body, so the caller falls back to the URL as written.
-   */
   const renderedImages = (repository: string, number: number, placement: ImagePlacement) =>
     readWith(repository, renderedPath(repository, number, placement), (path, token) =>
       api(path, token, undefined, "GET", renderedMediaType(placement.kind)),
@@ -2718,10 +2466,6 @@ function makeGitHub(
 
   const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
 
-  /**
-   * One image over the network: https only, no credential, every redirect hop checked, and the
-   * owner's stored secrets refused in a URL exactly as web_fetch refuses them (web-fetch.ts).
-   */
   const download = (url: string, secrets: readonly string[]) =>
     Effect.promise(async (): Promise<ReturnType<typeof acceptImage>> => {
       try {
@@ -2743,7 +2487,6 @@ function makeGitHub(
           return { ok: false, reason: `HTTP ${response.status}` };
         }
 
-        // Say how big it is rather than reading megabytes nothing can use: nothing downscales.
         if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
           await response.body?.cancel();
 
@@ -2762,7 +2505,6 @@ function makeGitHub(
       }
     });
 
-  /** A Dolly screenshot: read from PR_SCREENSHOTS by key, never over the network. */
   const dollyImage = (key: string) =>
     attempt("github.image.read", () => images.PR_SCREENSHOTS.get(key)).pipe(
       Effect.flatMap((object) => {
@@ -2792,12 +2534,6 @@ function makeGitHub(
       ),
     );
 
-  /**
-   * A GitHub-hosted image: first the URL GitHub's own rendering gives (a signed one for a private
-   * repository), then the URL as written. Both without the installation token: GitHub documents
-   * no way to fetch an attachment with one, and a private attachment's rendered URL is what its
-   * page uses. Any other URL is fetched as written, through the web_fetch safety path.
-   */
   const hostedImage = (
     image: PullImage,
     kind: "github" | "web",
@@ -2805,8 +2541,6 @@ function makeGitHub(
     secrets: readonly string[],
   ) =>
     Effect.gen(function* () {
-      // The rendered body only lines up when it renders as many images as the body shows: code
-      // spans and anything else GitHub leaves out would otherwise swap in the wrong picture.
       const renderedUrl =
         kind === "github" && rendered?.length === image.count ? rendered[image.ordinal] : undefined;
 
@@ -2826,7 +2560,6 @@ function makeGitHub(
       return { ok: false as const, reason };
     });
 
-  /** One entry of a list_pull_request_images page: the stored image, or why it is not attached. */
   const pullImage = (
     image: PullImage,
     origin: ImageOrigin,
@@ -2846,7 +2579,6 @@ function makeGitHub(
         ...(image.trusted !== undefined && { trusted: image.trusted }),
       };
 
-      // The model's own limit first: a text-only model gets the list, and nothing is fetched.
       if (!canViewImages) return entry;
 
       if (origin.kind === "refused") return { ...entry, skipped: origin.reason };
@@ -2871,13 +2603,6 @@ function makeGitHub(
       };
     });
 
-  /**
-   * Resolves the review thread holding a comment. With `ownThreadsOnly`, as for an automatic
-   * review, only a thread this App started may be resolved: the reviewer closes its own findings
-   * once it has checked the fix, never a person's or another bot's. With `head`, the thread is
-   * resolved only while the pull request is still at that commit: a review of a superseded head
-   * must not settle a finding a later push may have undone.
-   */
   const resolveThread = Effect.fn("GitHub.resolveThread")(function* (
     connected: typeof Connected.Type,
     op: Extract<typeof GitHubRequest.Type.operation, { action: "resolve_review_thread" }>,
@@ -2907,7 +2632,6 @@ function makeGitHub(
         const actor = comments[0]?.author;
         const login = actor?.login ?? "ghost";
 
-        // GraphQL names an App by its slug alone; REST and the rest of Dolly use `slug[bot]`.
         const root =
           actor?.__typename === "Bot" && !login.endsWith("[bot]") ? `${login}[bot]` : login;
 
@@ -2943,7 +2667,6 @@ function makeGitHub(
 
     if (found.resolved) return done(true);
 
-    // Checked last, right before the write, so a push during the lookup is never missed.
     if (head) {
       const pull = yield* api(`/repos/${op.repository}/pulls/${op.number}`, token).pipe(
         Effect.flatMap(decode(Schema.Struct({ head: Schema.Struct({ sha: Schema.String }) }))),
@@ -2972,11 +2695,6 @@ function makeGitHub(
     return done(false);
   });
 
-  /**
-   * What a read that GitHub answered 404 was looking for, when that is one object in a repository
-   * (its file, pull request, run or job), so an absent object can be told from an unreadable
-   * repository. Undefined for the actions whose 404 says nothing about one object.
-   */
   const missingObject = (op: typeof GitHubRequest.Type.operation) => {
     switch (op.action) {
       case "read_file":
@@ -2997,21 +2715,10 @@ function makeGitHub(
     }
   };
 
-  /** A 404 from the requested object's own read (readObject), not from any other request. */
   const objectNotFound = Schema.decodeUnknownOption(
     Schema.Struct({ status: Schema.Literal(404), object: Schema.Literal(true) }),
   );
 
-  /**
-   * Why the session asking may not change whether a pull request is a draft, or undefined when it
-   * may: the session that opened it (pr-owner:*), that session's parent session (the orchestrator
-   * that spawned it, from the harness's ownership edge) and the chief of staff. A pull request no
-   * session opened is a person's, and no session may change it.
-   *
-   * The owner is a conversation ID here, or — for a session hosted in its own object — its public
-   * ID (`PullOwner`): the session asking is always one of this object's conversations, so a public
-   * ID never equals `caller`, and only the parent lookup has to cross that boundary.
-   */
   const draftAuthorityRefusal = Effect.fn("GitHub.draftAuthority")(function* (
     repository: string,
     number: number,
@@ -3025,9 +2732,6 @@ function makeGitHub(
 
     const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(stored));
 
-    // The one decision this object's records cannot make: a pull request a child opened lives
-    // under a claim only `owner` holds. Asked only after the local checks below would refuse, so
-    // an opener, and every session `owner` hosts, pays nothing for it.
     const elsewhere = () =>
       authority === undefined || caller === undefined
         ? Effect.succeed(false)
@@ -3051,8 +2755,6 @@ function makeGitHub(
       ? yield* attempt("github.parent.read", () => parentOf(opener))
       : undefined;
 
-    // A conversation ID and a session object's public ID never name the same session, and the
-    // caller is always a conversation ID, so the two are compared as text.
     if (parent !== undefined && String(parent) === String(caller)) return undefined;
 
     if (yield* elsewhere()) return undefined;
@@ -3060,11 +2762,6 @@ function makeGitHub(
     return `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
   });
 
-  /**
-   * Unresolved review threads a trusted author started (this App, an allowed sender or another
-   * GitHub App), over every page the gate reads, and whether it read them all. The same trust rule
-   * and the same unresolved/outdated filter as pullRequestSummary, which reads only its first page.
-   */
   const trustedThreads = Effect.fn("GitHub.trustedThreads")(function* (
     repository: string,
     number: number,
@@ -3093,7 +2790,6 @@ function makeGitHub(
       for (const thread of threads.nodes) {
         if (thread.isResolved || thread.isOutdated) continue;
 
-        // GraphQL names an App by its slug alone; REST and the rest of Dolly use `slug[bot]`.
         const actor = thread.comments.nodes[0]?.author ?? null;
         const bot = actor?.__typename === "Bot";
         const login = actor?.login ?? "ghost";
@@ -3109,12 +2805,6 @@ function makeGitHub(
     return { count, complete };
   });
 
-  /**
-   * Everything a pull request must hold before it may be marked ready, each problem naming what is
-   * missing: every check on the head completed successfully (none at all is not a pass), GitHub
-   * reports it mergeable into its base, and no review thread from a trusted author is unresolved.
-   * It reads what the pull request's own reads already answer (headChecks, pullRequestSummary).
-   */
   const readyProblems = Effect.fn("GitHub.readyProblems")(function* (
     repository: string,
     number: number,
@@ -3123,7 +2813,6 @@ function makeGitHub(
     const head = yield* headChecks(repository, pull.head.sha);
     const problems = checkGaps(head.checks);
 
-    // A partial list of checks can't say they all passed: refuse on the limit rather than pass.
     if (!head.complete)
       problems.push(
         `its head has more than ${MAX_CHECK_PAGES * CHECKS_PER_PAGE} check runs, more than this check reads, so which of them passed is unknown`,
@@ -3140,8 +2829,6 @@ function makeGitHub(
 
     const threads = yield* trustedThreads(repository, number);
 
-    // Past the page cap a conversation is too long to rule anything out: that is a limit a person
-    // has to settle on GitHub, not something another try or another page would fix.
     if (!threads.complete)
       problems.push(
         `it has more than ${MAX_THREAD_PAGES * 100} review threads, more than this check reads, so an unresolved finding can't be ruled out: a person has to mark it ready after reviewing them on GitHub`,
@@ -3154,21 +2841,11 @@ function makeGitHub(
     return problems;
   });
 
-  /**
-   * The boundary between an answer and a misconfiguration: a read's 404 is `not_found` guidance
-   * (guidance.ts, never a papercut) only when it came from the requested object's own request
-   * (readObject) and the repository itself is readable, which costs one more request on that
-   * path. A 404 for the repository (it doesn't exist, it's private to an
-   * owner who isn't approved, or the App can't see it) stays a provider_error, as do 404s from
-   * writes, whose objects the agent has just read.
-   */
   const execute = (input: typeof GitHubRequest.Type, options: ExecuteOptions = {}) =>
     executeOperation(input, options).pipe(
       Effect.catchTag("OperationError", (error) => {
         const missing = missingObject(input.operation);
 
-        // Only the object's own read: a 404 from a later request (a PR's check runs) or from
-        // minting a token says nothing about whether the object exists.
         if (
           missing === undefined ||
           !("repository" in input.operation) ||
@@ -3204,20 +2881,16 @@ function makeGitHub(
       ).pipe(
         Effect.flatMap(decode(FileResponse)),
         Effect.map(Option.some),
-        // Over about 750 KB the base64 in the contents JSON outgrows the 1 MiB response bound.
+
         Effect.catchTag("OperationError", (error) =>
           error.message === RESPONSE_TOO_LARGE ? Effect.succeedNone : Effect.fail(error),
         ),
       );
 
-      // GitHub inlines content only up to 1 MB, and a larger response is never buffered: stream
-      // the blob's raw bytes instead, keeping only the requested window. The blob is the one the
-      // returned sha names, so its content and sha always agree.
       if (Option.isNone(file) || (!file.value.content && file.value.size > 0)) {
         const blob = Option.isSome(file)
           ? { path: file.value.path, sha: file.value.sha }
           : yield* Effect.gen(function* () {
-              // The directory listing names the file's blob without inlining its content.
               const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
 
               const listing = yield* readObject(
@@ -3264,8 +2937,7 @@ function makeGitHub(
 
     if (op.action === "list_files") {
       const page = op.page ?? 1;
-      // One directory level via the contents API: the recursive tree of a large
-      // repository exceeds the 1 MiB provider response limit.
+
       const directory = (op.path ?? "").split("/").map(encodeURIComponent).join("/");
 
       const listing = yield* readObject(
@@ -3325,7 +2997,7 @@ function makeGitHub(
               sha: pull.head.sha,
               repository: pull.head.repo?.full_name ?? null,
             },
-            // REST's raw mergeable / mergeable_state stay alongside; this says what they mean.
+
             mergeability:
               pull.state === "open"
                 ? mergeability(pull.mergeable, pull.mergeable_state)
@@ -3333,8 +3005,7 @@ function makeGitHub(
             labels: pull.labels.map((label) => label.name),
             requested_reviewers: pull.requested_reviewers.map((user) => user.login),
             body: truncate(pull.body ?? "", 16_384),
-            // Images in the description only; list_pull_request_images shows them, and counts the
-            // conversation's too.
+
             images: findImages([
               {
                 where: "description",
@@ -3377,9 +3048,6 @@ function makeGitHub(
       let held = op.cursor ? commentSnapshots.get(op.cursor) : undefined;
       const refresh = storage.refreshBorrowed;
 
-      // A cached page was read under the allowlist of its read. A session object borrows that
-      // policy from `owner`, which can be revoked, so refresh it before serving a page from memory:
-      // a changed list clears the snapshots, and a repository whose account is gone is refused.
       if (op.cursor && held !== undefined && refresh !== undefined) {
         yield* attempt("github.borrowed.refresh", () => refresh());
 
@@ -3442,8 +3110,6 @@ function makeGitHub(
         `/repos/${op.repository}/pulls/${op.number}`,
       ).pipe(Effect.flatMap(decode(PullDetails)));
 
-      // The description first, then the conversation as readComments orders it: discussion
-      // comments, reviews, then each thread. One URL counts once wherever it was quoted.
       const { trusted } = yield* trustOf();
 
       const found = findImages([
@@ -3463,8 +3129,6 @@ function makeGitHub(
       const chosen = found.slice(start, start + MAX_PULL_IMAGES);
       const origins = chosen.map((image) => imageOrigin(image.url, images.PR_SCREENSHOTS_URL));
 
-      // One rendered read per body, however many of its images are on this page: a comment with
-      // four GitHub-hosted pictures costs one request, not four.
       const placements = new Map<string, ImagePlacement>();
 
       if (canViewImages)
@@ -3590,16 +3254,13 @@ function makeGitHub(
     }
 
     if (op.action === "read_job_log") {
-      // Reading the job first confirms the repository is readable (public, or an allowed owner)
-      // and says whether a log can exist yet.
       const found = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/jobs/${op.job_id}`,
       ).pipe(
         Effect.flatMap(decode(ActionsJob)),
         Effect.map((job) => ({ job, app: null })),
-        // A check run another App reported (a deploy or build service) is no Actions job: say so
-        // rather than leaving the session with a bare "no Actions job".
+
         Effect.catchTag("OperationError", (error) =>
           Option.isNone(objectNotFound(error.details))
             ? Effect.fail(error)
@@ -3642,7 +3303,6 @@ function makeGitHub(
           message: `Job ${job.id} (${job.name}) is ${job.status}; GitHub serves its log once the job completes. Use wait_for, then read it again.`,
         };
 
-      // Log downloads need actions: read, so prefer the installation's read token.
       const token = (yield* accountAllowed(op.repository.split("/")[0]))
         ? yield* tokenFor(yield* read(), op.repository, "read").pipe(
             Effect.catch(() => publicReadToken),
@@ -3761,10 +3421,8 @@ function makeGitHub(
         comments: op.comments,
       };
 
-      // Omitting event leaves the review PENDING (unsubmitted) on GitHub.
       if (op.event === "COMMENT") request.event = "COMMENT";
 
-      // Paging through the patches takes time; a push meanwhile makes this review stale.
       const latest = yield* api(root, token).pipe(
         Effect.flatMap(decode(Schema.Struct({ head: Schema.Struct({ sha: Schema.String }) }))),
       );
@@ -3795,7 +3453,6 @@ function makeGitHub(
     }
 
     if (op.action === "update_pull_request") {
-      // Only the title and description are sent, so state, base and merging cannot change.
       const changes: PullRequestEdit = {};
 
       if (op.title !== undefined) changes.title = op.title;
@@ -3853,7 +3510,6 @@ function makeGitHub(
       const toDraft = op.action === "convert_pull_request_to_draft";
       const draft = pull.draft === true;
 
-      // Idempotent: asking for the state it already holds changes nothing and reads nothing more.
       if (toDraft === draft)
         return {
           ok: true,
@@ -3878,8 +3534,6 @@ function makeGitHub(
             message: `Not marking ${op.repository}#${op.number} ready: ${problems.join("; ")}. Fix these and call mark_pull_request_ready again.`,
           };
 
-        // The gate verified one head; a push while it read would take a commit that is no longer
-        // the pull request's out of draft. Checked last, right before the write.
         const current = yield* api(`/repos/${op.repository}/pulls/${op.number}`, token).pipe(
           Effect.flatMap(decode(PullHead)),
         );
@@ -4017,9 +3671,6 @@ function makeGitHub(
           body: op.body,
         };
 
-        // An unfinished pull request must not look finished. GitHub doesn't offer drafts
-        // everywhere (private repositories on some plans answer 422 for the draft), so open a
-        // normal pull request there and say so in the result rather than failing to open one.
         const opened = yield* api(`${root}/pulls`, token, { ...request, draft: true }).pipe(
           Effect.flatMap(decode(PullResponse)),
           Effect.map((pull) => ({ pull, draft: true })),
@@ -4095,7 +3746,7 @@ function makeGitHub(
           storage.put("github:webhook", {
             secret,
             senders: input.senders,
-            // Kept until the review automation is made from it (Agent.migrateReviews).
+
             ...(saved?.reviews !== undefined && { reviews: saved.reviews }),
           }),
         );
@@ -4109,7 +3760,7 @@ function makeGitHub(
     body: ArrayBuffer,
     signature: string,
     event: string,
-    /** Whether the pull request review automation is enabled. */
+
     reviews: boolean,
   ) {
     const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
@@ -4117,7 +3768,6 @@ function makeGitHub(
     if (raw === undefined) return { status: 503 as const };
     const profile = yield* decode(WebhookProfile)(raw);
 
-    // The App's own bot opens the PRs Dolly sessions create; those are reviewed too.
     const app = yield* attempt("github.read", () => storage.get("github:connected"));
 
     const bot = app === undefined ? undefined : `${(yield* decode(Connected)(app)).app.slug}[bot]`;
@@ -4126,7 +3776,6 @@ function makeGitHub(
 
     if (verified.status !== 202) return verified;
 
-    // CI events nudge waits; they pass the same account and installation checks as commands.
     const subject = Match.value(verified).pipe(
       Match.discriminatorsExhaustive("kind")({
         ci: (value) => value.ci,
@@ -4137,7 +3786,6 @@ function makeGitHub(
 
     if (!(yield* accountAllowed(subject.repository.split("/")[0]))) return { status: 403 as const };
 
-    // Automatic reviews spend a subscription, so only repositories someone enrolled get them.
     if (
       verified.kind === "review" &&
       !(yield* enrolledRepositories).some(
@@ -4172,8 +3820,6 @@ function makeGitHub(
   const reply = Effect.fn("GitHub.reply")(function* (event: GitHubDelivery, text: string) {
     const connected = yield* read();
 
-    // The session's answer is posted as is, with no chance to rewrite it, so names of
-    // repositories that aren't public are redacted from it rather than refused.
     const published = yield* redactForPublic(connected, event.repository, text);
 
     if ("kind" in event) return yield* replyReview(connected, event, published);
@@ -4209,10 +3855,6 @@ function makeGitHub(
     }
   });
 
-  /**
-   * Whether this App already published its automatic review of `sha`, read fresh from GitHub.
-   * Bodiless review records GitHub files for thread replies at that head don't count.
-   */
   const hasOwnReview = Effect.fn("GitHub.hasOwnReview")(function* (
     connected: typeof Connected.Type,
     repository: string,
@@ -4251,7 +3893,6 @@ function makeGitHub(
     }
   });
 
-  /** For an automatic review session: whether its one review is already on GitHub. */
   const reviewPublished = Effect.fn("GitHub.reviewPublished")(function* (
     repository: string,
     number: number,
@@ -4260,12 +3901,6 @@ function makeGitHub(
     return yield* hasOwnReview(yield* read(), repository, number, sha);
   });
 
-  /**
-   * The agent normally publishes its own review with create_review. If it did not leave one on
-   * this head commit, its answer becomes the review body, so every automatic review is visible.
-   * A review of a head that has moved on is never posted: "superseded". A failed head read fails
-   * the reply, which is retried, rather than posting unchecked.
-   */
   const replyReview = Effect.fn("GitHub.replyReview")(function* (
     connected: typeof Connected.Type,
     event: typeof GitHubReview.Type,
@@ -4277,7 +3912,6 @@ function makeGitHub(
     if (yield* hasOwnReview(connected, event.repository, event.number, event.sha))
       return "posted" as const;
 
-    // Checked right before the post, so a push during a retry's backoff is never missed.
     const pull = yield* api(`/repos/${event.repository}/pulls/${event.number}`, token).pipe(
       Effect.flatMap(
         decode(
@@ -4298,7 +3932,6 @@ function makeGitHub(
     return "posted" as const;
   });
 
-  /** GitHub keeps one reaction of each kind per user, so repeating this is harmless. */
   const react = Effect.fn("GitHub.react")(function* (
     event: GitHubDelivery,
     content: CommentReaction,
@@ -4306,24 +3939,18 @@ function makeGitHub(
     const connected = yield* read();
     const token = yield* tokenFor(connected, event.repository, "write");
 
-    // A review has no command comment, so the pull request itself carries the reaction.
     const target =
       "kind" in event ? `issues/${event.number}` : `issues/comments/${event.commentId}`;
 
     yield* api(`/repos/${event.repository}/${target}/reactions`, token, { content });
   });
 
-  /**
-   * Why pull requests can't reach the review automation, or undefined when they can: the App
-   * must be connected, its webhook configured, and subscribed to Pull request events.
-   */
   const pullRequestEventsProblem = Effect.gen(function* () {
     const raw = yield* attempt("github.read", () => storage.get("github:connected"));
 
     if (raw === undefined) return "Connect a GitHub App in Settings > GitHub first";
     const connected = yield* decode(Connected)(raw);
 
-    // Without a webhook profile every delivery is refused (receiveWebhook), so reviews never start.
     if ((yield* attempt("github.webhook.read", () => storage.get("github:webhook"))) === undefined)
       return "Set the ingress URL in Settings > GitHub first, so GitHub's webhook can reach dolly";
 
@@ -4336,11 +3963,6 @@ function makeGitHub(
       : "Enable Pull request events in GitHub App settings so pull requests reach dolly, then approve installation changes";
   });
 
-  /**
-   * A pull request's state, head and author, read fresh. The author is the login that opened it and
-   * `self` is this App's own bot login, so a caller deciding whether a pull request is automation's
-   * needs no second read and no knowledge of the App's slug.
-   */
   const pullHead = Effect.fn("GitHub.pullHead")(function* (repository: string, number: number) {
     const connected = yield* read();
     const token = yield* tokenFor(connected, repository, "read");
@@ -4355,8 +3977,7 @@ function makeGitHub(
               ref: Schema.String,
               repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
             }),
-            // Optional: a caller that only needs the head (a review's currency check) must not
-            // start failing on a response that does not name the opener.
+
             user: Schema.optional(Schema.NullOr(Schema.Struct({ login: Schema.String }))),
           }),
         ),
@@ -4373,12 +3994,6 @@ function makeGitHub(
     };
   });
 
-  /**
-   * What an automatic review reads about a pull request besides its diff, after OpenSession's
-   * review context: the description, the conversation, review threads with their resolved and
-   * outdated state, and submitted reviews. Each author is marked trusted when it is this App, an
-   * allowed sender, or another GitHub App; only trusted feedback ever reaches a fix round.
-   */
   const pullReview = Effect.fn("GitHub.pullReview")(function* (repository: string, number: number) {
     const connected = yield* read();
     const token = yield* tokenFor(connected, repository, "read");
@@ -4417,7 +4032,6 @@ function makeGitHub(
       page = next.pageInfo;
     }
 
-    // GraphQL names an App by its slug alone; REST and the rest of Dolly use `slug[bot]`.
     const who = (actor: typeof GraphActor.Type | null) => {
       const bot = actor?.__typename === "Bot";
       const login = actor?.login ?? "ghost";
@@ -4461,7 +4075,6 @@ function makeGitHub(
     return context;
   });
 
-  /** A plain comment on a pull request, as the App's bot. */
   const comment = Effect.fn("GitHub.comment")(function* (
     repository: string,
     number: number,
@@ -4484,11 +4097,6 @@ function makeGitHub(
     return { token, defaultBranch: info.default_branch };
   });
 
-  /**
-   * One read of a pull request: its state plus what the session summary shows, and whether it is
-   * ready to merge on its head (attention.ts): mergeability, the head's check counts and the
-   * unresolved review threads a trusted author started (this App, another App, an allowed sender).
-   */
   const pullRequestSummary = Effect.fn("GitHub.pullRequestSummary")(function* (
     repository: string,
     number: number,
@@ -4527,7 +4135,6 @@ function makeGitHub(
       changedFiles: pull.changedFiles,
     };
 
-    // As pullReview decides trust: GraphQL names an App by its slug alone.
     const trusted = (actor: { login: string; __typename: string } | null | undefined) => {
       if (!actor) return false;
       const bot = actor.__typename === "Bot";
@@ -4552,7 +4159,7 @@ function makeGitHub(
           !thread.isResolved && !thread.isOutdated && trusted(thread.comments.nodes[0]?.author),
       ).length,
       threadsComplete: !pull.reviewThreads.pageInfo.hasNextPage,
-      // As reviewFacts decides it (ci-wait.ts): this App's stamped review of the current head.
+
       automaticReviewOnHead: pull.reviews.nodes.some((review) => {
         const login = review.author?.login ?? "";
 
@@ -4570,21 +4177,12 @@ function makeGitHub(
     return { summary, readiness };
   });
 
-  /**
-   * Reads for durable CI waits. They poll for up to hours, so they always use an installation
-   * token (5,000 requests an hour) rather than the anonymous public path (60 an hour per IP).
-   */
   const ciRead = Effect.fn("GitHub.ciRead")(function* (repository: string, path: string) {
     const token = yield* tokenFor(yield* read(), repository, "read");
 
     return yield* api(path, token);
   });
 
-  /**
-   * A head commit's check runs, every page of them, and its commit statuses. `complete` says every
-   * check run was read: a head with more than {@link MAX_CHECK_PAGES} pages of them is a limit the
-   * ready gate refuses on rather than passing on a partial list.
-   */
   const headChecks = Effect.fn("GitHub.headChecks")(function* (repository: string, sha: string) {
     const root = `/repos/${repository}`;
     const runs: Array<(typeof CheckRuns.Type)["check_runs"][number]> = [];
@@ -4646,8 +4244,6 @@ function makeGitHub(
 
     if (pull.base) result.baseRef = pull.base.ref;
 
-    // As reviewEvent decides: a head in another repository, or a deleted one (null), isn't reviewed,
-    // and a draft is reviewed only while this App opened it (a session's PR is reviewed as a draft).
     const fork =
       pull.head.repo !== undefined &&
       pull.head.repo?.full_name.toLowerCase() !== repository.toLowerCase();
@@ -4698,7 +4294,6 @@ function makeGitHub(
     return result;
   });
 
-  /** The run a wait watches with its latest attempt's jobs, or undefined before it exists. */
   const workflowRun = Effect.fn("GitHub.workflowRun")(function* (
     repository: string,
     target: WorkflowRunTarget,
@@ -4817,7 +4412,6 @@ function makeGitHub(
   };
 }
 
-/** What a GitHub write would publish, for the public-write guard; undefined for other actions. */
 function outgoingText(op: typeof GitHubRequest.Type.operation) {
   const text = (where: string, texts: readonly (string | undefined)[]) =>
     "repository" in op ? { repository: op.repository, where, texts } : undefined;
@@ -4846,7 +4440,7 @@ export class GitHub extends Context.Service<GitHub, ReturnType<typeof makeGitHub
   static readonly layer = (
     storage: DurableObjectStorage,
     images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
-    /** `owner`'s App state, which a session object borrows instead of reading its own storage. */
+
     borrowed?: BorrowedGitHubState,
   ) => Layer.succeed(GitHub, makeGitHub(githubStore(storage, borrowed), images));
 }

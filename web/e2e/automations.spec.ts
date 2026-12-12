@@ -60,7 +60,7 @@ const Body = Schema.Struct({
       Schema.Struct({
         repository: Schema.String,
         ref: Schema.optional(Schema.String),
-        // Decoded so a request that sent hosts would show them, not have them stripped.
+
         networkHosts: Schema.optional(Schema.Array(Schema.String)),
       }),
     ),
@@ -242,7 +242,6 @@ test("creates, runs, pauses and deletes an automation, and marks its sessions in
     return route.fulfill({ json: { state: "connected" } });
   });
 
-  // The sidebar marks sessions an automation started and links to the page.
   await page.goto("/", { waitUntil: "networkidle" });
   await expect(
     page.getByRole("img", { name: "Started by automation Stale PR monitor" }),
@@ -255,12 +254,10 @@ test("creates, runs, pauses and deletes an automation, and marks its sessions in
   await expect(page.getByText("Read-only")).toBeVisible();
   await expect(page.getByText("Recent runs (1)")).toBeVisible();
 
-  // Run history links to each run's session.
   await page.getByText("Recent runs (1)").click();
   await expect(page.getByText("Model refused")).toBeVisible();
   await expect(page.getByRole("link", { name: "Open session" })).toBeVisible();
 
-  // Create a scheduled automation with a repository and one MCP server.
   await page.getByRole("button", { name: "New automation" }).click();
   await page.getByLabel("Name").fill("Nightly dependency check");
   await page.getByLabel("Prompt").fill("Update outdated dependencies and open a pull request.");
@@ -291,18 +288,15 @@ test("creates, runs, pauses and deletes an automation, and marks its sessions in
     },
   ]);
 
-  // Run now starts a run; the button waits for it to finish.
   await page.getByRole("button", { name: "Run now" }).first().click();
   await expect(page.getByRole("button", { name: "Running" })).toBeVisible();
   expect(runs).toEqual(["a1"]);
 
-  // Pause from the row menu.
   await page.getByRole("button", { name: "Manage Nightly dependency check" }).click();
   await page.getByRole("menuitem", { name: "Pause" }).click();
   await expect(page.getByText("Paused")).toBeVisible();
   expect(updated).toEqual([{ enabled: false }]);
 
-  // Delete after confirming.
   await page.evaluate(() => {
     window.confirm = () => true;
   });
@@ -352,7 +346,6 @@ test("refuses to save while required fields are empty and shows server errors", 
   await page.getByRole("button", { name: "Create automation" }).click();
   await expect(page.getByRole("alert")).toHaveText("Schedules can run at most every 10 minutes");
 
-  // A recipe fills the form; every field stays editable.
   await page.getByRole("button", { name: "Weekly changelog draft" }).click();
   await expect(page.getByLabel("Name")).toHaveValue("Weekly changelog draft");
   await expect(page.getByLabel("Cron expression")).toHaveValue("0 14 * * 5");
@@ -362,11 +355,9 @@ test("refuses to save while required fields are empty and shows server errors", 
     "true",
   );
 
-  // Its prompt is about a repository: it isn't saved without one, or turned writable.
   await page.getByRole("button", { name: "Create automation" }).click();
   await expect(page.getByRole("alert")).toHaveText("Pick the repository this recipe works on.");
 
-  // Cancel closes the form without saving.
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByLabel("Name")).toHaveCount(0);
 });
@@ -381,7 +372,7 @@ test("edits send only what changed, so they never undo a pause or move a schedul
       id: "a1",
       name: "Morning check",
       prompt: "Check the deploys.",
-      // Created through the API without a zone: it runs in UTC.
+
       schedule: "0 9 * * *",
       enabled: true,
       readOnly: false,
@@ -473,20 +464,16 @@ test("edits send only what changed, so they never undo a pause or move a schedul
 
   await page.goto("/settings/automations", { waitUntil: "networkidle" });
 
-  // A skipped fire newer than the live run doesn't offer another run.
   await expect(page.getByRole("button", { name: "Running" })).toBeDisabled();
 
-  // The form shows the UTC the schedule runs in, not the browser's zone.
   await page.getByRole("button", { name: "Manage Morning check" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
   await expect(page.getByLabel("Time zone")).toHaveValue("UTC");
 
-  // Paused from the list while the form is open: saving a rename keeps it paused.
   await page.getByRole("button", { name: "Manage Morning check" }).click();
   await page.getByRole("menuitem", { name: "Pause" }).click();
   await expect(page.getByText("Paused")).toBeVisible();
 
-  // Another repository and back again: its own branch, so the workspace isn't sent.
   await page.getByRole("button", { name: "Repository" }).click();
   await page.getByRole("option", { name: /other/ }).click();
   await page.getByRole("button", { name: "Repository" }).click();
@@ -502,8 +489,6 @@ test("edits send only what changed, so they never undo a pause or move a schedul
     { id: "a1", body: { name: "Deploy check" } },
   ]);
 
-  // Moving it to another repository sends its access whole, as shown: the read-only setting and
-  // MCP servers go with the repository, so an edit made elsewhere can't change what runs may do.
   await page.getByRole("button", { name: "Manage Deploy check" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
   await page.getByRole("button", { name: "Repository" }).click();
@@ -516,7 +501,7 @@ test("edits send only what changed, so they never undo a pause or move a schedul
       readOnly: false,
       mcpServers: [],
       workspace: { repository: "octocat/other", ref: "main" },
-      // The access it was opened with: the server refuses the edit if that changed since.
+
       accessWas: {
         readOnly: false,
         mcpServers: [],
@@ -526,8 +511,6 @@ test("edits send only what changed, so they never undo a pause or move a schedul
     },
   });
 
-  // An access edit on the same repository never sends network hosts: the form doesn't edit
-  // them, and resending its copy could restore hosts revoked since it opened.
   await page.getByRole("button", { name: "Manage Deploy check" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
   await page.getByLabel(/Read-only/).click();
@@ -548,13 +531,10 @@ test("edits send only what changed, so they never undo a pause or move a schedul
     },
   });
 
-  // A one-off that already ran can be renamed without picking a new time.
   await page.getByRole("button", { name: "Manage Reminder" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
   await page.getByLabel("Name").fill("Deploy reminder");
 
-  // Clearing its time asks for one, and leaves the form usable.
-  // Typing can't empty a date field; set it as the browser does when it is cleared.
   await page.evaluate(() => {
     const field = document.querySelector<HTMLInputElement>("#automation-at");
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -641,7 +621,6 @@ test("reopening Edit after a refused access edit shows the saved access, never t
       const body = Schema.decodeUnknownSync(Body)(route.request().postDataJSON());
       const seen = body.accessWas;
 
-      // The server's check: an access edit made against other access than it holds is refused.
       if (
         seen &&
         (seen.readOnly !== automation.readOnly ||
@@ -671,7 +650,6 @@ test("reopening Edit after a refused access edit shows the saved access, never t
   await page.getByRole("button", { name: "Manage Linear triage" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
 
-  // Another tab makes it read-only while this form is open.
   automation = { ...automation, readOnly: true, updatedAt: now + 10 };
   await page.getByRole("button", { name: "Refresh automations" }).click();
 
@@ -679,7 +657,6 @@ test("reopening Edit after a refused access edit shows the saved access, never t
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByRole("alert")).toHaveText(/changed since you opened it/);
 
-  // Edit again, without Cancel: the form shows read-only as saved, not this form's values.
   await page.getByRole("button", { name: "Manage Linear triage" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
   expect(
@@ -692,7 +669,6 @@ test("reopening Edit after a refused access edit shows the saved access, never t
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByText("Linear triage (read-only)")).toBeVisible();
 
-  // Only the rename was saved: nothing ever turned read-only off.
   expect(saved).toEqual([{ name: "Linear triage (read-only)" }]);
   expect(automation.readOnly).toBe(true);
 });
@@ -736,7 +712,6 @@ test("waits for connections before a recipe ticks its MCP servers", async ({ pag
   await page.goto("/settings/automations");
   await page.getByRole("button", { name: "New automation" }).click();
 
-  // Still loading: picking it now would save a Sentry sweep without Sentry.
   await expect(page.getByRole("button", { name: "Production error sweep" })).toBeDisabled();
 
   release();
@@ -771,7 +746,6 @@ test("keeps recipes that need MCP servers off when connections can't be loaded",
   await page.goto("/settings/automations", { waitUntil: "networkidle" });
   await page.getByRole("button", { name: "New automation" }).click();
 
-  // Unknown isn't "none connected": the Sentry recipe can't be saved without Sentry.
   await expect(page.getByText(/Couldn't load your connections/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Production error sweep" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Weekly changelog draft" })).not.toBeDisabled();
@@ -814,7 +788,6 @@ test("keeps a recipe off while an MCP server it needs is missing or not connecte
 
   await page.goto("/settings/automations", { waitUntil: "networkidle" });
 
-  // Neither listed nor connected: a sweep saved without Sentry could never run it.
   for (const _ of lists) {
     await page.getByRole("button", { name: "New automation" }).click();
     await expect(page.getByText(/need an MCP server you haven't connected/)).toBeVisible();
@@ -838,7 +811,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
   const updates: unknown[] = [];
   let finishRotation: () => void = () => {};
   const rotation = new Promise<void>((resolve) => (finishRotation = resolve));
-  // A list request to hold: it answers with what it read when it arrived, after the rotation.
+
   let holdList: Promise<void> | undefined;
   let finishList: () => void = () => {};
 
@@ -855,7 +828,6 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
     runs: [{ trigger: "webhook", at: now - 60_000, status: "succeeded", sessionId: "7" }],
   });
 
-  // Another automation, whose rotations answer at once.
   let deploySecret = "deploy-first";
 
   const deploy = () => ({
@@ -911,7 +883,6 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
 
       updates.push(body);
 
-      // Held open, as a slow network would, to try a second click while it is in flight.
       if (body.webhook === "rotate") await rotation;
 
       if (body.webhook === false) secret = "";
@@ -943,16 +914,14 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
     "https://dolly-ingress.example.workers.dev/hooks/automations/a1?secret=first-secret",
   );
   await page.getByRole("button", { name: "New URL" }).click();
-  // One rotation at a time: a second could show a URL the other already revoked.
+
   await expect(page.getByRole("button", { name: "Replacing…" })).toBeDisabled();
 
-  // Closed and reopened mid-rotation: still one rotation, and the new form waits for it.
   await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Manage Triage" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
   await expect(page.getByRole("button", { name: "Replacing…" })).toBeDisabled();
 
-  // Another automation's rotation, started and finished meanwhile, doesn't unlock this one.
   await page.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Manage Deploy" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
@@ -965,7 +934,6 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
   await page.getByRole("menuitem", { name: "Edit" }).click();
   await expect(page.getByRole("button", { name: "Replacing…" })).toBeDisabled();
 
-  // A poll starts mid-rotation, reads the old URL, and answers only after the rotation has.
   holdList = new Promise<void>((resolve) => (finishList = resolve));
   await page.getByRole("button", { name: "Refresh automations" }).click();
   await expect.poll(() => holdList === undefined).toBe(true);
@@ -974,10 +942,9 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
     "https://dolly-ingress.example.workers.dev/hooks/automations/a1?secret=second-secret",
   );
   finishList();
-  // One request: there is never a moment with no working URL.
+
   expect(updates).toEqual([{ webhook: "rotate" }]);
 
-  // The row menu copies the new URL, not the revoked one the late poll carried.
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -988,7 +955,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
       },
     });
   });
-  // The reopened form copies the new URL, as the row menu does.
+
   await page.getByRole("button", { name: "Copy", exact: true }).click();
   await expect
     .poll(() => page.evaluate(() => document.body.dataset.copied))
@@ -1061,7 +1028,6 @@ test("sets up pull request reviews from the recipe, as the only automation that 
   await page.getByRole("button", { name: "New automation" }).click();
   await page.getByRole("button", { name: "Review pull requests" }).click();
 
-  // The recipe runs on pull requests: no schedule, webhook, repository or MCP servers to pick.
   await expect(page.getByLabel("When a pull request is opened or updated")).toHaveJSProperty(
     "checked",
     true,
@@ -1095,13 +1061,11 @@ test("sets up pull request reviews from the recipe, as the only automation that 
     },
   ]);
 
-  // Its runs are its reviews; there is nothing to run by hand.
   await expect(page.getByRole("button", { name: "Run now" })).toHaveCount(0);
   await page.getByText("Recent runs (1)").click();
   await expect(page.getByText("for a pull request")).toBeVisible();
   await expect(page.getByText("octocat/project#8 at aaaaaaa")).toBeVisible();
 
-  // Only one automation reviews pull requests: a new one can't take the trigger or the recipe.
   await page.getByRole("button", { name: "New automation" }).click();
   await expect(page.getByLabel("When a pull request is opened or updated")).toBeDisabled();
   await expect(

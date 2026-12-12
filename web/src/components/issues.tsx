@@ -29,22 +29,18 @@ import { coalesceProjectEvents, watchProjects } from "../lib/project-events";
 import { Picker } from "./picker";
 import { IssueFormModal, type IssueForm, type IssueFormResult } from "./issue-forms";
 
-/** One page of issues per section, and per project when "All projects" is selected. */
 const PAGE = 50;
 
-/** Where this browser remembers whether the Done section is open. */
 const DONE_KEY = "dolly.issues.done.v1";
 
-/** What the sidebar and the Issues page know about the tracker before they ask for issues. */
 export type IssueTracker = {
-  /** Undefined until a load answers; false is the tracker's switch being off. */
   readonly enabled: boolean | undefined;
   readonly projects: readonly Project[];
-  /** `needs you` issues across every non-archived project, for the sidebar badge. */
+
   readonly count: number;
   readonly error: string;
   readonly loading: boolean;
-  /** A live event or a successful reconnect, for the pages to reread what they show. */
+
   readonly live?: {
     readonly sequence: number;
     readonly kind: "open" | "event";
@@ -57,13 +53,6 @@ function message(cause: unknown, fallback: string) {
   return cause instanceof Error ? cause.message : fallback;
 }
 
-/**
- * The projects and the `needs you` count the sidebar needs.
- *
- * One request for the project list and its counts; an older directory without counts falls back
- * to one small page per project. It loads when the app is signed in, again when the Issues page
- * is visited (the caller does that), and on each tracker event; never on a timer.
- */
 export function useIssueTracker(connected: boolean, countVisible: boolean): IssueTracker {
   const [state, setState] = useState<{
     enabled: boolean | undefined;
@@ -105,8 +94,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
           return;
         }
 
-        // The switch and projects answer first: the page and its picker can start while the
-        // badge's one page per project is still on its way.
         setState((held) => ({
           ...held,
           enabled: true,
@@ -125,8 +112,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
         let error = "";
 
         try {
-          // Every project's count in the list answer is one request; only an older directory
-          // without counts pays for the one-row pages.
           count =
             projectNeedsYou(listed.projects) ??
             (await readNeedsYou(listed.projects, controller.signal));
@@ -142,7 +127,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
       } catch (cause) {
         if (seq !== loads.current || controller.signal.aborted) return;
 
-        // Keep what a previous answer said: an outage does not turn the tracker off.
         setState((held) => ({
           ...held,
           loading: false,
@@ -159,8 +143,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
 
   reloadRef.current = reload;
 
-  // A just-deployed directory may answer the old build's off for a few minutes. Do not cache an
-  // off answer for the page's life: reread a few times (3s, 10s, 30s) so the link appears.
   useEffect(() => {
     if (!connected || state.enabled !== false) {
       offRetries.current = 0;
@@ -207,8 +189,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
 
     const stop = watchProjects(
       () => {
-        // The page's own load covers a handshake right after it; a delayed handshake (or a
-        // reconnect) has a gap to close, so do not skip the first open unconditionally.
         if (!opened) {
           opened = true;
 
@@ -235,7 +215,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
   return { ...state, live, reload };
 }
 
-/** The project picker in the Issues header: every non-archived project after "All projects". */
 export function IssueProjectPicker({
   projects,
   selected,
@@ -298,12 +277,9 @@ function readDoneOpen() {
 function writeDoneOpen(open: boolean) {
   try {
     localStorage.setItem(DONE_KEY, String(open));
-  } catch {
-    // Private mode or a full quota: the section still opens for this visit.
-  }
+  } catch {}
 }
 
-/** The Issues page's content: three sections of the selected project's issues. */
 export function IssuesView({
   tracker,
   selected,
@@ -313,13 +289,13 @@ export function IssuesView({
   onRetry,
 }: {
   tracker: IssueTracker;
-  /** The project code the URL names, or "" for all projects. */
+
   selected: string;
-  /** The issue the detail panel shows, so its list row reads as the current page. */
+
   activeKey?: string;
-  /** A write elsewhere bumped this; the list refetches without a skeleton over the rows. */
+
   refreshKey?: number;
-  /** The detail panel itself, when the address names one. */
+
   detail?: ReactNode;
   onRetry: () => void;
 }) {
@@ -338,8 +314,7 @@ export function IssuesView({
   const epicCache = useRef(new Map<string, readonly Epic[]>());
   const lastEffective = useRef("");
   const lastRefreshKey = useRef(refreshKey);
-  // The selection whose rows are on screen; refreshing the same one keeps them rather than
-  // flashing the skeleton between a write and its answer.
+
   const shown = useRef("");
   const projects = tracker.projects;
   const projectsKey = projects.map((project) => project.code).join(",");
@@ -371,8 +346,6 @@ export function IssuesView({
       const seq = ++loads.current;
       const selection = `${effective}|${projectsKey}`;
 
-      // Epics are a toolbar, not the rows: fetch them once per selection and after an explicit
-      // write or a reconnect, never on every live event for the same project.
       if (effective !== lastEffective.current) {
         lastEffective.current = effective;
         epicCache.current.delete(effective);
@@ -408,8 +381,6 @@ export function IssuesView({
 
         for (const [status, section] of loaded) sections[status] = section;
 
-        // Rows paint first. Epics are a toolbar for the selected project only, so choosing All
-        // projects never pays for one request per project and no epic read delays the list.
         rowsLoaded.current = true;
         lastLoadAt.current = Date.now();
         setView({ phase: "ready", sections });
@@ -461,8 +432,6 @@ export function IssuesView({
     if (liveSequence === 0) return;
 
     if (liveKind === "open") {
-      // Nothing is on screen yet: the load already on its way covers this open. A load that just
-      // finished is fresher than the handshake, but a delayed one has a gap to close.
       if (!rowsLoaded.current) return;
 
       if (Date.now() - lastLoadAt.current < 1_000) return;
@@ -470,15 +439,9 @@ export function IssuesView({
       epicCache.current.clear();
     }
 
-    // Match the URL code and the loaded canonical code, as the issue panel does: a rename or a
-    // frame that spells a project differently must not leave the epic pills stale.
-    // The list answer carries only current codes: a selected project's canonical code is
-    // `effective`, and an old URL code has no alias here, so it falls back to All projects.
     if (liveCodes && effective && !liveCodesMatch(liveCodes.split(","), selected, effective))
       return;
 
-    // A matching event can change an epic's derived counts and status; refetch the toolbar with
-    // the rows rather than serving a stale cache hit.
     if (effective) epicCache.current.delete(effective);
 
     setReloadVersion((held) => held + 1);
@@ -569,8 +532,6 @@ export function IssuesView({
     writeDoneOpen(open);
   }
 
-  // The list and the panel share the page: beside each other on a desktop, the panel alone on a
-  // phone. Every state keeps the panel, including a list that failed or has not loaded yet.
   const layout = (content: ReactNode, modal?: ReactNode) => (
     <div className={`issues-view ${detail ? "issues-with-detail" : ""}`}>
       <div className="issues-list-pane">{content}</div>
@@ -976,7 +937,7 @@ function IssueRow({
   issue: Issue;
   projects: readonly Project[];
   showProject: boolean;
-  /** The filtered project the row's link keeps in the address, or "" for all projects. */
+
   project: string;
   active: boolean;
   now: number;

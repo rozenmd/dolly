@@ -70,7 +70,6 @@ test("switches Claude requests between the Worker and the real Claude Code", asy
   await expect(page.getByText("Sent by the real Claude Code, in its own container")).toBeVisible();
   expect(saved).toEqual(["claude-code"]);
 
-  // The saved choice is what the page shows after a reload.
   await page.goto("/settings/models", { waitUntil: "networkidle" });
   await expect(page.getByRole("button", { name: /Claude requests/ })).toHaveText("Claude Code");
 });

@@ -1,7 +1,6 @@
 import * as Schema from "effect/Schema";
 import { SessionScope } from "./session-contracts";
 
-/** Only validators minted for this representation can identify a version the caller holds. */
 export function listValidators(header: string, scope: SessionScope) {
   const candidates: { version: number; weak: boolean }[] = [];
   let wrongScope = false;
@@ -24,8 +23,6 @@ export function listValidators(header: string, scope: SessionScope) {
   };
 }
 
-/** Prefer the nearest scoped validator for a signed server-minus-client difference. Never log
- * caller-controlled text (including unknown scopes and opaque tags). */
 export function listMiss(
   validators: ReturnType<typeof listValidators>,
   version: number,

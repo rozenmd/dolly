@@ -22,7 +22,7 @@ const profile = {
   enabled: true,
   botToken,
   signingSecret,
-  // Saved before teammates were a list: read as one member without a GitHub login.
+
   allowedUserId: "UOWNER",
   defaultRepository: "example/project",
   teamId: "THOME",
@@ -88,7 +88,6 @@ const dm = (ts: string, text: string, extra: Record<string, string> = {}) => ({
 
 type Posted = { method: string; body: Record<string, string> };
 
-/** Fake Slack: records every Web API call. */
 function fakeSlack() {
   const posted: Posted[] = [];
   mockFetch(async (url, init) => {
@@ -177,7 +176,7 @@ it("saves Slack settings through auth.test and never returns the credentials", a
   const members = (list: unknown[]) => put("/members", { members: list });
 
   expect((await put("", { enabled: true, defaultRepository: "" })).status).toBe(409);
-  // Teammates need a connected Slack app.
+
   expect((await members([{ slackId: "UOWNER", github: "octocat" }])).status).toBe(409);
   expect(
     (
@@ -189,14 +188,14 @@ it("saves Slack settings through auth.test and never returns the credentials", a
       })
     ).status,
   ).toBe(200);
-  // Member IDs and GitHub logins are validated.
+
   expect((await members([{ slackId: "not an id", github: "octocat" }])).status).toBe(400);
   expect((await members([{ slackId: "UOWNER", github: "not a login!" }])).status).toBe(400);
 
   const saved = await members([
     { slackId: "UOLD", github: "octocat" },
     { slackId: "UPARTNER", github: "hubot" },
-    // A later entry for the same person replaces the earlier one.
+
     { slackId: "UOWNER", github: "OctoCat" },
   ]);
 
@@ -207,7 +206,7 @@ it("saves Slack settings through auth.test and never returns the credentials", a
       { slackId: "UPARTNER", github: "hubot" },
     ],
   });
-  // Reconnecting keeps the teammates.
+
   expect(
     (await put("", { enabled: true, botToken, signingSecret, defaultRepository: "" })).status,
   ).toBe(200);

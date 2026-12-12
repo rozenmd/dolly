@@ -44,10 +44,9 @@ describe("session list", () => {
   it("orders by the owner's last prompt, keeping Pinned in pin order", () => {
     const lists = sessionList(
       [
-        // A CI wake or a worker's report moved updatedAt; only promptedAt orders.
         { id: "woken", updatedAt: 90, promptedAt: 10 },
         { id: "prompted", updatedAt: 50, promptedAt: 50 },
-        // Never prompted by the owner: by when it was created.
+
         { id: "automation", updatedAt: 80, createdAt: 30 },
         { id: "tie-b", updatedAt: 1, promptedAt: 20 },
         { id: "tie-a", updatedAt: 2, promptedAt: 20 },
@@ -75,7 +74,7 @@ describe("session list", () => {
     ];
 
     expect(lastPrompted(rows)?.id).toBe("prompted");
-    // With nothing prompted yet, the newest is still opened.
+
     expect(lastPrompted(rows.slice(1))?.id).toBe("automation");
     expect(lastPrompted([])).toBeUndefined();
   });

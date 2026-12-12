@@ -20,16 +20,6 @@ declare global {
   }
 }
 
-/**
- * Opt-in list-size benchmark. It is skipped in the normal suite:
- *
- *   VITE_DOLLY_BENCH=1 VITE_DOLLY_BENCH_SESSIONS=2400 pnpm exec vp test run test/session-list-bench.test.ts
- *
- * The seed is production-shaped (work, automatic reviews, automation runs, archived rows, PRs,
- * failed runs), but its storage is local Miniflare. Use the operation counts and response bytes for
- * comparisons; wall time is a local CPU proxy, not production DO wall time.
- */
-
 const benchEnv = import.meta.env;
 const enabled = benchEnv.VITE_DOLLY_BENCH === "1";
 const suite = enabled ? describe : describe.skip;
@@ -60,9 +50,7 @@ function countStorage(storage: DurableObjectStorage, counts: Counts) {
         // oxlint-disable-next-line anti-slop/no-reflect-apply -- the dynamic storage method
         return Reflect.apply(original, storage, args);
       });
-    } catch {
-      // Miniflare may expose a prototype method; the wall/bytes numbers still work.
-    }
+    } catch {}
   }
 }
 
@@ -191,8 +179,6 @@ async function seed(size: number) {
       }
     }
 
-    // The same GitHub thread map github-inbox.ts writes, so scoped builds can identify reviews
-    // from one doc instead of reading every workspace.
     await harness.commit(async (tx) => {
       const threads = (await tx.doc(GitHubThreads)).threads;
 
@@ -214,15 +200,12 @@ suite("session list benchmark", async () => {
 
       countStorage(state.storage, counts);
 
-      // The first call builds the list and its transcript summaries.
       const started = performance.now();
       const first = await agent.sessions();
       const firstMs = performance.now() - started;
       const bytes = JSON.stringify(first).length;
       const firstCounts = { ...counts };
 
-      // A second build sees the same rows and reused summaries; clear the in-memory list cache
-      // by moving the version, as any real write would.
       agent["sessionsChanged"]("writer:metadata");
       Object.assign(counts, counter());
       const warmStart = performance.now();
@@ -252,8 +235,6 @@ suite("session list benchmark", async () => {
         };
       }
 
-      // The stored-row table: fill it (what the first request after a deploy starts), then read
-      // each scope from it, which is what a production request does.
       const globals = await agent["listGlobals"]();
 
       const fillStart = performance.now();
@@ -285,8 +266,6 @@ suite("session list benchmark", async () => {
         };
       }
 
-      // A mass PR-readiness expiry: one list must not turn every expired row into a full live
-      // fallback. The request marks a bounded batch, rebuilds it, and still serves stored.
       state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
       Object.assign(counts, counter());
       const expiryStart = performance.now();
@@ -301,8 +280,6 @@ suite("session list benchmark", async () => {
         counts: { ...counts },
       };
 
-      // The cost of a deploy that changes the row shape: every row is rebuilt before the table is
-      // served again (the fill above is the same work, in slices).
       agent["sessionList"].markAllDirty();
       Object.assign(counts, counter());
       const rebuildStart = performance.now();
@@ -322,7 +299,6 @@ suite("session list benchmark", async () => {
       const presenceMs = performance.now() - presenceStart;
       const presenceCounts = { ...counts };
 
-      // One bounded production fill task: a fresh table and one maintenance invocation.
       state.storage.sql.exec("DELETE FROM session_list");
       state.storage.sql.exec("DELETE FROM session_list_meta");
       state.storage.sql.exec("DELETE FROM session_list_dirty");
@@ -333,7 +309,6 @@ suite("session list benchmark", async () => {
       const chunkCounts = { ...counts };
       const chunkRows = agent["sessionList"].size();
 
-      // A real first fill: an empty table, as the first request after a deploy finds it.
       state.storage.sql.exec("DELETE FROM session_list");
       state.storage.sql.exec("DELETE FROM session_list_meta");
       state.storage.sql.exec("DELETE FROM session_list_dirty");
@@ -391,8 +366,6 @@ suite("session list benchmark", async () => {
     await seed(requested);
 
     const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
-      // One initial list, as the deploy's first request: it builds the table and queues the
-      // background task. No further list is made until the final stored read.
       await agent.sessions();
 
       const globals = await agent["listGlobals"]();

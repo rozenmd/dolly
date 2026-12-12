@@ -32,7 +32,7 @@ export function Modal({
   children: ReactNode;
   onClose: () => void;
   className?: string;
-  /** Hide the visible header; the title stays available to assistive tech. */
+
   bare?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -54,7 +54,6 @@ export function Modal({
       aria-labelledby="modal-title"
       onCancel={onClose}
       onClick={(event) => {
-        // Clicks on the backdrop target the dialog element itself.
         if (bare && event.target === event.currentTarget) onClose();
       }}
     >
@@ -102,7 +101,6 @@ const BADGE_COLOURS = [
 export function RepoBadge({ repository }: { repository: string }) {
   const name = repository.split("/").at(-1) ?? "";
 
-  // Stable per-repository colour so repos are recognisable at a glance.
   let hash = 0;
 
   for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) | 0;
@@ -115,7 +113,6 @@ export function RepoBadge({ repository }: { repository: string }) {
   );
 }
 
-/** A one-time device code to enter on another site, copied with one click. */
 export function DeviceCode({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
 

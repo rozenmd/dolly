@@ -6,7 +6,6 @@ import { rpc } from "./operations";
 import { AddMcpServer, MCP_NAME, McpTokenInput, mcpDisplayName } from "./mcp";
 import type { Env } from "./env";
 
-/** Settings > Connections: MCP servers sessions get tools from (mcp.ts). */
 export const mcpRoutes = new Hono<{ Bindings: Env }>();
 
 const owner = (c: Context<{ Bindings: Env }>) => c.env.AGENT.getByName("owner");
@@ -20,7 +19,6 @@ async function body<A, I>(c: Context<{ Bindings: Env }>, schema: Schema.Codec<A,
   );
 }
 
-/** The server name in the path, or undefined when it could not be a server. */
 function serverName(c: Context<{ Bindings: Env }>) {
   const name = c.req.param("name") ?? "";
 
@@ -153,7 +151,6 @@ a{color:#ececec}
   });
 }
 
-/** The authorization server redirects the owner's browser here; Access and sign-in still apply. */
 mcpRoutes.get("/api/connections/mcp-oauth/callback", async (c) => {
   const state = c.req.query("state");
   const code = c.req.query("code");

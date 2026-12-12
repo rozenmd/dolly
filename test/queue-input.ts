@@ -5,12 +5,6 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { OwnerInputDoc } from "../src/automation-tool";
 
-/**
- * Queue an input in session `id`'s inbox as the non-owner sources do (a scheduled prompt, a CI
- * wake, a spawned task's report): a follow-up for the next turn, or a steer for the next step
- * boundary. The owner's own sends never queue; `owner` records it as the owner's, as messages an
- * older web app queued are. Returns its submission ID.
- */
 export function queueInput(
   id: string,
   content: string | TextContent[],

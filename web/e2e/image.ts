@@ -27,7 +27,6 @@ function chunk(type: string, data: Buffer) {
   return Buffer.concat([length, body, checksum]);
 }
 
-/** A simple RGB gradient PNG, for image preview and fit tests. */
 export function png(width = 640, height = 360) {
   const pixels = Buffer.alloc((width * 3 + 1) * height);
   let offset = 0;

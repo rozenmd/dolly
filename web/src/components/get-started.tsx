@@ -21,10 +21,6 @@ const Onboarding = Schema.Struct({
 
 export type Onboarding = typeof Onboarding.Type;
 
-/**
- * Where GitHub setup stands. Reloads when the window regains focus, because each step is finished
- * on github.com in another tab. `null` while loading or when the server cannot say.
- */
 export function useOnboarding() {
   const [state, setState] = useState<Onboarding | null>(null);
 
@@ -56,7 +52,6 @@ function External({ href, children }: { href: string; children: ReactNode }) {
   );
 }
 
-/** App settings or installation approvals that lag behind what this dolly's manifest asks for. */
 export function AppHealth({
   onboarding,
   settingsUrl,
@@ -104,10 +99,6 @@ export function AppHealth({
 
 type Step = { title: string; done: boolean; detail: ReactNode; action: ReactNode };
 
-/**
- * First-run checklist in place of the empty workspace. Each step can be finished from here, and
- * `fallback` takes over once everything is done or when setup state is unavailable.
- */
 export function GetStarted({
   modelConnected,
   installUrl,

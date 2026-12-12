@@ -6,18 +6,6 @@ import type { ProjectsEvent } from "../src/projects";
 import { DIRECTORY, Projects } from "../src/projects";
 import { headers, signIn } from "./session";
 
-/**
- * The tracker's own live updates (`GET /api/projects/events` and `Projects.fetch`,
- * src/projects-routes.ts): a real WebSocket accepted by the DIRECTORY object, and one event per
- * successful tracker write naming the project that changed.
- *
- * `owner` is deliberately not on this path. These tests prove it from the outside: no request here
- * touches `owner`'s class, non-tracker requests touch no `Projects` object at all, and every event
- * travels from a route write over the directory's own hibernatable socket. The switch is the
- * directory's own too, so a client whose tracker is off has no socket and writes made while off
- * announce nothing.
- */
-
 const uuid = () => crypto.randomUUID();
 
 const directory = () => env.PROJECTS.getByName(DIRECTORY);
@@ -32,10 +20,8 @@ afterEach(() => vi.restoreAllMocks());
 
 type Event = ProjectsEvent;
 
-/** A JSON body as a test spells it: the fields a route reads, and ones it must ignore. */
 type SentBody = { readonly [field: string]: string | number | boolean | null | undefined };
 
-/** The answer fields these tests read; a response missing one fails the assertion that reads it. */
 type Body = {
   error?: string;
   enabled?: boolean;
@@ -45,7 +31,6 @@ type Body = {
   comment?: { id: number; body: string } | null;
 };
 
-/** One tracker request, signed in as the owner, with a JSON body when it carries one. */
 function request(
   method: string,
   path: string,
@@ -70,12 +55,10 @@ async function call(method: string, path: string, body?: SentBody) {
   return { status: response.status, body: (await response.json()) as Body };
 }
 
-/** Turn the tracker on the way the directory's setter does, without a route (and so an event). */
 async function trackerOn() {
   await directory().setSettings({ enabled: true });
 }
 
-/** A live tracker feed, opened the way the web app opens it. */
 async function openFeed() {
   const response = await request("GET", "/api/projects/events", undefined, {
     Upgrade: "websocket",
@@ -103,16 +86,10 @@ async function openFeed() {
   };
 }
 
-/** Let anything a request left in the background run, then read the feed as it stands. */
 async function settle() {
   await new Promise((resolve) => setTimeout(resolve, 100));
 }
 
-/**
- * Every method a Durable Object class declares, counted together: "was this object called at all?".
- * Durable Object RPC dispatches to these prototype methods, so a call from the Worker is counted
- * here whatever its name — which is what lets a test say "no request touched this object".
- */
 function classCalls(target: typeof Projects | typeof Agent) {
   const prototype = target.prototype;
 
@@ -194,20 +171,17 @@ it("pushes one event per successful tracker write, naming its project, and none 
     await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(5);
     expect(feed.events[4]).toMatchObject({ codes: ["ACME"] });
 
-    // A read is not a change: no event, however many pages it asks for.
     expect((await call("GET", "/api/projects/ACME/issues")).status).toBe(200);
     expect((await call("GET", "/api/projects/ACME/issues/1")).status).toBe(200);
     await settle();
     expect(feed.events.length).toBe(5);
 
-    // Archive and unarchive are writes to the directory's own row.
     await call("POST", "/api/projects/ACME/archive", { requestId: uuid() });
     await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(6);
 
     await call("POST", "/api/projects/ACME/unarchive", { requestId: uuid() });
     await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(7);
 
-    // Every version moves forward: a client may compare two events it received.
     const versions = feed.events.map((event) => event.version);
     expect(versions.every((version, index) => index === 0 || version > versions[index - 1]!)).toBe(
       true,
@@ -241,7 +215,6 @@ it("names both codes of a rename, under the new one afterwards", async () => {
       codes: ["ACME", "ZENO"],
     });
 
-    // The retired code still resolves, and the write names the current one.
     const issue = await call("POST", "/api/projects/ACME/issues", {
       title: "After the rename",
       requestId: uuid(),
@@ -256,13 +229,11 @@ it("names both codes of a rename, under the new one afterwards", async () => {
 });
 
 it("gives no socket and no event while the tracker is off, and closes a socket when it is turned off", async () => {
-  // Off: the route answers exactly what an unknown path does, and accepts nothing.
   const off = await request("GET", "/api/projects/events", undefined, { Upgrade: "websocket" });
 
   expect(off.status).toBe(404);
   expect(off.webSocket).toBeFalsy();
 
-  // A write made while off is the same 404 and announces nothing (there is nowhere to announce).
   expect(
     (await request("POST", "/api/projects", { code: "ACME", title: "x", requestId: uuid() }))
       .status,
@@ -273,9 +244,6 @@ it("gives no socket and no event while the tracker is off, and closes a socket w
   const feed = await openFeed();
 
   try {
-    // A read-only settings call does not announce. The write that turns the tracker off closes
-    // the socket instead: a client whose tracker is off holds none, so there is no feed left to
-    // send an event to.
     expect((await call("GET", "/api/settings/projects")).status).toBe(200);
     await settle();
     expect(feed.events).toEqual([]);
@@ -286,7 +254,6 @@ it("gives no socket and no event while the tracker is off, and closes a socket w
     await expect.poll(() => feed.closed(), { timeout: 3000 }).toBe(true);
     expect(feed.events).toEqual([]);
 
-    // Off again: a new upgrade is the unmatched-path 404.
     const again = await request("GET", "/api/projects/events", undefined, { Upgrade: "websocket" });
 
     expect(again.status).toBe(404);
@@ -306,7 +273,6 @@ it("announces nothing for a refused write or a failed request", async () => {
   const feed = await openFeed();
 
   try {
-    // A bad body (400), a missing project (404) and a missing issue (404): none is a write.
     expect((await call("POST", "/api/projects", { code: "ACME" })).status).toBe(400);
     expect(
       (await call("PATCH", "/api/projects/NOPE", { title: "x", requestId: uuid() })).status,
@@ -365,7 +331,6 @@ it("falls back to refetch-everything for a change no bounded code list can name"
   const feed = await openFeed();
 
   try {
-    // Nine projects is more than one event names; junk is not a code at all. Both mean "refetch".
     await directory().announceProjects({
       codes: ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III"],
     });
@@ -388,8 +353,6 @@ it("keeps sending to a hibernated socket, and a fresh socket receives later even
     await call("POST", "/api/projects", { code: "ACME", title: "Acme", requestId: uuid() });
     await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(1);
 
-    // Hibernate the directory: its instance is torn down, the accepted socket is kept by the
-    // runtime, and the next write must wake it and still reach the tab.
     await evictDurableObject(directory());
 
     await call("POST", "/api/projects", { code: "ZENO", title: "Zeno", requestId: uuid() });
@@ -400,7 +363,6 @@ it("keeps sending to a hibernated socket, and a fresh socket receives later even
     feed.close();
   }
 
-  // A reconnecting tab gets a new socket and the events written after it opened.
   const again = await openFeed();
 
   try {
@@ -418,18 +380,15 @@ it("is not woken by non-tracker traffic, and tracker writes never call owner", a
   const projects = classCalls(Projects);
   const owner = classCalls(Agent);
 
-  // Everything that is not a tracker route: the session list, which `owner` answers itself.
   projects.clear();
   owner.clear();
 
   expect((await request("GET", "/api/sessions")).status).toBe(200);
   expect((await request("GET", "/api/sessions?scope=all")).status).toBe(200);
 
-  // The counter is not vacuous: those requests did reach `owner`, and none reached the tracker.
   expect(owner.total()).toBeGreaterThan(0);
   expect(projects.total()).toBe(0);
 
-  // A tracker write wakes the directory and nothing else: no `owner` method is called at all.
   await trackerOn();
   projects.clear();
   owner.clear();

@@ -16,20 +16,8 @@ import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import { Agent } from "../src/agent";
 
-/**
- * A session that lives in its own object as a parent: it spawns workers of its own (each in its own
- * object), lists them, reads their status, messages and cancels them, waits on them and receives
- * their reports and failed-run notices.
- *
- * Real Durable Objects and real storage throughout: `owner` mints the public id, records the home,
- * the parent and the spawn claim, `session-<public id>` adopts the conversation, and the fake model
- * provider answers the runs. Nothing here runs a shell command or a git operation: the container is
- * not exercised.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
 function answer(text: string) {
   const item = {
     type: "message",
@@ -62,7 +50,6 @@ function answer(text: string) {
   );
 }
 
-/** A model request the provider refuses, the way a bad credential is refused: the run fails. */
 function refused() {
   return new Response(JSON.stringify({ error: { message: "Incorrect API key provided" } }), {
     status: 401,
@@ -72,14 +59,12 @@ function refused() {
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** The object that hosts a session: its home, named by the public id `owner` minted. */
 const home = (publicId: string) => env.AGENT.getByName(sessionObjectNameOf(publicId));
 
 function stored(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get(key));
 }
 
-/** The runtime's key-value calls on `owner`'s storage, from here until the spies are restored. */
 function countStorage() {
   return runInDurableObject(owner(), (_, state) => {
     const prototype = Object.getPrototypeOf(state.storage);
@@ -93,17 +78,14 @@ function countStorage() {
   });
 }
 
-/** How many times a session's transcript carries `needle`, read through a fresh stub each time. */
 async function occurrences(object: string, id: string, needle: string) {
   const text = JSON.stringify(await env.AGENT.getByName(object).transcript(id));
 
   return text.split(needle).length - 1;
 }
 
-/** A secret that reaches this Worker only through `owner`'s storage. */
 const SECRET = "s3cret-mcp-token-xyz";
 
-/** The message a throwing call answered with, or undefined when it answered. */
 async function refusal(call: Promise<unknown>) {
   try {
     await call;
@@ -114,7 +96,6 @@ async function refusal(call: Promise<unknown>) {
   }
 }
 
-/** A session `owner` created, as the composer would. */
 async function createSession() {
   const created = await owner().createSession({});
 
@@ -123,7 +104,6 @@ async function createSession() {
   return created.id;
 }
 
-/** A child spawned through an object's own spawn boundary (Agent.spawnChild). */
 async function spawnFrom(stub: DurableObjectStub<Agent>, parent: string, content: string) {
   const spawned = await stub.spawnChild(parent, { content, requestId: crypto.randomUUID() });
 
@@ -132,7 +112,6 @@ async function spawnFrom(stub: DurableObjectStub<Agent>, parent: string, content
   return spawned;
 }
 
-/** A worker `owner` spawned into its own object, behind the setting. */
 async function remoteWorker(content = "Do the worker's thing") {
   await owner().setSessionObjects(true);
 
@@ -142,12 +121,10 @@ async function remoteWorker(content = "Do the worker's thing") {
   return { parent, publicId: spawned.id, stub: home(spawned.id) };
 }
 
-/** A worker of that worker: a grandchild, spawned from the session object that hosts the parent. */
 async function grandchild(worker: Awaited<ReturnType<typeof remoteWorker>>, content: string) {
   return spawnFrom(worker.stub, worker.publicId, content);
 }
 
-/** Whether a session object's one conversation is working, read in that object. */
 function working(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
@@ -158,7 +135,6 @@ function working(name: string) {
   });
 }
 
-/** Register a `session_turn` wait the way the `wait_for` tool does, in the object that holds it. */
 function waitForTurn(name: string, publicId: string, timeout = 5) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
@@ -173,7 +149,6 @@ function waitForTurn(name: string, publicId: string, timeout = 5) {
   });
 }
 
-/** The sessions one object's session spawned, read in that object's own registry. */
 function registryOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
@@ -184,12 +159,7 @@ function registryOf(name: string) {
   });
 }
 
-/** A remote child's report, through the same call its `send_to_session` tool makes. */ function reportFrom(
-  name: string,
-  parentPublicId: string,
-  message: string,
-  deliveryId: string,
-) {
+function reportFrom(name: string, parentPublicId: string, message: string, deliveryId: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
 
@@ -208,14 +178,12 @@ function registryOf(name: string) {
 beforeEach(async () => {
   await reset();
 
-  // The owner is the only object with a credential: a session object reaches it through
-  // OwnerServices, never by keeping a copy.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -232,16 +200,12 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "Do the grandchild's thing");
 
-  // A public id, never a conversation id: it is the only name the child has outside its object.
   expect(grand.id).not.toMatch(/^\d+$/);
 
-  // The grandchild has an object of its own, which adopted it.
   expect(await stored(sessionObjectNameOf(grand.id), "session-home:adopted")).toMatchObject({
     publicId: grand.id,
   });
 
-  // `owner` keeps the directory: where the grandchild lives, and that its parent is the worker —
-  // named by the worker's public id, because the worker is not a conversation `owner` hosts.
   expect(await stored("owner", `home:${grand.id}`)).toBe(sessionObjectNameOf(grand.id));
   expect(await stored("owner", `child-parent:${grand.id}`)).toBe(worker.publicId);
 
@@ -251,12 +215,10 @@ it("spawns a grandchild in its own object, with owner recording the directory", 
 
   expect(claims).toHaveLength(1);
 
-  // The parent's registry lives in the parent's object, by public id.
   const listed = await worker.stub.children(worker.publicId);
 
   expect(listed?.children.map((child) => child.id)).toEqual([grand.id]);
 
-  // The parent keeps the edge `reach` reads, so it names its child in one key read.
   expect(await stored(sessionObjectNameOf(worker.publicId), `child-parent:${grand.id}`)).toBe(
     worker.publicId,
   );
@@ -271,8 +233,6 @@ it("publishes a grandchild's row only once the remote parent's registry holds it
 
   const worker = await remoteWorker();
 
-  // Publication is the last spawn step: the child restarts before writing its begun mark, so the
-  // spawn reports the failure with the parent's registry already holding the child.
   const published = vi
     .spyOn(Agent.prototype, "published")
     .mockRejectedValueOnce(new Error("the child restarted before its begun mark"));
@@ -286,17 +246,11 @@ it("publishes a grandchild's row only once the remote parent's registry holds it
 
   expect(publicId).not.toBe("");
 
-  // The registry that makes the row cancellable lives in the parent's object, so `owner` relays
-  // the question there: true for the child the parent committed, false for one it never saw.
   expect(await owner().recordsChild(publicId)).toBe(true);
   expect(await owner().recordsChild(mintPublicId())).toBe(false);
 
-  // While it is unpublished nothing is pushed: a row nobody could cancel must not appear.
   expect(await owner().remoteFact(publicId)).toBeUndefined();
 
-  // The child repairs the publication itself, from the relayed answer. Here the only path that can
-  // run it is the end of its first turn: the object is not restarted, and nothing reads its status,
-  // so the start-up and status-read repairs cannot have fired.
   await expect
     .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
     .toBe(true);
@@ -311,8 +265,6 @@ it("keeps a grandchild hidden when the remote parent never recorded it", async (
 
   const worker = await remoteWorker();
 
-  // `owner`'s create alone: the home and the edge are recorded, the parent's registry is not (that
-  // commit is the parent object's, one step later). This is the begun-but-unrecorded child.
   const created = await owner().createChildForSessionObject({
     spawnKey: crypto.randomUUID(),
     parentPublicId: worker.publicId,
@@ -326,11 +278,8 @@ it("keeps a grandchild hidden when the remote parent never recorded it", async (
 
   if ("error" in created) throw new Error(`create refused: ${created.error}`);
 
-  // No row, and the child's own repair asks the parent's registry — which does not hold it.
   expect(await owner().recordsChild(created.publicId)).toBe(false);
 
-  // Publishing it is refused at the boundary rather than answered as success — the call a session
-  // object's `publish` forward makes — so a begun child nobody can cancel never appears.
   expect(await refusal(owner().publishRemote(created.publicId))).toContain(
     "registry does not hold",
   );
@@ -355,8 +304,6 @@ it("refuses automation through the relay for an archived grandchild, and still t
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "Do the thing");
 
-  // Archiving a remote session writes its flag in its own object (#310), which is where the
-  // refusal is decided: `owner` only forwards the relayed call there.
   await home(grand.id).archiveSession(grand.id, true);
 
   const automated = await owner().remoteChildDeliver(worker.publicId, grand.id, {
@@ -368,7 +315,6 @@ it("refuses automation through the relay for an archived grandchild, and still t
   expect(automated).toMatchObject({ ok: false, permanent: true });
   expect(JSON.stringify(automated)).toContain("archived");
 
-  // An ordinary message is what a stopped session still takes, exactly as on main.
   expect(
     await owner().remoteChildDeliver(worker.publicId, grand.id, {
       requestId: crypto.randomUUID(),
@@ -404,13 +350,11 @@ it("carries a grandchild's report to a parent that is itself remote", async () =
     )
     .toBe(1);
 
-  // The same report a local child's parent receives, with the server's evidence block.
   const transcript = JSON.stringify(await worker.stub.transcript(worker.publicId));
 
   expect(transcript).toContain("The thing is done");
   expect(transcript).toContain("reported back with send_to_session");
 
-  // The parent recorded when it last heard from the child, in its own registry.
   const children = await registryOf(sessionObjectNameOf(worker.publicId));
 
   expect(Object.values(children?.children ?? {})[0]?.lastReportAt).toBeGreaterThan(0);
@@ -427,8 +371,6 @@ it("wakes a session_turn wait a remote parent holds on its own child", async () 
   mockFetch(async () => {
     calls += 1;
 
-    // The worker's own first turn answers; its grandchild's first turn is held, so the wait in the
-    // worker's object is registered while the grandchild is still running.
     if (calls === 2) {
       await holding;
 
@@ -454,8 +396,6 @@ it("wakes a session_turn wait a remote parent holds on its own child", async () 
     await occurrences(sessionObjectNameOf(worker.publicId), worker.publicId, "[Session wait "),
   ).toBe(0);
 
-  // Its turn ends in its own object; the push that says so reaches `owner`, which relays it to the
-  // object that holds the wait — the parent's own.
   release();
 
   await expect
@@ -477,7 +417,6 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
   mockFetch(async () => {
     calls += 1;
 
-    // The worker's own turn answers; its grandchild's fails without reporting back.
     return calls === 2 ? refused() : answer("Noted");
   });
 
@@ -504,8 +443,6 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
 
   expect(runKey).toBeDefined();
 
-  // A second delivery of the same run — a retried notice — adds nothing: the parent's own registry
-  // holds the mark, and the request id would drop it anyway.
   const again = await owner().childRunFailed({
     childPublicId: grand.id,
     runKey: runKey ?? "",
@@ -530,8 +467,6 @@ it("tells a remote parent a grandchild's run failed, once per run", async () => 
 it("redacts a report and a failed run where the parent writes them, with owner's secrets", async () => {
   mockFetch(async () => answer("Noted"));
 
-  // A secret only `owner` holds, as an MCP header value is. The receiving parent borrows the list
-  // (#306) and redacts at its own write, so a worker's staler copy cannot put it in the transcript.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("mcp:servers", {
       linear: { id: "linear", url: "https://mcp.example/mcp", headers: { "X-Api-Key": SECRET } },
@@ -562,8 +497,6 @@ it("redacts a report and a failed run where the parent writes them, with owner's
     )
     .toBe(1);
 
-  // A second parent, for the run that fails before it reports: a report inside the grace window
-  // suppresses the failed-run notice, which is a different rule under test here.
   const failures = await remoteWorker("Another worker");
   const failing = await grandchild(failures, "Fail with the secret");
 
@@ -588,8 +521,6 @@ it("redacts a report and a failed run where the parent writes them, with owner's
     .toBe(1);
 
   for (const worker of [reports, failures]) {
-    // The stored entry, read raw: `transcript()` redacts on read, so asking it would pass even if
-    // nothing had been masked on the way in.
     const stored = await runInDurableObject(home(worker.publicId), (_, state) =>
       [...state.storage.sql.exec("SELECT record FROM entries WHERE record LIKE '%Worker report%'")]
         .map((row) => String(row.record))
@@ -607,10 +538,6 @@ it("cancels the whole subtree from the top parent: the worker and its grandchild
   mockFetch(async (_input, init) => {
     calls += 1;
 
-    // The worker's first turn answers; the grandchild's first turn and the worker's follow-up are
-    // held, so both objects are running when the tree is cancelled. The hold ends when the run is
-    // stopped — the harness aborts the request, as it would abort a real one — and on its own after
-    // a while, so a regression fails an assertion rather than the clock.
     if (calls === 2 || calls === 3) {
       await new Promise<void>((resolve) => {
         const signal = init?.signal;
@@ -649,8 +576,6 @@ it("cancels the whole subtree from the top parent: the worker and its grandchild
 
   expect(cancelled).toContain("Cancelled task");
 
-  // Both runs stop: the worker's own work first, then the session under it, which runs in an
-  // object of its own and stops the sessions under it in turn.
   await expect
     .poll(() => working(sessionObjectNameOf(worker.publicId)), { timeout: 20_000 })
     .toBe(false);
@@ -664,8 +589,6 @@ it("cancels a worker that had ended its turn and was waiting on its own child", 
   mockFetch(async (_input, init) => {
     calls += 1;
 
-    // The worker's own first turn answers; its grandchild's first turn is held, so the worker has
-    // ended its turn and is waiting on a child that is still running.
     if (calls === 2) {
       await new Promise<void>((resolve) => {
         const signal = init?.signal;
@@ -700,7 +623,6 @@ it("cancels a worker that had ended its turn and was waiting on its own child", 
     return Effect.runPromise(agent["coordination"].cancel(conversation as never, worker.publicId));
   });
 
-  // The wait was the only thing this worker had left to run, and it counts as something to cancel.
   expect(cancelled).toContain("Cancelled task");
 
   const current = await runInDurableObject(home(worker.publicId), async (agent) => {
@@ -711,7 +633,6 @@ it("cancels a worker that had ended its turn and was waiting on its own child", 
     return agent["ciWaiter"].current(adopted.conversation);
   });
 
-  // The wait is gone, so the turn end this cancel handed down cannot wake it back up.
   expect(current).toBeUndefined();
   expect(
     await occurrences(sessionObjectNameOf(worker.publicId), worker.publicId, "[Session wait "),
@@ -724,10 +645,6 @@ it("refuses a cross-repository spawn it cannot resolve, and registers nothing", 
 
   const worker = await remoteWorker();
 
-  // No GitHub App is installed in this test Worker, so a spawn into another repository is refused
-  // by the App's own resolution. What the test proves is the refusal path: the spawn reaches the
-  // resolution and names the repository, and the attempt leaves no claim and no child. The success
-  // path — an App answering with a canonical name — needs a live installation and is not exercised.
   const refused = await worker.stub.spawnChild(worker.publicId, {
     content: "Work in another repository",
     requestId: crypto.randomUUID(),
@@ -752,8 +669,6 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "Report before the edge");
 
-  // The window: `owner` created and began the child, and the parent was evicted before it wrote its
-  // own copy of the edge. Without the fallback this child could never report again.
   await runInDurableObject(home(worker.publicId), async (_, state) => {
     await state.storage.delete(`child-parent:${grand.id}`);
   });
@@ -779,12 +694,10 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
     )
     .toBe(1);
 
-  // The edge is back, written by the object that accepted the report.
   expect(await stored(sessionObjectNameOf(worker.publicId), `child-parent:${grand.id}`)).toBe(
     worker.publicId,
   );
 
-  // And the retry of the same report is still one report, now on the normal path.
   expect(
     await reportFrom(
       sessionObjectNameOf(grand.id),
@@ -846,8 +759,6 @@ it("refuses a relayed call about a child the caller did not spawn", async () => 
   const worker = await remoteWorker();
   const stranger = await grandchild(worker, "A child of the worker");
 
-  // A second session object, which spawned nothing: `owner` refuses to forward its claim about the
-  // worker's child, and the parent's own inbox refuses a report that is not from its child.
   const other = await remoteWorker("Another worker");
 
   const delivered = await owner().remoteChildDeliver(other.publicId, stranger.id, {
@@ -861,12 +772,10 @@ it("refuses a relayed call about a child the caller did not spawn", async () => 
   });
   expect(await owner().remoteChildStop(other.publicId, stranger.id)).toEqual({ ok: false });
 
-  // A status read has no refusal shape, so it throws the same sentence instead.
   expect(await refusal(owner().remoteChildStatus(other.publicId, stranger.id, 1))).toContain(
     "was not spawned by",
   );
 
-  // The receiving session checks its own edge too, for a caller that skips that check.
   const report = await runInDurableObject(home(worker.publicId), async (agent) =>
     agent["submitChildReport"]({
       childPublicId: other.publicId,
@@ -891,8 +800,6 @@ it("refuses a relayed call about a child the caller did not spawn", async () => 
 it("begins a remote child with a title redacted from the parent's secrets", async () => {
   mockFetch(async () => answer("Noted"));
 
-  // A secret only `owner` holds, as an MCP header value is: the spawning session borrows the list
-  // (#306) and `Coordination` redacts the title with it before the child is begun (#318).
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("mcp:servers", {
       linear: { id: "linear", url: "https://mcp.example/mcp", headers: { "X-Api-Key": SECRET } },
@@ -908,7 +815,6 @@ it("begins a remote child with a title redacted from the parent's secrets", asyn
 
   if (!spawned || "error" in spawned) throw new Error(`spawn refused: ${JSON.stringify(spawned)}`);
 
-  // The title the child's own object recorded when it began the session.
   const title = await runInDurableObject(home(spawned.id), async (agent, state) => {
     const adopted = agent["adopted"];
 
@@ -921,7 +827,6 @@ it("begins a remote child with a title redacted from the parent's secrets", asyn
   expect(title).toContain("[redacted]");
   expect(title).not.toContain(SECRET);
 
-  // And the copy the parent's own registry holds.
   expect(JSON.stringify(await registryOf(sessionObjectNameOf(worker.publicId)))).not.toContain(
     SECRET,
   );
@@ -933,9 +838,6 @@ it("walks a grandchild's dolly origin through the edges it was spawned under", a
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "Read the sessions");
 
-  // The grandchild's parent is a session in an object of its own, so `owner` follows two
-  // `child-parent:` records — the worker's and the worker's own — to reach the root session, which
-  // is what the local rule reads the origin from. Without the walk the answer is an unknown origin.
   const allowed = await owner().selfQueryFor({
     caller: grand.id,
     request: { action: "list_sessions" },
@@ -943,7 +845,6 @@ it("walks a grandchild's dolly origin through the edges it was spawned under", a
 
   expect(allowed).toMatchObject({ ok: true });
 
-  // An id `owner` never spawned has no edge and no origin, and is refused as it always was.
   expect(
     await owner().selfQueryFor({ caller: "zzzzzzzzzzzz", request: { action: "list_sessions" } }),
   ).toMatchObject({ ok: false });
@@ -960,8 +861,6 @@ it("refuses a dolly origin whose chain is broken or longer than the walk", async
 
   if (conversation === undefined) throw new Error("the root session has no conversation");
 
-  // A chain of six hosted parents, each naming the next, ending at the root conversation: one hop
-  // more than the walk follows.
   const hops = Array.from({ length: 6 }, () => mintPublicId());
 
   await runInDurableObject(owner(), async (_, state) => {
@@ -971,8 +870,6 @@ it("refuses a dolly origin whose chain is broken or longer than the walk", async
       await state.storage.put(`child-parent:${hops[index]}`, hops[index - 1]);
   });
 
-  // One hop to the same root is inside the walk and is allowed, so the bound is what refuses the
-  // long chain rather than the origin rule.
   const near = mintPublicId();
 
   await runInDurableObject(owner(), (_, state) =>
@@ -990,8 +887,6 @@ it("refuses a dolly origin whose chain is broken or longer than the walk", async
     }),
   ).toMatchObject({ ok: false });
 
-  // A real chain with one hop deleted fails closed the same way: the worker is a session `owner`
-  // spawned, and without its record the grandchild's walk has nowhere to go.
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "No chain");
 
@@ -1009,9 +904,6 @@ it("keeps spawning from a session object that is already in one once the setting
 
   const worker = await remoteWorker();
 
-  // The setting decides where sessions that start in `owner` go. This worker already lives in an
-  // object of its own, and `owner`'s records say so, so switching the setting off strands nothing:
-  // the tree it is in keeps working and keeps spawning.
   expect(await owner().setSessionObjects(false)).toMatchObject({ enabled: false });
 
   const child = await worker.stub.spawnChild(worker.publicId, {
@@ -1021,11 +913,8 @@ it("keeps spawning from a session object that is already in one once the setting
 
   if (!child || "error" in child) throw new Error(`spawn refused: ${JSON.stringify(child)}`);
 
-  // Its child is created in an object of its own too, whatever the setting says now.
   expect(await stored("owner", homeKey(child.id))).toBe(sessionObjectNameOf(child.id));
 
-  // Recorded where the spawn put it: the edge in the parent's own object, the registry entry the
-  // parent's list reads, and the row the child published to `owner`.
   expect(await stored(sessionObjectNameOf(worker.publicId), remoteParentKey(child.id))).toBe(
     worker.publicId,
   );
@@ -1037,19 +926,14 @@ it("keeps spawning from a session object that is already in one once the setting
     .poll(async () => (await owner().remoteFact(child.id)) !== undefined, { timeout: 20_000 })
     .toBe(true);
 
-  // And `owner`'s list nests it under the parent that spawned it.
   const listed = (await owner().sessions()).find((row) => row.id === child.id);
 
   expect(listed).toMatchObject({ id: child.id, parentId: worker.publicId });
 }, 60_000);
 
 it("adds no storage operation to a spawn from a session owner hosts", async () => {
-  // A model call that never answers: the child's first turn stops at its request, so nothing after
-  // that point writes and the counts below are the spawn's own operations.
   mockFetch(() => new Promise<Response>(() => {}));
 
-  // Warm `owner` first: the model catalogue, the worker settings and the spawning session's own
-  // records are read once, and this test is about the spawn path alone.
   const parent = await createSession();
 
   expect(await owner().setSessionObjects(false)).toMatchObject({ enabled: false });
@@ -1060,10 +944,6 @@ it("adds no storage operation to a spawn from a session owner hosts", async () =
 
   const spawned = await spawnFrom(owner(), parent, "Counted spawn");
 
-  // Measured on main (0a1d360) with this same warm-up and the same stalled model call: 25 gets,
-  // 3 puts, 0 lists and 0 deletes. A spawn from a session `owner` hosts is the local path it always
-  // was — this change reads and writes nothing on it (the setting is still consulted here, and only
-  // here).
   expect({
     get: spies.get.mock.calls.length,
     put: spies.put.mock.calls.length,
@@ -1071,9 +951,6 @@ it("adds no storage operation to a spawn from a session owner hosts", async () =
     delete: spies.delete.mock.calls.length,
   }).toEqual({ get: 25, put: 3, list: 0, delete: 0 });
 
-  // And the spawn is the ordinary local one: a conversation in `owner`, with no home and no spawn
-  // claim naming it — the setting decides where a session that starts here goes, and nothing about
-  // a session already in an object of its own reaches this path.
   expect(await stored("owner", homeKey(spawned.id))).toBeUndefined();
   expect(await stored("owner", `child-parent:${spawned.id}`)).toBeUndefined();
 }, 60_000);
@@ -1099,14 +976,10 @@ it("refuses a top-of-tree claim for a session with no origin record, and a paren
     depth: 0,
   };
 
-  // A spawned worker records a parent (`child-parent:`) and no origin, so a `depth: 0` naming it is
-  // a session object claiming to be a top of a tree it is not.
   expect(await owner().createChildForSessionObject(input)).toMatchObject({
     error: expect.stringContaining("at least one hop"),
   });
 
-  // And its records settle exactly one hop, so a create that claims to be two hops out is refused
-  // rather than given a child that records three and cannot delegate: `owner` decides the depth.
   expect(
     await owner().createChildForSessionObject({
       ...input,
@@ -1115,8 +988,6 @@ it("refuses a top-of-tree claim for a session with no origin record, and a paren
     }),
   ).toMatchObject({ error: expect.stringContaining("is recorded at 1") });
 
-  // The same for a homed id `owner` has neither record for: a home alone is not evidence of a
-  // session at the top, only a session object's address.
   const orphan = mintObjectSessionId();
 
   await runInDurableObject(owner(), (_, state) =>
@@ -1131,8 +1002,6 @@ it("refuses a top-of-tree claim for a session with no origin record, and a paren
     }),
   ).toMatchObject({ error: expect.stringContaining("at least one hop") });
 
-  // A session `owner` hosts itself has no home, so nothing can spawn under its name from a session
-  // object — even when a create carries a plausible depth.
   expect(
     await owner().createChildForSessionObject({
       ...input,
@@ -1149,8 +1018,6 @@ it("refuses a spawn past the depth limit, in the parent's own words", async () =
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "One level down");
 
-  // top → worker → grandchild is the whole depth a spawn chain may have, so the grandchild — two
-  // hops from a human-created session — may not delegate further.
   const refusedSpawn = await home(grand.id).spawnChild(grand.id, {
     content: "One level too far",
     requestId: crypto.randomUUID(),
@@ -1176,12 +1043,10 @@ it("answers a repeated spawn with the child it created, and refuses a different 
 
   expect(again).toMatchObject({ id: first.id });
 
-  // One child, however many times the call is repeated.
   const listed = await worker.stub.children(worker.publicId);
 
   expect(listed?.children.map((child) => child.id)).toEqual([first.id]);
 
-  // The same key with a different task is refused, by the parent's registry and by owner's claim.
   const different = await worker.stub.spawnChild(worker.publicId, {
     content: "Do something else",
     requestId,
@@ -1191,7 +1056,6 @@ it("answers a repeated spawn with the child it created, and refuses a different 
     error: "requestId already used with different content or model",
   });
 
-  // A retry after both objects restart still finds the same child, and creates no second one.
   await abortAllDurableObjects();
 
   const retried = await home(worker.publicId).spawnChild(worker.publicId, {
@@ -1234,8 +1098,6 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
 
   if (!("id" in waited)) throw new Error(`wait refused: ${JSON.stringify(waited)}`);
 
-  // Owner, the parent and the child all lose their instances: the wait is stored in the parent's
-  // object, and the child's own alarm is what restarts it and resumes the run.
   await abortAllDurableObjects();
   release();
 
@@ -1260,21 +1122,16 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
 it("leaves a local parent's spawn, report and wait exactly as they were", async () => {
   mockFetch(async () => answer("Noted"));
 
-  // The setting stays off: nothing about the remote path runs.
   const parent = await createSession();
   const child = await spawnFrom(owner(), parent, "A local child");
 
   expect(child.id).toMatch(/^\d+$/);
   expect(await owner().sessionObjects()).toEqual({ enabled: false });
 
-  // A local child's report reaches its parent through the same in-process commit as ever: it is a
-  // conversation in the same object, so `owner.childReport` — the RPC a session object uses — is
-  // not its path, and the report is submitted as `Coordination.send` always did.
   const reported = await runInDurableObject(owner(), async (agent) => {
     // SAFETY: a local child's id is its conversation id in this object, decimal-encoded.
     return Effect.runPromise(
       agent["coordination"].send(Number(child.id) as never, {
-        // `reach` resolves the parent by the alias `owner` wrote for it, as the tool's call does.
         id: parent,
         message: "Local report",
         deliveryId: "report-local",
@@ -1284,8 +1141,6 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
 
   expect(reported).toMatchObject({ ok: true });
 
-  // The parent's registry records when the worker last reported, in the same commit as the report
-  // itself: the one fact a report leaves that no harness schedule can delay.
   const registry = await runInDurableObject(owner(), async (agent) => {
     const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
 
@@ -1295,7 +1150,6 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
 
   expect(Object.values(registry?.children ?? {})[0]?.lastReportAt).toBeGreaterThan(0);
 
-  // Nothing of the remote path was written for it.
   expect(await stored("owner", `home:${child.id}`)).toBeUndefined();
   expect(await stored("owner", `child-parent:${child.id}`)).toBeUndefined();
 }, 60_000);

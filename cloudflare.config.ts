@@ -14,7 +14,6 @@ const sandbox = defineContainer({
   images: { sandbox: containerImageSource(containerImages.sandbox) },
 });
 
-// Trusted: it only runs the Claude Code bridge (claude-bridge/), never the agent's commands.
 const claudeCode = defineContainer({
   name: "dolly-claude-code",
   schedulingPolicy: "durable-object",
@@ -29,10 +28,7 @@ export default defineConfig({
     assets: { runWorkerFirst: true },
     compatibilityDate: "2026-11-10",
     compatibilityFlags: ["nodejs_compat"],
-    // The owner object streams model responses and builds the list; a long stream can reach the
-    // 30 s platform default while it is open. Give it headroom, not an unbounded allowance: the
-    // stored-list churn is bounded in agent.ts, and moving the stream off this object is the
-    // structural follow-up.
+
     limits: { cpuMs: 120_000 },
     env: {
       ASSETS: bindings.assets(),
