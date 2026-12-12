@@ -8,28 +8,17 @@ import {
 } from "@earendil-works/pi-ai";
 import type { InboxState } from "@earendil-works/pi-durable";
 
-/** Tool result for calls skipped because a steer is waiting (the model reads it, then the steer). */
 export const STEER_TOOL_SKIP =
   "Skipped because the user sent new instructions. Read them before choosing the next tool.";
 
-/** Whether a conversation's inbox holds a steer the next boundary will place. */
 export function steerQueued(inbox: InboxState | undefined) {
   return inbox?.items.some((item) => item.mode === "steer") === true;
 }
 
-/**
- * Whether a waiting steer may cut the current response short. Cutting it ends the turn, and the
- * final boundary that places the steer would also start the next queued follow-up early, so a
- * steer behind follow-ups waits for the next step boundary instead.
- */
 export function steerInterrupts(inbox: InboxState | undefined) {
   return steerQueued(inbox) && !inbox?.items.some((item) => item.mode === "followUp");
 }
 
-/**
- * Whether a response has produced anything a person would lose: reply text or a tool call.
- * Thinking alone does not count; it is superseded by the steer.
- */
 export function responseHasOutput(message: AssistantMessage | undefined) {
   return (
     message?.content.some(
@@ -48,34 +37,14 @@ type Request = {
 
 type Binding = { readonly conversationId: string; steerPending: boolean };
 
-/**
- * Cut a model response short when a steer arrives while the model is still only thinking.
- *
- * Pi places steers at tool boundaries, so a steer sent during a long reasoning phase would
- * otherwise wait for the whole response. While a response has written no reply text and no tool
- * call, an arriving steer aborts just that provider request. The response ends as an empty,
- * completed answer: providers drop empty assistant messages from later requests, and the turn's
- * final boundary places the steer, which starts the next run at once. A response that has
- * started writing or calling a tool is left to finish; its steer lands at the next boundary, as
- * does one queued behind follow-ups (`steerInterrupts`).
- *
- * Requests are matched to conversations by provider session ID: the generation's `beforeRequest`
- * hook binds the conversation's `pi.provider` session ID just before the request starts.
- */
 export class SteerInterrupts {
   private readonly bindings = new Map<string, Binding>();
   private readonly requests = new Set<Request>();
 
-  /** Announce the next request of `conversationId`, made with provider session `sessionId`. */
   bind(sessionId: string, conversationId: string, steerPending: boolean) {
     this.bindings.set(sessionId, { conversationId, steerPending });
   }
 
-  /**
-   * A steer was queued for `conversationId`: cut short each of its in-flight responses that has
-   * no output yet, and mark a request about to start so it ends before sending. Returns whether
-   * anything was interrupted or marked.
-   */
   interrupt(conversationId: string) {
     let interrupted = false;
 
@@ -98,7 +67,6 @@ export class SteerInterrupts {
     return interrupted;
   }
 
-  /** Wrap a provider stream function so steers can interrupt its thinking-only responses. */
   wrap<TApi extends Api, TOptions extends StreamOptions>(
     fn: StreamFunction<TApi, TOptions>,
   ): StreamFunction<TApi, TOptions> {
@@ -111,7 +79,6 @@ export class SteerInterrupts {
 
       const output = createAssistantMessageEventStream();
 
-      // A steer queued before the request started: answer empty without sending anything.
       if (binding.steerPending) {
         output.push({ type: "done", reason: "stop", message: interruptedMessage(model) });
         output.end();
@@ -145,7 +112,6 @@ export class SteerInterrupts {
             }
 
             if (event.type === "error") {
-              // Our abort, not the caller's: end as an empty answer so the boundary places the steer.
               output.push(
                 request.interrupted && !options?.signal?.aborted
                   ? {
@@ -192,7 +158,6 @@ export class SteerInterrupts {
   }
 }
 
-/** An empty completed answer, keeping the attempt's identity and usage when it has them. */
 function interruptedMessage(model: Model<Api>, from?: AssistantMessage): AssistantMessage {
   const { errorMessage: _error, ...base } = from ?? {
     role: "assistant" as const,

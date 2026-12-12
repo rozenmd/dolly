@@ -1,6 +1,5 @@
 import { Buffer } from "node:buffer";
 
-/** A minimal valid PDF with one page per entry, each showing its text in Helvetica. */
 export function pdf(pages: readonly string[]) {
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",

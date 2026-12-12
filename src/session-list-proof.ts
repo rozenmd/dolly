@@ -4,8 +4,6 @@ import type { SessionListCounts } from "./session-list";
 
 type ListProof = { version: number; digest: string };
 
-/** A bounded witness of a served representation, not a second row store. A cold object must
- * still do a full build before using it. The boundary NUL cannot appear in JSON text. */
 export function listProof(
   storage: DurableObjectStorage,
   scope: SessionScope,

@@ -32,7 +32,6 @@ const CdpReply = Schema.Struct({
   ),
 });
 
-/** A CDP command result, as the preview client reads it. */
 export type CdpResult = NonNullable<typeof CdpReply.Type.result>;
 
 export type CdpParams = {
@@ -75,7 +74,6 @@ function parseReply(event: Event) {
   }
 }
 
-/** Small CDP client; no browser binary or automation runtime in the container. */
 export class PreviewCdp {
   private nextId = 0;
   constructor(private readonly socket: CdpSocket) {}
@@ -83,7 +81,6 @@ export class PreviewCdp {
   async navigate(url: string) {
     const loaded = Promise.withResolvers<void>();
 
-    // Observe load before navigating, rather than racing the old about:blank document.
     const listener = (event: Event) => {
       if (parseReply(event)?.method === "Page.loadEventFired") loaded.resolve();
     };
@@ -100,7 +97,6 @@ export class PreviewCdp {
       20_000,
     );
 
-    // Navigation can fail before the load promise is awaited.
     void loaded.promise.catch(() => {});
 
     try {
@@ -117,7 +113,6 @@ export class PreviewCdp {
     }
   }
 
-  /** Send a command; with sessionId, to a target attached through Target.setAutoAttach. */
   send(method: string, params: CdpParams = {}, sessionId?: string) {
     return new Promise<NonNullable<typeof CdpReply.Type.result>>((resolve, reject) => {
       const id = ++this.nextId;
@@ -173,7 +168,6 @@ const PageReadiness = Schema.Struct({
   text: Schema.optional(Schema.String),
 });
 
-/** Runs in the page: never throws, so a timeout reports what the page looked like. */
 export function readinessExpression(selector: string, timeoutMs = 15_000) {
   return `(async () => {
     const deadline = Date.now() + ${timeoutMs};
@@ -205,7 +199,6 @@ function exceptionText(details: ExceptionDetails) {
   return details.exception?.description?.split("\n")[0] ?? details.text ?? "unknown error";
 }
 
-/** Explain a page that is not ready: never loaded, or loaded without the selector. */
 export function readinessError(
   requested: string,
   selector: string | undefined,
@@ -223,11 +216,9 @@ export function readinessError(
   return `The page at ${where} loaded, but waitFor selector ${JSON.stringify(selector)} did not appear within 15 seconds; check the selector, or the path if the page redirected or shows an error.${page}`;
 }
 
-/** CDP command errors that mean a navigation replaced the evaluated document. */
 const NAVIGATED =
   /Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id/;
 
-/** Wait for document load and the optional selector, surviving client-side redirects. */
 export async function waitForPage(cdp: PreviewCdp, url: string, selector?: string) {
   let failure = "";
 
@@ -241,7 +232,6 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
         returnByValue: true,
       });
     } catch (error) {
-      // Chrome can reject the command itself when navigation replaces the page.
       if (!(error instanceof Error) || !NAVIGATED.test(error.message)) throw error;
       failure = error.message;
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -249,7 +239,6 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
     }
 
     if (reply.exceptionDetails) {
-      // A redirect or reload destroys the evaluation context; check the new document.
       failure = exceptionText(reply.exceptionDetails);
       await new Promise((resolve) => setTimeout(resolve, 1000));
       continue;
@@ -263,7 +252,6 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
     if (state.ready) return;
     const message = readinessError(url, selector, state);
 
-    // A missing or invalid selector is the agent's to fix; a page that never loaded may not be.
     throw state.invalidSelector || state.readyState === "complete"
       ? new GuidanceError("selector_missing", message)
       : new Error(message);
@@ -274,10 +262,8 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
   );
 }
 
-/** How long click and type wait for their element to be present, visible and uncovered. */
 export const ACTION_ELEMENT_MS = 5_000;
 
-/** How long a waitFor action waits for its selector. */
 export const ACTION_WAIT_FOR_MS = 15_000;
 
 const ElementState = Schema.Struct({
@@ -288,10 +274,6 @@ const ElementState = Schema.Struct({
   y: Schema.optional(Schema.Number),
 });
 
-/**
- * Runs in the page: find selector's element, waiting up to timeoutMs for it to be ready for
- * mode (present; visible and uncovered for a click; focusable text for type). Never throws.
- */
 export function elementExpression(
   selector: string,
   mode: "present" | "click" | "type",
@@ -348,10 +330,8 @@ export function elementExpression(
   })()`;
 }
 
-/** Wait for two frames so the page has painted what an action changed. */
 const SETTLE = `new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`;
 
-/** Evaluate in the page, retrying when an action's navigation replaced the document. */
 async function evaluate(cdp: PreviewCdp, expression: string) {
   let failure = "";
 
@@ -400,7 +380,6 @@ async function findElement(
   return state;
 }
 
-/** CDP key definitions for press: named keys, or one printable character. */
 export function keyDefinition(key: string) {
   const named = new Map<string, readonly [code: string, keyCode: number, text?: string]>([
     ["Enter", ["Enter", 13, "\r"]],
@@ -439,7 +418,6 @@ export function keyDefinition(key: string) {
   };
 }
 
-/** A short label for an action in errors, such as `click "button.menu"`. */
 export function describeAction(action: PreviewAction) {
   if ("click" in action) return `click ${JSON.stringify(action.click)}`;
 
@@ -466,7 +444,6 @@ async function runAction(cdp: PreviewCdp, action: PreviewAction) {
     const { text, ...key } = keyDefinition(action.press);
     const down: CdpParams = { type: "rawKeyDown", ...key };
 
-    // A key with text also types it, as a keypress would.
     if (text) Object.assign(down, { type: "keyDown", text, unmodifiedText: text });
     await cdp.send("Input.dispatchKeyEvent", down);
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
@@ -479,7 +456,6 @@ async function runAction(cdp: PreviewCdp, action: PreviewAction) {
   await evaluate(cdp, SETTLE);
 }
 
-/** Run screenshot actions in order; an error names the failed action and why. */
 export async function runActions(cdp: PreviewCdp, actions: readonly PreviewAction[]) {
   for (const [index, action] of actions.entries()) {
     try {
@@ -508,16 +484,10 @@ const CdpEvent = Schema.Struct({
   ),
 });
 
-/** The key marking the WebSocket shim's ticket requests, and the ingress host its sockets reach. */
 export type PreviewSockets = { key: string; hostname?: string };
 
 const AUTO_ATTACH: CdpParams = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
 
-/**
- * Route the page's WebSockets to its dev server (preview-socket.ts): install the shim before any
- * page script, and in each dedicated worker before it runs, and collect what it could not route.
- * Returns the errors seen so far and a function that stops listening.
- */
 export async function routeSockets(
   cdp: PreviewCdp,
   socket: EventTarget,
@@ -528,7 +498,6 @@ export async function routeSockets(
   const errors: string[] = [];
 
   const install = async (sessionId?: string) => {
-    // Browser Run reports Runtime.bindingCalled only with the Runtime domain enabled.
     await cdp.send("Runtime.enable", {}, sessionId);
     await cdp.send("Runtime.addBinding", { name: PREVIEW_SOCKET_ERROR_BINDING }, sessionId);
     await cdp.send("Target.setAutoAttach", AUTO_ATTACH, sessionId);
@@ -557,8 +526,6 @@ export async function routeSockets(
     if (message.method !== "Target.attachedToTarget" || !params?.sessionId) return;
     const child = params.sessionId;
 
-    // A worker paused before its first statement: wrap its WebSocket, then let it run. Other
-    // targets (such as out-of-process frames) only need resuming.
     void (async () => {
       try {
         if (params.targetInfo?.type === "worker") {
@@ -568,9 +535,7 @@ export async function routeSockets(
       } finally {
         await cdp.send("Runtime.runIfWaitingForDebugger", {}, child);
       }
-    })().catch(() => {
-      // The target went away; nothing to resume.
-    });
+    })().catch(() => {});
   };
 
   socket.addEventListener("message", listener);
@@ -588,8 +553,6 @@ export async function capturePreview(
   networkHosts: string[] = [],
   sockets?: PreviewSockets,
 ) {
-  // Guardrails do not cover outboundByHost: PreviewOutbound separately pins its route. They do
-  // cover WebSockets, so the ingress host that carries the page's own must be allowed.
   const allowedDomains = [...networkHosts];
 
   if (sockets?.hostname && !allowedDomains.includes(sockets.hostname))
@@ -629,7 +592,6 @@ export async function capturePreview(
       mobile: false,
     });
 
-    // Desktop screenshots report a mouse, which this browser has none of (DESKTOP_POINTER_SHIM).
     if (width >= DESKTOP_MIN_WIDTH)
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
         source: DESKTOP_POINTER_SHIM,
@@ -643,11 +605,10 @@ export async function capturePreview(
 
       if (input.actions?.length) {
         await runActions(cdp, input.actions);
-        // An action may have navigated: capture a loaded, painted document.
+
         await waitForPage(cdp, url);
       }
     } catch (error) {
-      // A page waiting on data from a WebSocket that never connected should say so.
       if (routed?.errors.length && error instanceof Error)
         error.message += ` The page's WebSockets also failed: ${routed.errors.join("; ")}`;
       throw error;

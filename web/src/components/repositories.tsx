@@ -19,7 +19,6 @@ const Catalog = Schema.Struct({
   ),
 });
 
-/** Registration is a workspace preference, not a replacement for GitHub authorization. */
 export function RepositoryPicker({
   value,
   onChange,

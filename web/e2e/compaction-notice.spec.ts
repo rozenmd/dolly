@@ -2,8 +2,6 @@ import { expect, test, type Page } from "./browser";
 import type { Message } from "../../src/transcript";
 import { sessionNoticeMessage } from "../../src/child-report-message";
 
-// A compaction summary is Pi's user-role message nobody typed: the transcript shows it as a
-// notice, one click from its text, and never as one of the owner's prompts.
 const signedIn = {
   github: {
     connected: true,
@@ -20,7 +18,6 @@ const signedIn = {
 
 const at = Date.now() - 10 * 60_000;
 
-/** The summary itself, as the agent wrote it. */
 const SUMMARY = [
   "## Goal",
   "Ship the savings dashboard for the sample storefront.",
@@ -32,11 +29,6 @@ const SUMMARY = [
 
 type Entry = { id: number; kind: string; model: (typeof Message.Type)[] };
 
-/**
- * A session whose transcript starts with a compaction summary, as a compacted one does: the
- * summary, then a session's message and the agent's reply, then ordinary turns long enough to fill
- * the screen so the rail has somewhere to jump.
- */
 function transcript(): Entry[] {
   const entries: Entry[] = [
     {
@@ -135,7 +127,6 @@ async function open(page: Page, width: number, height: number) {
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.routeWebSocket("**/api/sessions/summary/events", (socket) =>
-    // JSON drops an undefined `before`: a window holding the whole session.
     socket.send(JSON.stringify({ entries, docs: {} })),
   );
   await page.goto("/", { waitUntil: "networkidle" });
@@ -144,10 +135,8 @@ async function open(page: Page, width: number, height: number) {
 
 const compactionNotice = (page: Page) => page.locator('details[aria-label="conversation summary"]');
 
-/** The notice's own body: the summary, not Pi's lead-in and wrapper. */
 const noticeBody = (page: Page) => compactionNotice(page).locator(".scheduled-body");
 
-/** The summary line's box and type, to compare it with the between-session notice's. */
 const noticeStyle = (page: Page) =>
   page.evaluate(() => {
     const read = (selector: string) => {
@@ -183,24 +172,20 @@ test("keeps a compaction summary behind a notice, out of the turn navigation", a
 
   await expect(notice).toHaveCount(1);
   await expect(notice.locator("summary")).toContainText("Earlier conversation summarised");
-  // Closed by default: its text is in the transcript, one click away.
+
   await expect(body).not.toBeVisible();
   await expect(notice).not.toHaveAttribute("open", "");
 
-  // The same treatment as a between-session notice, closed.
   const style = await noticeStyle(page);
   expect(style.compaction).toEqual(style.session);
 
-  // Not the owner's message: the "You" label goes with the fixture's three prompts, not the summary.
   await expect(page.getByText("You", { exact: true })).toHaveCount(3);
 
-  // Not the owner's turn either: no jump target, and no rail mark of its own.
   await expect(page.locator('[data-turn="1-0"]')).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Jump to a message" })).toBeVisible();
-  // The session's message and the three prompts, not the summary.
+
   await expect(page.locator(".turn-tick")).toHaveCount(4);
 
-  // One click shows the summary alone: Pi's lead-in and `<summary>` wrapper are off.
   await notice.locator("summary").click();
   await expect(body).toBeVisible();
   await expect(body).toContainText("Ship the savings dashboard for the sample storefront.");
@@ -209,13 +194,11 @@ test("keeps a compaction summary behind a notice, out of the turn navigation", a
   await expect(body).not.toContainText("<summary>");
   await expect(notice).toHaveAttribute("open", "");
 
-  // The keyboard works the disclosure as it does its siblings'.
   await page.press("Enter");
   await expect(body).not.toBeVisible();
   await page.press("Space");
   await expect(body).toBeVisible();
 
-  // A reload starts closed again.
   await page.reload({ waitUntil: "networkidle" });
   await expect(page.getByText("Question 2", { exact: true })).toBeVisible();
   await expect(noticeBody(page)).not.toBeVisible();
@@ -232,11 +215,9 @@ test("treats a compaction notice as its siblings on a phone, without sideways sc
   await expect(notice).toHaveCount(1);
   await expect(body).not.toBeVisible();
 
-  // The same summary line as a between-session notice at this width: same type, box and tap target.
   const style = await noticeStyle(page);
   expect(style.compaction).toEqual(style.session);
 
-  // Opening it wraps the summary inside the transcript: nothing scrolls sideways.
   await notice.locator("summary").click();
   await expect(body).toBeVisible();
   await expect(body).toContainText("Ship the savings dashboard for the sample storefront.");
@@ -255,7 +236,6 @@ test("treats a compaction notice as its siblings on a phone, without sideways sc
   expect(overflow.scroller).toBeLessThanOrEqual(overflow.scrollerWidth + 1);
   expect(overflow.page).toBeLessThanOrEqual(overflow.viewport);
 
-  // Enter closes it again, as it does the siblings'.
   await page.press("Enter");
   await expect(body).not.toBeVisible();
 });

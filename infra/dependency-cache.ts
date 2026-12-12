@@ -1,4 +1,3 @@
-/** Private, disposable dependency archives; never a workspace recovery source. */
 export const dependencyCacheBucket = {
   name: "dolly-dependency-cache",
   locationHint: "weur",

@@ -116,7 +116,6 @@ it("times real initialization steps, process launch and live-container reconnect
       expect(execution[2]?.exitCode).toBe(0);
       const beforeWarm = structuredClone(initialization);
 
-      // Warm commands must not replace or append to the last startup report.
       await Effect.runPromise(instance["execute"]("true", "/workspace"));
       expect((await instance.diagnostics()).initialization).toEqual(beforeWarm);
 
@@ -168,7 +167,7 @@ it("privately previews without an image-provided runtime directory and preserves
 
   try {
     await sandbox.run("printf preserved > /workspace/preview-proof.txt");
-    // Older/restored containers need not have the current image's runtime directory.
+
     await runInDurableObject(sandbox, async (_, state) => {
       if (!state.container) throw new Error("Missing test container");
       await new Files(state.container).remove("/run/sandbox", {
@@ -202,7 +201,7 @@ it("privately previews without an image-provided runtime directory and preserves
       404,
     );
     expect(await sandbox.readFile("/workspace/preview-proof.txt")).toBe("preserved");
-    // The port is released, so a new preview can reuse it.
+
     await sandbox.previewStart(
       `node -e 'require("http").createServer((req,res)=>res.end("again")).listen(3000,"0.0.0.0")'`,
       3000,
@@ -217,10 +216,6 @@ it("privately previews without an image-provided runtime directory and preserves
   }
 });
 
-/**
- * A dependency-free HTTP and WebSocket server: answers each request with its path, the Host,
- * Origin and Referer it saw and its cookies; /login sets cookies a secure origin would need.
- */
 const WEBSOCKET_SERVER = `node -e '
 const http = require("http"), crypto = require("crypto");
 const seen = (prefix, req) => prefix + req.url + " host:" + req.headers.host + " origin:" + (req.headers.origin || "none") + " referer:" + (req.headers.referer || "none") + " cookie:" + (req.headers.cookie || "none");
@@ -256,9 +251,6 @@ async function firstMessage(response: Response) {
   }
 }
 
-// Browser Run never sends a page's upgrade to PreviewOutbound (outboundByHost carries HTTP only),
-// so a real page's WebSockets take the ingress ticket route tested below; this covers the
-// Sandbox's own upgrade handling, which that route shares, and the brokered browser's host.
 it("carries a page's WebSocket upgrades, same-origin headers and cookies to the dev server with the preview's access checks", async () => {
   const name = crypto.randomUUID();
   const sandbox = env.SANDBOX.getByName(name);
@@ -289,15 +281,12 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
     const outbound = (token: string) =>
       loopback.PreviewOutbound({ props: { sandboxId: name, token, hostname } });
 
-    // The dev server's Secure and __Host- cookies come back in a form the http origin keeps.
     const login = await outbound(token).fetch(`${own}/login`);
     expect(login.headers.getSetCookie()).toEqual([
       "dolly-host--session=abc; Path=/; HttpOnly; SameSite=Lax",
       "theme=dark; SameSite=Lax",
     ]);
 
-    // A real upgrade reached the server, with the page's own Origin matching the Host it saw
-    // and the preview's cookies under the names the server set, but no other credentials.
     const live = await outbound(token).fetch(upgrade(`${own}/api/events?x=1`, page(own)));
     expect(live.status).toBe(101);
     expect(await firstMessage(live)).toBe(
@@ -306,7 +295,7 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
     expect(await (await outbound(token).fetch(`${own}/page`, { headers: page(own) })).text()).toBe(
       "http:/page host:localhost origin:http://localhost referer:http://localhost/sessions/1 cookie:__Host-session=abc; theme=dark",
     );
-    // Another origin is passed through untouched, so the server can still refuse it.
+
     expect(
       await firstMessage(
         await outbound(token).fetch(
@@ -314,11 +303,10 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
         ),
       ),
     ).toBe("ws:/ws host:localhost origin:http://evil.test referer:http://evil.test/ cookie:none");
-    // The same checks as HTTP: a wrong token or host gets nothing.
+
     expect((await outbound("forged").fetch(upgrade(`${own}/ws`))).status).toBe(404);
     expect((await outbound(token).fetch(upgrade("http://other.test/ws"))).status).toBe(404);
 
-    // The brokered browser's sandbox host carries upgrades, origins and cookies too.
     const browser = loopback.SandboxOutbound({
       props: { sandbox: sandbox.id.toString(), port: 3000 },
     });
@@ -345,14 +333,6 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
   }
 });
 
-/**
- * A dependency-free WebSocket echo server for the port given as its argument: its first message
- * says what the upgrade saw, including any proxy or CDN header (`edge:`); it echoes text as
- * `echo:<text>` and binary as is, closes with code N when sent `close:N`, and echoes a client's
- * close code. Like the Cloudflare Vite plugin, it takes its own origin's scheme from
- * X-Forwarded-Proto and refuses (403) an upgrade whose Origin is not that origin; it drops an
- * upgrade to /drop without answering.
- */
 const ECHO_SERVER = `
 const http = require("http"), crypto = require("crypto");
 const port = Number(process.argv[2]);
@@ -403,7 +383,6 @@ server.on("upgrade", (req, socket) => {
 server.listen(port, "0.0.0.0");
 `;
 
-/** A live WebSocket's messages in order, as text or bytes, and how it closed. */
 function openSocket(response: Response) {
   const socket = response.webSocket;
 
@@ -412,7 +391,6 @@ function openSocket(response: Response) {
   const waiting: (() => void)[] = [];
   const closed = Promise.withResolvers<{ code: number; reason: string }>();
 
-  // Blobs are read asynchronously, so chain the reads to keep messages in order.
   let received = Promise.resolve();
 
   socket.addEventListener("message", (event) => {
@@ -426,7 +404,7 @@ function openSocket(response: Response) {
     });
   });
   socket.addEventListener("close", (event) => closed.resolve(event));
-  // Binary messages arrive as Blobs by default; read them as bytes.
+
   socket.binaryType = "arraybuffer";
   socket.accept();
 
@@ -463,18 +441,12 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
       props: { sandboxId: name, token, hostname, socketKey, socketOrigin },
     });
 
-  // What the shim does: POST at the WebSocket's own path, marked with this screenshot's key, so
-  // the browser attaches the cookies it would send with the socket.
   const ticket = (token: string, path: string, socketOrigin?: string) =>
     outbound(token, socketOrigin).fetch(marked(path), {
       method: "POST",
       headers: { Cookie: "dolly-host--session=abc; theme=dark", Origin: own },
     });
 
-  // What the browser then does: open the ticket's URL on the public ingress Worker. Its own
-  // cookies for that host, and any capability header it forges, must not reach the sandbox;
-  // nor must the headers Cloudflare's edge adds on the way to wss://ingress, or the dev server
-  // would take its origin to be https://localhost and refuse the page's http://localhost.
   const connect = (url: string, headers: Record<string, string> = {}) =>
     ingress.request(
       url.replace(/^wss:/, "https:"),
@@ -503,7 +475,7 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
 
   try {
     await sandbox.writeFile("/workspace/echo.js", ECHO_SERVER);
-    // Another server in the same container: no preview WebSocket may reach it.
+
     await sandbox.run("setsid node /workspace/echo.js 3001 > /dev/null 2>&1 < /dev/null &");
     await sandbox.previewStart("node /workspace/echo.js 3000", 3000);
     const { token } = await sandbox.previewCapability();
@@ -518,13 +490,9 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
       "X-Dolly-Preview-Token": token,
     });
 
-    // The server's chosen subprotocol reaches the browser (Vite's HMR client requires it).
     expect(upgraded.headers.get("Sec-WebSocket-Protocol")).toBe("chat");
     const live = openSocket(upgraded);
 
-    // The preview's port, with the page's own Origin matching the Host the server saw (so its
-    // X-Forwarded-Proto guard passed), the cookies the page sent to its own origin under the
-    // names the server set, the subprotocols it asked for, and none of the edge's headers.
     expect(await live.next()).toBe(
       "ws:/api/events?x=1 host:localhost origin:http://localhost cookie:__Host-session=abc; theme=dark protocol:chat, other edge:none port:3000",
     );
@@ -532,18 +500,15 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(await live.next()).toBe("echo:ping");
     live.socket.send(new Uint8Array([0, 1, 2, 255]));
     expect(await live.next()).toEqual([0, 1, 2, 255]);
-    // The server's close code reaches the page.
+
     live.socket.send("close:4123");
     expect(await live.closed).toMatchObject({ code: 4123, reason: "server" });
 
-    // And the page's close code reaches the server, which echoes it back.
     const second = openSocket(await connect(await (await ticket(token, "/second")).text()));
     expect(await second.next()).toMatch(/^ws:\/second .* port:3000$/);
     second.socket.close(4321, "bye");
     expect(await second.closed).toMatchObject({ code: 4321, reason: "bye" });
 
-    // When the dev server refuses an upgrade or drops it unanswered, the shim's question gets
-    // the reason, once, instead of blaming the ingress Worker.
     const why = (url: string) =>
       outbound(token).fetch(`${own}/?__dolly_preview_socket_failure=${socketKey}`, {
         method: "POST",
@@ -561,11 +526,10 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(await (await why(drop)).text()).toBe(
       "the dev server closed the connection without answering the WebSocket upgrade",
     );
-    // An opened WebSocket, or one whose ticket never reached the Sandbox, has no reason.
+
     expect((await why(url)).status).toBe(404);
     expect((await why(await (await ticket(token, "/never")).text())).status).toBe(404);
 
-    // A ticket opens one WebSocket; a wrong, forged or missing one opens none.
     expect((await connect(url)).status).toBe(404);
     const secret = /\.([\w-]{43})$/.exec(url)?.[1] ?? "";
     expect((await connect(url.replace(secret, "A".repeat(43)))).status).toBe(404);
@@ -578,7 +542,6 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
         .status,
     ).toBe(404);
 
-    // An expired ticket opens nothing either.
     const stale = await (await ticket(token, "/stale")).text();
 
     await runInDurableObject(sandbox, (instance) => {
@@ -586,20 +549,18 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     });
     expect((await connect(stale)).status).toBe(404);
 
-    // Tickets are only for the preview origin's own paths, from this preview's capability.
     expect((await ticket(token, "//localhost:3001/")).status).toBe(400);
-    // Without this screenshot's key, a request is the page's own and goes to the dev server.
+
     expect(
       await (await outbound(token).fetch(marked("/ws", "wrong"), { method: "POST" })).text(),
     ).toBe("http:/ws?__dolly_preview_socket=wrong port:3000");
     expect((await ticket("forged", "/ws")).status).toBe(404);
     expect((await outbound(token).fetch(marked("/ws"), { method: "GET" })).status).toBe(405);
-    // Without an ingress URL, the shim is told why.
+
     const unset = await ticket(token, "/ws", "");
     expect(unset.status).toBe(503);
     expect(await unset.text()).toContain("ingress URL");
 
-    // Stopping the preview revokes unused tickets and refuses new ones.
     const unused = await (await ticket(token, "/unused")).text();
     await sandbox.previewStop();
     expect((await connect(unused)).status).toBe(404);
@@ -614,14 +575,11 @@ it("stops failed preview commands and retains bounded failure logs", async () =>
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
 
   try {
-    // Bash-only syntax: preview commands run in bash, like shell commands.
     const failure = await sandbox.previewStart(
       'a=(deliberate preview failure); IFS=-; echo "${a[*]}"; exit 1',
       3000,
     );
 
-    // Guidance, not a thrown error: the command is the agent's to fix (guidance.ts). It carries
-    // the log tail, so the agent need not call status to see why.
     expect(failure).toMatchObject({
       ok: false,
       code: "dev_server_exited",
@@ -634,8 +592,6 @@ it("stops failed preview commands and retains bounded failure logs", async () =>
       message: expect.stringContaining("The last preview start on port 3000 failed at"),
     });
 
-    // The current supervisor bounds the file itself, but status must also handle a longer
-    // on-disk log, including one left behind by an older server after it exited.
     const written = await sandbox.run(
       "printf 'startup%65536sBearer fixture-only\\nlast error' '' > /workspace/.dolly-preview/preview.log",
     );
@@ -654,7 +610,6 @@ it("leaves a slow dev server starting, and screenshot capability waits for it", 
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
 
   try {
-    // Slower than start's 30-second wait, like a large monorepo's first compile.
     const started = await sandbox.previewStart(
       `echo compiling; sleep 40; node -e 'require("http").createServer((req,res)=>res.end("slow")).listen(3000,"0.0.0.0")'`,
       3000,
@@ -725,7 +680,7 @@ it("keeps a live container alive for a running turn without ever starting one", 
     expect(await sandbox.diagnostics()).toMatchObject({ running: false });
     expect(await sandbox.run("printf live")).toMatchObject({ stdout: "live", exitCode: 0 });
     expect(await sandbox.keepAlive()).toBe(true);
-    // A second call within the interval is a no-op, and the container keeps working.
+
     expect(await sandbox.keepAlive()).toBe(true);
     expect(await sandbox.run("printf still")).toMatchObject({ stdout: "still", exitCode: 0 });
   } finally {
@@ -747,7 +702,7 @@ it("runs commands with bash, keeps the command out of argv and preserves exits a
         ].join("\n"),
       ),
     ).toMatchObject({ exitCode: 0, stdout: "3 y\nbonono\n1\npreapost prebpost\n", stderr: "" });
-    // Exit codes, stderr and the login shell's `exit` stay exactly as before.
+
     expect(await sandbox.run("printf out; printf err >&2; exit 3")).toMatchObject({
       exitCode: 3,
       stdout: "out",
@@ -756,7 +711,7 @@ it("runs commands with bash, keeps the command out of argv and preserves exits a
     expect(await sandbox.run("kill -TERM $$")).toMatchObject({ exitCode: 143 });
     expect(await sandbox.run("pwd")).toMatchObject({ stdout: "/workspace\n" });
     const marker = `dolly-marker-${crypto.randomUUID()}`;
-    // The command used to be in the wrapper's argv, so this loop killed the wrapper (exit 143).
+
     expect(
       await sandbox.run(
         `pgrep -af "${marker}" && exit 9
@@ -791,14 +746,12 @@ it("moves a shell command to the background at its timeout, lets other tools run
   };
 
   try {
-    // A command that finishes in time is an ordinary result, with no job left behind.
     expect(await sandbox.shell("printf out; printf err >&2; exit 3")).toMatchObject({
       exitCode: 3,
       stdout: "out",
       stderr: "err",
     });
 
-    // One that doesn't moves to the background, its output so far in the result.
     const moved = await sandbox.shell(
       "echo early; touch go-wait; while [ -e go-wait ]; do sleep 0.2; done; echo late; exit 4",
       {},
@@ -810,7 +763,6 @@ it("moves a shell command to the background at its timeout, lets other tools run
     if (!("background" in moved)) throw new Error("Expected a background job");
     expect(moved.background.movedAfterSeconds).toBe(2);
 
-    // The sandbox is free meanwhile: this command releases the one still running.
     expect(await sandbox.run("rm go-wait && printf free")).toMatchObject({ stdout: "free" });
     expect(await until(moved.background.id, "exited")).toMatchObject({
       exitCode: 4,
@@ -820,13 +772,11 @@ it("moves a shell command to the background at its timeout, lets other tools run
       stdout: "early\nlate\n",
     });
 
-    // background: true returns at once; stop ends it and says so.
     const started = await sandbox.shell("sleep 100", {}, { background: true });
 
     if (!("background" in started)) throw new Error("Expected a background job");
     expect(await sandbox.shellJobStatus(started.background.id)).toMatchObject({ state: "running" });
-    // A recreated Durable Object still follows jobs in the container that outlived it. Eviction
-    // waits on the job's process handle, so reset the in-memory state a fresh instance starts with.
+
     await runInDurableObject(sandbox, (instance) => {
       Object.assign(instance, { initialized: false, prepared: false });
       instance["jobProcesses"].clear();
@@ -844,7 +794,6 @@ it("moves a shell command to the background at its timeout, lets other tools run
     });
     expect(await sandbox.shellJobStatus("job-missing")).toMatchObject({ state: "unknown" });
 
-    // A restart takes running jobs with it: they report as lost, not running forever.
     const doomed = await sandbox.shell("sleep 100", {}, { background: true });
 
     if (!("background" in doomed)) throw new Error("Expected a background job");
@@ -974,7 +923,6 @@ it("timeout kills command descendants, reaps them, and leaves detached services 
 
   try {
     await runInDurableObject(sandbox, async (instance) => {
-      // Exercise the real executor with a short deadline, not a mocked timeout.
       const runtime: object = instance;
 
       // SAFETY: runInDurableObject supplies Sandbox; execute is TS-private, not a JS #private field.

@@ -166,7 +166,6 @@ for (const width of [1280, 390]) {
     const articles = page.getByRole("article", { name: "user message" });
     await expect(articles).toHaveCount(4);
 
-    // One image with text: outside and above the bubble, right-aligned, within the limits.
     const first = articles.nth(0);
     const single = first.locator(".prompt-images.single");
     const singleImage = single.getByRole("button", { name: "Preview wide.png" });
@@ -187,13 +186,11 @@ for (const width of [1280, 390]) {
     expect(imageBox.height).toBeLessThanOrEqual(width === 1280 ? 320 : 240);
     expect(imageBox.width / imageBox.height).toBeCloseTo(1200 / 700, 1);
 
-    // The same image opens the shared preview.
     await singleImage.click();
     await expect(page.getByRole("dialog", { name: "Preview: wide.png" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Preview: wide.png" })).toHaveCount(0);
 
-    // A third portrait fits beside the first two, but must start a new, right-aligned row.
     for (const [article, prefix, naturalWidth] of [
       [1, "wide", 1200],
       [3, "portrait", 700],
@@ -225,7 +222,6 @@ for (const width of [1280, 390]) {
       }
     }
 
-    // No bubble and no upscaling: the small image keeps its 40×24 content and 1px border.
     const only = articles.nth(2);
     const tiny = only.getByRole("button", { name: "Preview only.png" }).locator("img");
     await expect(tiny).toHaveJSProperty("naturalWidth", 40);
@@ -278,7 +274,6 @@ for (const width of [1280, 390]) {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Preview: pending.png" })).toHaveCount(0);
 
-    // Paste/file pickers can reuse names. A new draft must not change the sent image's size.
     await composer.locator('input[type="file"]').setInputFiles({
       name: "pending.png",
       mimeType: "image/png",

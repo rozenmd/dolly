@@ -50,7 +50,7 @@ function makeSlackHost(deps: { storage: DurableObjectStorage; screenshots: R2Buc
           mimeType: file.mimetype,
           data: Buffer.from(bytes).toString("base64"),
         })),
-        // Skip an image that cannot be inlined rather than failing the message.
+
         Effect.orElseSucceed(() => null),
       ),
     ).pipe(
@@ -87,7 +87,6 @@ function makeSlackHost(deps: { storage: DurableObjectStorage; screenshots: R2Buc
     const place =
       input.kind === "direct_message" ? "DM" : channelName ? `#${channelName}` : "a channel";
 
-    // Images reach the chief as attachments, at most six; other files are named, not attached.
     const pictures = input.files
       .flatMap((file) => (isImageType(file.mimetype) ? [{ ...file, mimetype: file.mimetype }] : []))
       .slice(0, MAX_SLACK_IMAGES);
@@ -132,7 +131,6 @@ function makeSlackHost(deps: { storage: DurableObjectStorage; screenshots: R2Buc
   return { prepare, post, reply, working, enabled };
 }
 
-/** Slack names, attachments and thread replies for the durable delivery tasks. */
 export class SlackHostService extends Context.Service<SlackHostService, SlackHost>()(
   "dolly/SlackHost",
 ) {

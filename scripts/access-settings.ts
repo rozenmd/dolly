@@ -12,7 +12,6 @@ const workerAccessFields = {
   ),
 };
 
-// What Workers Builds supplies as build variables, since access.generated.json is never committed.
 const BuildAccessSettings = Schema.Struct(workerAccessFields);
 
 export const AccessSettings = Schema.Struct({
@@ -26,7 +25,6 @@ export const accessSettingsPath = new URL("../infra/access.generated.json", impo
 
 export function readAccessSettings(path = accessSettingsPath, env = process.env) {
   if (!existsSync(path)) {
-    // Workers Builds sets WORKERS_CI: a CI deploy must never ship with Access unconfigured.
     if (env.ACCESS_AUD || env.ACCESS_TEAM_DOMAIN || env.WORKERS_CI) {
       return Schema.decodeUnknownSync(BuildAccessSettings)({
         ACCESS_AUD: env.ACCESS_AUD,

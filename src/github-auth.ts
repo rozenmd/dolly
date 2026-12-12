@@ -63,7 +63,6 @@ function base64url(bytes: Uint8Array) {
     .replace(/=+$/, "");
 }
 
-/** Session and device-flow handles are stored only as hashes, so storage never holds a usable cookie. */
 const hash = Effect.fn("GitHubAuth.hash")(function* (value: string) {
   const digest = yield* attempt("auth.hash", () =>
     crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
@@ -133,10 +132,6 @@ function invalid(operation: string) {
   return new OperationError({ operation, message: "Invalid GitHub response", details: null });
 }
 
-/**
- * GitHub device sign-in for the web UI. The first GitHub account to sign in after the
- * GitHub App is created becomes the owner; every later sign-in must be that account.
- */
 function makeGitHubAuth(storage: DurableObjectStorage) {
   const permit = Semaphore.makeUnsafe(1);
 
@@ -192,11 +187,6 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
     return { flow, status: awaiting(device, now) };
   });
 
-  /**
-   * A renewal credential: opaque, unguessable, and never stored here. The `auth` object keeps its
-   * record (hashed) and everything that reads it; `owner` keeps only pre-existing legacy records,
-   * which `session` below still reads so a browser signed in before the change stays signed in.
-   */
   const createSession = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 
   const poll = Effect.fn("GitHubAuth.poll")(function* (clientId: string, flow: string) {
@@ -294,8 +284,6 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
 
         const current = yield* owner;
 
-        // Write-once: the first sign-in claims the owner, and every later one must match it. A
-        // session object's memoized commit identity relies on the claim never changing.
         if (Option.isNone(current))
           yield* attempt("auth.owner.save", () =>
             storage.put("auth:owner", { id: user.id, login: user.login }),
@@ -316,11 +304,6 @@ function makeGitHubAuth(storage: DurableObjectStorage) {
     );
   });
 
-  /**
-   * A legacy session record: what a browser signed in before the `auth` object existed presents.
-   * The auth object asks for this once per pre-existing sign-in and copies it; it is not the check
-   * for any request. The owner id and expiry travel with the login so that copy is complete.
-   */
   const session = Effect.fn("GitHubAuth.session")(function* (token: string) {
     if (!token) return null;
 

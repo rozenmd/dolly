@@ -71,7 +71,6 @@ const ToolOutput = Schema.Struct({
   output: Schema.String,
 });
 
-/** The model's request: its first and newest user messages and the newest turn's tool outputs. */
 async function modelRequest(init: RequestInit | undefined) {
   const { input } = Schema.decodeUnknownSync(
     Schema.fromJsonString(Schema.Struct({ input: Schema.Array(Schema.Unknown) })),
@@ -124,7 +123,6 @@ async function listed(id: string) {
   return session;
 }
 
-/** Wait until `id`'s newest inbound message is newer than `after` and its run has ended. */
 async function settledAfter(id: string, after: number) {
   await expect
     .poll(
@@ -142,7 +140,6 @@ async function settledAfter(id: string, after: number) {
 
 const realNow = Date.now.bind(Date);
 
-/** Move the isolate's clock `minutes` past real time. */
 const shiftClock = (minutes: number) => {
   const now = realNow();
   vi.spyOn(Date, "now").mockImplementation(() => now + minutes * 60_000);
@@ -157,7 +154,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the shifted test clock, so no OAuth refresh is attempted.
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -173,7 +170,6 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
   mockFetch(async (_, init) => {
     const { first, last, outputs } = await modelRequest(init);
 
-    // A spawned worker reports to its parent with send_to_session, as workers do.
     if (first.includes("Child job")) {
       const parent = /report back to the parent\/orchestrator session `([^`]+)`/.exec(first)?.[1];
 
@@ -196,7 +192,6 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
   expect(prompted).toBeGreaterThanOrEqual(before);
   expect(prompted).toBeLessThanOrEqual(Date.now());
 
-  // A worker's send_to_session report reaches the parent, but doesn't count as a prompt.
   shiftClock(5);
 
   const spawned = await post(`${parent}/children`, {
@@ -213,10 +208,9 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
     ),
   ).toContain("[Worker report");
   expect(reported.promptedAt).toBe(prompted);
-  // The parent's messages to its worker aren't the owner's either.
+
   expect((await listed(child)).promptedAt).toBeUndefined();
 
-  // Nor does a CI wake, submitted as the CI waiter submits it.
   shiftClock(10);
 
   await queueInput(
@@ -233,23 +227,20 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
   const woken = await settledAfter(parent, reported.updatedAt);
   expect(woken.promptedAt).toBe(prompted);
 
-  // Nor the scheduled prompt the first turn set, delivered by the Agent's alarm.
   shiftClock(31);
-  // Evicted first, as in production: the alarm wakes the harness at its earliest sleep.
+
   await abortAllDurableObjects();
   await runDurableObjectAlarm(env.AGENT.getByName("owner"));
   const scheduled = await settledAfter(parent, woken.updatedAt);
   expect(scheduled.promptedAt).toBe(prompted);
   expect(scheduled.updatedAt).toBeGreaterThan(prompted);
 
-  // The owner's next message does, and so does the owner's message to a worker.
   shiftClock(40);
   const again = Date.now();
   const shipIt = crypto.randomUUID();
   expect((await prompt(parent, "Ship it", shipIt)).promptedAt).toBe(again);
   expect((await settledAfter(parent, scheduled.updatedAt)).promptedAt).toBe(again);
 
-  // A retry of the same request (a lost response) is not a new prompt: it reports the same time.
   shiftClock(42);
   expect((await prompt(parent, "Ship it", shipIt)).promptedAt).toBe(again);
   expect((await listed(parent)).promptedAt).toBe(again);
@@ -263,7 +254,6 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
   await expect.poll(async () => (await listed(child)).promptedAt).toBe(followUp);
   expect((await listed(parent)).promptedAt).toBe(again);
 
-  // Retrying that message is delivered once, and doesn't move the worker either.
   shiftClock(50);
   expect((await post(`${parent}/children/${child}/messages`, oneMore)).status).toBe(202);
   expect((await listed(child)).promptedAt).toBe(followUp);

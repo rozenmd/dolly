@@ -13,10 +13,6 @@ export const Repository = Schema.String.check(
 
 const Ref = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200));
 
-/**
- * A plain branch name: no refs/ prefix, leading punctuation, "..", empty or dot-led components,
- * trailing dot or slash, or .lock component. Writes to the default branch are refused separately.
- */
 export const BranchName = Schema.String.check(
   Schema.isPattern(
     /^(?!refs\/)(?!.*(?:\.\.|\/\/|\/\.|\.lock(?:\/|$)|[./]$))[a-zA-Z0-9][a-zA-Z0-9._/-]{0,199}$/,
@@ -35,7 +31,6 @@ const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 
 const PullNumber = Schema.Int.check(Schema.isGreaterThan(0));
 
-/** GitHub Actions run and job ids, which outgrow PR numbers but stay safe integers. */
 const ActionsId = Schema.Int.check(Schema.isGreaterThan(0));
 
 const Page = Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(100));
@@ -50,11 +45,6 @@ const PullTitle = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(
 
 const PullBody = Schema.String.check(Schema.isMaxLength(32_768));
 
-/**
- * An optional field that also accepts null and decodes it as omitted. Models fill optional fields
- * with null (the github tool's schema reaches Claude with them nullable), and GitHub treats a
- * missing start_line or start_side as a single-line comment.
- */
 const omittedWhenNull = <A>(schema: Schema.Codec<A>) =>
   Schema.optional(Schema.NullOr(schema)).pipe(
     Schema.decodeTo(
@@ -66,7 +56,6 @@ const omittedWhenNull = <A>(schema: Schema.Codec<A>) =>
     ),
   );
 
-/** An inline review comment anchored with GitHub's line/side model (never the deprecated position). */
 export const ReviewComment = Schema.Struct({
   path: Path,
   body: CommentBody,
@@ -89,7 +78,7 @@ export const EnrolledRepository = Schema.Struct({
 
 export const GitHubSetup = Schema.Struct({
   owner: Name,
-  /** The public ingress Worker's webhook URL, ending in /hooks/github. */
+
   ingress: Schema.String.check(
     Schema.isPattern(/^https:\/\/[a-zA-Z0-9.-]+(?::443)?\/hooks\/github$/),
   ),
@@ -97,7 +86,6 @@ export const GitHubSetup = Schema.Struct({
   repositories: Schema.optional(Schema.Array(Repository).check(Schema.isMinLength(1))),
 });
 
-/** The longest review body the github tool accepts. */
 export const MAX_REVIEW_BODY = 65_000;
 
 export const GitHubRequest = Schema.Struct({
@@ -108,7 +96,7 @@ export const GitHubRequest = Schema.Struct({
       repository: Repository,
       path: Path,
       ref: Ref,
-      /** 1-based line to start from; reads return at most 2,000 lines or 50 KiB. */
+
       offset: Schema.optional(LineNumber),
       limit: Schema.optional(LineNumber.check(Schema.isLessThanOrEqualTo(2000))),
     }),
@@ -116,7 +104,7 @@ export const GitHubRequest = Schema.Struct({
       action: Schema.Literal("list_files"),
       repository: Repository,
       ref: Ref,
-      /** Optional directory to list beneath; omit for the whole repository. */
+
       path: Schema.optional(Path),
       page: Schema.optional(Page),
     }),
@@ -144,12 +132,11 @@ export const GitHubRequest = Schema.Struct({
       body: PullBody,
     }),
     Schema.Struct({
-      /** Edits only the title and/or description; state, base and merging are never touched. */
       action: Schema.Literal("update_pull_request"),
       repository: Repository,
       number: PullNumber,
       title: Schema.optional(PullTitle),
-      /** Replaces the whole description; read_pull_request first to keep what should stay. */
+
       body: Schema.optional(PullBody),
     }),
     Schema.Struct({
@@ -160,13 +147,11 @@ export const GitHubRequest = Schema.Struct({
       caption: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1000)),
     }),
     Schema.Struct({
-      /** Refused unless the head is verified: checks passed, mergeable, no unresolved finding. */
       action: Schema.Literal("mark_pull_request_ready"),
       repository: Repository,
       number: PullNumber,
     }),
     Schema.Struct({
-      /** Back to draft, so it can be worked on again; the same sessions may do this. */
       action: Schema.Literal("convert_pull_request_to_draft"),
       repository: Repository,
       number: PullNumber,
@@ -177,11 +162,6 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
-      /**
-       * The images in the description, discussion comments, reviews and review threads: at most 4 a
-       * call, as pictures the model sees. read_pull_request and list_pull_request_comments only
-       * count them.
-       */
       action: Schema.Literal("list_pull_request_images"),
       repository: Repository,
       number: PullNumber,
@@ -194,15 +174,10 @@ export const GitHubRequest = Schema.Struct({
       page: Schema.optional(Page),
     }),
     Schema.Struct({
-      /**
-       * Discussion, reviews and inline threads, newest activity first, in pages that fit the tool
-       * output; `unresolved` keeps only review threads nobody resolved. A call without `cursor`
-       * reads GitHub once; its `cursor` serves the later pages from that read.
-       */
       action: Schema.Literal("list_pull_request_comments"),
       repository: Repository,
       number: PullNumber,
-      // Not the shared Page: a big conversation can have more than 100 pages.
+
       page: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
       cursor: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       filter: Schema.optional(Schema.Literals(["all", "unresolved"])),
@@ -213,13 +188,11 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
-      /** A workflow run's jobs (latest attempt) with ids for read_job_log and their steps. */
       action: Schema.Literal("list_workflow_jobs"),
       repository: Repository,
       run_id: ActionsId,
     }),
     Schema.Struct({
-      /** A window of one Actions job's log; the tail when offset is omitted. */
       action: Schema.Literal("read_job_log"),
       repository: Repository,
       job_id: ActionsId,
@@ -230,10 +203,10 @@ export const GitHubRequest = Schema.Struct({
       action: Schema.Literal("create_review"),
       repository: Repository,
       number: PullNumber,
-      /** Must equal the pull request's current head SHA, so comments land on the reviewed diff. */
+
       commit_id: Sha,
       body: Schema.String.check(Schema.isMaxLength(MAX_REVIEW_BODY)),
-      /** PENDING leaves the review unsubmitted for a human to inspect. Approvals are never allowed. */
+
       event: Schema.Literals(["COMMENT", "PENDING"]),
       comments: Schema.Array(ReviewComment).check(Schema.isMaxLength(50)),
     }),
@@ -245,7 +218,6 @@ export const GitHubRequest = Schema.Struct({
       body: CommentBody,
     }),
     Schema.Struct({
-      /** Marks the review thread holding `comment_id` resolved; a resolved thread stays resolved. */
       action: Schema.Literal("resolve_review_thread"),
       repository: Repository,
       number: PullNumber,
@@ -261,7 +233,7 @@ export const GitHubResult = Schema.Union([
     path: Schema.String,
     sha: Sha,
     content: Schema.String,
-    /** Present when content is a window of a longer file. */
+
     lines: Schema.optional(Schema.String),
     nextOffset: Schema.optional(Schema.Number),
     note: Schema.optional(Schema.String),
@@ -272,9 +244,9 @@ export const GitHubResult = Schema.Union([
     kind: Schema.Literal("pull_request"),
     number: Schema.Number,
     url: Schema.String,
-    /** Whether GitHub holds it as a draft, after opening, marking ready or converting back. */
+
     draft: Schema.optional(Schema.Boolean),
-    /** What the caller should know about the result, such as why it isn't a draft. */
+
     note: Schema.optional(Schema.String),
   }),
   Schema.Struct({

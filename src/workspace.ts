@@ -25,22 +25,12 @@ export type WorkspaceConfig = Omit<typeof WorkspaceInput.Type, "networkHosts" | 
   branch: string;
   ref: string;
   networkHosts: string[];
-  /**
-   * A read-only session (an automatic review) reads code and comments on pull requests but never
-   * changes a repository: its git transport refuses pushes and its tools refuse writes.
-   */
+
   readOnly?: true;
 };
 
-/** The branch a session's own checkout runs on: one name, built in one place. */
 export const branchFor = (id: string) => `dolly/session-${id}`;
 
-/**
- * `id` names the session the checkout belongs to: its workspace name outside `owner`, where a
- * conversation id is only unique per object (Agent.workspaceNameOf). A child spawned into its own
- * session object is named after an id that does not exist yet, so spawn passes
- * REMOTE_CHILD_PLACEHOLDER and the object that adopts it resolves the branch (session-remote.ts).
- */
 export function workspaceConfig(
   input: typeof WorkspaceInput.Type,
   id: string,
@@ -58,27 +48,15 @@ export function workspaceConfig(
   return config;
 }
 
-/** The primary repository stays fixed; additional repositories have isolated checkouts. */
 export type WorkspaceState = {
   config: WorkspaceConfig | null;
   attached?: WorkspaceConfig[];
   activeRepository?: string;
-  /**
-   * The commit a read-only review session is pinned to. Each pin gets its own sandboxes, so a
-   * review of a new head never reads an earlier review's checkout (see pinReviewWorkspace).
-   */
+
   pin?: string;
-  /**
-   * The one review an automatic review session may publish, set by the host when it pins the
-   * checkout. Its GitHub writes are held to exactly this pull request, head and COMMENT event,
-   * whatever the model asks for, since its prompt carries other people's PR comments.
-   */
+
   reviewTarget?: { repository: string; number: number; sha: string };
-  /**
-   * The conversation whose checkouts this one works in: a child session spawned to share its
-   * parent's checkout (spawn_task without isolatedWorktree) uses the parent's sandboxes, so it
-   * sees and builds on the parent's uncommitted work instead of a fresh clone.
-   */
+
   sharedWith?: string;
 };
 
@@ -119,8 +97,6 @@ export const WorkspaceRequest = Schema.Union([
   }),
 ]);
 
-// Providers need an object at the root, not a union whose properties are hidden in anyOf.
-// Keep WorkspaceRequest as the stricter, action-specific execution validator.
 export const WorkspaceToolInput = Schema.Struct({
   action: Schema.Literals([
     "repositories",
@@ -143,7 +119,6 @@ export const WorkspaceToolInput = Schema.Struct({
   discardUncheckpointed: Schema.optional(Schema.Boolean),
 });
 
-/** Selecting a repository never reuses another repository's sandbox or resets a checkout. */
 export function selectRepository(
   state: WorkspaceState,
   input: { action: "checkout" | "attach"; repository: string; ref?: string },
@@ -159,7 +134,6 @@ export function selectRepository(
     );
 
   if (!existing) {
-    // Repositories attached to a read-only session are read-only too.
     const config = workspaceConfig(
       { ...input, networkHosts: state.config?.networkHosts ?? [] },
       id,
@@ -167,21 +141,16 @@ export function selectRepository(
     );
 
     if (!state.config && input.action === "checkout") state.config = config;
-    // Assign a new array rather than `(state.attached ??= []).push(config)`: in a Pi doc
-    // transaction the array `??=` just assigned is a copy, so a push into it was lost and the
-    // first attach of a session fell back to the primary checkout.
     else state.attached = [...(state.attached ?? []), config];
   }
 
   state.activeRepository = existing?.repository ?? input.repository;
 }
 
-/** Whether a session is read-only: fixed when it is created, never upgraded. */
 export function isReadOnly(state: WorkspaceState | null | undefined) {
   return state?.config?.readOnly === true;
 }
 
-/** Workspace actions a read-only session may use: they inspect checkouts, never commit or push. */
 export const READ_ONLY_WORKSPACE_ACTIONS: ReadonlySet<string> = new Set([
   "repositories",
   "diagnostics",
@@ -193,7 +162,6 @@ export const READ_ONLY_WORKSPACE_ACTIONS: ReadonlySet<string> = new Set([
   "diff",
 ]);
 
-/** GitHub actions a read-only session may use: reads, plus reviews and replies on pull requests. */
 export const READ_ONLY_GITHUB_ACTIONS: ReadonlySet<string> = new Set([
   "repositories",
   "read_file",
@@ -210,7 +178,6 @@ export const READ_ONLY_GITHUB_ACTIONS: ReadonlySet<string> = new Set([
   "resolve_review_thread",
 ]);
 
-/** The only tools a read-only session is offered. An allowlist, so tools added later stay out. */
 export const READ_ONLY_TOOLS = [
   "shell",
   "shell_jobs",
@@ -221,12 +188,6 @@ export const READ_ONLY_TOOLS = [
   "dolly",
 ] as const;
 
-/**
- * Why a read-only session's GitHub write is refused, or undefined when it may go ahead: only the
- * review its host pinned, as a COMMENT on exactly that pull request and head, and resolving
- * threads on that pull request (GitHub.execute then checks this App started each one).
- * Thread replies and writes from a session with no pinned review are refused.
- */
 export function reviewWriteRefusal(
   state: WorkspaceState | null | undefined,
   operation: {
@@ -263,11 +224,6 @@ export function reviewWriteRefusal(
 export const READ_ONLY_REFUSAL =
   "This session is read-only: it can read code and comment on pull requests, but cannot change files, commit, push, open or edit pull requests. Ask with /dolly in a pull request comment, or start a new session, to make changes.";
 
-/**
- * The sandbox that holds `config`'s checkout for `id`: the session's workspace name, so two objects'
- * sessions of the same conversation number never share a sandbox (Agent.workspaceNameOf). A child
- * that shares its parent's checkout is named by the parent's name (`sharedWith`), never its own.
- */
 function sandboxFor(state: WorkspaceState | null | undefined, config: WorkspaceConfig, id: string) {
   const owner = state?.sharedWith ?? id;
 
@@ -288,19 +244,12 @@ export function activeWorkspace(state: WorkspaceState | null | undefined, id: st
   return { config, sandboxId: sandboxFor(state, config, id) };
 }
 
-/** Every sandbox holding one of this conversation's checkouts, primary first. */
 export function workspaceSandboxes(state: WorkspaceState | null | undefined, id: string) {
   return [...(state?.config ? [state.config] : []), ...(state?.attached ?? [])].map((config) =>
     sandboxFor(state, config, id),
   );
 }
 
-/**
- * Point a read-only review session at exactly `sha`, in sandboxes of its own. A sandbox never
- * switches its checkout to another ref, and the review transcript lives in the conversation, so a
- * review of a new head gets fresh sandboxes instead. Checkouts of earlier heads are left as they
- * were; earlier attachments are dropped with them.
- */
 export function pinReviewWorkspace(
   state: WorkspaceState,
   repository: string,
@@ -317,10 +266,9 @@ export function pinReviewWorkspace(
   delete state.activeRepository;
 }
 
-/** Configuration is context for the model, not an access grant or a claim that checkout succeeded. */
 export function workspacePrompt(
   state: WorkspaceState | null | undefined,
-  /** Each selected repository's visibility, by name; a missing one is unknown. */
+
   visibility: Readonly<Record<string, Visibility>> = {},
 ) {
   const active = activeWorkspace(state, "context")?.config;
@@ -356,20 +304,15 @@ export function workspacePrompt(
   ].join("\n");
 }
 
-/** Values are passed as shell arguments, never interpreted as source. */
 export const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
 
 export type WorkspaceSnapshot = { id: string; turnId?: string; savedAt?: number };
 
-/**
- * Recorded when a stopped container is replaced while it had changes newer than the
- * last save. Returned once, by the next repository tool, so the loss is never silent.
- */
 export type WorkspaceRestore = {
   restoredAt: number;
-  /** When the first unsaved change was made in the lost container. */
+
   unsavedSince: number;
-  /** null when no save existed and the checkout was recreated from the configured ref. */
+
   snapshot: WorkspaceSnapshot | null;
   ref: string;
   branch: string;
@@ -391,15 +334,8 @@ export function restoreNotice(restore: WorkspaceRestore) {
   return `WORKSPACE RESTORED: the sandbox container stopped and was restored to snapshot ${restore.snapshot.id}${saved}${turn}. ${recovery}`;
 }
 
-/**
- * A turn-end container snapshot must finish within this. Snapshots copy the whole checkout,
- * including installed dependencies (1–3 GB is common), and production saves of ~2 GB took up to
- * ~2 minutes while many sessions saved at once; the earlier 2-minute limit failed those. The save
- * holds the workspace permit, so queued input and commands wait at most this long for a stall.
- */
 export const CHECKPOINT_TIMEOUT_MS = 5 * 60_000;
 
-/** Why a turn-end save failed on timeout, and what that leaves at risk. */
 export function checkpointTimeoutMessage(timeoutMs: number, previous: WorkspaceSnapshot | null) {
   const limit =
     timeoutMs % 60_000 === 0 ? `${timeoutMs / 60_000} minutes` : `${timeoutMs / 1000} seconds`;
@@ -408,8 +344,6 @@ export function checkpointTimeoutMessage(timeoutMs: number, previous: WorkspaceS
     ? `The restore point is the last completed save, snapshot ${previous.id}${previous.savedAt ? ` saved at ${new Date(previous.savedAt).toISOString()}` : ""}${previous.turnId ? ` (end of turn ${previous.turnId})` : ""}.`
     : "No save had completed, so a container restart recreates the checkout from its ref.";
 
-  // The first line is the papercut signature: keep varying details off it. Later lines are also
-  // read from diagnostics after the container may have stopped, so they claim nothing about now.
   return [
     `Workspace save timed out: the container snapshot did not finish within ${limit}.`,
     `${restorePoint} Changes made after it survive only while the container that made them keeps running, until a later turn-end save succeeds; if that container stops first, they are discarded and the next repository tool reports it. Push important work to GitHub.`,
@@ -420,15 +354,10 @@ export type WorkspaceSetup = {
   state: "queued" | "checkout" | "installing" | "ready" | "warning" | "failed";
   updatedAt: number;
   error?: string;
-  /**
-   * Set on a warning. "installed": the toolchain and declared dependencies are in place and only
-   * the repository's own .agents/setup reported problems, so builds and checks can usually run.
-   * "failed": installing the toolchain or dependencies failed, so commands that need them won't.
-   */
+
   dependencies?: "installed" | "failed";
 };
 
-/** Fixed, read-only diagnostics: never print environment, process arguments or user file contents. */
 export const checkoutDiagnosticsScript = `set +e
 printf '\\ncheckout phase\\n'
 cat /workspace/checkout-phase
@@ -446,20 +375,9 @@ export function checkoutScript(config: WorkspaceConfig) {
   return `sh /usr/local/lib/dolly-checkout.sh ${remote} ${shellQuote(config.ref)} ${shellQuote(config.branch)}`;
 }
 
-/** The most candidate text a push scan returns; more fails the push rather than being cut. */
 export const PUSH_SCAN_LIMIT = 24_000;
 
-/**
- * What a push of `revisions` would publish that might name any of `names`, for the public-write
- * guard: from the messages of their commits no remote branch has yet and the lines those commits
- * add, including lines a merge commit adds itself (a combined diff, so conflict resolutions count).
- * A shallow checkout's base commit is left out, since its diff is the whole tree that is already
- * on GitHub. Only each match with the characters around it comes back, enough for privateMentions
- * to check its bounds, so the check stays cheap however large the push. Any git failure, or more
- * than PUSH_SCAN_LIMIT characters of candidates, exits non-zero: the push is then refused.
- */
 export function pushScanScript(names: readonly string[], revisions: readonly string[]) {
-  // GitHub names hold only letters, digits, `-`, `_`, `.` and the owner's `/`.
   const patterns = names
     .map((name) => `-e ${shellQuote(`.?${name.replace(/[^A-Za-z0-9/_-]/g, "\\$&")}.{0,2}`)}`)
     .join(" ");

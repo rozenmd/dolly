@@ -22,17 +22,6 @@ import { branchFor, ConversationWorkspace, workspaceConfig } from "../src/worksp
 import { PullWatches } from "../src/pull-watch";
 import { Agent } from "../src/agent";
 
-/**
- * A pull request a session object opened, and everything that acts on it in `owner`.
- *
- * `owner` is the directory: the object hosting the session records the pull request there by the
- * session's public ID (`pullOwned`), so the review hand-off, the draft sweep and its escalation,
- * the draft-state gate and the CI nudge resolve the owner across objects and deliver through
- * `RemoteSessions.deliver`. Real Durable Objects and real storage throughout; a real GitHub App
- * and the container are not available here, so GitHub's API answers without a request and the
- * model is the fake provider.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
 const repository = "example/project";
@@ -57,7 +46,6 @@ if (!(exportedKey instanceof ArrayBuffer)) throw new Error("Expected PKCS8 bytes
 
 const pkcs8 = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...new Uint8Array(exportedKey)))}\n-----END PRIVATE KEY-----`;
 
-/** The App `owner` holds, which a session object borrows (github-borrowed.ts). */
 const app = {
   id: 42,
   slug: "dolly-test",
@@ -67,10 +55,8 @@ const app = {
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** The head every pull request in these tests sits on. */
 const HEAD = "a".repeat(40);
 
-/** One check run that passed, so the ready gate has proof the head was verified. */
 const checkRun = {
   id: 71,
   name: "verify",
@@ -81,22 +67,16 @@ const checkRun = {
 
 type Sent = { method: string; path: string; body: string };
 
-/** Every GitHub request GitHub's side of the fake answered, so a test can prove nothing was sent. */
 let sent: Sent[] = [];
 
-/** The pull request these tests open, and whether it is still a draft. */
 const pull = { number: 8, draft: true, merged: false };
 
-/** What the head's check run concluded: a change to it changes the draft gate on the same head. */
 let conclusion = "success";
 
-/** Pull requests opened in this test, so a second open gets a number of its own. */
 let opened = 0;
 
-/** The head branch each pull request was opened from, as GitHub reports it back. */
 const refs = new Map<number, string>();
 
-/** A pull request this test says someone else opened, by number: the author check's fixture. */
 const foreign = new Set<number>();
 
 function fakeGitHub(url: URL, init: RequestInit | undefined) {
@@ -151,7 +131,6 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
   if (pullPath) {
     const number = Number(pullPath[1]);
 
-    // A pull request GitHub does not have: the 404 the claim treats as "not yet, ask again".
     if (!refs.has(number) && number !== pull.number)
       return new Response("Not Found", { status: 404 });
 
@@ -194,7 +173,6 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
       });
     }
 
-    // Every thread read (the gate's and the draft sweep's): no review threads at all.
     return Response.json({
       data: {
         repository: {
@@ -240,7 +218,6 @@ function sse(item: CodexOutput) {
   );
 }
 
-/** A Codex Responses stream: an answer, or a call to one tool. */
 const answer = (text: string) =>
   sse({
     type: "message",
@@ -265,7 +242,6 @@ const ModelRequestSchema = Schema.Struct({ input: Schema.Array(Schema.Unknown) }
 const UserMessage = Schema.Struct({ role: Schema.Literal("user"), content: Schema.Unknown });
 const ToolOutput = Schema.Struct({ type: Schema.Literal("function_call_output") });
 
-/** The model's request: its latest user message, and whether a tool result came last. */
 async function modelRequest(init: RequestInit | undefined) {
   const request: ModelRequest = Schema.decodeUnknownSync(Schema.fromJsonString(ModelRequestSchema))(
     await new Response(init?.body).text(),
@@ -285,17 +261,9 @@ type GitHubOperation = typeof GitHubRequest.Type.operation;
 
 type ToolInput = { operation: GitHubOperation } | { command: string };
 
-/**
- * The branch a remote worker was spawned on, as its briefing names it: its own public id (a UUID),
- * or the id of the session whose checkout it shares — a conversation id in `owner`.
- */
 const spawnedBranch = (prompt: string) =>
   prompt.match(/dolly\/session-[0-9a-zA-Z][0-9a-zA-Z-]*/)?.[0];
 
-/**
- * The branch the next pull request is opened from: the one a spawned worker's briefing names, and
- * for a session of `owner`'s (whose briefing is not rewritten) a stand-in the fake accepts.
- */
 let openBranch = "dolly/session-local";
 
 const openPull = (branch: string) => ({
@@ -309,12 +277,6 @@ const openPull = (branch: string) => ({
   },
 });
 
-/**
- * The fake provider: a session opens a pull request on its first turn with the `github` tool, from
- * the branch its briefing named (the claim on it is only accepted for the session's own branch),
- * and says something short to everything else — a draft-watch nudge included, which must not open a
- * second pull request.
- */
 function model({ lastUser, lastIsTool }: Awaited<ReturnType<typeof modelRequest>>) {
   if (lastUser.includes("[Draft pull request watch]") || lastUser.includes("[Review handoff]"))
     return answer("Noted");
@@ -335,14 +297,12 @@ const keys = (name: string) =>
     ...(await state.storage.list()).keys(),
   ]);
 
-/** How many times a session's transcript carries `needle`. */
 async function occurrences(stub: DurableObjectStub<Agent>, id: string, needle: string) {
   const text = JSON.stringify(await stub.transcript(id));
 
   return text.split(needle).length - 1;
 }
 
-/** A session that lives in `owner`, as the composer creates one. */
 async function createSession() {
   const created = await owner().createSession({});
 
@@ -351,7 +311,6 @@ async function createSession() {
   return created.id;
 }
 
-/** A worker spawned into its own object through the real setting (session-home.ts). */
 async function remoteChild(
   content = "Open a PR",
   options: { shared?: boolean; mode?: "code" | "ask" } = {},
@@ -360,8 +319,6 @@ async function remoteChild(
 
   const parent = await createSession();
 
-  // A shared worker takes the parent's checkout, so the parent needs one first: a top-level
-  // session's branch is named after its public id.
   if (options.shared)
     await runInDurableObject(owner(), async (agent) => {
       const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
@@ -379,16 +336,12 @@ async function remoteChild(
       }, BACKGROUND_CONTEXT);
     });
 
-  // A checkout whose branch its briefing names: its own for an isolated worker, the parent's when
-  // it shares that checkout — and the claim is accepted for either, because `owner` recorded the
-  // branch it handed the child at spawn.
   const spawned = await owner().spawnChild(parent, {
     content,
     requestId: crypto.randomUUID(),
     repo: repository,
     ...(options.mode !== undefined && { mode: options.mode }),
-    // The default spawn shares the parent's checkout (coordination.ts `childWorkspace`): isolation
-    // is opted into, never assumed, so a test that forgets it exercises the shared path.
+
     isolatedWorktree: options.shared !== true,
   });
 
@@ -399,13 +352,8 @@ async function remoteChild(
   return { parent, publicId: spawned.id, home, stub: env.AGENT.getByName(home) };
 }
 
-/** The key `owner` records a pull request's owner under. */
 const prOwnerKey = () => `pr-owner:${repository}#${pull.number}`;
 
-/**
- * A worker of that worker: its parent is itself hosted in an object of its own, which is the parent
- * rung `owner` has to resolve from `child-parent:` and `home:`.
- */
 async function remoteGrandchild(
   worker: Awaited<ReturnType<typeof remoteChild>>,
   content = "Open a PR",
@@ -425,7 +373,6 @@ async function remoteGrandchild(
   };
 }
 
-/** The draft watch `owner` keeps for one pull request, read in `owner`'s own document. */
 const watchOf = (number: number) =>
   runInDurableObject(owner(), async (agent) => {
     const state = await agent["harness"].snapshot(PullWatches, BACKGROUND_CONTEXT);
@@ -433,7 +380,6 @@ const watchOf = (number: number) =>
     return state?.watches[`${repository}#${number}`];
   });
 
-/** A completed check suite on the pull request, as GitHub sends it to this App. */
 type CheckSuiteHook = {
   action: string;
   installation: { id: number };
@@ -443,7 +389,6 @@ type CheckSuiteHook = {
 
 const entry = new GitHubIngress(createExecutionContext(), env);
 
-/** A signed GitHub webhook, delivered through the real ingress as GitHub would send it. */
 async function githubHook(event: string, body: CheckSuiteHook) {
   const text = JSON.stringify(body);
 
@@ -494,7 +439,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+
       expires: Date.now() + 30 * 86_400_000,
     });
     await state.storage.put("github:connected", { app, repositories: [repository] });
@@ -522,10 +467,8 @@ afterEach(async () => {
 it("records a remote worker's pull request in owner, by its public ID, once", async () => {
   const { publicId, home, stub } = await remoteChild();
 
-  // The worker opened it in its own object: `owner` knows the pull request is this session's.
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
 
-  // Its own copy names its own conversation, which is what lets it change the draft state itself.
   const conversation = await runInDurableObject(
     env.AGENT.getByName(home),
     (agent) => agent["adopted"]?.conversation,
@@ -538,12 +481,10 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
     url: `https://github.com/${repository}/pull/${pull.number}`,
   });
 
-  // The registration is answered and kept, so a restart does not resend it.
   expect(await stored(home, `session-pull-owned:${repository}#${pull.number}`)).toMatchObject({
     answeredAt: expect.any(Number),
   });
 
-  // `owner` sweeps it: the watch is registered there, and its alarm is armed for it.
   const watch = await runInDurableObject(owner(), (agent) =>
     agent["harness"].snapshot(PullWatches, BACKGROUND_CONTEXT),
   );
@@ -557,7 +498,6 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
     "number",
   );
 
-  // A resent registration is idempotent: the same answer, the same owner.
   expect(
     await owner().pullOwned({
       sessionPublicId: publicId,
@@ -569,7 +509,6 @@ it("records a remote worker's pull request in owner, by its public ID, once", as
   ).toEqual({ ok: true });
   expect(await ownerStored(prOwnerKey())).toBe(publicId);
 
-  // An ID this object never spawned cannot claim one.
   expect(
     await owner().pullOwned({
       sessionPublicId: crypto.randomUUID(),
@@ -589,8 +528,6 @@ it("keeps the session object's alarm out of the draft sweep, so it cannot fire i
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBeDefined();
 
-  // The sweep is `owner`'s: nothing in the session object arms its slot for it, and the key the
-  // sweep resumes from is never written there.
   const watcher = await runInDurableObject(child, async (agent, state) => ({
     at: agent["draftWatchAt"],
     alarm: await state.storage.getAlarm(),
@@ -600,8 +537,6 @@ it("keeps the session object's alarm out of the draft sweep, so it cannot fire i
   expect(watcher.alarm === null || watcher.alarm > Date.now()).toBe(true);
   expect(await keys(home)).not.toContain("draft-watch:next");
 
-  // Its turn ends, and firing its alarm leaves nothing it armed for a moment that has already
-  // passed: with the sweep in this object's own slot, every fire re-armed it in the past again.
   await expect.poll(() => occurrences(stub, publicId, "Opened"), { timeout: 20_000 }).toBe(1);
   await runDurableObjectAlarm(child);
 
@@ -618,8 +553,6 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
   const child = env.AGENT.getByName(home);
   const registration = `session-pull-owned:${repository}#${pull.number}`;
 
-  // Forget the claim in `owner`, and make the next registration fail the way an unreachable
-  // control plane does.
   await runInDurableObject(owner(), (_, state) => state.storage.delete(prOwnerKey()));
 
   let failing = true;
@@ -650,7 +583,6 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
     }),
   );
 
-  // Kept, not lost: the record is still pending and the alarm is armed to retry it.
   expect(
     await runInDurableObject(child, (agent) => ({
       pending: [...agent["pullOwnedClaims"].keys()],
@@ -659,7 +591,6 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
   ).toMatchObject({ pending: [registration], retryAt: expect.any(Number) });
   expect(await ownerStored(prOwnerKey())).toBeUndefined();
 
-  // Its alarm retries: `owner` has the claim, and the record says it answered.
   failing = false;
   expect(await runDurableObjectAlarm(child)).toBe(true);
   await expect
@@ -667,8 +598,6 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
     .toBe(publicId);
   expect(await stored(home, registration)).toMatchObject({ answeredAt: expect.any(Number) });
 
-  // An eviction between the claim being written and `owner` answering converges the same way: an
-  // unanswered record is read back at the next start and resent, once.
   await runInDurableObject(owner(), (_, state) => state.storage.delete(prOwnerKey()));
   await runInDurableObject(child, (_, state) =>
     state.storage.put(registration, {
@@ -681,7 +610,6 @@ it("survives a rejected first attempt and an eviction before owner has it", asyn
 
   await abortAllDurableObjects();
 
-  // Any call restarts the object, which reads its records back and sends what it still owes.
   await env.AGENT.getByName(home)
     .status(1)
     .catch(() => undefined);
@@ -697,7 +625,6 @@ it("persists the claim with the local records, so a crash before the send still 
 
   const child = env.AGENT.getByName(home);
 
-  // The object dies between writing the claim and sending it: the write happened, the RPC did not.
   await runInDurableObject(child, (agent) => {
     agent["pendPullOwned"] = async () => {
       throw new Error("evicted before the claim was sent");
@@ -708,7 +635,6 @@ it("persists the claim with the local records, so a crash before the send still 
 
   const second = `pr-owner:${repository}#${pull.number + 1}`;
 
-  // The claim is in this object's storage, unanswered, and `owner` never heard of it.
   await expect
     .poll(() => stored(home, `session-pull-owned:${repository}#${pull.number + 1}`), {
       timeout: 20_000,
@@ -719,7 +645,6 @@ it("persists the claim with the local records, so a crash before the send still 
   ).not.toHaveProperty("answeredAt");
   expect(await ownerStored(second)).toBeUndefined();
 
-  // A restart reads the claim back and sends it: `owner` owns the second pull request too.
   await abortAllDurableObjects();
 
   await env.AGENT.getByName(home)
@@ -739,7 +664,6 @@ it("asks again when a draft's problems change on the same head", async () => {
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
 
-  // The first rung is asked once.
   await sweep(Date.now() + 200_000);
 
   await expect
@@ -750,8 +674,6 @@ it("asks again when a draft's problems change on the same head", async () => {
     .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
     .toBe("idle");
 
-  // A check failed without a new commit: the watch resets to the session rung on the same head, and
-  // its message is a new one — not the request id the first rung already used, which would dedupe.
   conclusion = "failure";
 
   await sweep(Date.now() + 400_000);
@@ -766,7 +688,6 @@ it("refuses a claim for a pull request another session owns, or one that is not 
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(first.publicId);
 
-  // A second worker, spawned the same way: it opens its own pull request (#9) and may not take #8.
   const second = await remoteChild();
 
   await expect
@@ -784,8 +705,6 @@ it("refuses a claim for a pull request another session owns, or one that is not 
   ).toMatchObject({ ok: false, retry: false, error: expect.stringContaining("another session") });
   expect(await ownerStored(prOwnerKey())).toBe(first.publicId);
 
-  // A pull request nobody owns yet cannot be claimed either, unless the claim names the session's
-  // own branch: the head branch is what ties a claim to the session that opened it.
   expect(
     await owner().pullOwned({
       sessionPublicId: second.publicId,
@@ -797,8 +716,6 @@ it("refuses a claim for a pull request another session owns, or one that is not 
   ).toMatchObject({ ok: false, retry: false });
   expect(await ownerStored(`pr-owner:${repository}#99`)).toBeUndefined();
 
-  // And a claim naming its own branch is only recorded when GitHub reports that pull request on it;
-  // one GitHub does not have yet is retried (the open call may be a moment ahead of the read).
   expect(
     await owner().pullOwned({
       sessionPublicId: second.publicId,
@@ -820,7 +737,6 @@ it("registers a worker that shares its parent's checkout, on the parent's branch
     state.storage.get<{ branch?: string }>(`session-pull-owned:${repository}#${pull.number}`),
   );
 
-  // Its head is the root session's branch, which `owner` assigned at spawn — not its own.
   expect(record?.branch).toBe(refs.get(pull.number));
   expect(record?.branch).not.toBe(branchFor(publicId));
 }, 60_000);
@@ -828,7 +744,6 @@ it("registers a worker that shares its parent's checkout, on the parent's branch
 it("refuses a pull request this App did not open, even on a branch it handed out", async () => {
   const { publicId } = await remoteChild("Investigate", { shared: true });
 
-  // A person's pull request that happens to sit on a branch this session was given.
   refs.set(73, branchFor(publicId));
   foreign.add(73);
 
@@ -851,7 +766,6 @@ it("refuses a pull request this App did not open, even on a branch it handed out
 it("retries a claim GitHub does not report yet, and refuses it once the budget is spent", async () => {
   const { publicId } = await remoteChild("Investigate", { shared: true });
 
-  // GitHub has no such pull request (a 404): the first attempts are retried, not refused.
   expect(
     await owner().pullOwned({
       sessionPublicId: publicId,
@@ -871,7 +785,6 @@ it("retries a claim GitHub does not report yet, and refuses it once the budget i
     }),
   ).toMatchObject({ ok: false, retry: true });
 
-  // The fifth send is the last: `flushPullOwned` gives up at the same point.
   expect(
     await owner().pullOwned({
       sessionPublicId: publicId,
@@ -887,8 +800,6 @@ it("retries a claim GitHub does not report yet, and refuses it once the budget i
 it("accepts a branch of a repository the checkout inherits attached", async () => {
   const { publicId } = await remoteChild("Investigate", { shared: true });
 
-  // What `childWorkspace` copies from a parent with an attachment: a second repository whose own
-  // branch is the parent's (`selectRepository` names an attachment after the session that made it).
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put(`child-branch:${publicId}`, [branchFor(publicId), "dolly/session-42"]),
   );
@@ -910,7 +821,6 @@ it("accepts a branch of a repository the checkout inherits attached", async () =
 it("accepts the branch a spawn named, and refuses one it did not hand out", async () => {
   const { publicId } = await remoteChild("Investigate", { shared: true });
 
-  // A pull request GitHub reports on the branch the spawn named (`feature/x`).
   const named = 70;
 
   refs.set(named, "feature/x");
@@ -929,7 +839,6 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
   ).toEqual({ ok: true });
   expect(await ownerStored(`pr-owner:${repository}#${named}`)).toBe(publicId);
 
-  // A branch nobody handed this session is refused before GitHub is asked.
   refs.set(71, "someone/elses-branch");
 
   expect(
@@ -945,7 +854,6 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
 }, 60_000);
 
 it("leaves a read-only worker's messages from its parent alone, and refuses automation", async () => {
-  // A remote `ask` worker with a checkout is read-only by design; it opens no pull request.
   const { publicId } = await remoteChild("Investigate", { mode: "ask" });
   const child = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
@@ -953,7 +861,6 @@ it("leaves a read-only worker's messages from its parent alone, and refuses auto
     .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
     .toBe("idle");
 
-  // What the parent's `send_to_session` does, and what a review hand-off or a draft nudge does.
   expect(
     await child.deliver({ requestId: crypto.randomUUID(), content: "Check one more file" }),
   ).toMatchObject({ ok: true });
@@ -974,7 +881,6 @@ it("refuses automation for an archived worker, and still lets its parent through
     .poll(() => child.status(0, true).then((view) => view.state), { timeout: 20_000 })
     .toBe("idle");
 
-  // What archiving a remote session writes: its own object's metadata (#310).
   const conversation = await runInDurableObject(child, (agent) => agent["adopted"]?.conversation);
 
   if (conversation === undefined) throw new Error("the session object adopted no conversation");
@@ -986,7 +892,6 @@ it("refuses automation for an archived worker, and still lets its parent through
     await state.storage.put(key, { ...meta, archived: true });
   });
 
-  // A fresh object reads the flag back from storage, as a restart would.
   await abortAllDurableObjects();
 
   const restarted = env.AGENT.getByName(home);
@@ -1012,7 +917,6 @@ it("keeps a claim it gave up on unanswered, so a restart resends it", async () =
   const child = env.AGENT.getByName(home);
   const registration = `session-pull-owned:${repository}#${pull.number}`;
 
-  // `owner` cannot record it at all, for longer than the retry budget allows.
   await runInDurableObject(child, (agent) => {
     agent["sendPullOwned"] = async () => ({
       ok: false,
@@ -1031,7 +935,6 @@ it("keeps a claim it gave up on unanswered, so a restart resends it", async () =
     }),
   );
 
-  // Attempts until the budget runs out: the record stays, unanswered, so the owner is not lost.
   for (let attempt = 0; attempt < 5; attempt++)
     await runInDurableObject(child, (agent) => agent["flushPullOwned"]());
 
@@ -1040,7 +943,6 @@ it("keeps a claim it gave up on unanswered, so a restart resends it", async () =
   expect(await stored(home, registration)).not.toHaveProperty("answeredAt");
   expect(await ownerStored(prOwnerKey())).toBeUndefined();
 
-  // A restart sends it again, and `owner` records it: ownership survives the bad spell.
   await abortAllDurableObjects();
 
   await env.AGENT.getByName(home)
@@ -1057,7 +959,6 @@ it("forwards a CI webhook to the session object whose wait is on the pull reques
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBeDefined();
 
-  // The worker registered its own wait on the pull request it opened, in its own object.
   const conversation = await runInDurableObject(child, (agent) => agent["adopted"]?.conversation);
 
   if (conversation === undefined) throw new Error("the session object adopted no conversation");
@@ -1072,7 +973,6 @@ it("forwards a CI webhook to the session object whose wait is on the pull reques
     agent["ciWaiter"].current(conversation),
   );
 
-  // `owner` holds no wait of its own for this session: only the forwarded event can move this one.
   expect(
     await runInDurableObject(owner(), (agent) => agent["ciWaiter"].current(conversation)),
   ).toBeUndefined();
@@ -1086,8 +986,6 @@ it("forwards a CI webhook to the session object whose wait is on the pull reques
     }),
   ).toBe(202);
 
-  // A nudge swaps the wait for one that resumes at once: same wait, new task, next poll now. Its
-  // own poll is 15 s away, so a change inside this window is the forwarded event.
   await expect
     .poll(
       () =>
@@ -1106,7 +1004,6 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(publicId);
 
-  // The sweep, as `owner`'s alarm runs it: the first pass asks the session in its own object.
   const sweep = (at: number) =>
     runInDurableObject(owner(), (agent) => agent["draftWatch"]().sweep(at));
 
@@ -1116,9 +1013,6 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
     .poll(() => occurrences(stub, publicId, "[Draft pull request watch]"), { timeout: 20_000 })
     .toBe(1);
 
-  // Its run ended with nothing changed: the rung moves to the parent session, which is a session
-  // of `owner`'s and is asked the way it always was.
-  // A pass that finds the worker busy holds the rung for the next one, and only then moves it.
   await sweep(Date.now() + 400_000);
   await sweep(Date.now() + 600_000);
 
@@ -1156,14 +1050,12 @@ it("lets the parent session in owner mark the draft ready, and nobody else", asy
       }),
     );
 
-  // A session that neither opened it nor spawned its opener is refused before GitHub is asked.
   expect(await markReady(strangerConversation)).toMatchObject({
     ok: false,
     code: "not_pull_owner",
   });
   expect(sent.filter((request) => request.path === "/graphql")).toEqual([]);
 
-  // Its parent may: the authority edge crosses to the session object, and the gate then runs.
   expect(await markReady(parentConversation)).toMatchObject({
     ok: true,
     result: { draft: false, number: pull.number },
@@ -1180,7 +1072,6 @@ it("leaves every path a session in owner unchanged", async () => {
 
   if (conversation === undefined) throw new Error("the session has no conversation");
 
-  // A session of `owner`'s opens its pull request itself, in its own object's storage.
   await owner().prompt(parent, "Open a PR", crypto.randomUUID());
 
   await expect
@@ -1190,7 +1081,6 @@ it("leaves every path a session in owner unchanged", async () => {
   expect(await ownerStored(prOwnerKey())).toBe(conversation);
   expect(await ownerStored("draft-watch:next")).toBeTypeOf("number");
 
-  // Nothing of the remote path ran: no registration, and no marker of one.
   expect((await keys("owner")).filter((key) => key.startsWith("session-pull-owned:"))).toEqual([]);
   expect(
     await runInDurableObject(owner(), (agent) =>
@@ -1200,7 +1090,6 @@ it("leaves every path a session in owner unchanged", async () => {
     watches: { [`${repository}#${pull.number}`]: { opener: String(conversation) } },
   });
 
-  // Its findings are handed back to its own conversation, as they always were.
   expect(
     await runInDurableObject(owner(), (agent) => agent["pullOwner"](repository, pull.number)),
   ).toEqual({ kind: "conversation", id: Number(conversation) });
@@ -1223,8 +1112,6 @@ it("nudges a parent in its own object through owner's records, once", async () =
 
   const nudge = `[Draft pull request watch] ${repository}#${number}`;
 
-  // Ask up the ladder a pass at a time: the session rung nudges the grandchild in its own object,
-  // and once its run has ended the parent rung asks the worker in its own object.
   let tick = 0;
   const next = () => Date.now() + 300_000 + ++tick * 10_000;
 
@@ -1239,8 +1126,6 @@ it("nudges a parent in its own object through owner's records, once", async () =
     )
     .toBe(1);
 
-  // It was resolved by `owner`'s own records — `child-parent:` names the worker, `home:` names its
-  // object — and delivered through the same remote path as the opener's rung, under its own id.
   expect(await watchOf(number)).toMatchObject({
     opener: grand.publicId,
     stage: "parent",
@@ -1266,8 +1151,6 @@ it("retries the parent rung on one request id, so the parent is nudged once", as
 
   const nudge = `[Draft pull request watch] ${repository}#${number}`;
 
-  // The parent's object admits the message, then its answer is lost on the way back, as an object
-  // reset after the commit does. Every attempt is recorded, so the ids can be compared.
   const sent: string[] = [];
   let lose = true;
 
@@ -1291,7 +1174,6 @@ it("retries the parent rung on one request id, so the parent is nudged once", as
   let tick = 0;
   const next = () => Date.now() + 300_000 + ++tick * 10_000;
 
-  // The ladder climbs to the parent rung and the first attempt is admitted.
   await expect
     .poll(
       async () => {
@@ -1303,13 +1185,10 @@ it("retries the parent rung on one request id, so the parent is nudged once", as
     )
     .toBe(1);
 
-  // Nothing recorded the delivery: the watch is still on the parent rung, unasked.
   expect(await watchOf(number)).toMatchObject({ stage: "parent" });
   expect((await watchOf(number))?.nudged).toBeUndefined();
   expect(sent).toHaveLength(1);
 
-  // The next pass resends the same message under the same request id: the object admits one input
-  // per id, so the worker runs once, and only then is the rung recorded as asked.
   lose = false;
 
   await expect
@@ -1358,10 +1237,6 @@ it("skips the parent rung when owner's records name no reachable parent", async 
     .poll(() => ownerStored(`pr-owner:${repository}#${thirdNumber}`), { timeout: 20_000 })
     .toBe(third.publicId);
 
-  // One opener's `child-parent:` says nothing; the next names a public id whose `home:` record
-  // points at the worker's own object, which really hosts a session — so a missing `home:` check
-  // would deliver this nudge to the worker; the last names text that is not a public id at all.
-  // None is a parent `owner` can reach, so none of the rungs is asked.
   const forged = mintObjectSessionId();
 
   await runInDurableObject(owner(), async (_, state) => {
@@ -1370,8 +1245,7 @@ it("skips the parent rung when owner's records name no reachable parent", async 
       [`child-parent:${second.publicId}`]: forged,
       [`home:${forged}`]: sessionObjectNameOf(worker.publicId),
       [`child-parent:${third.publicId}`]: "not-a-session-id",
-      // A `home:` for that text too: without the public-id parse, that value would look like a
-      // session whose home is the worker's object, and the nudge would land there.
+
       [`home:not-a-session-id`]: sessionObjectNameOf(worker.publicId),
     });
   });
@@ -1382,8 +1256,6 @@ it("skips the parent rung when owner's records name no reachable parent", async 
   let tick = 0;
   const next = () => Date.now() + 300_000 + ++tick * 10_000;
 
-  // All three go up their ladder: session rung, then the parent rung is skipped and the watch
-  // stops at the owner, exactly as a missing local parent's does.
   await expect
     .poll(
       async () => {
@@ -1402,7 +1274,6 @@ it("skips the parent rung when owner's records name no reachable parent", async 
   for (const number of [firstNumber, secondNumber, thirdNumber]) {
     expect(await watchOf(number)).toMatchObject({ stuckSince: expect.any(Number) });
 
-    // The worker was never asked for a grandchild's draft.
     expect(
       await occurrences(
         worker.stub,
@@ -1414,8 +1285,6 @@ it("skips the parent rung when owner's records name no reachable parent", async 
 }, 90_000);
 
 it("moves the parent rung to the owner when the parent refuses automation", async () => {
-  // Two parents in their own objects, one archived and one read-only: the two states for which a
-  // session object refuses automation, and what the draft nudge is sent as.
   const archived = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(archived.publicId);
@@ -1444,7 +1313,6 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
   const conversationOf = (stub: DurableObjectStub<Agent>) =>
     runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
 
-  // What archiving a remote session writes: its own object's metadata, read before each delivery.
   const archivedConversation = await conversationOf(archived.stub);
 
   if (archivedConversation === undefined) throw new Error("the worker adopted no conversation");
@@ -1456,7 +1324,6 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
     await state.storage.put(key, { ...meta, archived: true });
   });
 
-  // What a read-only (`ask`) worker's workspace document holds: the state `deliver` reads.
   const readOnlyConversation = await conversationOf(readOnly.stub);
 
   if (readOnlyConversation === undefined) throw new Error("the worker adopted no conversation");
@@ -1472,8 +1339,6 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
     }, BACKGROUND_CONTEXT);
   });
 
-  // One refused delivery per parent rung, then the watch moves on: an object that will never take
-  // the nudge must not keep the rung (or throw).
   const attempts: { publicId: string; content: string }[] = [];
 
   await runInDurableObject(owner(), (agent) => {
@@ -1522,7 +1387,6 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
     ),
   ).toHaveLength(1);
 
-  // Neither parent ran a turn for the nudge it refused.
   expect(
     await occurrences(
       archived.stub,
@@ -1540,8 +1404,6 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
 }, 120_000);
 
 it("grants draft authority to an opener and its one-hop parent, and to nobody else", async () => {
-  // The tree: a local session P spawns the worker, which spawns the grandchild that opens the pull
-  // request; a sibling and a stranger are the sessions that must not get authority over it.
   const worker = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);
@@ -1582,13 +1444,8 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
     );
   };
 
-  // The spy counts every cross-object authority question: the cost of this path, and the evidence
-  // that the opener's own object and every session `owner` hosts pay nothing for it.
-  // On the class, not the instance: Miniflare's RPC wrapper refuses a method shadowed by an own
-  // property on the receiver, and a spy installed there would break the very call it counts.
   const authority = vi.spyOn(Agent.prototype, "ownerPullAuthority");
 
-  // Its own object holds the claim: the opener passes locally, no question to `owner`.
   expect(await mark(grand.stub, number)).toMatchObject({
     ok: true,
     result: { number, draft: false },
@@ -1597,7 +1454,6 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
 
   pull.draft = true;
 
-  // The one-hop parent, in an object of its own: `owner`'s `pr-owner:` and `child-parent:` grant it.
   expect(await mark(worker.stub, number)).toMatchObject({
     ok: true,
     result: { number, draft: false },
@@ -1606,8 +1462,6 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
 
   pull.draft = true;
 
-  // The local grandparent is not the parent: `owner`'s own gate refuses, and it is never asked
-  // about a session it hosts.
   const localParent = await runInDurableObject(owner(), (_, state) =>
     state.storage.get<number>(`session:${worker.parent}`),
   );
@@ -1624,13 +1478,11 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
   ).toMatchObject({ ok: false, code: "not_pull_owner" });
   expect(authority).toHaveBeenCalledTimes(1);
 
-  // A sibling of the opener, and a session with no relation to it at all: refused.
   expect(await mark(sibling.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
   expect(authority).toHaveBeenCalledTimes(2);
   expect(await mark(stranger.stub, number)).toMatchObject({ ok: false, code: "not_pull_owner" });
   expect(authority).toHaveBeenCalledTimes(3);
 
-  // A pull request no session opened, and one whose claim was lost: refused.
   expect(await mark(worker.stub, 999)).toMatchObject({ ok: false, code: "not_pull_owner" });
   expect(authority).toHaveBeenCalledTimes(4);
 
@@ -1645,8 +1497,6 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
     state.storage.put(`pr-owner:${repository}#${number}`, grand.publicId),
   );
 
-  // The caller must be a session of an object of its own that `owner` minted: a rewritten `home:`
-  // grants nothing, even to the real parent.
   const home = `home:${worker.publicId}`;
   const recordedHome = await ownerStored(home);
 
@@ -1659,8 +1509,6 @@ it("grants draft authority to an opener and its one-hop parent, and to nobody el
 
   await runInDurableObject(owner(), (_, state) => state.storage.put(home, recordedHome));
 
-  // An older `owner` without the method, or any RPC failure: today's refusal, never an error. The
-  // call rejects the way an object that does not implement the method does, and is answered false.
   const realAuthority = Agent.prototype.ownerPullAuthority;
 
   Agent.prototype.ownerPullAuthority = async () => {

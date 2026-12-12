@@ -43,7 +43,6 @@ process.exit(${exitCode});
 
     assert.equal(result.status, exitCode, result.stdout + result.stderr);
     assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), {
-      // process.cwd() resolves host symlinks (e.g. macOS /var -> /private/var).
       cwd: realpathSync(checkout),
       args: [
         "exec",

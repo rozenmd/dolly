@@ -1,12 +1,9 @@
 import { expect, test, type Page } from "./browser";
 
-// Workspaces group sessions: one sidebar row each, their sessions as tabs, and session URLs
-// of the form /workspace/<workspaceId>/session/<sessionId>.
 const now = Date.now();
 
 const base = { model: "gpt-6-sol", repository: "octocat/project", archived: false };
 
-// The owner prompted each workspace's sessions last when they were updated; the child never.
 const fixture = [
   {
     ...base,
@@ -126,23 +123,20 @@ test("lists one row per workspace with its sessions as tabs", async ({ page }) =
   await expect(heading(page, "Coordinate the release")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/workspace/w1/session/root");
 
-  // Two workspaces, each named after the session that started it.
   await expect(sidebar(page).locator(".workspace-row")).toHaveCount(2);
   await expect(sidebar(page)).not.toContainText("Write the migration");
-  // A spawned session is listed under its workspace's row, not as a row of its own.
+
   await expect(sidebar(page).locator(".workspace-child")).toHaveText(/Investigate the flaky test/);
   await expect(tabs(page)).toHaveCount(2);
   await expect(tabs(page).first()).toHaveText("Coordinate the release");
   await expect(tabs(page).last()).toHaveText("Write the migration");
 
-  // A tab opens its session in the same workspace.
   await tabs(page).last().click();
   await expect(heading(page, "Write the migration")).toBeVisible();
   await expect(page.getByText("Prompt for sibling")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/workspace/w1/session/sibling");
   await expect(sidebar(page).locator(".workspace-row.active")).toHaveText(/Coordinate the release/);
 
-  // A row opens the session that started its workspace, and history follows.
   await sidebar(page)
     .locator(".workspace-row")
     .filter({ hasText: "Polish the settings page" })
@@ -162,7 +156,6 @@ test("lists one row per workspace with its sessions as tabs", async ({ page }) =
 test("opens workspace and session links, spawned sessions in their root's workspace", async ({
   page,
 }) => {
-  // Not the most recent workspace, which opens by default.
   await page.goto("/workspace/w2");
   await expect(heading(page, "Polish the settings page")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/workspace/w2/session/other");
@@ -170,7 +163,7 @@ test("opens workspace and session links, spawned sessions in their root's worksp
   await page.goto("/workspace/w1/session/child");
   await expect(heading(page, "Investigate the flaky test")).toBeVisible();
   await expect(page.getByText("Prompt for child")).toBeVisible();
-  // It is lit under its workspace's row, with the tab it was spawned from.
+
   await expect(sidebar(page).locator(".workspace-child.active")).toHaveText(
     /Investigate the flaky test/,
   );
@@ -180,7 +173,6 @@ test("opens workspace and session links, spawned sessions in their root's worksp
   await page.reload();
   await expect(heading(page, "Investigate the flaky test")).toBeVisible();
 
-  // Bare and mis-scoped links are rewritten to the session's workspace.
   for (const link of ["/session/child", "/workspace/w2/session/child"]) {
     await page.goto(link);
     await expect(heading(page, "Investigate the flaky test")).toBeVisible();
@@ -218,7 +210,7 @@ test("archives and restores a whole workspace", async ({ page }) => {
   await row
     .getByRole("button", { name: "Archive workspace: Coordinate the release", exact: true })
     .click();
-  // Its own sessions are archived; the spawned one goes with its parent.
+
   await expect.poll(() => updates.length).toBe(2);
   expect(updates).toContainEqual({ id: "root", archived: true });
   expect(updates).toContainEqual({ id: "sibling", archived: true });
@@ -240,12 +232,10 @@ test("the feed has its own URL that survives reloads and history", async ({ page
   await expect.poll(() => path(page)).toBe("/feed");
   await expect(sidebar(page).locator(".workspace-row.active")).toHaveCount(0);
 
-  // A reload stays on the feed rather than jumping to a session.
   await page.reload();
   await expect(heading(page, "Feed")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/feed");
 
-  // Back returns to the session; forward to the feed.
   await page.evaluate(() => history.back());
   await expect(heading(page, "Polish the settings page")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/workspace/w2/session/other");
@@ -253,7 +243,6 @@ test("the feed has its own URL that survives reloads and history", async ({ page
   await expect(heading(page, "Feed")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/feed");
 
-  // Choosing the session that was open behind the feed still leaves it.
   await page.locator(".feed-list button").filter({ hasText: "Polish the settings page" }).click();
   await expect(heading(page, "Polish the settings page")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/workspace/w2/session/other");

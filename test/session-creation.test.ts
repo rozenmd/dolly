@@ -10,32 +10,10 @@ import { branchFor } from "../src/workspace";
 import { Agent } from "../src/agent";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
 
-/**
- * The one creator for a session in its own object (`Agent.createSessionObject`) and the one creation
- * path this pull request has, a worker spawn: the contract it keeps, and the proof that it is the
- * contract `main` already had.
- *
- * The first test records what `owner` really does for one worker spawn — its own key-value puts and
- * the RPCs it makes into the child's object, in call order — and compares that with the sequence
- * measured on main (ddefc66) with the same probe: one put of five keys, `adopt`, `begin`,
- * `published`, and nothing else (this build adds one key to that put — the session's search object —
- * and no operation). The storage spies are installed on `owner`'s own storage instance,
- * so only `owner`'s writes are recorded: the child object's writes are its own and are covered by
- * test/session-object.test.ts.
- *
- * The rest is the kind: a session object states what it is in its facts push, and `owner` writes the
- * directory record's `kind` from that rather than assuming it. What the push costs is asserted in
- * one place only, `test/session-directory.test.ts`, which measures a push that states its kind
- * against main's budget (a first push 5 gets / 2 puts / 1 list, a later one 1 / 2 / 0). Real Durable
- * Objects and real storage throughout; the model is the fake provider.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** An OpenAI catalogue model, so the fake provider's Responses request is used. */
 const MODEL = "gpt-6-luna";
 
-/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
 function answer(text: string) {
   const item = {
     type: "message",
@@ -70,22 +48,18 @@ function answer(text: string) {
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** One value in one object's key-value storage. */
 function stored<T>(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
 }
 
-/** The conversation id a public id names in `owner`: how `owner` addresses one of its own sessions. */
 function conversationOf(publicId: PublicSessionId) {
   return stored<number>("owner", `session:${publicId}`);
 }
 
-/** One session's directory record as stored, or undefined when nothing wrote one. */
 function recordOf(publicId: PublicSessionId) {
   return stored<SessionDirRecord>("owner", sessionDirKey(publicId));
 }
 
-/** A session `owner` started, through the same call the web app's composer makes. */
 async function createSession() {
   const created = await owner().createSession({});
 
@@ -94,7 +68,6 @@ async function createSession() {
   return asPublicId(created.id);
 }
 
-/** A child spawned through `owner`'s own spawn boundary (Agent.spawnChild). */
 async function spawnChild(parent: PublicSessionId, content: string, requestId: string) {
   const spawned = await owner().spawnChild(parent, { content, requestId });
 
@@ -103,7 +76,6 @@ async function spawnChild(parent: PublicSessionId, content: string, requestId: s
   return spawned;
 }
 
-/** `owner`'s records for a spawn it claimed: its home, the parent it recorded, and the gate's flag. */
 function recordSpawn(publicId: PublicSessionId, parent: string) {
   return runInDurableObject(owner(), (_, state) =>
     state.storage.put({
@@ -114,14 +86,8 @@ function recordSpawn(publicId: PublicSessionId, parent: string) {
   );
 }
 
-/**
- * What an unauthenticated push may carry as its kind: the field's own type, or a value the field's
- * type does not allow — a number, null, an object — which is exactly what a broken or newer sender
- * can put on the wire.
- */
 type StatedKind = string | number | null | { readonly kind: string };
 
-/** One facts push, as a session object's own loop sends it: `kind` is what the object states. */
 function push(publicId: PublicSessionId, seq: number, kind?: StatedKind) {
   const facts = {
     publicId,
@@ -143,18 +109,16 @@ function push(publicId: PublicSessionId, seq: number, kind?: StatedKind) {
   return owner().sessionFacts(facts as SessionFacts);
 }
 
-/** One stored claim, as `owner` has written it since sessions in their own objects existed. */
 type ClaimRecord = {
   publicId: string;
   contentDigest?: string;
   parentPublicId: string;
   model: string;
   createdAt: number;
-  /** The search object this session's feed pushes to, in the claim's own copy (search-assignment.ts). */
+
   searchShard?: string;
 };
 
-/** The keys one `put` call wrote: the entries object it was handed, or the single key. */
 function putKeys(call: readonly unknown[]): string[] {
   const [first] = call;
 
@@ -164,25 +128,17 @@ function putKeys(call: readonly unknown[]): string[] {
   return Object.keys(first as object);
 }
 
-/**
- * `owner`'s key-value storage, spied so every `put` it makes is recorded. The spy is installed on
- * `owner`'s own storage instance (the runtime hands the same object to `ctx.storage`), so a session
- * object's writes — which share the runtime's prototype implementation — are not recorded, and the
- * spy calls the real method through unchanged.
- */
 function spyOnOwnerPuts() {
   return runInDurableObject(owner(), (_, state) => vi.spyOn(state.storage, "put"));
 }
 
 beforeEach(async () => {
-  // The owner is the only object with a credential: a session object reaches it through
-  // OwnerServices, never by keeping a copy.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -200,15 +156,11 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
 
   const puts = await spyOnOwnerPuts();
 
-  // The three RPCs a spawn makes into the child's object. The object's facts push is not one of
-  // them: `published` only starts it, on its own coalesced timer, after the spawn has answered.
   const adopt = vi.spyOn(Agent.prototype, "adopt");
   const begin = vi.spyOn(Agent.prototype, "begin");
   const published = vi.spyOn(Agent.prototype, "published");
 
-  /** Every recorded call, in the order the runtime made them: vitest numbers all spies together. */
   const sequence = () => {
-    // `put` is overloaded, so its recorded calls are read as plain argument lists.
     const written: unknown[][] = puts.mock.calls;
 
     return [
@@ -240,13 +192,7 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
     published.mockClear();
   };
 
-  /**
-   * The sequence `main` (ddefc66) produced, measured with this same probe, with the ids filled in. The
-   * search assignment (search-assignment.ts) adds no key to it: the name rides the claim this put
-   * already writes.
-   */
   const sequenceOf = (parent: number, requestId: string, publicId: string) => [
-    // One put: the spawn claim, the home, the parent, the branches and the routing gate's flag.
     `put ${[
       `spawn:${parent}:${requestId}`,
       homeKey(publicId),
@@ -261,8 +207,6 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
 
   const measured: { expected: string[]; actual: string[] }[] = [];
 
-  // Two spawns, each from a session of its own: the same sequence every time, so the first spawn's
-  // own follow-up work (its object's facts push) cannot be mistaken for part of it.
   for (const content of ["Spawning once", "Spawning twice"]) {
     const parent = await createSession();
     const conversation = await conversationOf(parent);
@@ -277,16 +221,13 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
 
     measured.push({ expected: sequenceOf(conversation, requestId, publicId), actual: sequence() });
 
-    // What that one put wrote, unchanged from main: the claim a retry is found in, the home the
-    // routing gate reads, the parent, and the branches `owner` handed the session.
     expect(await stored<ClaimRecord>("owner", `spawn:${conversation}:${requestId}`)).toEqual({
       publicId,
       contentDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
       parentPublicId: String(conversation),
       model: MODEL,
       createdAt: expect.any(Number),
-      // Its parent is a session `owner` hosts, so its object hands in no name to inherit: the child
-      // takes the current object, and records it in its claim — the only place it is kept.
+
       searchShard: "search-1",
     });
     expect(await stored("owner", homeKey(publicId))).toBe(sessionObjectNameOf(publicId));
@@ -294,8 +235,6 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
     expect(await stored("owner", `child-branch:${publicId}`)).toEqual([branchFor(publicId)]);
     expect(await stored("owner", "homes:any")).toBe(true);
 
-    // Let this child's first push land before the next measurement: its owner writes are outside the
-    // next window, and a stored push is also the proof that its object really came up.
     await expect
       .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
       .toBe(true);
@@ -312,8 +251,6 @@ it("keeps a kind this build knows, and drops one it does not", async () => {
 
   expect(await push(speaking, 1, "worker")).toEqual({ stored: true, woke: true });
 
-  // The push states what it is, and the record written in that same put carries it rather than one
-  // `owner` assumed.
   expect(await stored<SessionFacts>("owner", `remote-facts:${speaking}`)).toMatchObject({
     kind: "worker",
   });
@@ -323,8 +260,6 @@ it("keeps a kind this build knows, and drops one it does not", async () => {
     createdAt: expect.any(Number),
   });
 
-  // An object that states no kind is one built before the field existed: a worker, the only kind
-  // there was, and the record says so.
   const silent = mintObjectSessionId();
 
   await recordSpawn(silent, "2");
@@ -335,11 +270,6 @@ it("keeps a kind this build knows, and drops one it does not", async () => {
     createdAt: expect.any(Number),
   });
 
-  // The push is an unauthenticated RPC, so `owner` stores nothing it cannot name: a kind this build
-  // does not know, and a value that is not even a string, are both dropped from the stored facts —
-  // the row is still kept and listed — and the record says worker, the one kind this build holds.
-  // Nothing reads the record, so a wrong kind would be inert anyway; not storing it is what keeps
-  // that true without trusting the sender.
   for (const stated of ["some-future-kind", 42, { kind: "worker" }, null]) {
     const id = mintObjectSessionId();
 
@@ -364,13 +294,10 @@ it("carries the kind from the creation, through the adoption, to the record", as
   const spawned = await spawnChild(parent, "Say what you are", crypto.randomUUID());
   const publicId = asPublicId(spawned.id);
 
-  // The kind its creation decided, written by `adopt` with the adoption record: an object that
-  // restarts still knows what it is.
   expect(
     await stored<{ kind?: string }>(sessionObjectNameOf(spawned.id), "session-home:adopted"),
   ).toMatchObject({ kind: "worker" });
 
-  // It states it in the push, `owner` stores the push as it came, and the record is built from it.
   await expect.poll(async () => recordOf(publicId), { timeout: 20_000 }).toBeDefined();
 
   expect(await stored<SessionFacts>("owner", `remote-facts:${publicId}`)).toMatchObject({

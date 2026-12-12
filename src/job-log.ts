@@ -1,16 +1,12 @@
 import { Buffer } from "node:buffer";
 import { READ_BYTES, READ_LINES } from "./file-window";
 
-/** Lines returned when no offset is given: the tail, where a failed job's error usually is. */
 export const JOB_LOG_TAIL_LINES = 300;
 
-/** Error annotations reported alongside the window, so the agent can jump to them. */
 const MAX_ERRORS = 30;
 
-/** One stored line is cut past this, so a minified bundle or base64 blob cannot fill the window. */
 const MAX_LINE = 2_000;
 
-// Actions prefixes every line with an ISO timestamp; colour codes survive in the raw log.
 const TIMESTAMP = /^\uFEFF?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?/;
 
 // oxlint-disable-next-line no-control-regex -- stripping terminal escape sequences is the point.
@@ -32,19 +28,14 @@ export type JobLog = {
   total_lines: number;
   start_line: number;
   end_line: number;
-  /** Where to continue reading forward, when lines remain past the window. */
+
   next_offset: number | null;
-  /** Error annotations (##[error]) anywhere in the log, by line, capped. */
+
   errors: { line: number; text: string }[];
   errors_truncated: boolean;
   content: string;
 };
 
-/**
- * Selects a window of a GitHub Actions job log while it streams, holding only the window in
- * memory. Without an offset it keeps the tail; with one it reads forward like read_file. Either
- * way it reports the total line count and where the error annotations are.
- */
 export class JobLogWindow {
   private partial = "";
   private total = 0;
@@ -76,7 +67,6 @@ export class JobLogWindow {
 
     this.partial = text.slice(start);
 
-    // An unterminated line cannot grow without bound; keep only what clean() would keep.
     if (this.partial.length > MAX_LINE * 4) this.partial = this.partial.slice(0, MAX_LINE * 4);
   }
 
@@ -103,7 +93,6 @@ export class JobLogWindow {
     if (this.partial) this.take(this.partial);
     this.partial = "";
 
-    // Fit the byte budget: a tail drops its oldest lines, a forward read its newest.
     let kept = [...this.lines];
     let bytes = kept.reduce((sum, entry) => sum + Buffer.byteLength(entry.text) + 1, 0);
 

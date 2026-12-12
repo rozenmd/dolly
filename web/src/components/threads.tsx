@@ -12,14 +12,13 @@ import {
 } from "../lib/session-threads";
 import { ago } from "../lib/time";
 
-/** What thread cards, rows and the thread view show about a spawned session, from the session list. */
 export type ThreadSession = {
   id: string;
   title: string;
   updatedAt: number;
   running: boolean;
   pullRequest?: SavedSession["pullRequest"];
-  /** What a working thread is doing now ("Editing checkout.tsx"), from the session list. */
+
   activity?: string | undefined;
 };
 
@@ -38,7 +37,6 @@ function subscribePhone(listener: () => void) {
   return () => query.removeEventListener("change", listener);
 }
 
-/** A phone opens a thread as its own page; wider screens open it beside the conversation. */
 export function usePhone() {
   return useSyncExternalStore(
     subscribePhone,
@@ -47,16 +45,9 @@ export function usePhone() {
   );
 }
 
-/** Gists by `id:updatedAt`, so a thread is read again only after it moved. Shared by every row. */
 const gists = new Map<string, Promise<string | null>>();
 
-/**
- * The gist of what a thread last said, for threads that have stopped moving. A working one says
- * "Working" until it settles; reading it on every change would cost a transcript read each time.
- */
 export function useThreadGist(thread: ThreadSession, state: ThreadState): string | null {
-  // A running thread is still writing its reply even when its state says otherwise (a merged PR
-  // is "shipped" while a follow-up runs), so nothing is cached until it stops.
   const key = state === "working" || thread.running ? null : `${thread.id}:${thread.updatedAt}`;
   const [gist, setGist] = useState<{ key: string; text: string | null }>();
 
@@ -89,7 +80,6 @@ export function useThreadGist(thread: ThreadSession, state: ThreadState): string
   return key && gist?.key === key ? gist.text : null;
 }
 
-/** A robot, after the heroicons outline set. */
 function RobotIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden="true">
@@ -104,12 +94,10 @@ function RobotIcon() {
   );
 }
 
-/** The state dot every thread row, card and view leads with. */
 export function ThreadDot({ state }: { state?: ThreadState }) {
   return <span className={`thread-dot ${state ?? "pending"}`} aria-hidden="true" />;
 }
 
-/** A robot on a round tile, with the thread's state dot on its corner. */
 function AgentMark({ state }: { state?: ThreadState }) {
   return (
     <span className="agent-mark" aria-hidden="true">
@@ -119,11 +107,6 @@ function AgentMark({ state }: { state?: ThreadState }) {
   );
 }
 
-/**
- * The threads a turn started, as one card under the turn: an agent mark, what it was asked to do
- * and one line on where it stands, with its current step while it works. Not a second copy of its
- * report: the turn's reply and the report card say what it found.
- */
 export function ThreadCards({
   ids,
   lookup,
@@ -183,10 +166,8 @@ function ThreadCard({
   );
 }
 
-/** Groups that start folded: work that needs nothing more from anyone. */
 const FOLDED_AT_FIRST: ReadonlySet<ThreadState> = new Set(["shipped"]);
 
-/** A session's threads by where they stand; each caption folds its group. */
 export function ThreadGroups({
   threads,
   onOpen,
@@ -245,7 +226,6 @@ export function ThreadGroups({
   );
 }
 
-/** One thread: state dot, title, where it stands with its diff and last word, and when. */
 function ThreadRow({
   thread,
   now,

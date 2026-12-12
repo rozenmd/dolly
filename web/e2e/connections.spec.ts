@@ -115,7 +115,6 @@ test("lists MCP servers with status, connects a token server and adds a server w
   await expect(page.getByText("Sign in required")).toBeVisible();
   await expect(page.getByText("API token required. Connect from this card's menu")).toBeVisible();
 
-  // An OAuth server offers reconnect, disconnect and remove; a token server offers token connect.
   await page.getByRole("button", { name: "Manage linear" }).click();
   await expect(page.getByRole("menuitem", { name: "Reconnect (workspace)" })).toBeVisible();
   await expect(page.getByRole("menuitem", { name: "Disconnect OAuth" })).toBeVisible();

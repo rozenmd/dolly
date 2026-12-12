@@ -12,59 +12,24 @@ import * as Predicate from "effect/Predicate";
 import { summaryText } from "./compaction-summary";
 import { redact, redactedJson, redactText } from "./diagnostics";
 
-/**
- * Transcript search index: a derived, redacted copy of every session's searchable text, kept in
- * app tables next to Pi's own (never triggers on Pi's tables), with an FTS5 index over it.
- *
- * - `app_transcript_text`: one row per searchable part of an entry. An entry can hold several
- *   messages, and an assistant message its text plus each tool call, so a row is keyed by
- *   (entry_id, seq) and carries its own integer id for FTS5's `content_rowid`.
- * - `app_transcript_fts`: external-content FTS5 over `text` (porter unicode61). Rows are only
- *   ever added, so the index is written alongside each new text row and never needs deletes.
- * - `app_transcript_watermark`: the newest entry indexed per conversation. Indexing resumes from
- *   it, so a pass that stops partway (eviction, a crash) picks up where it left off.
- *
- * What is indexed: user and assistant text, tool calls as their name and JSON arguments, tool
- * results clipped to {@link TOOL_TEXT_CHARS}, and compaction summaries. Thinking is skipped, and
- * so are the `dolly` tool's calls and results (see {@link UNINDEXED_TOOLS}). All of
- * it goes through `redact()` with the owner's current secrets before it is written; a secret added
- * later is not removed from rows already written.
- */
-
-/** Longest tool call or tool result text kept, after redaction. */
 export const TOOL_TEXT_CHARS = 8_000;
 
-/** Longest user, assistant or summary text kept, after redaction. */
 const TEXT_CHARS = 32_000;
 
-/** Entries indexed per backfill slice. */
 export const BACKFILL_SLICE = 200;
 
-/** Set once every conversation that existed has been indexed. */
 export const BACKFILL_DONE_KEY = "migration:transcript-index";
 
-/** The conversation a backfill stopped in; earlier ones are done. */
 const BACKFILL_CURSOR_KEY = "transcript-index:backfill-cursor";
 
-/**
- * Meta key holding the newest `at` written to the index, so `indexedThrough()` reads one row
- * instead of scanning the table. Rows are only ever added, so it never needs to go backwards.
- */
 const LATEST_AT_KEY = "indexed-through";
 
-/**
- * Tools whose calls and results aren't indexed: the `dolly` tool's results are copies of other
- * sessions (read_session, search) or instance state (usage, listings), and its calls are past
- * searches, so indexing them would make every search find earlier searches for the same words.
- */
 const UNINDEXED_TOOLS = new Set(["dolly"]);
 
-/** Entries read from Pi per page. */
 const PAGE = 100;
 
 export type TranscriptRole = "user" | "assistant" | "toolResult" | "compaction";
 
-/** One searchable part of an entry, before it is written. */
 export type TranscriptPart = {
   seq: number;
   role: TranscriptRole;
@@ -74,25 +39,21 @@ export type TranscriptPart = {
   text: string;
 };
 
-/** A text cut to `limit`, with the marker the index appends where it stopped; shared with the search shard. */
 export const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit)}… [clipped]` : text;
 
 type Content = Exclude<Message, { role: "system" }>["content"];
 
-/** The text blocks of a message, joined; images, thinking and tool calls are left out. */
 const textOf = (content: Content) =>
   Predicate.isString(content)
     ? content
     : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n\n");
 
-/** The searchable parts of one entry, redacted and clipped. */
 export function entryParts(entry: EntryRecord, secrets: readonly string[]): TranscriptPart[] {
   const parts: TranscriptPart[] = [];
   const compaction = entry.kind === CompactionEntry.kind;
   let seq = 0;
 
-  // Callers redact first and this clips after: a secret cut at the limit would no longer match.
   const add = (part: Omit<TranscriptPart, "seq" | "text">, redacted: string, limit: number) => {
     const safe = clip(redacted.trim(), limit);
 
@@ -121,14 +82,14 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
         if (block.type === "toolCall" && !UNINDEXED_TOOLS.has(block.name))
           add(
             { role: "assistant", kind: "toolCall", tool: block.name, at },
-            // Each argument is redacted before JSON escaping could hide a quoted secret.
+
             `${block.name} ${redactedJson(block.arguments ?? {}, secrets)}`,
             TOOL_TEXT_CHARS,
           );
     } else if (message.role === "toolResult" && !UNINDEXED_TOOLS.has(message.toolName)) {
       add(
         { role: "toolResult", kind: "toolResult", tool: message.toolName, at },
-        // A serialized result (shell's JSON) is redacted value by value, like arguments.
+
         redactText(textOf(message.content), secrets),
         TOOL_TEXT_CHARS,
       );
@@ -141,12 +102,11 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
 export interface TranscriptIndexDeps {
   harness: () => Harness;
   storage: DurableObjectStorage;
-  /** The owner's current secrets, for `redact()`. */
+
   secrets: () => Promise<readonly string[]>;
 }
 
 export class TranscriptIndex {
-  /** Index passes run one at a time, so two never read the same watermark. */
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -192,7 +152,6 @@ export class TranscriptIndex {
     return run;
   }
 
-  /** The newest entry indexed for a conversation; 0 when none is. */
   watermark(conversationId: ConversationId): number {
     const row = this.sql
       .exec<{ last_entry_id: number }>(
@@ -204,10 +163,6 @@ export class TranscriptIndex {
     return row?.last_entry_id ?? 0;
   }
 
-  /**
-   * Index a conversation's entries after its watermark, at most `budget` of them. `complete` says
-   * whether it reached the newest entry.
-   */
   index(conversationId: ConversationId, budget = Number.POSITIVE_INFINITY) {
     return this.serial(() => this.indexNow(conversationId, budget));
   }
@@ -239,7 +194,6 @@ export class TranscriptIndex {
     return { indexed, complete: cursor === undefined };
   }
 
-  /** Write one page of entries and move the watermark past them, in one transaction. */
   private write(
     conversationId: ConversationId,
     entries: readonly EntryRecord[],
@@ -251,7 +205,6 @@ export class TranscriptIndex {
       let latest: number | undefined;
 
       for (const entry of entries) {
-        // History is fork-aware: an ancestor's entries are indexed under the ancestor.
         if (entry.conversationId !== conversationId) continue;
 
         for (const part of entryParts(entry, secrets)) {
@@ -284,9 +237,6 @@ export class TranscriptIndex {
       }
 
       if (latest !== undefined) {
-        // A page can be indexed before the first search after a deploy (the startup backfill
-        // resuming an older conversation). Seed the missing key from the rows already indexed, as
-        // the read path does, so the kept time never starts below the newest one in the index.
         const through = this.indexedThrough();
 
         this.sql.exec(
@@ -306,10 +256,6 @@ export class TranscriptIndex {
     });
   }
 
-  /**
-   * One backfill slice: index up to `budget` entries of conversations that existed before the
-   * index did, resuming where the last slice stopped. Returns whether the backfill is complete.
-   */
   async backfillSlice(budget = BACKFILL_SLICE): Promise<boolean> {
     const { storage } = this.deps;
 
@@ -331,7 +277,6 @@ export class TranscriptIndex {
 
         remaining -= indexed;
 
-        // Resume in this conversation (its watermark says where), or after it.
         if (!complete) {
           await storage.put(BACKFILL_CURSOR_KEY, record.id);
 
@@ -354,15 +299,12 @@ export class TranscriptIndex {
     return true;
   }
 
-  /** Run backfill slices until it completes. Safe to call again after an interruption. */
   async backfill() {
     while (!(await this.backfillSlice())) {
-      // Let other work in this object run between slices.
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
   }
 
-  /** Search the index; bad FTS5 syntax is retried with every word quoted. */
   search(filter: SearchFilter) {
     try {
       return { ...searchIndex(this.sql, filter), quoted: false };
@@ -376,7 +318,6 @@ export class TranscriptIndex {
     }
   }
 
-  /** The owner's current secrets, to redact snippets again on the way out. */
   secrets() {
     return this.deps.secrets();
   }
@@ -385,20 +326,18 @@ export class TranscriptIndex {
     return indexedThrough(this.sql);
   }
 
-  /** Whether the backfill of existing conversations has completed. */
   async backfillComplete() {
     return Boolean(await this.deps.storage.get(BACKFILL_DONE_KEY));
   }
 }
 
-/** The roles a search can ask for; `tool` is tool calls and their results. */
 export const SEARCH_ROLES = ["user", "assistant", "tool", "compaction"] as const;
 
 export type SearchRole = (typeof SEARCH_ROLES)[number];
 
 export type SearchFilter = {
   query: string;
-  /** Only these conversations; undefined for all. */
+
   conversations?: readonly number[];
   since?: number;
   until?: number;
@@ -414,18 +353,15 @@ export type IndexHit = {
   tool?: string;
   at?: number;
   snippet: string;
-  /** The whole indexed text, to check against the current secrets before the snippet goes out. */
+
   text: string;
 };
 
-/** A hit's snippet when its text holds a secret configured after it was indexed. */
 export const SNIPPET_WITHHELD =
   "[snippet withheld: this text holds a secret added after it was indexed; read_session shows it redacted]";
 
-/** Characters of context a snippet keeps; FTS5 counts tokens, so it is clipped after too. */
 export const SNIPPET_CHARS = 300;
 
-/** The SQL each role filter means; shared with the search shard so both index the same roles. */
 export const ROLE_CLAUSES: Record<SearchRole, string> = {
   user: "t.role = 'user'",
   assistant: "(t.role = 'assistant' AND t.kind = 'text')",
@@ -433,7 +369,6 @@ export const ROLE_CLAUSES: Record<SearchRole, string> = {
   compaction: "t.role = 'compaction'",
 };
 
-/** Every word quoted as an FTS5 string, so punctuation and operators match literally. */
 export const quoteQuery = (query: string) =>
   query
     .split(/\s+/)
@@ -452,11 +387,10 @@ type HitRow = {
   text: string;
 };
 
-/** Ranked full-text search of the index (bm25, then newest first). Throws on bad FTS syntax. */
 export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
   const where = ["app_transcript_fts MATCH ?"];
   const args: (string | number)[] = [filter.query];
-  // Set when the filter reads `app_transcript_text`; without it the count reads only the index.
+
   let usesText = false;
 
   if (filter.conversations) {
@@ -477,7 +411,6 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
     usesText = true;
   }
 
-  // Asking for every role is the same as not filtering on them: the clauses cover every row.
   if (!SEARCH_ROLES.every((role) => filter.roles.includes(role))) {
     where.push(`(${filter.roles.map((role) => ROLE_CLAUSES[role]).join(" OR ") || "0"})`);
     usesText = true;
@@ -486,8 +419,6 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
   const from = `FROM app_transcript_fts JOIN app_transcript_text t ON t.id = app_transcript_fts.rowid
     WHERE ${where.join(" AND ")}`;
 
-  // One pass ranks and returns the page. A page shorter than asked for is the end of the
-  // results, so the total falls out of it; otherwise count the matches (once) for `total`.
   const rows = sql
     .exec<HitRow>(
       `SELECT t.conversation_id, t.entry_id, t.role, t.kind, t.tool, t.at, t.text,
@@ -503,8 +434,6 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
 
   const reachedEnd = rows.length < filter.limit && (rows.length > 0 || filter.offset === 0);
 
-  // Counting over the FTS index alone is exact because text rows are only ever added: the join
-  // could only drop a row for a deleted part, which never happens.
   const total = reachedEnd
     ? filter.offset + rows.length
     : (sql
@@ -534,15 +463,6 @@ export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
   return { total, hits };
 }
 
-/**
- * When the newest indexed message was written; undefined for an empty index.
- *
- * Reads the meta row that indexing keeps current. An object indexed before that row existed is
- * seeded from `max(at)` once, by the first read or the first write after a deploy, whichever comes
- * first: a single scan of the index, not one per search response, and no index on `at` to build
- * (which would block the object on its first start after a deploy and add a write to every row
- * from then on).
- */
 export function indexedThrough(sql: SqlStorage) {
   const read = () =>
     sql

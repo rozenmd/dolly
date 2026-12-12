@@ -1,8 +1,3 @@
-/**
- * The message a scheduled prompt arrives as. The label tells the model the turn was scheduled
- * rather than typed now; the web app reads it back to show the turn as a scheduled notice
- * instead of words the owner just sent. Shared by the Worker and the web app.
- */
 const LABEL = /^\[Scheduled prompt ([^\s,\]]+), set at ([^\s\]]+) for ([^\s\]]+)\]\n\n/;
 
 export function scheduledMessage(
@@ -12,7 +7,6 @@ export function scheduledMessage(
   return `[Scheduled prompt ${id}, set at ${new Date(input.createdAt).toISOString()} for ${new Date(input.at).toISOString()}]\n\n${input.prompt}`;
 }
 
-/** The schedule behind a delivered message, or undefined for an ordinary one. */
 export function parseScheduledMessage(text: string) {
   const match = LABEL.exec(text);
 

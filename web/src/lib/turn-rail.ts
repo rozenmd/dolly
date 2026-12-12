@@ -5,41 +5,27 @@ import { stripInterruptNote } from "../../../src/interrupt-message";
 import { parseSessionMessage, type SessionMessage } from "../../../src/child-report-message";
 import type { Step, Turn } from "./api";
 
-/**
- * The prompts sent in a session, in order: the index behind the conversation's turn rail
- * (components/turn-rail.tsx), after opensession's message rail.
- *
- * Each prompt also carries what came of it, the agent's answer and what the turn produced, because someone
- * scrolling back is recognising a moment, and the moment is the question plus its answer.
- */
-
-/** What a turn produced, when its tool calls say so plainly. */
 export type RailOutcome = { kind: "pr" | "commit" | "edit"; label: string };
 
-/** One mark on the rail. */
 export type RailMark = {
-  /** The turn's id, also its `data-turn` in the conversation. */
   id: string;
-  /** The prompt, flattened to one line. */
+
   preview: string;
-  /** The turn's answer, or how it is going, flattened. */
+
   reply?: string;
   outcome?: RailOutcome;
   at?: number;
 };
 
-/** Enough for the card's two lines; clamped here too so a pasted log doesn't ride into it whole. */
 const MAX_PREVIEW = 120;
 const MAX_REPLY = 260;
 
-/** Answers run long; the preview only ever comes from their opening. */
 const REPLY_SCAN = 1200;
 
 const OUTCOME_RANK: Record<RailOutcome["kind"], number> = { pr: 3, commit: 2, edit: 1 };
 const PULL_URL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/;
 const FILE_TOOLS = new Set(["edit_file", "write_file"]);
 
-/** Markdown collapsed to one readable run of prose. */
 export function flatten(markdown: string) {
   return markdown
     .replaceAll(/```[\s\S]*?```/g, " ")
@@ -53,7 +39,6 @@ export function flatten(markdown: string) {
     .trim();
 }
 
-/** Cut on a word, so the ellipsis doesn't land mid-token. */
 function clamp(text: string, max: number) {
   if (text.length <= max) return text;
 
@@ -63,14 +48,12 @@ function clamp(text: string, max: number) {
   return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-/** A reply sliced mid-fence would otherwise keep its backticks. */
 function dropOpenFence(text: string) {
   const fences = text.match(/```/g)?.length ?? 0;
 
   return fences % 2 ? text.slice(0, text.lastIndexOf("```")) : text;
 }
 
-/** Quoted lines lead with what the prompt was about, not what it said; skip them unless that is all. */
 function dropLeadingQuote(text: string) {
   const lines = text.split("\n");
   let at = 0;
@@ -80,7 +63,6 @@ function dropLeadingQuote(text: string) {
   return lines.slice(at).join("\n").trim() || text;
 }
 
-/** Only artifacts that are unmistakable: a wrong label is worse than none on a card meant for recognition. */
 function stepOutcome(step: Step): RailOutcome | undefined {
   if (step.status !== "done") return undefined;
 
@@ -140,18 +122,15 @@ function reply(turn: Turn) {
   return "";
 }
 
-/** A session's message as the rail's one line: what kind it is, then its first words. */
 function sessionMessagePreview(message: SessionMessage) {
   if (message.kind === "message") return `Message: ${message.text}`;
 
   return `${message.failed ? "Failed" : "Report"}: ${message.text}`;
 }
 
-/** A prompt as the rail's one line: what it was about, or its attachments when it has no words. */
 function promptPreview(raw: string, images = 0, documents = 0, files = 0) {
-  // The server's prompt index carries an interrupting message's delivery note; the rail shows its words.
   const text = stripInterruptNote(raw);
-  // A scheduled prompt previews as what it asks, a wake-up as its outcome and a session's message as its words, not their labels.
+
   const delivered = parseSessionMessage(text);
 
   const body =
@@ -173,7 +152,6 @@ function replyPreview(text: string) {
   return clamp(flatten(dropOpenFence(text.slice(0, REPLY_SCAN))), MAX_REPLY);
 }
 
-/** Rail marks for the turns that start with a prompt, oldest first. */
 export function railMarks(turns: readonly Turn[]): RailMark[] {
   return turns.flatMap((turn) => {
     if (!turn.prompt) return [];
@@ -205,7 +183,6 @@ export function railMarks(turns: readonly Turn[]): RailMark[] {
   });
 }
 
-/** Rail marks for prompts the server indexed, for turns the browser hasn't loaded yet. */
 export function indexedMarks(prompts: (typeof PromptIndex.Type)["prompts"]): RailMark[] {
   return prompts.flatMap((prompt) => {
     const preview = promptPreview(prompt.text, prompt.images, prompt.documents, prompt.files);
@@ -222,17 +199,12 @@ export function indexedMarks(prompts: (typeof PromptIndex.Type)["prompts"]): Rai
   });
 }
 
-/** The transcript entry a mark's turn starts at: turn ids are `${entryId}-${messageIndex}`. */
 export function markEntry(id: string) {
   const entry = Number.parseInt(id, 10);
 
   return Number.isNaN(entry) ? undefined : entry;
 }
 
-/**
- * The whole conversation's marks: indexed ones for the entries at or before `before` (those not loaded yet),
- * then the loaded turns'. Loaded marks win, since they know what each turn produced.
- */
 export function wholeRail(
   index: readonly RailMark[],
   loaded: readonly RailMark[],

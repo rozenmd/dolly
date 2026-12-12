@@ -12,7 +12,6 @@ const timings = new Map(
   ),
 );
 
-/** Longest recorded test files first, greedily assigned to the lightest shard. */
 export class TimingSequencer extends BaseSequencer {
   override async shard(files: TestSpecification[]) {
     const shard = this.ctx.config.shard;
@@ -30,7 +29,6 @@ export class TimingSequencer extends BaseSequencer {
     const path = (file: TestSpecification) =>
       relative(this.ctx.config.root, file.moduleId).replaceAll("\\", "/");
 
-    // Cold workerd startup/imports dominate tiny files. Unknown files get a conservative estimate.
     const duration = (file: TestSpecification) => (timings.get(path(file)) ?? 5_000) + 3_000;
 
     const ordered = [...files].sort(

@@ -5,12 +5,6 @@ import { projectObjectName } from "../src/projects";
 import { mintPublicId } from "../src/session-id";
 import { headers, signIn } from "./session";
 
-/**
- * An issue's linked spawn session (`issue.session_id`), through the project object and the HTTP
- * view the web app reads. The link is metadata the `spawn_task` tool writes once a child exists:
- * one session per issue, last spawn wins, and an issue stored before the column reads `null`.
- */
-
 const NOW = 1_700_000_000_000;
 
 const uuid = () => crypto.randomUUID();
@@ -53,7 +47,6 @@ it("links a session to an issue once, and answers the link in every read", async
   expect(linked.issue.sessionId).toBe(session);
   expect(linked.issue.updatedAt).toBe(NOW + 1);
 
-  // The same request id is the same answer, and a repeat for the same session writes nothing.
   expect(await projectObject("ACME").getIssue({ number: issue.number })).toMatchObject({
     issue: { sessionId: session },
   });
@@ -72,7 +65,6 @@ it("links a session to an issue once, and answers the link in every read", async
     issues: [{ number: issue.number, sessionId: replaced }],
   });
 
-  // The HTTP view carries the same field, normalized to null on an older object's answer.
   const response = await SELF.fetch(`https://worker/api/projects/ACME/issues/${issue.number}`, {
     headers,
   });
@@ -94,7 +86,6 @@ it("replays an answer recorded before sessionId as null", async () => {
     requestId,
   });
 
-  // Rewrite the recorded answer as the previous build wrote it: no `sessionId` field at all.
   const { sessionId: _sessionId, ...older } = created.issue;
 
   await inObject("project-ACME", (sql) => {
@@ -119,8 +110,6 @@ it("replays an answer recorded before sessionId as null", async () => {
 it("reads an issue written before session_id, then links it after the upgrade", async () => {
   await newProject();
 
-  // A project object at schema 3: its issue table has no session_id column, and its issue answer
-  // was recorded without the field.
   await inObject("project-ACME", (sql) => {
     sql.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)`);
     sql.exec("INSERT INTO meta (key, value) VALUES ('schema_version', '3')");

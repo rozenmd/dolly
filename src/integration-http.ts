@@ -23,7 +23,6 @@ const ProviderError = Schema.Struct({
   ),
 });
 
-/** The provider's own explanation, e.g. GitHub's 422 validation errors, read from at most 4 KiB. */
 const errorReason = (response: Response) =>
   attempt("integration.error", async () => {
     const reader = response.body?.getReader();
@@ -63,12 +62,10 @@ const errorReason = (response: Response) =>
 
 const GITHUB_API = "https://api.github.com";
 
-/** GitHub answers a renamed or transferred repository's old path with one of these. */
 const REDIRECTS = new Set([301, 302, 307, 308]);
 
 const MAX_REDIRECTS = 3;
 
-/** A redirect from GitHub's API to another path on it: a renamed or transferred repository. */
 function githubMove(from: string, response: Response) {
   const location = response.headers.get("Location");
 
@@ -85,12 +82,6 @@ function githubMove(from: string, response: Response) {
   return next.origin === GITHUB_API ? next.href : undefined;
 }
 
-/**
- * Fetch without following redirects, except an anonymous request's within GitHub's API: a renamed
- * or transferred public repository redirects to its new path on api.github.com. Credentialed
- * requests never follow one: an App token is minted for the owner and repository name the caller
- * gave, after checking that owner against the allowlist, so the caller has to use the new name.
- */
 async function fetchFollowingGitHub(url: string, init: RequestInit, signal: AbortSignal) {
   let target = url;
   const anonymous = !new Headers(init.headers).has("Authorization");
@@ -105,15 +96,12 @@ async function fetchFollowingGitHub(url: string, init: RequestInit, signal: Abor
   }
 }
 
-/** The error a body larger than {@link RESPONSE_LIMIT} fails with. */
 export const RESPONSE_TOO_LARGE = "Provider response exceeds 1 MiB";
 
-/** The most of a JSON response that is buffered. */
 const RESPONSE_LIMIT = 1_048_576;
 
 type BodyReader = ReadableStreamDefaultReader<Uint8Array>;
 
-/** A JSON body of at most {@link RESPONSE_LIMIT} bytes. */
 const readJson = (body: BodyReader) =>
   Effect.gen(function* () {
     const buffer = new Uint8Array(RESPONSE_LIMIT);
@@ -148,10 +136,6 @@ const readJson = (body: BodyReader) =>
     );
   });
 
-/**
- * A line window of a UTF-8 text body, decoded as it streams: reading stops once the window is
- * full, so memory stays bounded by the window whatever the body's size.
- */
 const readWindow = (range: FileRange) => (body: BodyReader) =>
   Effect.gen(function* () {
     const window = new LineWindow(range);
@@ -257,6 +241,5 @@ const integrationRequest = Effect.fn("Integration.request")(function* <A>(
 export const integrationJson = (url: string, init: RequestInit) =>
   integrationRequest(url, init, readJson);
 
-/** A window of lines of a text response, of any size; see {@link LineWindow}. */
 export const integrationWindow = (url: string, init: RequestInit, range: FileRange = {}) =>
   integrationRequest(url, init, readWindow(range));

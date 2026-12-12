@@ -76,7 +76,6 @@ it("publishes each visible pin and schedule change once, not retries or refusals
   expect((await cancel()).status).toBe(404);
   expect(publications).toBe(3);
 
-  // A Pi setting has no SessionMetadata patch. It must still move the validator exactly once.
   const settings = () =>
     SELF.fetch(`https://worker/api/sessions/${id}/settings`, {
       method: "PUT",
