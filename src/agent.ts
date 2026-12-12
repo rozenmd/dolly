@@ -3262,7 +3262,12 @@ export class Agent extends DurableObject<Env> {
   /** The registrations already read back on this instance: a start reads the prefix once. */
   private pullOwnedRecovered = false;
   private draftWatchAt = Infinity;
-  /** The open markers this instance could not read, so it says so once and not every window. */
+  /**
+   * Marker keys this instance has already seen or logged: the open markers it could not read (said
+   * once, not every window), the run markers whose repair it has already counted, and the run markers
+   * whose repair backoff has reached its cap. The run entries are prefixed so the unreadable check,
+   * which uses the raw key, is untouched; an eviction starts this set empty again.
+   */
   private readonly unreadableWebClaims = new Set<string>();
   /** Where the last repair pass stopped in the marker list, so a page that never drains is still walked. */
   private webRepairAfter: string | undefined;
@@ -3275,9 +3280,12 @@ export class Agent extends DurableObject<Env> {
   /** When the web-creation repair may probe again: at most once a window, whatever wakes the alarm. */
   private webRepairAt: number | undefined;
   /**
-   * The same cycle bookkeeping for the runs of automations that live in objects of their own
-   * (`repairAutomationRuns`): a different prefix, the same deadline and the same one-page-at-a-time
-   * sweep, so one stuck marker cannot starve another.
+   * The runs of automations in objects of their own (`repairAutomationRuns`) that have ended a pass
+   * with no progress, clamped at six: that many consecutive passes are what the next arm backs off
+   * from 30 s through 60, 120, 240, 480 to the 15 min cap. Progress, a newly seen marker, any other
+   * open creation that needs the main cadence, or an eviction resets it. It is not the open-row
+   * count: the page returns that itself, so a newer stuck marker can still be walked while the
+   * backoff lasts.
    */
   private runCycleOpen = 0;
   private runRepairAfter: string | undefined;
@@ -5845,6 +5853,12 @@ export class Agent extends DurableObject<Env> {
    * it while it is set — including the one at the end of the alarm pass that ran the repair.
    */
   private async armWebCreationRepair() {
+    // A creation, a progress path or a different open creation is activity on the main cadence: it
+    // resets the run repair's in-memory backoff. A repair's own failed attempt deliberately does not
+    // call this, so its consecutive no-progress count survives to the end of the alarm and chooses the
+    // next delay.
+    this.runCycleOpen = 0;
+
     // Never later than it already is: a marker a start probe found is due now, and a create must not push
     // that repair a window out from under it.
     this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, Date.now() + WEB_CREATION_REPAIR_MS);
@@ -14590,11 +14604,30 @@ export class Agent extends DurableObject<Env> {
               // its cycle is not finished or not clean, only arms it — `min`, so a create or a probe that
               // armed it while the pass was awaiting its RPCs keeps the deadline it set. A clean cycle
               // therefore leaves whatever was armed during it alone, and an untouched one stays cleared.
-              if (pass.unfinished > 0 || pass.more || runs.unfinished > 0 || runs.more)
+              //
+              // Web, chief and GitHub creations always keep main's 30 s cadence. Only a run pass whose
+              // ceiling is a sequence of no-progress aged-bare take-overs backs off; any other open
+              // creation, or any progress/new marker, resets that sequence to 30 s. The run page
+              // returns its open count, while `runCycleOpen` carries the consecutive no-progress count.
+              const webOpen = pass.unfinished > 0 || pass.more;
+              const runOpen = runs.unfinished > 0 || runs.more;
+
+              if (webOpen) {
+                this.runCycleOpen = 0;
                 this.webRepairAt = Math.min(
                   this.webRepairAt ?? Infinity,
                   now + WEB_CREATION_REPAIR_MS,
                 );
+              } else if (runOpen) {
+                const completed = Math.min(this.runCycleOpen, 6);
+
+                const delay =
+                  completed === 0
+                    ? WEB_CREATION_REPAIR_MS
+                    : Math.min(WEB_CREATION_REPAIR_MS * 2 ** (completed - 1), 15 * 60_000);
+
+                this.webRepairAt = Math.min(this.webRepairAt ?? Infinity, now + delay);
+              }
             }
           }
 
@@ -18782,11 +18815,22 @@ export class Agent extends DurableObject<Env> {
    */
   private async abandonRunMarker(automationId: string, runKey: string) {
     const marker = await this.runMarker(automationId, runKey);
+    const key = runOpenKey(automationId, runKey);
 
-    // An unreadable value is never deleted; an absent one is already gone.
-    if (marker === "unreadable" || marker === undefined) return;
+    // An unreadable value is never deleted; an absent one is already gone, but its seen entry goes so
+    // a later marker under the same key is new again.
+    if (marker === "unreadable") return;
 
-    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+    if (marker === undefined) {
+      this.unreadableWebClaims.delete(`run-seen:${key}`);
+      this.unreadableWebClaims.delete(`run-backoff:${key}`);
+
+      return;
+    }
+
+    await this.ctx.storage.delete(key);
+    this.unreadableWebClaims.delete(`run-seen:${key}`);
+    this.unreadableWebClaims.delete(`run-backoff:${key}`);
   }
 
   /** The public id a run's open marker names, or undefined when its creation minted none yet. */
@@ -18917,10 +18961,20 @@ export class Agent extends DurableObject<Env> {
   /** Delete a readable marker; an unreadable value is never deleted. */
   private async deleteRunMarker(automationId: string, runKey: string) {
     const marker = await this.runMarker(automationId, runKey);
+    const key = runOpenKey(automationId, runKey);
 
-    if (marker === "unreadable" || marker === undefined) return;
+    if (marker === "unreadable") return;
 
-    await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+    if (marker === undefined) {
+      this.unreadableWebClaims.delete(`run-seen:${key}`);
+      this.unreadableWebClaims.delete(`run-backoff:${key}`);
+
+      return;
+    }
+
+    await this.ctx.storage.delete(key);
+    this.unreadableWebClaims.delete(`run-seen:${key}`);
+    this.unreadableWebClaims.delete(`run-backoff:${key}`);
   }
 
   /** Whether a hosted run's conversation still exists in `owner`'s storage. */
@@ -18989,7 +19043,7 @@ export class Agent extends DurableObject<Env> {
   }): Promise<
     | { publicId: string }
     | { conversationId: ConversationId }
-    | { error: string }
+    | { error: string; recorded?: true }
     | { pending: true }
   > {
     this.ownerOnly();
@@ -19057,7 +19111,7 @@ export class Agent extends DurableObject<Env> {
     // Armed before the put: after it the session exists, and a crash before anything else runs no
     // code at all, so nothing could arm the repair afterwards. The alarm shared with web creations
     // is the one that finishes it (they share the `create-open:` prefix on purpose).
-    if (run.publicId === undefined) await this.armWebCreationRepair();
+    if (run.publicId === undefined && request.repair !== true) await this.armWebCreationRepair();
 
     /** Whether this call is the one that minted the id and wrote the four keys. */
     let minted = false;
@@ -19148,7 +19202,7 @@ export class Agent extends DurableObject<Env> {
   }): Promise<
     | { publicId: string }
     | { conversationId: ConversationId }
-    | { error: string }
+    | { error: string; recorded?: true }
     | { pending: true }
   > {
     const { publicId, automationId, runKey, trigger, at, automation } = plan;
@@ -19459,7 +19513,7 @@ export class Agent extends DurableObject<Env> {
         ...exceptionDetails(error),
       });
 
-      await this.armWebCreationRepair();
+      if (plan.repair !== true) await this.armWebCreationRepair();
 
       const fallback = await hostFallback();
 
@@ -19478,7 +19532,8 @@ export class Agent extends DurableObject<Env> {
         automationId,
         runKey,
       });
-      await this.armWebCreationRepair();
+
+      if (plan.repair !== true) await this.armWebCreationRepair();
 
       const fallback = await hostFallback();
 
@@ -19488,7 +19543,7 @@ export class Agent extends DurableObject<Env> {
     }
 
     if ("error" in adopted) {
-      await this.armWebCreationRepair();
+      if (plan.repair !== true) await this.armWebCreationRepair();
 
       const fallback = await hostFallback();
 
@@ -19501,7 +19556,7 @@ export class Agent extends DurableObject<Env> {
     // written, and the delivery must not be acknowledged. The marker stays for the repair, which
     // releases the row; a retry then starts the run again.
     if (adopted.refused === true) {
-      await this.armWebCreationRepair();
+      if (plan.repair !== true) await this.armWebCreationRepair();
 
       const fallback = await hostFallback();
 
@@ -19538,7 +19593,7 @@ export class Agent extends DurableObject<Env> {
           ...exceptionDetails(error),
         });
 
-        await this.armWebCreationRepair();
+        if (plan.repair !== true) await this.armWebCreationRepair();
 
         return { error: "The run's record could not be written" };
       }
@@ -19578,10 +19633,16 @@ export class Agent extends DurableObject<Env> {
       const answer = await this.runCreationAnswer(publicId, requestId);
 
       if ("unknown" in answer)
-        return { error: "The run's object could not say whether its body was admitted" };
+        return {
+          error: "The run's object could not say whether its body was admitted",
+          recorded: true,
+        };
 
       if ("none" in answer)
-        return { error: "A webhook run's creation cannot be finished without its body" };
+        return {
+          error: "A webhook run's creation cannot be finished without its body",
+          recorded: true,
+        };
 
       await this.publishRemote(publicId);
       await this.abandonRunMarker(automationId, runKey);
@@ -19617,7 +19678,7 @@ export class Agent extends DurableObject<Env> {
         });
       }
 
-      await this.armWebCreationRepair();
+      if (plan.repair !== true) await this.armWebCreationRepair();
 
       return { publicId };
     }
@@ -19644,9 +19705,12 @@ export class Agent extends DurableObject<Env> {
     });
 
     if ("error" in begun) {
-      await this.armWebCreationRepair();
+      if (plan.repair !== true) await this.armWebCreationRepair();
 
-      return { error: begun.error ?? "The session object refused its first prompt" };
+      return {
+        error: begun.error ?? "The session object refused its first prompt",
+        recorded: true,
+      };
     }
 
     // Published: the creator is the evidence (`publishRemote` accepts it on its origin record), and
@@ -19686,11 +19750,7 @@ export class Agent extends DurableObject<Env> {
       });
 
       this.runRepairAfter = undefined;
-      this.runCycleOpen = 0;
-      this.webRepairAt = Math.min(
-        this.webRepairAt ?? Infinity,
-        Date.now() + WEB_CREATION_REPAIR_MS,
-      );
+      this.runCycleOpen = Math.min(this.runCycleOpen + 1, 6);
 
       return { unfinished: 1, more: true };
     }
@@ -19704,12 +19764,31 @@ export class Agent extends DurableObject<Env> {
     });
 
     const more = open.size === WEB_CREATION_REPAIR_CLAIMS;
+    const openKeys: string[] = [];
+    let onlyStuckAgedBare = true;
+    let sawNewMarker = false;
+    let progress = false;
+
+    const countOpen = (marker: string, stuckBare: boolean) => {
+      openKeys.push(marker);
+
+      if (!stuckBare) onlyStuckAgedBare = false;
+    };
 
     for (const marker of open.keys()) {
       const run = openedRun(marker);
 
       // Not a key this build writes: left exactly as it is, and counted for nobody.
       if (run === undefined) continue;
+
+      // A key this instance has not seen before is new activity, even before a row read: it resets
+      // the run repair's backoff. The set is in memory only, so an eviction starts it empty.
+      const seenKey = `run-seen:${marker}`;
+
+      if (!this.unreadableWebClaims.has(seenKey)) {
+        this.unreadableWebClaims.add(seenKey);
+        sawNewMarker = true;
+      }
 
       // The list is only a key inventory. Every decision is made from a fresh read: the marker may
       // have been deleted or rewritten by a fall-back, a record or another repair since the list.
@@ -19718,7 +19797,7 @@ export class Agent extends DurableObject<Env> {
       try {
         decoded = await this.runMarker(run.automationId, run.runKey);
       } catch {
-        this.runCycleOpen += 1;
+        countOpen(marker, false);
 
         continue;
       }
@@ -19734,12 +19813,16 @@ export class Agent extends DurableObject<Env> {
       // Gone since the list: there is no marker left to repair.
       if (decoded === undefined) continue;
 
+      // Whether this marker is the one case that may back off: a bare aged take-over whose start
+      // keeps failing before it records. Any other open run marker keeps the main cadence.
+      let stuckBare = false;
+
       try {
         const read = await this.automationStateForRepair(run.automationId);
 
         // A failed read is not a deleted automation: leave the marker for a later pass.
         if (read.fault) {
-          this.runCycleOpen += 1;
+          countOpen(marker, false);
 
           continue;
         }
@@ -19750,6 +19833,7 @@ export class Agent extends DurableObject<Env> {
         // object call, and the copy is discarded without being awaited.
         if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
           await this.abandonRunMarker(run.automationId, run.runKey);
+          progress = true;
 
           this.ctx.waitUntil(
             this.env.AGENT.getByName(sessionObjectName(decoded.publicId))
@@ -19766,6 +19850,7 @@ export class Agent extends DurableObject<Env> {
         if (row !== undefined && row.publicId === undefined && decoded.takeover === true) {
           if (decoded.ownedBy !== undefined) {
             await this.abandonRunMarker(run.automationId, run.runKey);
+            progress = true;
 
             continue;
           }
@@ -19773,10 +19858,14 @@ export class Agent extends DurableObject<Env> {
           const age = await this.runOriginAge(decoded.publicId);
 
           if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) {
-            this.runCycleOpen += 1;
+            countOpen(marker, false);
 
             continue;
           }
+
+          // At the bound the repair is the record-first path; only this case may back off when its
+          // start repeatedly fails without recording anything.
+          stuckBare = true;
         }
 
         // A row that is gone is the release branch's to decide: `ownedBy` proves a hosted
@@ -19785,6 +19874,7 @@ export class Agent extends DurableObject<Env> {
         if (row === undefined && decoded.takeover === true) {
           if (decoded.ownedBy === undefined) {
             await this.abandonRunMarker(run.automationId, run.runKey);
+            progress = true;
 
             continue;
           }
@@ -19793,12 +19883,13 @@ export class Agent extends DurableObject<Env> {
 
           if (exists === true) {
             await this.abandonRunMarker(run.automationId, run.runKey);
+            progress = true;
 
             continue;
           }
 
           if (exists === undefined) {
-            this.runCycleOpen += 1;
+            countOpen(marker, false);
 
             continue;
           }
@@ -19811,20 +19902,27 @@ export class Agent extends DurableObject<Env> {
         });
 
         if ("pending" in answered) {
-          this.runCycleOpen += 1;
+          countOpen(marker, stuckBare);
 
           continue;
         }
 
-        if (
-          "error" in answered &&
-          (await this.abandonAutomationRun(run, decoded, answered.error)) === "open"
-        )
-          this.runCycleOpen += 1;
+        if ("error" in answered) {
+          const outcome = await this.abandonAutomationRun(run, decoded, answered.error);
+
+          if (outcome === "open") countOpen(marker, stuckBare);
+          else if (outcome === "settled" || answered.recorded === true) progress = true;
+
+          continue;
+        }
+
+        // A public id means the copy was begun and published; a hosted conversation is the
+        // duplicate answer. Either one is progress, never a marker to count open.
+        progress = true;
       } catch (error) {
         // An object that cannot answer stays open for the next window: nothing here can make a
         // session visible wrongly, and a wedged object is retried rather than lost.
-        this.runCycleOpen += 1;
+        countOpen(marker, stuckBare);
 
         console.warn("automation_run_repair_failed", {
           event: "automation_run_repair_failed",
@@ -19833,19 +19931,44 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
+    // The pass's own outcome: progress or a new marker resets the sequence; no open marker at all
+    // clears it; only a pass whose every open marker is the aged-bare take-over advances it. Six
+    // completed no-progress passes put the next arm at the 15 min cap.
+    if (sawNewMarker) this.runCycleOpen = 0;
+
+    if (progress || openKeys.length === 0 || !onlyStuckAgedBare) this.runCycleOpen = 0;
+    else this.runCycleOpen = Math.min(this.runCycleOpen + 1, 6);
+
+    if (this.runCycleOpen === 6 && onlyStuckAgedBare) {
+      for (const marker of openKeys) {
+        const logged = `run-backoff:${marker}`;
+
+        if (this.unreadableWebClaims.has(logged)) continue;
+
+        this.unreadableWebClaims.add(logged);
+
+        const run = openedRun(marker);
+
+        if (run === undefined) continue;
+
+        console.warn("automation_run_repair_backoff_capped", {
+          event: "automation_run_repair_backoff_capped",
+          automationId: run.automationId,
+          runKey: run.runKey,
+          delayMs: 15 * 60_000,
+        });
+      }
+    }
+
     if (more) {
       this.runRepairAfter = [...open.keys()].at(-1);
 
-      return { unfinished: this.runCycleOpen, more: true };
+      return { unfinished: openKeys.length, more: true };
     }
 
     this.runRepairAfter = undefined;
 
-    const unfinished = this.runCycleOpen;
-
-    this.runCycleOpen = 0;
-
-    return { unfinished, more: false };
+    return { unfinished: openKeys.length, more: false };
   }
 
   /**

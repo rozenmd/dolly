@@ -5,6 +5,7 @@ import {
   runDurableObjectAlarm,
   runInDurableObject,
 } from "cloudflare:test";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -4947,6 +4948,248 @@ it("does not release a stalled creation's id while its begin can still land", as
   expect((await transcript(id)).split("late race body").length - 1).toBe(1);
 
   parked.mockRestore();
+}, 120_000);
+
+it("backs a stuck aged-bare run repair off from 30 s to the 15 min cap, once per marker", async () => {
+  let now = Date.UTC(2035, 6, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+  await switchOn();
+
+  const created = await create({ name: "Backoff", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-backoff";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Backoff body");
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  const realStart = await runInDurableObject(owner(), (agent) => {
+    const real = agent["startAutomationRun"];
+
+    agent["startAutomationRun"] = async () => ({ error: "still stuck" });
+
+    return real;
+  });
+
+  const warned = vi.spyOn(console, "warn");
+
+  const due = async (at: number) => {
+    await runInDurableObject(owner(), async (agent) => {
+      agent["webRepairAt"] = at;
+      await Effect.runPromise(agent["arm"]({ active: true }));
+    });
+
+    await alarmAt(at);
+
+    return await runInDurableObject(owner(), (agent) => ({
+      at: agent["webRepairAt"],
+      stage: agent["runCycleOpen"],
+    }));
+  };
+
+  // The first no-progress pass leaves the 30 s arm; each completed pass doubles it, capped at 15
+  // minutes after six completed passes. The fake clock is the code's own alarm time.
+  const delays = [30_000, 60_000, 120_000, 240_000, 480_000, 900_000];
+
+  for (const [index, delay] of delays.entries()) {
+    const next = await due(now);
+
+    expect(next.at).toBe(now + delay);
+    expect(next.stage).toBe(index + 1);
+
+    now += delay;
+  }
+
+  // A seventh pass at the cap keeps the cap and logs the marker once, not every pass.
+  expect(await due(now)).toEqual({ at: now + 900_000, stage: 6 });
+
+  now += 900_000;
+
+  expect(await due(now)).toEqual({ at: now + 900_000, stage: 6 });
+  expect(
+    warned.mock.calls.filter((call) =>
+      String(call[0]).includes("automation_run_repair_backoff_capped"),
+    ),
+  ).toHaveLength(1);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["startAutomationRun"] = realStart;
+  });
+}, 120_000);
+
+it("keeps a web creation on main's 30 s cadence while the aged-bare repair is capped", async () => {
+  let now = Date.UTC(2035, 6, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+  await switchOn();
+
+  const created = await create({ name: "Backoff web", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-backoff-web";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Web reset body");
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  const realStart = await runInDurableObject(owner(), (agent) => {
+    const real = agent["startAutomationRun"];
+
+    agent["startAutomationRun"] = async () => ({ error: "still stuck" });
+
+    return real;
+  });
+
+  const due = async (at: number) => {
+    await runInDurableObject(owner(), async (agent) => {
+      agent["webRepairAt"] = at;
+      await Effect.runPromise(agent["arm"]({ active: true }));
+    });
+
+    await alarmAt(at);
+
+    return await runInDurableObject(owner(), (agent) => ({
+      at: agent["webRepairAt"],
+      stage: agent["runCycleOpen"],
+    }));
+  };
+
+  // Reach the cap on the run marker alone.
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = await due(now);
+
+    now = next.at ?? now + 900_000;
+  }
+
+  // A web creation is a different open creation: it must be repaired on main's 30 s cadence even
+  // while the run marker's sequence is at the 15 min cap, and it resets that sequence.
+  const webId = minted();
+  const webMarker = `create-open:${webId}`;
+  const webClaim = `claim:web-backoff-cap`;
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put({
+      [webMarker]: webClaim,
+      [webClaim]: {
+        publicId: webId,
+        model: MODEL,
+        createdAt: now,
+        workspaceId: crypto.randomUUID(),
+        speed: "standard",
+        autoFallback: true,
+      },
+    }),
+  );
+
+  const realCreate = await runInDurableObject(owner(), (agent) => {
+    const real = agent["createSessionObject"];
+
+    agent["createSessionObject"] = async () => {
+      throw new Error("the web creation is still stuck");
+    };
+
+    return real;
+  });
+
+  const afterWeb = await due(now);
+
+  expect(afterWeb.stage).toBe(0);
+  expect(afterWeb.at).toBe(now + 30_000);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["createSessionObject"] = realCreate;
+    agent["startAutomationRun"] = realStart;
+  });
+
+  await runInDurableObject(owner(), (_, state) => state.storage.delete([webMarker, webClaim]));
+}, 120_000);
+
+it("resets a capped aged-bare repair when another marker makes progress", async () => {
+  let now = Date.UTC(2035, 6, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+  await switchOn();
+
+  const created = await create({ name: "Backoff progress", prompt: "Triage", webhook: true });
+  const key = "webhook:delivery-backoff-progress";
+  const id = minted();
+
+  await plantBareCopy(created, key, id, "Progress reset body");
+
+  now += RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS + 1_000;
+
+  const realStart = await runInDurableObject(owner(), (agent) => {
+    const real = agent["startAutomationRun"];
+
+    agent["startAutomationRun"] = async () => ({ error: "still stuck" });
+
+    return real;
+  });
+
+  const due = async (at: number) => {
+    await runInDurableObject(owner(), async (agent) => {
+      agent["webRepairAt"] = at;
+      await Effect.runPromise(agent["arm"]({ active: true }));
+    });
+
+    await alarmAt(at);
+
+    return await runInDurableObject(owner(), (agent) => ({
+      at: agent["webRepairAt"],
+      stage: agent["runCycleOpen"],
+    }));
+  };
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    const next = await due(now);
+
+    now = next.at ?? now + 900_000;
+  }
+
+  // A hosted row is progress: its marker is deleted, the stuck marker stays open, and the next arm
+  // returns to 30 s with the sequence reset.
+  const hosted = await create({ name: "Backoff hosted", prompt: "Triage", webhook: true });
+  const hostedKey = "webhook:delivery-backoff-hosted";
+  const hostedId = minted();
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, hosted.id, null)).state;
+
+      if (!state) throw new Error("the hosted automation has no state");
+
+      state.runs.unshift({
+        key: hostedKey,
+        trigger: "webhook",
+        at: now,
+        status: "running",
+        // SAFETY: this page only asks whether the row names a hosted conversation; it never opens it.
+        conversationId: 1 as ConversationId,
+      });
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${hosted.id}:${hostedKey}`, {
+      publicId: hostedId,
+      takeover: true,
+    }),
+  );
+
+  const afterProgress = await due(now);
+
+  expect(afterProgress.stage).toBe(0);
+  expect(afterProgress.at).toBe(now + 30_000);
+
+  await runInDurableObject(owner(), (agent) => {
+    agent["startAutomationRun"] = realStart;
+  });
 }, 120_000);
 
 it("lets an object automation run and its worker use the tracker at a hosted run's cost", async () => {
