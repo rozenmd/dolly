@@ -72,9 +72,6 @@ export function watchProjects(
       onClose?.(event?.code);
 
       // The Worker closes 1000 when the tracker is switched off; the caller rereads the switch and
-      // hides the feed. A revoked sign-in (4001) is not retried either: the page shows the gate, and
-      // a new socket would only be refused. Any other close is a dropped connection and retries
-      // with the capped backoff.
       if (event?.code === SOCKET_SIGNED_OUT) {
         stopped = true;
         reportSignedOut();

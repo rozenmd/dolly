@@ -6,10 +6,6 @@ import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../../src/auth-cookie";
 import { BUILD_HEADER } from "../../src/auth-contract";
 import { chatgptProvider } from "../../src/chatgpt-login";
 
-/**
- * Everything the owner object holds, so a request that must change nothing can be proven to. A
- * replayed callback is exactly that: the state was consumed by the answer before it.
- */
 async function ownerSnapshot() {
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const entries: [string, unknown][] = [];
@@ -37,9 +33,6 @@ it("serves the rendered workspace at the Worker root and its real bundled assets
 });
 
 it("carries the build stamp on every API answer, and reports it from /api/auth", async () => {
-  // The stamp belongs to the built Worker, not to this test bundle: a config that defines nothing
-  // builds a Worker that names no build, so it sends no header and answers `null` — never the word
-  // "unknown", which a client could not tell one nameless deploy from another by.
   const health = await SELF.fetch("https://worker/api/health");
   const stamp = health.headers.get(BUILD_HEADER);
 
@@ -54,7 +47,6 @@ it("carries the build stamp on every API answer, and reports it from /api/auth",
   expect(answered.headers.get(BUILD_HEADER)).toBe(stamp);
   expect(await answered.clone().json()).toMatchObject({ build: stamp, sid: expect.any(String) });
 
-  // The same stamp on a refusal, a miss and a route answer: a page can compare it anywhere.
   const denied = await SELF.fetch("https://worker/api/sessions");
 
   expect(denied.status).toBe(401);
@@ -92,7 +84,6 @@ it("refuses a replayed MCP connect callback without touching the owner", async (
       { headers },
     );
 
-  // The first visit consumes the flow (and refuses it: this owner has no such server any more).
   const first = await callback();
   expect(first.status).toBe(400);
 
@@ -416,8 +407,6 @@ it("refuses a replayed GitHub App setup callback without touching the owner", as
       redirect: "manual",
     });
 
-  // GitHub is unreachable here, so the first visit consumes the state and answers with the error.
-  // Redirects are not followed: the answer itself is what a replayed link gets.
   const first = await callback(state);
 
   expect(first.status).toBe(303);
@@ -426,7 +415,6 @@ it("refuses a replayed GitHub App setup callback without touching the owner", as
   const after = await ownerSnapshot();
   const replay = await callback(state);
 
-  // The state is spent: the replay is refused, and the owner is exactly as it was.
   expect(replay.status).toBe(303);
   expect(replay.headers.get("Location")).toContain("github=");
   expect(await ownerSnapshot()).toEqual(after);

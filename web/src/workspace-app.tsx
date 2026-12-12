@@ -123,9 +123,7 @@ const WORKER_FIELDS = [
 export function WorkspaceApp() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [authError, setAuthError] = useState("");
-  // A build answering this page that is not the one it loaded from: the fix is a reload.
   const [buildChanged, setBuildChanged] = useState(false);
-  // This browser's sign-in was revoked elsewhere, and `/api/auth` confirmed it is gone.
   const [signedOut, setSignedOut] = useState(false);
   const rechecking = useRef(false);
   const [setupError, setSetupError] = useState("");
@@ -353,29 +351,16 @@ export function WorkspaceApp() {
 
       setAuth(state);
 
-      // This page's first call can be the one a sign-out elsewhere meets: the answer carries the
-      // contract's code, so the gate it leads to says why rather than looking like a fresh sign-out.
-      // Nothing retries here, and nothing reloads: the notice waits for the reader's click.
       if (authRevoked(state)) setSignedOut(true);
     } catch (cause) {
-      // A page loaded with a sign-in that was revoked elsewhere: the gate says so instead of
-      // reading as an outage, and the notice is the same one a live revocation shows.
       if (cause instanceof Error && sessionRevoked(cause)) setSignedOut(true);
 
       setAuthError(cause instanceof Error ? cause.message : "Could not reach dolly.");
     }
   }
 
-  // A later answer carries a different build than the one this page loaded from: the deploy it is
-  // a version behind is the reason a reload is offered, rather than the page reading two servers.
   useEffect(() => onBuildChanged(() => setBuildChanged(true)), []);
 
-  /**
-   * One re-read of `/api/auth` for any sign that this browser's sign-in was revoked: a 401 carrying
-   * `code: "session_revoked"`, a socket closed 4001, or the sessions feed's revoked frame. An answer
-   * that still names a user keeps today's behaviour — another tab may have signed in again — and one
-   * that does not shows the gate with the reason. A re-read already in flight absorbs the rest.
-   */
   useEffect(
     () =>
       onSignedOut(() => {
@@ -397,8 +382,6 @@ export function WorkspaceApp() {
           (cause) => {
             done();
 
-            // `/api/auth` refusing with a revoked 401 is the same answer as an empty user; an
-            // outage or an older server says nothing about the sign-in, so the page stays as it was.
             if (cause instanceof Error && sessionRevoked(cause)) {
               setAuth((held) => held && { ...held, user: null });
               setSignedOut(true);
@@ -1794,7 +1777,6 @@ export function WorkspaceApp() {
   // above it works — so the owner is not told to retry something that cannot succeed.
   const unavailableFeedback = error === SESSION_UNAVAILABLE && !streamError && !sessionError;
   const alertFeedback = Boolean((error || streamError || sessionError) && !unavailableFeedback);
-  // One banner at most: the signed-out notice explains the gate, so it comes before a reload prompt.
   const banner = authNotice({ buildChanged, signedOut });
 
   if (!auth?.user)
@@ -1809,7 +1791,6 @@ export function WorkspaceApp() {
               <>
                 <h1>{signedOut ? "Sign in to dolly" : "Can't reach dolly"}</h1>
                 {signedOut ? (
-                  // The sign-in this page loaded with is gone, so signing in again is the answer.
                   <AuthBanner notice={banner} />
                 ) : (
                   <p role="alert" className="error-text">
@@ -1833,14 +1814,11 @@ export function WorkspaceApp() {
           ) : (
             <>
               <h1>Sign in to dolly</h1>
-              {/* Under the heading it belongs to: why this page is asking again. */}
               <AuthBanner notice={banner} />
               <GitHubSignIn
                 settingsUrl={auth.github.settingsUrl}
                 firstRun={!auth.ownerClaimed}
                 onSignedIn={(login) => {
-                  // Straight in, then read `/api/auth` again for the sid and build the answer now
-                  // has; a failed read leaves the page signed in on what it was told.
                   setAuth({ ...auth, ownerClaimed: true, user: { login } });
                   void loadAuth();
                 }}
@@ -1854,7 +1832,6 @@ export function WorkspaceApp() {
   return (
     <>
       <div className="app-frame">
-        {/* Above everything the shell shows, the mobile header included: one banner, at most. */}
         <AuthBanner notice={banner} />
         <div className="app-shell">
           <a href="#main-content" className="skip-link">

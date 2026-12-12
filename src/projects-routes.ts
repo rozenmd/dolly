@@ -1051,9 +1051,6 @@ projectsRoutes.get("/api/projects/events", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
-  // The feed's own sign-in check: the request's resolved identity (already paid by the `/api/*`
-  // middleware, so this reads that answer), never a header from the browser. A sign-in the `auth`
-  // object refuses never opens a socket; one it cannot answer is a 503 the client retries.
   const resolved = await resolveSignIn(c.req.raw, c.env);
   const signedIn = resolved.state === "signed-in" || resolved.state === "renewed";
   const sid = signedIn && SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;

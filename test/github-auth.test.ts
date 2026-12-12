@@ -65,7 +65,6 @@ async function connectApp() {
   });
 }
 
-/** Everything the owner object holds, so a replay that changes nothing can be proven to. */
 async function ownerSnapshot() {
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const entries: [string, unknown][] = [];
@@ -186,7 +185,6 @@ describe("GitHub sign-in", () => {
       headers: { Cookie: device ?? "" },
     });
 
-    // The flow was consumed by the sign-in: the replay is a dead cookie, and nothing was written.
     expect(await replay.clone().json()).toEqual({ state: "expired" });
     expect(
       replay.headers.getSetCookie().filter((value) => value.startsWith(`${RENEWAL_COOKIE}=`)),
@@ -360,9 +358,6 @@ describe("GitHub sign-in", () => {
     expect(signedOut.status).toBe(200);
     expect((await SELF.fetch("https://worker/api/sessions/missing", { headers })).status).toBe(401);
 
-    // The stated limit is one key-list window: signing out marks this browser's sid revoked, so a
-    // copied access cookie is refused as soon as an isolate re-reads the list — well before the
-    // access cookie's own ten minutes.
     const access = cookie(result, ACCESS_COOKIE) ?? "";
 
     const copied = () =>
@@ -704,7 +699,6 @@ it("lets a fresh GitHub sign-in through after signing out everywhere", async () 
 
   const first = await signInAs({ id: 7, login: "octocat" });
 
-  // A browser that has not visited since the migration: its only credential is `owner`'s record.
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     await state.storage.put(`auth:session:${"l".repeat(43)}`, {
       ownerId: 7,
@@ -719,7 +713,6 @@ it("lets a fresh GitHub sign-in through after signing out everywhere", async () 
 
   expect(signedOut.status).toBe(200);
 
-  // GitHub hands a new exchange a new token: it is neither a legacy record nor a tombstoned one.
   const again = await signInAs({ id: 7, login: "octocat" }, undefined, {}, "fresh-user-token");
 
   expect(await again.clone().json()).toEqual({ state: "signed_in", login: "octocat" });

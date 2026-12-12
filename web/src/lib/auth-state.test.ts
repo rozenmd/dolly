@@ -21,7 +21,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-/** One row of `GET /api/auth/devices`, as src/auth-contract.ts names it. */
 function device(change: Partial<AuthDevice> = {}): AuthDevice {
   return {
     id: "abcdefghijklmnopqrstuv",
@@ -37,7 +36,6 @@ function device(change: Partial<AuthDevice> = {}): AuthDevice {
 
 const noon = Date.parse("2026-03-12T11:00:00Z");
 
-/** In-memory {@link BuildStore}: what one tab has seen, kept across a simulated reload. */
 function store(ids: readonly string[] = []) {
   let held = ids;
 
@@ -65,7 +63,6 @@ describe("build stamps", () => {
 
     expect(watch.see("aaaaaaa")).toBe(false);
     expect(watch.running()).toBe("aaaaaaa");
-    // The page never prompts for the build it loaded from.
     expect(watch.see("aaaaaaa")).toBe(false);
   });
 
@@ -74,12 +71,10 @@ describe("build stamps", () => {
 
     watch.see("aaaaaaa");
     expect(watch.see("bbbbbbb")).toBe(true);
-    // The deploy's mixed answers alternate: the flip back is known, and so is the new id.
     expect(watch.see("aaaaaaa")).toBe(false);
     expect(watch.see("bbbbbbb")).toBe(false);
     expect(watch.see("aaaaaaa")).toBe(false);
     expect(watch.see("bbbbbbb")).toBe(false);
-    // A third build is news once.
     expect(watch.see("ccccccc")).toBe(true);
     expect(watch.see("ccccccc")).toBe(false);
   });
@@ -87,14 +82,12 @@ describe("build stamps", () => {
   it("never prompts across unknown, blank or absent stamps", () => {
     const watch = buildWatch(store());
 
-    // Unknown before any build: still no baseline, and nothing to compare.
     expect(watch.see("unknown")).toBe(false);
     expect(watch.see("")).toBe(false);
     expect(watch.see(null)).toBe(false);
     expect(watch.running()).toBeUndefined();
 
     expect(watch.see("aaaaaaa")).toBe(false);
-    // Known to unknown, and back: the server not naming a build is not a deploy.
     expect(watch.see("unknown")).toBe(false);
     expect(watch.see("bbbbbbb")).toBe(true);
     expect(watch.see("unknown")).toBe(false);
@@ -108,7 +101,6 @@ describe("build stamps", () => {
     first.see("aaaaaaa");
     expect(first.see("bbbbbbb")).toBe(true);
 
-    // The reload: a new page in the same tab, answering from either build of the mix.
     const reloaded = buildWatch(tab);
 
     expect(reloaded.see("bbbbbbb")).toBe(false);
@@ -116,7 +108,6 @@ describe("build stamps", () => {
     expect(reloaded.see("bbbbbbb")).toBe(false);
     expect(reloaded.running()).toBe("aaaaaaa");
 
-    // A deploy after the reload is still news, once.
     expect(reloaded.see("ccccccc")).toBe(true);
     expect(reloaded.see("ccccccc")).toBe(false);
   });
@@ -125,7 +116,6 @@ describe("build stamps", () => {
     const seen: string[] = [];
     const stop = onBuildChanged((build) => seen.push(build));
 
-    // Whichever answer another test left behind, this value is the one answering from here.
     reportBuild("test-baseline");
     const settled = seen.length;
 
@@ -236,7 +226,6 @@ describe("the signed-in browsers block", () => {
       now: noon,
     };
 
-    // A 502 is the server failing to answer, not a browser list that came back empty.
     expect(devicesView({ ...base, failure: 502 }).kind).toBe("error");
     expect(devicesView({ ...base, failure: 0 }).kind).toBe("error");
   });
@@ -279,7 +268,6 @@ describe("the signed-in browsers block", () => {
     expect(idle.kind === "ready" && idle.confirming).toBe(false);
     expect(idle.kind === "ready" && idle.everywhereFailed).toBe(false);
 
-    // The click opens the confirmation; a refusal must not close the row its message lives in.
     const opened = devicesView({ ...base, failed: null, confirming: true });
 
     expect(opened.kind === "ready" && opened.confirming).toBe(true);
@@ -289,7 +277,6 @@ describe("the signed-in browsers block", () => {
     expect(refused.kind === "ready" && refused.confirming).toBe(true);
     expect(refused.kind === "ready" && refused.everywhereFailed).toBe(true);
 
-    // A row's own failure is a row message, not the confirmation's.
     const row = devicesView({ ...base, failed: "one", confirming: false });
 
     expect(row.kind === "ready" && row.everywhereFailed).toBe(false);
@@ -311,7 +298,6 @@ describe("device texts", () => {
     expect(countryName("IE")).toBe("Ireland");
     expect(countryName("ie")).toBe("Ireland");
     expect(countryName(null)).toBe("");
-    // Not a region: the code is still what the server said.
     expect(countryName("ZZ")).toBe("ZZ");
   });
 
@@ -331,7 +317,6 @@ describe("device texts", () => {
   });
 });
 
-/** A check that failed with an HTTP status, as `RequestError` reports one. */
 class FailedCheck extends Error {
   constructor(
     message: string,
@@ -341,10 +326,8 @@ class FailedCheck extends Error {
   }
 }
 
-/** The HTTP status of a failed check, read the way github.tsx reads a `RequestError`. */
 const status = (cause: Error) => (cause instanceof FailedCheck ? cause.status : undefined);
 
-/** The answer one `GET /auth/github` check gives, or the failure it threw. */
 type Answer = SignInAnswer | Error;
 
 function codes(answers: Answer[]) {
@@ -370,7 +353,6 @@ describe("the GitHub sign-in poll loop", () => {
 
     const loop = pollSignIn({ pollAfterSeconds: 1, check, signedIn, status, emit });
 
-    // Started, not asked yet: the first check waits out the code's poll interval.
     expect(check).toHaveBeenCalledTimes(0);
 
     await vi.advanceTimersByTimeAsync(1000);
@@ -380,7 +362,6 @@ describe("the GitHub sign-in poll loop", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(emit).toHaveBeenCalledWith({ type: "signed-in", login: "octocat" });
 
-    // Approved is the end of the attempt: no further checks.
     await vi.advanceTimersByTimeAsync(60_000);
     expect(check).toHaveBeenCalledTimes(2);
     loop.stop();
@@ -397,7 +378,6 @@ describe("the GitHub sign-in poll loop", () => {
 
     await vi.advanceTimersByTimeAsync(1000);
 
-    // One check of /api/auth, not a second poll of the status route.
     expect(signedIn).toHaveBeenCalledTimes(1);
     expect(check).toHaveBeenCalledTimes(1);
     expect(emit).toHaveBeenCalledWith({ type: "signed-in", login: "octocat" });
@@ -444,7 +424,6 @@ describe("the GitHub sign-in poll loop", () => {
       message: "This account cannot sign in.",
     });
 
-    // A refusal is final: neither /api/auth nor another poll follows it.
     await vi.advanceTimersByTimeAsync(60_000);
     expect(signedIn).not.toHaveBeenCalled();
     expect(check).toHaveBeenCalledTimes(1);
@@ -497,7 +476,6 @@ describe("the GitHub sign-in poll loop", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(check).toHaveBeenCalledTimes(1);
 
-    // Cancel: the answer that arrives afterwards belongs to an abandoned attempt.
     loop.stop();
     settle({ state: "signed_in", login: "octocat" });
     await vi.advanceTimersByTimeAsync(60_000);

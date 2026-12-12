@@ -664,13 +664,8 @@ import {
  * How many resolved worker scopes `owner` keeps at once: a bound on memory, not on correctness — an
  * evicted entry is resolved again on its next borrow.
  */
-/** How many legacy sign-in records one prune call examines per prefix: a backlog catches up hourly. */
 const LEGACY_PRUNE_PAGE = 16;
 
-/**
- * The own expiry of a legacy sign-in record: `expires` on `auth:session:*`, `expiresAt` on
- * `auth:device:*`. Either may be absent; a record with neither is left alone.
- */
 const LegacyRecordExpiry = Schema.Struct({
   expires: Schema.optional(Schema.Finite),
   expiresAt: Schema.optional(Schema.Finite),
@@ -2940,11 +2935,6 @@ const EVIDENCE_SCAN_ENTRIES = 2_000;
 const SHELL_STEER_NOTE =
   "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
 
-/**
- * Stored on each session stream socket so a woken instance can resume its watch. The sign-in
- * fields (socket-sign-in.ts) came later, so they are optional: a socket accepted by an older build
- * decodes without them and is served exactly as before.
- */
 const StreamAttachment = Schema.Struct({
   session: Schema.String,
   sid: Schema.optional(Schema.String),
@@ -3155,7 +3145,6 @@ export class Agent extends DurableObject<Env> {
     | undefined;
 
   private readonly sessionsFeed: SessionsFeed;
-  /** The sign-in guard every frame this object sends goes through (socket-sign-in.ts). */
   private readonly signIns: SignInGuard;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
@@ -14910,20 +14899,6 @@ export class Agent extends DurableObject<Env> {
     return this.githubRun(Effect.flatMap(GitHubAuth, (auth) => auth.signOut(token)));
   }
 
-  /**
-   * Delete the legacy sign-in records whose own stored expiry has passed: `auth:session:*` (a
-   * browser that signed in before the `auth` object existed) and `auth:device:*` (a device flow
-   * nobody finished). The `auth` object calls this from its hourly prune; nothing else does.
-   *
-   * There is no time argument: this object's own clock decides what is expired, so a caller cannot
-   * delete a live record by claiming a later moment. `cursor` says where the previous call stopped
-   * and nothing else: an unknown or impossible cursor is ignored, never a filter. A record this
-   * cannot read, or one that carries no expiry, is left where it is and logged once per call, and
-   * no key is written here — the cursor is the caller's.
-   *
-   * Bounded: at most 16 records of each prefix are examined per call, so a backlog is caught up
-   * over the following hourly passes.
-   */
   async authPruneLegacy(cursor?: AuthLegacyCursor): Promise<AuthLegacyPrune> {
     const now = Date.now();
     let deleted = 0;
@@ -14933,7 +14908,6 @@ export class Agent extends DurableObject<Env> {
       let examined = 0;
       let unreadable = 0;
 
-      // One page of one prefix: the cursor is a key to continue after, never a filter.
       const page: DurableObjectListOptions = {
         prefix,
         limit: LEGACY_PRUNE_PAGE,
@@ -14958,7 +14932,6 @@ export class Agent extends DurableObject<Env> {
         }
       }
 
-      // The prefix, never a record: a key here is a hash, and a hash is a credential's fingerprint.
       if (unreadable > 0)
         console.error(
           JSON.stringify({
@@ -24793,8 +24766,6 @@ export class Agent extends DurableObject<Env> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
 
-    // The Worker registered this upgrade for one sign-in and named it here; a request that reached
-    // this object without one came from an older Worker during a deploy and is served as before.
     const sid = signInOfRequest(request);
     const untagged = untaggedRefusal(this.env, sid, seededUpgrade(request));
 
@@ -24859,8 +24830,6 @@ export class Agent extends DurableObject<Env> {
         this.serializeTranscript(await this.withQueueOwners(conversation.id, value)),
       );
 
-      // Never straight to the socket: the guard withholds a frame whose sign-in this object has
-      // not confirmed inside its re-check window (socket-sign-in.ts).
       if (!stopped) this.signIns.send([socket], text);
     };
 
@@ -24938,12 +24907,6 @@ export class Agent extends DurableObject<Env> {
     closeSocket(socket, 1011, "Session stream failed");
   }
 
-  /**
-   * Sign-out's socket half, called by `auth` on this object for each sign-in it holds a socket of:
-   * every socket tagged for that sign-in is closed here, with its feed's last frame where the
-   * protocol has one. Hibernated sockets are found by their tag, so no socket list is kept in
-   * memory, and a sign-in this object never saw closes nothing. The answer is how many it closed.
-   */
   async closeSocketsFor(sid: string): Promise<number> {
     if (!SID.test(sid)) return 0;
 

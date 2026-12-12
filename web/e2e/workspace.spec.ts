@@ -1199,7 +1199,6 @@ test("GitHub device sign-in claims dolly, then continues to ChatGPT", async ({ p
       if (polls === 1)
         return route.fulfill({ status: 502, json: { error: "Request failed; check Worker logs" } });
 
-      // A successful poll signs this browser in; the subsequent /api/auth read must agree.
       approved = true;
 
       return route.fulfill({ json: { state: "signed_in", login: "octocat" } });

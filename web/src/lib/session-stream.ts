@@ -40,8 +40,6 @@ export function watchSession(
     socket.onclose = (event?: { code?: number }) => {
       if (stopped) return;
 
-      // The server closed this socket because the sign-in was revoked (src/auth-contract.ts): the
-      // page is about to show the gate, so reconnecting would only be refused again.
       if (event?.code === SOCKET_SIGNED_OUT) {
         stopped = true;
         reportSignedOut();
@@ -82,10 +80,8 @@ const SessionsMessageSchema = Schema.Struct({
 
 export type SessionsMessage = typeof SessionsMessageSchema.Type;
 
-/** The frame a revoked sessions feed sends before it closes (src/auth-contract.ts's AuthFeedFrame). */
 const AuthFrame = Schema.Struct({ type: Schema.Literal("auth"), state: Schema.Literal("revoked") });
 
-/** Whether one feed frame says this browser's sign-in was revoked. */
 export function revokedFrame(text: string) {
   return Option.isSome(Schema.decodeUnknownOption(Schema.fromJsonString(AuthFrame))(text));
 }
@@ -137,8 +133,6 @@ export function watchSessions(onChange: (message?: SessionsMessage) => void) {
     socket.onmessage = (event) => {
       if (stopped) return;
 
-      // A revoked feed says so before it closes (src/auth-contract.ts's AuthFeedFrame), so a page
-      // that misses the close code still learns its sign-in is gone.
       if (revokedFrame(String(event.data))) {
         reportSignedOut();
 

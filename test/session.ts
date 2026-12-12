@@ -20,26 +20,20 @@ function base64url(bytes: Uint8Array) {
     .replace(/=+$/, "");
 }
 
-/** What the `auth` object keys a renewal record by: the hash of the credential, never the value. */
 export async function tokenHash(value: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
 
   return base64url(new Uint8Array(digest));
 }
 
-/** The browser a sign-in left behind: the credentials to send back and the sid it was given. */
 export type Browser = { readonly sid: string; readonly cookie: string };
 
 /**
  * Seed the owner, one legacy session record and the `auth` object a completed GitHub device sign-in
  * would leave behind. `owner`'s legacy record is what a browser signed in before the `auth` object
  * existed still holds; the auth record is what every later request uses.
- *
- * The first call also fills `headers`, so the common "one signed-in browser" test needs no plumbing.
  */
 export async function signIn(value?: string): Promise<Browser> {
-  // `beforeEach(signIn)` hands this the test's own context object, which names no credential: only
-  // a string is a token.
   const browser = await signInBrowser(Predicate.isString(value) ? value : token);
 
   headers.Cookie = browser.cookie;
@@ -47,10 +41,6 @@ export async function signIn(value?: string): Promise<Browser> {
   return browser;
 }
 
-/**
- * One more browser: its own credential, its own sid, and the shared `headers` untouched, so a test
- * can hold two sign-ins at once. `label` and `country` are what the Worker writes from the request.
- */
 export async function signInBrowser(
   value: string,
   device: { readonly label?: string; readonly country?: string } = {},

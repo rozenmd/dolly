@@ -1212,7 +1212,6 @@ describe("browser session index", () => {
   });
 });
 
-/** One API answer, as the Worker sends it: JSON, a status, and whatever headers it carries. */
 function answer<Body>(
   body: Body,
   { status = 200, headers = {} }: { status?: number; headers?: Record<string, string> } = {},
@@ -1243,8 +1242,6 @@ describe("sign-in answers", () => {
       await request("/anything").catch(() => undefined);
     };
 
-    // The first answer's value is the baseline this page runs; two answers later, a different one
-    // is a deploy and an answer with no stamp at all is not.
     await send("wiring-one");
     const baseline = builds.length;
 
@@ -1326,7 +1323,6 @@ describe("sign-in answers", () => {
 
     expect(plain.status).toBe(401);
     expect(plain.code).toBeUndefined();
-    // Today's behaviour: a 401 without the code changes nothing about the sign-in.
     expect(signedOut).toHaveBeenCalledTimes(1);
 
     stop();
@@ -1352,8 +1348,6 @@ describe("sign-in answers", () => {
 
     const state = await authState();
 
-    // The Worker sends `sid: null` when nothing is signed in; the page has to parse that, or the
-    // gate it just reached would read as an unreachable server.
     expect(state.user).toBeNull();
     expect(state.sid).toBeNull();
     expect(state.build).toBe("a1b2c3d");
@@ -1393,7 +1387,6 @@ describe("sign-in answers", () => {
     expect(state.user).toBeNull();
     expect(state.error).toBe("Signed out on another device");
     expect(authRevoked(state)).toBe(true);
-    // A 200 is not a refusal: nothing re-reads `/api/auth` off the back of this answer.
     expect(signedOut).not.toHaveBeenCalled();
 
     stop();
@@ -1411,13 +1404,10 @@ describe("sign-in answers", () => {
       return authState();
     };
 
-    // Signed out, naming the build and a null sid, but no reason: today's plain gate.
     expect(authRevoked(await read({ github, ownerClaimed: true, user: null, sid: null }))).toBe(
       false,
     );
-    // An older server: no build, no sid, and no code either.
     expect(authRevoked(await read({ github, ownerClaimed: false, user: null }))).toBe(false);
-    // A signed-in answer is never a revocation.
     expect(
       authRevoked(
         await read({
@@ -1459,7 +1449,6 @@ describe("sign-in answers", () => {
     expect(state.user).toEqual({ login: "octocat" });
     expect(state.build).toBeUndefined();
     expect(state.sid).toBeUndefined();
-    // No build anywhere in the answer, so no reload prompt: a new page on an older server is quiet.
     expect(builds).not.toHaveBeenCalled();
 
     stop();
@@ -1500,7 +1489,6 @@ describe("sign-in answers", () => {
 
     const list = await authDevices();
 
-    // The contract names the route with its `/api` prefix once: `request` adds the one on the wire.
     expect(calls).toEqual(["/api/auth/devices"]);
     expect(list.devices.map((device) => [device.id, device.current, device.country])).toEqual([
       ["currentbrowserid000022", true, "IE"],

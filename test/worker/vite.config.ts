@@ -10,7 +10,6 @@ const state = process.env.DOLLY_E2E_STATE;
 
 // HTTP/SSR tests and `pnpm dev:sandbox` do not launch containers. The production build and sandbox suite retain them.
 export default defineConfig({
-  // The commit this build came from, for `X-Dolly-Build` and `/api/auth`'s `build` (src/build.ts).
   define: { __DOLLY_BUILD__: JSON.stringify(buildId()) },
   plugins: [
     cloudflare({

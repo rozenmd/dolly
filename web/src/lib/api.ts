@@ -991,20 +991,8 @@ export const AuthState = Schema.Struct({
   github: GitHubApp,
   ownerClaimed: Schema.Boolean,
   user: Schema.NullOr(Schema.Struct({ login: Schema.String })),
-  /**
-   * The build answering (src/build.ts): `null` or absent when the build cannot name itself, and
-   * absent on a server older than the build stamp.
-   */
   build: Schema.optional(Schema.NullOr(Schema.String)),
-  /**
-   * This sign-in's sid: the string for the browser asking, `null` when it is signed out, and absent
-   * on a server older than the devices list.
-   */
   sid: Schema.optional(Schema.NullOr(Schema.String)),
-  /**
-   * The 200 a revoked sign-in gets (src/index.ts): the same `error` and `code` as the API's 401
-   * (src/auth-contract.ts). A plain signed-out answer carries neither.
-   */
   error: Schema.optional(Schema.String),
   code: Schema.optional(Schema.String),
 });
@@ -1033,24 +1021,13 @@ export async function promptIndex(session: string, through: number, signal?: Abo
   ).prompts;
 }
 
-/**
- * Whether a GitHub App exists, whether dolly has an owner, and who this browser is signed in as.
- * The answer also names the build on the server and this sign-in's sid, which an older server
- * leaves out.
- */
 export async function authState() {
   const state = Schema.decodeUnknownSync(Schema.fromJsonString(AuthState))(await request("/auth"));
-  // The header says the same thing; an answer is read as a whole so a proxy that drops the header
-  // still reports the deploy.
   reportBuild(state.build);
 
   return state;
 }
 
-/**
- * The browsers signed in to dolly, this one included. A server older than the list answers 404, and
- * one that cannot reach its records answers 502 (src/auth-contract.ts's route).
- */
 const AuthDeviceBody = Schema.Struct({
   id: Schema.String,
   label: Schema.String,
@@ -1063,22 +1040,18 @@ const AuthDeviceBody = Schema.Struct({
 
 const AuthDeviceListBody = Schema.Struct({ devices: Schema.Array(AuthDeviceBody) });
 
-/** The contract's device route without the `/api` prefix `request` adds to every path. */
 const DEVICES = AUTH_DEVICES_PATH.replace(/^\/api/, "");
 
-/** Every browser signed in to dolly; the shape `src/auth-contract.ts` names as AuthDeviceList. */
 export async function authDevices(signal?: AbortSignal): Promise<AuthDeviceList> {
   return Schema.decodeUnknownSync(Schema.fromJsonString(AuthDeviceListBody))(
     await request(DEVICES, undefined, signal),
   );
 }
 
-/** Signs one browser out by its sid: an unknown id answers 404, an unreachable server 502. */
 export async function signOutDevice(id: string) {
   await request(`${DEVICES}/${encodeURIComponent(id)}`, undefined, undefined, "DELETE");
 }
 
-/** Signs every browser out, this one included. */
 export async function signOutEverywhere() {
   await request(DEVICES, undefined, undefined, "DELETE");
 }
@@ -1104,11 +1077,6 @@ export async function githubSignIn(method: "GET" | "POST" = "GET") {
   return Schema.decodeUnknownSync(Schema.fromJsonString(GitHubSignIn))(text);
 }
 
-/**
- * Whether a failure is the one a revoked sign-in gets: a 401 carrying `code: "session_revoked"`
- * (src/auth-contract.ts). Every other 401 — an older server's, a request with no sign-in — is a
- * refusal the page already handles, so this is the only one that changes what the page shows.
- */
 export function sessionRevoked(cause: Error) {
   return (
     cause instanceof RequestError &&
@@ -1117,11 +1085,6 @@ export function sessionRevoked(cause: Error) {
   );
 }
 
-/**
- * Whether a `/api/auth` answer is the one a sign-in revoked somewhere else gets: the contract's
- * code on an answer with no user. A plain signed-out answer — an older server's, or one with no
- * sign-in at all — carries no code, and must stay a plain gate.
- */
 export function authRevoked(state: AuthState) {
   return state.user === null && state.code === SIGNED_OUT_ELSEWHERE.code;
 }
@@ -1131,7 +1094,6 @@ export class RequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    /** The refusal's machine-readable reason, when the answer carries one (`session_revoked`). */
     readonly code?: string,
   ) {
     super(message);
@@ -1160,8 +1122,6 @@ export async function request(
 
   const response = await fetch(`/api${path}`, init);
 
-  // Every answer carries the build that served it (src/auth-contract.ts): a value that differs
-  // from the one this page loaded is a deploy, and the page offers a reload.
   reportBuild(response.headers.get(BUILD_HEADER));
 
   const text = await response.text();
@@ -1191,7 +1151,6 @@ export async function request(
       code,
     );
 
-    // Noted here because every request can be the one that finds this browser's sign-in revoked.
     if (sessionRevoked(error)) reportSignedOut();
 
     throw error;

@@ -5314,7 +5314,6 @@ label.connection-row {
   }
 }
 
-/* Sign-in: the banner above the shell, and Account's "Browsers signed in" block. */
 .auth-banner {
   display: flex;
   flex: none;
@@ -5334,7 +5333,6 @@ label.connection-row {
   flex: 1;
   min-width: 0;
 }
-/* Inside the sign-in card the notice is a block of its own, not a band across the window. */
 .gate-card .auth-banner {
   border: 1px solid rgb(255 120 120 / 45%);
   border-radius: 8px;
@@ -5362,13 +5360,10 @@ label.connection-row {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  /* The label is the server's reading of a User-Agent: long and unbroken is still text. */
   overflow-wrap: anywhere;
 }
 .device-current {
   padding: 1px 8px;
-  /* `--line` is 1.2:1 against the row, which reads as no edge at all; `--faint` is an existing
-     token and gives the pill an outline a reader can see. */
   border: 1px solid var(--faint);
   border-radius: 999px;
   background: #232323;
@@ -5415,8 +5410,6 @@ label.connection-row {
   justify-self: start;
 }
 @media (max-width: 760px) {
-  /* Rows stack and every control in this block is a full-width, 44-tall target: the row's text on
-     top, its button under it — the error row's message was squeezed beside Retry without this. */
   .device-row,
   .device-confirm,
   .device-error {
@@ -5431,7 +5424,6 @@ label.connection-row {
     width: 100%;
     min-height: 44px;
   }
-  /* The GitHub row's Sign out is the same action as a browser row's: the same target size. */
   .account-row {
     flex-direction: column;
     align-items: stretch;
@@ -5440,7 +5432,6 @@ label.connection-row {
     width: 100%;
     min-height: 44px;
   }
-  /* The gate's own buttons are the one thing a signed-out phone can press. */
   .gate-card button,
   .gate-card a.primary-button {
     min-height: 44px;
@@ -5448,8 +5439,6 @@ label.connection-row {
   .device-everywhere {
     justify-self: stretch;
   }
-  /* The text over a full-width control, two lines at most: the banner never pushes the header off
-     a phone screen, and the control never takes the room the sentence needs. */
   .auth-banner {
     flex-direction: column;
     align-items: stretch;

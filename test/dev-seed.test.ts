@@ -50,7 +50,6 @@ it("signs in without a cookie and serves a seeded transcript only with both dev 
 
   expect(upgrade.status).toBe(101);
 
-  // Both feeds also accept the seeded upgrade, which carries the marker but has no sid.
   await env.PROJECTS.getByName(DIRECTORY).setSettings({ enabled: true });
 
   for (const path of ["/api/events", "/api/projects/events"]) {

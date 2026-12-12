@@ -172,9 +172,6 @@ const app = new Hono<{ Bindings: Env }>();
 app.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
 
-  // The build that answered, on every answer a page can read it from: a loaded tab compares it with
-  // the one it started on and reloads when a deploy replaced the Worker under it. A build that
-  // cannot name itself sends nothing, so a client never compares a stamp that identifies no build.
   if (BUILD !== undefined) c.header(BUILD_HEADER, BUILD);
   await next();
 });
@@ -260,8 +257,6 @@ app.use("/api/*", async (c, next) => {
   if (signedIn.state === "failed")
     return c.json({ error: "Request failed; check Worker logs" }, 502);
 
-  // A sign-out recorded on another device: the cookies this browser holds are dead, so the answer
-  // says why and clears them rather than looking like every other 401.
   if (signedIn.state === "revoked") {
     for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
 
@@ -331,9 +326,6 @@ app.get("/api/auth", async (c) => {
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
 
-  // A sign-in revoked somewhere else: this is often a page's first call, so it carries the same
-  // signal as the 401 (auth-contract.ts) and clears the dead cookies, instead of answering "signed
-  // out" with nothing for the client to show.
   if (signedIn.state === "revoked") {
     for (const header of clearedCookieHeaders()) c.header("Set-Cookie", header, { append: true });
 
@@ -351,8 +343,6 @@ app.get("/api/auth", async (c) => {
 
   const user = identity ? { login: identity.login } : null;
 
-  // Additive, for a loaded page: the build that answered, and which of its sign-ins is asking. A
-  // build with no id reports none, rather than a value a client could mistake for one.
   const page = { build: BUILD ?? null, sid: identity?.sid ?? null };
 
   // Settings requires a connected App. Supply its display state only for the local fixture;
@@ -416,7 +406,6 @@ app.get("/api/auth/github", async (c) => {
       token: result.session,
       ownerId: result.ownerId,
       login: result.login,
-      // The device list's own two columns, from this request: display text, nothing reads it.
       label: deviceLabel(c.req.header("User-Agent")),
       country: requestCountry(c.req.raw),
     });
@@ -442,8 +431,6 @@ app.get("/api/auth/github", async (c) => {
 
   if (registered.state === "owner-mismatch") return c.json({ error: "Sign-in refused" }, 403);
 
-  // The token was signed out before this exchange finished: nothing was recorded and no cookie is
-  // set, so the browser lands signed out rather than half signed in with a dead credential.
   if (registered.state === "refused") return c.json({ error: "Sign-in refused" }, 403);
 
   c.header("Set-Cookie", renewalCookieHeader(result.session), { append: true });
@@ -477,8 +464,6 @@ app.delete("/api/auth/session", async (c) => {
   return c.json({ signedIn: false });
 });
 
-// The signed-in browsers, and signing one or all of them out (auth-routes.ts). Behind the sign-in
-// gate and the cross-origin check above, like every other /api route.
 app.route("/", authRoutes);
 
 app.post("/api/auth/chatgpt", (c) =>
@@ -1240,11 +1225,6 @@ app.get("/api/sessions/:id/children/:childId", (c) =>
   ),
 );
 
-/**
- * The sign-in a socket upgrade is registered for: this request's own resolved sign-in, never a
- * header the browser sent. `undefined` means the socket is accepted untagged, as an upgrade from an
- * older Worker is: a dev-seed identity has no `auth` record to register, and dev keeps working.
- */
 async function upgradeSid(c: Context<{ Bindings: Env }>) {
   const resolved = await session(c);
 
@@ -1253,12 +1233,6 @@ async function upgradeSid(c: Context<{ Bindings: Env }>) {
   return SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;
 }
 
-/**
- * The one `auth` call an upgrade makes, before anything is forwarded: whether this sign-in may hold
- * a socket on the object that is about to accept it. A revoked sign-in gets the sign-out 401 the app
- * shows instead of its sign-in screen; an `auth` object that cannot answer (or answers a shape this
- * build does not know) gets a 503 and no socket, because a socket nobody can close must not exist.
- */
 async function socketRefusal(
   c: Context<{ Bindings: Env }>,
   sid: string,
@@ -1317,8 +1291,6 @@ app.get("/api/sessions/:id/events", async (c) => {
 
   const sid = await upgradeSid(c);
 
-  // One `auth` call per object this upgrade could land on: the stale-"no homes" re-ask below is the
-  // only case that asks twice, and then the socket really could have gone to either object.
   const checks = new Map<string, Promise<UpgradeAnswer>>();
 
   const check = (host: string) => {
@@ -1340,7 +1312,6 @@ app.get("/api/sessions/:id/events", async (c) => {
     if (sid !== undefined) {
       const host = socketHostName("agent", agent.id.name);
 
-      // An object this build cannot name cannot be closed later, so it is not given the socket.
       if (host === undefined) return c.json({ error: "Sign-in check failed; retry" }, 503);
 
       const answer = await check(host);

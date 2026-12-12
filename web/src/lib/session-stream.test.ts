@@ -135,7 +135,6 @@ it("stops a revoked session socket: reported as a sign-out, with no retry", () =
   Socket.instances[0].onclose!({ code: 4001 });
 
   expect(signedOut).toHaveBeenCalledTimes(1);
-  // The page is about to show the gate, so it is not told the connection was merely lost.
   expect(error).not.toHaveBeenCalled();
 
   vi.advanceTimersByTime(60_000);
@@ -155,12 +154,10 @@ it("reads a revoked feed frame, and a 4001 close, as the same sign-out", () => {
   const change = vi.fn();
   const stop = watchSessions(change);
 
-  // The feed says so first (src/auth-contract.ts's AuthFeedFrame); it is not a list change.
   Socket.instances[0].onmessage!({ data: JSON.stringify({ type: "auth", state: "revoked" }) });
   expect(signedOut).toHaveBeenCalledTimes(1);
   expect(change).not.toHaveBeenCalled();
 
-  // Then it closes, which is the same news once more and the end of this socket.
   Socket.instances[0].onclose!({ code: 4001 });
   expect(signedOut).toHaveBeenCalledTimes(2);
   vi.advanceTimersByTime(60_000);

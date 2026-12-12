@@ -189,7 +189,6 @@ it("treats a 4001 close as a revoked sign-in: reported once, never retried", () 
   Socket.instances[0].onclose!({ code: 4001 });
 
   expect(signedOut).toHaveBeenCalledTimes(1);
-  // The caller still sees the close, so it can hide the feed it was reading.
   expect(close).toHaveBeenCalledWith(4001);
   vi.advanceTimersByTime(60_000);
   expect(Socket.instances).toHaveLength(1);

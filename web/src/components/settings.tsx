@@ -56,7 +56,6 @@ type Settings = {
   github: Connected;
   update: (github: Connected) => void;
   signOut: () => void;
-  /** This sign-in's sid, from the answer the page loaded with; null or absent when it has none. */
   sid: string | null | undefined;
 };
 
@@ -220,13 +219,6 @@ export function AccountSettings() {
   );
 }
 
-/**
- * The browsers signed in to dolly, under the GitHub row. Any one of them can be signed out from
- * here, and one action signs them all out, this browser included.
- *
- * A server older than the device list answers 404 (or names no sid) and says so as a version gap;
- * a server that cannot answer is an outage the owner can retry, never an empty list.
- */
 function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOut: () => void }) {
   const [devices, setDevices] = useState<readonly AuthDevice[] | null>(null);
   const [failure, setFailure] = useState<number | null>(null);
@@ -235,7 +227,6 @@ function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOu
   const [pending, setPending] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
-  // The row's "10 minutes ago" is read once when the page opens; the list is not a live clock.
   const [now] = useState(() => Date.now());
 
   useEffect(() => {
@@ -284,10 +275,8 @@ function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOu
 
     try {
       await signOutEverywhere();
-      // This browser's sign-in went with the others, so the app's next screen is the gate.
       onSignedOut();
     } catch {
-      // The confirmation stays open: its message is there, and so is the action to retry.
       setFailed("everywhere");
     } finally {
       setPending(null);
@@ -354,7 +343,6 @@ function SignedInBrowsers({ hasSid, onSignedOut }: { hasSid: boolean; onSignedOu
                       </span>
                     )}
                   </span>
-                  {/* The row for this browser has no button: the GitHub row's Sign out does that. */}
                   {!row.current && (
                     <button
                       type="button"

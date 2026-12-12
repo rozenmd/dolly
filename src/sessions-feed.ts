@@ -95,7 +95,6 @@ export class SessionsFeed {
 
   constructor(
     private readonly ctx: DurableObjectState,
-    /** The send-side sign-in guard of the object hosting this feed (socket-sign-in.ts). */
     private readonly signIns: SignInGuard,
     private readonly harness: () => Harness,
     /** Agent.sessionsChanged: the one place that increments the version. */
@@ -111,12 +110,6 @@ export class SessionsFeed {
     private readonly runningChanged: (ids: readonly string[]) => void,
   ) {}
 
-  /**
-   * Take one sidebar socket. `sid` is the sign-in the Worker registered it for: it is a
-   * hibernation tag, so a sign-out finds this socket with a tag lookup, and an attachment field, so
-   * the send-side guard knows when this sign-in was last confirmed. A request that reached this
-   * object without one (an older Worker during a deploy) is accepted as before, untagged.
-   */
   accept(sid?: string, devSeed = false) {
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, socketTags(TAG, sid));
@@ -251,8 +244,6 @@ export class SessionsFeed {
         (batch.rows.size ? { activities: activity } : { sessions: activity })),
     });
 
-    // Through the guard: a frame only reaches a socket whose sign-in this object confirmed inside
-    // the re-check window (a revoked one is closed here instead, with the feed's last frame).
     this.signIns.send(this.ctx.getWebSockets(TAG), body, { frame: true });
   }
 

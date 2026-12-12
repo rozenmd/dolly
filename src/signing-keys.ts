@@ -98,23 +98,18 @@ async function verifyingKeys(storage: DurableObjectStorage, policy: SigningKeyPo
 type CachedList<T> = { readonly value: T; readonly loadedAt: number };
 
 export type KeyListCache<T, C> = {
-  /** The cached list, read once when cold and again only when it is older than the window. */
   read(context: C, now: number, refresh?: boolean): Promise<CachedList<T> | undefined>;
-  /** Re-check the exact list after asynchronous verification, without I/O. */
   isUsable(list: CachedList<T>, now: number): boolean;
   /** Start cold (tests do this; a Worker isolate's lifetime is the cache's lifetime). */
   reset(): void;
 };
 
 /**
- * One cached list per isolate, read at most once per `maxAgeMs`. That number is both how long a
- * cached list counts as current and how often a refresh may ask again, so whatever a request
- * presents — a forged key id included — an isolate asks the object at most once a window.
- *
- * A list older than the window is re-read before it answers. A failed read still counts as
- * the window's attempt; it may fall back to a previous list only while that list is younger than
- * `maxStaleAgeMs`, measured from the start of its successful read. Concurrent readers share the
- * one in-flight read. `undefined` means there is no list fresh enough to trust.
+ * One cached list per isolate, read at most once per floor window whatever the last attempt did.
+ * A loader failure is not cached as an answer — the caller stays unauthenticated — but it still
+ * counts as the window's attempt, so a failing object is asked once per window rather than once
+ * per request, and a request inside the window is answered from whatever the cache holds.
+ * Concurrent readers share one in-flight read.
  */
 export function keyListCache<T, C>(
   load: (context: C, now: number) => Promise<T | undefined>,
@@ -129,7 +124,6 @@ export function keyListCache<T, C>(
   function usable(now: number) {
     highestAt = Math.max(highestAt, now);
 
-    // Discard, rather than just refusing for one request: a rollback must never revive this list.
     if (cached && (now < cached.loadedAt || highestAt - cached.loadedAt >= maxStaleAgeMs))
       cached = undefined;
 
@@ -143,7 +137,6 @@ export function keyListCache<T, C>(
       if (current && !refresh && highestAt - current.loadedAt < maxAgeMs) return current;
 
       if (loading === undefined) {
-        // Never ask the object twice in one window, even if the last refresh failed.
         if (highestAt - attemptedAt < maxAgeMs) return current;
 
         attemptedAt = highestAt;
@@ -158,7 +151,6 @@ export function keyListCache<T, C>(
 
       await loading;
 
-      // A refresh may have been slow. Never serve an expired fallback after waiting for it.
       return usable(Date.now());
     },
     isUsable(list, now) {

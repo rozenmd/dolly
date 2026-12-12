@@ -27,21 +27,9 @@ import { sessionObjectNameOf } from "./session-id";
 import { headers, signIn, signInBrowser, tokenHash } from "./session";
 import { mockFetch } from "./titles";
 
-/**
- * The socket half of sign-in, on the real objects and the real Worker: which sign-in a socket belongs
- * to, what a sign-out elsewhere does to it, and what happens to frames when `auth` cannot confirm a
- * sign-in any more.
- *
- * The three hosts are the three upgrades: the sidebar feed (`/api/events`), a session's event stream
- * (`/api/sessions/:id/events`, for a session `owner` hosts and for one in an object of its own) and
- * the tracker's feed (`/api/projects/events`). Every check below reads the objects' own hibernation
- * state — tags, attachments and the `auth` object's registrations — rather than a mock's idea of it.
- */
-
 const worker = "https://worker";
 const devices = `${worker}/api/auth/devices`;
 
-/** The attachment every socket accepted for a sign-in carries (socket-sign-in.ts). */
 const Stored = Schema.Struct({
   session: Schema.optional(Schema.String),
   sid: Schema.optional(Schema.String),
@@ -49,7 +37,6 @@ const Stored = Schema.Struct({
   acceptedAt: Schema.optional(Schema.Finite),
 });
 
-/** A JWT-shaped credential, so a session that starts a turn has a provider to call. */
 const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(
   JSON.stringify({
     "https://api.openai.com/auth": { chatgpt_account_id: "test-account" },
@@ -57,10 +44,8 @@ const ACCESS = `eyJhbGciOiJub25lIn0.${btoa(
   }),
 )}.signature`;
 
-/** The catalogue model every session here runs: an OpenAI one, answered by the fake provider. */
 const MODEL = "gpt-6-luna";
 
-/** A Codex Responses SSE stream answering `text`, as the fake provider answers. */
 function answer(text: string) {
   const item = {
     type: "message",
@@ -93,14 +78,12 @@ function answer(text: string) {
   );
 }
 
-/** One client end of an accepted socket: the frames it got and how the server closed it. */
 type Open = {
   readonly socket: WebSocket;
   readonly frames: string[];
   readonly closed: () => { code: number; reason: string } | undefined;
 };
 
-/** Open one WebSocket as a signed-in browser would, through the built Worker. */
 async function open(
   path: string,
   cookie: string,
@@ -128,34 +111,23 @@ async function open(
   return { socket, frames, closed: () => closed };
 }
 
-/** Pretend the re-check window has passed for one socket, so no test waits a minute. */
 function age(socket: WebSocket) {
   const stored = Schema.decodeUnknownSync(Stored)(socket.deserializeAttachment());
 
   socket.serializeAttachment({ ...stored, checkedAt: Date.now() - SID_RECHECK_MS - 1_000 });
 }
 
-/** One object that hosts sockets, as these tests drive it. */
 type Host = {
-  /** What a failure message calls the object. */
   readonly name: string;
-  /** The name `auth` registers and closes it by: `agent:<object>` / `projects:<object>`. */
   readonly hostName: string;
-  /** The feed's own tag, beside the sign-in's. */
   readonly tag: string;
-  /** The path a browser opens this host's socket on. */
   readonly path: string;
-  /** Every socket this object holds for one sign-in, by tag. */
   readonly sockets: (sid: string) => Promise<number>;
-  /** The sign-in tags and attachments of those sockets. */
   readonly tags: (sid: string) => Promise<{ tags: string[]; attachment: SocketAttachment }[]>;
-  /** Pretend the re-check window passed for that sign-in's sockets. */
   readonly expire: (sid: string) => Promise<void>;
-  /** Send one frame through the host's own path (what "still streaming" is measured with). */
   readonly frame: (cookie: string) => Promise<void>;
 };
 
-/** The sidebar feed, hosted by `owner`. */
 function sessionsFeed(): Host {
   const stub = () => env.AGENT.getByName("owner");
 
@@ -170,8 +142,6 @@ function sessionsFeed(): Host {
       runInDurableObject(stub(), (_, state) =>
         state.getWebSockets(`sid:${sid}`).map((socket) => ({
           tags: state.getTags(socket),
-          // SAFETY: every socket this build accepts carries the attachment `Stored` describes
-          // (sessions-feed.ts and agent.ts write it), so the decode reads what was written.
           attachment: Schema.decodeUnknownSync(Stored)(socket.deserializeAttachment()),
         })),
       ),
@@ -186,7 +156,6 @@ function sessionsFeed(): Host {
   };
 }
 
-/** One session's event stream, hosted by `owner` or by the session's own object. */
 function stream(publicId: string, name: string, cookie: string): Host {
   const stub = () => env.AGENT.getByName(name);
 
@@ -201,7 +170,6 @@ function stream(publicId: string, name: string, cookie: string): Host {
       runInDurableObject(stub(), (_, state) =>
         state.getWebSockets(`sid:${sid}`).map((socket) => ({
           tags: state.getTags(socket),
-          // SAFETY: see `sessionsFeed`: agent.ts writes the attachment `Stored` describes.
           attachment: Schema.decodeUnknownSync(Stored)(socket.deserializeAttachment()),
         })),
       ),
@@ -209,7 +177,6 @@ function stream(publicId: string, name: string, cookie: string): Host {
       runInDurableObject(stub(), (_, state) => {
         for (const socket of state.getWebSockets(`sid:${sid}`)) age(socket);
       }),
-    // A transcript frame comes from the session's own write path, as a browser's turn does.
     frame: async () => {
       const sent = await SELF.fetch(`${worker}/api/sessions/${publicId}/messages`, {
         method: "POST",
@@ -222,7 +189,6 @@ function stream(publicId: string, name: string, cookie: string): Host {
   };
 }
 
-/** The tracker's feed, hosted by the directory object. */
 function projectsFeed(): Host {
   const stub = () => env.PROJECTS.getByName(DIRECTORY);
 
@@ -237,7 +203,6 @@ function projectsFeed(): Host {
       runInDurableObject(stub(), (_, state) =>
         state.getWebSockets(`sid:${sid}`).map((socket) => ({
           tags: state.getTags(socket),
-          // SAFETY: see `sessionsFeed`: projects.ts writes the attachment `Stored` describes.
           attachment: Schema.decodeUnknownSync(Stored)(socket.deserializeAttachment()),
         })),
       ),
@@ -251,7 +216,6 @@ function projectsFeed(): Host {
   };
 }
 
-/** The `auth` object's registration for one sign-in: the hosts it believes hold a socket. */
 type Registration = {
   hosts: string[];
   until: number;
@@ -260,19 +224,16 @@ type Registration = {
   nextAt?: number;
 };
 
-/** That registration, or undefined once `auth` has dropped it. */
 function registered(sid: string) {
   return runInDurableObject(env.AUTH.getByName("auth"), (_, state) =>
     state.storage.get<Registration>(`auth:sockets:${sid}`),
   );
 }
 
-/** Make one `auth` alarm pass due now, the way the clock reaching `nextAt` would. */
 function dueNow(nextAt: number | undefined) {
   return new Date(nextAt ?? Date.now());
 }
 
-/** Count the `Auth` calls one test makes, and still ask the real object. */
 function countChecks() {
   const calls: { sid: string; host: string }[] = [];
 
@@ -285,12 +246,10 @@ function countChecks() {
   return calls;
 }
 
-/** The sidebar feed's announcement is coalesced: wait for one frame rather than assert on timing. */
 async function frames(socket: Open, count = 1) {
   await expect.poll(() => socket.frames.length, { timeout: 5_000 }).toBeGreaterThanOrEqual(count);
 }
 
-/** This test's own sign-in, and a second browser's: two sign-ins held at once. */
 let mine: { sid: string; cookie: string };
 let other: { sid: string; cookie: string };
 
@@ -321,7 +280,6 @@ afterEach(async () => {
   await abortAllDurableObjects();
 });
 
-/** A session `owner` hosts, and one it put in an object of its own. */
 async function sessions() {
   const created = await SELF.fetch(`${worker}/api/sessions`, { method: "POST", headers });
   const hosted = await created.json<{ id: string }>();
@@ -355,7 +313,6 @@ it("registers one socket per sign-in per host, and a second socket adds no regis
     const second = await open(host.path, mine.cookie);
 
     try {
-      // Both sockets belong to the one sign-in, tagged with the feed's own tag beside it.
       expect(await host.sockets(mine.sid)).toBe(2);
 
       const stored = await host.tags(mine.sid);
@@ -367,8 +324,6 @@ it("registers one socket per sign-in per host, and a second socket adds no regis
         expect(socket.attachment.checkedAt).toBeGreaterThan(0);
       }
 
-      // The host is registered once for this sign-in, whatever number of its sockets are open, and
-      // the registration names the object the way `auth` closes it (agent:<name> / projects:<name>).
       const registration = await registered(mine.sid);
 
       expect(registration?.hosts.filter((name) => name === host.hostName)).toHaveLength(1);
@@ -392,7 +347,6 @@ it("signs one sign-in's sockets out with 4001 and leaves another sign-in streami
   ];
 
   for (const [index, host] of hosts.entries()) {
-    // One doomed browser per host: a revoked sign-in cannot open the next host's socket to check it.
     const doomedBrowser = await signInBrowser(`doomed-browser-${index}`);
     const doomed = await open(host.path, doomedBrowser.cookie);
     const survives = await open(host.path, other.cookie);
@@ -405,8 +359,6 @@ it("signs one sign-in's sockets out with 4001 and leaves another sign-in streami
 
       expect(revoked.status).toBe(200);
 
-      // The host closes it through `auth`: the feed's last frame where the protocol has one, then
-      // the sign-out code every `SID` socket gets.
       await expect
         .poll(() => doomed.closed(), { timeout: 5_000 })
         .toEqual({
@@ -417,7 +369,6 @@ it("signs one sign-in's sockets out with 4001 and leaves another sign-in streami
       if (host.tag !== "stream")
         expect(doomed.frames.at(-1)).toBe(JSON.stringify({ type: "auth", state: "revoked" }));
 
-      // Nothing of that sign-in's is left in the object, and the other browser is untouched.
       expect(await host.sockets(doomedBrowser.sid)).toBe(0);
       expect(survives.closed()).toBeUndefined();
 
@@ -512,7 +463,6 @@ it("ignores a client X-Dolly-Sid header and registers the request's own sign-in"
 it("refuses the upgrade with 503 when the auth object cannot answer, and opens no socket", async () => {
   const feed = sessionsFeed();
 
-  // An `auth` object from a build before sockets were registered: the call it never had throws.
   socketHostForTests(async () => {
     throw new TypeError("socketHost is not a function");
   });
@@ -536,12 +486,10 @@ it("costs nothing while a socket is idle, and one check per sign-in while frames
   const calls = countChecks();
 
   try {
-    // An idle socket asks nothing: no timer, no poll, no frame.
     await new Promise((resolve) => setTimeout(resolve, 250));
 
     expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(0);
 
-    // A hundred frames across a re-check boundary cost one call, not one per frame.
     await feed.expire(mine.sid);
 
     for (let index = 0; index < 100; index += 1) await feed.frame(mine.cookie);
@@ -551,7 +499,6 @@ it("costs nothing while a socket is idle, and one check per sign-in while frames
     expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(1);
     expect(calls[0]?.host).toBe(`projects:${DIRECTORY}`);
 
-    // Two sends racing on the same sign-in share the one call the second boundary needs.
     await feed.expire(mine.sid);
     await Promise.all([feed.frame(mine.cookie), feed.frame(mine.cookie)]);
 
@@ -562,7 +509,6 @@ it("costs nothing while a socket is idle, and one check per sign-in while frames
   }
 });
 
-/** Every host, with one session `owner` hosts and one in an object of its own. */
 async function allHosts() {
   const { hosted, homed } = await sessions();
 
@@ -576,7 +522,6 @@ async function allHosts() {
   ];
 }
 
-/** The version a feed frame carries, for the feeds whose protocol is a version the client follows. */
 function versionOf(host: Host, frame: string) {
   const decoded = Schema.decodeUnknownSync(Schema.Struct({ version: Schema.Finite }))(
     JSON.parse(frame),
@@ -586,8 +531,6 @@ function versionOf(host: Host, frame: string) {
 }
 
 it("stops a revoked sign-in's streaming when every close is lost, on every host", async () => {
-  // The fast path is gone for every host: the agent objects and the directory are from the build
-  // before `closeSocketsFor`, so each close `auth` makes throws and every retry keeps throwing.
   const closes = [
     Object.getOwnPropertyDescriptor(Agent.prototype, "closeSocketsFor"),
     Object.getOwnPropertyDescriptor(Projects.prototype, "closeSocketsFor"),
@@ -615,10 +558,8 @@ it("stops a revoked sign-in's streaming when every close is lost, on every host"
         });
 
         expect(revoked.status).toBe(200);
-        // Nothing closed it: the host was never reached.
         expect(doomed.closed()).toBeUndefined();
 
-        // A stream's first frame is its snapshot, whatever the sign-in is doing.
         if (host.tag === "stream") await frames(doomed);
 
         const before = doomed.frames.length;
@@ -633,13 +574,10 @@ it("stops a revoked sign-in's streaming when every close is lost, on every host"
             reason: SOCKET_SIGNED_OUT_REASON,
           });
 
-        // A feed's protocol carries the revocation frame; a stream has no frame to carry it, and
-        // neither gets the frame that was due.
         expect(doomed.frames.slice(before)).toEqual(
           host.tag === "stream" ? [] : [JSON.stringify({ type: "auth", state: "revoked" })],
         );
 
-        // The other browser got the frame: one sign-in's check delays nobody else's delivery.
         await frames(survives);
       } finally {
         doomed.socket.close();
@@ -660,8 +598,6 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
     const live = await open(host.path, mine.cookie);
 
     try {
-      // A stream sends its snapshot on connect; a feed sends nothing until something changes, so one
-      // frame establishes the version this socket has applied.
       if (host.tag !== "stream") await host.frame(mine.cookie);
 
       await frames(live);
@@ -669,7 +605,6 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
       const before = live.frames.length;
       const lastVersion = host.tag === "stream" ? 0 : versionOf(host, live.frames.at(-1) ?? "{}");
 
-      // `auth` refuses to answer at all: no frame may be delivered on an unverified sign-in.
       socketHostForTests(async () => {
         throw new Error("auth is unreachable");
       });
@@ -683,11 +618,8 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
           code: 1001,
           reason: "Sign-in check failed",
         });
-      // The frame that was due never arrived.
       expect(live.frames).toHaveLength(before);
 
-      // The browser reconnects: its upgrade is checked again, and what it gets is the whole state —
-      // the stream's snapshot, or a feed version newer than anything it already applied.
       socketHostForTests();
 
       const again = await open(host.path, mine.cookie);
@@ -699,14 +631,11 @@ it("withholds frames and closes 1001 while auth is down, on every host, and the 
           const snapshot = again.frames[0] ?? "";
 
           expect(snapshot).toContain("another step");
-          // One complete snapshot: the step appears once, so nothing is duplicated.
           expect(snapshot.split("another step")).toHaveLength(2);
 
           continue;
         }
 
-        // A feed sends nothing on connect: the client refetches, and what it then applies is a
-        // version past everything it had seen, never one it already applied.
         expect(again.frames).toEqual([]);
 
         await host.frame(mine.cookie);
@@ -733,8 +662,6 @@ it("closes an evicted host's still-open socket at its next frame after a revoke"
 
   expect(await feed.sockets(mine.sid)).toBe(1);
 
-  // The registration holds the 64 most recent hosts: `agent:owner` is the oldest here, so the
-  // flood evicts it. A revoke can no longer ask it to close.
   for (let index = 0; index < 64; index += 1)
     await env.AUTH.getByName("auth").socketHost(Date.now(), mine.sid, `agent:session-${index}`);
 
@@ -743,7 +670,6 @@ it("closes an evicted host's still-open socket at its next frame after a revoke"
       .status,
   ).toBe(200);
 
-  // Nothing closed it directly; the frame path is what stops it, once the check is due again.
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(Date.now() + 61_000));
 
@@ -764,8 +690,6 @@ it("refuses an upgrade from an older Worker that carries no sign-in", async () =
     new Request("https://agent/sessions", { headers: { Upgrade: "websocket" } }),
   );
 
-  // Sign-in is in force here: an untagged socket could never be found by a revoke, so the upgrade
-  // is refused instead of being accepted as it was before this change.
   expect(response.status).toBe(503);
 
   const stored = await runInDurableObject(
@@ -779,8 +703,6 @@ it("refuses an upgrade from an older Worker that carries no sign-in", async () =
 it("drops a client's seed marker, so it buys no unguarded socket", async () => {
   const feed = sessionsFeed();
 
-  // A signed-in browser that also sends the marker: the Worker rebuilds this upgrade for the
-  // object, so the header never reaches the host and the socket carries the sign-in.
   const live = await open(feed.path, mine.cookie, { "X-Dolly-Dev-Seed": "1" });
 
   const tags = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
@@ -790,7 +712,6 @@ it("drops a client's seed marker, so it buys no unguarded socket", async () => {
   expect(tags).toHaveLength(1);
   expect(tags[0]).toContain("sessions");
 
-  // And it is still closed by a revoke: the marker bought nothing.
   expect(
     (await SELF.fetch(`${worker}/api/auth/devices/${mine.sid}`, { method: "DELETE", headers }))
       .status,
@@ -800,7 +721,6 @@ it("drops a client's seed marker, so it buys no unguarded socket", async () => {
     .poll(() => live.closed(), { timeout: 5_000 })
     .toEqual({ code: 4001, reason: "Signed out" });
 
-  // Without a sign-in at all the marker does not open a socket either: the gate answers first.
   const forged = await SELF.fetch(`${worker}${feed.path}`, {
     headers: { Upgrade: "websocket", Origin: worker, "X-Dolly-Dev-Seed": "1" },
   });
@@ -827,7 +747,6 @@ it("keeps a close that never lands owed until the sign-in's own window ends", as
   const socket = await open(feed.path, mine.cookie);
   const closeSocketsFor = Object.getOwnPropertyDescriptor(Agent.prototype, "closeSocketsFor");
 
-  // A host from the build before `closeSocketsFor`: every close `auth` makes throws, for ever.
   Object.defineProperty(Agent.prototype, "closeSocketsFor", {
     value: undefined,
     configurable: true,
@@ -841,7 +760,6 @@ it("keeps a close that never lands owed until the sign-in's own window ends", as
     const owed = await registered(mine.sid);
 
     expect(owed).toMatchObject({ hosts: ["agent:owner"], pending: ["agent:owner"], attempts: 1 });
-    // The first backoff is half a minute: a revoked socket is not left to the original attempt.
     expect((owed?.nextAt ?? 0) - Date.now()).toBeGreaterThanOrEqual(25_000);
 
     const auth = env.AUTH.getByName("auth");
@@ -849,7 +767,6 @@ it("keeps a close that never lands owed until the sign-in's own window ends", as
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(dueNow(owed?.nextAt));
 
-    // Ten passes, each one due, and the registration is still owed: never dropped for counting.
     let attempts = 1;
 
     for (let pass = 0; pass < 10; pass += 1) {
@@ -865,10 +782,8 @@ it("keeps a close that never lands owed until the sign-in's own window ends", as
     }
 
     expect(attempts).toBe(11);
-    // The socket `auth` could not close is still the guard's problem, and the browser is still open.
     expect(socket.closed()).toBeUndefined();
 
-    // Only the end of the sign-in's own window drops the registration.
     vi.setSystemTime(new Date((owed?.until ?? Date.now()) + 1));
 
     expect(await auth.retrySocketCloses(Date.now())).toEqual({ ok: true });
@@ -895,12 +810,9 @@ it("costs exactly one Auth call per upgrade and none per message on an open stre
   try {
     await frames(socket);
 
-    // One call for the upgrade, before anything was forwarded.
     expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(1);
     expect(calls[0]?.host).toBe("agent:owner");
 
-    // A second socket from the same sign-in to the same host is one more upgrade and one more call:
-    // the registration is the same entry, so nothing is counted twice.
     const second = await open(host.path, mine.cookie);
 
     try {
@@ -910,13 +822,11 @@ it("costs exactly one Auth call per upgrade and none per message on an open stre
       second.socket.close();
     }
 
-    // A message moves the transcript and sends frames, and asks nothing: the check is fresh.
     for (let sent = 0; sent < 3; sent += 1) await host.frame(mine.cookie);
 
     await frames(socket, 4);
     expect(calls.filter((call) => call.sid === mine.sid)).toHaveLength(2);
 
-    // Nothing that went over the socket is a credential.
     const access = mine.cookie.split(";")[0]?.split("=")[1] ?? "no-access-cookie";
 
     expect(access).not.toBe("no-access-cookie");
@@ -932,7 +842,6 @@ it("closes a socket whose host failed once, on auth's own retry", async () => {
   const real = Agent.prototype.closeSocketsFor;
   let attempts = 0;
 
-  // The first close is lost; the second is the alarm's retry, and it is answered.
   Object.defineProperty(Agent.prototype, "closeSocketsFor", {
     configurable: true,
     value: async function (this: Agent, sid: string) {
@@ -954,7 +863,6 @@ it("closes a socket whose host failed once, on auth's own retry", async () => {
 
     expect(owed).toMatchObject({ pending: ["agent:owner"], attempts: 1 });
 
-    // Nothing is due before the backoff; the pass the alarm schedules is the one that asks again.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(dueNow(owed?.nextAt));
 
@@ -980,8 +888,6 @@ it("closes a socket whose host failed once, on auth's own retry", async () => {
 it("refuses a socket for a sign-in whose renewal record is gone, though its cookie is still live", async () => {
   const stale = await signInBrowser("expired-browser");
 
-  // Expired and pruned: the sign-in has no record left, and it was never revoked. The access cookie
-  // it still holds is valid for its remaining minutes, so only the `auth` question can refuse it.
   const hash = await tokenHash("expired-browser");
 
   await runInDurableObject(env.AUTH.getByName("auth"), (_, state) =>
@@ -1004,7 +910,6 @@ it("keeps the test seam inert without the test binding", async () => {
   const live = await open(feed.path, mine.cookie);
 
   try {
-    // The same replaced call a skew test installs, which would refuse every sign-in.
     socketHostForTests(async () => ({ state: "refused" }));
 
     const previous = await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
@@ -1019,12 +924,9 @@ it("keeps the test seam inert without the test binding", async () => {
       await feed.expire(mine.sid);
       await feed.frame(mine.cookie);
 
-      // The guard asked the real `auth` object, not the replaced call: the frame arrived and the
-      // socket is still open.
       await frames(live);
       expect(live.closed()).toBeUndefined();
 
-      // The upgrade path reads the same gate, from the Worker's own binding.
       const previousWorker = env.DOLLY_TEST;
 
       env.DOLLY_TEST = "0";
@@ -1105,7 +1007,6 @@ it.each([false, true])(
     expect((await registered(other.sid))?.nextAt).toBe(secondAt);
     expect(await authAlarmAt()).toBe(firstAt);
 
-    // The stored alarm and registrations survive eviction; no unrelated request re-arms the timer.
     await evictDurableObject(auth);
     vi.setSystemTime(firstAt);
     expect(await runDurableObjectAlarm(env.AUTH.getByName("auth"))).toBe(true);
@@ -1139,7 +1040,6 @@ it.each([
   const hosts = Array.from({ length: hostsPerSid }, (_, index) => `agent:host-${index}`);
   const calls: string[] = [];
 
-  // In the split-host case, a failed call must back off without making the last host wait.
   const failsFirst = hostsPerSid > cap;
   const firstCall = `${sids[0]}/${hosts[0]}`;
 

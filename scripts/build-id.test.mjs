@@ -2,10 +2,6 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { buildId } from "./build-id.ts";
 
-/**
- * The build stamp. A build must never fail because `git` is missing, and a stamp that identifies
- * nothing must never look like one: `"unknown"` is what every failure becomes, and nothing sends it.
- */
 test("reads the short commit id git prints", () => {
   assert.equal(
     buildId(() => "3f7b8b6\n"),
@@ -49,12 +45,6 @@ test("is unknown when git prints nothing, whitespace or something that is not an
   );
 });
 
-/**
- * The stamp as the Worker sees it. `src/build.ts` must load in a build config that defines nothing:
- * a `ReferenceError` at import time takes the whole Worker with it, so an absent define is a build
- * that cannot name itself and nothing more. Bundled here exactly as a build plugins-less config
- * would leave it, then evaluated as its own module.
- */
 async function stampWith(define) {
   const { build } = await import("vite-plus");
 

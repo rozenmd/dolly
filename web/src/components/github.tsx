@@ -148,7 +148,6 @@ export function GitHubSignIn({
   const [pending, setPending] = useState(false);
   const [paused, setPaused] = useState(false);
   const [deviceFlowOff, setDeviceFlowOff] = useState(false);
-  // The running attempt's poll loop; Cancel, a new start and unmounting all end it.
   const polling = useRef<{ stop(): void } | null>(null);
   // Bumped on Cancel and on each new start, so answers to an abandoned attempt are ignored.
   const attempt = useRef(0);
@@ -173,10 +172,6 @@ export function GitHubSignIn({
     if (next.state === "awaiting_code") follow(next, id);
   }
 
-  /**
-   * Polls one approved-code attempt to its end (auth-state.ts's pollSignIn): GitHub's answer, a
-   * refusal, or a status route that cannot answer while `/api/auth` says the approval landed.
-   */
   function follow(awaiting: Extract<SignInStatus, { state: "awaiting_code" }>, id: number) {
     stopPolling();
     polling.current = pollSignIn({
@@ -192,7 +187,6 @@ export function GitHubSignIn({
           setStatus({ state: "signed_in", login: event.login });
           signedIn.current(event.login);
         } else if (event.type === "ended") {
-          // A refused account, a cancelled approval or a used-up code: asking again is the way on.
           setPaused(false);
           setStatus(null);
           setError(event.message);
@@ -266,7 +260,6 @@ export function GitHubSignIn({
               type="button"
               className="secondary-button"
               onClick={() => {
-                // Ask again on the same code: the loop paused, the code has not expired.
                 setPaused(false);
                 follow(awaiting, attempt.current);
               }}
