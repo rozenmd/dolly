@@ -28,6 +28,13 @@ import { readFile } from "node:fs/promises";
  * runtime test. "The same member" is a text approximation: a member starts on a line indented two
  * spaces that declares a method or property, so a binding hidden inside a nested block of the same
  * member still counts. Each of those is a hole a reviewer has to look at, not a proof.
+ *
+ * The other direction is not this file's subject, and the scan cannot see it: `owner` → session
+ * calls (`githubDeliver`, `githubDeliveryLive`, `registerWaiter`, `slackDeliver`, and
+ * `githubWaitForReview`, which `owner` sends to the predecessor review's object) name a session
+ * object's receiver (`getByName(sessionObjectName(publicId))`), so none of them is in either list —
+ * adding one fails the "a method listed below is no longer called" check, which is what keeps the
+ * lists honest.
  */
 const AGENT = new URL("../src/agent.ts", import.meta.url);
 
@@ -59,6 +66,7 @@ const CALLER_FIRST_ARGUMENT = {
   cancelFrom: "the claimed parent of a relayed stop",
   githubPrompt: "the session asking owner for its GitHub delivery's prompt",
   githubHandoff: "the session handing a posted review back to owner",
+  githubReviewEnded: "the departing review's session, telling owner its turn ended",
 };
 
 /**
