@@ -24,7 +24,8 @@ import {
 import { resolveSignIn, sameOrigin } from "./auth-request";
 import { authRoutes, deviceLabel, requestCountry } from "./auth-routes";
 import { BUILD } from "./build";
-import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE } from "./auth-contract";
+import { BUILD_HEADER, SIGNED_OUT_ELSEWHERE, SID, SID_HEADER } from "./auth-contract";
+import { checkSocketHost, socketHostName, type UpgradeAnswer } from "./socket-sign-in";
 import { DEV_GITHUB_APP, devSignedIn } from "./dev-seed";
 import { AgentApi } from "./api";
 import {
@@ -1223,8 +1224,42 @@ app.get("/api/sessions/:id/children/:childId", (c) =>
   ),
 );
 
+/**
+ * The sign-in a socket upgrade is registered for: this request's own resolved sign-in, never a
+ * header the browser sent. `undefined` means the socket is accepted untagged, as an upgrade from an
+ * older Worker is: a dev-seed identity has no `auth` record to register, and dev keeps working.
+ */
+async function upgradeSid(c: Context<{ Bindings: Env }>) {
+  const resolved = await session(c);
+
+  if (resolved.state !== "signed-in" && resolved.state !== "renewed") return undefined;
+
+  return SID.test(resolved.identity.sid) ? resolved.identity.sid : undefined;
+}
+
+/**
+ * The one `auth` call an upgrade makes, before anything is forwarded: whether this sign-in may hold
+ * a socket on the object that is about to accept it. A revoked sign-in gets the sign-out 401 the app
+ * shows instead of its sign-in screen; an `auth` object that cannot answer (or answers a shape this
+ * build does not know) gets a 503 and no socket, because a socket nobody can close must not exist.
+ */
+async function socketRefusal(
+  c: Context<{ Bindings: Env }>,
+  sid: string,
+  host: string | undefined,
+): Promise<Response | undefined> {
+  const answer: UpgradeAnswer =
+    host === undefined ? "unavailable" : await checkSocketHost(c.env, sid, host);
+
+  if (answer === "ok") return undefined;
+
+  return answer === "refused"
+    ? c.json(SIGNED_OUT_ELSEWHERE, 401)
+    : c.json({ error: "Sign-in check failed; retry" }, 503);
+}
+
 /** The sidebar's change feed (sessions-feed.ts): `{"type":"sessions"}` means refetch the list. */
-app.get("/api/events", (c) => {
+app.get("/api/events", async (c) => {
   const origin = c.req.header("Origin");
 
   if (origin && origin !== new URL(c.req.url).origin)
@@ -1233,8 +1268,17 @@ app.get("/api/events", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket")
     return c.json({ error: "Expected a WebSocket upgrade" }, 426);
 
+  const sid = await upgradeSid(c);
+
+  const refused =
+    sid === undefined ? undefined : await socketRefusal(c, sid, socketHostName("agent", "owner"));
+
+  if (refused !== undefined) return refused;
+
   return owner(c).fetch(
-    new Request("https://agent/sessions", { headers: { Upgrade: "websocket" } }),
+    new Request("https://agent/sessions", {
+      headers: { Upgrade: "websocket", ...(sid !== undefined && { [SID_HEADER]: sid }) },
+    }),
   );
 });
 
@@ -1251,12 +1295,42 @@ app.get("/api/sessions/:id/events", async (c) => {
   const url = new URL("https://agent/");
   url.searchParams.set("session", id);
 
+  const sid = await upgradeSid(c);
+
+  // One `auth` call per object this upgrade could land on: the stale-"no homes" re-ask below is the
+  // only case that asks twice, and then the socket really could have gone to either object.
+  const checks = new Map<string, Promise<UpgradeAnswer>>();
+
+  const check = (host: string) => {
+    const running = checks.get(host);
+
+    if (running !== undefined) return running;
+
+    const asked = checkSocketHost(c.env, sid ?? "", host);
+
+    checks.set(host, asked);
+
+    return asked;
+  };
+
   // A session that has a home publishes its own events (session-home.ts). A stream cannot be
   // replayed, so this retries only the upgrade: a not-found from an object that hosts no such
   // conversation opened nothing (see `routedStream`).
-  return routedStream(c.env, id, (session) =>
-    session.fetch(new Request(url, { headers: { Upgrade: "websocket" } })),
-  );
+  return routedStream(c.env, id, async (agent) => {
+    if (sid !== undefined) {
+      const answer = await check(socketHostName("agent", agent.id.name) ?? "");
+
+      if (answer === "refused") return c.json(SIGNED_OUT_ELSEWHERE, 401);
+
+      if (answer === "unavailable") return c.json({ error: "Sign-in check failed; retry" }, 503);
+    }
+
+    return agent.fetch(
+      new Request(url, {
+        headers: { Upgrade: "websocket", ...(sid !== undefined && { [SID_HEADER]: sid }) },
+      }),
+    );
+  });
 });
 
 const HistoryQuery = Schema.Struct({

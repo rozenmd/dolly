@@ -41,7 +41,13 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 import { historyPage, promptIndex, promptWindow } from "./transcript-window";
-import type { AuthLegacyCursor, AuthLegacyPrune } from "./auth-contract";
+import {
+  SID,
+  SOCKET_SIGNED_OUT,
+  SOCKET_SIGNED_OUT_REASON,
+  type AuthLegacyCursor,
+  type AuthLegacyPrune,
+} from "./auth-contract";
 import { compactionSettings } from "./compaction";
 import {
   Children,
@@ -489,6 +495,15 @@ import {
   type RowProjection,
 } from "./session-list-updates";
 import { SessionsFeed, type ActivityChange } from "./sessions-feed";
+import {
+  REVOKED_FRAME,
+  SignInGuard,
+  closeSignInSockets,
+  signInFields,
+  signInOfRequest,
+  sidTag,
+  socketTags,
+} from "./socket-sign-in";
 import {
   RowsMeter,
   addTotals,
@@ -2623,8 +2638,17 @@ const EVIDENCE_SCAN_ENTRIES = 2_000;
 const SHELL_STEER_NOTE =
   "The user sent a new message while this command ran, so it moved to the background to let you read it now; it was not stopped.";
 
-/** Stored on each session stream socket so a woken instance can resume its watch. */
-const StreamAttachment = Schema.Struct({ session: Schema.String });
+/**
+ * Stored on each session stream socket so a woken instance can resume its watch. The sign-in
+ * fields (socket-sign-in.ts) came later, so they are optional: a socket accepted by an older build
+ * decodes without them and is served exactly as before.
+ */
+const StreamAttachment = Schema.Struct({
+  session: Schema.String,
+  sid: Schema.optional(Schema.String),
+  checkedAt: Schema.optional(Schema.Finite),
+  acceptedAt: Schema.optional(Schema.Finite),
+});
 
 /** A conversation handle as the harness hands one out: a session's own, or one it writes into. */
 type StreamConversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
@@ -2830,6 +2854,8 @@ export class Agent extends DurableObject<Env> {
     | undefined;
 
   private readonly sessionsFeed: SessionsFeed;
+  /** The sign-in guard every frame this object sends goes through (socket-sign-in.ts). */
+  private readonly signIns: SignInGuard;
   /** The stored session rows (session-list-store.ts): what a list serves once it is complete. */
   private readonly sessionList: SessionListStore;
   /** This object may run one background table task at a time. */
@@ -3382,8 +3408,10 @@ export class Agent extends DurableObject<Env> {
                   : await this.ownerServices.mcpRefresh(name, binding),
             ),
           );
+    this.signIns = new SignInGuard(ctx, env, "agent");
     this.sessionsFeed = new SessionsFeed(
       ctx,
+      this.signIns,
       () => this.harness,
       (ids, activity) => this.sessionsChanged("writer:activity", ids, activity),
       () => this.titleSecrets(),
@@ -21860,7 +21888,11 @@ export class Agent extends DurableObject<Env> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
 
-    if (new URL(request.url).pathname === "/sessions") return this.sessionsFeed.accept();
+    // The Worker registered this upgrade for one sign-in and named it here; a request that reached
+    // this object without one came from an older Worker during a deploy and is served as before.
+    const sid = signInOfRequest(request);
+
+    if (new URL(request.url).pathname === "/sessions") return this.sessionsFeed.accept(sid);
 
     const id = new URL(request.url).searchParams.get("session") ?? "";
     const conversation = await Effect.runPromise(this.conversation(id));
@@ -21869,8 +21901,10 @@ export class Agent extends DurableObject<Env> {
 
     const { 0: client, 1: server } = new WebSocketPair();
     // Hibernatable: an idle stream does not keep this object resident or billed for duration.
-    this.ctx.acceptWebSocket(server, [STREAM_TAG]);
-    server.serializeAttachment({ session: id } satisfies typeof StreamAttachment.Type);
+    this.ctx.acceptWebSocket(server, socketTags(STREAM_TAG, sid));
+    server.serializeAttachment(
+      signInFields({ session: id } satisfies typeof StreamAttachment.Type, sid, Date.now()),
+    );
 
     try {
       await this.stream(server, conversation.value);
@@ -21911,7 +21945,9 @@ export class Agent extends DurableObject<Env> {
         this.serializeTranscript(await this.withQueueOwners(conversation.id, value)),
       );
 
-      if (!stopped) socket.send(text);
+      // Never straight to the socket: the guard withholds a frame whose sign-in this object has
+      // not confirmed inside its re-check window (socket-sign-in.ts).
+      if (!stopped) this.signIns.send([socket], text);
     };
 
     this.streams.get(socket)?.();
@@ -21986,6 +22022,28 @@ export class Agent extends DurableObject<Env> {
     }
 
     closeSocket(socket, 1011, "Session stream failed");
+  }
+
+  /**
+   * Sign-out's socket half, called by `auth` on this object for each sign-in it holds a socket of:
+   * every socket tagged for that sign-in is closed here, with its feed's last frame where the
+   * protocol has one. Hibernated sockets are found by their tag, so no socket list is kept in
+   * memory, and a sign-in this object never saw closes nothing. The answer is how many it closed.
+   */
+  async closeSocketsFor(sid: string): Promise<number> {
+    if (!SID.test(sid)) return 0;
+
+    const sockets = this.ctx.getWebSockets(sidTag(sid));
+    const feeds = sockets.filter((socket) => this.sessionsFeed.isFeed(socket));
+
+    return (
+      closeSignInSockets(feeds, SOCKET_SIGNED_OUT, SOCKET_SIGNED_OUT_REASON, REVOKED_FRAME) +
+      closeSignInSockets(
+        sockets.filter((socket) => !this.sessionsFeed.isFeed(socket)),
+        SOCKET_SIGNED_OUT,
+        SOCKET_SIGNED_OUT_REASON,
+      )
+    );
   }
 
   /**

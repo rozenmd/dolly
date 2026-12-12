@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import { onSignedOut } from "./auth-state";
 import { coalesceProjectEvents, projectEvent, watchProjects } from "./project-events";
 
 class Socket {
@@ -174,4 +175,25 @@ it("flushes a sustained stream at the maximum wait", () => {
   burst.clear();
   vi.advanceTimersByTime(2_000);
   expect(flushed).toHaveLength(1);
+});
+
+it("treats a 4001 close as a revoked sign-in: reported once, never retried", () => {
+  const signedOut = vi.fn();
+  const stopSignedOut = onSignedOut(signedOut);
+  vi.useFakeTimers();
+  vi.stubGlobal("window", { location: { href: "https://dolly.example/issues" } });
+  vi.stubGlobal("WebSocket", Socket);
+  const close = vi.fn();
+  const stop = watchProjects(vi.fn(), vi.fn(), (code) => close(code));
+
+  Socket.instances[0].onclose!({ code: 4001 });
+
+  expect(signedOut).toHaveBeenCalledTimes(1);
+  // The caller still sees the close, so it can hide the feed it was reading.
+  expect(close).toHaveBeenCalledWith(4001);
+  vi.advanceTimersByTime(60_000);
+  expect(Socket.instances).toHaveLength(1);
+
+  stopSignedOut();
+  stop();
 });
