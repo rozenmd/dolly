@@ -19,19 +19,18 @@ const RESET_STAMP =
   "(?:[a-z]{3,9}\\.? \\d{1,2},? )?\\d{1,2}(?::\\d{2})? ?(?:am|pm)(?: \\([\\w/+:-]{1,40}\\))?";
 
 const ACCOUNT_NOTICES = [
-                                                           
   new RegExp(
     `^you['’]ve (?:hit|reached) your [\\w -]{0,30}limit(?: ${SEPARATOR} resets ${RESET_STAMP})?\\.?$`,
   ),
-                                        
+
   new RegExp(`^[\\w -]{0,30}limit (?:reached|hit) ${SEPARATOR} resets ${RESET_STAMP}\\.?$`),
-                                               
+
   /^claude (?:ai )?usage limit reached(?:\|\d+)?\.?$/,
-                                                                                                          
+
   /^you(?:['’]re| are) out of (?:usage )?credits\.(?: run \/usage-credits to keep using [\w .-]{1,30} or \/model to switch models\.)?$/,
-                                                                     
+
   /^claude (?:max|pro) subscription issue\.(?: check your subscription status\.)?$/,
-                                                                                    
+
   new RegExp(
     `^your organization has disabled claude subscription access for claude code(?: ${SEPARATOR} use an anthropic api key instead, or ask your admin to enable access)?\\.?$`,
   ),

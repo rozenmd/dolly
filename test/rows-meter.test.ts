@@ -253,7 +253,6 @@ it("serves the aggregate from the owner-only debug route", async () => {
 
 it("carries the object's database size from one property read, not a statement", async () => {
   await withMeter(async (meter, storage) => {
-
     const exec = vi.spyOn(storage.sql, "exec");
 
     try {
@@ -281,7 +280,7 @@ it("carries the object's database size from one property read, not a statement",
       expect(freed.databaseSize).toBeLessThan(grown.databaseSize);
 
       expect(exec).toHaveBeenCalledTimes(3);
-                                                                           
+
       expect(
         meter
           .snapshot()
@@ -390,7 +389,7 @@ it("writes the hour entry after the storage transaction settles, so a rollback k
         ];
 
         expect(hours).toHaveLength(1);
-                                                                                             
+
         expect(hours[0]?.total.statements).toBe(2);
       } finally {
         vi.useRealTimers();
@@ -430,7 +429,6 @@ it("attributes statements run inside an Effect to the scope", async () => {
 
 it("caps the keys one stored hour keeps and sums the rest into other", async () => {
   await withMeter(async (meter, storage) => {
-                                                                                      
     for (let index = 0; index < 205; index++)
       meter.sql.exec(`CREATE TABLE meter_cap_${index} (x INTEGER)`);
 
@@ -452,7 +450,7 @@ it("caps the keys one stored hour keeps and sums the rest into other", async () 
 
     expect(report.hours[0]?.keys).toHaveLength(200);
     expect(report.hours[0]?.other.statements).toBe(5);
-                                                                        
+
     expect(
       (report.hours[0]?.keys.reduce((sum, key) => sum + key.statements, 0) ?? 0) +
         (report.hours[0]?.other.statements ?? 0),

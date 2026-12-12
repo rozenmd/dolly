@@ -14,13 +14,7 @@ export function fuseByRank<T>(lists: readonly (readonly T[])[]): T[] {
     })),
   );
 
-  ranked.sort(
-    (a, b) =>
-      b.score - a.score ||
-      a.list - b.list ||
-                                                                         
-      a.position - b.position,
-  );
+  ranked.sort((a, b) => b.score - a.score || a.list - b.list || a.position - b.position);
 
   return ranked.map((entry) => entry.hit);
 }

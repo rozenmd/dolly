@@ -438,7 +438,6 @@ function streamed(text: string) {
 }
 
 it("reads files GitHub will not inline from their blob's raw bytes, a window at a time", async () => {
-                                                                           
   const text = Array.from(
     { length: 250_000 },
     (_, index) => `line ${index + 1} ${"x".repeat(12)}\n`,
@@ -500,7 +499,7 @@ it("reads files GitHub will not inline from their blob's raw bytes, a window at 
     { path: `/repos/${repository}/contents/data/huge.txt`, accept: "application/vnd.github+json" },
     { path: `/repos/${repository}/git/blobs/${sha}`, accept: "application/vnd.github.raw+json" },
   ]);
-                                                                    
+
   expect(streams[0]!.chunks).toBeLessThan(streams[0]!.total / 10);
 
   const last = await read({ offset: 249_999 });
@@ -519,7 +518,6 @@ it("reads files GitHub will not inline from their blob's raw bytes, a window at 
 });
 
 it("reads a file whose contents JSON outgrows the 1 MiB response bound through its blob", async () => {
-                                                                       
   const text = Array.from(
     { length: 30_000 },
     (_, index) => `row ${index + 1} ${"y".repeat(20)}\n`,
@@ -895,7 +893,7 @@ it("keeps every checkout of a running turn alive until the turn ends", async () 
 
     const both = [String(id), `${id}:repo:example/unique`];
     agent["keepTurnAlive"](id);
-                                                  
+
     await vi.waitFor(() => expect(new Set(touched)).toEqual(new Set(both)));
     touched.length = 0;
     await agent["touchTurnWorkspaces"](id);
@@ -1705,7 +1703,7 @@ it("brokers Git requests through the sandbox's outbound without exposing credent
   }
 
   expect(upstream).toBe(3);
-                                                                                             
+
   expect(tokenCalls(calls)).toEqual(["owner", "owner"]);
 });
 
@@ -2121,7 +2119,7 @@ it("blocks revoked accounts from authenticated reads, writes, and Git transport"
 
   expect(response.status).toBe(502);
   expect(fetch).not.toHaveBeenCalled();
-                                                                   
+
   expect(tokenCalls(calls)).toEqual(["owner"]);
 });
 
@@ -2280,7 +2278,7 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
         next_page: null,
         pages: 1,
         counts: { discussion: 1, reviews: 1, threads: 1, unresolved_threads: null },
-                                                                                         
+
         items: [
           {
             type: "thread",
@@ -2306,7 +2304,6 @@ it("reads public pull requests, files, comment threads and checks anonymously", 
         head_sha: head,
         combined_state: "success",
         check_runs: [
-                                                                                  
           {
             id: 2,
             name: "Workers Builds: secret-app",
@@ -2410,7 +2407,7 @@ it("keeps failed checks and the whole inventory in a checks reply with many long
     hint: expect.stringContaining("read_job_log reads only GitHub Actions jobs"),
   });
   expect(checks[0].output.title).toMatch(/^t{200}\n…\[truncated/);
-                                                                                         
+
   expect(checks.at(-1)).toMatchObject({
     id: 134,
     output: { title: "Deployed", summary: null, summary_omitted: true },
@@ -2423,9 +2420,9 @@ type Conversation = {
   discussion?: unknown[];
   inline?: Array<{ id: number; in_reply_to_id?: number }>;
   reviews?: unknown[];
-                                                                         
+
   resolved?: Map<number, boolean>;
-                                                                   
+
   failing?: string;
 };
 
@@ -2555,7 +2552,6 @@ async function readAllComments(filter?: "unresolved") {
 }
 
 it("reads a long PR conversation once, then pages it newest first by cursor", async () => {
-                                                                        
   const inline = Array.from({ length: 120 }, (_, index) => ({
     id: index + 1,
     user: { login: "reviewer[bot]" },
@@ -2581,7 +2577,6 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
       },
     ],
     reviews: [
-                                                           
       {
         id: 900,
         user: { login: "reviewer[bot]" },
@@ -2644,7 +2639,6 @@ it("reads a long PR conversation once, then pages it newest first by cursor", as
 });
 
 it("splits a thread and a comment too big for one page into parts without dropping any text", async () => {
-
   const thread = Array.from({ length: 61 }, (_, index) => ({
     id: index + 1,
     ...(index && { in_reply_to_id: 1 }),
@@ -2681,7 +2675,6 @@ it("splits a thread and a comment too big for one page into parts without droppi
 });
 
 it("serves pages past 100 of one read, re-reading GitHub batches over the response bound", async () => {
-
   await serveConversation({
     discussion: Array.from({ length: 150 }, (_, index) => ({
       id: index + 1,
@@ -3026,7 +3019,7 @@ it("edits only pull request titles and descriptions through the App, never state
       await execute({ action: "update_pull_request", repository, number: 49, body: "" })
     ).json(),
   ).toMatchObject({ ok: true, result: { kind: "pull_request", number: 49 } });
-                                                                            
+
   expect(
     (
       await post("/api/integrations/github/execute", {
@@ -3085,17 +3078,16 @@ type DraftGitHubOptions = {
     author: { login: string; __typename: string };
     isResolved?: boolean;
     isOutdated?: boolean;
-                                                                                        
   }[];
-                                                                            
+
   draftUnsupported?: boolean;
-                                                                                    
+
   moveHeadWhileChecking?: boolean;
-                                                                               
+
   createError?: { message: string; errors?: string[] };
-                                                                       
+
   mutationError?: string;
-                                                                                      
+
   mutationKeepsDraft?: boolean;
 };
 
@@ -3170,7 +3162,6 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
     }
 
     if (pathname === `/repos/${repository}/pulls/8`) {
-                                                                           
       const node = options.mutationError === "no node" ? {} : { node_id: "PR_node_8" };
 
       return Response.json({
@@ -3210,7 +3201,7 @@ function draftGitHub(options: DraftGitHubOptions = {}) {
 
     if (pathname === "/graphql") {
       const query = String(body?.query ?? "");
-                                                                                        
+
       const paged = query.includes("reviewThreads(first: 100, after: $after)");
       const offset = paged ? Number(body.variables?.after ?? "0") : 0;
       const page = state.threads.slice(offset, offset + 100);
@@ -3456,7 +3447,7 @@ it("marks a pull request ready only when its head is verified", async () => {
     checks: [
       { name: "verify", status: "completed", conclusion: "success" },
       { name: "build", status: "completed", conclusion: "success" },
-                                                                             
+
       { name: "docs", status: "completed", conclusion: "skipped" },
       { name: "bench", status: "completed", conclusion: "neutral" },
     ],
@@ -3645,7 +3636,7 @@ it("keeps a 422 that only mentions a draft an error, not the draft fallback", as
   expect(opened).toMatchObject({
     message: expect.stringContaining("No commits between main and draft-x"),
   });
-                                                                 
+
   expect(fake.creates).toHaveLength(1);
 });
 
@@ -4133,7 +4124,6 @@ it("reports first-run setup: installations, allowed accounts, enrollment and App
           html_url: "https://github.com/organizations/Example/settings/installations/7",
         },
         {
-                                                                
           account: { login: "stranger" },
           permissions: { ...granted, checks: "read", issues: "read" },
           events: ["pull_request"],
@@ -4430,13 +4420,13 @@ it("refuses writes to a public repository that name a private one the App can re
 
   const leaks = [
     "Benchmarked example/secret-app: 41,000 commits, 2.1 GB .git, checkout in 94s.",
-                                                         
+
     "Cloning Secret-App took twice as long.",
     "Seen in https://github.com/Example/Secret-App/pull/3.",
-                                                                                                
+
     "Mirrors the config of example/website.",
     "Copied from another-owner/handbook.",
-                                                                                         
+
     "Fails in another-owner/zephyr too.",
   ];
 
@@ -5267,7 +5257,7 @@ it("refuses a git guard asked for another checkout's repository", async () => {
   expect(answers.grant).toEqual({ ok: false, code: "failed" });
   expect(answers.facts).toEqual({ ok: false, code: "failed" });
   expect(answers.policy).toEqual({ ok: false, code: "failed" });
-                                                                           
+
   expect(answers.own).toEqual({ ok: true, facts: { defaultBranch: "main" } });
   expect(fetch).toHaveBeenCalled();
 });
@@ -5397,7 +5387,7 @@ it("falls back to owner when the hosting object cannot answer, not only when it 
   });
 
   expect(asked.answer).toEqual({ ok: true, facts: { defaultBranch: "main" } });
-                                                                               
+
   expect(asked.hosts).toEqual(["session-host", "owner", "owner"]);
 });
 
@@ -5803,12 +5793,12 @@ it("skips an image that is too large, not an image, or not a public https URL, s
       "https://public-test.r2.dev/gone.png",
       "no longer stored (a published screenshot is kept for 30 days)",
     ],
-                                                                                                
+
     ["https://public-test.r2.dev/../secret.png", "not a Dolly screenshot key"],
     ["https://public-test.r2.dev/%2e%2e/secret.png", "not a Dolly screenshot key"],
     ["https://public-test.r2.dev/sub/dir.png", "not a Dolly screenshot key"],
     ["https://public-test.r2.dev/abc123.png?x=1", "not a Dolly screenshot key"],
-                                                                                    
+
     ["https://public-test.r2.dev.evil.example/abc123.png", "HTTP 404"],
   ]);
   expect(images[8]).toMatchObject({
@@ -5902,7 +5892,7 @@ it("lists a pull request's images without attaching them to a model that cannot 
 
   expect(images[0]).not.toHaveProperty("image");
   expect(images[0]).not.toHaveProperty("mime_type");
-                                                                              
+
   expect(requested).not.toContain("https://assets.example.com/shot.png");
   expect((await env.SCREENSHOTS.list()).objects).toHaveLength(0);
 });
@@ -6157,7 +6147,6 @@ it("skips images inside code and uses GitHub's rendered URL only when it renders
     if (target.pathname === `/repos/${repository}/pulls/${number}`)
       return headers.get("accept") === "application/vnd.github.full+json"
         ? Response.json({
-                                                                                              
             body_html:
               '<p><img src="https://private-user-images.githubusercontent.com/3/fenced.png?jwt=a"></p>' +
               '<p><img src="https://private-user-images.githubusercontent.com/3/span.png?jwt=b"></p>' +
@@ -6188,7 +6177,7 @@ it("skips images inside code and uses GitHub's rendered URL only when it renders
     "https://github.com/user-attachments/assets/attached-c",
   ]);
   expect(page.images[0]).toMatchObject({ mime_type: "image/png" });
-                                                                                          
+
   expect(page.images[1].skipped).toBe("HTTP 404");
   expect(requested.some((url) => url.includes("jwt="))).toBe(false);
 });
@@ -6231,7 +6220,6 @@ it("skips an image that streams past the image cap without a content-length", as
     if (target.pathname === "/graphql") return Response.json({ data: null });
 
     if (target.pathname === "/stream.png") {
-                                                                                   
       const chunk = new Uint8Array(64 * 1024);
       const total = 5 * 1024 * 1024 + 512 * 1024;
 
@@ -6446,7 +6434,6 @@ it("skips an image inside an HTML comment, so GitHub's rendered count cannot lin
     if (target.pathname === `/repos/${repository}/pulls/${number}`)
       return headers.get("accept") === "application/vnd.github.full+json"
         ? Response.json({
-
             body_html:
               '<p><img src="https://private-user-images.githubusercontent.com/5/hidden.png?jwt=a"></p>' +
               '<p><img src="https://private-user-images.githubusercontent.com/5/real.png?jwt=b"></p>',

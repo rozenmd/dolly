@@ -1,4 +1,3 @@
-
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -6,7 +5,7 @@ export interface OauthDiscovery {
   resource?: string;
   scopes?: string[];
   endpoints: { authorize: string; token: string; register?: string };
-                                                                                 
+
   clientIdMetadataDocument?: true;
 }
 
@@ -203,7 +202,7 @@ export async function discoverMcpOauth(serverUrl: string): Promise<OauthDiscover
 
   const asCandidates = new Set([
     ...wellKnown(new URL(issuer), "oauth-authorization-server"),
-                                                                               
+
     ...wellKnown(new URL(issuer), "openid-configuration").reverse(),
   ]);
 

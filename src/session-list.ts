@@ -146,7 +146,7 @@ async function summarizeTranscript(
   tip: EntryId | undefined,
   secrets: readonly string[],
   redaction: string,
-                                                                                                          
+
   preloaded?: TranscriptSummary | null,
 ): Promise<TranscriptSummary | undefined> {
   if (tip === undefined) return undefined;
@@ -281,7 +281,7 @@ export type SessionListCounts = {
   archived: number;
   reviews: number;
   all: number;
-                                                                     
+
   pinned: number;
 };
 
@@ -305,48 +305,47 @@ export async function redactionFingerprint(secrets: readonly string[]) {
 export type SessionRowContext = {
   harness: Harness;
   storage: DurableObjectStorage;
-                                                                                                 
+
   secrets: readonly string[];
-                                                                                                 
+
   redaction: string;
-                                                                                           
+
   aliases: ReadonlyMap<ConversationId, string>;
-                                                                                          
+
   alias?: (conversationId: ConversationId) => Promise<string | undefined>;
-                                                                                               
+
   running: ReadonlySet<ConversationId>;
-                                                                                 
+
   reviews: ReadonlyMap<string, string>;
-                                                                                               
+
   chief?: string | undefined;
-                                                                             
+
   chiefTitle?: string | undefined;
-                                                                                                
+
   backfill: boolean;
-                                                                         
+
   pending: (conversationId: ConversationId) => Promise<PendingWork>;
-                                                                                                
+
   fill?: boolean;
-                                                                                                
+
   state: { mutated: boolean };
 };
 
 export type RowPreload = {
-                                                                 
   tip?: EntryId | undefined;
-                                                                                            
+
   parent?: ConversationId | undefined;
 
   spawned?: boolean | undefined;
-                                                                   
+
   summary?: TranscriptSummary | null;
-                                                                          
+
   createdPull?: PullRequestRef | undefined;
-                                                                 
+
   status?: SessionStatus | undefined;
-                                                                                       
+
   pulls?: ReadonlyMap<string, CachedPullSummary> | undefined;
-                                                                                                
+
   now?: number | undefined;
 };
 
@@ -355,17 +354,17 @@ export type SessionLineage = ReadonlyMap<string, { parentId?: string; workspaceI
 export type BuiltSessionRow = {
   conversationId: string;
   row: SavedSession;
-                                                                                               
+
   review: boolean;
-                                                             
+
   pinned: boolean;
-                                                                                              
+
   workspaceId?: string;
-                                                                                                
+
   pullKey?: string;
-                                                                               
+
   readyExpires?: number;
-                                                                                              
+
   pullChecked?: number;
   pullState?: PullRequestState;
 
@@ -422,7 +421,7 @@ export async function buildSessionRow(
     conversation.agent(BACKGROUND_CONTEXT),
     harness.snapshot(ConversationWorkspace, conversationId, BACKGROUND_CONTEXT),
     harness.snapshot(AutomationRunDoc, conversationId, BACKGROUND_CONTEXT),
-                                                                                    
+
     live ? sessionActivity(harness, conversationId, secrets).catch(() => undefined) : undefined,
   ]);
 
@@ -536,7 +535,7 @@ export async function buildSessionRow(
       !(parentId && parentId === ctx.chief) && { automation: "review" as const }),
     running: live,
     ...(activity && { activity }),
-                                                                             
+
     ...(status &&
       waits && {
         status: { text: redact(status.text, secrets), waitingOn: waits, at: status.at },
@@ -550,7 +549,7 @@ export async function buildSessionRow(
 
   return {
     conversationId: String(conversationId),
-                                                             
+
     row:
       row.id === ctx.chief && ctx.chiefTitle ? { ...row, chief: true, title: ctx.chiefTitle } : row,
     review,
@@ -578,15 +577,15 @@ export async function listSessions(
   harness: Harness,
   storage: DurableObjectStorage,
   secrets: readonly string[],
-                                                                                                
+
   pending: (conversationId: ConversationId) => Promise<PendingWork>,
-                                                                                               
+
   chief?: string,
-                                                                                 
+
   scope: SessionScope = "all",
-                                                                                     
+
   only?: string,
-                                                            
+
   chiefTitle?: string,
 
   remote?: RemoteSessionsView,
@@ -594,9 +593,9 @@ export async function listSessions(
   now = Date.now(),
 ): Promise<{
   sessions: SavedSession[];
-                                                                                           
+
   built: BuiltSessionRow[];
-                                                                                                  
+
   lineage: SessionLineage;
   mutated: boolean;
   counts: SessionListCounts;
@@ -654,7 +653,6 @@ export async function listSessions(
       const records = [];
 
       for (const record of page.items) {
-                                                                                      
         if (!Object.hasOwn(index.ids, record.id)) {
           index.ids[record.id] = record.id;
           state.mutated = true;

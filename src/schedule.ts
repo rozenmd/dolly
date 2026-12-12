@@ -106,7 +106,7 @@ export class Scheduler {
 
     private readonly allowed: (conversationId: ConversationId) => Promise<boolean>,
     private readonly now: () => number = Date.now,
-                                                                                 
+
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
   ) {}
 
@@ -120,7 +120,6 @@ export class Scheduler {
     context: Context = BACKGROUND_CONTEXT,
     options: { source: ScheduleSource; requestId?: string } = { source: "agent" },
   ) {
-                                                                                      
     if (options.source === "agent" && !(await this.allowed(conversationId)))
       return { error: "Scheduled prompts are only available in sessions started from the web app" };
 

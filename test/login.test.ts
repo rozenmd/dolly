@@ -74,7 +74,7 @@ describe("Sign in with ChatGPT", () => {
       state: "awaiting_redirect",
       redirectUri: "http://127.0.0.1:1455/auth/callback",
     });
-                                                                     
+
     expect(fetch).toHaveBeenCalledTimes(0);
     const authorize = new URL(awaiting.authorizeUrl);
     expect(authorize.origin + authorize.pathname).toBe(
@@ -91,7 +91,7 @@ describe("Sign in with ChatGPT", () => {
     });
     expect(authorize.searchParams.get("ext_agent_host_id")).toMatch(/^urn:uuid:[0-9a-f-]{36}$/);
     await abortAllDurableObjects();
-                                                                                  
+
     expect(await (await auth()).json()).toEqual(awaiting);
     expect((await start()).authorizeUrl).toBe(awaiting.authorizeUrl);
     fetch.mockImplementationOnce(async () => json(tokens));
@@ -126,7 +126,7 @@ describe("Sign in with ChatGPT", () => {
       ).json(),
     ).toEqual({ state: "not_connected" });
     expect(await (await auth()).json()).toEqual({ state: "not_connected" });
-                                                                
+
     const again = new URL((await start()).authorizeUrl).searchParams;
     expect(again.get("ext_agent_host_id")).toBe(authorize.searchParams.get("ext_agent_host_id"));
     expect(again.get("state")).not.toBe(authorize.searchParams.get("state"));

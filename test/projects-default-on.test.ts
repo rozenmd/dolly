@@ -87,7 +87,7 @@ it("turns a fresh deployment on with its first request and writes GEN in the dir
   expect(rows.projects).toEqual([{ code: "GEN", title: "General", owner_session: null }]);
   expect(rows.requests).toEqual([]);
   expect(rows.bootstrap).toMatch(/^\d+$/);
-                                                                                             
+
   expect(rows.enabled).toBeUndefined();
   expect(rows.version).toBe("4");
 

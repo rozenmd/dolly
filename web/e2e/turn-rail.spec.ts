@@ -125,7 +125,6 @@ async function open(
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.routeWebSocket("**/api/sessions/rail/events", (socket) =>
-                                                                            
     socket.send(JSON.stringify({ entries: shown, before, docs: {} })),
   );
   await page.goto("/", { waitUntil: "networkidle" });
@@ -225,7 +224,6 @@ test("the rail answers the keyboard", async ({ page }) => {
 });
 
 test("stays out of the way when there is nowhere to jump", async ({ page }) => {
-                        
   await open(page, { turns: 2, paragraphs: 1 });
   await expect(rail(page)).toHaveCount(0);
 });
@@ -238,7 +236,6 @@ test("is hidden at phone widths", async ({ page }) => {
 test("reaches back to the first prompt of a session whose start isn't loaded yet", async ({
   page,
 }) => {
-                                                                                         
   const asked = await open(page, { turns: 12, paragraphs: 20, window: 6 });
   await expect(page.locator(".prompt-bubble").filter({ hasText: "Prompt 0" })).toHaveCount(0);
 

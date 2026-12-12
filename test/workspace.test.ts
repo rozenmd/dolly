@@ -57,7 +57,7 @@ it("gives the model authoritative primary/active repository context without inve
   expect(prompt).toContain('"ref":"develop"');
   expect(prompt).toContain('"branch":"dolly/session-42"');
   expect(prompt).toContain("empty repository discovery");
-                                                                                       
+
   expect(prompt).toContain('"primaryVisibility":"unknown"');
   expect(prompt).toContain(PUBLIC_WRITE_RULE);
 
@@ -99,7 +99,7 @@ it("keeps the primary repo anchored while attaching and switching isolated check
   expect(() =>
     selectRepository(state, { action: "checkout", repository: "org/secondary", ref: "main" }, "42"),
   ).toThrow("preserve its changes");
-                                                                      
+
   const restored: WorkspaceState = JSON.parse(JSON.stringify(state));
   expect(activeWorkspace(restored, "42")).toEqual(secondary);
   expect(activeWorkspace(restored, "other-session")?.sandboxId).not.toBe(secondary?.sandboxId);
@@ -179,7 +179,6 @@ it("accepts shallow boundary announcements without relaxing the default branch r
 });
 
 it("lets a shallow checkout push a new branch whose pack needs git's probe request", async () => {
-
   expect(await forwarded("0000")).toBe("0000");
   expect(await forwarded("0000", 1)).toBe("0000");
 
@@ -207,7 +206,6 @@ it("refuses a probe-shaped body that carries anything besides the flush", async 
 });
 
 it("accepts updates, including force pushes, to any branches but the default", async () => {
-                                                                                               
   const text =
     update("refs/heads/investigate-audit-headers-null") +
     update("refs/heads/feature/x", "c".repeat(40)) +
@@ -224,7 +222,7 @@ it("refuses the default branch, tags, deletes and malformed pushes, cancelling r
     update("refs/tags/v1") + "0000PACK",
     update(`refs/heads/${branch}`, "0".repeat(40)) + "0000PACK",
     update(`refs/heads/${branch}`) + update("refs/heads/main") + "0000PACK",
-                                                              
+
     shallow + update("refs/heads/main") + "0000PACK",
     shallow + update("refs/tags/v1") + "0000PACK",
     shallow + update(`refs/heads/${branch}`, "0".repeat(40)) + "0000PACK",

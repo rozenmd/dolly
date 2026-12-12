@@ -105,7 +105,7 @@ it("groups paraphrases across sessions without resolving identical reports in an
     log("Desktop preview screenshots crop the footer on narrow displays");
 
     const signature = store.read(first.id).signature;
-                                                                                                
+
     state.storage.sql.exec("DELETE FROM app_papercuts_meta WHERE key = 'signature_version'");
     new Papercuts(state.storage.sql);
     expect(store.groups().total).toBe(4);
@@ -195,7 +195,7 @@ it("favors the closest original report, retaining its historical group without c
 
     const permissions = log("Registry cache drops archive permissions");
     const both = log("Registry cache restore drops package metadata and archive permissions");
-                                                                                       
+
     const distinct = log("Registry archive permissions missing after package restore");
     expect(
       store
@@ -235,7 +235,7 @@ it("recognizes exceptions, diagnostics, JSON failures and shell exit codes witho
     '{"exitCode":0}',
     '{"ok":true}',
     "not JSON",
-                                                                                     
+
     '{"stdout":"","stderr":"  \\n","exitCode":1}',
   ])
     expect(toolFailure(text(value))).toBeUndefined();
@@ -375,7 +375,7 @@ it("gives repeats of one failure the same signature and different failures diffe
   expect(papercutSignature("model", "529 servers overloaded, retry req_011CXyz123")).toBe(
     "model||<n> servers overloaded, retry <id>",
   );
-                                                             
+
   expect(papercutSignature("tool:shell", shell("sh: 1: rg: not found"))).toBe(
     papercutSignature("tool:shell", shell("sh: 1: rg: not found", 1)),
   );
@@ -385,7 +385,6 @@ it("gives repeats of one failure the same signature and different failures diffe
 });
 
 it("groups clipped legacy entries by what survived the clip, never by their stdout", () => {
-                                                                       
   const legacy = (stdout: string) =>
     JSON.stringify({ stdout, stderr: "sh: 1: rg: not found\n", exitCode: 127 }).slice(0, 4000);
 
@@ -410,7 +409,7 @@ it("groups clipped legacy entries by what survived the clip, never by their stdo
 it("adds signatures to entries stored before signatures existed", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const sql = state.storage.sql;
-                                                                                           
+
     new Papercuts(sql);
     sql.exec("DROP INDEX app_papercuts_agent_scope");
     sql.exec("DROP INDEX app_papercuts_signature");
@@ -682,7 +681,7 @@ it("resolves open entries older than a number of days as stale, optionally for o
 it("adds resolution columns to existing rows, marking already resolved entries as fixed", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const sql = state.storage.sql;
-                                                                         
+
     new Papercuts(sql);
     sql.exec("ALTER TABLE app_papercuts DROP COLUMN resolution_reason");
     sql.exec("ALTER TABLE app_papercuts DROP COLUMN resolution_note");
@@ -738,7 +737,6 @@ async function toolFailureRows() {
 }
 
 async function entries() {
-                                                          
   return runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const store = new Papercuts(state.storage.sql);
 
@@ -822,7 +820,7 @@ it("keeps every field of a redacted shell failure, so a bearer token can't swall
     for (const port of [443, 8443])
       await agent["captureToolFailure"]({ name: "shell", arguments: { command } }, failure(port));
   });
-                                                                                         
+
   expect((await entries()).filter((row) => row.source.startsWith("tool:"))).toEqual([]);
   const rows = (await toolFailureRows()).filter((row) => row.source === "tool:shell");
   expect(rows).toHaveLength(1);
@@ -915,7 +913,7 @@ it("registers the papercuts tool and captures failed tool results through the re
     resolution_reason: "wontfix",
     resolution_note: "Documented elsewhere",
   });
-                                                      
+
   expect(rows).toHaveLength(1);
   const [failure] = await toolFailureRows();
   expect(failure).toMatchObject({ source: "tool:workspace", count: 1 });
@@ -1039,7 +1037,7 @@ it("counts github and workspace failures with their real error, action and repos
       "github",
       { operation: { action: "read_file", repository: "example/gone", path: "a", ref: "main" } },
     ],
-                                                                                 
+
     [
       "github",
       { operation: { action: "read_pull_request", repository: "example/here", number: 201 } },
@@ -1108,7 +1106,7 @@ it("counts github and workspace failures with their real error, action and repos
     agent["runWorkspace"] = async () => Promise.reject(new Error("Sandbox went away"));
   });
   await start();
-                                                 
+
   await expect
     .poll(() => bodies.find((body) => body.includes("example/here has no pull request #201")), {
       timeout: 4_000,
@@ -1130,7 +1128,7 @@ it("counts github and workspace failures with their real error, action and repos
       ),
     ]),
   );
-                                                                                                
+
   expect(
     (await toolFailureRows()).find((row) => row.message.startsWith("socket hang up"))?.signature,
   ).toBe("tool:github||socket hang up (code econnreset)");
@@ -1160,7 +1158,6 @@ const reply = (value: Reply) => ({
 });
 
 it("skips exit 1 with nothing on either stream, as in the entries logged before #178 deployed", () => {
-                                                                                               
   const empty = reply({
     stdout: "",
     stderr: "",
@@ -1177,7 +1174,6 @@ it("skips exit 1 with nothing on either stream, as in the entries logged before 
 });
 
 it("keys a Node crash on its error line, not on Node's boilerplate or code frame", () => {
-                                                                      
   const strip = JSON.stringify({
     exitCode: 1,
     command: "node --disable-warning=ExperimentalWarning --input-type=module <<'JS'",
@@ -1236,7 +1232,6 @@ it("keys a Node crash on its error line, not on Node's boilerplate or code frame
 });
 
 it("keys a setup warning on what failed, not on the head of an install log cut to its tail", () => {
-                                                                                           
   const log = (start: string) =>
     [
       start,
@@ -1336,7 +1331,7 @@ it("skips git, pnpm and lint-staged progress lines and ANSI codes when choosing 
       stderr: `${fetch}${updates}\nwc: AGENTS.md: No such file or directory\n`,
       exitCode: 1,
     }),
-                                                                                           
+
     { arguments: { command: "git fetch origin && wc -l $(cat files.txt)" } },
   )!;
 
@@ -1478,7 +1473,6 @@ it("keys a failure with nothing on stderr on the command that ran, not on stdout
       "tool:shell",
       summary("git rev-parse HEAD; git grep -n mcp -- workers/app.ts; sed -n 1,5p a.html", "<p>"),
     ),
-                                                               
   ).toBe("tool:shell|1|sed");
   expect(
     papercutSignature(
@@ -1570,7 +1564,7 @@ it("drops a repeat of one signature from the same conversation within ten second
 it("recomputes open entries' signatures once when the algorithm changes, leaving resolved ones", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const sql = state.storage.sql;
-                                                                                         
+
     new Papercuts(sql);
     sql.exec("DROP TABLE app_papercuts_meta");
 
@@ -1587,7 +1581,6 @@ it("recomputes open entries' signatures once when the algorithm changes, leaving
     ] as const;
 
     const messages = {
-                                                                                  
       a: JSON.stringify({
         error:
           "npm ERR! code E404\nodules/.pnpm-b82d4e51 postinstall: Done\nSetup finished with problems:\n- .agents/setup exited 22",
@@ -1704,13 +1697,12 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
       harness("interrupted", "Tool shell was interrupted by a restart and may have partially run"),
       conversationId,
     );
-                                                             
+
     await capture(shell, killed, conversationId, true);
   });
   expect(await logged()).toEqual([]);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-                                                                                           
     await agent["captureToolFailure"](
       shell,
       harness("aborted", "Tool shell was aborted"),
@@ -1721,7 +1713,7 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
       killed,
       conversationId,
     );
-                                       
+
     await agent["captureToolFailure"](
       { name: "github" },
       harness("blocked", "Tool call blocked: read-only session"),
@@ -1731,7 +1723,6 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
   expect(await logged()).toHaveLength(3);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-                                                                                  
     agent["stops"].set(String(conversationId), {
       at: Date.now(),
       calls: new Set(["call_github", "call_shell"]),
@@ -1742,7 +1733,7 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
       conversationId,
     );
     await agent["captureToolFailure"]({ id: "call_shell", ...shell }, killed, conversationId);
-                                           
+
     await agent["captureToolFailure"]({ id: "call_next", ...shell }, killed, conversationId);
   });
   const rows = await logged();
@@ -1758,7 +1749,6 @@ it("does not count calls the harness cut off for a steer, a restart or a deliber
 });
 
 it("groups preview errors across ports, times and pages under the current signatures", () => {
-                                                                                                
   const pairs = [
     [
       "Dev server on port 5173 exited at 2026-11-27T10:00:00.000Z; check preview status logs, then use preview start again",
@@ -1872,7 +1862,6 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
     toolFailure(reply({ stdout: "", stderr: "", ...value }), { arguments: { command } });
 
   for (const [command, value] of [
-                                                                                              
     [
       "git status --short; find . -name AGENTS.md -not -path '*/node_modules/*' -not -path '*/.git/*'; rg -n 'Widget|Gadget|render-item|exportItems|itemData\\.size' --glob '!*.lock' --glob '!pnpm-lock.yaml'",
       { stdout: "./AGENTS.md\n./worker/AGENTS.md\n./web/AGENTS.md", exitCode: 1 },
@@ -1885,12 +1874,12 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       'curl -s http://browser.workspace/json/version; echo; hostname -I 2>/dev/null; ls web/node_modules/.bin | grep -i -E "^vite$|playwright|puppeteer"; ls node_modules/.bin | grep -iE "playwright|puppeteer"',
       { stdout: '{"Browser":"Cloudflare Browser Run"}\n10.0.0.1 fd00::11', exitCode: 1 },
     ],
-                                                                         
+
     [
       "python3 - <<'EOF'\np='a.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('a|b', 'c; d'))\nEOF\ngit diff --stat; grep -n 'items' src/routes/items.ts",
       { stdout: " 3 files changed, 38 insertions(+), 27 deletions(-)", exitCode: 1 },
     ],
-                                                                           
+
     [
       "cat AGENTS.md | head -80; echo ----; cd services/api; cat config.* 2>/dev/null | head -60; cat AGENTS.md 2>/dev/null",
       { stdout: '  "name": "api",\n}', exitCode: 1 },
@@ -1903,7 +1892,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       "git ls-files | grep -iE 'docker|compose' ; ls -la; cat AGENTS.md CLAUDE.md 2>/dev/null | head -50; ls .claude .agents 2>/dev/null",
       { stdout: "… `main`. The deploy workflow", exitCode: 2 },
     ],
-                                                                                               
+
     [
       "grep -rho '\"ACCESS_[A-Z_]*\"[^}]*' .cloudflare/output 2>/dev/null | head -4; ls .cloudflare/output/v1/workers/default/",
       {
@@ -1980,7 +1969,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stderr: "bash: line 1: terraform: command not found", exitCode: 127 },
       "tool:shell||command not found: terraform",
     ],
-                                                                       
+
     [
       'grep -n "apt-get\\|python3" Dockerfile | head -20; python3 -c "import yaml" 2>&1; which strings go terraform',
       {
@@ -1995,7 +1984,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stderr: "fatal: git cat-file: could not get object info", exitCode: 128 },
       "tool:shell|128|fatal: git cat-file: could not get object info",
     ],
-                                                                                                  
+
     [
       'cd $(npm root -g)/npm && grep -rn "devEngines" lib | head -20',
       {
@@ -2005,7 +1994,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       },
       "tool:shell|1|bash: line <n>: cd: <path>: no such file or directory",
     ],
-                                                                                          
+
     [
       `cat missing.txt; node -e 'throw new Error("build failed")' 2>&1`,
       {
@@ -2027,7 +2016,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stdout: "Tests 1 failed", exitCode: 1 },
       "tool:shell|1|pnpm",
     ],
-                                                           
+
     [
       "cat missing.txt; pnpm build",
       {
@@ -2042,7 +2031,7 @@ it("skips agent path guesses and silenced probes in shell commands, but logs env
       { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
       "tool:shell|1|pnpm",
     ],
-                                                                
+
     [
       `git status; ${"sed -n '1,80p' src/papercuts.ts; ".repeat(10)}pnpm lint`,
       { stdout: "src/a.ts:1:1 no-unused-vars", exitCode: 1 },
@@ -2103,7 +2092,6 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
   });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-                                                                                        
     const capture = async (
       call: { name: string; arguments?: object },
       result: Parameters<typeof toolFailure>[0],
@@ -2188,7 +2176,7 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     ["system:github-403", 2],
     ["system:github-5xx", 2],
     ["system:push-permission", 2],
-                                                                                           
+
     ["system:workspace-setup", 3],
   ]);
   expect(rows.every((row) => row.last_seen_at !== null && row.resolved_at === null)).toBe(true);
@@ -2202,7 +2190,7 @@ it("logs only Dolly's own infrastructure failures as system papercuts, one open 
     const store = new Papercuts(state.storage.sql);
     const push = store.groups().groups.find((group) => group.source === "system:push-permission");
     expect(push).toMatchObject({ count: 2, sessions: 1 });
-                                                                                             
+
     state.storage.sql.exec(
       "UPDATE app_papercuts SET created_at = ?, last_seen_at = ? WHERE id = ?",
       Date.now() - 2 * 86_400_000,
@@ -2287,10 +2275,10 @@ it("counts tool failures by day, signature and session, and reads the most wides
     record(now - 86_400_000, "a", flaky);
     record(now, "b", flaky, "Example-Org/Other-App");
     record(now, "c", flaky);
-                                                                             
+
     record(now - 31 * 86_400_000, "d", flaky);
     record(now, "c", flaky);
-                                                                                    
+
     record(now, "c", flaky, "example-org/other-app");
 
     vi.spyOn(Date, "now").mockReturnValue(now);
@@ -2353,7 +2341,7 @@ it(
     const bodies: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
       const body = String(init?.body ?? "");
-                                                                                        
+
       const title = body.includes("as a short title");
       const index = title ? calls.length : bodies.length;
 

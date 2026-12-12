@@ -61,7 +61,7 @@ const SessionsMessageSchema = Schema.Struct({
   version: Schema.Number,
   previous: Schema.optional(Schema.Number),
   rows: Schema.optional(Schema.Array(SavedSession)),
-                                                                                          
+
   activities: Schema.optional(Activities),
   sessions: Schema.optional(Activities),
 });

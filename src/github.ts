@@ -191,7 +191,7 @@ const PullDetails = Schema.Struct({
   head: Schema.Struct({
     ref: Schema.String,
     sha: Sha,
-                                                            
+
     repo: Schema.optional(Schema.NullOr(Schema.Struct({ full_name: Schema.String }))),
   }),
   labels: Schema.Array(Schema.Struct({ name: Schema.String })),
@@ -260,17 +260,15 @@ const CheckRunOutput = Schema.NullOr(
 );
 
 const CheckRuns = Schema.Struct({
-                                                                            
   total_count: Schema.optional(Schema.Number),
   check_runs: Schema.Array(
     Schema.Struct({
-                                                                                   
       id: Schema.optional(Schema.Number),
       name: Schema.String,
       status: Schema.String,
       conclusion: Schema.NullOr(Schema.String),
       details_url: Schema.optional(Schema.NullOr(Schema.String)),
-                                                                                     
+
       app: Schema.optional(CheckRunApp),
       output: Schema.optional(CheckRunOutput),
     }),
@@ -296,14 +294,13 @@ const CombinedStatus = Schema.Struct({
 });
 
 const PullHead = Schema.Struct({
-                                                                 
   node_id: Schema.optional(Schema.String),
   html_url: Schema.optional(Schema.String),
   state: Schema.String,
   merged: Schema.optional(Schema.Boolean),
   merged_at: Schema.optional(Schema.NullOr(Schema.String)),
   draft: Schema.optional(Schema.Boolean),
-                                                                          
+
   user: Schema.optional(Schema.Struct({ login: Schema.String })),
   mergeable: Schema.optional(Schema.NullOr(Schema.Boolean)),
   mergeable_state: Schema.optional(Schema.String),
@@ -799,10 +796,10 @@ type CommentSnapshot = {
     reviews: number;
     threads: number;
     unresolved_threads: number | null;
-                                                                                          
+
     images: number;
   };
-                                                                                                
+
   sources: ImageSource[];
   note: string;
   pages: Json[][];
@@ -884,9 +881,9 @@ function pullState(state: string): PullRequestState {
 export type PullCheckCounts = {
   state: PullRequestState;
   headSha: string;
-                                                                                               
+
   counts: { state: string; count: number }[];
-                                                                                        
+
   mergeable?: string;
 };
 
@@ -907,7 +904,7 @@ export function mergeability(
 
 export type CiCheck = {
   name: string;
-                                                                                
+
   status: string;
   conclusion: string | null;
   url?: string;
@@ -954,9 +951,9 @@ export type PullChecks = {
   checks: CiCheck[];
 
   unreviewable?: boolean;
-                                                                                               
+
   mergeability?: Mergeability;
-                                                        
+
   baseRef?: string;
 };
 
@@ -1172,9 +1169,9 @@ type PullRequestEdit = { title?: string; body?: string };
 export type ExecuteOptions = {
   ownThreadsOnly?: boolean;
   head?: string;
-                                                                                   
+
   caller?: number;
-                                                                      
+
   parentOf?: ParentOf;
 
   authority?: DraftAuthority;
@@ -1663,7 +1660,7 @@ function makeGitHub(
         return {
           login: installation.account.login,
           allowed: allowed.includes(installation.account.login.toLowerCase()),
-                                                                                  
+
           pendingApproval:
             pending.permissions.length > gaps.permissions.length ||
             pending.events.length > gaps.events.length,
@@ -1840,7 +1837,7 @@ function makeGitHub(
       };
 
     const format = op.image.split("/")[3];
-                                                                                     
+
     const key = `${crypto.randomUUID()}.${format}`;
     const bytes = yield* attempt("github.screenshot.bytes", () => image.arrayBuffer());
     yield* attempt("github.screenshot.publish", () =>
@@ -1997,7 +1994,7 @@ function makeGitHub(
         public: true,
         redirect_url: `${value.origin}/api/setup/github/callback`,
         default_permissions: GITHUB_APP_GRANT_PERMISSIONS,
-                                                                                                  
+
         default_events: GITHUB_APP_EVENTS,
         hook_attributes: { url: hook, active: true },
       },
@@ -2127,7 +2124,6 @@ function makeGitHub(
 
         return yield* get(path, token);
       }).pipe(
-
         Effect.catchTag("OperationError", (error) =>
           moved(error) ? get(path, "") : Effect.fail(error),
         ),
@@ -2342,7 +2338,7 @@ function makeGitHub(
         fields: {},
         posts: [post(comment)],
       })),
-                                                                                                
+
       ...reviews
         .filter((review) => review.body || review.state !== "COMMENTED")
         .map((review) => ({
@@ -2545,7 +2541,6 @@ function makeGitHub(
     secrets: readonly string[],
   ) =>
     Effect.gen(function* () {
-
       const renderedUrl =
         kind === "github" && rendered?.length === image.count ? rendered[image.ordinal] : undefined;
 
@@ -2886,7 +2881,7 @@ function makeGitHub(
       ).pipe(
         Effect.flatMap(decode(FileResponse)),
         Effect.map(Option.some),
-                                                                                               
+
         Effect.catchTag("OperationError", (error) =>
           error.message === RESPONSE_TOO_LARGE ? Effect.succeedNone : Effect.fail(error),
         ),
@@ -2896,7 +2891,6 @@ function makeGitHub(
         const blob = Option.isSome(file)
           ? { path: file.value.path, sha: file.value.sha }
           : yield* Effect.gen(function* () {
-                                                                                          
               const parent = op.path.split("/").slice(0, -1).map(encodeURIComponent).join("/");
 
               const listing = yield* readObject(
@@ -3003,7 +2997,7 @@ function makeGitHub(
               sha: pull.head.sha,
               repository: pull.head.repo?.full_name ?? null,
             },
-                                                                                               
+
             mergeability:
               pull.state === "open"
                 ? mergeability(pull.mergeable, pull.mergeable_state)
@@ -3260,7 +3254,6 @@ function makeGitHub(
     }
 
     if (op.action === "read_job_log") {
-
       const found = yield* readObject(
         op.repository,
         `/repos/${op.repository}/actions/jobs/${op.job_id}`,
@@ -3460,7 +3453,6 @@ function makeGitHub(
     }
 
     if (op.action === "update_pull_request") {
-                                                                                           
       const changes: PullRequestEdit = {};
 
       if (op.title !== undefined) changes.title = op.title;
@@ -3754,7 +3746,7 @@ function makeGitHub(
           storage.put("github:webhook", {
             secret,
             senders: input.senders,
-                                                                                       
+
             ...(saved?.reviews !== undefined && { reviews: saved.reviews }),
           }),
         );
@@ -3768,7 +3760,7 @@ function makeGitHub(
     body: ArrayBuffer,
     signature: string,
     event: string,
-                                                                 
+
     reviews: boolean,
   ) {
     const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
@@ -4167,7 +4159,7 @@ function makeGitHub(
           !thread.isResolved && !thread.isOutdated && trusted(thread.comments.nodes[0]?.author),
       ).length,
       threadsComplete: !pull.reviewThreads.pageInfo.hasNextPage,
-                                                                                               
+
       automaticReviewOnHead: pull.reviews.nodes.some((review) => {
         const login = review.author?.login ?? "";
 
@@ -4448,7 +4440,7 @@ export class GitHub extends Context.Service<GitHub, ReturnType<typeof makeGitHub
   static readonly layer = (
     storage: DurableObjectStorage,
     images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
-                                                                                                  
+
     borrowed?: BorrowedGitHubState,
   ) => Layer.succeed(GitHub, makeGitHub(githubStore(storage, borrowed), images));
 }

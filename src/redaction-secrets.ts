@@ -1,4 +1,3 @@
-
 export class RedactionSecrets {
   private value: readonly string[] | undefined;
   private loading: Promise<readonly string[]> | undefined;
@@ -24,7 +23,6 @@ export class RedactionSecrets {
     const version = this.version;
 
     const loading = this.read().then((value) => {
-
       if (this.version === version) this.value = value;
 
       return value;

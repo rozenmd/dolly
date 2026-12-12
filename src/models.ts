@@ -90,7 +90,7 @@ export const DefaultModelSetting = Schema.Struct({
   thinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   speed: Schema.optional(Schema.NullOr(Speed)),
   autoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
-                                                                                             
+
   fallbackModel: Schema.optional(Schema.NullOr(SessionModel)),
   fallbackThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   fallbackSpeed: Schema.optional(Schema.NullOr(Speed)),
@@ -111,7 +111,7 @@ export const SessionSettings = Schema.Struct({
   workerThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   workerSpeed: Schema.optional(Schema.NullOr(Speed)),
   workerAutoFallback: Schema.optional(Schema.NullOr(Schema.Boolean)),
-                                                                                         
+
   workerFallbackModel: Schema.optional(Schema.NullOr(SessionModel)),
   workerFallbackThinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
   workerFallbackSpeed: Schema.optional(Schema.NullOr(Speed)),
@@ -128,20 +128,20 @@ export const NewSession = Schema.Struct({
   thinkingLevel: Schema.optional(ThinkingLevel),
   speed: Schema.optional(Speed),
   autoFallback: Schema.optional(Schema.Boolean),
-                                                                                              
+
   workerModel: Schema.optional(SessionModel),
-                                                                                                    
+
   workerThinkingLevel: Schema.optional(ThinkingLevel),
   workerSpeed: Schema.optional(Speed),
   workerAutoFallback: Schema.optional(Schema.Boolean),
-                                                                                            
+
   workerFallbackModel: Schema.optional(SessionModel),
   workerFallbackThinkingLevel: Schema.optional(ThinkingLevel),
   workerFallbackSpeed: Schema.optional(Speed),
   workspace: Schema.optional(WorkspaceInput),
-                                                                           
+
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),
-                                                                                        
+
   orchestrator: Schema.optional(Schema.Boolean),
 
   requestId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),

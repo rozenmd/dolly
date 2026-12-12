@@ -118,7 +118,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });

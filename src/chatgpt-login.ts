@@ -179,7 +179,7 @@ export class ChatGPTProtocol extends Context.Service<
     }),
   ).pipe(
     Layer.provide(FetchHttpClient.layer),
-                                                                                    
+
     Layer.provide(
       Layer.succeed(FetchHttpClient.Fetch, (input, init) => globalThis.fetch(input, init)),
     ),
@@ -384,7 +384,7 @@ export const completeLogin = (input: typeof LoginCallback.Type) =>
                 toCredential(tokens, parsed.clientId, now),
               ),
             ),
-                                                                                              
+
             Effect.map((credential) => ({ credential }) as const),
             Effect.catchIf(
               (error) => error.operation === "chatgpt.token",
@@ -393,7 +393,6 @@ export const completeLogin = (input: typeof LoginCallback.Type) =>
           );
 
         if ("error" in exchanged) {
-                                                                                    
           yield* attempt("login.delete", () => account.storage.delete(LOGIN_KEY));
 
           return { state: "error", error: `${exchanged.error}. Start again.` };
@@ -427,7 +426,6 @@ export const refreshCredential = (credential: OAuthCredential) =>
     const tokens = yield* protocol.refresh({ refresh: credential.refresh, clientId });
 
     return yield* toCredential(
-                                                                                          
       { ...tokens, scope: tokens.scope ?? (scopes ?? []).join(" ") },
       clientId,
       yield* Clock.currentTimeMillis,
@@ -496,7 +494,7 @@ export function chatgptProvider(
         name: "OpenAI (ChatGPT subscription)",
         isSubscription: true,
         loginLabel: "Sign in with ChatGPT",
-                                                                                  
+
         login: () => Promise.reject(new Error("Sign in with ChatGPT from Dolly's settings")),
         toAuth: async (credential) => ({ apiKey: credential.access }),
         refresh,

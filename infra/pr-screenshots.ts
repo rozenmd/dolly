@@ -1,4 +1,3 @@
-                                                                                         
 export const prScreenshotsBucket = {
   name: "dolly-pr-screenshots",
   locationHint: "weur",

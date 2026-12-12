@@ -114,7 +114,7 @@ it.each([true, false])(
       });
 
       await expect.poll(() => feed.frames.at(-1)?.version, { timeout: 3000 }).toBe(version);
-                                                                                               
+
       expect(feed.frames).toContainEqual({ type: "sessions", version: expect.any(Number) });
       const after = await list("pinned");
       expect(after.rows.map((row) => row.id)).toEqual(pinned ? [id] : []);
@@ -137,7 +137,6 @@ it("publishes fresh stored rows at both foreground transitions inside the runnin
   try {
     const checkRow = async (running: boolean) => {
       const row = await runInDurableObject(owner(), async (agent, state) => {
-
         const stored = await agent["storedSessions"](
           "all",
           undefined,

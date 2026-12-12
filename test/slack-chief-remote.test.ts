@@ -543,7 +543,6 @@ async function storedValues(home: string) {
 
 async function sqliteValues(home: string) {
   return runInDurableObject(env.AGENT.getByName(home), async (_, state) => {
-
     const tables = [
       ...state.storage.sql.exec<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'",
@@ -695,7 +694,6 @@ it("refuses a sender the rule refuses, and posts nothing", async () => {
 }, 60_000);
 
 it("refuses every Slack call from a session that is not the chief, without a request", async () => {
-
   await switchChiefOn({ web: true });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -752,7 +750,7 @@ it("answers 503 while the chief's object has not begun, and delivers exactly onc
     await state.storage.put({
       [CHIEF_KEY]: { session: id } satisfies ChiefRecord,
       [homeKey(id)]: sessionObjectNameOf(id),
-                                                                                                     
+
       [sessionOriginKey(id)]: sessionOriginRecord({ kind: "web", at: Date.now() }),
       [`create-open:${id}`]: CHIEF_KEY,
     });
@@ -767,7 +765,7 @@ it("answers 503 while the chief's object has not begun, and delivers exactly onc
   expect(await threadState(home)).toBeUndefined();
 
   await repairNow();
-                                                                                   
+
   await dm("13.1", "hello");
 
   const { id: repaired, home: repairedHome } = await chief();
@@ -901,7 +899,6 @@ it("posts a failed model request in the thread, and clears :eyes:, as the chief 
 }, 90_000);
 
 it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", async () => {
-
   await switchChiefOn();
 
   let open = () => {};
@@ -941,7 +938,6 @@ it("leaves a stopped turn as main's chief does: no reply, and :eyes: still on", 
       .filter((call) => call.method === "reactions.add" || call.method === "reactions.remove")
       .map((call) => `${call.method}:${call.body.name}`),
   ).toEqual(["reactions.add:eyes"]);
-
 }, 90_000);
 
 it("posts the chief's answer to a spawned task's report in the thread that asked", async () => {
@@ -1015,7 +1011,6 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
   };
 
   const cases: [string, () => Promise<{ error: string } | object>][] = [
-                                                                                               
     [
       "channel",
       () => owner.ownerSlackReply(id, { channel: "not a channel!", threadTs: "14.1", text: "hi" }),
@@ -1026,7 +1021,7 @@ it("refuses a Slack call whose shapes or bounds are not what main's chief can po
       () =>
         owner.ownerSlackReply(id, { channel: "D0DM", threadTs: "14.1", text: "x".repeat(3_901) }),
     ],
-                                                                   
+
     ["reaction", () => owner.ownerSlackWorking(id, { channel: "D0DM", ts: "nope", on: true })],
 
     [

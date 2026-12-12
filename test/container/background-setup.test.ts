@@ -8,7 +8,6 @@ it("reads and runs commands during setup, joins once, and saves only the settled
   const config = workspaceConfig({ repository: "fixture/background" }, "background");
 
   try {
-                                                                               
     const seeded = await sandbox.run(`set -eu
 mkdir -p /workspace/repo/.agents
 cd /workspace/repo
@@ -73,7 +72,7 @@ touch /workspace/ready`);
         expect(await state.storage.get("snapshot:checkpoint")).toBeUndefined();
 
         if (!state.container) throw new Error("Missing container");
-                                                                              
+
         const process = await state.container.exec(["touch", "/workspace/release"]);
         expect(await process.exitCode).toBe(0);
       });
@@ -116,7 +115,7 @@ touch /workspace/ready`);
 it("reports failed background setup and cancels a hung process tree on restart", async () => {
   for (const [hook, manifest] of [
     ["echo setup-failed >&2; exit 27", ""],
-                                                                               
+
     ["echo setup-failed >&2; exit 27", '{"packageManager":"notapm@1.0.0"}'],
     ["sleep 600 & echo $! > /workspace/child; wait", ""],
   ]) {
@@ -141,7 +140,6 @@ touch /workspace/ready`),
       await sandbox.prepare(config);
 
       if (hook.includes("setup-failed")) {
-                                                                                          
         expect(await sandbox.waitForDependencies()).toMatchObject({
           state: "warning",
           error: expect.stringContaining(manifest ? "notapm" : "setup-failed"),

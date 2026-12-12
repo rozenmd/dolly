@@ -171,7 +171,6 @@ it("publishes a worker's first facts as a membership change for a warm sidebar",
     agent["env"].DOLLY_TEST = "0";
 
     try {
-
       await agent.sessionsPage("active");
       const warm = await agent.sessionsPage("active");
       const before = agent["sessionsCache"].get("active");
@@ -273,7 +272,6 @@ it("publishes a push in another case as the delta for the row the list holds", a
     agent["env"].DOLLY_TEST = "0";
 
     try {
-                                                                                        
       await agent.sessionFacts({ publicId, seq: 1, row, running: true, at: Date.now() });
       await agent.sessionsPage("active");
       const warm = await agent.sessionsPage("active");
@@ -346,7 +344,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -389,7 +387,7 @@ it("pushes a remote child's row, running state and activity to owner", async () 
 
   expect(first?.publicId).toBe(publicId);
   expect(first?.row.id).toBe(publicId);
-                                                                                        
+
   expect(await stored("owner", `child-parent:${publicId}`)).toBe(await conversationOf(parent));
   expect(first?.row.parentId).toBeUndefined();
 
@@ -667,7 +665,7 @@ it("decides a chief's child from the record it already read, in one read and no 
       title: "Pushed by the worker",
       repository: "",
       updatedAt: Date.now(),
-                                                                                               
+
       automation: "review",
     },
     running: false,
@@ -726,7 +724,7 @@ it("decides a chief's child from the record it already read, in one read and no 
 
   expect(chiefReads()).toHaveLength(1);
   expect(chiefWrites()).toHaveLength(0);
-                                                                                              
+
   expect((await factsOf(second)).row.automation).toBeUndefined();
 
   await runInDurableObject(owner(), (_, state) =>

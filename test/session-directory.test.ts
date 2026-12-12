@@ -172,13 +172,12 @@ function getKeys(call: GetCall): string[] {
 }
 
 beforeEach(async () => {
-
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -234,7 +233,6 @@ it("writes the dev seed's record in the put that seeds it", async () => {
 });
 
 it("adds no storage operation to a web-app session's create", async () => {
-
   await createSession();
 
   const spies = await countStorage();
@@ -375,7 +373,7 @@ it("writes nothing for a later push or a resend, and keeps the first push's inst
   await runInDurableObject(owner(), (_, state) => state.storage.put(sessionDirKey(id), marker));
 
   await push(id, 2);
-                                                                                         
+
   await push(id, 2);
 
   expect(await recordOf(id)).toEqual(marker);

@@ -197,7 +197,6 @@ test(
     };
 
     try {
-
       await setTracker(true);
 
       const existing = await listProjects(true);
@@ -392,7 +391,6 @@ test(
       });
 
       if (capturing) {
-                                                                                                  
         await expect(page.getByText("No archived projects.", { exact: true })).toBeVisible();
         await captureState(page, "archived-empty", ".archived-projects", {
           crop: "element",
@@ -553,7 +551,6 @@ test(
       await expect(page.getByText("Showing loaded matches.", { exact: true })).toBeVisible();
 
       if (capturing) {
-                                                                                                  
         await pagedSearch.fill("Paged issue 49");
         await expect(page.getByText("Showing loaded matches.", { exact: true })).toBeVisible();
         await captureState(page, "showing-loaded", ".issues-inner");
@@ -1142,7 +1139,6 @@ test(
       await page.setViewportSize({ width: 390, height: 844 });
 
       if (capturing) {
-                                                                                               
         await page.locator('button[aria-label="Open navigation"]').click();
         await expect(page.locator(".sidebar-open")).toBeVisible({ timeout: 15_000 });
         await shot(page, "tracker-off-390");
@@ -1192,7 +1188,6 @@ test(
       releaseLoading();
       await page.unroute("**/api/projects/*/issues?**");
     } finally {
-
       for (const code of created) await archive(code).catch(() => {});
 
       await setTracker(false).catch(() => {});

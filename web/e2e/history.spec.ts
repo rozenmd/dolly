@@ -119,7 +119,6 @@ const scrollTop = (page: Page) =>
 test("scrolling back past a long turn's window loads it back to the prompt, keeping the reader's place", async ({
   page,
 }) => {
-                                                                                                
   const asked = await open(page, { rounds: 80, window: 100 });
   await expect(page.getByText("Narration 79", { exact: true })).toBeVisible();
   await expect(page.getByText("Narration 30", { exact: true })).toBeVisible();
@@ -167,7 +166,6 @@ test("scrolling back past a long turn's window loads it back to the prompt, keep
 test("a window too short to scroll loads earlier messages until the prompt shows", async ({
   page,
 }) => {
-                                                                      
   const asked = await open(page, { rounds: 12, window: 2 });
   await expect(page.getByText(PROMPT, { exact: true })).toBeVisible();
   expect(asked).toEqual([23, 3]);

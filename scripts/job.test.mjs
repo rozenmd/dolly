@@ -48,7 +48,7 @@ test(
     assert.equal(result.status, 3);
     assert.equal(result.stdout, "out");
     assert.equal(result.stderr, "err");
-                                                                                                 
+
     assert.deepEqual(
       (({ state, exitCode, stdout, stderr }) => ({ state, exitCode, stdout, stderr }))(
         status(directory),
@@ -126,7 +126,7 @@ test("a command past its deadline is stopped and marked timed out", linux, () =>
 test("a job whose supervisor is gone is lost, and an unknown one is missing", linux, () => {
   const directory = join(root, "lost");
   spawnSync("mkdir", ["-p", directory]);
-                                                                                         
+
   writeFileSync(
     join(directory, "meta.json"),
     JSON.stringify({ supervisorPid: 1, supervisorStart: -1, bootId: "elsewhere", startedAt: 1 }),

@@ -28,7 +28,7 @@ describe("mintPublicId", () => {
     expect(second).not.toBe(first);
     expect(parsePublicId(first)).toBe(first);
     expect(isLegacyUuid(first)).toBe(false);
-                                                                      
+
     expect(isObjectSessionId(first)).toBe(false);
   });
 
@@ -83,7 +83,7 @@ describe("mintObjectSessionId", () => {
     expect(second).not.toBe(first);
     expect(parsePublicId(first)).toBe(first);
     expect(isLegacyUuid(first)).toBe(false);
-                                                                                
+
     expect(isObjectSessionId(first)).toBe(true);
   });
 
@@ -160,7 +160,7 @@ describe("parsePublicId", () => {
     expect(parsePublicId("007")).toBeUndefined();
     expect(parsePublicId("123456789012")).toBeUndefined();
     expect(parsePublicId("000000000000")).toBeUndefined();
-                                                                                            
+
     expect(parsePublicId("1234567890123456")).toBeUndefined();
     expect(parsePublicId("0000000000000000")).toBeUndefined();
   });
@@ -185,7 +185,7 @@ describe("parsePublicId", () => {
 
     for (const length of [1, 11, 13, 14, 15, 17, 18, 20, 24, 32, 36]) {
       expect(parsePublicId(letters(length))).toBeUndefined();
-                                                                                      
+
       expect(parsePublicId(`${letters(length - 1)}1`)).toBeUndefined();
     }
 
@@ -215,7 +215,7 @@ describe("isObjectSessionId", () => {
     expect(isObjectSessionId(letters(17))).toBe(false);
     expect(isObjectSessionId(`session-${mintObjectSessionId()}`)).toBe(false);
     expect(isObjectSessionId("abcdefghij12345-")).toBe(false);
-                                                                                              
+
     expect(isObjectSessionId("ABCDEFGHIJ123456")).toBe(false);
   });
 });

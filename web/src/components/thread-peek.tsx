@@ -23,14 +23,14 @@ export function ThreadPeek({
   lookup: (id: string) => ThreadSession | undefined;
   onBack: () => void;
   onOpenFull: (id: string) => void;
-                                                           
+
   onOpenThread: (id: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<{ id: string; value: typeof Snapshot.Type }>();
   const [error, setError] = useState("");
   const [choices] = useState(() => new Map<string, Map<string, boolean>>());
   const scroll = useRef<HTMLDivElement>(null);
-                                                                                                        
+
   const follow = useRef(false);
   const view = snapshot?.id === id ? snapshot.value : undefined;
   const turns = view ? turnsFromSnapshot(view) : [];
@@ -199,7 +199,7 @@ function ThreadReply({ id }: { id: string }) {
           placeholder="Message this thread"
           rows={1}
           value={text}
-                                                                                               
+
           readOnly={pending}
           onChange={(event) => {
             setText(event.target.value);

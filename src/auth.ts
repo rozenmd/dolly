@@ -21,7 +21,7 @@ const REVOKED_PREFIX = "auth:revoked:";
 const AUTH_KEYS: SigningKeyPolicy = {
   prefix: "auth:signing:",
   periodMs: SIGNING_PERIOD_MS,
-                                                                                     
+
   retentionMs: ACCESS_TTL_MS,
 };
 
@@ -81,7 +81,6 @@ export type Renewed =
     }
   | { readonly state: "none" }
   | { readonly state: "owner-mismatch" }
-                                                                                                
   | { readonly state: "unavailable" };
 
 function base64url(bytes: Uint8Array) {
@@ -106,7 +105,6 @@ function instant(now: number) {
 }
 
 export class Auth extends DurableObject<Env> {
-
   private async ring(now: number) {
     const ring = await signingKeyRing(this.ctx.storage, AUTH_KEYS, now);
 

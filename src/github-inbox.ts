@@ -51,11 +51,11 @@ export const GitHubThreads = defineDoc<{
     {
       id: ConversationId;
       events: Record<string, TaskId<null>>;
-                                                                                         
+
       after?: TaskId<null>;
     }
   >;
-                                                              
+
   latestReview?: Record<string, TaskId<null>>;
 }>({
   kind: "app.github-threads",
@@ -90,11 +90,10 @@ export type HandoffOwner =
   | { kind: "remote"; publicId: string };
 
 export type HandoffDeps = {
-
   reviewer: (review: Review) => Effect.Effect<{ prompt: string } | undefined, OperationError>;
-                                                                                              
+
   head: (review: Review) => Effect.Effect<PullHead, OperationError>;
-                                                                                    
+
   pull: (review: Review) => Effect.Effect<PullReviewContext, OperationError>;
 
   owner: (review: Review) => Promise<HandoffOwner | "unavailable" | undefined>;
@@ -103,9 +102,9 @@ export type HandoffDeps = {
     publicId: string,
     message: { requestId: string; content: string },
   ) => Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
-                                                                                         
+
   slackNotice: ReturnType<typeof slackNotice>;
-                                   
+
   comment: (review: Review, body: string) => Effect.Effect<void, OperationError>;
 };
 
@@ -141,12 +140,11 @@ export function githubDelivery({
   finished,
   handoff,
 }: {
-                                                                                             
   reply: (
     event: GitHubDelivery,
     text: string,
   ) => Effect.Effect<"posted" | "superseded", OperationError>;
-                                                                                                           
+
   finished: (event: GitHubDelivery) => Effect.Effect<void, OperationError>;
   handoff: HandoffDeps;
 }) {
@@ -524,7 +522,6 @@ export function githubDelivery({
             const message = remote;
 
             if (message) {
-
               const sent = yield* attempt("github.handoff.remote", () =>
                 handoff.remote(message.publicId, {
                   requestId: message.requestId,
@@ -544,7 +541,6 @@ export function githubDelivery({
                 const attempts = (task.state.checkpoint.attempts ?? 0) + 1;
 
                 if (sent.permanent === true) {
-
                   if (
                     !recorded?.unavailableAnnounced &&
                     message.plan.kind === "fix" &&
@@ -638,7 +634,6 @@ export function githubDelivery({
                 ),
               );
           }).pipe(
-                                                                                             
             Effect.catchTag("OperationError", (error) =>
               Effect.logError({
                 event: "github_review_handoff_failed",
@@ -672,7 +667,7 @@ export const admitGitHub = Effect.fn("GitHub.admit")(function* (
   delivery: ReturnType<typeof githubDelivery>,
   event: GitHubDelivery,
   agent: IntakeAgent,
-                                                                                                  
+
   started?: (tx: Tx, conversationId: ConversationId, taskId: TaskId<null>) => Promise<void>,
 ) {
   return yield* attempt("github.intake", () =>

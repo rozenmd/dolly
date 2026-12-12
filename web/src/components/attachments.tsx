@@ -43,7 +43,6 @@ export function useAttachmentInput(
     add,
     reading,
     onPaste(event: ClipboardEvent) {
-                                                                
       const files = Array.from(event.clipboardData.files);
 
       if (!files.length) return;
@@ -108,7 +107,7 @@ export function AttachmentTray({
   attachments: readonly Attachment[];
   disabled?: boolean;
   onRemove: (id: string) => void;
-                                                                                                
+
   onPreview: (item: Attachment & { kind: "image" }, opener: HTMLElement) => void;
 }) {
   if (!attachments.length) return null;

@@ -8,7 +8,6 @@ it("installs the declared Node before the setup hook and still installs dependen
   const config = workspaceConfig({ repository: "fixture/node-runtime" }, "node-runtime");
 
   try {
-
     expect(
       await sandbox.run(`set -eu
 mkdir -p /workspace/repo/.agents

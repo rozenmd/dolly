@@ -274,7 +274,7 @@ it("searches every session's transcript, ranked and paged, with labelled hits", 
       expect.objectContaining({ session: sighting, role: "user", repository: null }),
     ]),
   );
-                                                                                    
+
   expect(paged.some((hit) => hit.session === reader)).toBe(false);
 
   expect(hitsOf(tools).length).toBeGreaterThan(0);

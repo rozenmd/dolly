@@ -163,7 +163,7 @@ it("reads live Claude usage including model-scoped weekly limits", async () => {
     ],
   });
   expect(fetch).toHaveBeenCalledTimes(1);
-                                                                            
+
   expect((await usage())["anthropic"]?.usage?.source).toBe("live");
   expect(fetch).toHaveBeenCalledTimes(1);
 });
@@ -251,7 +251,7 @@ it("uses the connected-app credential for ChatGPT when a leftover Codex credenti
     });
     await state.storage.put("chatgpt:sign-in", "codex");
   });
-                                                                
+
   await abortAllDurableObjects();
 
   const model = mockFetch(async () => chatgptReply("Hello from the connected app"));

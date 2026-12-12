@@ -221,7 +221,7 @@ beforeEach(async () => {
       refresh: "test-refresh",
       expires: Date.now() + 3_600_000,
     });
-                                                                                               
+
     await state.storage.put("credential:anthropic", { type: "api_key", key: claudeToken });
     await state.storage.put("usage:anthropic", {
       providerId: "anthropic",
@@ -278,7 +278,6 @@ it("reports subscription usage and rate-limits live refreshes", async () => {
 });
 
 it("lists and reads other web sessions, redacting credentials", async () => {
-
   const retiredCodex = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-retired-codex" }, exp: 9_999_999_999 }))}.signature`;
 
   model([
@@ -314,7 +313,7 @@ it("lists and reads other web sessions, redacting credentials", async () => {
     total: 1,
     sessions: [{ id: alpha, running: false, archived: false }],
   });
-                                                                                     
+
   expect(listed).toMatchObject({
     sessions: [{ title: expect.stringContaining("Alpha migration, token [redacted]") }],
   });
@@ -327,7 +326,7 @@ it("lists and reads other web sessions, redacting credentials", async () => {
     ],
   });
   expect(JSON.stringify([listed, read])).not.toContain(access.slice(0, 20));
-                                                                                                 
+
   expect(JSON.stringify([listed, read])).not.toContain(retiredCodex.slice(0, 20));
   expect(read).toMatchObject({
     messages: [
@@ -339,7 +338,6 @@ it("lists and reads other web sessions, redacting credentials", async () => {
 });
 
 it("lists orchestrators by their area, however many newer sessions there are", async () => {
-
   expect((await SELF.fetch("https://worker/api/sessions", { headers })).status).toBe(200);
 
   model([
@@ -468,7 +466,7 @@ it("lists the owner's work by default and titles reviews by pull request", async
   });
 
   expect(everything).toMatchObject({ ok: true, kind: "all" });
-                                                                             
+
   expect(everything).toMatchObject({
     sessions: expect.arrayContaining(
       [work, review, nightly, reader, asked, worker].map((id) => expect.objectContaining({ id })),
@@ -623,11 +621,10 @@ it("reads a hosted worker's transcript through its own object, and answers its o
   const mcpSecret = "mcp-header-secret-123456";
 
   const ids = { parent: "", hosted: "", other: "" };
-                                                                                                
+
   const at = { first: 0, second: 0, last: 0 };
 
   model([
-
     () => answer(`Hosted child finished with token ${access} and ${mcpSecret}`),
     () => answer("Hosted child two done"),
 
@@ -648,7 +645,7 @@ it("reads a hosted worker's transcript through its own object, and answers its o
       limit: 3,
       maxChars: 100,
     })),
-                                                                                             
+
     dolly(() => ({ action: "read_session", session: ids.parent })),
     () => answer("Read the hosted transcript"),
   ]);
@@ -713,7 +710,7 @@ it("reads a hosted worker's transcript through its own object, and answers its o
     ok: true,
     sessions: expect.arrayContaining([expect.objectContaining({ id: hosted })]),
   });
-                                                                                
+
   expect(parentRead).toMatchObject({ ok: true, session: { id: parent }, messages: [] });
 
   expect(hostedRead).toMatchObject({
@@ -752,7 +749,7 @@ it("reads a hosted worker's transcript through its own object, and answers its o
   });
   expect(whole).not.toHaveProperty("transcriptUnavailable");
   expect(JSON.stringify(whole.messages)).not.toContain(access.slice(0, 20));
-                                                                                                   
+
   expect(JSON.stringify(whole.messages)).not.toContain(mcpSecret);
 
   expect(newest).toMatchObject({ ok: true, olderMessagesOmitted: true, nextBefore: at.last });
@@ -781,9 +778,9 @@ it("reads a hosted worker's transcript through its own object, and answers its o
 
 it("bounds what a hosted read crosses, and refuses a home that names another object", async () => {
   const ids = { hosted: "", other: "" };
-                                                                                            
+
   const oversized = `Oversized answer ${"x".repeat(1_200_000)}`;
-                                                                                              
+
   const omitted = oversized.length - 2_000;
 
   model([
@@ -841,7 +838,7 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
 
   expect(bounded).toMatchObject({ ok: true, session: { id: hosted } });
   expect(JSON.stringify(bounded.messages).length).toBeLessThan(45_000);
-                                                                                                   
+
   expect(JSON.stringify(bounded)).toContain(`[${omitted} more characters]`);
   expect(JSON.stringify(bounded).match(/more characters\]/g)).toHaveLength(1);
 
@@ -862,7 +859,6 @@ it("bounds what a hosted read crosses, and refuses a home that names another obj
 }, 90_000);
 
 it("fits one large entry in the window, escaped size and all", async () => {
-
   const csv = `id,name\n${"1,example\n".repeat(1_995)}`;
   const limits = { maxChars: 20_000, maxTotalChars: 40_000, around: undefined, after: undefined };
 
@@ -904,7 +900,6 @@ it("fits one large entry in the window, escaped size and all", async () => {
 });
 
 it("bounds a window that claims to be bounded but is not", async () => {
-
   const oversized = "y".repeat(200_000);
 
   const bounded = boundWindow(
@@ -930,7 +925,6 @@ it("warns a hosted worker that reads private text from a public checkout", async
   const ids = { other: "" };
 
   model([
-                                                            
     () => answer("Private work done"),
     () => answer("Hosted child done"),
 
@@ -1028,7 +1022,6 @@ it("refuses a hosted worker whose parent started in a Slack thread", async () =>
 }, 90_000);
 
 it("reads a session hosted in its own object from its pushed facts, never as a number", async () => {
-
   const publicRepo = "example-org/open-site";
   const privateRepo = "example-org/secret-app";
 
@@ -1154,7 +1147,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
     privateSession: expect.stringContaining(PUBLIC_WRITE_RULE),
   });
   expect(hostedRead).not.toHaveProperty("transcriptUnavailable");
-                                                                               
+
   expect(hostedEmptyRead).toMatchObject({
     ok: true,
     session: { id: hostedNothing, repository: null },
@@ -1186,7 +1179,7 @@ it("reads a session hosted in its own object from its pushed facts, never as a n
       expect.stringContaining("describe this object's own index only"),
     ]),
   });
-                                                                                   
+
   expect(searchedMissing).toMatchObject({
     ok: false,
     error: expect.stringContaining(ids.missing),
@@ -1254,12 +1247,12 @@ function searchDeps(options: {
   attached?: [number, string[]][];
   visibilities?: Record<string, Visibility>;
   caller?: string;
-                                                                                   
+
   remoteSession?: SavedSession;
   remoteTail?: TailWindow;
   canReadSessions?: boolean;
   homedSearch?: SelfQueryDeps["homedSearch"];
-                                                                                           
+
   homedAnswer?: unknown;
 }): SelfQueryDeps {
   const hits = options.hits ?? [];
@@ -1431,7 +1424,6 @@ it("answers a single-session search_sessions with no search objects exactly as b
 });
 
 it("interleaves this object's page and each search object by rank position", async () => {
-
   const deps = searchDeps({
     ...searchFixture(),
     hits: [11, 12, 13, 14].map((entry) => localSearchHit(1, entry, `local ${entry}`)),
@@ -1462,7 +1454,6 @@ it("interleaves this object's page and each search object by rank position", asy
 });
 
 it("pages through a merged answer without duplicates or gaps", async () => {
-
   const local = Array.from({ length: 120 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
@@ -1502,7 +1493,6 @@ it("pages through a merged answer without duplicates or gaps", async () => {
 });
 
 it("answers the last page before 250 short, and pages locally only past it", async () => {
-                                                                                                    
   const fusedEntry = (index: number) => (index % 2 === 0 ? index / 2 + 1 : 900 + (index - 1) / 2);
 
   const local = Array.from({ length: 300 }, (_, index) =>
@@ -1578,7 +1568,6 @@ it("answers the last page before 250 short, and pages locally only past it", asy
 });
 
 it("does not advertise a page a cut source cannot fill", async () => {
-
   const local = Array.from({ length: 20 }, (_, index) =>
     localSearchHit(1, index + 1, `local ${index}`),
   );
@@ -1737,7 +1726,6 @@ it("still post-filters kind when a source applied the repository filter", async 
 });
 
 it("finds a post-filtered hit a later page would otherwise promote", async () => {
-
   const deps = searchDeps({
     ...searchFixture(),
     hits: [localSearchHit(1, 1, "local one notes"), localSearchHit(1, 2, "local two notes")],
@@ -2000,7 +1988,6 @@ it("never asks a search object for a caller that may not read sessions", async (
 });
 
 it("keeps a public-only page from ending at a hit the recheck drops", async () => {
-
   const ranked = [
     homedSearchHit(HOMED_TWO.id, 41, "now private notes", SEARCH_TIME, 1),
     homedSearchHit(HOMED_ONE.id, 21, "still public notes", SEARCH_TIME, 2),
@@ -2039,7 +2026,6 @@ it("keeps a public-only page from ending at a hit the recheck drops", async () =
 });
 
 it("drops a proven public hit whose own row's repository is not public", async () => {
-
   const deps = searchDeps({
     ...searchFixture(),
     homedSearch: async () => [
@@ -2063,7 +2049,6 @@ it("drops a proven public hit whose own row's repository is not public", async (
 });
 
 it("drops a hit its source's repository echo does not cover", async () => {
-
   const deps = searchDeps({
     ...searchFixture(),
     hits: [localSearchHit(1, 11, "local notes")],

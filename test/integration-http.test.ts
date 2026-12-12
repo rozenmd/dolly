@@ -155,7 +155,6 @@ it("follows an anonymous read of a renamed public repository within api.github.c
 });
 
 it("never follows a credentialed redirect, so a token stays scoped to the repository it was checked for", async () => {
-                                                                                           
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json(
       { message: "Moved Permanently" },

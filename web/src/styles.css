@@ -560,7 +560,7 @@ select.input {
     opacity: 1;
     pointer-events: auto;
   }
-  
+
   .workspace-item:has(.workspace-archive) .workspace-time {
     opacity: 0;
   }
@@ -586,7 +586,6 @@ select.input {
   }
 }
 @media (max-width: 760px) {
-  
   .workspace-children .workspace-archive {
     height: 28px;
   }
@@ -726,7 +725,7 @@ select.input {
 .conversation-scroll {
   flex: 1;
   overflow-y: auto;
-  
+
   overflow-anchor: none;
 }
 
@@ -893,7 +892,6 @@ select.input {
   white-space: nowrap;
 }
 .prompt-bubble {
-
   max-width: 100%;
   min-width: 0;
   padding: 10px 16px;
@@ -2782,11 +2780,11 @@ code.summary-label {
   .issues-view {
     padding: 24px;
   }
-  
+
   .issues-collapse {
     min-height: 44px;
   }
-  
+
   .issues-row {
     grid-template-areas:
       "key project time"
@@ -2877,7 +2875,7 @@ code.summary-label {
     justify-content: center;
     align-self: stretch;
   }
-  
+
   .issue-tracker-row {
     min-height: 44px;
   }
@@ -2990,7 +2988,7 @@ code.summary-label {
   border-color: rgb(255 255 255 / 9%);
   border-radius: 18px;
   box-shadow: 0 24px 64px rgb(0 0 0 / 55%);
-  
+
   overflow: visible;
 }
 .new-session-modal::backdrop {
@@ -4950,7 +4948,7 @@ label.connection-row {
   .automation-row .automation-head {
     flex-wrap: wrap;
   }
-  
+
   .automation-row .automation-head.no-run {
     flex-wrap: nowrap;
   }

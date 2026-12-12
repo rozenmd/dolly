@@ -1,4 +1,3 @@
-
 import { join } from "node:path";
 import {
   afterAll,
@@ -43,7 +42,7 @@ beforeEach(async () => {
     connection = await CdpConnection.connect(endpoint, process.env.BROWSER_CDP_TOKEN);
 
   current = await Page.create(connection, process.env.E2E_PAGE_URL ?? baseURL, baseURL);
-                                                                                   
+
   await current.routeWebSocket("**/api/events", () => {});
 });
 

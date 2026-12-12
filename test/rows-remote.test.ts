@@ -81,7 +81,7 @@ const callsOf = (report: RowsReport) => reportTotals(report).calls;
 
 beforeEach(async () => {
   await reset();
-                                                                                                     
+
   resetSessionHomesForTests();
 });
 
@@ -145,7 +145,7 @@ it("reports each object's SQLite database size, growing with what the object sto
 
   expect(Number.isInteger(ownerBefore.databaseSize)).toBe(true);
   expect(ownerBefore.databaseSize).toBeGreaterThan(0);
-                                                                               
+
   expect(ownerBefore.databaseSize).toBe(await stored(owner()));
 
   const sessionBefore = await read<RowsReport>(`/api/debug/rows/${publicId}?hours=1`);
@@ -232,7 +232,6 @@ it("refuses to read a home that does not name the session's own object", async (
 });
 
 it("404s a 16-character id no spawn recorded, instead of reporting an empty object's meter", async () => {
-
   const guessed = mintObjectSessionId();
 
   await signIn();
@@ -349,7 +348,7 @@ it("lists a session object that never answers, instead of waiting for it for eve
   expect(report.sessions.filter((session) => "error" in session)).toEqual([
     { id: hung, error: expect.stringContaining("did not answer within 3000 ms") },
   ]);
-                                                        
+
   expect(sessionTotals(report, answers).rowsRead).toBeGreaterThanOrEqual(2);
 }, 40_000);
 
@@ -468,7 +467,6 @@ it("flushes calls alone into the hour entry, from the alarm's one-a-minute check
 });
 
 it("flushes calls alone from the next counted call, on the statement path's minute cadence", async () => {
-
   const stored = await runInDurableObject(
     env.AGENT.getByName(`rows-calls-${crypto.randomUUID()}`),
     async (_agent, state) => {
@@ -486,7 +484,7 @@ it("flushes calls alone from the next counted call, on the statement path's minu
 
         vi.setSystemTime(new Date("2026-01-09T10:01:00.000Z"));
         meter.count("sessionFacts");
-                                                                                                 
+
         await meter.flush();
 
         return [

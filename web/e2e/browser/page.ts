@@ -298,9 +298,9 @@ export class Page {
   private address = "about:blank";
   private readonly finishedListeners: ((request: Request) => void)[] = [];
   private readonly errorListeners: ((error: Error) => void)[] = [];
-                                                                                        
+
   private pointerScript?: string;
-                                                                               
+
   readonly handlerErrors: unknown[] = [];
   readonly keyboard = {
     press: (key: string) => this.press(key),
@@ -308,7 +308,7 @@ export class Page {
   readonly mouse = {
     move: (x: number, y: number) =>
       this.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
-                                                                                                
+
     wheel: (x: number, y: number, deltaY: number) =>
       this.session.send("Input.dispatchMouseEvent", {
         type: "mouseWheel",
@@ -696,7 +696,6 @@ export class Page {
       const headers: { name: string; value: string }[] = [];
 
       response.headers.forEach((value, name) => {
-                                                                                       
         if (
           !["content-encoding", "content-length", "transfer-encoding", "set-cookie"].includes(name)
         )

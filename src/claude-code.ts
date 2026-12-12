@@ -86,9 +86,7 @@ export class ClaudeCode extends DurableObject<Env> {
         await health.body?.cancel();
 
         if (health.ok) return container;
-      } catch {
-                                                       
-      }
+      } catch {}
 
       await scheduler.wait(250);
     }

@@ -1,9 +1,8 @@
 import { useEffect, useRef, type RefObject } from "react";
 
 export type DropTarget = {
-                                                                 
   add: (files: Iterable<File>) => void | Promise<void>;
-                                                          
+
   focus: () => void;
 };
 

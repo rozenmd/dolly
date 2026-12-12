@@ -125,7 +125,7 @@ test("lists one row per workspace with its sessions as tabs", async ({ page }) =
 
   await expect(sidebar(page).locator(".workspace-row")).toHaveCount(2);
   await expect(sidebar(page)).not.toContainText("Write the migration");
-                                                                                    
+
   await expect(sidebar(page).locator(".workspace-child")).toHaveText(/Investigate the flaky test/);
   await expect(tabs(page)).toHaveCount(2);
   await expect(tabs(page).first()).toHaveText("Coordinate the release");
@@ -156,7 +156,6 @@ test("lists one row per workspace with its sessions as tabs", async ({ page }) =
 test("opens workspace and session links, spawned sessions in their root's workspace", async ({
   page,
 }) => {
-                                                           
   await page.goto("/workspace/w2");
   await expect(heading(page, "Polish the settings page")).toBeVisible();
   await expect.poll(() => path(page)).toBe("/workspace/w2/session/other");
@@ -164,7 +163,7 @@ test("opens workspace and session links, spawned sessions in their root's worksp
   await page.goto("/workspace/w1/session/child");
   await expect(heading(page, "Investigate the flaky test")).toBeVisible();
   await expect(page.getByText("Prompt for child")).toBeVisible();
-                                                                           
+
   await expect(sidebar(page).locator(".workspace-child.active")).toHaveText(
     /Investigate the flaky test/,
   );
@@ -211,7 +210,7 @@ test("archives and restores a whole workspace", async ({ page }) => {
   await row
     .getByRole("button", { name: "Archive workspace: Coordinate the release", exact: true })
     .click();
-                                                                         
+
   await expect.poll(() => updates.length).toBe(2);
   expect(updates).toContainEqual({ id: "root", archived: true });
   expect(updates).toContainEqual({ id: "sibling", archived: true });

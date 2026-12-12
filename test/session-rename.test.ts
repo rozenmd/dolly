@@ -18,7 +18,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     });
   });
-                                                                                      
+
   mockFetch(async () => Response.json({}));
 });
 
@@ -113,7 +113,6 @@ it("requires the signed-in owner", async () => {
 });
 
 it("keeps the chief of staff titled by its name", async () => {
-                                                               
   const chief = (await list()).find((session) => session.chief);
   expect(chief).toBeDefined();
 

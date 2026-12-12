@@ -254,7 +254,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -666,7 +666,7 @@ it("with an empty allowlist, no spawn goes remote", async () => {
 
   expect(await owner().sessionObjects()).toEqual({ enabled: true, parents: [] });
   expect(await owner().homeOf(spawned.id)).toBeUndefined();
-                                                                                        
+
   expect(await owner().hasHomes()).toBe(false);
   expect(await conversations("owner")).toHaveLength(2);
 }, 30_000);
@@ -684,7 +684,7 @@ it("reads a stored boolean from before the allowlist existed as on for every spa
   const spawned = await spawnChild(parent, "Goes remote");
 
   expect(await owner().homeOf(spawned.id)).toBe(sessionObjectNameOf(spawned.id));
-                                                               
+
   expect(await stored("owner", "settings:session-objects")).toBe(true);
 }, 30_000);
 
@@ -745,7 +745,6 @@ it("reads a stored setting that is not the expected value as off", async () => {
 }, 30_000);
 
 it("refuses an invalid or over-long allowlist in setSessionObjects", async () => {
-
   await runInDurableObject(owner(), async (agent) => {
     await expect(
       agent["setSessionObjects"](

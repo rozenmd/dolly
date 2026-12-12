@@ -38,7 +38,7 @@ it("pins browser routing to one hostname and strips application credentials but 
   for (const header of ["authorization", "cf-access-client-secret"])
     expect(forwarded?.headers.get(header)).toBeNull();
   expect(forwarded?.headers.get("accept")).toBe("text/html");
-                                                                                
+
   expect(forwarded?.headers.get("cookie")).toBe("app-cookie=1; __Host-session=s; __Secure-csrf=c");
 });
 
@@ -160,7 +160,7 @@ it("forwards WebSocket upgrades with their cookies but without credentials or fo
 
   for (const header of ["authorization", PREVIEW_TOKEN_HEADER, BROWSER_PORT_HEADER])
     expect(forwarded?.headers.get(header)).toBeNull();
-                                                                         
+
   expect(previewRequest(new Request("ws://scoped.test/"), "scoped.test")).toBeNull();
   expect(previewRequest(upgrade("ws://other.test/"), "scoped.test")).toBeNull();
   expect(previewRequest(upgrade("wss://scoped.test/"), "scoped.test")).toBeNull();
@@ -184,11 +184,11 @@ it("refuses sandbox WebSocket upgrades without a live capability, without starti
     );
     expect((await upgrade({ Upgrade: "websocket" })).status).toBe(404);
     expect((await upgrade({ Upgrade: "websocket", [BROWSER_PORT_HEADER]: "80" })).status).toBe(404);
-                                                                                  
+
     expect((await upgrade({ Upgrade: "websocket", [BROWSER_PORT_HEADER]: "3000" })).status).toBe(
       503,
     );
-                                                                                             
+
     expect(
       (
         await upgrade({
@@ -256,7 +256,7 @@ it("revokes preview capability before stopping its process without replacing wor
     });
     await instance.previewStop();
     expect(killed).toBe(15);
-                                                                                            
+
     await expect(duringKill).rejects.toThrow("use preview start again");
     await expect(instance.previewCapability()).rejects.toThrow(
       "Preview on port 3000 was stopped at",
@@ -280,7 +280,7 @@ it("explains an expired preview instead of reporting no active preview", async (
     const startedAt = Date.now() - PREVIEW_TTL_MS - 1000;
     const expiresAt = startedAt + PREVIEW_TTL_MS;
     await state.storage.put(PREVIEW_RECORD_KEY, { port: 3000, startedAt, expiresAt });
-                                                                 
+
     Object.assign(instance, {
       preview: {
         token: "private",
@@ -306,7 +306,7 @@ it("explains a preview lost to a sandbox restart or eviction", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   await runInDurableObject(sandbox, async (instance, state) => {
     const startedAt = Date.now() - 60_000;
-                                                                        
+
     await state.storage.put(PREVIEW_RECORD_KEY, {
       port: 5173,
       startedAt,
@@ -398,7 +398,7 @@ it("does not report a preview that ended while status probed it", async () => {
     Object.assign(instance, {
       preview,
       livePreview: () => (preview.exited ? undefined : preview),
-                                            
+
       previewAnswers: async () => {
         preview.exited = true;
 

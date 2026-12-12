@@ -1,4 +1,3 @@
-
 export class SessionStartKey {
   private current?: { of: string; key: string };
 

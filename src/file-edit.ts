@@ -1,4 +1,3 @@
-                                                                                               
 export type DiffStats = { readonly added: number; readonly removed: number };
 
 export type Edit = {

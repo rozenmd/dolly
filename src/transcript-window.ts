@@ -80,7 +80,6 @@ const INDEX_PROMPT_CHARS = 2000;
 const INDEX_REPLY_CHARS = 1200;
 
 export type IndexedPrompt = {
-                                                                    
   id: string;
   text: string;
   at?: number;
@@ -130,7 +129,6 @@ export async function promptIndex(
     );
 
     for (const entry of page.items) {
-
       const compaction = compactionSummary(entry) !== undefined;
 
       for (const [index, message] of (entry.model ?? []).entries()) {

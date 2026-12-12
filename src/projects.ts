@@ -219,7 +219,7 @@ const CreateProject = Schema.Struct({
 const EnsureGeneralProject = Schema.Struct({
   ownerSession: Schema.optional(SessionName),
   requestId: RequestId,
-                                                                                           
+
   bootstrap: Schema.optional(Schema.Boolean),
 });
 
@@ -248,7 +248,7 @@ const SetSettings = Schema.Struct({ enabled: Schema.Boolean });
 
 const SetCode = Schema.Struct({
   code: Code,
-                                                                                            
+
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   requestId: RequestId,
 });
@@ -416,9 +416,9 @@ const StoredProject = Schema.Struct({
   ownerSession: Schema.NullOr(Schema.String),
   createdAt: Schema.Finite,
   archivedAt: Schema.NullOr(Schema.Finite),
-                                                                                                           
+
   objectName: Schema.optional(Schema.String),
-                                                                                                   
+
   counts: Schema.optional(
     Schema.Struct({ needsYou: Schema.Finite, inReview: Schema.Finite, done: Schema.Finite }),
   ),
@@ -430,9 +430,9 @@ const StoredIssue = Schema.Struct({
   number: Schema.Finite,
   code: Schema.String,
   key: Schema.String,
-                                                                                    
+
   epicNumber: Schema.optional(Schema.NullOr(Schema.Finite)),
-                                                                          
+
   sessionId: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
@@ -553,7 +553,7 @@ export type SettingsAnswer = { readonly enabled: boolean };
 export type DescribeAnswer = {
   readonly code: string;
   readonly schemaVersion: number;
-                                                                                               
+
   readonly codeRevision: number;
   readonly counts: ProjectCounts;
 };
@@ -563,9 +563,9 @@ export type ProjectAnswer = { readonly project: ProjectRecord };
 export type ResolveAnswer = {
   readonly code: string;
   readonly objectName: string;
-                                                                                         
+
   readonly codeRevision: number;
-                                                               
+
   readonly archivedAt: number | null;
 };
 
@@ -578,7 +578,7 @@ export type IssueRecord = {
   readonly code: string;
   readonly key: string;
   readonly epicNumber: number | null;
-                                                                            
+
   readonly sessionId: string | null;
   readonly title: string;
   readonly description: string | null;
@@ -603,14 +603,14 @@ export type IssueThreadAnswer = {
   readonly issue: IssueRecord;
   readonly comments: CommentRecord[];
   readonly pulls: LinkedPullRecord[];
-                                                                                                
+
   readonly nextAfter: number | null;
 };
 
 export type IssueListAnswer = {
   readonly issues: IssueRecord[];
   readonly counts: ProjectCounts;
-                                                                                            
+
   readonly nextAfter: IssueCursor | null;
 };
 
@@ -631,19 +631,19 @@ export type EpicUpdateAnswer = {
 export type EpicThreadAnswer = {
   readonly epic: EpicRecord;
   readonly comments: CommentRecord[];
-                                                                                                
+
   readonly nextAfter: number | null;
 };
 
 export type EpicListAnswer = {
   readonly epics: EpicRecord[];
-                                                                                                 
+
   readonly nextAfter: number | null;
 };
 
 export type LinkedPullsAnswer = {
   readonly pulls: readonly LinkedPullRecord[];
-                                                                        
+
   readonly removed?: boolean;
 };
 
@@ -995,7 +995,7 @@ export type ProjectsEvent = {
   readonly type: "projects";
 
   readonly version: number;
-                                                                                                  
+
   readonly codes?: readonly string[];
 };
 
@@ -1080,7 +1080,6 @@ function replay<A>(schema: Schema.ConstraintDecoder<A>, result: string, requestI
 }
 
 export class Projects extends DurableObject<Env> {
-                                                                                    
   private readonly role: Role | undefined;
 
   private initialized = false;
@@ -1212,7 +1211,6 @@ export class Projects extends DurableObject<Env> {
     if (version >= SCHEMA_VERSION) return;
 
     if (role.kind === "project") {
-
       const columns = this.columnsOf(sql, "issue");
 
       if (!columns.has("session_id")) sql.exec("ALTER TABLE issue ADD COLUMN session_id TEXT");
@@ -1351,9 +1349,7 @@ export class Projects extends DurableObject<Env> {
     for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
       try {
         socket.send(body);
-      } catch {
-                                                                                  
-      }
+      } catch {}
     }
   }
 
@@ -1361,9 +1357,7 @@ export class Projects extends DurableObject<Env> {
     for (const socket of this.ctx.getWebSockets(FEED_TAG)) {
       try {
         socket.close(1000, reason);
-      } catch {
-                           
-      }
+      } catch {}
     }
   }
 
@@ -1615,7 +1609,6 @@ export class Projects extends DurableObject<Env> {
   }
 
   async createProject(now: number, value: typeof CreateProject.Type): Promise<ProjectAnswer> {
-
     const { sql } = this.directory("createProject");
     const at = instant(now);
     const decoded = Schema.decodeUnknownOption(CreateProject)(value);
@@ -1651,7 +1644,7 @@ export class Projects extends DurableObject<Env> {
       createdAt: at,
       archivedAt: null,
       objectName: objectNameOf(code, null),
-                                                                                   
+
       counts: { needsYou: 0, inReview: 0, done: 0 },
     };
 
@@ -1713,7 +1706,6 @@ export class Projects extends DurableObject<Env> {
     if (bootstrap !== true && !enabledSetting(sql)) throw new Error("The issue tracker is off.");
 
     return this.ctx.storage.transactionSync(() => {
-
       const existing = findProject(sql, GENERAL_CODE);
 
       if (existing !== undefined) {
@@ -1894,7 +1886,6 @@ export class Projects extends DurableObject<Env> {
       const objectName = objectNameOf(row.code, row.object_name);
 
       if (newCode === row.code) {
-                                                                                  
         const answer = { project: projectRecord(row), codeRevision: row.code_revision };
 
         this.record(sql, requestId, RENAME_PROJECT, answer, at);

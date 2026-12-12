@@ -236,13 +236,13 @@ it("says in words that an unread inventory is not proof of absence", async () =>
   await expect.poll(() => system, { timeout: 4000 }).toContain("repository-skills");
 
   expect(system).toContain("Skill inventory unavailable");
-                                                                                                  
+
   expect(system).toContain("no running, prepared checkout in this session, or the inventory");
   expect(system).toContain("neither is evidence the repository has no skills");
   expect(system).toContain("If you need it, run workspace checkout for rozenmd/dolly");
   expect(system).toContain(".agents/skills");
   expect(system).not.toContain("the next request lists them");
-                                                                         
+
   expect(system).not.toContain('\\"status\\":\\"unavailable\\"');
 });
 
@@ -253,7 +253,7 @@ it("reads the inventory only from a prepared, running checkout and never starts 
 
   await runInDurableObject(env.SANDBOX.getByName(id), async (instance, state) => {
     expect(await instance.skills()).toEqual({ status: "unavailable" });
-                                                            
+
     expect(sandbox.started.count).toBe(0);
 
     Object.assign(instance, { prepared: true });

@@ -13,18 +13,17 @@ import type { Credentials } from "./credentials";
 import { MODEL_PROVIDERS, type ModelProvider } from "./models";
 
 export type UsageWindow = {
-                                     
   label: string;
-               
+
   usedPercent: number;
-                                        
+
   resetsAt: number | null;
 };
 
 export type ProviderUsage = {
   providerId: ModelProvider;
   windows: UsageWindow[];
-                                                                                  
+
   observedAt: number;
   source: "live" | "headers";
 };
@@ -327,9 +326,7 @@ export function observeUsage<TApi extends Api, TOptions extends StreamOptions>(
       onResponse: async (response: ProviderResponse, responseModel: Model<Api>) => {
         try {
           onHeaders(response.headers);
-        } catch {
-                                                                        
-        }
+        } catch {}
 
         await options?.onResponse?.(response, responseModel);
       },

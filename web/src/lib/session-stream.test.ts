@@ -64,7 +64,6 @@ it("reconnects dropped sockets with backoff and cancels retries on cleanup", () 
 });
 
 it("turns a minute of activity into two structural refreshes, not one per message", () => {
-
   const messages = [];
   let version = 100;
 

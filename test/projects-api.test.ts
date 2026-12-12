@@ -96,7 +96,6 @@ async function newIssue(code: string, title: string, at = NOW) {
 beforeEach(signIn);
 
 beforeEach(async () => {
-                                                                                                    
   await directory().setSettings({ enabled: false });
 });
 
@@ -653,7 +652,6 @@ it("reads without writing: a GET creates no project, issue, comment or request r
 });
 
 it("reads an older answer as the shape it is, and refuses one it cannot read as a 503", async () => {
-
   await expect(trackerSwitch(() => Promise.resolve({}))).resolves.toBe(false);
   await expect(
     trackerSwitch(() =>

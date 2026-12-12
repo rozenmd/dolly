@@ -167,11 +167,11 @@ function secretOf(webhookPath: string | undefined) {
 
 type StartedRun = {
   automationId: string;
-                                                                                              
+
   id: string;
-                                                                               
+
   conversation: ConversationId;
-                                                             
+
   host: string;
 };
 
@@ -879,7 +879,6 @@ it("adds no storage operation and no call between objects to a non-run session o
     web: () => Promise<MeasuredAnswer>,
     automation: () => Promise<MeasuredAnswer>,
   ) => {
-                                                                                               
     await web();
     await automation();
     resetCalls();

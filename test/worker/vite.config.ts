@@ -20,7 +20,7 @@ export default defineConfig({
           env: {
             ...config.worker.env,
             ACCESS_LOCAL_DEV: { type: "text", value: "true" },
-                                                                                                           
+
             ...(signedIn && {
               DEV_SIGNED_IN: { type: "text", value: "true" },
             }),

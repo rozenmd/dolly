@@ -123,7 +123,7 @@ test("uses a weak scoped ETag on the next conditional read, not a different scop
   const focus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await focus();
   await expect.poll(() => validators.length).toBe(2);
-                                                                           
+
   (await connected.promise).send(
     JSON.stringify({
       type: "sessions",
@@ -404,7 +404,7 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
   }
 
   await discarded.promise;
-                                                                                   
+
   await page.waitForTimeout(100);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect.poll(() => pinned).toEqual([undefined, '"1:pinned"', '"1:pinned"']);
@@ -439,7 +439,7 @@ test("legacy zero and unversioned responses never become conditional list reques
 }) => {
   await page.addInitScript((row) => {
     localStorage.setItem("dolly.sessions.cache.v1", JSON.stringify([row]));
-                                                                               
+
     localStorage.setItem("dolly.sessions.version.v1", "0");
   }, task);
   const validators: (string | undefined)[] = [];
@@ -494,7 +494,7 @@ test("an unsolicited 304 cannot confirm a legacy zero cache", async ({ page }) =
     });
   });
   await page.goto("/");
-                                                                                            
+
   await expect(page.getByRole("heading", { name: "Recovered", exact: true })).toBeVisible();
   expect(validators).toEqual([undefined, undefined]);
 });
@@ -527,7 +527,7 @@ test("a failed cache write drops the stored proof and reload fetches the body", 
   expect(await page.evaluate(() => localStorage.getItem("dolly.sessions.cache.v2"))).toBeNull();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByRole("heading", { name: "Version 43", exact: true })).toBeVisible();
-                                                                                              
+
   await page.reload();
   await expect(page.getByRole("heading", { name: "Version 43", exact: true })).toBeVisible();
   expect(offered).toEqual([undefined, '"41:active"', undefined, undefined]);
@@ -545,7 +545,6 @@ test("new and legacy writers cannot pair one tab's body with another tab's valid
       const result = get.call(this, name);
 
       if (name === key) {
-
         Storage.prototype.getItem = get;
         const other = [{ ...row, title: "Other tab" }];
         localStorage.setItem(key, JSON.stringify({ rows: other, version: 41, activeCount: 1 }));
@@ -609,7 +608,6 @@ for (const entry of [
 test("Active membership follows the server for a readonly work row, including order and local edits across reload", async ({
   page,
 }) => {
-                                                                                                
   const readonlyWork = { ...task, automation: "review", updatedAt: 2 };
   const other = { ...task, id: "other", title: "Other work", updatedAt: 4 };
 
@@ -745,7 +743,6 @@ test("a startup 304 for Active reconciles a stale pinned review from the cache t
 
   await page.addInitScript(
     (rows) => {
-                                                                                                       
       localStorage.setItem(
         "dolly.sessions.cache.v2",
         JSON.stringify({ rows, version: 41, activeCount: 1 }),

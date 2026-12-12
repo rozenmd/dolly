@@ -46,7 +46,7 @@ function viaClaudeCode<TOptions extends StreamOptions>(
       {
         ...model,
         baseUrl: CLAUDE_CODE_BASE_URL,
-                                                                                               
+
         compat: {
           ...model.compat,
           supportsMessageThreads: false,
@@ -112,7 +112,6 @@ export const anthropicStatus = (credentials: Credentials) =>
 export const saveAnthropic = (credentials: Credentials, input: typeof AnthropicSetup.Type) =>
   credentials.locked(
     Effect.gen(function* () {
-                                                                                                 
       const token = input.token.replace(/\s+/g, "");
 
       if (!/^sk-ant-oat01-[A-Za-z0-9_-]{20,}$/.test(token))

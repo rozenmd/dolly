@@ -1,4 +1,3 @@
-
 import { defineDoc, type EntryRecord } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -12,9 +11,9 @@ export const SlackEntryData = Schema.Struct({
   threadTs: Schema.String,
   ts: Schema.String,
   userId: Schema.String,
-                                                              
+
   name: Schema.NullOr(Schema.String),
-                                                                                
+
   place: Schema.String,
 });
 
@@ -28,13 +27,12 @@ export const SLACK_THREAD_QUIET_MS = 7 * 24 * 60 * 60 * 1000;
 export type ChiefThread = { channel: string; threadTs: string; at: number };
 
 export type SlackOrigin = {
-                                                                              
   channel: string;
   threadTs: string;
-                                                                                                
+
   message: string;
   at: number;
-                                                                                                 
+
   child?: boolean;
 };
 
@@ -43,13 +41,12 @@ export const SLACK_ORIGINS_PER_SOURCE = 8;
 export type CarriedThread = { channel: string; threadTs: string; messages: string[]; at: number };
 
 export type SlackChiefState = {
-                                                                     
   threads: Record<string, ChiefThread>;
-                                                                                               
+
   events: Record<string, number>;
 
   origins: Record<string, SlackOrigin[]>;
-                                                                                              
+
   replied: Record<string, number>;
 
   carried: Record<string, CarriedThread>;
@@ -147,11 +144,11 @@ export { SLACK_SENDER_RULE, type SlackSenderRule } from "./slack-message";
 
 export type SlackSenderCheck = {
   user: string;
-                                                               
+
   members: readonly string[];
-                                                                          
+
   sharedChannel: boolean;
-                                                               
+
   knownThread: boolean;
 };
 

@@ -1,4 +1,3 @@
-
 import * as Schema from "effect/Schema";
 import { isSearchObjectName } from "./search-shard";
 

@@ -1,4 +1,3 @@
-
 import * as Predicate from "effect/Predicate";
 import { OperationError } from "./operations";
 
@@ -47,13 +46,12 @@ export class OutputTail {
 }
 
 type RelayOptions = {
-                                                                      
   readonly interval: number;
-                                                         
+
   readonly batch: number;
-                                                                                           
+
   readonly backlog: number;
-                                                                                
+
   readonly drain: number;
 };
 
@@ -203,7 +201,6 @@ function fitStream(text: string, budget: number) {
   let fitted = text;
 
   for (let size = escapedLength(fitted); size > budget; size = escapedLength(fitted)) {
-                                                                                            
     const raw = byteLength(fitted);
     fitted = dropStart(fitted, Math.ceil(((size - budget) * raw) / size) + 8);
 

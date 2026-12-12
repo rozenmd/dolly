@@ -175,7 +175,7 @@ const activeRow = (page: Page) =>
 
     return {
       menu: panel?.getAttribute("aria-label") ?? "",
-                                                                    
+
       row: (id && document.getElementById(id)?.querySelector(".picker-label")?.textContent) || "",
     };
   });
@@ -186,7 +186,7 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await page.goto("/session/orch");
 
   const pill = page.locator("#session-model");
-                                                                   
+
   await expect(pill).toHaveText(/^GPT-6 Sol\s*High$/);
   await expect(pill).toHaveAttribute("aria-label", /Workers: inherit$/);
   await expect(page.locator("#worker-model")).toHaveCount(0);
@@ -196,7 +196,7 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await page.locator("[data-row='workers']").click();
   const view = page.getByRole("menu", { name: "Workers model settings" });
   await expect(view).toContainText("New workers start on these. Running workers keep theirs.");
-                                                                                                
+
   await expect(view.locator("[data-row='workers-model']")).toHaveText(/Inherit · GPT-6 Sol/);
   await expect(view.locator("[data-row='workers-effort']")).toHaveText(/Medium/);
   await expect(view.locator("[data-row='workers-reset']")).toHaveAttribute("aria-disabled", "true");
@@ -400,7 +400,6 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
 test("offers the efforts of the model workers get now when the saved one can't run", async ({
   page,
 }) => {
-                                                                                              
   saved.orch = { workerModel: "claude-opus-5-5" };
   await page.goto("/session/orch");
 

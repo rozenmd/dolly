@@ -167,7 +167,7 @@ it("privately previews without an image-provided runtime directory and preserves
 
   try {
     await sandbox.run("printf preserved > /workspace/preview-proof.txt");
-                                                                                     
+
     await runInDurableObject(sandbox, async (_, state) => {
       if (!state.container) throw new Error("Missing test container");
       await new Files(state.container).remove("/run/sandbox", {
@@ -201,7 +201,7 @@ it("privately previews without an image-provided runtime directory and preserves
       404,
     );
     expect(await sandbox.readFile("/workspace/preview-proof.txt")).toBe("preserved");
-                                                           
+
     await sandbox.previewStart(
       `node -e 'require("http").createServer((req,res)=>res.end("again")).listen(3000,"0.0.0.0")'`,
       3000,
@@ -295,7 +295,7 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
     expect(await (await outbound(token).fetch(`${own}/page`, { headers: page(own) })).text()).toBe(
       "http:/page host:localhost origin:http://localhost referer:http://localhost/sessions/1 cookie:__Host-session=abc; theme=dark",
     );
-                                                                                     
+
     expect(
       await firstMessage(
         await outbound(token).fetch(
@@ -303,7 +303,7 @@ it("carries a page's WebSocket upgrades, same-origin headers and cookies to the 
         ),
       ),
     ).toBe("ws:/ws host:localhost origin:http://evil.test referer:http://evil.test/ cookie:none");
-                                                                   
+
     expect((await outbound("forged").fetch(upgrade(`${own}/ws`))).status).toBe(404);
     expect((await outbound(token).fetch(upgrade("http://other.test/ws"))).status).toBe(404);
 
@@ -404,7 +404,7 @@ function openSocket(response: Response) {
     });
   });
   socket.addEventListener("close", (event) => closed.resolve(event));
-                                                                    
+
   socket.binaryType = "arraybuffer";
   socket.accept();
 
@@ -475,7 +475,7 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
 
   try {
     await sandbox.writeFile("/workspace/echo.js", ECHO_SERVER);
-                                                                               
+
     await sandbox.run("setsid node /workspace/echo.js 3001 > /dev/null 2>&1 < /dev/null &");
     await sandbox.previewStart("node /workspace/echo.js 3000", 3000);
     const { token } = await sandbox.previewCapability();
@@ -500,7 +500,7 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(await live.next()).toBe("echo:ping");
     live.socket.send(new Uint8Array([0, 1, 2, 255]));
     expect(await live.next()).toEqual([0, 1, 2, 255]);
-                                                
+
     live.socket.send("close:4123");
     expect(await live.closed).toMatchObject({ code: 4123, reason: "server" });
 
@@ -526,7 +526,7 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect(await (await why(drop)).text()).toBe(
       "the dev server closed the connection without answering the WebSocket upgrade",
     );
-                                                                                         
+
     expect((await why(url)).status).toBe(404);
     expect((await why(await (await ticket(token, "/never")).text())).status).toBe(404);
 
@@ -550,13 +550,13 @@ it("carries a preview page's WebSockets through a single-use ingress ticket, bot
     expect((await connect(stale)).status).toBe(404);
 
     expect((await ticket(token, "//localhost:3001/")).status).toBe(400);
-                                                                                             
+
     expect(
       await (await outbound(token).fetch(marked("/ws", "wrong"), { method: "POST" })).text(),
     ).toBe("http:/ws?__dolly_preview_socket=wrong port:3000");
     expect((await ticket("forged", "/ws")).status).toBe(404);
     expect((await outbound(token).fetch(marked("/ws"), { method: "GET" })).status).toBe(405);
-                                                    
+
     const unset = await ticket(token, "/ws", "");
     expect(unset.status).toBe(503);
     expect(await unset.text()).toContain("ingress URL");
@@ -575,7 +575,6 @@ it("stops failed preview commands and retains bounded failure logs", async () =>
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
 
   try {
-                                                                           
     const failure = await sandbox.previewStart(
       'a=(deliberate preview failure); IFS=-; echo "${a[*]}"; exit 1',
       3000,
@@ -611,7 +610,6 @@ it("leaves a slow dev server starting, and screenshot capability waits for it", 
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
 
   try {
-                                                                                 
     const started = await sandbox.previewStart(
       `echo compiling; sleep 40; node -e 'require("http").createServer((req,res)=>res.end("slow")).listen(3000,"0.0.0.0")'`,
       3000,
@@ -682,7 +680,7 @@ it("keeps a live container alive for a running turn without ever starting one", 
     expect(await sandbox.diagnostics()).toMatchObject({ running: false });
     expect(await sandbox.run("printf live")).toMatchObject({ stdout: "live", exitCode: 0 });
     expect(await sandbox.keepAlive()).toBe(true);
-                                                                                     
+
     expect(await sandbox.keepAlive()).toBe(true);
     expect(await sandbox.run("printf still")).toMatchObject({ stdout: "still", exitCode: 0 });
   } finally {
@@ -704,7 +702,7 @@ it("runs commands with bash, keeps the command out of argv and preserves exits a
         ].join("\n"),
       ),
     ).toMatchObject({ exitCode: 0, stdout: "3 y\nbonono\n1\npreapost prebpost\n", stderr: "" });
-                                                                              
+
     expect(await sandbox.run("printf out; printf err >&2; exit 3")).toMatchObject({
       exitCode: 3,
       stdout: "out",
@@ -713,7 +711,7 @@ it("runs commands with bash, keeps the command out of argv and preserves exits a
     expect(await sandbox.run("kill -TERM $$")).toMatchObject({ exitCode: 143 });
     expect(await sandbox.run("pwd")).toMatchObject({ stdout: "/workspace\n" });
     const marker = `dolly-marker-${crypto.randomUUID()}`;
-                                                                                                
+
     expect(
       await sandbox.run(
         `pgrep -af "${marker}" && exit 9
@@ -748,7 +746,6 @@ it("moves a shell command to the background at its timeout, lets other tools run
   };
 
   try {
-                                                                                      
     expect(await sandbox.shell("printf out; printf err >&2; exit 3")).toMatchObject({
       exitCode: 3,
       stdout: "out",
@@ -926,7 +923,6 @@ it("timeout kills command descendants, reaps them, and leaves detached services 
 
   try {
     await runInDurableObject(sandbox, async (instance) => {
-                                                                                
       const runtime: object = instance;
 
       // SAFETY: runInDurableObject supplies Sandbox; execute is TS-private, not a JS #private field.

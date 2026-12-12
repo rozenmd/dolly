@@ -14,15 +14,15 @@ import { resolveAttachments } from "../src/images";
 
 class BrowserSocket extends EventTarget {
   commands: { id: number; method: string; params: CdpParams; sessionId?: string }[] = [];
-                                                                                               
+
   navigationEvents: { method: string; params: object }[] = [];
   fail?: string;
-                                                                  
+
   evaluations: CdpResult[] = [{ result: { value: { ready: true } } }];
   navigation: CdpResult = {};
-                                                                          
+
   evaluateErrors: string[] = [];
-                                                                                             
+
   evaluate?: (expression: string) => CdpResult | undefined;
   accept = vi.fn();
   close = vi.fn();
@@ -177,7 +177,7 @@ it("reports a mouse for desktop screenshots, and nothing for a phone-width one",
     scale: 2,
     height: 844,
   });
-                                                                     
+
   expect(pointer(phone.socket.commands)).toHaveLength(0);
 });
 
@@ -247,7 +247,6 @@ it("says when the page loaded but the waitFor selector never appeared", async ()
 });
 
 it("marks a missing or invalid selector as guidance, and a page that never loaded as a failure", async () => {
-                                                                                        
   type Readiness = {
     ready: false;
     readyState: string;
@@ -480,7 +479,7 @@ it("runs click, type, press, waitFor and wait actions through CDP before a retin
       { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65 },
     ],
   ]);
-                                       
+
   const methods = socket.commands.map((command) => command.method);
   expect(methods.lastIndexOf("Input.dispatchKeyEvent")).toBeLessThan(
     methods.indexOf("Page.captureScreenshot"),

@@ -34,7 +34,6 @@ async function newIssue(code: string, title: string) {
 }
 
 async function spawnWithIssue(home: Home, issue: string | undefined) {
-
   const answer = `Spawned ${crypto.randomUUID()}`;
 
   home.script(

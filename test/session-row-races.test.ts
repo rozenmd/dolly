@@ -47,7 +47,7 @@ it.each(["list read", "competing writes"] as const)(
       const original = instance["projectSessions"].bind(instance);
       const read = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
-                                                                                    
+
       instance["projectSessions"] = async (...args) => {
         const snapshot = await original(...args);
 

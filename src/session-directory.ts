@@ -1,4 +1,3 @@
-
 import { sessionObjectName, type PublicSessionId } from "./session-id";
 
 export const SESSION_DIR_PREFIX = "session-dir:";
@@ -11,25 +10,22 @@ export type SessionObjectHome = `session-${PublicSessionId}`;
 
 export type SessionDirRecord =
   | {
-                                                                                       
       home: "owner";
       kind: "web";
-                                                                          
+
       createdAt: number;
-                                                                                           
+
       orchestrator?: true;
     }
   | {
-
       home: SessionObjectHome;
       kind: "web";
-                                                                                      
+
       createdAt: number;
-                                                             
+
       orchestrator?: true;
     }
   | {
-                                                                          
       home: SessionObjectHome;
       kind: "worker";
 
@@ -38,10 +34,9 @@ export type SessionDirRecord =
       createdAt: number;
     }
   | {
-
       home: SessionObjectHome;
       kind: "automation";
-                                                                                            
+
       createdAt: number;
     };
 
@@ -50,21 +45,19 @@ export type SessionDirEntry =
       kind: "web";
       publicId: PublicSessionId;
       createdAt: number;
-                                                     
+
       orchestrator?: boolean;
 
       inObject?: true;
     }
   | {
-                                                                                                 
       kind: "worker";
       publicId: PublicSessionId;
-                                                                                        
+
       parent?: PublicSessionId;
       createdAt: number;
     }
   | {
-
       kind: "automation";
       publicId: PublicSessionId;
       createdAt: number;

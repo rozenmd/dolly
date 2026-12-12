@@ -1,7 +1,6 @@
-
 export type KnownRepository = {
   fullName: string;
-                                                                          
+
   private: boolean;
   visibility?: string | null;
 };
@@ -103,7 +102,6 @@ export function redactPrivate(
   target: string,
   repositories: readonly KnownRepository[],
 ) {
-                                                                                     
   const names = privateNames(target, repositories)
     .flatMap((repository) => repository.names)
     .sort((a, b) => b.length - a.length);

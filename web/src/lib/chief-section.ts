@@ -14,16 +14,14 @@ function readHint() {
 function writeHint(open: boolean) {
   try {
     localStorage.setItem(chiefSectionHintKey, String(open));
-  } catch {
-                                                                           
-  }
+  } catch {}
 }
 
 export function useChiefSectionOpen() {
   const [open, setOpen] = useState(readHint);
-                                                               
+
   const toggled = useRef(false);
-                                                                                             
+
   const saving = useRef(Promise.resolve());
 
   useEffect(() => {
@@ -35,9 +33,7 @@ export function useChiefSectionOpen() {
         setOpen(saved.chiefWorkspacesOpen);
         writeHint(saved.chiefWorkspacesOpen);
       },
-      () => {
-                                                            
-      },
+      () => {},
     );
 
     return () => {
@@ -50,7 +46,7 @@ export function useChiefSectionOpen() {
     toggled.current = true;
     setOpen(next);
     writeHint(next);
-                                                                                                 
+
     saving.current = saving.current.then(() =>
       preferences({ chiefWorkspacesOpen: next }).then(
         () => undefined,

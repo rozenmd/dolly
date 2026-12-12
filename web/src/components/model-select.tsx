@@ -37,7 +37,6 @@ const word = (part: string) =>
   /^(gpt|o\d)$/i.test(part) ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1);
 
 export function modelName(id: string) {
-                                                                                              
   const go = goModelInfo(id)?.name;
 
   if (go) return go;
@@ -107,11 +106,11 @@ export function ModelPicker({
   id?: string;
   value: string;
   disabled?: boolean;
-                                                                
+
   defaultLabel?: string;
-                                      
+
   label?: string;
-                                                                        
+
   triggerLabel?: string;
   onChange: (model: string) => void;
 }) {
@@ -171,7 +170,7 @@ type Row =
       kind: "list";
       label: string;
       value: string;
-                                                                       
+
       target: View;
       popup: "listbox" | "menu";
       separated?: boolean;
@@ -196,7 +195,7 @@ type Row =
 type ListView = {
   options: (PickerOption & { disabled?: boolean })[];
   selected: string;
-                                                    
+
   label: string;
   name: string;
   choose: (value: string) => void;
@@ -204,12 +203,12 @@ type ListView = {
 
 export type WorkersControl = {
   settings: WorkerSettings;
-                                                                                       
+
   inherited: string;
-                                                                                         
+
   defaultEffort?: string;
   defaultAutoFallback?: boolean;
-                                                                                           
+
   connected?: Connected;
   onChange: (change: WorkerChange) => void;
 };
@@ -244,15 +243,15 @@ export function ModelControl({
   effort: string;
   speed?: Speed;
   autoFallback?: boolean;
-                                                                                            
+
   defaultModel?: string | null;
   disabled?: boolean;
   placement?: "above" | "below";
-                                                                       
+
   isDefault?: boolean;
-                                                                                  
+
   atDefault?: boolean;
-                                                                    
+
   ultrafastAvailable?: boolean;
   onModel: (model: string) => void;
   onEffort: (level: string) => void;
@@ -260,7 +259,7 @@ export function ModelControl({
   onAutoFallback?: (enabled: boolean) => void;
   onSetDefault?: () => void;
   onReset?: () => void;
-                                                                                 
+
   workers?: WorkersControl;
 }) {
   const [view, setView] = useState<View | null>(null);
@@ -522,7 +521,6 @@ export function ModelControl({
 
     if (list === "workers-model")
       return {
-                                                                
         options: all.map((option) =>
           option.value === ""
             ? {
@@ -689,12 +687,10 @@ export function ModelControl({
       event.preventDefault();
       activate(active);
     } else if ((event.key === "ArrowLeft" || event.key === "Escape") && view && view !== "root") {
-                                                                               
       event.preventDefault();
       event.stopPropagation();
       back();
     } else if (event.key === "Escape") {
-                                                    
       event.preventDefault();
       event.stopPropagation();
       close();

@@ -54,21 +54,20 @@ const McpServers = Schema.Array(Schema.String.check(Schema.isPattern(MCP_NAME)))
 );
 
 const optionalFields = {
-                                                    
   schedule: Schema.optional(Schema.NullOr(Expression)),
-                                                            
+
   timeZone: Schema.optional(Schema.NullOr(TimeZone)),
-                                                                                               
+
   runAt: Schema.optional(Schema.NullOr(At)),
-                                                                         
+
   event: Schema.optional(Schema.NullOr(Event)),
   enabled: Schema.optional(Schema.Boolean),
-                                                                                        
+
   readOnly: Schema.optional(Schema.Boolean),
   workspace: Schema.optional(Schema.NullOr(WorkspaceInput)),
   model: Schema.optional(Schema.NullOr(SessionModel)),
   thinkingLevel: Schema.optional(Schema.NullOr(ThinkingLevel)),
-                                                       
+
   mcpServers: Schema.optional(McpServers),
 
   webhook: Schema.optional(Schema.Union([Schema.Boolean, Schema.Literal("rotate")])),
@@ -87,7 +86,7 @@ export const AutomationPatch = Schema.Struct({
   name: Schema.optional(Name),
   prompt: Schema.optional(Prompt),
   ...optionalFields,
-                                                                                            
+
   accessWas: Schema.optional(Access),
 }).check(
   Schema.makeFilter((patch) =>
@@ -115,7 +114,7 @@ export type Automation = {
   schedule?: string;
   timeZone?: string;
   runAt?: number;
-                                                                                    
+
   event?: AutomationEvent;
   enabled: boolean;
   readOnly: boolean;
@@ -123,7 +122,7 @@ export type Automation = {
   model?: string;
   thinkingLevel?: string;
   mcpServers: string[];
-                                                                             
+
   webhookSecret?: string;
   createdAt: number;
   updatedAt: number;
@@ -134,16 +133,15 @@ export type Trigger = "schedule" | "manual" | "webhook" | AutomationEvent;
 export type RunStatus = "running" | "succeeded" | "failed" | "skipped";
 
 export type AutomationRun = {
-
   key: string;
   trigger: Trigger;
   at: number;
   status: RunStatus;
-                                                                                 
+
   conversationId?: ConversationId;
   taskId?: TaskId<null>;
   finishedAt?: number;
-                                             
+
   summary?: string;
   error?: string;
 
@@ -152,15 +150,15 @@ export type AutomationRun = {
 
 type State = {
   automation: Automation;
-                                                                                         
+
   revision: number;
-                                                                                           
+
   nextRunAt?: number;
-                                                                                            
+
   lastFire?: number;
-                                                                                      
+
   lastStart?: number;
-                      
+
   runs: AutomationRun[];
 
   requests: Record<string, { at: number; conversationId?: ConversationId; publicId?: string }>;
@@ -191,7 +189,7 @@ export type AutomationProvenance = {
   automationId: string;
   name: string;
   trigger: Trigger;
-                                               
+
   mcpServers: string[];
 };
 
@@ -226,7 +224,6 @@ function parseAt(at: string) {
 }
 
 export function nextRunAt(automation: Automation, now: number, previous?: number) {
-                                                                                  
   if (previous !== undefined && automation.schedule !== undefined)
     return nextRunAt(automation, Math.max(now, previous + MIN_INTERVAL_MINUTES * 60_000 - 1));
 
@@ -259,7 +256,6 @@ function validate(
 
   if (input.webhook === false) delete next.webhookSecret;
   else if (input.webhook === "rotate") {
-
     if (!base.webhookSecret)
       return {
         error: "This automation has no webhook URL to replace; it may have just been turned off.",
@@ -284,7 +280,6 @@ function validate(
 
   if (input.workspace === null) delete next.workspace;
   else if (input.workspace !== undefined) {
-
     const hosts =
       input.workspace.networkHosts ??
       (base.workspace?.repository === input.workspace.repository
@@ -402,7 +397,6 @@ async function settle(
   outcome: Pick<AutomationRun, "status" | "summary" | "error">,
   at: number,
 ) {
-                                                                                    
   if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, automationId)) return;
   const state = (await tx.doc(AutomationDoc, automationId, null)).state;
   const run = state?.runs.find((entry) => entry.key === key);
@@ -706,7 +700,6 @@ type Claim =
   | { status: "duplicate"; sessionId?: string; hosted?: boolean }
   | { status: "busy"; sessionId?: string }
   | { status: "stale" }
-                                                                                                   
   | { status: "claimed" }
   | { status: "started"; conversationId: ConversationId };
 
@@ -714,16 +707,13 @@ type Admission =
   | ({ status: "started" } & RunSession)
   | { status: "duplicate"; sessionId?: string }
   | { status: "busy"; sessionId?: string }
-
   | { status: "pending" }
   | { status: "stale" }
-                                                                                                   
   | { status: "failed"; error: string };
 
 export const OBJECT_RUN_LIVENESS_GRACE_MS = 60_000;
 
 export type AutomationObjectRuns = {
-                                                                                                       
   enabled: () => Promise<boolean>;
 
   start: (request: {
@@ -738,7 +728,7 @@ export type AutomationObjectRuns = {
     | { error: string }
     | { pending: true }
   >;
-                                                                                                   
+
   marker: (automationId: string, runKey: string) => Promise<string | undefined>;
 
   abandon: (
@@ -750,7 +740,6 @@ export type AutomationObjectRuns = {
 };
 
 type AdmissionRuntime = {
-                                                                                    
   objectRuns: AutomationObjectRuns;
 
   objectLive: Map<string, boolean>;
@@ -774,11 +763,11 @@ async function admit(
     trigger: Trigger;
     key: string;
     at: number;
-                                                        
+
     due?: number;
-                                                                                   
+
     concurrency?: number;
-                                                    
+
     payload?: string;
   },
   runtime: AdmissionRuntime,
@@ -810,7 +799,7 @@ async function admit(
 
     if (due !== undefined) {
       if (state.nextRunAt !== due) return { status: "stale" };
-                                                                                              
+
       setNext(index, state, nextRunAt(automation, at, at));
       state.lastFire = due;
       state.lastStart = at;
@@ -819,7 +808,6 @@ async function admit(
     const running: AutomationRun[] = [];
 
     for (const run of state.runs.filter((item) => item.status === "running")) {
-
       if (run.key === key) continue;
 
       if (isEventTrigger(run.trigger) && run.taskId !== undefined) {
@@ -866,7 +854,6 @@ async function admit(
     }
 
     if (objectRuns) {
-                                                                                      
       for (let index = state.runs.length - 1; index >= 0; index--)
         if (state.runs[index]?.key === key) state.runs.splice(index, 1);
 
@@ -916,7 +903,6 @@ async function admit(
     return { status: "started", conversationId: claim.conversationId };
 
   if (claim.status !== "claimed") {
-
     if (claim.status === "duplicate" && objectRuns && claim.hosted !== true) {
       const open = await runtime.objectRuns.marker(id, key);
 
@@ -969,7 +955,6 @@ function view({ automation, nextRunAt: next, runs }: Readonly<State>) {
   return {
     ...definition,
     ...(secret !== undefined && {
-                                                                                         
       webhookPath: `/hooks/automations/${automation.id}?secret=${secret}`,
     }),
     ...(next !== undefined && { nextRunAt: next }),
@@ -992,9 +977,9 @@ function detach<T>(value: T): T {
 
 export type AutomationHost = {
   harness: () => Harness;
-                                                                                     
+
   agent: (automation: Automation) => Promise<IntakeAgent | { error: string }>;
-                                                                                                   
+
   started: (
     conversationId: ConversationId,
     automation: Automation,
@@ -1002,7 +987,7 @@ export type AutomationHost = {
   ) => Promise<void>;
 
   prearm: (at: number) => Promise<() => void>;
-                                                                   
+
   rearm: () => Promise<void>;
   now: () => number;
 
@@ -1021,7 +1006,6 @@ export class Automations {
   }
 
   private async state(id: string, context: Context = BACKGROUND_CONTEXT) {
-                                                                                         
     if (!Object.hasOwn(await this.index(), id)) return undefined;
 
     return (await this.host.harness().snapshot(AutomationDoc, id, context))?.state ?? undefined;
@@ -1031,7 +1015,7 @@ export class Automations {
     id: string,
     create: boolean,
     build: (current: Automation | undefined, now: number) => Automation | { error: string },
-                                                                                        
+
     overLimit = false,
   ) {
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
@@ -1101,7 +1085,6 @@ export class Automations {
 
         if (outcome !== "changed") return outcome.saved;
       } finally {
-                                                                                            
         try {
           await this.host.rearm();
         } finally {
@@ -1187,7 +1170,6 @@ export class Automations {
   }
 
   update(id: string, patch: typeof AutomationPatch.Type) {
-                                                                                            
     return this.save(id, false, (current, now) => {
       if (!current) return { error: "Automation not found" };
 
@@ -1290,7 +1272,6 @@ export class Automations {
   }
 
   private async failed(id: string, key: string, trigger: Trigger, at: number, error: string) {
-
     if ((await this.host.objectRuns.abandon(id, key)) !== "released") return;
 
     await this.host
@@ -1378,7 +1359,6 @@ export class Automations {
       const seen = admitted(state, key);
 
       if (seen) {
-
         if (await this.host.objectRuns.enabled()) {
           const open = await this.host.objectRuns.marker(id, key);
 
@@ -1456,7 +1436,6 @@ export class Automations {
       if (admission.status === "stale") continue;
 
       if (admission.status === "failed") {
-
         await this.failed(id, key, "webhook", at, admission.error);
 
         return { status: 503, error: admission.error };

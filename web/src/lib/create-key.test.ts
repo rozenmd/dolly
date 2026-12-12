@@ -11,7 +11,7 @@ it("keeps one key while the composed request is unchanged", () => {
   const keys = new SessionStartKey(counter());
 
   expect(keys.for('{"model":"a"}')).toBe("key-1");
-                                                                                    
+
   expect(keys.for('{"model":"a"}')).toBe("key-1");
 });
 

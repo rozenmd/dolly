@@ -80,7 +80,6 @@ export function SettingsLayout() {
   useEffect(() => {
     authState().then(
       (state) => {
-                                                                                                  
         if (!state.user || !state.github.connected) void navigate({ to: "/", replace: true });
         else setAuth(state);
       },
@@ -412,7 +411,7 @@ function ChiefName() {
   }, []);
 
   const trimmed = name.trim();
-                                                                                       
+
   const length = [...trimmed].length;
 
   function save(event: FormEvent) {
@@ -1176,7 +1175,7 @@ type TeammateDraft = {
   github: string;
   slackId: string;
   original: SlackMember | null;
-                                                                           
+
   title: string;
 };
 

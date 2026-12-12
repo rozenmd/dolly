@@ -322,7 +322,7 @@ it("refuses a non-chief naming another project, before any tracker write", async
           project: "OTHER",
           title: "Not mine",
           requestId: uuid(),
-                                                                        
+
           actor: "chief",
           author: "chief",
           by: "chief",
@@ -1146,7 +1146,7 @@ it("resolves a depth-2 worker through its stored family chain, not through tool 
       state.storage.put({
         [remoteParentKey(first)]: orchestrator,
         [remoteParentKey(second)]: first,
-                                                                                    
+
         [sessionOriginKey(orchestrator)]: sessionOriginRecord({
           kind: "web",
           at: Date.now(),

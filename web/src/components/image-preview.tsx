@@ -40,9 +40,9 @@ export function ImagePreview({
 }: {
   image: PreviewImage | null;
   onClose: () => void;
-                                                                             
+
   fallback: () => HTMLElement | null;
-                                                                       
+
   withinDialog?: boolean;
 }) {
   const phone = usePhone();
@@ -229,7 +229,6 @@ export function ImagePreview({
     if (!image) return;
 
     try {
-
       const png = fetch(image.src)
         .then((response) => {
           if (!response.ok) throw new Error("Could not read the image.");

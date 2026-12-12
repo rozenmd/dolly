@@ -1,4 +1,3 @@
-
 const LABEL = /^\[(CI wait|Session wait|Shell job) ([^\s:\]]+): ([^\n\]]+)\]\n\n/;
 
 const LABEL_KINDS = {

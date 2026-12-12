@@ -1,8 +1,7 @@
-
 type Ordered = {
   id: string;
   updatedAt: number;
-                                                                         
+
   promptedAt?: number;
   createdAt?: number;
   pinnedAt?: number;

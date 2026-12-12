@@ -19,9 +19,8 @@ type CallerIdentity =
   | { readonly at: "none" };
 
 type OwnerCall = {
-                                                                               
   readonly rpc: string;
-                                                                                         
+
   readonly seam?: string;
   readonly caller: CallerIdentity;
 
@@ -29,7 +28,6 @@ type OwnerCall = {
 };
 
 const OWNER_CALLS: readonly OwnerCall[] = [
-                                                                                          
   { rpc: "ownerCredential", seam: "credential", caller: { at: "none" } },
   { rpc: "ownerRefreshCredential", seam: "refresh", caller: { at: "none" } },
   { rpc: "ownerConnected", seam: "connected", caller: { at: "none" } },
@@ -52,7 +50,7 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "ownerSlackWorking", caller: { at: "argument", index: 0 }, slackOnly: true },
   { rpc: "ownerSlackPrepare", caller: { at: "argument", index: 0 }, slackOnly: true },
   { rpc: "ownerSlackEnabled", caller: { at: "argument", index: 0 }, slackOnly: true },
-                                                                                          
+
   { rpc: "ownsChild", caller: { at: "argument", index: 0 } },
 
   { rpc: "publishRemote", caller: { at: "none" } },
@@ -72,27 +70,25 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
   { rpc: "pullOwned", caller: { at: "field", field: "sessionPublicId" } },
-                                                                                
+
   { rpc: "ownerPapercut", caller: { at: "field", field: "worker" } },
   { rpc: "selfQueryFor", caller: { at: "field", field: "caller" } },
 ];
 
 type TrackerCall = {
-                                                                 
   readonly rpc: string;
   readonly caller: { readonly at: "field"; readonly field: string } | { readonly at: "none" };
 };
 
 const TRACKER_CALLS: readonly TrackerCall[] = [
-                                                                                              
   { rpc: "issuesAccess", caller: { at: "field", field: "actor" } },
-                                                                                          
+
   { rpc: "createIssue", caller: { at: "field", field: "author" } },
   { rpc: "updateIssue", caller: { at: "field", field: "by" } },
   { rpc: "addComment", caller: { at: "field", field: "author" } },
   { rpc: "createEpic", caller: { at: "field", field: "author" } },
   { rpc: "updateEpic", caller: { at: "field", field: "by" } },
-                                                                                
+
   { rpc: "settings", caller: { at: "none" } },
   { rpc: "listProjects", caller: { at: "none" } },
   { rpc: "resolve", caller: { at: "none" } },
@@ -101,7 +97,7 @@ const TRACKER_CALLS: readonly TrackerCall[] = [
   { rpc: "listIssues", caller: { at: "none" } },
   { rpc: "linkPull", caller: { at: "none" } },
   { rpc: "unlinkPull", caller: { at: "none" } },
-                                                                                
+
   { rpc: "linkSession", caller: { at: "none" } },
 ];
 
@@ -133,7 +129,6 @@ afterEach(async () => {
 });
 
 it("lists every RPC a session object makes to owner, and the seam is exactly that list", async () => {
-
   const publicId = mintPublicId();
   const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
@@ -360,7 +355,6 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
     readonly name: string;
     readonly arguments: ToolArguments;
   })[] = [
-                                                                                           
     () => ({
       name: "spawn_task",
       arguments: { prompt: `Say hi. This text names ${bId}.`, mode: "ask" },
@@ -380,7 +374,7 @@ async function drive(owner: DurableObjectStub<Agent>, content: string, bId: stri
       name: "send_to_session",
       arguments: { id: parentAddress, message: "Report to my parent" },
     }),
-                                                                                 
+
     () => ({ name: "send_to_session", arguments: { id: bId, message: "Reach the other session" } }),
     () => ({ name: "dolly", arguments: { action: "read_session", session: bId } }),
     () => ({ name: "papercuts", arguments: { action: "log", message: "Identity drive papercut" } }),
@@ -462,7 +456,7 @@ function watch() {
     sessionFacts: () => sessionFacts.mock.calls.map(([input]) => input.publicId),
     childRunFailed: () => childRunFailed.mock.calls.map(([input]) => input.childPublicId),
     pullOwned: () => pullOwned.mock.calls.map(([input]) => input.sessionPublicId),
-                                                                                          
+
     ownerPapercut: () =>
       ownerPapercut.mock.calls.flatMap(([call]) =>
         call.action === "log" || call.action === "logOnce" || call.action === "recordToolFailure"
@@ -485,18 +479,17 @@ function watch() {
   });
 
   return {
-                                                                      
     byRpc,
-                                                                                          
+
     counts: () =>
       Object.fromEntries(Object.entries(byRpc()).map(([rpc, seen]) => [rpc, seen.length])),
 
     remoteChildStatus: () =>
       first.remoteChildStatus.mock.calls.map(([caller, target]) => ({ caller, target })),
-                                                                                      
+
     with: (id: string) =>
       Object.entries(byRpc()).flatMap(([rpc, seen]) => (seen.includes(id) ? [rpc] : [])),
-                                                                             
+
     callers: () => Object.values(byRpc()).flat(),
   };
 }

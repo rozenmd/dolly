@@ -112,7 +112,6 @@ export class SteerInterrupts {
             }
 
             if (event.type === "error") {
-                                                                                                      
               output.push(
                 request.interrupted && !options?.signal?.aborted
                   ? {

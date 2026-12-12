@@ -28,7 +28,7 @@ export const PromptImage = Schema.Struct({
     Schema.isMaxLength(MAX_BASE64_LENGTH),
     Schema.makeFilter((data) => decodeBase64(data, MAX_IMAGE_BYTES) !== undefined),
   ),
-                                                                                     
+
   name: Schema.optional(Schema.String.check(Schema.isMaxLength(255))),
 });
 
@@ -76,7 +76,7 @@ export async function resolveAttachments(
   budget: Partial<typeof DEFAULT_BUDGET> = {},
 ): Promise<Message[]> {
   let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...budget };
-                                                                                                    
+
   let full = false;
 
   const document = async (block: TextContent, required: boolean): Promise<Block> => {
@@ -117,7 +117,7 @@ export async function resolveAttachments(
     }
 
     const key = block.data.slice(5);
-                                                                 
+
     const head = await bucket.head(key);
 
     if (!head) throw new Error("Screenshot is missing from R2");

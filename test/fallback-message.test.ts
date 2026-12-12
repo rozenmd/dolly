@@ -468,7 +468,6 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
   await idle(parent, child);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-                                                                                 
     const conversation = (await state.storage.get<string>(`session:${child}`)) ?? child;
     const key = `session-meta:${conversation}`;
     const metadata = await state.storage.get<SessionMetadata>(key);
@@ -515,7 +514,6 @@ it("serialises returns that find the same fallback, writing one entry", async ()
 }, 40_000);
 
 it("never names a model as its own fallback", async () => {
-                                                                                                 
   expect(
     (
       await call("/settings/model", "PUT", {

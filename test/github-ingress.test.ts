@@ -319,7 +319,7 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
   }
 
   expect((await hook(payload)).status).toBe(202);
-                                                              
+
   expect(reactions).toEqual(["123:eyes"]);
   expect((await hook(payload)).status).toBe(202);
   expect(reactions).toEqual(["123:eyes"]);
@@ -329,7 +329,7 @@ it("durably admits and deduplicates commands, resumes after eviction, and replie
   expect(posted).toHaveLength(0);
   await expect.poll(() => codexRequests).toBe(1);
   stall = false;
-                                                                                          
+
   expect(harnesses).toHaveLength(1);
   await runInDurableObject(env.AGENT.getByName("owner"), async () => {
     await harnesses[0].close(BACKGROUND_CONTEXT);
@@ -415,7 +415,7 @@ it("runs a /dolly command on the owner's default model, including a Claude one",
       app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
       repositories: ["example/project"],
     });
-                                                                                            
+
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
@@ -527,7 +527,7 @@ it("runs a /dolly command with only Claude connected", async () => {
       key: `sk-ant-oat01-${"a".repeat(64)}`,
     });
   });
-                                                                          
+
   expect(
     (
       await hook({
@@ -893,7 +893,6 @@ const listAutomations = async () =>
 it("reviews a new pull request in an enrolled repository once, posting the answer only if the agent did not", async () => {
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-                                                                          
     await state.storage.delete("credential:anthropic");
     await state.storage.put("github:connected", {
       app: { id: 42, slug: "dolly-test", pem, owner: { login: "example" } },
@@ -1089,13 +1088,13 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
     { ...pullRequest, pull_request: { draft: false, head: { sha, repo: null } } },
     { ...pullRequest, sender: { login: "outsider", type: "User" } },
     { ...pullRequest, sender: { login: "trusted", type: "Bot" } },
-                                                             
+
     { ...pullRequest, sender: { login: "other-app[bot]", type: "Bot" } },
     { ...pullRequest, sender: { login: "dolly-test[bot]", type: "User" } },
     { ...pullRequest, action: "edited" },
   ])
     expect((await hook(ignored, "pull_request")).status).toBe(204);
-                                                   
+
   expect(
     (
       await hook(
@@ -1114,7 +1113,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(reactions).toEqual([]);
 
   expect((await hook(pullRequest, "pull_request")).status).toBe(202);
-                                                                         
+
   expect((await hook({ ...pullRequest, action: "reopened" }, "pull_request")).status).toBe(202);
   expect(reactions.filter((reaction) => reaction === "8:eyes")).toHaveLength(1);
   await expect.poll(() => reviews, { timeout: 15_000 }).toHaveLength(1);
@@ -1129,7 +1128,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   });
   expect(reviews[0]?.body).toMatchObject({ body: expect.stringContaining("Looks good to me") });
   expect(prompts).toHaveLength(1);
-                                                                                  
+
   expect(prompts[0]).toContain("Also flag every TODO left in the diff.");
   expect(prompts[0]).toContain("Review PR example/project#8");
   expect(prompts[0]).toContain(`(opened by @trusted, head ${sha})`);
@@ -1138,7 +1137,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts[0]).toContain("VERDICT: verdict=");
   expect(prompts[0]).toContain(`commit_id ${sha}`);
   expect(prompts[0]).toContain("This session is read-only");
-                                                                                           
+
   expect(prompts[0]).toContain(PUBLIC_WRITE_RULE.split(": no names")[0]);
   expect(prompts[0]).toContain("MCP servers are not available in this session");
 
@@ -1256,7 +1255,7 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
   expect(prompts.at(-1)).toContain("New commits have been pushed (by @trusted");
   expect(prompts.at(-1)).toContain(`You reviewed \`${sha.slice(0, 7)}\``);
   expect(prompts.at(-1)).toContain(`You last reviewed \`${sha.slice(0, 12)}\``);
-                                                                       
+
   expect(prompts.at(-1)).not.toContain("Looks good to me");
 
   const sessionsByHead = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -1369,7 +1368,7 @@ it("keeps one pull request automation, and makes the old Settings > GitHub switc
   expect(paused.status).toBe(201);
   const { id } = await paused.json<ListedAutomation>();
   expect((await automationApi(`/${id}`, "PUT", { enabled: true })).status).toBe(400);
-                                                              
+
   expect((await automationApi(`/${id}`, "PUT", { prompt: "Only look for bugs." })).status).toBe(
     200,
   );

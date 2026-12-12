@@ -160,7 +160,7 @@ test("closing the section saves it for the owner, and a fresh browser opens it c
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
   await expect(chiefList(page)).toHaveCount(0);
   await expect.poll(() => writes).toEqual([{ chiefWorkspacesOpen: false }]);
-                                                                          
+
   await expect(toggle(page).getByLabel("Agent working")).toBeVisible();
   await expect(ownList(page)).toContainText("Redesign onboarding flow");
 
@@ -200,7 +200,6 @@ test("saves toggles in click order even when a save is slow", async ({ page }) =
 });
 
 test("a closed section's workspaces are not offered by Show older", async ({ page }) => {
-                                                 
   extra = Array.from({ length: 6 }, (_, index) =>
     session({
       id: `old-${index}`,

@@ -102,7 +102,7 @@ export const JsonSchema: z.ZodType<JsonSchema> = z.lazy(() =>
 export const Tool = z.object({
   name: z.string().min(1),
   description: z.string().optional(),
-                                                              
+
   input_schema: ToolArguments.optional(),
 });
 
@@ -169,7 +169,6 @@ export function flattenMessageText(content: Message["content"], markImages = fal
     else if (block.type === "tool_use")
       parts.push(`[called tool ${block.name} with ${JSON.stringify(block.input ?? {})}]`);
     else if (block.type === "tool_result") {
-                                                                                                  
       parts.push(block.is_error ? TOOL_ERROR_LABEL : TOOL_RESULT_LABEL);
 
       if (!Array.isArray(block.content)) {
@@ -234,13 +233,12 @@ export function turnDocuments(messages: readonly Message[]) {
 }
 
 export type SdkTurn = {
-                                                                          
   history: string;
-                                      
+
   current: string;
-                                                                          
+
   images: ImageBlock[];
-                                                                                                   
+
   documents: DocumentBlock[];
 };
 

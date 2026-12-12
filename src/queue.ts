@@ -59,7 +59,7 @@ export function submissionId(id: number): SubmissionId {
 
 export const InterruptDoc = defineDoc<{
   item?: InboxItem;
-                                                                                      
+
   run?: { task: TaskId; first?: EntryId };
 }>({
   kind: "app.interrupt",

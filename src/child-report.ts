@@ -27,13 +27,12 @@ const ShellResult = Schema.fromJsonString(
 );
 
 export type EvidenceFailure = {
-                                                               
   tool: string;
-                                                       
+
   what: string;
-                                       
+
   errorTail: string;
-                                                          
+
   laterPassed: boolean;
 };
 
@@ -45,14 +44,14 @@ export type HandoffEvidence = {
   lastRunError?: string;
   branch?: string;
   repository?: string;
-                                                                                               
+
   shared?: boolean;
   pr?: string;
   files: string[];
   failures: EvidenceFailure[];
-                                                                    
+
   commands: string[];
-                                                     
+
   git: string[];
   turns: number;
 };
@@ -87,7 +86,6 @@ const textOf = (content: readonly { type: string; text?: string }[]) =>
   content.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("\n");
 
 function shellOutcome(text: string) {
-                                                 
   const parsed = Schema.decodeUnknownOption(ShellResult)(text.slice(text.indexOf("{")));
 
   if (Option.isSome(parsed))
@@ -145,7 +143,6 @@ export function evidenceFromTranscript(
     if (message.role === "user") turns += 1;
 
     if (message.role === "assistant") {
-                                                                               
       lastRunError =
         message.stopReason === "error"
           ? mask(message.errorMessage || "Model request failed")

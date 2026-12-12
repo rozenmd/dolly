@@ -88,7 +88,6 @@ test("loads server sessions while provider discovery waits and coalesces focus r
   const provider = Promise.withResolvers<void>();
   let lists = 0;
   await page.addInitScript(() => {
-                                                                     
     const original = window.fetch;
     window.fetch = (input, init) => {
       if (String(input).startsWith("/api/sessions?scope=")) {
@@ -206,7 +205,6 @@ for (const [width, height] of [
     });
 
     test("Retry now requests the list immediately", async ({ page }) => {
-
       await page.addInitScript(() => {
         const observer = new MutationObserver(() => {
           const button = [...document.querySelectorAll("button")].find(

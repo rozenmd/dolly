@@ -1,4 +1,3 @@
-
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -152,7 +151,6 @@ export default async function setup() {
   }
 
   if (process.env.BROWSER_CDP_URL && new URL(process.env.BROWSER_CDP_URL).hostname === BROKER) {
-
     process.env.BROWSER_WS_ENDPOINT = `ws://${BROKER}/devtools/browser`;
     process.env.E2E_PAGE_URL = "https://sandbox.workspace";
   } else if (process.env.BROWSER_CDP_URL)

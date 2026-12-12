@@ -90,9 +90,9 @@ describe("mergeRemoteRows", () => {
     const active = mergeRemoteRows(local, remote, { scope: "active" });
 
     expect(active.rows.map(({ id }) => id)).toEqual(["active", "shared"]);
-                                                                                           
+
     expect(active.rows.find(({ id }) => id === "shared")?.updatedAt).toBe(10);
-                                                                                                
+
     expect(mergeRemoteRows([], remote, { scope: "archived" }).rows.map(({ id }) => id)).toEqual([
       "archived",
     ]);
@@ -125,7 +125,7 @@ describe("mergeRemoteRows", () => {
 
     expect(child?.parentId).toBe("parent");
     expect(child?.workspaceId).toBe("parent-workspace");
-                                                                          
+
     expect(child?.sidebarParentId).toBeUndefined();
     expect(child?.running).toBe(true);
     expect(child?.activity).toBe("Running tests");
@@ -151,7 +151,6 @@ describe("mergeRemoteRows", () => {
   });
 
   it("nests under the parent's row id, not the name owner recorded for it", () => {
-
     const parent = row("uuid-parent", 100, { workspaceId: "parent-workspace" });
     const child = [facts("child", 1)];
 
@@ -178,7 +177,7 @@ describe("mergeRemoteRows", () => {
     const listed = withWorkspaces(known.rows, undefined, known.lineage)[0];
 
     expect(listed?.parentId).toBe("ghost");
-                                                                                                 
+
     expect(listed?.workspaceId).toBe("orphan");
     expect(listed?.sidebarParentId).toBeUndefined();
 
@@ -308,7 +307,7 @@ describe("the feed's cached scopes", () => {
 
     expect(cached?.running).toBe(true);
     expect(cached?.activity).toBe("Running tests");
-                                                                                                  
+
     expect(cached?.workspaceId).toBe("parent-workspace");
     expect(cached?.parentId).toBe("parent");
   });
@@ -336,7 +335,7 @@ describe("RemoteFacts", () => {
         [remoteFactsKey("a")]: first,
         [remoteFactsKey("b")]: second,
         [remoteFactsKey("c")]: third,
-                                                                                                    
+
         [remoteParentKey("a")]: "42",
       });
 
@@ -344,7 +343,7 @@ describe("RemoteFacts", () => {
       const listed = await remote.view(true);
 
       expect(listed?.facts.map(({ publicId }) => publicId).sort()).toEqual(["a", "b", "c"]);
-                                                                                                       
+
       expect(listed?.parents.get("a")).toBe("42");
       expect(listed?.parents.get("b")).toBeUndefined();
 
@@ -367,7 +366,6 @@ describe("RemoteFacts", () => {
   it("counts the remote rows each scope holds, and moves a count with the push that moves a row", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
       await state.storage.put({
-
         [remoteFactsKey("active")]: facts("active", 1, { updatedAt: 10 }),
         [remoteFactsKey("archived")]: facts("archived", 1, {
           updatedAt: 20,
@@ -389,7 +387,7 @@ describe("RemoteFacts", () => {
         all: 3,
         pinned: 0,
       });
-                                                                                    
+
       expect(remote.counts()).toEqual(listed?.counts);
 
       const moved = await remote.save(
@@ -449,7 +447,6 @@ describe("RemoteFacts", () => {
 
   it("reads a spawned worker's facts as work, never as an automatic review", async () => {
     await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-
       await state.storage.put(
         remoteFactsKey("ask"),
         facts("ask", 1, { updatedAt: 10, row: { automation: "review" } }),

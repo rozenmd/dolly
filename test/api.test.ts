@@ -10,9 +10,9 @@ beforeEach(signIn);
 type SessionObjectsBody = {
   enabled: boolean | string;
   parents?: unknown;
-                                                                                  
+
   parent?: unknown;
-                                                              
+
   extra?: unknown;
 };
 
@@ -167,9 +167,9 @@ describe("Hono Worker in workerd", () => {
     expect((await put({ enabled: true, parents: [""] })).status).toBe(400);
     expect((await put({ enabled: true, parents: ["   "] })).status).toBe(400);
     expect((await put({ enabled: true, parents: ["not-a-session"] })).status).toBe(400);
-                                                                                         
+
     expect((await put({ enabled: true, parents: ["042"] })).status).toBe(400);
-                                                                                         
+
     expect((await put({ enabled: true, parents: ["012345678901"] })).status).toBe(400);
     expect(
       (
@@ -182,7 +182,7 @@ describe("Hono Worker in workerd", () => {
 
     expect((await put({ enabled: true, parent: [urlId] })).status).toBe(400);
     expect((await put({ enabled: true, extra: true })).status).toBe(400);
-                                                                           
+
     expect(await (await get()).json()).toEqual({ enabled: true, parents: [urlId] });
 
     expect(await (await put({ enabled: false })).json()).toEqual({ enabled: false });
@@ -283,7 +283,6 @@ describe("Hono Worker in workerd", () => {
     const pdfBytes = (MAX_ATTACHMENT_BYTES - 2 * MAX_IMAGE_BYTES) / MAX_DOCUMENTS;
 
     const document = {
-                                                                             
       name: "\u0001".repeat(255),
       mimeType: "application/pdf",
       pages: MAX_DOCUMENT_PAGES / MAX_DOCUMENTS,

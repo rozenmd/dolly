@@ -8,7 +8,6 @@ import { Snapshot } from "../src/transcript";
 const dev = { ...env, DEV_SIGNED_IN: "true" };
 
 it("signs in without a cookie and serves a seeded transcript only with both dev bindings", async () => {
-                                                                                               
   expect((await api.request("https://worker/api/sessions", {}, env)).status).toBe(401);
   expect(
     (await api.request("https://worker/api/sessions", {}, { ...dev, ACCESS_LOCAL_DEV: "false" }))

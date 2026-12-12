@@ -16,7 +16,7 @@ export function ChatGPTLogin({
   const [pending, setPending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [callbackUrl, setCallbackUrl] = useState("");
-                                                                                         
+
   const cancelled = useRef(false);
   const connected = useRef(onConnected);
   connected.current = onConnected;
@@ -53,7 +53,7 @@ export function ChatGPTLogin({
     } catch (cause) {
       if (cancelled.current) return;
       setError(cause instanceof Error ? cause.message : "Could not finish ChatGPT sign-in.");
-                                                                                             
+
       chatgptLogin().then(
         (next) => !cancelled.current && setStatus(next),
         () => {},
@@ -70,7 +70,6 @@ export function ChatGPTLogin({
     try {
       await chatgptLogin("DELETE");
     } catch {
-                                                                                         
     } finally {
       setCancelling(false);
       onCancel();

@@ -1,4 +1,3 @@
-
 import { CodeMode, Extension, Namespace, Tool, toolError } from "@opencode/codemode";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -125,7 +124,7 @@ export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, i
         Tool.make({
           description: tool.description ?? "",
           input: tool.inputSchema ?? { type: "object" },
-                                                                                 
+
           output: {},
           execute: (input) => dispatch(call, images, server, name, decodeJsonObject(input ?? {})),
         }),
@@ -181,7 +180,6 @@ export async function runCode(
   const exact = Extension.make({
     name: "mcp",
     globals: {
-                                                                                      
       callTool: Extension.async((...raw: readonly Schema.Json[]) => {
         const parsed = decodeCallToolArgs(raw);
 

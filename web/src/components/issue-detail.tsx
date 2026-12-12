@@ -45,9 +45,9 @@ export function IssueDetail({
   onClose,
 }: {
   issueKey: string;
-                                                                             
+
   live?: IssueTracker["live"];
-                                                                    
+
   onChanged: () => void;
   onClose: () => void;
 }) {
@@ -218,7 +218,6 @@ export function IssueDetail({
       setComment("");
       onChanged();
     } catch (cause) {
-                                                                                               
       pendingStatus.current = undefined;
       setThread((held) => (held ? { ...held, issue: before.issue } : before));
       setStatusError(errorText(cause, "Could not move this issue."));

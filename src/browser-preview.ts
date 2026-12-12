@@ -232,7 +232,6 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
         returnByValue: true,
       });
     } catch (error) {
-                                                                                
       if (!(error instanceof Error) || !NAVIGATED.test(error.message)) throw error;
       failure = error.message;
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -240,7 +239,6 @@ export async function waitForPage(cdp: PreviewCdp, url: string, selector?: strin
     }
 
     if (reply.exceptionDetails) {
-                                                                                      
       failure = exceptionText(reply.exceptionDetails);
       await new Promise((resolve) => setTimeout(resolve, 1000));
       continue;
@@ -500,7 +498,6 @@ export async function routeSockets(
   const errors: string[] = [];
 
   const install = async (sessionId?: string) => {
-                                                                                      
     await cdp.send("Runtime.enable", {}, sessionId);
     await cdp.send("Runtime.addBinding", { name: PREVIEW_SOCKET_ERROR_BINDING }, sessionId);
     await cdp.send("Target.setAutoAttach", AUTO_ATTACH, sessionId);
@@ -538,9 +535,7 @@ export async function routeSockets(
       } finally {
         await cdp.send("Runtime.runIfWaitingForDebugger", {}, child);
       }
-    })().catch(() => {
-                                                 
-    });
+    })().catch(() => {});
   };
 
   socket.addEventListener("message", listener);
@@ -558,7 +553,6 @@ export async function capturePreview(
   networkHosts: string[] = [],
   sockets?: PreviewSockets,
 ) {
-
   const allowedDomains = [...networkHosts];
 
   if (sockets?.hostname && !allowedDomains.includes(sockets.hostname))
@@ -611,11 +605,10 @@ export async function capturePreview(
 
       if (input.actions?.length) {
         await runActions(cdp, input.actions);
-                                                                            
+
         await waitForPage(cdp, url);
       }
     } catch (error) {
-                                                                                    
       if (routed?.errors.length && error instanceof Error)
         error.message += ` The page's WebSockets also failed: ${routed.errors.join("; ")}`;
       throw error;

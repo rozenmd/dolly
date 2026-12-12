@@ -225,7 +225,6 @@ it("lets a response with a tool call finish, then skips its unstarted calls for 
   const finished = deferred();
 
   mockFetch(async (url, init) => {
-                                                                            
     if (!String(url).includes("/v1/responses")) return Response.json({}, { status: 404 });
     requests.push(await bodyOf(init));
 

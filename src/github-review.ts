@@ -1,4 +1,3 @@
-                                                                                    
 export function commentableLines(patch: string) {
   const left = new Set<number>();
   const right = new Set<number>();

@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 const ProjectsEventSchema = Schema.Struct({
   type: Schema.Literal("projects"),
   version: Schema.Number,
-                                                                        
+
   codes: Schema.optional(Schema.Array(Schema.String)),
 });
 

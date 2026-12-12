@@ -72,7 +72,7 @@ for (const width of [1280, 390]) {
       return route.fulfill({ json: { state: "connected" } });
     });
     await page.goto("/", { waitUntil: "networkidle" });
-                                                                                                    
+
     await page.getByRole("dialog", { name: "New session" }).press("Escape");
 
     const checklist = page.getByRole("region", { name: "Get dolly ready" });
@@ -82,7 +82,7 @@ for (const width of [1280, 390]) {
       "href",
       github.installUrl,
     );
-                                                           
+
     await expect(checklist.getByRole("status")).toContainText("check_run, workflow_run");
     await expect(checklist.getByRole("link", { name: "App settings" })).toHaveAttribute(
       "href",

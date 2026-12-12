@@ -140,7 +140,7 @@ test("renames a session from its sidebar row, showing the new title at once", as
     page.getByRole("heading", { name: "Ship the onboarding flow", exact: true }),
   ).toBeVisible();
   await expect.poll(() => renames.length).toBe(1);
-                                                                  
+
   expect(renames).toEqual([{ id: "fix", title: "  Ship the onboarding flow " }]);
   release();
 

@@ -14,7 +14,6 @@ export type Resolution =
   | { readonly state: "signed-in"; readonly identity: Identity }
   | { readonly state: "renewed"; readonly identity: Identity; readonly access: string }
   | { readonly state: "signed-out" }
-                                                                               
   | { readonly state: "failed" };
 
 export function sameOrigin(request: Request) {
@@ -70,7 +69,6 @@ export async function resolveSignIn(request: Request, env: Env): Promise<Resolut
       identity: { login: renewed.login, ownerId: renewed.ownerId, sid: renewed.sid },
     };
   } catch (cause) {
-                                                                                               
     console.error(
       JSON.stringify({
         event: "auth_renewal_failed",

@@ -7,7 +7,7 @@ export type WorkerSettings = {
   workerThinkingLevel?: string | undefined;
   workerSpeed?: Speed | undefined;
   workerAutoFallback?: boolean | undefined;
-                                                                                                     
+
   workerFallbackModel?: string | undefined;
   workerFallbackThinkingLevel?: string | undefined;
   workerFallbackSpeed?: Speed | undefined;

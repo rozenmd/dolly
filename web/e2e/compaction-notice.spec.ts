@@ -127,7 +127,6 @@ async function open(page: Page, width: number, height: number) {
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.routeWebSocket("**/api/sessions/summary/events", (socket) =>
-                                                                            
     socket.send(JSON.stringify({ entries, docs: {} })),
   );
   await page.goto("/", { waitUntil: "networkidle" });
@@ -173,7 +172,7 @@ test("keeps a compaction summary behind a notice, out of the turn navigation", a
 
   await expect(notice).toHaveCount(1);
   await expect(notice.locator("summary")).toContainText("Earlier conversation summarised");
-                                                                      
+
   await expect(body).not.toBeVisible();
   await expect(notice).not.toHaveAttribute("open", "");
 
@@ -184,7 +183,7 @@ test("keeps a compaction summary behind a notice, out of the turn navigation", a
 
   await expect(page.locator('[data-turn="1-0"]')).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Jump to a message" })).toBeVisible();
-                                                                  
+
   await expect(page.locator(".turn-tick")).toHaveCount(4);
 
   await notice.locator("summary").click();

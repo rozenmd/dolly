@@ -7,7 +7,7 @@ import { devEnginesLockfile } from "./dev-engines-lockfile";
 it("installs with the pnpm a repository pins only through devEngines.packageManager", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   const config = workspaceConfig({ repository: "fixture/dev-engines" }, "dev-engines");
-                                                                                              
+
   const pinned = "12.20.0";
 
   const manifest = JSON.stringify({

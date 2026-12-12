@@ -77,9 +77,7 @@ async function rememberImageSize(file: File, preview: string) {
     recentImageSizes.set(src, { width: image.naturalWidth, height: image.naturalHeight });
 
     if (recentImageSizes.size > 128) recentImageSizes.delete(recentImageSizes.keys().next().value!);
-  } catch {
-                                                                                              
-  }
+  } catch {}
 }
 
 function base64(file: Blob) {

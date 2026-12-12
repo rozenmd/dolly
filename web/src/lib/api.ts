@@ -36,9 +36,9 @@ const QueuedInput = Schema.Struct({
 export type QueuedMessage = {
   id: number;
   text: string;
-                                                                                                   
+
   steering: boolean;
-                                                                        
+
   editable: boolean;
 };
 
@@ -72,7 +72,6 @@ export function queueFromSnapshot(snapshot: typeof Snapshot.Type): QueuedMessage
         steering: input.value.mode === "steer",
         editable:
           owned.has(input.value.id) &&
-                                                                          
           (Schema.is(Schema.String)(content) ||
             content.every(
               (block) => block.type === "text" && !(block.text && attached(block.text)),
@@ -117,7 +116,6 @@ const WorkspaceSelection = Schema.Struct({
 });
 
 export function sessionBody(source: SavedSession, snapshot: typeof Snapshot.Type | null): ApiBody {
-                                                                                                  
   const body: ApiBody = {};
   const state = snapshot?.docs["app.workspace"];
 
@@ -149,11 +147,11 @@ export type Step = {
   output: string;
   images?: string[];
   status: "pending" | "running" | "done" | "error";
-                                                                                      
+
   file?: { prefix: string; path: string };
-                                                                                  
+
   diff?: DiffStats;
-                                                                                             
+
   startedAt?: number;
   endedAt?: number;
 };
@@ -184,7 +182,6 @@ export function diffTotal(steps: readonly Step[]): DiffStats | undefined {
 export type TurnItem =
   | { kind: "text"; id: string; text: string }
   | { kind: "steps"; id: string; steps: Step[] }
-                                                                                     
   | { kind: "fallback"; id: string; from: string; to: string; returned: boolean; text?: string }
   | { kind: "notice"; id: string; text: string };
 
@@ -195,35 +192,35 @@ export type Turn = {
   prompt?: {
     text: string;
     at?: number;
-                                                                     
+
     images?: { src: string; name: string }[];
-                                         
+
     documents?: DocumentSummary[];
-                                                                             
+
     files?: AttachedFile[];
-                                                                                                
+
     scheduled?: { id: string; at: number };
-                                                                                                                    
+
     ciWait?: {
       kind: "ci" | "session_turn" | "shell_job";
       outcome: CiWaitOutcome;
       headline: string;
       trigger: string;
     };
-                                                                                                                     
+
     sessionMessage?: SessionMessage;
-                                                                                       
+
     slack?: { name: string; place: string };
   };
   items: TurnItem[];
   answer?: { id: string; text: string };
-                                                                                             
+
   ownerQuestion?: { id: string; text: string };
   steps: number;
   startedAt?: number;
   endedAt?: number;
   running: boolean;
-                                                                                
+
   interrupted?: boolean;
   activity?: string;
   failure?: typeof RunFailure.Type;
@@ -367,7 +364,7 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
   function add(message: typeof Message.Type, id: string, hideText = false) {
     if (message.role === "user") {
       const raw = messageText(message);
-                                                                                              
+
       const text = stripInterruptNote(raw);
       const previous = turns.at(-1);
 
@@ -393,7 +390,7 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
         prompt.ciWait = {
           kind: wake.kind,
           outcome: wake.outcome,
-                                                                                   
+
           headline: wake.headline.replaceAll("`", ""),
           trigger: wake.trigger,
         };
@@ -676,57 +673,57 @@ export type ApiBody = {
   archived?: boolean;
   kept?: boolean;
   pinned?: boolean;
-                                                                                         
+
   seen?: number;
-                                                                                      
+
   title?: string;
   content?: string;
-                                                                                               
+
   status?: string;
   description?: string | null;
   comment?: string;
-                                                           
+
   text?: string;
-                                        
+
   number?: number;
-                                                   
+
   code?: string;
   newCode?: string;
-                                                                
+
   epic?: number | null;
 
   requestId?: string;
-                                                       
+
   at?: string;
   images?: readonly { mimeType: string; data: string; name?: string }[];
-                                                                  
+
   documents?: readonly { name: string; mimeType: string; pages: number; data: string }[];
-                                                                               
+
   files?: readonly { name: string; data: string }[];
-                                                                                           
+
   steer?: boolean;
-                                                                                 
+
   orchestrator?: boolean;
-                                                                                              
+
   chiefWorkspacesOpen?: boolean;
-                                                                   
+
   order?: readonly number[];
   model?: string | null;
-                                                                         
+
   key?: string;
   thinkingLevel?: string | null;
   speed?: Speed | null;
   autoFallback?: boolean | null;
-                                                                                        
+
   workerModel?: string | null;
   workerThinkingLevel?: string | null;
   workerSpeed?: Speed | null;
   workerAutoFallback?: boolean | null;
-                                                                                                          
+
   workerFallbackModel?: string | null;
   workerFallbackThinkingLevel?: string | null;
   workerFallbackSpeed?: Speed | null;
-                                                               
+
   workspace?: { repository: string; ref?: string; networkHosts?: readonly string[] } | null;
   repository?: string;
   owner?: string;
@@ -743,43 +740,42 @@ export type ApiBody = {
   defaultRepository?: string;
   callbackUrl?: string;
   name?: string;
-                                                                  
+
   transport?: "http" | ClaudeTransport;
   headers?: Record<string, string>;
-                                                                 
+
   prompt?: string;
   schedule?: string | null;
   timeZone?: string | null;
   runAt?: string | null;
-                                                                                 
+
   event?: "pull_request" | null;
   readOnly?: boolean;
   mcpServers?: readonly string[];
-                                                                                            
+
   accessWas?: {
     readOnly: boolean;
     mcpServers: readonly string[];
     repository: string | null;
     ref: string | null;
   };
-                                                                                 
+
   webhook?: boolean | "rotate";
 };
 
 export const DefaultModel = Schema.Struct({
-                                                                     
   model: Schema.NullOr(Schema.String),
-                                                                
+
   effective: Schema.String,
-                                                                 
+
   thinkingLevel: Schema.String,
   speed: Schema.Literals(SPEEDS),
   autoFallback: Schema.Boolean,
-                                                                    
+
   ultrafastAvailable: Schema.Boolean,
-                                                                                              
+
   usable: Schema.Boolean,
-                                                                                                                 
+
   fallback: Schema.Struct({
     model: Schema.NullOr(Schema.String),
     thinkingLevel: Schema.NullOr(Schema.String),
@@ -821,9 +817,8 @@ export async function chiefSettings(name?: string) {
 }
 
 export const Preferences = Schema.Struct({
-                                                                                            
   chiefWorkspacesOpen: Schema.Boolean,
-                                                                                         
+
   busySend: Schema.Literals(["steer", "queue"]),
 });
 

@@ -110,34 +110,33 @@ async function conversationCount() {
 }
 
 class FakeRemote implements RemoteSessions {
-                                       
   readonly calls: (keyof RemoteSessions)[] = [];
-                                                                                                
+
   on = true;
-                                                                                      
+
   parents?: string[];
-                                                                                               
+
   readonly parentLookups: string[] = [];
-                                                                        
+
   failure?: string;
-                                                                           
+
   statusFailure?: string;
-                                                                                           
+
   publishFailure?: string;
-                                                                         
+
   statusHeld?: Promise<void>;
-                                                                                              
+
   onStatus?: (publicId: string) => void;
-                                                         
+
   stopAnswer = true;
-                                                                       
+
   stopFor?: (publicId: string) => boolean;
-                                                                
+
   readonly statuses = new Map<string, RemoteStatus>();
-                                                                                                  
+
   readonly minted = new Map<string, string>();
   readonly creates: Parameters<RemoteSessions["create"]>[0][] = [];
-                                                                                              
+
   readonly resolved: { publicId: string; prompt: string; workspace: RemoteChildConfig }[] = [];
   readonly deliveries: { publicId: string; requestId: string; content: string }[] = [];
   readonly statusReads: { publicId: string; lines: number; stateOnly: boolean }[] = [];
@@ -297,7 +296,7 @@ async function userMessages(id: string) {
 async function setWorkspace(
   parent: ConversationId,
   workspace: Parameters<typeof workspaceConfig>[0],
-                                                                                                    
+
   name: string,
 ) {
   await runInDurableObject(owner(), async (agent) => {
@@ -311,7 +310,7 @@ async function setWorkspace(
 
 beforeEach(async () => {
   await signIn();
-                                                                                           
+
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
@@ -439,7 +438,7 @@ it("creates the child in its own session object when the setting is on, and reco
   expect(input?.thinkingLevel).toBeUndefined();
   expect(input?.prompt.startsWith("Child prompt\n\n")).toBe(true);
   expect(input?.prompt).toContain("You are a worker session delegated by another Dolly session.");
-                                                                                    
+
   expect(input?.prompt).toContain(
     `report back to the parent/orchestrator session \`${String(conversation)}\``,
   );
@@ -503,7 +502,6 @@ it("reports a failed publication, and the retry publishes the recorded child", a
 });
 
 it("spawns remotely only from listed parents when the setting names an allowlist", async () => {
-                                                                           
   const remote = new FakeRemote();
   const listed = await root();
   const unlisted = await root();
@@ -925,7 +923,7 @@ it("keeps local scans off a remote child, and hands a session_turn wait its publ
     return {
       children: (await childrenOf(harness, conversation, BACKGROUND_CONTEXT)).map(String),
       subtree: (await subtreeOf(harness, conversation, BACKGROUND_CONTEXT)).map(String),
-                                                                                             
+
       working: [...working.keys()],
       localExists:
         (await harness.conversation(localConversation, BACKGROUND_CONTEXT)) !== undefined,
@@ -990,7 +988,7 @@ it("handles a parent with one local and one remote child, each through its own p
   );
 
   expect(localStatus).toMatchObject({ ok: true, state: "done", title: "Child prompt" });
-                                                            
+
   expect(remote.statusReads).toEqual([]);
 
   const hostedStatus = await withCoordination(
@@ -1349,7 +1347,6 @@ it("never rewrites a task that happens to name the child's own branch token", as
 });
 
 it("aborts the local worker before it waits on a slow remote descendant", async () => {
-
   mockFetch(
     (_, init) =>
       new Promise<Response>((_, reject) =>
@@ -1409,7 +1406,6 @@ it("aborts the local worker before it waits on a slow remote descendant", async 
 }, 20_000);
 
 it("adds no read or call to a spawn under the bound when the setting is off", async () => {
-
   const plain = await root();
   const plainConversation = await conversationOf(plain);
   const parent = await root();
@@ -1480,9 +1476,9 @@ it("adds no read or call to a spawn under the bound when the setting is off", as
 
   expect(counted.plainReads).toBeGreaterThan(0);
   expect(counted.remoteReads).toBe(counted.plainReads);
-                                                                              
+
   expect(remote.calls).toEqual(["enabled"]);
-                                                                                      
+
   expect(counted.addressLookups).toBe(0);
   expect(counted.nameLookups).toBe(0);
   expect(remote.parentLookups).toEqual([]);
@@ -1523,9 +1519,9 @@ it("records nothing when the spawn claim refuses a retried key with different co
     ok: false,
     error: "requestId already used with different content",
   });
-                                                                              
+
   expect(await childrenOfParent(conversation)).toEqual({});
-                                                                               
+
   expect(remote.minted.get("tool:retry")).toBe("remote-1");
 });
 
@@ -1734,7 +1730,6 @@ it("times a wait on a remote child out, and wakes it saying it was still running
 });
 
 it("watches local and remote children in one no-id wait, and wakes on whichever ends first", async () => {
-                                                        
   let release: () => void = () => undefined;
   const held = new Promise<void>((resolve) => (release = resolve));
 
@@ -1757,7 +1752,7 @@ it("watches local and remote children in one no-id wait, and wakes on whichever 
   const hosted = await remoteChild(remote, conversation, "tool:remote");
 
   remote.statuses.set(hosted.taskId, { state: "running", tail: [] });
-                                                                              
+
   await expect.poll(async () => childState(parent, local.id), { timeout: 8_000 }).toBe("running");
 
   const registered = await registerWait(remote, conversation, { kind: "session_turn" });
@@ -2002,7 +1997,6 @@ it("discards a completion buffered for a registration that skipped the child", a
   remote.statuses.set(child.taskId, { state: "idle", tail: [] });
 
   await withRemoteWaiter(remote, conversation, async (waiter) => {
-                                                                                                
     let releaseRegistration: () => void = () => undefined;
     const registrationHeld = new Promise<void>((resolve) => (releaseRegistration = resolve));
 
@@ -2090,7 +2084,7 @@ it("sees a settled set of eleven remote children as nothing to wait for", async 
 
   expect(waited).toMatchObject({ waiting_on: "nothing" });
   expect("idle" in waited && waited.idle).toHaveLength(11);
-                                                                                      
+
   expect(remote.statusReads.filter((read) => read.stateOnly)).toHaveLength(11);
 });
 

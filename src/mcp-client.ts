@@ -1,4 +1,3 @@
-
 import {
   Client,
   type PriorDiscovery,
@@ -73,7 +72,7 @@ const ContentBlock = Schema.Union([
     uri: Schema.String,
     name: Schema.optional(Schema.String),
   }),
-                                                   
+
   Schema.Struct({ type: Schema.String }),
 ]);
 
@@ -139,11 +138,10 @@ function explain(cause: unknown) {
 }
 
 export interface McpSession {
-                                                                                      
   readonly era: "modern" | "legacy";
-                                                                           
+
   readonly prior: PriorDiscovery;
-                             
+
   listTools(cursor?: string): Promise<typeof ToolsPage.Type>;
 
   callTool(
@@ -178,7 +176,7 @@ async function connect(url: string, headers: Record<string, string>, prior?: Pri
     }),
 
     redirectPolicy: "follow",
-                                                                                     
+
     reconnectionOptions: {
       maxReconnectionDelay: 0,
       initialReconnectionDelay: 0,
@@ -293,7 +291,6 @@ export async function openMcpSession(
     },
 
     close() {
-                                                                                                
       void (transport.sessionId ? transport.terminateSession() : Promise.resolve())
         .catch(() => {})
         .finally(() => void client.close().catch(() => {}));

@@ -34,14 +34,13 @@ const PAGE = 50;
 const DONE_KEY = "dolly.issues.done.v1";
 
 export type IssueTracker = {
-                                                                                 
   readonly enabled: boolean | undefined;
   readonly projects: readonly Project[];
-                                                                                     
+
   readonly count: number;
   readonly error: string;
   readonly loading: boolean;
-                                                                                        
+
   readonly live?: {
     readonly sequence: number;
     readonly kind: "open" | "event";
@@ -113,7 +112,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
         let error = "";
 
         try {
-
           count =
             projectNeedsYou(listed.projects) ??
             (await readNeedsYou(listed.projects, controller.signal));
@@ -191,7 +189,6 @@ export function useIssueTracker(connected: boolean, countVisible: boolean): Issu
 
     const stop = watchProjects(
       () => {
-
         if (!opened) {
           opened = true;
 
@@ -280,9 +277,7 @@ function readDoneOpen() {
 function writeDoneOpen(open: boolean) {
   try {
     localStorage.setItem(DONE_KEY, String(open));
-  } catch {
-                                                                            
-  }
+  } catch {}
 }
 
 export function IssuesView({
@@ -294,13 +289,13 @@ export function IssuesView({
   onRetry,
 }: {
   tracker: IssueTracker;
-                                                                
+
   selected: string;
-                                                                                     
+
   activeKey?: string;
-                                                                                            
+
   refreshKey?: number;
-                                                             
+
   detail?: ReactNode;
   onRetry: () => void;
 }) {
@@ -437,7 +432,6 @@ export function IssuesView({
     if (liveSequence === 0) return;
 
     if (liveKind === "open") {
-
       if (!rowsLoaded.current) return;
 
       if (Date.now() - lastLoadAt.current < 1_000) return;
@@ -943,7 +937,7 @@ function IssueRow({
   issue: Issue;
   projects: readonly Project[];
   showProject: boolean;
-                                                                                          
+
   project: string;
   active: boolean;
   now: number;

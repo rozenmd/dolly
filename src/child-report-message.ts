@@ -1,4 +1,3 @@
-
 const LABEL = /^\[(Worker report|Message from session) ([^\s:\]]+)(?:: (failed))?\]\n\n/;
 
 const EVIDENCE = "\n\n— evidence for `";
@@ -6,13 +5,13 @@ const EVIDENCE = "\n\n— evidence for `";
 export type SessionMessage =
   | {
       kind: "report";
-                                              
+
       session: string;
-                                                                    
+
       failed: boolean;
-                                                          
+
       text: string;
-                                                                          
+
       evidence: string;
     }
   | { kind: "message"; session: string; text: string };
@@ -56,7 +55,7 @@ export function parseSessionMessage(text: string): SessionMessage | undefined {
   if (!match) return undefined;
 
   const session = match[2] ?? "";
-                                                                                     
+
   const body = text.slice(match[0].length);
   const start = body.indexOf("\n\n");
   const words = start < 0 ? "" : body.slice(start + 2);
@@ -64,7 +63,7 @@ export function parseSessionMessage(text: string): SessionMessage | undefined {
   if (match[1] === "Message from session") return { kind: "message", session, text: words };
 
   const failed = match[3] === "failed";
-                                                                  
+
   const content = failed ? body : words;
   const evidence = content.lastIndexOf(EVIDENCE);
 

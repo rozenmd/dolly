@@ -77,7 +77,6 @@ function makeAgentApi(env: Env) {
       ),
     ),
     sessionRow: Effect.fn("AgentApi.sessionRow")((id: string) =>
-
       rpc(
         "agent.session.row",
         async () => await routedRead(env, id, (agent) => agent.sessionRow(id)),

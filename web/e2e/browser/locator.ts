@@ -44,12 +44,11 @@ const documentOrder = `(nodes) => [...new Set(nodes)].sort((a, b) =>
   a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)`;
 
 const IN_PAGE = {
-                                                                                                         
   css: `function (selector, ...scopes) {
     const relative = /^\\s*[>+~]/.test(selector) ? ":scope " + selector : selector;
     return (${documentOrder})(scopes.flatMap((scope) => [...scope.querySelectorAll(relative)]));
   }`,
-                                                                        
+
   text: `function (match, ...scopes) {
     const matches = ${pageMatches};
     const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD"]);

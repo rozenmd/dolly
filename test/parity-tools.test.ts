@@ -49,7 +49,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([
         { tool: "papercuts", isError: false, text: '{"id":"<id>"}' },
@@ -68,7 +67,6 @@ forEachHome(
 forEachHome(
   "an expired OAuth credential is refreshed by the run",
   async (home) => {
-
     await expiredCredential();
 
     const model = scripted([{ say: "Answered on a refreshed credential" }]);
@@ -103,7 +101,6 @@ forEachHome(
         credential === undefined
           ? null
           : {
-                                                                                                 
               rotated:
                 credential.access === "rotated-access" && credential.refresh === "rotated-refresh",
               usable: credential.expires > Date.now(),
@@ -111,7 +108,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.answers).toEqual(["Answered on a refreshed credential"]);
       expect(observation.failures).toEqual([]);
@@ -137,13 +133,11 @@ forEachHome(
     const row = await home.row((settled) => settled.title === "Parity title");
 
     return {
-
       results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
       title: row.title,
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([{ tool: "retitle_session", isError: false }]);
       expect(observation.title).toBe("Parity title");
@@ -182,7 +176,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -220,13 +213,11 @@ forEachHome(
     await home.start("Report back to your parent", { answer: "Reported" });
 
     return {
-
       results: (await home.toolResults()).map(({ tool, isError }) => ({ tool, isError })),
       messages: await parentMessages(home),
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([{ tool: "send_to_session", isError: false }]);
       expect(observation.messages).toEqual([
@@ -286,13 +277,11 @@ forEachHome(
     const row = await home.row((settled) => settled.title === "Parity web title");
 
     return {
-                                                                                                    
       results: await toolFacts(home),
       title: row.title,
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -441,7 +430,6 @@ forEachHome(
   },
   {
     baseline: (observation) => {
-                                                                                                   
       const results = observedToolFacts(observation);
 
       expect(results).toHaveLength(7);
@@ -505,7 +493,6 @@ it("keeps a session object's own automations store empty", async () => {
 }, 60_000);
 
 it("takes no owner RPC from a session hosted in owner, and one claim read per call from a session object", async () => {
-
   await prepare("owner");
 
   const hosted = new Home("owner");
@@ -654,7 +641,6 @@ forEachHome(
     await home.startWeb("Spawn a worker", { answer: "Spawned" });
 
     return {
-
       results: (await toolFacts(home)).map(({ tool, isError, text }) => ({
         tool,
         isError,
@@ -664,7 +650,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([{ tool: "spawn_task", isError: false, spawned: true }]);
       expect(observation.children).toBe(1);
@@ -711,7 +696,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -776,7 +760,7 @@ async function parentMessages(home: Home) {
     .map((message) => ({
       kind: message.kind,
       failed: message.kind === "report" && message.failed,
-                                                                                                   
+
       fromSelf: message.session === home.publicId,
       ...(message.kind === "report" && { text: message.text, evidence: message.evidence }),
     }));
@@ -813,7 +797,7 @@ forEachHome(
     return {
       briefed: home.prompted("You are an orchestrator"),
       coordinating: home.prompted("Coordinate, don't investigate."),
-                                                                               
+
       workerBriefing: home.prompted("You are a worker"),
       orchestrator: row.orchestrator === true,
       area: row.area ?? null,
@@ -822,7 +806,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation).toMatchObject({
         briefed: true,
@@ -840,7 +823,6 @@ forEachHome(
 forEachHome(
   "another session can hand work to an orchestrator",
   async (home) => {
-
     const sender = await home.owner.createSession({});
 
     if (!("id" in sender)) throw new Error(`owner refused the sender: ${sender.error}`);
@@ -902,7 +884,6 @@ forEachHome(
     };
   },
   {
-                                                                                 
     baseline: (observation) => {
       expect(observation).toEqual({ delivered: true, refused: false });
     },

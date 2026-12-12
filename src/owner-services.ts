@@ -16,26 +16,24 @@ import type { RowOrigin } from "./session-facts";
 export const NOT_IN_A_SESSION = "Not available in a session object yet";
 
 export type OwnerDefaults = {
-                                                                       
   defaults: StoredDefaults;
-                                                                                          
+
   goModels: StoredGoModels | undefined;
-                                                                            
+
   claudeTransport: ClaudeTransport;
 };
 
 export interface OwnerServices {
-                                                                                              
   credential(providerId: string): Promise<Credential | undefined>;
 
   refresh(providerId: string): Promise<Credential | undefined>;
-                                                                                         
+
   connected(): Promise<Connected>;
-                                                                                
+
   defaults(): Promise<OwnerDefaults>;
 
   claudeTransport(): Promise<ClaudeTransport>;
-                                                                                                     
+
   secrets(): Promise<readonly string[]>;
 
   github(): Promise<GitHubAppState>;
@@ -58,7 +56,6 @@ const BORROWED_CREDENTIAL_MS = 60_000;
 type BorrowedCredential = { readonly until: number; readonly value: Credential };
 
 export class BorrowedCredentials implements CredentialStore {
-                                                                                   
   private readonly borrowed = new Map<string, BorrowedCredential>();
 
   private readonly borrowing = new Map<
@@ -99,7 +96,6 @@ export class BorrowedCredentials implements CredentialStore {
     try {
       return await promise;
     } finally {
-                                                                                            
       if (this.borrowing.get(providerId) === borrowing) this.borrowing.delete(providerId);
     }
   };
@@ -112,7 +108,6 @@ export class BorrowedCredentials implements CredentialStore {
     try {
       return await this.services.refresh(providerId);
     } catch (cause) {
-
       const reason = cause instanceof Error ? cause.message : String(cause);
 
       throw new ModelsError(
@@ -142,7 +137,6 @@ export class BorrowedCredentials implements CredentialStore {
   }
 
   private remember(providerId: string, value: Credential | undefined) {
-                                                                                           
     if (value === undefined) return;
 
     const now = Date.now();

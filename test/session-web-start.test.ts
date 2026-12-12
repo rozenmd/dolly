@@ -167,7 +167,7 @@ async function connectOpenAI() {
       type: "oauth",
       access: ACCESS,
       refresh: REFRESH,
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     }),
   );
@@ -186,7 +186,6 @@ afterEach(async () => {
 });
 
 it("with the switch off, a start writes exactly what main writes, in main's order", async () => {
-
   await owner().hasHomes();
 
   const spies = await countStorage();
@@ -274,7 +273,6 @@ it("accepts a requestId on a session owner hosts and ignores it", async () => {
 }, 60_000);
 
 it("starts in owner when the session-objects setting cannot be read", async () => {
-
   await runInDurableObject(owner(), (_, state) => {
     const read = state.storage.get.bind(state.storage);
 
@@ -703,7 +701,6 @@ it("starts an orchestrator in owner when the web switch is on and the orchestrat
 }, 60_000);
 
 it("reads the session-objects setting once per instance for orchestrators, as for any web start", async () => {
-
   await owner().hasHomes();
 
   const spies = await countStorage();
@@ -728,7 +725,6 @@ it("reads the session-objects setting once per instance for orchestrators, as fo
 }, 60_000);
 
 it("starts an orchestrator in its own object when the orchestrator switch is on", async () => {
-                                                                                                     
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
   const requestId = crypto.randomUUID();
@@ -737,7 +733,7 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
     requestId,
     orchestrator: true,
     workspace: { repository: "octo/app" },
-                                                                                         
+
     workerModel: MODEL,
     workerThinkingLevel: "high",
   });
@@ -974,7 +970,6 @@ it("follows the worker it spawned: a no-id session_turn wait watches it and wake
     );
 
     if (!body.includes("You are an orchestrator")) {
-
       await new Promise((resolve) => setTimeout(resolve, 3_000));
 
       return scripted([{ say: "Worker done" }])(input, init);
@@ -1179,7 +1174,7 @@ it("refuses an unknown workspace before it claims anything", async () => {
 
   expect(answered.status).toBe(409);
   expect(answered.body).toEqual({ error: "Workspace not found" });
-                                                                                        
+
   expect(spies.put.mock.calls).toEqual([]);
   expect(spies.delete.mock.calls).toEqual([]);
   expect(
@@ -1208,7 +1203,7 @@ it("warms the checkout only after the session is published", async () => {
     published.mock.invocationCallOrder[0]!,
   );
   expect(prewarm.mock.invocationCallOrder[0]).toBeGreaterThan(begin.mock.invocationCallOrder[0]!);
-                                                                                     
+
   expect(id).toHaveLength(16);
 }, 60_000);
 

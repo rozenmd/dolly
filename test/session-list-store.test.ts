@@ -116,7 +116,7 @@ it("rebuilds a stored row when a writer marks its session dirty", async () => {
 
   expect(served.rows.find((row) => row.id === session.id)?.archived).toBe(true);
   expect(served.dirty).toBe(0);
-                                                           
+
   expect(JSON.parse(served.stored!)).toMatchObject({ id: session.id, archived: true });
 });
 

@@ -70,9 +70,8 @@ const transcript = () => ({
 type Pending = { id: string; at: string; prompt: string; source: "agent" | "owner" };
 
 async function open(page: Page, options: { scheduled?: "pending" | "refused" } = {}) {
-                                                                          
   const pending: Pending[] = [];
-                                                                      
+
   const steered: string[] = [];
 
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -200,7 +199,6 @@ test("sends a queued message now, from the object that hosts the session", async
 });
 
 test("a scheduler refusal no longer reads as a missing feature", async ({ page }) => {
-
   await open(page, { scheduled: "refused" });
   await page.goto(`/workspace/parent/session/${remote}`);
 
@@ -227,7 +225,7 @@ test("says what still lives on owner is not available yet without raising an ale
   const feedback = page.getByText(NOT_HOME, { exact: true });
   await expect(feedback).toBeVisible();
   await expect(feedback).toHaveAttribute("role", "status");
-                                                         
+
   await expect(feedback).toHaveAttribute("class", /^feedback\s*$/);
   await expect(page.getByRole("alert")).toHaveCount(0);
 });

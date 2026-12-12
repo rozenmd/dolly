@@ -202,7 +202,6 @@ for (const version of ["2", "1", "none"] as const)
   });
 
 it("reads, patches, comments and links an issue in a project object seeded at version 1", async () => {
-                                                                                                   
   await directory().createProject(NOW, { code: "ACME", title: "Acme work", requestId: uuid() });
   await seedProject("ACME");
 
@@ -211,7 +210,7 @@ it("reads, patches, comments and links an issue in a project object seeded at ve
   await expect(object.listIssues({})).resolves.toMatchObject({
     issues: [{ number: 1, title: "Older issue", status: "needs you" }],
   });
-                                                                              
+
   await expect(
     object.updateIssue(NOW + 1, { number: 1, status: "in review", by: "owner", requestId: uuid() }),
   ).resolves.toMatchObject({ issue: { number: 1, status: "in review" } });

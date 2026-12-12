@@ -50,7 +50,7 @@ type Watched = {
   id: ConversationId;
   stop: () => void;
   key?: string;
-                                                                                          
+
   text?: string | undefined;
 };
 
@@ -68,16 +68,16 @@ export class SessionsFeed {
   constructor(
     private readonly ctx: DurableObjectState,
     private readonly harness: () => Harness,
-                                                                            
+
     private readonly changed: (
       ids?: readonly string[],
       activity?: readonly ActivityChange[],
     ) => void,
-                                                                                        
+
     private readonly secrets: () => Promise<readonly string[]>,
-                                                                                        
+
     private readonly publicIds: (ids: readonly string[]) => Promise<ReadonlyMap<string, string>>,
-                                                                               
+
     private readonly runningChanged: (ids: readonly string[]) => void,
   ) {}
 
@@ -200,7 +200,7 @@ export class SessionsFeed {
       version: batch.version,
       ...(!batch.structural && { previous: batch.previous }),
       ...(batch.rows.size > 0 && { rows: [...batch.rows.values()] }),
-                                                                                              
+
       ...(activity.length > 0 &&
         (batch.rows.size ? { activities: activity } : { sessions: activity })),
     });
@@ -208,9 +208,7 @@ export class SessionsFeed {
     for (const socket of this.ctx.getWebSockets(TAG)) {
       try {
         socket.send(body);
-      } catch {
-                                                                    
-      }
+      } catch {}
     }
   }
 
@@ -358,9 +356,7 @@ export class SessionsFeed {
           const text = await sessionActivity(this.harness(), entry.id, secrets);
 
           if (!("text" in entry) || entry.text !== text) return { entry, text };
-        } catch {
-                                                                    
-        }
+        } catch {}
 
         return undefined;
       }),

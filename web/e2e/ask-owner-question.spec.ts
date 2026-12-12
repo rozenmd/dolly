@@ -116,10 +116,10 @@ test("an ask_owner turn with no reply shows its question once, once the turn has
   await expect(question).toHaveCount(1);
   await expect(question).toContainText("Question for you");
   await expect(question).toContainText(QUESTION);
-                                                                                          
+
   await expect(page.getByRole("article", { name: "assistant message" })).toHaveCount(0);
   await expect(page.getByText(QUESTION, { exact: true })).toHaveCount(1);
-                                                                                     
+
   await expect(page.locator("details.work-log")).toHaveJSProperty("open", true);
 });
 
@@ -135,7 +135,7 @@ test("a reply after ask_owner is shown alone, not alongside the question", async
   );
   await expect(page.getByRole("article", { name: "question for you" })).toHaveCount(0);
   await expect(page.getByText(QUESTION, { exact: true })).toHaveCount(0);
-                                                              
+
   await expect(page.locator("details.work-log")).toHaveJSProperty("open", false);
 });
 

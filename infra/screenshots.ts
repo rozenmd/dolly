@@ -1,4 +1,3 @@
-                                                                                           
 export const screenshotsBucket = {
   name: "dolly-screenshots",
   locationHint: "weur",

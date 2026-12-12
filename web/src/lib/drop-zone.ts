@@ -21,7 +21,6 @@ const STALE_DRAG_MS = 300;
 
 export function useWindowFileDrop(onVisible: (visible: boolean) => void) {
   useEffect(() => {
-                                                                                 
     let internal = false;
     let visible = false;
     let stale: ReturnType<typeof setTimeout> | undefined;
@@ -75,7 +74,7 @@ export function useWindowFileDrop(onVisible: (visible: boolean) => void) {
       }
 
       if (!hasFiles(event)) return;
-                                                                                           
+
       event.preventDefault();
       const target = activeDropTarget();
       const files = event.dataTransfer?.files;

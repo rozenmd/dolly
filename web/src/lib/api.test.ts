@@ -261,7 +261,7 @@ describe("session transcript", () => {
     );
 
     expect(responding?.activity).toBe("Responding");
-                                                                              
+
     expect(responding?.items).toEqual([]);
 
     const [tools] = turnsFromSnapshot(
@@ -1104,7 +1104,7 @@ describe("compaction summaries", () => {
       {
         name: "text after the closing tag",
         text: `${SUMMARY_LEAD_IN}\n\n<summary>\n${plain}\n</summary>\nAnd a note after it.`,
-                                                                                    
+
         expected: `${plain}\n</summary>\nAnd a note after it.`,
       },
       {

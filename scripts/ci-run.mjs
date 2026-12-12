@@ -22,7 +22,7 @@ const commands = {
   "types-root": [["exec", "tsrs", "--noEmit"]],
   "types-infra": [["--dir", "infra", "typecheck"]],
   "types-web": [["--dir", "web", "typecheck"]],
-                                                                                       
+
   node: [["run", "test:node"]],
   root: [["exec", "vp", "test", "run", ...changed, ...shard, ...report]],
   web: [
@@ -41,7 +41,7 @@ const commands = {
   ],
   worker: [["run", "test:worker"]],
   sandbox: [["run", "test:sandbox", ...shard, ...report]],
-                                                                                                        
+
   build: [
     ["run", "build"],
     ["run", "build:prebuilt-images"],

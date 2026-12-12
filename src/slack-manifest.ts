@@ -1,4 +1,3 @@
-
 export const SLACK_SCOPE_GROUPS: { label: string; items: string[] }[] = [
   {
     label: "Writing",
@@ -43,9 +42,8 @@ export const SLACK_BOT_EVENTS: string[] = [
 ];
 
 export interface SlackManifestOptions {
-                                                                              
   publicBaseUrl: string;
-                                                                                  
+
   webhookBaseUrl: string;
   appName: string;
 }

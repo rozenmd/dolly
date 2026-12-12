@@ -54,7 +54,7 @@ function fakeContainer(
   return {
     kills,
     running: true,
-                                                                                        
+
     exec: async (argv: string[], options: { env?: Record<string, string> }) => {
       const command = options.env?.["DOLLY_COMMAND"];
 
@@ -79,7 +79,6 @@ function fakeContainer(
           streams[stream].controller.enqueue(new TextEncoder().encode(text)),
         stop.promise,
       ).then((code) => {
-                                                                                 
         for (const { controller } of Object.values(streams))
           try {
             controller.close();
@@ -236,7 +235,7 @@ it(
       build: async (write) => {
         write("compiling\n");
         await release.promise;
-                                                                                      
+
         write(`${"x".repeat(99)}\n`.repeat(600));
         write("linking\n");
         await linked.promise;
@@ -251,7 +250,7 @@ it(
 
     await expect.poll(live, { timeout: 15_000 }).toContain("compiling");
     release.resolve();
-                                                                      
+
     await expect.poll(live, { timeout: 15_000 }).toContain("linking");
     linked.resolve();
 
@@ -262,7 +261,7 @@ it(
 
     expect(result!.isError).toBe(false);
     expect(output.exitCode).toBe(0);
-                                                                             
+
     expect(output.stdout).toMatch(/^\[\d+ earlier bytes omitted\]\n/);
     expect(output.stdout).toMatch(/build finished\n$/);
     expect(output.stdout.length).toBeLessThan(33_000);
@@ -275,7 +274,6 @@ it(
   async () => {
     const { id, container } = await start([{ arguments: { command: "hang", timeout: 1 } }], {
       hang: async (write, stopped) => {
-                                                                                      
         write(`${'"'.repeat(40_000)}\nwaiting forever\n`);
         write(`${"\\".repeat(40_000)}\nstill waiting\n`, "stderr");
 
@@ -297,7 +295,7 @@ it(
       background: { id: expect.stringMatching(/^job-/), movedAfterSeconds: 1 },
       note: expect.stringContaining("do not poll"),
     });
-                                                                                            
+
     expect(container.kills).toEqual([{ command: "hang", signal: 10 }]);
   },
 );
@@ -360,7 +358,6 @@ it(
   "runs a complete command whose call carries a stray extra field",
   { timeout: 45_000 },
   async () => {
-                                                                                            
     const calls = [
       { command: "one", x: 0 },
       { command: "two", "}": "x" },
@@ -458,7 +455,7 @@ it("stops a run whose cancel reached the Sandbox first", async () => {
   expect(await sandbox.runUntilCancelled("never", {}, { executionId: "early" })).toEqual({
     cancelled: true,
   });
-                                                    
+
   expect(container.kills).toEqual([]);
 });
 
@@ -498,7 +495,7 @@ it("reports a stopped run as a value over RPC and rejects only the caller's runC
 
   expect(stopped).toBeInstanceOf(OperationError);
   expect(stopped).toMatchObject({ message: "The command was cancelled" });
-                                                                                        
+
   expect(outcomes).toEqual([{ cancelled: true }]);
   expect(container.kills).toEqual([{ command: "never", signal: 15 }]);
 

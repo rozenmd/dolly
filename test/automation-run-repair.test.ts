@@ -637,7 +637,6 @@ it("finishes a manual run and a scheduled fire whose creation died after its beg
     const due = Date.UTC(2031, 6, 1, 9, 0);
 
     if (trigger === "schedule") {
-                                                                                                  
       vi.spyOn(Date, "now").mockImplementation(() => start);
       await connect();
     }
@@ -695,7 +694,6 @@ it("finishes a manual run and a scheduled fire whose creation died after its beg
 
 it("stops a run in its own object exactly as it stops a run hosted in owner", async () => {
   const stopped = async (own: boolean) => {
-                                                                          
     const requests = model((_, request) => hang(request));
 
     if (own) await switchOn();

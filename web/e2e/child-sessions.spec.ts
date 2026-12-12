@@ -29,7 +29,7 @@ const fixture = [
     updatedAt: now - 1_000,
     archived: false,
     running: true,
-                                                                      
+
     activity: "Editing checkout.tsx",
   },
   {
@@ -327,7 +327,7 @@ test("lists spawned sessions under their workspace and shows them with their par
   await expect(cards).toHaveCount(2);
   await expect(cards.first()).toContainText("Working · Editing checkout.tsx");
   await expect(cards.last()).toContainText("Merged #42");
-                                                                                                
+
   expect(transcriptReads).not.toContain("flaky");
 
   await cards.first().click();
@@ -374,7 +374,7 @@ test("lists spawned sessions under their workspace and shows them with their par
   await expect(
     page.getByRole("heading", { name: "Investigate the flaky test", exact: true }),
   ).toBeVisible();
-                                                                                 
+
   await expect(workspaces.locator(".workspace-child.active")).toHaveText(
     /Investigate the flaky test/,
   );
@@ -395,7 +395,7 @@ test("lists spawned sessions under their workspace and shows them with their par
   await expect(workspaces.locator(".workspace-row")).toHaveCount(2);
   expect(updates).toEqual([{ id: "flaky", kept: true }]);
   await page.reload();
-                                                                 
+
   await tabs.locator(".workspace-tab").filter({ hasText: "Investigate the flaky test" }).click();
   await expect(tabs.locator(".workspace-tab.active")).toHaveText(/Investigate the flaky test/);
   await page.getByRole("button", { name: "Remove workspace tab", exact: true }).click();

@@ -8,7 +8,6 @@ export function TitleEditor({
   onSave,
   onCancel,
 }: {
-                                                                                         
   draft: string;
   label: string;
   error?: string | undefined;
@@ -18,7 +17,7 @@ export function TitleEditor({
 }) {
   const [value, setValue] = useState(draft);
   const input = useRef<HTMLInputElement>(null);
-                                                                                  
+
   const settled = useRef(false);
   const errorId = useId();
 
@@ -50,13 +49,12 @@ export function TitleEditor({
             event.preventDefault();
             finish(true);
           } else if (event.key === "Escape") {
-                                                                                          
             event.preventDefault();
             event.stopPropagation();
             finish(false);
           }
         }}
-                                                                   
+
         onBlur={() => finish(false)}
       />
       {error && (
@@ -74,7 +72,7 @@ export function useTitleEdit(
 ) {
   const [editing, setEditing] = useState<{ draft: string; error?: string } | null>(null);
   const refocus = useRef(false);
-                                                                                      
+
   const attempt = useRef(0);
 
   useEffect(() => {

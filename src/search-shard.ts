@@ -24,24 +24,22 @@ export const MAX_PARTS_LOOKUPS = 64;
 export const SEARCH_SCHEMA_VERSION = 1;
 
 export type SearchPart = {
-
   seq: number;
-                                                                                              
+
   entry: number;
-                                                                                                  
+
   role: "user" | "assistant" | "toolResult" | "compaction";
-                                                                          
+
   kind: "text" | "toolCall" | "toolResult" | "summary";
-                                                                                          
+
   tool?: string;
-                                                                                              
+
   at?: number;
-                                                                                 
+
   text: string;
 };
 
 export type SearchPush = {
-                                                         
   session: string;
 
   after: number;
@@ -56,63 +54,58 @@ export type SearchPush = {
 };
 
 export type SearchPushAnswer = {
-                                                                                        
   watermark: number;
-                                                                                            
+
   stored: number;
 
   error?: string;
 };
 
 export type SearchQuery = {
-
   match: string;
-                                                               
+
   session?: string;
 
   repository?: string;
-                                                                               
+
   roles?: readonly SearchRole[];
-                                                          
+
   since?: number;
-                                                           
+
   until?: number;
 
   publicOnly?: boolean;
-                                                                                         
+
   limit: number;
 
   offset: number;
 };
 
 export type SearchHit = {
-                                                          
   session: string;
 
   seq: number;
-                                                                                      
+
   entry: number;
-                                                                          
+
   role: "user" | "assistant" | "toolCall" | "toolResult" | "compaction";
-                                                            
+
   tool?: string;
-                                                                                           
+
   time?: number;
-                                                                                               
+
   snippet: string;
 
   rank: number;
 };
 
 export type SearchAppliedFilters = {
-                                                                                             
   repository?: string;
-                                                                                      
+
   publicOnly?: true;
 };
 
 export type SearchSessionMeta = {
-
   repositories: readonly string[];
 };
 
@@ -156,21 +149,18 @@ export function filtersApplied(
 }
 
 export type SearchParts = {
-                                                                      
   session: string;
 
   seqs: readonly number[];
 };
 
 export type SearchPartText = {
-                                                                                               
   seq: number;
-                                                                    
+
   text: string;
 };
 
 export type SearchPartsAnswer = {
-                                                                                                 
   parts: readonly SearchPartText[];
 
   partial?: true;
@@ -179,23 +169,20 @@ export type SearchPartsAnswer = {
 };
 
 export type SearchForget = {
-                                                 
   session: string;
 };
 
 export type SearchForgetAnswer = {
-                                                                       
   removed: number;
 };
 
 export type SearchStatsAnswer = {
-                                                                                         
   schemaVersion: number;
-                                                
+
   sessions: number;
-                      
+
   rows: number;
-                                           
+
   textBytes: number;
 };
 
@@ -277,7 +264,7 @@ export const SearchQueryAnswerSchema = Schema.Struct({
       publicOnly: Schema.optional(Schema.Literal(true)),
     }),
   ),
-                                                                                                 
+
   sessions: Schema.optional(
     Schema.Record(
       Schema.String,

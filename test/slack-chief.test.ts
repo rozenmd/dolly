@@ -494,7 +494,6 @@ it("decides who may drive the chief from Slack under either rule", () => {
   });
 
   const cases: [Partial<SlackSenderCheck>, string, string][] = [
-                                                       
     [{}, "ok", "ok"],
     [{ user: "USTRANGER" }, "not_listed", "not_listed"],
     [{ members: [] }, "no_members", "ok"],
@@ -516,7 +515,6 @@ it("decides who may drive the chief from Slack under either rule", () => {
 });
 
 it("migrates a Slack reply or relay task stored before its input changed", () => {
-
   const replies = slackChiefReply({
     post: () => Effect.void,
     working: () => Effect.void,
@@ -609,12 +607,12 @@ it("formats tables and nested lists for Slack and splits long replies at safe bo
 
 it("delivers a DM into the chief, not a new session, and answers in its thread", async () => {
   const { posted, replies, chiefBodies } = fake();
-                                                                          
+
   const before = await sessionCount();
   expect(await chiefRecord()).toBeDefined();
 
   await dm("100.1", "<@UBOT> what is **this**?");
-                                                        
+
   await dm("100.1", "<@UBOT> what is **this**?");
 
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(1);
@@ -698,7 +696,7 @@ it("admits only listed members under the default rule, and never partners or sha
     },
     { is_ext_shared_channel: true },
   );
-                           
+
   await dm("206.1", "from a teammate", { user: "UPARTNER" });
 
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
@@ -752,7 +750,7 @@ it("refuses a Slack message when the chief's record names no conversation", asyn
 
   expect(await chiefRecord()).toEqual({ session });
   expect(await sessionCount()).toBe(before);
-                                                                                     
+
   expect(posted.map((call) => call.method)).not.toContain("reactions.add");
   expect(replies()).toHaveLength(0);
 
@@ -785,7 +783,6 @@ it("posts a failed model request in the thread, and clears :eyes:", async () => 
 }, 90_000);
 
 it("leaves a stopped turn as it is: no reply, and :eyes: still on (main's behaviour)", async () => {
-
   let open = () => {};
   const opened = new Promise<void>((resolve) => (open = resolve));
 
@@ -920,17 +917,17 @@ it("folds Slack and web messages into a running turn and answers each Slack thre
   await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(2);
   await webPrompt("from the web app");
   await mention("401.1", "thread B");
-                                                                                             
+
   await dm("400.2", "thread A again", { thread_ts: "400.1" });
   hold.open();
 
   await expect.poll(() => replies(), { timeout: 15_000 }).toHaveLength(2);
-                                                                                    
+
   expect(chiefBodies[2]).toContain("thread A");
   expect(chiefBodies[2]).toContain("from the web app");
   expect(chiefBodies[2]).toContain("thread B");
   expect(chiefBodies[2]).toContain("thread A again");
-                                                                                             
+
   await expect
     .poll(
       () =>
@@ -1016,7 +1013,7 @@ it("posts nothing when a check-back the chief scheduled during a Slack turn runs
 
   await abortAllDurableObjects();
   await advance(6 * 60_000);
-                                                                             
+
   await chiefAnswered("The deploy finished.");
   expect(replies()).toHaveLength(1);
 }, 30_000);
@@ -1030,7 +1027,7 @@ it("posts nothing after a Slack turn that spawns a child and ends", async () => 
 
   await dm("1200.1", "watch the child");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
-                                                                                           
+
   await chiefAnswered("Watching it.");
   expect(replies()).toHaveLength(1);
 }, 40_000);
@@ -1067,7 +1064,7 @@ it("posts a routed session's result once, and nothing from its later reports", a
   );
 
   await dm("500.1", "why is the test flaky?");
-                                                                        
+
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
   expect(replies().map((call) => [call.body.thread_ts, call.body.text])).toEqual([
     ["500.1", "A worker is on it."],
@@ -1202,7 +1199,7 @@ it("posts nothing for work handed on while answering a routed report", async () 
   await dm("1300.1", "why is the test flaky?");
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
   direct.open();
-                                                  
+
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
   routed.open();
   unrelated.open();
@@ -1472,7 +1469,7 @@ it("keeps the chief's session reads and MCP on a Slack turn, but not owner-only 
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
 
   const last = chiefBodies.join("\n");
-                                                                                   
+
   expect(last).toContain(String.raw`\"chief\":true`);
   expect(last).not.toContain(MCP_REFUSAL.slice(0, 40));
   expect(last).toContain(AUTOMATION_TOOL_TURN_REFUSAL.slice(0, 60));
@@ -1514,14 +1511,14 @@ it("records an origin only for a delivered message, and a follow-up keeps a chil
   const otherId = (await other.json<{ id: string }>()).id;
 
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
-                                                                                
+
   chief.push((body) =>
     claude({
       tool: "send_to_session",
       input: { id: spawnedId(body) ?? "missing", message: "Also check CI" },
     }),
   );
-                                                                                          
+
   chief.push(tool("send_to_session", { id: otherId, message: "   " }), text("On it."));
 
   await dm("900.1", "why is the test flaky?");
@@ -1681,7 +1678,7 @@ it("never posts to a thread carried past the quiet window, and takes its :eyes: 
   await webPrompt("a private question");
   await expect.poll(() => chiefBodies.length, { timeout: 15_000 }).toBe(2);
   await expect.poll(async () => (await chiefThreads())?.carried, { timeout: 5_000 }).toEqual({});
-                                                                                           
+
   await expect
     .poll(
       () =>

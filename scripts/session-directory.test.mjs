@@ -6,9 +6,8 @@ import { test } from "node:test";
 const MODULE = "src/session-directory.ts";
 
 const WRITERS = {
-                                                                                        
   "src/agent.ts": { keys: 2, records: 3 },
-                                                                                     
+
   "src/session-facts.ts": { keys: 1, records: 0 },
 };
 
@@ -19,7 +18,6 @@ const sources = execFileSync("git", ["ls-files", "src"], { encoding: "utf8" })
 const read = (file) => readFileSync(file, "utf8");
 
 test("no module but the write paths names the session directory", () => {
-
   assert.deepEqual(
     sources.filter((file) => read(file).includes('"./session-directory"')).sort(),
     Object.keys(WRITERS).sort(),
@@ -39,7 +37,6 @@ test("no module but the write paths names the session directory", () => {
 });
 
 test("every use of the key is inside the put that already happens", () => {
-
   for (const [file, uses] of Object.entries(WRITERS)) {
     const source = read(file);
 

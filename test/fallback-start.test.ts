@@ -639,7 +639,6 @@ it("scans a session's transcript once when its migration keeps failing", async (
 }, 40_000);
 
 it("reads only the return index at start, never every session's metadata", async () => {
-                                                                                                
   await (await call("/sessions", "POST", {})).json<{ id: string }>();
 
   const prefixes: string[] = [];

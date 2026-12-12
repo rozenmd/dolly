@@ -41,7 +41,7 @@ const PDF_MAGIC = Buffer.from("%PDF-");
 export const PromptDocument = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(255)),
   mimeType: Schema.Literal(PDF_TYPE),
-                                                                                          
+
   pages: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(MAX_DOCUMENT_PAGES)),
   data: Schema.String.check(
     Schema.makeFilter((data) => {

@@ -251,7 +251,7 @@ it("bounds rotation recovery attempts during a sustained key service outage", as
   const assertion = await token({}, rotated.private);
 
   for (let i = 0; i < 8; i++) expect(await verify(assertion)).toBe("unavailable");
-  expect(calls.fetches).toBe(3);                              
+  expect(calls.fetches).toBe(3);
 });
 
 it("allows overlapping non-cacheable cert responses without making them reusable", async () => {

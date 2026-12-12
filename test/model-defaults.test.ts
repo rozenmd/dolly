@@ -167,9 +167,9 @@ it("sends ChatGPT's service tier for the session's speed, model and plan", async
   expect(await (await call("/settings/model")).json()).toMatchObject({ ultrafastAvailable: false });
   expect(await send("gpt-6-luna", "standard")).toBeUndefined();
   expect(await send("gpt-6-luna", "fast")).toBe("priority");
-                                                      
+
   expect(await send("gpt-5.5", "fast")).toBeUndefined();
-                                                                            
+
   expect(await send("gpt-6.2-sol", "ultrafast")).toBe("priority");
 
   const signIn = (plan: string) =>
@@ -226,7 +226,6 @@ it("keeps each session's effort to what its model accepts", async () => {
 });
 
 it("offers GPT-6.3 Astra with the efforts and speeds its documentation lists, and no default changes", async () => {
-                                                         
   expect(DEFAULT_OPENAI_MODEL).toBe("gpt-6-luna");
   expect(CHEAPEST_MODEL.openai).toBe("gpt-6-luna");
   expect(await (await call("/settings/model")).json()).toMatchObject({

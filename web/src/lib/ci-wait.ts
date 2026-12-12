@@ -3,7 +3,7 @@ import { request } from "./api";
 
 export const CiWait = Schema.Struct({
   id: Schema.String,
-                                                               
+
   kind: Schema.optional(Schema.Literals(["ci", "session_turn"])),
   waiting_on: Schema.String,
   timeout: Schema.String,

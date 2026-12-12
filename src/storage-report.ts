@@ -1,4 +1,3 @@
-
 export const STORAGE_NAME_MAX = 80;
 
 export const KV_KEYS_PER_REQUEST = 200;
@@ -7,28 +6,28 @@ export type StorageTable = { name: string; type: string };
 
 export type StorageTableMeasure = {
   name: string;
-                                                                                                  
+
   rows: number;
 
   columns?: { column: string; bytes: number }[];
-                                                                                    
+
   bytes?: number;
-                                                                                        
+
   rowsRead: number;
-                                                                          
+
   statements: number;
   durationMs: number;
 };
 
 export type StorageKvMeasure = {
   prefix: string;
-                                                                  
+
   keys: number;
-                                                                                              
+
   chars: number;
-                                                                                             
+
   truncated: boolean;
-                                                                        
+
   after: string | null;
   durationMs: number;
 };
@@ -37,11 +36,11 @@ export type StorageReport = {
   now: string;
 
   databaseSize: number;
-                                                                                          
+
   tables: StorageTable[];
-                                                               
+
   table?: StorageTableMeasure;
-                                                                   
+
   kv?: StorageKvMeasure;
 };
 
@@ -129,9 +128,7 @@ export async function measureKv(
 
     try {
       chars += JSON.stringify(value)?.length ?? 0;
-    } catch {
-                                                                                    
-    }
+    } catch {}
   }
 
   const truncated = page.size === KV_KEYS_PER_REQUEST;

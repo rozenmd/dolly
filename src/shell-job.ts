@@ -1,4 +1,3 @@
-
 export const SHELL_JOB_TOOL_NAMES = ["shell_jobs"] as const;
 
 export const SHELL_BACKGROUND_AFTER_SECONDS = 120;
@@ -24,7 +23,7 @@ export type ShellJobStarted = {
   readonly exitCode: null;
   readonly background: {
     readonly id: string;
-                                                                                         
+
     readonly movedAfterSeconds?: number;
     readonly outputFiles: { readonly stdout: string; readonly stderr: string };
   };
@@ -33,12 +32,12 @@ export type ShellJobStarted = {
 export type ShellJobStatus = {
   readonly id: string;
   readonly command: string;
-                                                                                                      
+
   readonly state: "running" | "exited" | "lost" | "unknown";
   readonly exitCode?: number;
-                                          
+
   readonly timedOut?: boolean;
-                                      
+
   readonly stopped?: boolean;
   readonly startedAt?: number;
   readonly finishedAt?: number;
@@ -58,9 +57,9 @@ export type ShellJobRecord = {
   readonly id: string;
   readonly command: string;
   readonly startedAt: number;
-                                                                                               
+
   outcome?: ShellJobOutcome;
-                                                                                          
+
   stopped?: boolean;
 };
 

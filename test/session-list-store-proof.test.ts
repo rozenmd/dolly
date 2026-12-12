@@ -83,7 +83,6 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
     });
 
     if (when === "trust expiry") {
-                                                                                                   
       expect((await list(scope, tag)).status).toBe(304);
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
     }
@@ -111,7 +110,6 @@ it.each(["cold", "cold unconditionally", "trust expiry"] as const)(
 );
 
 it("preserves proven scope versions when a second cold tab or a lazy scope loads", async () => {
-
   const active = await list("active");
   const pinned = await list("pinned");
   const tags = { active: active.headers.get("ETag")!, pinned: pinned.headers.get("ETag")! };

@@ -1,10 +1,8 @@
-
 export type SigningKeyPolicy = {
-                                                                                            
   readonly prefix: string;
-                                                          
+
   readonly periodMs: number;
-                                                                                                       
+
   readonly retentionMs: number;
 };
 
@@ -19,7 +17,7 @@ export type SigningKey = {
 export type SigningKeyRing = {
   readonly current: SigningKey;
   readonly keys: readonly SigningKey[];
-                                                                                               
+
   readonly rotated: boolean;
 };
 
@@ -81,9 +79,8 @@ async function verifyingKeys(storage: DurableObjectStorage, policy: SigningKeyPo
 }
 
 export type KeyListCache<T, C> = {
-                                                                                                   
   read(context: C, now: number, refresh?: boolean): Promise<T | undefined>;
-                                                                                         
+
   reset(): void;
 };
 
@@ -97,11 +94,9 @@ export function keyListCache<T, C>(
 
   return {
     async read(context, now, refresh = false) {
-
       if (cached !== undefined && !refresh) return cached;
 
       if (loading === undefined) {
-
         if (now - attemptedAt < floorMs) return cached;
 
         attemptedAt = now;

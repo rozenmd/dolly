@@ -60,7 +60,7 @@ it("answers an unchanged conditional list with 304 and does not rebuild it", asy
   const second = await list(etag!);
   expect(second.status).toBe(304);
   expect(await second.text()).toBe("");
-                                                                 
+
   expect(builds).toBe(1);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -102,7 +102,6 @@ it("does not reuse an ETag after eviction when the scope has no saved proof", as
   const etag = first.headers.get("ETag")!;
 
   await runInDurableObject(env.AGENT.getByName("owner"), (_, state) => {
-                                                                                
     state.storage.kv.delete("session-list-proof:all");
   });
   await abortAllDurableObjects();
@@ -222,7 +221,7 @@ it("keeps the version moving across eviction and versions every list-row writer"
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
     await agent.updateSession(id, { seen: Date.now() });
   });
-                                      
+
   expect((await list(etag)).status).toBe(304);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
@@ -248,7 +247,7 @@ it("keeps the version moving across eviction and versions every list-row writer"
         createdAt: Date.now(),
         updatedAt: Date.now(),
       },
-                                                                             
+
       { model: { provider: "openai", modelId: "gpt-6-sol" }, thinkingLevel: "medium" },
     );
   });
@@ -355,7 +354,6 @@ it("does not let activity after a structural change hide the refetch", async () 
   });
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-                                                                                                  
     agent["sessionsChanged"]("writer:activity", [id], [{ id, activity: "One" }]);
   });
   await expect.poll(() => messages.length).toBe(1);

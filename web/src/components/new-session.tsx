@@ -30,9 +30,9 @@ export function NewSessionComposer({
   onCreated,
 }: {
   initial: ApiBody;
-                                                                                           
+
   orchestrator?: boolean;
-                                                                                
+
   workspace?: { id: string; title: string } | undefined;
   onClose: () => void;
   onImport: () => void;
@@ -44,13 +44,13 @@ export function NewSessionComposer({
   const [ref, setRef] = useState(initial.workspace?.ref ?? "");
   const [model, setModel] = useState(initial.model ?? "");
   const [defaults, setDefaults] = useState<DefaultModel | null>(null);
-                                                                     
+
   const [chosenEffort, setEffort] = useState<string | null>(initial.thinkingLevel ?? null);
   const [chosenSpeed, setSpeed] = useState<Speed | null>(null);
   const [chosenFallback, setAutoFallback] = useState<boolean | null>(null);
-                                                                                                      
+
   const [orchestrator, setOrchestrator] = useState(startAsOrchestrator);
-                                                                               
+
   const [worker, setWorker] = useState<WorkerSettings>({});
 
   const effort = normalizeEffort(
@@ -71,7 +71,7 @@ export function NewSessionComposer({
   const [error, setError] = useState("");
   const [created, setCreated] = useState<SavedSession | null>(null);
   const requestId = useRef<string | null>(null);
-                                                                                    
+
   const startKey = useRef<SessionStartKey | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -159,7 +159,7 @@ export function NewSessionComposer({
           ...(body.orchestrator && { orchestrator: true }),
         };
         setCreated(session);
-                                                                                          
+
         onSaved(session);
       }
 
@@ -196,11 +196,7 @@ export function NewSessionComposer({
         className={preview ? "new-session-form preview-live" : "new-session-form"}
         onSubmit={(event) => void submit(event)}
       >
-        <fieldset
-
-          disabled={pending || Boolean(created)}
-          className="new-session-fields"
-        >
+        <fieldset disabled={pending || Boolean(created)} className="new-session-fields">
           <RepositoryPicker
             compact
             value={repository}
@@ -300,7 +296,7 @@ export function NewSessionComposer({
             onSpeed={setSpeed}
             ultrafastAvailable={defaults?.ultrafastAvailable ?? false}
             onAutoFallback={setAutoFallback}
-                                                                                                      
+
             {...(orchestrator &&
               !workspace && {
                 workers: {
@@ -321,7 +317,6 @@ export function NewSessionComposer({
               })}
             onSetDefault={() =>
               void defaultModel({
-                                                                     
                 ...(model && { model }),
                 thinkingLevel: effort,
                 speed,

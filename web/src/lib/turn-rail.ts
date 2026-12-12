@@ -8,11 +8,10 @@ import type { Step, Turn } from "./api";
 export type RailOutcome = { kind: "pr" | "commit" | "edit"; label: string };
 
 export type RailMark = {
-                                                                 
   id: string;
-                                           
+
   preview: string;
-                                                          
+
   reply?: string;
   outcome?: RailOutcome;
   at?: number;
@@ -130,9 +129,8 @@ function sessionMessagePreview(message: SessionMessage) {
 }
 
 function promptPreview(raw: string, images = 0, documents = 0, files = 0) {
-                                                                                                         
   const text = stripInterruptNote(raw);
-                                                                                                                                  
+
   const delivered = parseSessionMessage(text);
 
   const body =

@@ -29,7 +29,7 @@ export const SlackSetup = Schema.Struct({
   enabled: Schema.Boolean,
   botToken: Schema.optional(BotToken),
   signingSecret: Schema.optional(SigningSecret),
-                                                                                     
+
   defaultRepository: Schema.optional(Schema.Union([Repository, Schema.Literal("")])),
 });
 
@@ -41,11 +41,11 @@ export const SlackProfile = Schema.Struct({
   enabled: Schema.Boolean,
   botToken: BotToken,
   signingSecret: SigningSecret,
-                                                                                                    
+
   members: Schema.optional(SlackMembers),
-                                                                      
+
   allowedUserId: Schema.optional(Schema.NullOr(SlackId)),
-                                                                                           
+
   defaultRepository: Schema.NullOr(Repository),
   teamId: Schema.String,
   teamName: Schema.String,
@@ -137,7 +137,7 @@ export const configureSlack = Effect.fn("Slack.configure")(function* (
     enabled: input.enabled,
     botToken,
     signingSecret,
-                                                                    
+
     members: saved ? slackMembers(saved) : [],
     defaultRepository:
       input.defaultRepository === undefined
@@ -248,7 +248,7 @@ export const slackStatus = Effect.fn("Slack.status")(function* (
     eventsUrl: webhookBaseUrl ? `${webhookBaseUrl}/slack/events` : null,
     actionsUrl: webhookBaseUrl ? `${webhookBaseUrl}/slack/actions` : null,
     createAppUrl: manifestOptions ? slackCreateAppUrl(manifestOptions) : null,
-                                                                                               
+
     manifest: manifestOptions ? JSON.stringify(buildSlackManifest(manifestOptions), null, 2) : null,
     scopes: SLACK_SCOPE_GROUPS,
     events: SLACK_BOT_EVENTS,

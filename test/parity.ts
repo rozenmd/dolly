@@ -121,7 +121,6 @@ export class Home {
       orchestrator?: boolean;
     } = {},
   ): Promise<{ status: number; body: { readonly [key: string]: Schema.Json } }> {
-
     if (this.home === "session-object")
       await this.owner.setSessionObjects(
         true,
@@ -386,7 +385,7 @@ export class Home {
         ),
         mcpServers: Object.keys(servers ?? {}).sort(),
         pullOwners,
-                                                                                          
+
         draftWatch: draftWatch !== undefined,
         home,
         facts:
@@ -532,7 +531,6 @@ export function forEachHome(
 }
 
 export async function prepare(home: ParityHome): Promise<void> {
-
   await abortAllDurableObjects();
   await resetStorage();
   resetSessionHomesForTests();
@@ -544,7 +542,7 @@ export async function prepare(home: ParityHome): Promise<void> {
       type: "oauth",
       access: ACCESS,
       refresh: REFRESH,
-                                                                                            
+
       expires: Date.now() + 30 * 86_400_000,
     }),
   );

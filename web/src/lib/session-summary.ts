@@ -11,7 +11,6 @@ function readPinned() {
   try {
     return localStorage.getItem(summaryOpenKey) !== "false";
   } catch {
-                                                                           
     return true;
   }
 }
@@ -49,9 +48,7 @@ function setPinned(open: boolean) {
 
   try {
     localStorage.setItem(summaryOpenKey, String(open));
-  } catch {
-                                                                          
-  }
+  } catch {}
 
   publish(open);
 }
@@ -74,10 +71,10 @@ function useWideEnough(element: HTMLElement | null, width: number) {
 
 export type SessionSummary = {
   open: boolean;
-                                                                   
+
   standing: boolean;
   setOpen: (open: boolean) => void;
-                                                           
+
   paneRef: (element: HTMLElement | null) => void;
 };
 

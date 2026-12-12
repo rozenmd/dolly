@@ -112,7 +112,7 @@ it("lets every sandbox read official toolchain hosts, and only read them", async
   const { statuses, sent } = await egress(
     [
       ...reads,
-                                                                                      
+
       "https://storage.googleapis.com/attacker-bucket/upload",
       "https://storage.googleapis.com/proxy-golang-org-prod/../attacker-bucket/object",
       "http://proxy.golang.org/golang.org/toolchain/@v/list",

@@ -123,7 +123,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -324,7 +324,7 @@ it("redacts the owner's MCP credentials from a remote title", async () => {
   const renamed = await select(publicId, { title: `Uses ${header}` }, "/title");
 
   expect(renamed.status).toBe(200);
-                                                                                            
+
   expect(await renamed.json()).toMatchObject({ title: "Uses [redacted]" });
 
   await expect

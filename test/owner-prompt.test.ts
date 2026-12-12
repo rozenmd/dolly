@@ -154,7 +154,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                           
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -208,7 +208,7 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
     ),
   ).toContain("[Worker report");
   expect(reported.promptedAt).toBe(prompted);
-                                                                   
+
   expect((await listed(child)).promptedAt).toBeUndefined();
 
   shiftClock(10);
@@ -228,7 +228,7 @@ it("moves a session's owner prompt time only for the owner's own messages", asyn
   expect(woken.promptedAt).toBe(prompted);
 
   shiftClock(31);
-                                                                                        
+
   await abortAllDurableObjects();
   await runDurableObjectAlarm(env.AGENT.getByName("owner"));
   const scheduled = await settledAfter(parent, woken.updatedAt);

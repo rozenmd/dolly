@@ -1,4 +1,3 @@
-
 const HEADER = /^\[Slack message from .+ in (?:a DM|#\S+|a channel)\]$/;
 
 export const SLACK_CHANNEL_NOTE = "Other people in this channel can read your reply.";

@@ -11,7 +11,6 @@ const uuid = () => crypto.randomUUID();
 const directory = () => env.PROJECTS.getByName("projects");
 
 beforeEach(async () => {
-                                                                                                
   await directory().setSettings({ enabled: false });
 });
 
@@ -143,7 +142,6 @@ function versionOneSchema(sql: SqlStorage, role: "directory" | "project") {
 }
 
 it("does not bootstrap GEN from resolve while the tracker is disabled", async () => {
-
   await expect(call("projects", (object) => object.resolve({ code: "GEN" }))).rejects.toThrow(
     /Project `GEN` was not found/,
   );
@@ -396,7 +394,6 @@ it("lists issues newest update first and pages stably across an insert", async (
 });
 
 it("starts a page from its own cursor, a fractional timestamp included", async () => {
-
   await newIssue("ACME", "Written at a half second", NOW + 0.5);
   await newIssue("ACME", "Written a second later", NOW + 1);
 
@@ -427,7 +424,6 @@ it("starts a page from its own cursor, a fractional timestamp included", async (
 });
 
 it("keeps a fixed order for issues that share one updated_at, one page at a time", async () => {
-
   await newIssue("ACME", "Same instant, first", NOW);
   await newIssue("ACME", "Same instant, second", NOW);
 
@@ -518,7 +514,6 @@ it("never moves updated_at backwards, and leaves done_at at the moment reported"
 });
 
 it("orders a traversal by activity, so a commented issue moves above the cursor", async () => {
-
   const first = await newIssue("ACME", "Page one", NOW + 300);
   const unread = await newIssue("ACME", "Not read yet", NOW + 100);
   const third = await newIssue("ACME", "Also unread", NOW + 200);
@@ -1195,7 +1190,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
     ownerSession: null,
     createdAt: NOW,
     archivedAt: null,
-                                                                                        
+
     objectName: "project-ACME",
     counts: { needsYou: 0, inReview: 1, done: 0 },
   });
@@ -1254,7 +1249,7 @@ it("renames a project's code and keeps every old id resolving", async () => {
   await expect(projectObject("ACME").describe({ code: "ZENO" })).resolves.toMatchObject({
     code: "ZENO",
   });
-                                                                                
+
   await expect(projectObject("ACME").describe({ code: "ACME" })).resolves.toMatchObject({
     code: "ZENO",
   });
@@ -1330,7 +1325,6 @@ it("refuses a code rename that is reserved, taken or another project's retired c
 });
 
 it("refuses every new method on an object whose role does not serve it", async () => {
-                                                                               
   await expect(
     call("projects", (object) =>
       object.createIssue(NOW, { title: "x", author: "owner", requestId: uuid() }),
@@ -1408,7 +1402,6 @@ it("refuses every new method on an object whose role does not serve it", async (
 });
 
 it("upgrades a version 1 object in place and answers every new method", async () => {
-
   const projectRequest = uuid();
 
   await runInDurableObject(env.PROJECTS.getByName("projects"), (_instance, state) => {

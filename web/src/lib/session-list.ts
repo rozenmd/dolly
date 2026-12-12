@@ -3,12 +3,12 @@ import { ownerPromptAt, SECTION_ORDER } from "./sidebar-order";
 type SessionRow = {
   id: string;
   updatedAt: number;
-                                                                                            
+
   promptedAt?: number;
   createdAt?: number;
   archived?: boolean;
   running?: boolean;
-                                                                                              
+
   pinnedAt?: number;
 };
 
@@ -30,7 +30,7 @@ export function sessionList<T extends SessionRow>(
 
   return {
     active,
-                                                                                         
+
     pinned: active.filter((row) => row.pinnedAt).sort(SECTION_ORDER.pinned),
     unpinned,
     recent,

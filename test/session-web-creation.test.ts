@@ -201,7 +201,7 @@ async function connectOpenAI() {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -243,14 +243,13 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   const home = sessionObjectNameOf(publicId);
 
   expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
-                                                                         
     `create:${requestId}`,
 
     "credential:openai",
     "credential:anthropic",
     "credential:opencode-go",
     "opencode-go:models",
-                                                                                     
+
     "search-shard:current",
     [
       "settings:default-model",
@@ -298,7 +297,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   expect(sequence()).toEqual([
     `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
     `adopt ${publicId}`,
-                                                                                      
+
     `begin create:${requestId}`,
     "published",
     `delete create-open:${publicId}`,
@@ -313,7 +312,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
         repository: "octo/app",
         ref: "HEAD",
         networkHosts: [],
-                                                              
+
         branch: `dolly/session-${publicId}`,
       },
     },
@@ -321,7 +320,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
     workspaceId: expect.any(String),
     speed: "standard",
     autoFallback: true,
-                                                                                                
+
     searchShard: "search-1",
   });
   expect(await stored("owner", homeKey(publicId))).toBe(home);
@@ -383,7 +382,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
   const listed = (await owner().sessions()).find((row) => row.id === publicId);
 
   expect(listed).toMatchObject({ id: publicId, repository: "octo/app" });
-                                                                                           
+
   expect(listed?.parentId).toBeUndefined();
 
   expect(
@@ -392,7 +391,6 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
 }, 40_000);
 
 it("claims and begins an orchestrator in one put, with the flag in both records", async () => {
-                                                                                          
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
   const requestId = crypto.randomUUID();
@@ -536,7 +534,7 @@ it("finishes a create that died after its claim, from its alarm, across a restar
   expect(await conversationsOf(home)).toHaveLength(1);
   expect(await recordOf(publicId)).toMatchObject({ home, kind: "web" });
   expect((await owner().sessions()).filter((row) => row.id === publicId)).toHaveLength(1);
-                                                                                   
+
   expect(await removed("owner", `create-open:${publicId}`)).toBe(true);
 
   const puts = await countStorage();
@@ -551,7 +549,6 @@ it("finishes a create that died after its claim, from its alarm, across a restar
 }, 60_000);
 
 it("finishes an interrupted orchestrator creation as an orchestrator", async () => {
-
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
   const requestId = crypto.randomUUID();
@@ -658,7 +655,6 @@ it("keeps the repair armed when a pass cannot finish the creation", async () => 
 }, 60_000);
 
 it("refuses what a web start in owner refuses, before anything is claimed", async () => {
-                                                                                                         
   expect(await createWebSession({ requestId: crypto.randomUUID() })).toEqual({
     error: "A web session cannot be started in its own object: that switch is off.",
   });
@@ -778,7 +774,6 @@ it("records a fallback start in the session object, so the return happens there"
 }, 40_000);
 
 it("costs owner one bounded list per instance start and nothing per alarm pass", async () => {
-
   const every = await countEveryList();
 
   every.list.mockClear();

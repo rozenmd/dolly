@@ -127,7 +127,7 @@ for (const [name, hook, mode, reported] of [
     mkdirSync(join(root, ".agents"));
     writeFileSync(join(root, ".agents/setup"), hook, { mode });
     writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "npm@11.0.0" }));
-                                                          
+
     writeFileSync(join(root, "npx"), '#!/bin/sh\ntouch "$SETUP_ROOT/installed"\n', { mode: 0o755 });
     const shims = join(root, "shims");
     mkdirSync(shims);
@@ -212,7 +212,7 @@ test("keeps installing when the shim directory is not writable", (t) => {
   const root = mkdtempSync(join(tmpdir(), "dolly-setup-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@10.2.3" }));
-                                                        
+
   writeFileSync(join(root, "npx"), '#!/bin/sh\ntouch "$SETUP_ROOT/installed"\n', { mode: 0o755 });
 
   const result = spawnSync("python3", [script], {
@@ -307,7 +307,7 @@ for (const [name, manifest, lockfiles, expected] of [
     for (const lockfile of lockfiles) writeFileSync(join(root, lockfile), "");
 
     const output = join(root, "install.json");
-                                                             
+
     writeFileSync(
       join(root, "npx"),
       `#!${process.execPath}
@@ -429,7 +429,7 @@ function pnpmCheckout(t) {
 
 test("retries once without npx's cache when a fetch fails, keeping the real error", (t) => {
   const { root, shims, output } = pnpmCheckout(t);
-                                                                                            
+
   mkdirSync(join(root, "npm-cache", "_npx", "half-written"), { recursive: true });
   writeFileSync(join(root, ".npmrc"), `cache=${join(root, "npm-cache")}\n`);
   failingNpx(root, 1, "npm error code EJSONPARSE\nnpm error Unexpected end of JSON input");

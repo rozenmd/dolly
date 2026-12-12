@@ -293,7 +293,7 @@ it("runs a turn on a Go model with Dolly's identity and session header, executes
   expect(created.status).toBe(201);
   const session = await created.json<{ id: string; model: string; thinkingLevel: string }>();
   expect(session.model).toBe("opencode-go/kimi-k3.1-pro");
-                                                                  
+
   expect(session.thinkingLevel).toBe("high");
 
   await call(`/sessions/${session.id}/messages`, "POST", {
@@ -312,7 +312,7 @@ it("runs a turn on a Go model with Dolly's identity and session header, executes
     expect(request.headers.get("authorization")).toBe(`Bearer ${key}`);
     expect(request.headers.get("user-agent")).toMatch(/^dolly\//);
     expect(request.headers.get("x-opencode-client")).toBe("dolly");
-                                                                    
+
     expect(request.body.model).toBe("kimi-k3.1-pro");
   }
 
@@ -325,7 +325,7 @@ it("runs a turn on a Go model with Dolly's identity and session header, executes
   expect(text).toContain("toolResult");
   expect(text).not.toContain(key);
   expect(Schema.decodeUnknownSync(Live)(snapshot.docs["pi.live"]).runFailure).toBeUndefined();
-                                                
+
   expect(
     (await (await call("/sessions")).json<{ id: string; model: string }[]>()).find(
       (listed) => listed.id === session.id,
@@ -395,11 +395,11 @@ it("routes prefixed ids to OpenCode Go and keeps existing ids on their own subsc
   const luna = await call("/sessions", "POST", { model: "gpt-6-luna" });
   expect(luna.status).toBe(409);
   expect(await luna.json()).toEqual({ error: "Connect ChatGPT first" });
-                                                                                            
+
   const unlisted = await call("/sessions", "POST", { model: "opencode-go/gpt-6-luna" });
   expect(unlisted.status).toBe(409);
   expect(await unlisted.text()).toContain("isn't in your OpenCode Go models");
-                                                                                     
+
   expect((await call("/sessions", "POST", { model: "opencode-go/not-in-pi-yet" })).status).toBe(
     400,
   );
@@ -457,7 +457,7 @@ it("moves a Claude session that ran out of usage onto the OpenCode Go model the 
     .toContain("Finished on Go");
 
   const note = (await read(id)).entries.find((entry) => entry.kind === "dolly.fallback");
-                                                                                           
+
   expect(note?.data).toMatchObject({ from: "claude-sonnet-5-5", to: "opencode-go/qwen3.8-max" });
   expect(urls.at(-1)?.startsWith(MESSAGES_URL)).toBe(true);
 }, 40_000);
@@ -516,11 +516,11 @@ it("titles on the account's cheapest Go model, unless another subscription's is 
       cost,
     ),
   ).toBe("opencode-go/qwen3.8-flash");
-                                                                    
+
   expect(titleModel("opencode-go", only, ["opencode-go/deepseek-v4.1-flash"], cost)).toBe(
     "opencode-go/deepseek-v4.1-flash",
   );
-                                                                                    
+
   expect(titleModel("opencode-go", withClaude, ["opencode-go/deepseek-v4.1-flash"], cost)).toBe(
     "claude-haiku-5-5",
   );
@@ -615,7 +615,7 @@ it("falls back from a saved Go model the account's list no longer allows", async
     effective: "opencode-go/glm-5.3",
     usable: false,
   });
-                                                                                      
+
   const newSession = await call("/sessions", "POST", {});
   expect(newSession.status).toBe(409);
   expect(await newSession.text()).toContain("opencode-go/glm-5.3 can't run");
@@ -765,7 +765,7 @@ it("refuses a send_to_session follow-up to a child on a Go model the list no lon
 
   const sent = bodies.slice(before).join("\n");
   expect(sent).toContain("isn't in your OpenCode Go models");
-                                                   
+
   expect(
     bodies.some((body) => body.includes('"model":"glm-5.3"') && body.includes("More work")),
   ).toBe(false);

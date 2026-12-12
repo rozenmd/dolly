@@ -20,7 +20,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     });
   });
-                                                                                        
+
   vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
   );

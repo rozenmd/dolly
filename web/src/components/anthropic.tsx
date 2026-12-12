@@ -40,7 +40,7 @@ export function AnthropicConnection({
   variant = "panel",
 }: {
   onConnection: (connected: boolean) => void;
-                                                                              
+
   variant?: "panel" | "row";
 }) {
   const [expanded, setExpanded] = useState(false);

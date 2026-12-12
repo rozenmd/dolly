@@ -113,11 +113,11 @@ export function SessionSummaryCard({
   running: boolean;
   failure?: string;
   threads: readonly ThreadSession[];
-                                       
+
   onOpenThread: (id: string) => void;
-                                                 
+
   peek?: string;
-                                                                                        
+
   onPeek: (id: string | undefined) => void;
   lookup: (id: string) => ThreadSession | undefined;
 }) {

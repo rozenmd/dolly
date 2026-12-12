@@ -70,7 +70,7 @@ cat /workspace/setup.log`);
     expect(checked.stdout).toContain(
       "toolchains: installed Go 1.23.4 for go.mod go (1.23.4) from upstream",
     );
-                                                
+
     expect(
       await sandbox.run("git -C /workspace/repo status --porcelain --untracked-files=no"),
     ).toMatchObject({ exitCode: 0, stdout: "" });
@@ -104,7 +104,7 @@ cat /workspace/setup.log`);
     expect(checked.stdout).toContain(
       "toolchains: installed Terraform 1.9.8 for .terraform-version (1.9.8) from upstream",
     );
-                                                            
+
     expect(checked.stdout).toContain("toolchains: not installing python");
   } finally {
     await sandbox.restart();
@@ -220,7 +220,7 @@ go version`);
       "toolchains: installed Go 1.22.12 for go.mod toolchain (1.22.12) from upstream",
     );
     expect(replaced.stdout).toContain("go version go1.22.12 linux/amd64");
-                                                                                          
+
     await withCache(sandbox, bloated, token);
 
     const bounded = await sandbox.run(`set -eu

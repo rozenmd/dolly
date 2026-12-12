@@ -93,11 +93,11 @@ export type PullReviews = Pick<PullReviewContext, "self" | "reviews" | "threads"
 
 export type CiReads = {
   pullChecks(repository: string, number: number): Promise<PullChecks>;
-                                                                             
+
   pullReviews?(repository: string, number: number): Promise<PullReviews>;
-                                                                                            
+
   automaticReview?(): Promise<boolean>;
-                                                                         
+
   pullCheckCounts(repository: string, number: number): Promise<PullCheckCounts>;
   workflowRun(repository: string, target: WorkflowRunTarget): Promise<CiWorkflowRun | undefined>;
 };
@@ -107,27 +107,27 @@ type WaitInput = {
   prompt: string;
   createdAt: number;
   deadlineAt: number;
-                                                                                      
+
   resume?: PollState;
 };
 
 type PollState = {
   phase: "poll";
-                                                                                                    
+
   headSha?: string;
   fullReadAt?: number;
-                                                                              
+
   runId?: number;
-                                                                                
+
   candidate?: { signature: string; since: number };
   lastError?: string;
-                                                                       
+
   lastSummary?: string;
-                                                                     
+
   unchangedSince?: number;
-                                                                                     
+
   reviewWait?: { headSha: string; since: number };
-                                                                                               
+
   mergeWait?: { headSha: string; since: number };
 };
 
@@ -135,11 +135,11 @@ type WaitResult = { outcome: CiWaitOutcome };
 
 type SessionTarget = {
   kind: "session_turn";
-                                                                                           
+
   sessionId?: ConversationId;
   others?: ConversationId[];
   children?: true;
-                                              
+
   remote?: string[];
 
   homed?: string[];
@@ -161,7 +161,7 @@ type SessionWaitInput = {
   prompt: string;
   createdAt: number;
   deadlineAt: number;
-                                                                                                
+
   woke?: RemoteWake;
 
   homedToken?: string;
@@ -177,14 +177,13 @@ type RemoteWake = {
 type TurnOutcome = "idle" | "failed" | "cancelled" | "missing" | "timed_out";
 
 export type SessionWatch = {
-
   reach(
     caller: ConversationId,
     id: string,
     context: Context,
   ): Promise<{ target: ConversationId } | { remote: string } | { error: string }>;
   title(id: ConversationId): Promise<string | undefined>;
-                                                                                                     
+
   evidence?(id: ConversationId, context: Context): Promise<string>;
 
   remote?: {
@@ -219,10 +218,7 @@ const LAST_MESSAGE_TAIL_CHARS = 4_000;
 
 const REMOTE_IDLE_LOOKUPS = 10;
 
-type RemoteWaiter =
-  | { task: string }
-                                                                                                   
-  | { provisional: string; since: number };
+type RemoteWaiter = { task: string } | { provisional: string; since: number };
 
 type RemoteWaiters = Map<string, Map<ConversationId, RemoteWaiter>>;
 
@@ -241,7 +237,7 @@ const rememberRemoteWaiter = (
 
 export type CiWaitView = {
   id: string;
-                                                              
+
   kind: "ci" | "session_turn";
   waiting_on: string;
   timeout: string;
@@ -258,7 +254,7 @@ type SessionCurrentWait = {
   createdAt: number;
   deadlineAt: number;
   nextPollAt: number;
-                                                                                                
+
   homedToken?: string;
 };
 
@@ -270,7 +266,7 @@ type CiCurrentWait = {
   prompt: string;
   createdAt: number;
   deadlineAt: number;
-                                                                                                 
+
   nextPollAt: number;
   poll?: PollState;
 };
@@ -279,7 +275,7 @@ type ReportedChecks = {
   key: string;
   signature?: string;
   at: number;
-                                                                                                 
+
   emptyHeads?: string[];
 };
 
@@ -288,7 +284,7 @@ const CiWaits = defineDoc<{
   reported?: ReportedChecks;
 
   reviewsSeen?: { key: string; items: string[]; rounds: number; at: number };
-                                                                                       
+
   conflictsSeen?: { key: string; heads: string[]; at: number };
 }>({
   kind: "app.ci-waits",
@@ -305,9 +301,9 @@ const CiWaitIndex = defineDoc<{
     string,
     {
       conversationId: ConversationId;
-                                                                                   
+
       repository?: string;
-                                                                                                      
+
       remote?: string[];
     }
   >;
@@ -375,11 +371,11 @@ type Decision =
       headline: string;
       detail: string;
       signature?: string;
-                                                                                      
+
       emptyHead?: string;
-                                                                                               
+
       reviewItems?: string[];
-                                                                                              
+
       conflictHead?: string;
     };
 
@@ -500,11 +496,11 @@ function decideChecks(
 export type ReviewInput =
   | {
       read: PullReviews;
-                                                                  
+
       automatic: boolean;
-                                                                    
+
       seen: readonly string[];
-                                                       
+
       rounds: number;
     }
   | { error: string };
@@ -722,7 +718,7 @@ function awaitMergeability(
     headSha: head,
     fullReadAt: now,
     lastSummary: `${decision.headline}; waiting for GitHub to compute mergeability`,
-                                                                                                     
+
     candidate:
       state.candidate?.signature === signature ? state.candidate : { signature, since: now },
     mergeWait: { headSha: head, since },
@@ -986,7 +982,6 @@ async function stillRunning(
     return (
       counts.state === "open" &&
       counts.headSha === state.headSha &&
-                                                                                                  
       counts.mergeable?.toUpperCase() !== "CONFLICTING" &&
       !live.some((row) => ROLLUP_FAILED.has(row.state.toUpperCase())) &&
       live.some((row) => ROLLUP_PENDING.has(row.state.toUpperCase()))
@@ -1612,7 +1607,6 @@ function remoteTurnWake(wake: RemoteWake, watched: "idle" | "timed_out" | "missi
   const headline = `${label} is ${TURN_OUTCOME[outcome].describe}.`;
 
   if (wake.readError !== undefined) {
-                                                                                            
     lines.push(
       `Its own session object could not be read, so its final state is unknown: ${wake.readError.slice(0, 300)}`,
     );
@@ -1644,7 +1638,6 @@ function sessionTurnTask(
   getHarness: () => Harness,
   sessions: () => SessionWatch | undefined,
   watched: {
-                                                                                             
     finished(conversationId: ConversationId, target: SessionTarget, taskId: string): void;
   },
 ) {
@@ -1669,7 +1662,6 @@ function sessionTurnTask(
         if (pushed !== undefined) {
           wake = remoteTurnWake(pushed, "idle");
         } else if (homed.length > 0) {
-
           const round = await homedRound(
             harness,
             sessions(),
@@ -1691,7 +1683,6 @@ function sessionTurnTask(
 
           wake = round;
         } else if (local.length === 0 && remote.length > 0) {
-
           if (runtime.now() < input.deadlineAt) {
             await runtime.sleepUntil(input.deadlineAt, { phase: "watch" }, context);
 
@@ -1707,7 +1698,6 @@ function sessionTurnTask(
 
           wake = remoteTurnWake({ child: child ?? "", ...read, at: runtime.now() }, "timed_out");
         } else {
-
           const watch = (id: ConversationId) =>
             awaitTurnEnd(
               harness,
@@ -1829,17 +1819,16 @@ export class CiWaiter {
   constructor(
     private readonly getHarness: () => Harness,
     private readonly reads: () => CiReads,
-                                                                                        
+
     private readonly allowed: (conversationId: ConversationId) => Promise<boolean>,
     private readonly now: () => number = Date.now,
-                                                                                       
+
     private readonly sessions?: () => SessionWatch,
-                                                                                  
+
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
   ) {
     this.task = ciWaitTask(reads);
     this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.(), {
-
       finished: (conversationId, target, taskId) => {
         for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, conversationId, taskId);
       },
@@ -1935,7 +1924,6 @@ export class CiWaiter {
 
     for (const [conversationId, namedWaiter] of named) {
       if ("provisional" in namedWaiter) {
-
         if (input.only !== undefined && !input.only.includes(String(conversationId))) continue;
 
         if (input.cutoff !== undefined && namedWaiter.since > input.cutoff) continue;
@@ -2023,7 +2011,7 @@ export class CiWaiter {
     expected: string,
     wake: Omit<RemoteWake, "child">,
     cutoff?: number,
-                                                                                               
+
     kind: "remote" | "homed" = "remote",
   ) {
     const conversation = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -2217,7 +2205,6 @@ export class CiWaiter {
       const reached = await sessions.reach(conversationId, id, context);
 
       if ("error" in reached) {
-
         const claimed = await sessions.homed?.claim(conversationId, id, {
           deadlineAt,
           token: homedToken,
@@ -2283,7 +2270,7 @@ export class CiWaiter {
 
     const watching = remotes.length ? await this.remotesWatched() : undefined;
     const provisional: string[] = [];
-                                                                                             
+
     const token = crypto.randomUUID();
 
     if (watching)
@@ -2333,7 +2320,6 @@ export class CiWaiter {
     const idleHomed: string[] = [];
 
     for (const watched of homed) {
-                                                                                           
       if (watched.status.state === "running") {
         homedBusy.push(watched.id);
 
@@ -2398,7 +2384,6 @@ export class CiWaiter {
 
     try {
       registered = await conversation.commit(async (tx) => {
-                                                                 
         const working = implicit || (await workingIn(tx, subtree)) !== undefined;
         const waits = await tx.doc(CiWaits, conversationId);
         const previous = waits.current?.taskId;

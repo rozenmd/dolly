@@ -243,7 +243,6 @@ afterEach(async () => {
 });
 
 it("starts each test with no automations, even after the Agent was stopped", async () => {
-                                                                                      
   expect((await api("/automations", "POST", { name: "Leftover", prompt: "Stay" })).status).toBe(
     201,
   );
@@ -259,7 +258,7 @@ it("fires a scheduled automation once, in its time zone, into a fresh titled ses
 
   const start = Date.UTC(2031, 6, 1, 6, 0);
   vi.spyOn(Date, "now").mockImplementation(() => start);
-                                                                                          
+
   await connect();
 
   const created = await create({
@@ -477,7 +476,6 @@ it("records a run that cannot start, and one whose model fails", async () => {
 });
 
 it("keeps a run on its own model or the owner's fallback when it runs out, never a third model", async () => {
-
   await connectEveryProvider();
 
   const hosts: string[] = [];
@@ -565,7 +563,6 @@ it("refuses a run whose automation model can't run, instead of using the owner's
 });
 
 it("starts a run only on the owner's saved fallback when its own model can't run, and refuses it when none is", async () => {
-
   await connectEveryProvider();
 
   const hosts: string[] = [];
@@ -685,7 +682,6 @@ it("refuses an automation's fallback at the start when auto-fallback is off", as
 }, 60_000);
 
 it("refuses an automation whose model can't run at the start, instead of using its fallback while auto-fallback is off", async () => {
-
   const hosts: string[] = [];
 
   mockFetch(async (input) => {
@@ -738,7 +734,6 @@ it("starts read-only runs on the read-only tool allowlist in a read-only checkou
   const state = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) =>
     agent["harness"].commit(
       async (tx) =>
-                                                                           
         Schema.decodeUnknownSync(
           Schema.fromJsonString(
             Schema.Struct({
@@ -1018,7 +1013,6 @@ it("lets an owner web session manage automations with the tool, but not the runs
   });
 
   replies.push(
-                                                                   
     () =>
       toolCall("automations", {
         action: "create",
@@ -1043,7 +1037,7 @@ it("lets an owner web session manage automations with the tool, but not the runs
 
       return toolCall("automations", { action: "update", id, timeZone: null });
     },
-                                                                          
+
     () => toolCall("automations", { action: "update", id, ref: "release/2.x", enabled: false }),
     () => toolCall("automations", { action: "run", id }),
     () => answer("Created and started Daily report"),
@@ -1072,7 +1066,7 @@ it("lets an owner web session manage automations with the tool, but not the runs
   expect(lastToolOutput(prompts[4])).toContain('"schedule":"0 9 * * 1-5"');
   expect(lastToolOutput(prompts[4])).not.toContain("Europe/Paris");
   expect(lastToolOutput(prompts[5])).toContain("ref needs the repository");
-                                                                       
+
   expect(lastToolOutput(prompts[4])).toContain('"webhook":false');
   expect(lastToolOutput(prompts[4])).not.toContain("webhookPath");
 
@@ -1107,13 +1101,13 @@ it("uses the tool only in a turn the owner's own message started, never one a ha
 
   const replies: (() => Response)[] = [
     () => answer("Opened the PR"),
-                                                                                    
+
     create,
     () => answer("Not allowed from a handoff"),
-                                                                                         
+
     create,
     () => answer("Not allowed from a scheduled prompt"),
-                                                       
+
     create,
     () => answer("Created"),
   ];
@@ -1179,16 +1173,15 @@ it("follows the active run: an owner steer can't vouch for a handoff's run, and 
   let gate = held();
 
   const replies: ((body: string) => Response | Promise<Response>)[] = [
-                                                                 
     async () => {
       await gate;
 
       return toolCall("automations", { action: "list" });
     },
-                                                                              
+
     () => toolCall("automations", { action: "create", name: "Nightly", prompt: "Run nightly" }),
     () => answer("Refused"),
-                                                                         
+
     async () => {
       await gate;
 
@@ -1240,7 +1233,7 @@ it("follows the active run: an owner steer can't vouch for a handoff's run, and 
   });
 
   await expect.poll(() => prompts.length, { timeout: 10_000 }).toBe(1);
-                                                                                       
+
   const steer = await queueInput(session.id, "Keep going, just don't push", "followUp", true);
   expect((await api(`/sessions/${session.id}/queue/${steer}/steer`, "POST")).status).toBe(202);
   release();
@@ -1517,7 +1510,6 @@ it("lets go of a save's fire when setting its alarm fails", async () => {
 });
 
 it("never fires closer than the minimum interval, even across a daylight-saving jump", () => {
-
   const automation = {
     id: "a",
     name: "Twice an hour",
@@ -1679,7 +1671,7 @@ it("keeps an overdue cron fire when only details are edited", async () => {
 
   await alarmAt(due + 20_000);
   await expect.poll(async () => (await read(id)).runs[0]?.status).toBe("succeeded");
-                                                        
+
   expect((await read(id)).nextRunAt).toBe(due + 20 * 60_000);
 });
 
@@ -1836,7 +1828,7 @@ it("runs a delivery refused for want of a subscription once retried, and never b
   expect(retried.status).toBe(202);
   const firstSession = (await retried.json<{ sessionId: string }>()).sessionId;
   sessionIds.push(firstSession);
-                                                 
+
   expect((await read(created.id)).runs.map((run) => [run.trigger, run.status])).toEqual([
     ["webhook", "running"],
   ]);

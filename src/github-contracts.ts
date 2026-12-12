@@ -78,7 +78,7 @@ export const EnrolledRepository = Schema.Struct({
 
 export const GitHubSetup = Schema.Struct({
   owner: Name,
-                                                                          
+
   ingress: Schema.String.check(
     Schema.isPattern(/^https:\/\/[a-zA-Z0-9.-]+(?::443)?\/hooks\/github$/),
   ),
@@ -96,7 +96,7 @@ export const GitHubRequest = Schema.Struct({
       repository: Repository,
       path: Path,
       ref: Ref,
-                                                                                    
+
       offset: Schema.optional(LineNumber),
       limit: Schema.optional(LineNumber.check(Schema.isLessThanOrEqualTo(2000))),
     }),
@@ -104,7 +104,7 @@ export const GitHubRequest = Schema.Struct({
       action: Schema.Literal("list_files"),
       repository: Repository,
       ref: Ref,
-                                                                               
+
       path: Schema.optional(Path),
       page: Schema.optional(Page),
     }),
@@ -132,12 +132,11 @@ export const GitHubRequest = Schema.Struct({
       body: PullBody,
     }),
     Schema.Struct({
-                                                                                                
       action: Schema.Literal("update_pull_request"),
       repository: Repository,
       number: PullNumber,
       title: Schema.optional(PullTitle),
-                                                                                              
+
       body: Schema.optional(PullBody),
     }),
     Schema.Struct({
@@ -148,13 +147,11 @@ export const GitHubRequest = Schema.Struct({
       caption: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1000)),
     }),
     Schema.Struct({
-                                                                                                  
       action: Schema.Literal("mark_pull_request_ready"),
       repository: Repository,
       number: PullNumber,
     }),
     Schema.Struct({
-                                                                                        
       action: Schema.Literal("convert_pull_request_to_draft"),
       repository: Repository,
       number: PullNumber,
@@ -165,7 +162,6 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
-
       action: Schema.Literal("list_pull_request_images"),
       repository: Repository,
       number: PullNumber,
@@ -178,11 +174,10 @@ export const GitHubRequest = Schema.Struct({
       page: Schema.optional(Page),
     }),
     Schema.Struct({
-
       action: Schema.Literal("list_pull_request_comments"),
       repository: Repository,
       number: PullNumber,
-                                                                              
+
       page: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
       cursor: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       filter: Schema.optional(Schema.Literals(["all", "unresolved"])),
@@ -193,13 +188,11 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
-                                                                                              
       action: Schema.Literal("list_workflow_jobs"),
       repository: Repository,
       run_id: ActionsId,
     }),
     Schema.Struct({
-                                                                                
       action: Schema.Literal("read_job_log"),
       repository: Repository,
       job_id: ActionsId,
@@ -210,10 +203,10 @@ export const GitHubRequest = Schema.Struct({
       action: Schema.Literal("create_review"),
       repository: Repository,
       number: PullNumber,
-                                                                                                   
+
       commit_id: Sha,
       body: Schema.String.check(Schema.isMaxLength(MAX_REVIEW_BODY)),
-                                                                                                       
+
       event: Schema.Literals(["COMMENT", "PENDING"]),
       comments: Schema.Array(ReviewComment).check(Schema.isMaxLength(50)),
     }),
@@ -225,7 +218,6 @@ export const GitHubRequest = Schema.Struct({
       body: CommentBody,
     }),
     Schema.Struct({
-                                                                                                     
       action: Schema.Literal("resolve_review_thread"),
       repository: Repository,
       number: PullNumber,
@@ -241,7 +233,7 @@ export const GitHubResult = Schema.Union([
     path: Schema.String,
     sha: Sha,
     content: Schema.String,
-                                                             
+
     lines: Schema.optional(Schema.String),
     nextOffset: Schema.optional(Schema.Number),
     note: Schema.optional(Schema.String),
@@ -252,9 +244,9 @@ export const GitHubResult = Schema.Union([
     kind: Schema.Literal("pull_request"),
     number: Schema.Number,
     url: Schema.String,
-                                                                                               
+
     draft: Schema.optional(Schema.Boolean),
-                                                                                      
+
     note: Schema.optional(Schema.String),
   }),
   Schema.Struct({

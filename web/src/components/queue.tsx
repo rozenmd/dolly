@@ -28,10 +28,9 @@ export function MessageQueue({
   onSteer: (id: number) => void;
   onEdit: (id: number) => void;
   onDelete: (id: number) => void;
-                                                                                           
+
   onReorder: (order: readonly number[]) => Promise<boolean>;
 }) {
-                                                                                         
   const [local, setLocal] = useState<readonly QueuedMessage[] | null>(null);
   const [dragging, setDragging] = useState<number>();
   const rows = useRef(new Map<number, HTMLLIElement>());
@@ -78,7 +77,6 @@ export function MessageQueue({
     let order = shown;
 
     const onMove = (move: globalThis.PointerEvent) => {
-                                                                                      
       const index = order.filter((item) => {
         if (item.id === id) return false;
         const rect = rows.current.get(item.id)?.getBoundingClientRect();

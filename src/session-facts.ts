@@ -7,17 +7,16 @@ import { sameCounts, type RowProjection } from "./session-list-updates";
 import type { ActivityChange } from "./sessions-feed";
 
 export type SessionFacts = {
-                                                                             
   publicId: string;
-                                                                                   
+
   seq: number;
 
   row: SavedSession;
-                                                                   
+
   running: boolean;
-                                                                                                
+
   activity?: string;
-                                                                                                    
+
   at: number;
 
   kind?: string;
@@ -73,11 +72,10 @@ export function remoteRow(facts: RowFacts, parentId?: string): SavedSession {
 }
 
 export type RowOrigin = {
-                                                                                            
   parentId?: string;
-                                                                                                      
+
   chiefChild: boolean;
-                                                                                                    
+
   parentWorkspaceId?: string;
 
   ownWorkspace?: true;
@@ -140,7 +138,6 @@ export function remotePullRow(
     row: rowWithPull(
       row,
       {
-                                                                                                    
         claimed: true,
         ...(fields.summary !== undefined && { summary: fields.summary }),
         ...(fields.readySince !== undefined && { readySince: fields.readySince }),
@@ -154,13 +151,13 @@ export function remotePullRow(
 
 export type PulledRow = {
   row: SavedSession;
-                                                                             
+
   expiresAt: number;
 };
 
 export type PulledRows = {
   rows: SavedSession[];
-                                                                   
+
   expiresAt: number;
 };
 
@@ -244,11 +241,10 @@ export function remoteProjection(
 }
 
 export type RemoteSessionsView = {
-                                             
   facts: readonly SessionFacts[];
-                                                                       
+
   parents: ReadonlyMap<string, string>;
-                                                                                                
+
   counts?: SessionListCounts | undefined;
 };
 
@@ -286,23 +282,20 @@ function countInto(counts: SessionListCounts, row: SavedSession, sign: 1 | -1) {
 }
 
 export type RemoteRowOptions = {
-                                                                                           
   scope?: SessionScope | undefined;
-                                                                               
+
   only?: string | undefined;
-                                                                                                 
+
   exclude?: ReadonlySet<string> | undefined;
 
   ancestors?: Iterable<string> | undefined;
 };
 
 export type MergeRemoteRowsOptions = RemoteRowOptions & {
-                                                                                            
   limit?: number | undefined;
 };
 
 export type MergedRemoteRows = {
-                                                                                            
   rows: readonly SavedSession[];
 
   lineage: SessionLineage;
@@ -352,9 +345,8 @@ function removeRow(rows: SessionFacts[], fact: SessionFacts) {
 }
 
 type ScopeAnswer = {
-                                                                        
   rows: (scope: SessionScope | undefined, only: string | undefined) => readonly SessionFacts[];
-                                                                 
+
   has: (publicId: string) => boolean;
 
   ownWorkspace: (publicId: string) => string | undefined;
@@ -398,7 +390,6 @@ function selectScope(
   scope: SessionScope | undefined,
   only: string | undefined,
 ): readonly SessionFacts[] {
-                                                                                   
   if (only !== undefined) {
     const facts = all.find((held) => held.publicId === only);
 
@@ -432,7 +423,6 @@ export function remoteRows(
   const added: SavedSession[] = [];
 
   for (const fact of facts) {
-
     if (options.only !== undefined && fact.publicId !== options.only) continue;
 
     if (options.exclude?.has(fact.publicId)) continue;
@@ -499,18 +489,18 @@ export function mergeRemoteRows(
 
 export class RemoteFacts {
   private readonly facts = new Map<string, SessionFacts>();
-                                                                                                 
+
   private readonly parents = new Map<string, string>();
   private readonly checked = new Set<string>();
-                                                                                                  
+
   private parentsPending = false;
   private loaded = false;
   private loading: Promise<void> | undefined;
-                                                                                                  
+
   private all: SessionFacts[] | undefined;
-                                                                                                    
+
   private slots = new Map<string, number>();
-                                                                                                 
+
   private scopes = new Map<SessionScope, SessionFacts[]>();
 
   private readonly pending = new Set<string>();
@@ -601,7 +591,6 @@ export class RemoteFacts {
   }
 
   resetForTests() {
-
     if (this.all !== undefined)
       scopeRows.set(this.all, {
         rows: () => NO_FACTS,

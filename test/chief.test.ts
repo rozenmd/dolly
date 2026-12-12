@@ -104,7 +104,7 @@ beforeEach(async () => {
   await reset();
   await signIn();
   await connectChatGPT();
-                                                                                          
+
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.delete([CHIEF_KEY, CHIEF_NAME_KEY]);
   });
@@ -177,7 +177,6 @@ async function disconnectChatGPT() {
 }
 
 it("creates the chief of staff exactly once, however often and concurrently sessions are listed", async () => {
-                                                                          
   await disconnectChatGPT();
   const before = (await list()).length;
   await connectChatGPT();
@@ -186,7 +185,6 @@ it("creates the chief of staff exactly once, however often and concurrently sess
   const again = await list();
 
   for (const sessions of [...lists, again]) {
-                                                                      
     expect(sessions).toHaveLength(before + 1);
     expect(chiefOf(sessions)).toHaveLength(1);
   }
@@ -274,30 +272,30 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
     "before calling an open one ready, also read_pull_request_checks and list_pull_request_comments (filter unresolved) in that turn",
   );
   expectDraftRule(bodies[0], "task");
-                                                                                  
+
   expect(bodies[0]).toContain("only after verifying that yourself");
-                                                                                                    
+
   expect(bodies[0]).toContain("on GitHub mean the same thing");
-                                                                                                   
+
   expect(bodies[0]).toContain("conflicting or unknown is not ready");
-                                                                                                      
+
   expect(bodies[0]).toContain(
     "or `scratch` when it needs no repository or uses connected MCP servers",
   );
   expect(bodies[0]).not.toContain("mode `ask` for investigation. ");
-                                                                                            
+
   expect(bodies[0]).toContain("a `scratch` worker gets no `repo`");
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
   expect(bodies[0]).toContain("`scratch` for anything that uses a connected MCP server");
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
-                                                                                            
+
   expect(bodies[0]).toContain("Route to orchestrators first.");
   expect(bodies[0]).toContain("list them with list_sessions `orchestrator: true`");
-                                                                             
+
   expect(bodies[0]).toContain("a request against their `area`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
-                                                                                               
+
   expect(bodies[0]).toContain("For work no orchestrator covers");
   expect(bodies[0]).toContain("cheap to start");
   expect(bodies[0]).toContain("own fresh worker");
@@ -307,13 +305,13 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   );
   expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
   expect(bodies[0]).toContain("no live worker owns gets its own worker as soon as it is known");
-                                                                                              
+
   expect(bodies[0]).toContain("the task, pull request, branch or thread it already owns");
   expect(bodies[0]).toContain("its failing checks and review findings included");
   expect(bodies[0]).toContain("a separate job on that branch");
   expect(bodies[0]).toContain("gets a fresh worker on that branch instead");
   expect(bodies[0]).toContain("retitles itself first with `retitle_session`");
-                                                                                    
+
   expect(bodies[0]).toContain("`branch` set to its branch");
   expect(bodies[0]).toContain("split the files between them");
   expect(bodies[0]).toContain("merge or rebase onto it");
@@ -323,17 +321,17 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("without registering a session_turn wait on the orchestrator");
   expect(bodies[0]).toContain("arm a deadline check with schedule_prompt");
   expect(bodies[0]).toContain("cancel it with cancel_scheduled_prompt when the callback arrives");
-                                                                                               
+
   expect(bodies[0]).toContain("Re-read a pull request before pointing the owner at it.");
   expect(bodies[0]).toContain("never ask the owner to merge one that is already merged");
   expect(bodies[0]).toContain("leave out a pull request you didn't re-read this turn");
   expect(bodies[0]).toContain("their report may be hours old");
-                                                                                           
+
   expect(bodies[0]).toContain(
     "before calling an open one ready, also read_pull_request_checks and list_pull_request_comments (filter unresolved) in that turn",
   );
   expect(bodies[0]).toContain("A read_pull_request is coordination, not investigation.");
-                                                                                
+
   expect(bodies[1]).toContain(String.raw`\"chief\":true`);
   expect(bodies[1]).toContain(work);
 
@@ -366,16 +364,16 @@ it("briefs the chief to split a job and start every piece at once", async () => 
   expect(bodies[0]).toContain(
     "split it into every piece that can run at the same time, start together all that can start now, each on its own fresh worker, and start each remaining piece the moment its input exists rather than when the others finish",
   );
-                                                          
+
   expect(bodies[0]).toContain(
     "For a change, that is the build, its evidence where there is any to gather (screenshots, measurements) and, from the first push, an independent read",
   );
   expect(bodies[0]).toContain("for a diagnosis, one worker per plausible cause");
   expect(bodies[0]).toContain("for research, one worker per source or question");
   expect(bodies[0]).toContain("Use a single worker only when the job can't be split");
-                                                                                                
+
   expect(bodies[0]).not.toContain("screenshots and an independent read each get their own worker");
-                                                                                     
+
   expect(bodies[0]).toContain(
     "Start them with spawn_task. Never queue a new job behind a busy worker or hand one a list of jobs: a failing check or review finding that no live worker owns gets its own worker as soon as it is known",
   );
@@ -390,7 +388,7 @@ it("follows up on a web session by the id list_sessions reports", async () => {
   ]);
 
   await send(chief!.id, "Ask the bug session for a status");
-                                                                                                 
+
   await expect.poll(() => bodies.length).toBeGreaterThanOrEqual(3);
 
   expect(bodies[1]).not.toContain("No task/session");
@@ -551,7 +549,7 @@ it("starts a workspace for each session the chief spawns, unlike other sessions'
     workspaceId: byId.get(delegated)?.workspaceId,
     repository: "octocat/project",
   });
-                                                                                                   
+
   expect(after.get(tab.id)?.createdAt).toBeGreaterThanOrEqual(byId.get(delegated)?.createdAt ?? 0);
   expect(after.get(delegated)?.createdAt).toBe(byId.get(delegated)?.createdAt);
 
@@ -598,13 +596,13 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(bodies[0]).toContain("You are an orchestrator");
   expect(bodies[0]).toContain("Use send_to_session to that sender only for a decision");
   expect(bodies[0]).toContain("one consolidated final result with links");
-                                                                                   
+
   expect(bodies[0]).toContain("Re-read a pull request before pointing the owner at it.");
   expect(bodies[0]).toContain("leave out a pull request you didn't re-read this turn");
   expect(bodies[0]).toContain("open as a draft");
   expect(bodies[0]).not.toContain("their report may be hours old");
   expect(bodies[0]).not.toContain("chief of staff");
-                                                                                         
+
   expectDraftRule(bodies[0], "worker");
   expect(bodies[0]).toContain("on GitHub mean the same thing");
 
@@ -613,11 +611,11 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
     "its checks, mergeability (conflicting or unknown is not ready) and unresolved threads",
   );
   expect(bodies[0]).toContain("before calling an open one ready, also read_pull_request_checks");
-                                                                          
+
   expect(bodies[0]).toContain("Coordinate, don't investigate.");
   expect(bodies[0]).toContain("spawn a `scratch` worker; don't fetch the logs yourself");
   expect(bodies[0]).not.toContain("Do small, quick things");
-                                                                                               
+
   expect(bodies[0]).toContain("cheap to start");
   expect(bodies[0]).toContain("own fresh worker");
   expect(bodies[0]).toContain("start together all that can start now");
@@ -627,13 +625,13 @@ it("starts an orchestrator that is listed as one and briefed to delegate its are
   expect(bodies[0]).toContain("a failing check or review finding that no live worker owns");
   expect(bodies[0]).toContain("no live worker owns gets its own worker as soon as it is known");
   expect(bodies[0]).not.toContain("screenshots and an independent read each get their own worker");
-                                                                                             
+
   expect(bodies[0]).toContain("the task, pull request or branch it already owns");
   expect(bodies[0]).toContain("its failing checks and review findings included");
   expect(bodies[0]).toContain("a separate job on that branch");
   expect(bodies[0]).toContain("gets a fresh worker on that branch instead");
   expect(bodies[0]).toContain("retitles itself first with `retitle_session`");
-                                                                                    
+
   expect(bodies[0]).toContain("`branch` set to its branch");
   expect(bodies[0]).toContain("split the files between them");
   expect(bodies[0]).toContain("merge or rebase onto it");
@@ -888,7 +886,6 @@ it("keeps ask_owner for the chief's children only while its record names a conve
 }, 60_000);
 
 it("never answers yes for a malformed chief record, or an id that is not one", () => {
-
   // SAFETY: these are the shapes a malformed stored record can hold, read as the record is read
   // from storage; the helpers are what must survive them, which is what this test asks.
   const noSession = JSON.parse('{"conversation":7}') as ChiefRecord;
@@ -1025,7 +1022,7 @@ it("creates a new chief in an object of its own, in one claim put, behind the `c
       "settings:fallback-effort",
       "settings:fallback-speed",
     ],
-                                                                                    
+
     CHIEF_KEY,
     "credential:openai",
     "credential:anthropic",
@@ -1120,7 +1117,7 @@ it("converges on one chief when two creations for the same claim run at once", a
   const ids = new Set(answers.map((answer) => ("error" in answer ? answer.error : answer.id)));
 
   expect([...ids]).toHaveLength(1);
-                                                                                           
+
   expect(counted(puts)).toEqual({ get: expect.any(Number), put: 1, list: 0, delete: 1 });
 
   const mints = await runInDurableObject(owner(), async (_, state) => ({
@@ -1351,7 +1348,6 @@ it("names the chief the moment it is renamed, in the sidebar and in its next bri
 }, 90_000);
 
 it("renames a chief whose object cannot be told, and retitles its row anyway", async () => {
-
   await switchChiefOn();
 
   const record = await ensureChief();
@@ -1370,7 +1366,6 @@ it("renames a chief whose object cannot be told, and retitles its row anyway", a
 }, 90_000);
 
 it("keeps ask_owner for the chief's workers, and takes it from every other session object's", async () => {
-                                                                                   
   await owner().setSessionObjects(false, undefined, { chief: true, web: true });
 
   const chief = await ensureChief();
@@ -1464,7 +1459,6 @@ it("grants the chief in its own object the draft authority for either kind of op
 }, 60_000);
 
 it("creates nothing beside a record an older owner wrote, and nothing when a session object drops the flag", async () => {
-
   await switchChiefOn();
 
   const first = await ensureChief();

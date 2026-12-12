@@ -441,7 +441,6 @@ it("stores a repeated push once, and ignores parts at or below the watermark", a
 });
 
 it("starts a session's sequence at 1, refusing a first push that begins later", async () => {
-
   expect(await push({ session: alpha, after: 0, parts: [part(2, "albatross two")] })).toEqual({
     watermark: 0,
     stored: 0,
@@ -579,7 +578,6 @@ it("accepts a replay of stored parts with fresh contiguous ones, storing only th
 });
 
 it("answers an empty push as a no-write probe of the watermark", async () => {
-
   expect(await push({ session: alpha, after: 0, parts: [] })).toEqual({ watermark: 0, stored: 0 });
   expect(await sessionRows()).toEqual([]);
   expect(await stats()).toEqual({
@@ -719,7 +717,6 @@ it("filters by session, repository, role, time range and public", async () => {
 });
 
 it("answers a public-only page naming more sessions than one statement may bind", async () => {
-
   const many = (index: number) => `k3n8m2v7q5${index.toString(36).padStart(2, "0")}`;
   const at = (index: number) => [`example-org/repo-${index}`, `example-org/attached-${index}`];
 
@@ -754,7 +751,6 @@ it("answers a public-only page naming more sessions than one statement may bind"
 });
 
 it("names each hit's part exactly, so a caller can read the text it must mask", async () => {
-
   await store(alpha, [
     part(1, 'schedule_prompt {"prompt":"check the albatross count"}', {
       entry: 7,
@@ -804,7 +800,7 @@ it("reads back whole parts by key, one session only, and writes nothing", async 
       at: AT + 60_000,
     }),
   ]);
-                                                                                    
+
   await store(beta, [part(1, "The pangolin rollout is staged", { entry: 1, at: AT })]);
 
   const before = { stats: await stats(), sessions: await sessionRows(), rows: await storedRows() };
@@ -877,7 +873,6 @@ it("caps one read at its sequence count, naming the limit instead of failing", a
 });
 
 it("bounds a read by its answer size, keeping whole parts and saying it was cut", async () => {
-
   const texts = ["first", "second", "third"].map((word) => `${word} ${"note ".repeat(4_000)}`);
 
   await store(
@@ -1116,7 +1111,6 @@ it("answers a time filter that is not a finite instant cleanly", async () => {
 });
 
 it("breaks a rank tie by the newest part, then by the newest row", async () => {
-                                                                                     
   await store(alpha, [
     part(1, "albatross note older", { entry: 1, at: AT }),
     part(2, "albatross note newer", { entry: 2, at: AT + 1 }),
@@ -1311,7 +1305,6 @@ it("keeps two shards' rows apart", async () => {
 });
 
 it("ignores an unknown field and refuses a wrong type", async () => {
-                                                                                           
   // SAFETY: the extra field is deliberately outside the contract; decoding drops it.
   const ahead = {
     session: alpha,
@@ -1466,11 +1459,10 @@ it("takes the newest push's metadata, so a stale repository or public flag is co
 });
 
 it("never matches a filter for a session whose metadata was never pushed or is unknown", async () => {
-                                                                     
   await store(gamma, [part(1, "albatross gamma")]);
-                                                                                      
+
   await store(delta, [part(1, "albatross delta")], { repositories: [], public: true });
-                                       
+
   await store(alpha, [part(1, "albatross alpha")], { repositories: ["   "], public: true });
 
   expect((await search("albatross")).total).toBe(3);
@@ -1541,7 +1533,7 @@ it("echoes the filters it applied, so a caller can tell a narrowed page from an 
 
   expect(byRepository.applied).toEqual({ repository: "example-org/app" });
   expect(byRepository.hits.map((hit) => hit.session)).toEqual([alpha]);
-                                                                          
+
   expect(byRepository).not.toHaveProperty("sessions");
 
   const publicOnly = await search("albatross", { publicOnly: true, repository: "example-org/app" });
@@ -1582,7 +1574,6 @@ it("echoes the filters it applied, so a caller can tell a narrowed page from an 
 });
 
 it("bounds the public-only echo by the answer size, cutting hits and saying it was cut", async () => {
-
   const name = (session: number, index: number) =>
     `example-org/${session}${String(index).padStart(2, "0")}-${"x".repeat(178)}`;
 
@@ -1688,7 +1679,6 @@ it("upgrades a version-1 store in place: adds the metadata table, keeps every ro
 });
 
 it("accepts a newer sender's metadata on a build that predates it, and reads an older shard's answer as unfiltered", async () => {
-
   const OlderPush = Schema.Struct({
     session: Schema.String,
     after: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),

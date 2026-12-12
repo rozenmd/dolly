@@ -34,7 +34,7 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
   page,
 }) => {
   let connected = false;
-                                                                                      
+
   let listed = false;
   const saved: string[] = [];
   let deleted = 0;

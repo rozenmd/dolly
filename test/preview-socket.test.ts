@@ -54,7 +54,7 @@ it("refuses public preview WebSockets without a well-formed ticket for this name
   expect((await open(undefined)).status).toBe(404);
   expect((await open(`${"a".repeat(64)}.short`)).status).toBe(404);
   expect((await open(`sandbox-name.${secret}`)).status).toBe(404);
-                                                                          
+
   expect((await open(`${"0".repeat(64)}.${secret}`)).status).toBe(404);
 });
 
@@ -80,7 +80,7 @@ it("recognises the shim's ticket request at the socket's own path only by this s
   expect(path("http://one.test/ws?token=a%2Fb&x=1&__dolly_preview_socket=key-1")).toBe(
     "/ws?token=a%2Fb&x=1",
   );
-                                                                          
+
   expect(path("http://one.test/ws?__dolly_preview_socket=key-2")).toBeUndefined();
   expect(path("http://one.test/ws?__dolly_preview_socket=key-1&x=1")).toBeUndefined();
   expect(path("http://one.test/ws?x__dolly_preview_socket=key-1")).toBeUndefined();
@@ -93,7 +93,7 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
   const hostname = "preview-refused.test";
   const socketKey = "key-refused";
   const seen: Request[] = [];
-                                                                              
+
   let answer: number | "drop" = 403;
 
   // SAFETY: src/index.ts exports both entrypoints.
@@ -107,7 +107,6 @@ it("reaches the dev server without edge headers, and tells the shim when the dev
   });
 
   await runInDurableObject(sandbox, (instance, state) => {
-                                                                                              
     Object.defineProperty(state, "container", {
       configurable: true,
       value: {

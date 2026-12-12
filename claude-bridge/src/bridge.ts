@@ -127,32 +127,31 @@ export function cliPassthroughEnv(contextWindow: number, maxTokens: number) {
 export type ClaudeEnv = Record<string, string>;
 
 export type BridgeOptions = {
-                                                                                                   
   readonly claudeEnv: ClaudeEnv;
-                                                                                 
+
   readonly cwd: string;
-                                                                         
+
   readonly key?: string;
 };
 
 type StoredSession = {
   sdkSessionId: string;
-                                                                                                
+
   messageCount: number;
-                                                                              
+
   sentDigest: string;
-                                                                                   
+
   awaiting: boolean;
-                                                                                                  
+
   anchor: Anchor | undefined;
   lastUsedAt: number;
 };
 
 type Anchor = {
   sdkSessionId: string;
-                                          
+
   at: string | undefined;
-                                                                       
+
   from: number;
 };
 
@@ -294,7 +293,7 @@ type Captured = { id: string; name: string; input: JsonObject };
 type Turn = {
   content: OutputBlock[];
   limitError: string | undefined;
-                                                                                          
+
   usage: Usage | undefined;
 };
 
@@ -306,17 +305,16 @@ type ToolOutcome = {
 };
 
 type Round = {
-                                       
   calls: Captured[];
-                                                                                  
+
   complete: boolean;
-                                             
+
   stopReason: string | undefined;
-                                                                                  
+
   answered: Set<string>;
-                                            
+
   handed: Set<string>;
-                                                                     
+
   settled: boolean;
 };
 
@@ -394,23 +392,23 @@ function inbox() {
 
 type Live = {
   key: string;
-                                                                                                   
+
   config: string;
   sdkSessionId: string | undefined;
   conversation: Query;
   input: ReturnType<typeof inbox>;
-                                                                                         
+
   turn: Turn | undefined;
-                                                                                  
+
   calls: Map<string, (outcome: ToolOutcome) => void>;
-                                                         
+
   inputs: Map<string, JsonObject>;
   round: Round;
-                                                                              
+
   wake: (() => void) | undefined;
-                                                                                                
+
   next: Promise<IteratorResult<SDKMessage, void>> | undefined;
-                                     
+
   lastEntry: string | undefined;
   closed: boolean;
   idle: ReturnType<typeof setTimeout> | undefined;
@@ -533,9 +531,9 @@ export function createBridge(options: BridgeOptions) {
           model: body.model || undefined,
           resume: resume?.sdkSessionId,
           resumeSessionAt: resume?.at,
-                                                                                 
+
           maxTurns: MAX_TURNS,
-                                                                                               
+
           includePartialMessages: true,
           ...thinkingOptions(body),
 
@@ -574,7 +572,7 @@ export function createBridge(options: BridgeOptions) {
     }
 
     live.calls.clear();
-                                                               
+
     const gone = new Promise((resolve) => setTimeout(resolve, INTERRUPT_WAIT_MS).unref());
 
     void Promise.race([live.conversation.interrupt(), gone])
@@ -586,7 +584,6 @@ export function createBridge(options: BridgeOptions) {
     const current = lives.get(live.key);
 
     if (current && current !== live) {
-                                                                                       
       if (current.turn) {
         close(live);
 
@@ -629,7 +626,6 @@ export function createBridge(options: BridgeOptions) {
 
         if (turn.usage) turn.usage.output_tokens = event.usage.output_tokens ?? 0;
       } else if (event.type === "message_stop") {
-
         live.round.complete = true;
       }
     }
@@ -676,7 +672,6 @@ export function createBridge(options: BridgeOptions) {
     if (turn.limitError) throw new Error(turn.limitError);
 
     if (message.is_error || message.subtype !== "success") {
-
       const detail =
         (message.subtype === "success" && message.result) ||
         textOf(turn.content) ||
@@ -737,7 +732,6 @@ export function createBridge(options: BridgeOptions) {
 
     try {
       while (true) {
-                                                                                     
         const started = new Promise<"started">((resolve) => {
           live.wake = () => resolve("started");
         });
@@ -824,7 +818,6 @@ export function createBridge(options: BridgeOptions) {
         : undefined;
 
     return () => {
-                                                                                         
       if (message) live.input.push(message);
 
       for (const id of live.round.handed) {
@@ -912,7 +905,6 @@ export function createBridge(options: BridgeOptions) {
     keep(live);
 
     if (live.sdkSessionId) {
-
       const previous = attempt.resumed && stored ? stored.anchor : undefined;
 
       const anchor: Anchor | undefined =
@@ -1013,9 +1005,7 @@ export function createBridge(options: BridgeOptions) {
             try {
               for (const event of messageEvents(reply)) controller.enqueue(event);
               controller.close();
-            } catch {
-                                                                  
-            }
+            } catch {}
           },
           (cause: Error | string) => {
             clearInterval(heartbeat);
@@ -1026,9 +1016,7 @@ export function createBridge(options: BridgeOptions) {
                 sse("error", { error: { type: "api_error", message: errorText(error) } }),
               );
               controller.close();
-            } catch {
-                                                                  
-            }
+            } catch {}
           },
         );
       },
@@ -1040,7 +1028,6 @@ export function createBridge(options: BridgeOptions) {
   }
 
   return {
-                                                  
     close() {
       for (const live of lives.values()) close(live);
     },

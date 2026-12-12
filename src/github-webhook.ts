@@ -13,7 +13,6 @@ export const WebhookUrl = Schema.String.check(
 );
 
 export const WebhookSetup = Schema.Struct({
-                                                                        
   senders: Schema.Array(Login),
   secret: Schema.optional(Schema.String.check(Schema.isMinLength(32), Schema.isMaxLength(256))),
 });
@@ -46,7 +45,7 @@ const ReviewEvent = Schema.Struct({
   number: Id,
   pull_request: Schema.Struct({
     draft: Schema.optional(Schema.Boolean),
-                                                                             
+
     user: Schema.optional(Schema.Struct({ login: Actor })),
     head: Schema.Struct({
       sha: Sha,
@@ -114,10 +113,10 @@ export type CiEvent = {
   shas: string[];
   pulls: number[];
   runId?: number;
-                                                                                   
+
   workflowPath?: string;
   ref?: string;
-                                                                                                   
+
   review?: boolean;
 };
 
@@ -257,9 +256,9 @@ export const GitHubReview = Schema.Struct({
   repository: Repository,
   number: Id,
   sha: Sha,
-                                                                                                     
+
   sender: Actor,
-                                                                                                 
+
   pushed: Schema.optional(Schema.Boolean),
 
   automation: Schema.optional(Schema.String),
@@ -276,9 +275,9 @@ export const verifyWebhook = Effect.fn("GitHub.verifyWebhook")(function* (
   body: ArrayBuffer,
   signature: string,
   event: string,
-                                                                                      
+
   bot?: string,
-                                                                                
+
   reviews = false,
 ) {
   if (body.byteLength > MAX_WEBHOOK_BYTES) return { status: 413 as const };

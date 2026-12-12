@@ -141,7 +141,7 @@ it("splits the list into active, archived and review scopes with counts", async 
   const counts = JSON.parse(active.headers.get("X-Dolly-Counts")!);
 
   expect(counts).toEqual({ active: 1, archived: 1, reviews: 1, all: 3 });
-                                                                                    
+
   expect(active.headers.get("ETag")).toMatch(/:active"$/);
   expect(archivedPage.headers.get("ETag")).toMatch(/:archived"$/);
 
@@ -265,7 +265,7 @@ it("does not let a 304 carry stale scope counts", async () => {
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     await state.storage.put(`session-meta:${archived.cid}`, { archived: true });
-                                                                      
+
     await agent.sessions();
   });
 

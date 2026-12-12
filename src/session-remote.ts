@@ -59,9 +59,9 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automa
 export type SessionObjectsSetting = {
   enabled: boolean;
   parents?: readonly string[];
-                                                                        
+
   web?: boolean;
-                                              
+
   orchestrator?: boolean;
 
   chief?: boolean;
@@ -105,17 +105,17 @@ export async function storedSessionObjects(
 
 const RemoteStatusSchema = Schema.Struct({
   state: Schema.Literals(["running", "idle", "error"]),
-                                                                   
+
   lastAssistant: Schema.optional(Schema.String),
-                                                                                               
+
   tail: Schema.Array(Schema.String),
-                                                                                                 
+
   evidence: Schema.optional(Schema.String),
 
   title: Schema.optional(Schema.String),
 
   stopped: Schema.optional(Schema.Literals(["error", "aborted"])),
-                                                                                                    
+
   errorMessage: Schema.optional(Schema.String),
 
   published: Schema.optional(Schema.Boolean),
@@ -132,7 +132,6 @@ export function readStatusAnswer(answer: RemoteStatus): RemoteStatus | undefined
 }
 
 const StatusFromAnswerSchema = Schema.Union([
-
   Schema.Struct({ status: RemoteStatusSchema, registered: Schema.optional(Schema.Boolean) }),
   Schema.Struct({ error: Schema.String }),
 ]);
@@ -170,22 +169,20 @@ export const REMOTE_CHILD_PLACEHOLDER = `${CHILD_MARK}child${CHILD_MARK}`;
 export const REMOTE_CHILD_TOKEN = branchFor(REMOTE_CHILD_PLACEHOLDER);
 
 export type RemoteChildConfig = {
-                                                                                           
   workspace?: WorkspaceState;
-                                                                           
+
   checkout: ChildCheckout;
-                                                                                                   
+
   tools?: readonly string[];
-                                                             
+
   keepsAskOwner: boolean;
-                                                                                          
+
   start: ChildStart;
-                                          
+
   title: string;
 };
 
 export interface RemoteSessions {
-
   enabled(parentPublicId: () => Promise<string>): Promise<boolean>;
 
   create(input: {
@@ -208,7 +205,7 @@ export interface RemoteSessions {
       requestId: string;
       content: string;
       whenBusy?: "steer" | "followUp";
-                                                                                      
+
       automated?: true;
     },
   ): Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;

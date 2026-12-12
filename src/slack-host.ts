@@ -50,7 +50,7 @@ function makeSlackHost(deps: { storage: DurableObjectStorage; screenshots: R2Buc
           mimeType: file.mimetype,
           data: Buffer.from(bytes).toString("base64"),
         })),
-                                                                                
+
         Effect.orElseSucceed(() => null),
       ),
     ).pipe(

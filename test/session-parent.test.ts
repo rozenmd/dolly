@@ -159,12 +159,7 @@ function registryOf(name: string) {
   });
 }
 
-                                                                                        function reportFrom(
-  name: string,
-  parentPublicId: string,
-  message: string,
-  deliveryId: string,
-) {
+function reportFrom(name: string, parentPublicId: string, message: string, deliveryId: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const adopted = agent["adopted"];
 
@@ -188,7 +183,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -526,7 +521,6 @@ it("redacts a report and a failed run where the parent writes them, with owner's
     .toBe(1);
 
   for (const worker of [reports, failures]) {
-
     const stored = await runInDurableObject(home(worker.publicId), (_, state) =>
       [...state.storage.sql.exec("SELECT record FROM entries WHERE record LIKE '%Worker report%'")]
         .map((row) => String(row.record))
@@ -938,7 +932,6 @@ it("keeps spawning from a session object that is already in one once the setting
 }, 60_000);
 
 it("adds no storage operation to a spawn from a session owner hosts", async () => {
-
   mockFetch(() => new Promise<Response>(() => {}));
 
   const parent = await createSession();
@@ -1139,7 +1132,6 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
     // SAFETY: a local child's id is its conversation id in this object, decimal-encoded.
     return Effect.runPromise(
       agent["coordination"].send(Number(child.id) as never, {
-                                                                                                  
         id: parent,
         message: "Local report",
         deliveryId: "report-local",

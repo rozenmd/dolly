@@ -82,14 +82,14 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
         if (block.type === "toolCall" && !UNINDEXED_TOOLS.has(block.name))
           add(
             { role: "assistant", kind: "toolCall", tool: block.name, at },
-                                                                                         
+
             `${block.name} ${redactedJson(block.arguments ?? {}, secrets)}`,
             TOOL_TEXT_CHARS,
           );
     } else if (message.role === "toolResult" && !UNINDEXED_TOOLS.has(message.toolName)) {
       add(
         { role: "toolResult", kind: "toolResult", tool: message.toolName, at },
-                                                                                         
+
         redactText(textOf(message.content), secrets),
         TOOL_TEXT_CHARS,
       );
@@ -102,12 +102,11 @@ export function entryParts(entry: EntryRecord, secrets: readonly string[]): Tran
 export interface TranscriptIndexDeps {
   harness: () => Harness;
   storage: DurableObjectStorage;
-                                                     
+
   secrets: () => Promise<readonly string[]>;
 }
 
 export class TranscriptIndex {
-                                                                              
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -206,7 +205,6 @@ export class TranscriptIndex {
       let latest: number | undefined;
 
       for (const entry of entries) {
-                                                                                       
         if (entry.conversationId !== conversationId) continue;
 
         for (const part of entryParts(entry, secrets)) {
@@ -239,7 +237,6 @@ export class TranscriptIndex {
       }
 
       if (latest !== undefined) {
-
         const through = this.indexedThrough();
 
         this.sql.exec(
@@ -304,7 +301,6 @@ export class TranscriptIndex {
 
   async backfill() {
     while (!(await this.backfillSlice())) {
-                                                          
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
   }
@@ -341,7 +337,7 @@ export type SearchRole = (typeof SEARCH_ROLES)[number];
 
 export type SearchFilter = {
   query: string;
-                                                     
+
   conversations?: readonly number[];
   since?: number;
   until?: number;
@@ -357,7 +353,7 @@ export type IndexHit = {
   tool?: string;
   at?: number;
   snippet: string;
-                                                                                                  
+
   text: string;
 };
 
@@ -394,7 +390,7 @@ type HitRow = {
 export function searchIndex(sql: SqlStorage, filter: SearchFilter) {
   const where = ["app_transcript_fts MATCH ?"];
   const args: (string | number)[] = [filter.query];
-                                                                                                
+
   let usesText = false;
 
   if (filter.conversations) {

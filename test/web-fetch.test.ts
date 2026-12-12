@@ -197,7 +197,7 @@ it("lets a session fetch a page as bounded text and search the rest by handle", 
   expect(fetched).toContain("redirected to: https://blog.example.com/ai-code-review/");
   expect(fetched).toContain("# How we review code with AI");
   expect(fetched).toContain("[the setup guide](https://blog.example.com/docs/setup)");
-                                                                                      
+
   expect(fetched).not.toContain("track()");
   expect(fetched).not.toContain("Copyright");
   expect(fetched).not.toContain("Home");
@@ -296,7 +296,7 @@ it("keeps pages per conversation for an hour and reads them by offset", async ()
       text: "TAIL",
       truncated: false,
     });
-                                                        
+
     expect(() => pages.read("c2", page.handle, {})).toThrow("No fetched page");
     expect((await pages.fetch("c1", "https://example.com/notes.txt", {}, [])).cached).toBe(true);
 

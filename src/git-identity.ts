@@ -1,4 +1,3 @@
-
 export type GitIdentity = { readonly name: string; readonly email: string };
 
 export const COAUTHOR_RETRY_MS = 120_000;

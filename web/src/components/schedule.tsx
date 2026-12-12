@@ -23,14 +23,14 @@ export function ScheduleButton({
   onScheduled,
 }: {
   session: string;
-                                                     
+
   draft: string;
   disabled?: boolean;
-                                                                                         
+
   activity: number;
-                                                                                     
+
   unavailable?: string;
-                                                                          
+
   onScheduled: () => void;
 }) {
   const [open, setOpen] = useState(false);

@@ -53,7 +53,7 @@ test("maps approved GitHub users and new teammates to Slack member IDs", async (
   await page.goto("/settings/slack", { waitUntil: "networkidle" });
 
   const teammates = page.getByRole("region", { name: "Teammates" });
-                                                                                        
+
   await expect(teammates.getByRole("listitem")).toHaveCount(2);
   await expect(teammates.getByText("Slack U012ABCDEF")).toBeVisible();
   await expect(teammates.getByText("No Slack member ID")).toBeVisible();

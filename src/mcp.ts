@@ -1,4 +1,3 @@
-
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -42,21 +41,21 @@ export const MCP_TOOL_NAME = "mcp";
 
 export interface McpServerEntry {
   type: "http";
-                                                                                              
+
   id: string;
 
   epoch?: number;
   url: string;
-                                                                      
+
   headers?: Record<string, string>;
 }
 
 export interface McpConnection {
   name: string;
   transport: "http";
-                                                                               
+
   target: string;
-                                                     
+
   headerKeys: string[];
   status: "connected" | "needs-auth" | "unreachable";
   detail?: string;
@@ -64,7 +63,7 @@ export interface McpConnection {
 
 export interface McpOauthStatus {
   shared?: { connectedBy?: string; updatedAt: string };
-                                                                           
+
   users: string[];
   manualToken: boolean;
 }
@@ -78,9 +77,8 @@ export interface McpGrant {
 }
 
 export interface McpServerAuth {
-                                                                     
   serverId: string;
-                                                                                          
+
   epoch: number;
   serverUrl: string;
   shared?: McpGrant;
@@ -99,7 +97,7 @@ export interface ToolList {
   url: string;
   epoch: number;
   fetchedAt: number;
-                                                                                             
+
   complete: boolean;
   tools: CatalogTool[];
 }
@@ -399,13 +397,12 @@ export class McpConnections {
   private statusCache: { data: McpConnection[]; ts: number } | null = null;
   private readonly capable = new Map<string, { capable: boolean; ts: number; soft: boolean }>();
   private readonly refreshing = new Map<string, Promise<void>>();
-                                                                                     
+
   private readonly listing = new Map<string, Promise<ToolList>>();
 
   private readonly eras = new Map<string, PriorDiscovery>();
 
   constructor(
-
     private readonly store: McpStore,
     private readonly discoveryTimeoutMs = DISCOVERY_TIMEOUT_MS,
     private readonly programTimeoutMs = CODE_LIMITS.timeoutMs,
@@ -494,7 +491,7 @@ export class McpConnections {
 
     if (headers.size) entry.headers = Object.fromEntries(headers);
     servers[name] = entry;
-                                                                                           
+
     await this.removeAuth(name);
     await this.writeServers(servers);
 
@@ -536,7 +533,6 @@ export class McpConnections {
     };
 
     try {
-
       const secure = new URL(entry.url).protocol === "https:";
       const statics = secure ? (entry.headers ?? {}) : {};
 
@@ -809,7 +805,7 @@ export class McpConnections {
     const checked = await provider.validate(token);
 
     if (!checked.ok) throw new Error(checked.error);
-                                                                                      
+
     const { entry: after, auth } = await this.current<ServerAuth>(name);
 
     if (!unchanged(entry, after))
@@ -937,7 +933,6 @@ export class McpConnections {
   }
 
   private async requestHeaders(name: string, entry: McpServerEntry) {
-                                                                                         
     if (new URL(entry.url).protocol !== "https:")
       throw new Error(`${name} uses plain HTTP. Remove it and add it again with an https:// URL.`);
     const headers = { ...entry.headers };
@@ -957,7 +952,6 @@ export class McpConnections {
   }
 
   async secrets(): Promise<string[]> {
-
     if (this.store.secrets !== undefined) return await this.store.secrets();
 
     const servers = await this.servers();
@@ -1045,9 +1039,7 @@ export class McpConnections {
     let complete = false;
 
     try {
-                                                                                   
       for (let page = 0; page < MAX_TOOL_PAGES; page++) {
-                                                                                              
         if (page > 0 && !unchanged(entry, (await this.servers())[name]))
           throw new Error(`${name} was disconnected, removed or changed while listing its tools`);
 

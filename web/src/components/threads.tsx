@@ -18,7 +18,7 @@ export type ThreadSession = {
   updatedAt: number;
   running: boolean;
   pullRequest?: SavedSession["pullRequest"];
-                                                                                            
+
   activity?: string | undefined;
 };
 
@@ -48,7 +48,6 @@ export function usePhone() {
 const gists = new Map<string, Promise<string | null>>();
 
 export function useThreadGist(thread: ThreadSession, state: ThreadState): string | null {
-
   const key = state === "working" || thread.running ? null : `${thread.id}:${thread.updatedAt}`;
   const [gist, setGist] = useState<{ key: string; text: string | null }>();
 

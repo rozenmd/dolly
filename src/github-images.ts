@@ -30,23 +30,22 @@ export const ImageMimeType = Schema.Literals([
 ]);
 
 export const PullImageEntry = Schema.Struct({
-                                                                  
   index: Schema.Number,
-                                                                                             
+
   where: Schema.String,
-                                                                                     
+
   url: Schema.String,
-                                                               
+
   alt: Schema.optional(Schema.String),
-                                                    
+
   caption: Schema.optional(Schema.String),
   author: Schema.NullOr(Schema.String),
-                                                                                                 
+
   trusted: Schema.optional(Schema.Boolean),
   mime_type: Schema.optional(ImageMimeType),
-                                                                                               
+
   image: Schema.optional(ScreenshotReference),
-                                               
+
   skipped: Schema.optional(Schema.String),
 });
 
@@ -59,7 +58,6 @@ export type ImagePlacement =
   | { kind: "thread"; id: number; path: string; line: number | null };
 
 export type ImageSource = {
-                                                                                
   where: string;
   placement: ImagePlacement;
   author: string | null;
@@ -75,9 +73,9 @@ export type PullImage = {
   author: string | null;
   trusted?: boolean;
   placement: ImagePlacement;
-                                                                                               
+
   ordinal: number;
-                                                                                                  
+
   count: number;
 };
 
@@ -476,13 +474,9 @@ export function htmlImageSources(html: string): string[] {
 }
 
 export type ImageOrigin =
-                                                                                     
   | { kind: "dolly"; key: string }
-                                                                                          
   | { kind: "github" }
-                                                                       
   | { kind: "web" }
-                                                  
   | { kind: "refused"; reason: string };
 
 const DOLLY_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;

@@ -12,7 +12,7 @@ let full = process.env.GITHUB_EVENT_NAME !== "pull_request";
 if (!full) {
   try {
     mergeBase = git("merge-base", base, "HEAD").trim();
-                                                                                      
+
     changes = git("diff", "--name-only", "--no-renames", "-z", mergeBase, "HEAD")
       .split("\0")
       .filter(Boolean);

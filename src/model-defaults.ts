@@ -48,9 +48,9 @@ export type StoredDefaults = {
   thinkingLevel: typeof ThinkingLevel.Type | null;
   speed: Speed | null;
   autoFallback: boolean | null;
-                                                                                     
+
   fallbackModel: string | null;
-                                                                                                            
+
   fallbackThinkingLevel: typeof ThinkingLevel.Type | null;
   fallbackSpeed: Speed | null;
 };
@@ -226,9 +226,9 @@ export function defaultsView(
     autoFallback: stored.autoFallback ?? DEFAULT_AUTO_FALLBACK,
     fallback: {
       model: stored.fallbackModel,
-                                                                                         
+
       thinkingLevel: stored.fallbackThinkingLevel,
-                                      
+
       speed: stored.fallbackSpeed,
       usable:
         stored.fallbackModel === null || modelAvailable(stored.fallbackModel, connected, goModels),
@@ -237,45 +237,44 @@ export function defaultsView(
 }
 
 export type FallbackState = {
-                                                     
   from: string;
-                                 
+
   to: string;
-                                                                                                 
+
   reason: "usage" | "unavailable";
-                                              
+
   at: number;
-                                                                          
+
   returnAt: number;
-                                                                                   
+
   returnThinkingLevel: Effort;
-                                                                                             
+
   speed: Speed;
 };
 
 export type SessionMetadata = {
   createdAt?: number;
-                                                                                       
+
   workspaceId?: string;
   archived?: boolean;
   kept?: boolean;
-                                                                                                      
+
   pinnedAt?: number;
   speed?: Speed;
   autoFallback?: boolean;
-                                                                                                         
+
   fallback?: FallbackState;
-                                                                                           
+
   title?: string;
-                                                                                                 
+
   autoTitled?: boolean;
-                                                                                              
+
   orchestrator?: boolean;
 
   chief?: boolean;
 
   promptedAt?: number;
-                                                                                                   
+
   workerModel?: string;
 
   spawned?: boolean;
@@ -288,9 +287,9 @@ export type SessionMetadata = {
   attentionSeenAt?: number;
 
   workerThinkingLevel?: Effort;
-                                                                                               
+
   workerSpeed?: Speed;
-                                                                                                     
+
   workerAutoFallback?: boolean;
 };
 

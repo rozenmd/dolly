@@ -453,7 +453,6 @@ it("names the field a sign-in payload is missing, and no value with it", async (
 });
 
 describe("a sign-in across a deploy, while `owner` still runs the previous version", () => {
-
   const previousAnswer = (token: string) => {
     // SAFETY: the previous version's answer, deliberately missing the owner id this type declares.
     const answer = { state: "signed_in", login: "octocat", session: token } as PreviousPollAnswer;

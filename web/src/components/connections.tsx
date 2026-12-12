@@ -142,7 +142,6 @@ export function ConnectionsSettings() {
 
       setData(next.mcpServers);
     } catch (cause) {
-                                                                      
       setError(message(cause, "Could not load connections."));
     }
 
@@ -181,7 +180,7 @@ export function ConnectionsSettings() {
 
   async function oauthConnect(server: McpConnection) {
     setError("");
-                                                                           
+
     const tab = window.open("about:blank", "_blank");
 
     try {

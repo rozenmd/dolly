@@ -115,7 +115,7 @@ type ClaimRecord = {
   parentPublicId: string;
   model: string;
   createdAt: number;
-                                                                                                         
+
   searchShard?: string;
 };
 
@@ -133,13 +133,12 @@ function spyOnOwnerPuts() {
 }
 
 beforeEach(async () => {
-
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -162,7 +161,6 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
   const published = vi.spyOn(Agent.prototype, "published");
 
   const sequence = () => {
-                                                                                   
     const written: unknown[][] = puts.mock.calls;
 
     return [
@@ -195,7 +193,6 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
   };
 
   const sequenceOf = (parent: number, requestId: string, publicId: string) => [
-                                                                                                
     `put ${[
       `spawn:${parent}:${requestId}`,
       homeKey(publicId),

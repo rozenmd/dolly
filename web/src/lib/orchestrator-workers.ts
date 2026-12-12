@@ -1,4 +1,3 @@
-
 import * as Schema from "effect/Schema";
 
 export const orchestratorWorkersKey = "dolly.orchestrators.expanded.v1";
@@ -13,7 +12,6 @@ function browserStorage(): StorageLike | undefined {
   try {
     return globalThis.localStorage;
   } catch {
-                                                                                       
     return undefined;
   }
 }
@@ -52,9 +50,7 @@ export function writeExpandedOrchestrators(
       orchestratorWorkersKey,
       JSON.stringify(pruneExpandedOrchestrators(expanded, live)),
     );
-  } catch {
-                                                                                  
-  }
+  } catch {}
 }
 
 function savedChoices(storage: StorageLike | undefined): string | null {

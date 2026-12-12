@@ -6,14 +6,13 @@ export const READ_BYTES = 50 * 1024;
 export type FileRange = { readonly offset?: number; readonly limit?: number };
 
 export type FileWindow = {
-                                                                
   readonly text: string;
   readonly startLine: number;
-                                                                        
+
   readonly endLine: number;
-                                                                      
+
   readonly nextOffset: number | undefined;
-                                                                                   
+
   readonly lineCut: boolean;
 };
 
@@ -22,7 +21,7 @@ export class LineWindow {
   private bytes = 0;
   private readonly lines: string[] = [];
   private partial = "";
-                                                                         
+
   private skipping = false;
   private lineCut = false;
   private nextOffset: number | undefined;
@@ -54,7 +53,6 @@ export class LineWindow {
     this.partial = this.done ? "" : text.slice(start);
 
     if (!this.done) {
-                                                                                     
       if (this.line < this.offset) {
         this.skipping = this.skipping || this.partial !== "";
         this.partial = "";
@@ -95,7 +93,6 @@ export class LineWindow {
 
     if (this.lines.length >= this.limit || this.bytes + size > this.maxBytes) {
       if (this.lines.length === 0) {
-                                                                                      
         this.lines.push(Buffer.from(line).subarray(0, this.maxBytes).toString());
         this.lineCut = true;
         this.nextOffset = this.line + 1;

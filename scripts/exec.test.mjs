@@ -19,7 +19,7 @@ const run = (command, options = {}) =>
     encoding: "utf8",
     timeout: 15000,
     ...options,
-                                                                                           
+
     env: { ...process.env, HOME: home, DOLLY_COMMAND: command },
   });
 
@@ -49,7 +49,6 @@ test("command supervisor runs commands with bash", linux, () => {
 });
 
 test("older sh supervisors still run commands with bash", linux, () => {
-                                                                                     
   const marker = `dolly-marker-${randomUUID()}`;
 
   const result = spawnSync("sh", ["-lc", evalScript], {
@@ -71,7 +70,6 @@ exit 4`,
 });
 
 test("command text stays out of every process's argv", linux, () => {
-                                                                             
   const marker = `dolly-marker-${randomUUID()}`;
 
   const result = run(
@@ -92,7 +90,6 @@ for (const signum of [2, 15])
     `command supervisor cancels and escalates the entire group on signal ${signum}`,
     linux,
     () => {
-                                                                                       
       const result = spawnSync(
         "python3",
         [

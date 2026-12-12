@@ -14,9 +14,7 @@ export function toolInputSchema(schema: Tool["input_schema"]): ToolFields {
 
       return imported.shape;
     }
-  } catch {
-                                                    
-  }
+  } catch {}
 
   const parsed = JsonSchema.safeParse(schema);
 
@@ -44,7 +42,6 @@ function unicodePatterns(root: z.ZodType) {
     } else if (Array.isArray(value)) {
       pending.push(...value);
     } else if (value instanceof Object && !(value instanceof Function)) {
-                                                            
       pending.push(...Object.values(value));
     }
   }
@@ -57,9 +54,7 @@ function unicodeCheck(def: z.core.$ZodCheckRegexDef) {
 
   try {
     def.pattern = new RegExp(pattern.source, `${pattern.flags}u`);
-  } catch {
-                                                             
-  }
+  } catch {}
 }
 
 function minimalFields(schema: JsonSchema) {

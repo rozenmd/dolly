@@ -87,9 +87,9 @@ const PromptMessage = Schema.Struct({
   content: Schema.Trim.check(Schema.isMaxLength(32_768)),
   requestId: Message.fields.requestId,
   images: Schema.optional(Schema.Array(PromptImage).check(Schema.isMaxLength(MAX_IMAGES))),
-                                                         
+
   documents: Schema.optional(Schema.Array(PromptDocument).check(Schema.isMaxLength(MAX_DOCUMENTS))),
-                                                                                      
+
   files: Schema.optional(Schema.Array(PromptFile).check(Schema.isMaxLength(MAX_FILES))),
 
   steer: Schema.optional(Schema.Boolean),
@@ -218,7 +218,6 @@ app.use("/api/*", async (c, next) => {
 });
 
 app.use("/api/*", (c, next) => {
-                                                                                            
   if (c.req.path === "/api/integrations/github/execute") return next();
 
   const prompt = c.req.method === "POST" && /^\/api\/sessions\/[^/]+\/messages$/.test(c.req.path);
@@ -306,7 +305,6 @@ app.get("/api/auth/github", async (c) => {
   if (result.state === "expired") return c.json(result);
 
   if (!Number.isSafeInteger(result.ownerId) || result.ownerId <= 0) {
-                                                                                        
     console.error(
       JSON.stringify({ event: "auth_sign_in_previous_version", operation: "auth.register" }),
     );
@@ -324,7 +322,6 @@ app.get("/api/auth/github", async (c) => {
       login: result.login,
     });
   } catch (cause) {
-                                                                              
     console.error(
       JSON.stringify({
         event: "auth_register_failed",
@@ -351,10 +348,8 @@ app.delete("/api/auth/session", async (c) => {
   const token = cookieValue(c.req.raw, RENEWAL_COOKIE) ?? "";
 
   try {
-                                                                                              
     await c.env.AUTH.getByName("auth").signOut(Date.now(), token);
   } catch (cause) {
-
     console.error(
       JSON.stringify({
         event: "auth_signout_failed",
@@ -664,7 +659,6 @@ app.put("/api/settings/session-objects", (c) =>
     c,
     Effect.gen(function* () {
       const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
-
         Effect.flatMap(
           Schema.decodeUnknownEffect(SessionObjectsSettingBody, { onExcessProperty: "error" }),
         ),

@@ -84,7 +84,7 @@ mkdir -p remotes/another-owner
     { name: "workspace", input: { action: "status" } },
     { name: "workspace", input: { action: "diff" } },
     { name: "workspace", input: { action: "commit", message: "Fix answer" } },
-                                                                               
+
     {
       name: "workspace",
       input: { action: "open_pull_request", title: "Fix answer", body: "Tests passed" },
@@ -141,7 +141,7 @@ mkdir -p remotes/another-owner
         expect(instructions).toContain("Fixture repository verification");
         expect(instructions).toContain(".agents/skills/verify/SKILL.md");
         expect(instructions).not.toContain("Fixture full skill instructions");
-                                                                                 
+
         expect(instructions).toContain(
           "Commit trailers: Co-authored-by: octocat <1+octocat@users.noreply.github.com>",
         );
@@ -233,13 +233,12 @@ mkdir -p remotes/another-owner
 
         expect(pull.base).toBe("main");
         expect(
-                                                                                     
           await env.SANDBOX.getByName(remoteName).run(
             `git --git-dir=remotes/another-owner/project.git log -1 --format='%s|%an|%ae|%cn|%ce' refs/heads/${pull.head}`,
           ),
         ).toMatchObject({
           exitCode: 0,
-                                                                                            
+
           stdout:
             "Fix answer|fixture[bot]|9001+fixture[bot]@users.noreply.github.com|fixture[bot]|9001+fixture[bot]@users.noreply.github.com\n",
         });
@@ -459,17 +458,17 @@ ln -s dirty.txt dirty-link`);
     expect(live.stdout).toContain("AM staged.txt");
     expect(await snapshotPointer()).toEqual(answeredTurn);
     expect(await sandbox.run("exit 7")).toMatchObject({ exitCode: 7 });
-                                                                                 
+
     expect(await sandbox.run("rg --version")).toMatchObject({
       exitCode: 0,
       stdout: expect.stringContaining("ripgrep"),
     });
-                                                                                           
+
     expect(await sandbox.run("jq --version && file --version")).toMatchObject({
       exitCode: 0,
       stdout: expect.stringMatching(/^jq-1\.[\s\S]*file-5\./),
     });
-                                                                              
+
     expect(await sandbox.run("python --version && ss -V")).toMatchObject({
       exitCode: 0,
       stdout: expect.stringMatching(/^Python 3\.[\s\S]*iproute2/),

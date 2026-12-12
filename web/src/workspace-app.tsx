@@ -117,11 +117,11 @@ export function WorkspaceApp() {
   const [setupError, setSetupError] = useState("");
   const [sessions, setSessions] = useState<readonly SavedSession[]>([]);
   const sessionListRef = useRef(sessions);
-                                                                                                   
+
   const sessionVersionRef = useRef<number | undefined>(undefined);
-                                                                                            
+
   const activeProof = useRef<ActiveProof | undefined>(undefined);
-                                                                                                 
+
   const listReady = useRef(false);
 
   const scopeVersions = useRef(new Map<ListScope, number | undefined>());
@@ -145,20 +145,20 @@ export function WorkspaceApp() {
   const [sessionsReady, setSessionsReady] = useState(false);
   const [listFailure, setListFailure] = useState<ListFailure>();
   const listWatcher = useRef<ReturnType<typeof watchSessionList>>(undefined);
-                                                                             
+
   const [remembered, setRemembered] = useState("");
   const startupPrompted = useRef(false);
-                                                                                                      
+
   const params = useParams({ strict: false });
 
   const routed = canonicalSessionId(params.sessionId ?? "");
-                                                                                                 
+
   const [chosen, setChosen] = useState<string | undefined>(routed || undefined);
   const [snapshot, setSnapshot] = useState<typeof Snapshot.Type | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const feed = Boolean(useMatch({ from: "/_app/feed", shouldThrow: false }));
-                                                                                                  
+
   const issuesOpen = Boolean(useMatch({ from: "/_app/issues/", shouldThrow: false }));
   const issueMatch = useMatch({ from: "/_app/issues/$key", shouldThrow: false });
   const issueOpen = Boolean(issueMatch);
@@ -178,14 +178,14 @@ export function WorkspaceApp() {
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
-                                                                         
+
   const [joining, setJoining] = useState<string>();
-                                                                                                 
+
   const [newOrchestrator, setNewOrchestrator] = useState(false);
   const navigate = useNavigate();
   const [chatgpt, setChatGPT] = useState<boolean | null>(null);
   const [anthropic, setAnthropic] = useState(false);
-                                                                              
+
   const [opencodeGo, setOpenCodeGo] = useState(false);
   const otherModel = anthropic || opencodeGo;
   const [defaults, setDefaults] = useState<DefaultModel | null>(null);
@@ -196,10 +196,10 @@ export function WorkspaceApp() {
   const [pending, setPending] = useState(false);
 
   const [sendingPrompts, setSendingPrompts] = useState<readonly Sending[]>([]);
-                                                                                           
+
   const sendOrder = useRef<Promise<unknown>>(Promise.resolve());
   const [loading, setLoading] = useState(false);
-                                                                                     
+
   const [olderThrough, setOlderThrough] = useState<number>();
   const [olderError, setOlderError] = useState("");
 
@@ -212,9 +212,9 @@ export function WorkspaceApp() {
   const indexing = useRef<string>(undefined);
   const before = snapshot?.before;
   const connected = Boolean(auth?.user);
-                                                                                                
+
   const phone = usePhone();
-                                                                                                
+
   const tracker = useIssueTracker(connected, !phone || mobileOpen);
   const [issuesRefresh, setIssuesRefresh] = useState(0);
   const issuesSearchProject = issuesSearch?.project ?? issueSearch?.project;
@@ -238,18 +238,18 @@ export function WorkspaceApp() {
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
   const summaryShown = Boolean(session && !feed && !issuesArea && summary.open);
-                                                                                                  
+
   const [peek, setPeek] = useState<{ in: string; id: string }>();
   const peeking = summaryShown && !phone && peek?.in === selected ? peek.id : undefined;
   const running = Boolean(snapshot && liveFromSnapshot(snapshot)?.run);
   const turns = snapshot ? turnsFromSnapshot(snapshot) : [];
   const queue = snapshot ? queueFromSnapshot(snapshot) : [];
-                                                                                                       
+
   const steering = queue.filter((item) => item.steering);
   const queued = queue.filter((item) => !item.steering);
 
   const sending = pendingSends(sendingPrompts, selected, turns, queue);
-                                                                                            
+
   const latestTranscript = useRef({ turns, queue });
   latestTranscript.current = { turns, queue };
 
@@ -269,7 +269,7 @@ export function WorkspaceApp() {
             promptedAt: item.promptedAt,
             archived: item.archived,
             pinnedAt: item.pinnedAt,
-                                                                                   
+
             running: item.id === selected ? selectedRunning : Boolean(item.running),
             pullRequest: item.pullRequest,
             attention: item.attention,
@@ -326,7 +326,6 @@ export function WorkspaceApp() {
   }
 
   useEffect(() => {
-                                                                                
     const url = new URL(window.location.href);
     const failed = url.searchParams.get("github");
 
@@ -339,7 +338,7 @@ export function WorkspaceApp() {
     try {
       const serialized = localStorage.getItem(cacheStorageKey);
       const entry = serialized === null ? undefined : readSessionCache(serialized);
-                                                                                                  
+
       const cached = entry?.rows ?? readSessions(localStorage.getItem(legacyRowsKey) ?? "[]");
       activeProof.current = entry?.proof;
       sessionVersionRef.current = entry?.proof?.version;
@@ -436,13 +435,13 @@ export function WorkspaceApp() {
         if (signal.aborted || listWatcher.current?.isRefused()) return;
 
         if (page.notModified && !activeProof.current) {
-          listWatcher.current?.changed();                                                  
+          listWatcher.current?.changed();
 
           return;
         }
 
         const held = sessionVersionRef.current;
-                                                                                        
+
         const latest = latestListVersion();
 
         if (
@@ -526,7 +525,6 @@ export function WorkspaceApp() {
           setSessionsReady(true);
 
           if (wanted && !sessionListRef.current.some((row) => row.id === wanted)) {
-
             void loadRow(wanted);
             void loadScope("archived");
             void loadScope("reviews");
@@ -535,7 +533,6 @@ export function WorkspaceApp() {
       },
       setListFailure,
       (message?: SessionsMessage) => {
-                                                                                    
         const action = sessionsAction(
           listReady.current ? sessionVersionRef.current : undefined,
           message,
@@ -575,7 +572,6 @@ export function WorkspaceApp() {
             });
 
             if (reorder) {
-                                                                                                
               const count = activeProof.current?.activeCount ?? next.length;
 
               const active = next
@@ -670,7 +666,7 @@ export function WorkspaceApp() {
         return rest;
       }),
     );
-                                                                                               
+
     request(
       `/sessions/${encodeURIComponent(selected)}`,
       { seen: attentionAt },
@@ -746,7 +742,6 @@ export function WorkspaceApp() {
         if (scopeRequests.current.has("reviews")) {
           staleScopes.current.add("reviews");
         } else if (scopeVersions.current.has("reviews")) void loadScope("reviews", true);
-                                                                                            
       }
     }
   }
@@ -756,7 +751,6 @@ export function WorkspaceApp() {
   }
 
   function latestListVersion() {
-
     return Math.max(
       listReady.current ? (sessionVersionRef.current ?? -1) : -1,
       ...Array.from(scopeVersions.current.values(), (v) => v ?? -1),
@@ -771,7 +765,7 @@ export function WorkspaceApp() {
           scopeVersions.current.get(scope) === sessionVersionRef.current)
       )
         continue;
-                                                                                       
+
       staleScopes.current.add(scope);
     }
   }
@@ -790,7 +784,6 @@ export function WorkspaceApp() {
       const page = await sessionsPage(scope, scopeVersions.current.get(scope));
 
       if (listWatcher.current?.isRefused()) {
-
         staleScopes.current.add(scope);
 
         return;
@@ -803,7 +796,6 @@ export function WorkspaceApp() {
         (page.version === undefined &&
           (sessionVersionRef.current !== activeVersion || staleScopes.current.has(scope)))
       ) {
-
         retry =
           !scopeVersions.current.has(scope) ||
           scopeVersions.current.get(scope) !== latest ||
@@ -846,9 +838,7 @@ export function WorkspaceApp() {
         updateSessions((current) =>
           current.some((item) => item.id === row.id) ? current : [...current, row],
         );
-    } catch {
-                                                                                                
-    }
+    } catch {}
   }
 
   function onScope(scope: "active" | "archived" | "search") {
@@ -889,7 +879,6 @@ export function WorkspaceApp() {
     setSessions(next);
 
     try {
-                                                                                                 
       localStorage.setItem(cacheStorageKey, JSON.stringify({ rows: next, ...activeProof.current }));
       localStorage.removeItem(legacyRowsKey);
     } catch {
@@ -897,9 +886,7 @@ export function WorkspaceApp() {
 
       try {
         localStorage.removeItem(cacheStorageKey);
-      } catch {
-                                                                                               
-      }
+      } catch {}
 
       setNotice(
         "Could not cache the session list in this browser. Your sessions are still on the server.",
@@ -920,7 +907,7 @@ export function WorkspaceApp() {
 
     promptIndex(id, through)
       .then((prompts) => setRailIndex({ session: id, through, marks: indexedMarks(prompts) }))
-                                                                                   
+
       .catch(() => undefined)
       .finally(() => {
         if (indexing.current === id) indexing.current = undefined;
@@ -997,7 +984,6 @@ export function WorkspaceApp() {
   }, [sendingPrompts, sending, selected]);
 
   useEffect(() => {
-                                                                                               
     if (chosen === undefined && !sessionsReady) return;
 
     if (routed && routed !== selected) return;
@@ -1044,7 +1030,6 @@ export function WorkspaceApp() {
     const main = workspaceMain(sessions, id);
 
     if (main) {
-
       void loadRow(id);
       select(main.id);
 
@@ -1235,7 +1220,6 @@ export function WorkspaceApp() {
 
       return undefined;
     } catch (cause) {
-                                                                                    
       settle();
 
       return cause instanceof Error ? cause.message : "Could not rename the session.";
@@ -1337,7 +1321,6 @@ export function WorkspaceApp() {
 
     return (
       <ModelControl
-                                                                                                     
         key={current.id}
         id="session-model"
         model={settings.model}
@@ -1348,7 +1331,6 @@ export function WorkspaceApp() {
         isDefault={atDefault}
         atDefault={atDefault}
         onModel={(model) => {
-                                                                                
           const level = normalizeEffort(model, settings.thinkingLevel);
 
           void configure(
@@ -1402,7 +1384,7 @@ export function WorkspaceApp() {
       session: target,
       content,
       attachments,
-                                                                                          
+
       after: snapshot?.entries.at(-1)?.id ?? 0,
     };
 
@@ -1470,7 +1452,6 @@ export function WorkspaceApp() {
 
       return true;
     } catch (cause) {
-                                                                                                
       if (!stillSending(message)) {
         setSendingPrompts((current) => current.filter((item) => item.requestId !== requestId));
 
@@ -1753,7 +1734,7 @@ export function WorkspaceApp() {
                 )
               ) : (
                 <>
-                  {                                                                             }
+                  {}
                   {session && !feed && !session.chief && !headerEditing && (
                     <IconButton
                       ref={headerRenameButton}
@@ -1812,7 +1793,6 @@ export function WorkspaceApp() {
               {session && !feed && !issuesArea && workspace && (
                 <nav className="workspace-tabs" aria-label="Workspace sessions">
                   {tabs.map((tab) => {
-                                                                                                  
                     const active =
                       tab.id === session.id ||
                       (!tabs.some((item) => item.id === session.id) &&
@@ -1952,7 +1932,6 @@ export function WorkspaceApp() {
                 ) : null
               ) : (
                 <GetStarted
-                                                                                        
                   modelConnected={chatgpt !== false || otherModel}
                   installUrl={auth.github.connected ? auth.github.installUrl : ""}
                   settingsUrl={auth.github.connected ? auth.github.settingsUrl : ""}

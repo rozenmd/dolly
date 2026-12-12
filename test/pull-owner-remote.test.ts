@@ -439,7 +439,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
     await state.storage.put("github:connected", { app, repositories: [repository] });
@@ -854,7 +854,6 @@ it("accepts the branch a spawn named, and refuses one it did not hand out", asyn
 }, 60_000);
 
 it("leaves a read-only worker's messages from its parent alone, and refuses automation", async () => {
-                                                                                            
   const { publicId } = await remoteChild("Investigate", { mode: "ask" });
   const child = env.AGENT.getByName(sessionObjectNameOf(publicId));
 
@@ -1286,7 +1285,6 @@ it("skips the parent rung when owner's records name no reachable parent", async 
 }, 90_000);
 
 it("moves the parent rung to the owner when the parent refuses automation", async () => {
-
   const archived = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(archived.publicId);
@@ -1406,7 +1404,6 @@ it("moves the parent rung to the owner when the parent refuses automation", asyn
 }, 120_000);
 
 it("grants draft authority to an opener and its one-hop parent, and to nobody else", async () => {
-
   const worker = await remoteChild();
 
   await expect.poll(() => ownerStored(prOwnerKey()), { timeout: 20_000 }).toBe(worker.publicId);

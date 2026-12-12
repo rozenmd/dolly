@@ -9,7 +9,7 @@ test.beforeEach(async ({ page }) => {
     { id: "review-1", title: "Review example/project#8", updatedAt: now, automation: "review" },
     { id: "task-1", title: "Ship the feature", updatedAt: now - 60_000 },
     { id: "task-2", title: "Fix the flaky test", updatedAt: now - 120_000 },
-                                                                              
+
     {
       id: "review-2",
       title: "Review example/project#9",
@@ -133,16 +133,16 @@ test("leaves automatic reviews out of the sidebar and never opens on one", async
   const workspaces = page.getByRole("navigation", { name: "Workspaces", exact: true });
 
   await expect(page.getByRole("heading", { name: "Ship the feature", exact: true })).toBeVisible();
-                                                                            
+
   await expect(workspaces.locator(".workspace-row")).toHaveCount(3);
   await expect(workspaces).not.toContainText("Review example/project#8");
-                                                                    
+
   await expect(workspaces).not.toContainText("Review example/project#9");
   await workspaces.locator(".workspace-row").filter({ hasText: "Fix review feedback" }).click();
   await expect(
     page.getByRole("heading", { name: "Fix review feedback", exact: true }),
   ).toBeVisible();
-                                                                                           
+
   await expect(
     page.getByRole("button", { name: "Review example/project#9", exact: true }),
   ).toBeVisible();

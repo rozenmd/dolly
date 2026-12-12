@@ -3,22 +3,21 @@ import { REVIEW_INSTRUCTIONS } from "../../../src/review-instructions";
 export type AutomationRecipe = {
   id: string;
   name: string;
-                                 
+
   description: string;
-                                                        
+
   schedule?: string;
-                                                                                  
+
   event?: "pull_request";
-                                                                                           
+
   readOnly: boolean;
-                                                                 
+
   mcpServers: readonly string[];
   prompt: string;
 };
 
 export const AUTOMATION_RECIPES: readonly AutomationRecipe[] = [
   {
-                                                                                      
     id: "pull-request-review",
     name: "Review pull requests",
     description: "Reviews each pull request when it opens and on every push, with inline comments.",

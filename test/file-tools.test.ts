@@ -176,7 +176,7 @@ it("writes and edits sandbox files through Pi tools, reporting line diff stats a
       })
     ).status,
   ).toBe(202);
-                                                                                               
+
   await expect
     .poll(
       async () =>

@@ -211,7 +211,7 @@ beforeEach(async () => {
       type: "oauth",
       access: ACCESS,
       refresh: REFRESH,
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -411,7 +411,6 @@ it("lets a web-rooted worker under an automation run reach a session, as here", 
 }, 60_000);
 
 it("refuses a read-only sender outside its own family, before it asks owner", async () => {
-                                                                                         
   const parent = await webSessionInOwner({ repository: "octo/app" });
   const worker = await workerInObject(parent.publicId, "ask");
   const target = await webSessionInObject();
@@ -565,7 +564,6 @@ it("keeps two senders' identical delivery ids apart, so neither message is dropp
 }, 60_000);
 
 it("adds no storage operation or RPC on owner's deployed send path", async () => {
-
   const sender = await webSessionInOwner();
   const target = mintObjectSessionId();
 

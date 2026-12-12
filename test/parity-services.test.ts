@@ -90,7 +90,6 @@ async function github(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     });
 
   if (method === "POST" && path === `/repos/${repository}/pulls`) {
-
     openedPull = { number: 8, branch: pullHead(init) };
 
     return Response.json({
@@ -268,7 +267,6 @@ forEachHome(
     return { results: await home.toolResults() };
   },
   {
-                                                                                              
     baseline: (observation) =>
       expect(observation.results).toEqual([
         {
@@ -303,7 +301,6 @@ forEachHome(
     return { results: await home.toolResults() };
   },
   {
-
     baseline: (observation) =>
       expect(observation.results).toEqual([
         {
@@ -338,7 +335,6 @@ forEachHome(
     return { results: await home.toolResults() };
   },
   {
-
     baseline: (observation) =>
       expect(observation.results).toEqual([
         {
@@ -407,7 +403,7 @@ forEachHome(
 
     const observation = {
       results: await home.toolResults(),
-                                                                                              
+
       owners: Object.fromEntries(
         Object.entries(view.pullOwners).map(([key, value]) => [key, whoIs(home, value)]),
       ),
@@ -431,7 +427,6 @@ forEachHome(
     return observation;
   },
   {
-
     baseline: (observation) => {
       expect(observation.results).toEqual([
         {
@@ -460,7 +455,6 @@ const PARITY_MCP_SERVER = {
 };
 
 async function mcpParity(home: Home, start: () => Promise<void>): Promise<Observation> {
-
   const added = await home.route("POST", "/api/connections/mcp", PARITY_MCP_SERVER);
 
   if (added.status !== 200)
@@ -497,7 +491,6 @@ async function mcpParity(home: Home, start: () => Promise<void>): Promise<Observ
   const results = await home.toolResults();
 
   return {
-
     mcpOffered: !results.some((result) => result.text.includes("Tool mcp is not available")),
     results,
   };
@@ -528,7 +521,6 @@ forEachHome(
       await home.startWeb("Use the MCP server", { answer: "Used it" });
     }),
   {
-
     baseline: expectMcpParity,
   },
 );

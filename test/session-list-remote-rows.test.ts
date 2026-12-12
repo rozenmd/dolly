@@ -674,7 +674,6 @@ it("serves the stored list with remote rows exactly as a live build does", async
   const parent = await seedSession("Parent prompt", 10);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
-
     await state.storage.put({
       [remoteFactsKey("child")]: facts("child", 1, {
         updatedAt: 20,
@@ -939,7 +938,6 @@ it("reuses the scope lists a new session does not change", async () => {
 
 it("keeps a parentless remote ancestor as the workspace root it always was", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
-
     await state.storage.put({
       [remoteFactsKey("parent")]: facts("parent", 1, { updatedAt: 20 }),
       [remoteFactsKey("child")]: facts("child", 1, { updatedAt: 10 }),
@@ -962,7 +960,6 @@ it("keeps a parentless remote ancestor as the workspace root it always was", asy
 
 it("keeps the remote edge a stored row's out-of-scope parent needs", async () => {
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
-
     const globals = await agent["listGlobals"]();
 
     agent["sessionList"].adopt(globals.redaction);

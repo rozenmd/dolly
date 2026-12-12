@@ -17,7 +17,7 @@ export type ListFailure = { message: string; retrying: boolean };
 export function watchSessionList(
   load: (signal: AbortSignal) => Promise<void>,
   onFailure: (failure: ListFailure) => void,
-                                                         
+
   onMessage?: (message?: SessionsMessage) => SessionsAction,
   heldVersion?: () => number | undefined,
 ) {
@@ -72,7 +72,7 @@ export function watchSessionList(
       const retrying = !(cause instanceof RequestError && [401, 403].includes(cause.status));
       const detail = cause instanceof Error ? cause.message : "Server unavailable";
       onFailure({ message: `Could not sync sessions: ${detail}`, retrying });
-                                                                                               
+
       queued = undefined;
 
       if (!retrying) refuse();
@@ -157,7 +157,6 @@ export function mergeStartupList(
 
     if (!old) result.set(local.id, { ...fresh, ...local });
     else if (fresh) result.set(local.id, withEdits(fresh, old, local));
-                                                                                        
   }
 
   return [...result.values()];
@@ -169,7 +168,6 @@ export function nextSelection(
   remembered: string,
   atRoot: boolean,
 ) {
-                                                                                          
   const rememberedId = canonicalSessionId(remembered);
 
   if (chosen !== undefined) return canonicalSessionId(chosen);
@@ -204,7 +202,5 @@ export function readOpenSession() {
 export function rememberOpenSession(sessionId: string) {
   try {
     localStorage.setItem(openSessionKey, JSON.stringify({ sessionId }));
-  } catch {
-                                                                                 
-  }
+  } catch {}
 }

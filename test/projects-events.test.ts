@@ -229,7 +229,6 @@ it("names both codes of a rename, under the new one afterwards", async () => {
 });
 
 it("gives no socket and no event while the tracker is off, and closes a socket when it is turned off", async () => {
-                                                                                   
   const off = await request("GET", "/api/projects/events", undefined, { Upgrade: "websocket" });
 
   expect(off.status).toBe(404);
@@ -245,7 +244,6 @@ it("gives no socket and no event while the tracker is off, and closes a socket w
   const feed = await openFeed();
 
   try {
-
     expect((await call("GET", "/api/settings/projects")).status).toBe(200);
     await settle();
     expect(feed.events).toEqual([]);
@@ -275,7 +273,6 @@ it("announces nothing for a refused write or a failed request", async () => {
   const feed = await openFeed();
 
   try {
-                                                                                            
     expect((await call("POST", "/api/projects", { code: "ACME" })).status).toBe(400);
     expect(
       (await call("PATCH", "/api/projects/NOPE", { title: "x", requestId: uuid() })).status,
@@ -334,7 +331,6 @@ it("falls back to refetch-everything for a change no bounded code list can name"
   const feed = await openFeed();
 
   try {
-                                                                                                  
     await directory().announceProjects({
       codes: ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III"],
     });

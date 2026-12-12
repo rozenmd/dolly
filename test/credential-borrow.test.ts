@@ -100,7 +100,7 @@ function putCredential(access: string, expires = Date.now() + 30 * 86_400_000) {
       access,
       refresh: "test-refresh",
       expires,
-                                                                                  
+
       clientId: "app_dolly_registered",
       scopes: ["chatgpt.tokens.use.direct"],
     }),
@@ -171,7 +171,6 @@ function sqLiteText(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => {
     const tables = [
       ...state.storage.sql.exec<{ name: string }>(
-                                                                                            
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'",
       ),
     ];
@@ -239,7 +238,7 @@ it("borrows the owner's credential once for a turn of several model requests", a
 
   expect(model).toHaveBeenCalledTimes(3);
   expect(credential).toHaveBeenCalledTimes(1);
-                                                                                    
+
   expect(await ownerCalls("ownerServices.credential")).toBe(1);
 }, 30_000);
 
@@ -382,7 +381,7 @@ it("drops a credential the provider rejects, and the next request borrows the ne
 
   expect(retried?.authorization).toContain(second);
   expect(retried?.authorization).not.toContain(first);
-                                                                                                
+
   expect(credential.mock.calls.length).toBeGreaterThanOrEqual(2);
 }, 30_000);
 
@@ -629,7 +628,7 @@ it("borrows again after a borrow that failed", async () => {
   });
 
   expect(reads.failed).toBe("rejected");
-                                                                                                
+
   expect(reads.after).toBe(second);
   expect(reads.kept).toBe(1);
   expect(credential).toHaveBeenCalledTimes(2);

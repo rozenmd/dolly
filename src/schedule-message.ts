@@ -1,4 +1,3 @@
-
 const LABEL = /^\[Scheduled prompt ([^\s,\]]+), set at ([^\s\]]+) for ([^\s\]]+)\]\n\n/;
 
 export function scheduledMessage(

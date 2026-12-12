@@ -29,7 +29,6 @@ afterEach(async () => {
 });
 
 it("answers owner's own storage with its size and every table, owner-only", async () => {
-                                            
   expect((await SELF.fetch("https://worker/api/debug/storage")).status).toBe(401);
 
   await signIn();
@@ -67,7 +66,7 @@ it("answers owner's own storage with its size and every table, owner-only", asyn
     expect.arrayContaining(["app_transcript_text", "app_transcript_fts", "documents", "entries"]),
   );
   expect(names).toContain("app_transcript_fts_data");
-                                                                                              
+
   expect(names).not.toContain("_cf_KV");
   expect(names.some((name) => name.startsWith("sqlite_"))).toBe(false);
 });
@@ -91,7 +90,7 @@ it("measures one table per request, and its value bytes only when asked", async 
   expect(counted.table).toMatchObject({ name: "meter_measure", rows: 3, statements: 1 });
   expect(counted.table?.rowsRead).toBeGreaterThanOrEqual(3);
   expect(counted.table?.durationMs).toBeGreaterThanOrEqual(0);
-                                                                                     
+
   expect(counted.table?.bytes).toBeUndefined();
   expect(counted.table?.columns).toBeUndefined();
 
@@ -108,7 +107,7 @@ it("measures one table per request, and its value bytes only when asked", async 
   expect(measured.table).toMatchObject({ name: "meter_measure", rows: 3, bytes: oracle.bytes });
   expect(measured.table?.statements).toBe(2);
   expect(measured.table?.columns?.map((column) => column.column)).toEqual(["name", "body"]);
-                                                                                                  
+
   expect(measured.table?.bytes).toBeGreaterThan(3_000);
 });
 
@@ -182,7 +181,6 @@ it("runs only reads: no statement that writes, no key-value write, for any form 
 });
 
 it("does not flush the rows meter, even when its window is already due", async () => {
-
   await signIn();
 
   const held = await runInDurableObject(owner(), async (agent, state) => {

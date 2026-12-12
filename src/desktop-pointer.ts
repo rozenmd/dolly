@@ -1,4 +1,3 @@
-                                                                           
 export const DESKTOP_MIN_WIDTH = 761;
 
 export const DESKTOP_POINTER_SHIM = String.raw`(() => {

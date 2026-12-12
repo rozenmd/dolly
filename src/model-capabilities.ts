@@ -1,4 +1,3 @@
-
 export type Effort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 const OPENAI_EFFORTS: readonly Effort[] = ["off", "low", "medium", "high", "xhigh"];
@@ -11,11 +10,11 @@ export type GoModelInfo = {
   id: string;
   name: string;
   efforts: readonly Effort[];
-                                                                                                        
+
   tier: number;
-                                                                                                
+
   cost: { input: number; output: number };
-                                                                                                
+
   keepsFiles: boolean;
 };
 

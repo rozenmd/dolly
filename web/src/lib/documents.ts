@@ -7,7 +7,6 @@ export {
 } from "../../../src/document-block";
 
 export async function countPdfPages(file: Blob, name: string) {
-                                                                            
   if (import.meta.env.SSR) throw new Error("PDFs are read in the browser.");
 
   const [pdfjs, worker] = await Promise.all([

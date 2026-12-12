@@ -1,4 +1,3 @@
-
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -8,7 +7,7 @@ type Related = {
   sidebarParentId?: string;
   kept?: boolean;
   automation?: "review";
-                                                                                                    
+
   chief?: boolean;
 };
 

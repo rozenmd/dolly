@@ -613,14 +613,14 @@ it("carries a thread one silent run answered two of its messages, since it route
 
     return claude({ tool: "dolly", input: { action: "usage" } });
   });
-                                                                                  
+
   chief.push(tool("spawn_task", { prompt: "Look into the flaky test", mode: "scratch" }));
   chief.push(async () => {
     await cut.opened;
 
     return claude({ tool: "dolly", input: { action: "usage" } });
   });
-                                                                                              
+
   chief.push(text("A private answer"));
   chief.push(text("The worker found the cause."));
 

@@ -101,7 +101,7 @@ for (const width of [1280, 320]) {
       generation: { message: { role: "assistant", content: "All passed" } },
     });
     await expect(status).toContainText("Responding");
-                                                                                           
+
     await expect(page.getByText("All passed", { exact: true })).toHaveCount(0);
     push({}, true);
     await expect(status).toHaveCount(0);
@@ -148,7 +148,6 @@ test.beforeEach(async ({ page }) => {
 test("sends at once while running, even before preferences load, and promotes a queued message with Send now", async ({
   page,
 }) => {
-                                                                                                   
   const items: { id: number; mode: string; content: string }[] = [
     { id: 42, mode: "followUp", content: "Use pnpm instead" },
   ];
@@ -157,9 +156,9 @@ test("sends at once while running, even before preferences load, and promotes a 
   let submissions = 0;
   let promotions = 0;
   let interrupts = 0;
-                                                                                                   
+
   let delivered = false;
-                                                                                             
+
   let releasePreferences = () => {};
 
   const preferencesHeld = new Promise<void>((resolve) => {
@@ -253,14 +252,14 @@ test("sends at once while running, even before preferences load, and promotes a 
   await page.goto("/");
   const field = page.getByLabel("Message your agent");
   await field.fill("Also check the logs");
-                                                                                        
+
   await expect(
     page.getByRole("button", { name: "Steer into the running turn", exact: true }),
   ).not.toBeDisabled();
   await field.press("Enter");
   await expect.poll(() => submissions).toBe(1);
   await expect(field).toHaveValue("");
-                                              
+
   expect(sent).toEqual([["content", "requestId"]]);
   const queue = page.getByRole("region", { name: "Queued messages" });
   await expect(queue).not.toContainText("Also check the logs");
@@ -270,14 +269,14 @@ test("sends at once while running, even before preferences load, and promotes a 
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("Try again");
   await queue.getByRole("button", { name: "Send now", exact: true }).click();
-                                                                                     
+
   await expect(queue).toHaveCount(0);
   const steering = page.getByRole("article", { name: "steering message" });
   await expect(steering).toContainText("Use pnpm instead");
   await expect(steering).toContainText("Sending after the current step");
   expect(submissions).toBe(1);
   expect(promotions).toBe(2);
-                                                                                                
+
   await steering.getByRole("button", { name: "Interrupt and send now" }).click();
   await expect.poll(() => interrupts).toBe(1);
   await page.reload();
@@ -285,7 +284,7 @@ test("sends at once while running, even before preferences load, and promotes a 
   const prompts = page.getByRole("article", { name: "user message" });
   await expect(prompts.last()).toContainText("Use pnpm instead");
   await expect(prompts.last()).not.toContainText("Delivery note");
-                                                                  
+
   await expect(page.getByText("Interrupted to send your next message.")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
@@ -297,7 +296,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
 
   let items: Item[] = [
     { id: 41, mode: "followUp", content: "Run the tests" },
-                                                              
+
     { id: 42, mode: "followUp", content: "Update the README with Bearer [redacted]" },
     { id: 43, mode: "followUp", content: "Review feedback" },
     { id: 44, mode: "followUp", content: "Check CI" },
@@ -748,7 +747,7 @@ test("connects Claude without ChatGPT, explicitly tests Worker inference, and st
   await page.screenshot({ path: test.info().outputPath("claude-connection-mobile.png") });
   await connect.getByRole("button", { name: "Continue with Claude" }).click();
   const composer = page.getByRole("dialog", { name: "New session" });
-                                                                                                   
+
   const pill = composer.getByRole("button", { name: /^Model:/ });
   await expect(pill).toHaveAttribute("data-model", "");
   await expect(pill).toHaveText("Sonnet 5.5Medium");
@@ -972,7 +971,7 @@ for (const repository of ["octocat/project", ""]) {
       "data-value",
       repository,
     );
-                                                                            
+
     await expect(dialog.getByRole("button", { name: /^Model:/ })).toHaveAttribute("data-model", "");
     await expect(dialog.getByLabel("Workspace name")).toHaveCount(0);
     await expect(dialog.getByRole("button", { name: "Create", exact: true })).toBeDisabled();
@@ -1117,7 +1116,6 @@ test("first run creates the GitHub App from dolly with the ingress URL filled in
       setup = route.request().postDataJSON();
 
       return route.fulfill({
-                                                                         
         json: { connected: false, setupUrl: "/api/setup/github/test-state" },
       });
     }
@@ -1303,7 +1301,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await page.getByRole("dialog", { name: "New session" }).press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Settings" }).click();
-                                                          
+
   await expect(page).toHaveURL(/\/settings\/account$/);
   const nav = page.getByRole("navigation", { name: "Settings" });
   const main = page.locator("main");
@@ -1328,7 +1326,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await expect(main.getByText("Saved.", { exact: true })).toBeVisible();
   expect(accounts).toEqual({ accounts: ["octocat", "acme"] });
   expect(senders).toEqual({ senders: ["octocat", "hubot"] });
-                                                                                           
+
   await nav.getByRole("link", { name: "Account" }).click();
   await nav.getByRole("link", { name: "GitHub" }).click();
   await expect(main.getByLabel("Who can run /dolly commands")).toHaveValue("octocat, hubot");
@@ -1336,12 +1334,12 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
   await main.getByRole("button", { name: "Save", exact: true }).last().click();
   await expect(main.getByText("Saved.", { exact: true })).toBeVisible();
   expect(senders).toEqual({ senders: [] });
-                                                                              
+
   await expect(main.getByRole("link", { name: "Automations" })).toHaveAttribute(
     "href",
     "/settings/automations",
   );
-                                                        
+
   await page.goto("/settings", { waitUntil: "networkidle" });
   await expect(page).toHaveURL(/\/settings\/account$/);
   await main.getByRole("button", { name: "Sign out" }).click();
@@ -1557,7 +1555,7 @@ test("a new session dialog opened while sessions load stays open when they arriv
   const task = dialog.getByLabel("Task", { exact: true });
   await task.fill("Half-typed task");
   release();
-                                                                             
+
   await expect(page.locator(".workspace-header h1")).toHaveText("Background session");
   await expect(dialog).toBeVisible();
   await expect(task).toHaveValue("Half-typed task");
@@ -1581,7 +1579,7 @@ test("cancelling ChatGPT sign-in ignores a connection that was already in flight
 
     if (method === "DELETE") {
       deleted = true;
-                                                                                           
+
       await held;
       await new Promise((resolve) => setTimeout(resolve, 300));
 
@@ -1650,7 +1648,7 @@ test("starts steps collapsed and respects what the user opens or closes", async 
   await page.routeWebSocket("**/api/sessions/steps/events", (socket) => {
     push = (entries, live) =>
       socket.send(JSON.stringify({ entries: [prompt, ...entries], docs: { "pi.live": live } }));
-                                                                                     
+
     push([], {
       run: {},
       generation: { message: { role: "assistant", content: [call("call-1", "pnpm lint")] } },
@@ -1662,12 +1660,12 @@ test("starts steps collapsed and respects what the user opens or closes", async 
   const group = page.locator("details.step-group");
   const steps = page.locator("details.step");
   await expect(group.locator("> summary")).toContainText("1 step");
-                                                                         
+
   await expect(group).toHaveJSProperty("open", false);
   await group.locator("> summary").click();
   await expect(group).toHaveJSProperty("open", true);
   await expect(steps.first().locator("> summary")).toContainText("pnpm lint");
-                                                      
+
   await expect(steps.first()).toHaveJSProperty("open", false);
   await steps.first().locator("> summary").click();
   await expect(steps.first()).toHaveJSProperty("open", true);
@@ -1697,7 +1695,7 @@ test("starts steps collapsed and respects what the user opens or closes", async 
 
   push([first], { run: {}, generation: { message: { role: "assistant", content: [] } } });
   await expect(page.getByText("Lint clean")).toBeVisible();
-                                        
+
   push([first], {
     run: {},
     generation: { message: { role: "assistant", content: [call("call-2", "pnpm test")] } },
@@ -1707,7 +1705,7 @@ test("starts steps collapsed and respects what the user opens or closes", async 
   await expect(group).toHaveCount(1);
   await expect(group).toHaveJSProperty("open", true);
   await expect(steps).toHaveCount(2);
-                                                                       
+
   await expect(steps.nth(0)).toHaveJSProperty("open", true);
   await expect(steps.nth(1)).toHaveJSProperty("open", false);
 

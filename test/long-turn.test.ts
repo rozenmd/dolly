@@ -387,7 +387,6 @@ it("indexes every prompt before a window, with each turn's answer, for the rail"
 });
 
 it("keeps the live prompt after a turn outgrows the window", { timeout: 45_000 }, async () => {
-                                                                                       
   const rounds = 40;
   const model = longTurnModel(rounds);
   const id = await claudeSession();
@@ -430,7 +429,7 @@ it.each(["threshold", "overflow"])(
 
     const replies = [
       () => claude([{ type: "text", text: "First answer" }], "end_turn"),
-                                                                                    
+
       () =>
         claude(
           [{ type: "text", text: priorAnswer }],

@@ -63,7 +63,6 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
 });
 
 it("keeps a browser signed in that only holds the cookie a previous version gave it", async () => {
-
   const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")

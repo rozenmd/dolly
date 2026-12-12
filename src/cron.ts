@@ -1,11 +1,10 @@
-
 export type Cron = {
   minutes: ReadonlySet<number>;
   hours: ReadonlySet<number>;
   days: ReadonlySet<number>;
   months: ReadonlySet<number>;
   weekdays: ReadonlySet<number>;
-                                                                                                 
+
   daysRestricted: boolean;
   weekdaysRestricted: boolean;
 };
@@ -58,7 +57,7 @@ function parseField(text: string, field: Field): { values: Set<number> } | { err
 
       if (more !== undefined) return { error: `Invalid ${field.name} "${part}"` };
       from = value(start, field);
-                                                                                 
+
       to = end === undefined ? (stepText === undefined ? from : field.max) : value(end, field);
     }
 
@@ -104,7 +103,7 @@ export function parseCron(expression: string): Cron | { error: string } {
     days: days.values,
     months: months.values,
     weekdays: weekdays.values,
-                                                                                       
+
     daysRestricted: !dayText.startsWith("*"),
     weekdaysRestricted: !weekdayText.startsWith("*"),
   };
@@ -159,7 +158,6 @@ function wallAsUtc(instant: number, timeZone: string) {
 }
 
 function instantOf(local: number, timeZone: string) {
-                                                                                                    
   const first = local - (wallAsUtc(local, timeZone) - local);
   const instant = local - (wallAsUtc(first, timeZone) - first);
 

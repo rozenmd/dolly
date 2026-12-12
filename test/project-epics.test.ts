@@ -265,7 +265,7 @@ it("updates and comments on an epic, and replays an idempotent call", async () =
   const paged = await projectObject("ACME").getEpic({ number: epic.number, limit: 1 });
 
   expect(paged.comments.map((entry) => entry.body)).toEqual(["Renaming it"]);
-                                                                                  
+
   expect(paged.nextAfter).toBe(paged.comments[0]?.id);
 
   const rest = await projectObject("ACME").getEpic({
@@ -399,7 +399,6 @@ it("links owner/repo#number pull requests with a validated shape and a bound of 
 });
 
 it("answers the epic and pull routes, and announces each write on the tracker feed", async () => {
-                                                                                    
   expect((await request("GET", "/api/projects/ACME/epics")).status).toBe(404);
 
   await trackerOn();

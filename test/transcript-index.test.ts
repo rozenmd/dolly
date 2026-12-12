@@ -18,7 +18,7 @@ const leaks = {
   jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.c2lnbmF0dXJldGVzdHZhbHVl",
   pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKjtestpemblockbodyQQ\n-----END RSA PRIVATE KEY-----",
   assignment: "DB_PASSWORD=hunter2zebra",
-                                                                                      
+
   quoted: 'export DB_PASSWORD="dollar test password"',
 };
 

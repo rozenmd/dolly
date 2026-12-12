@@ -276,7 +276,7 @@ it("inherits Claude for child agents and redacts setup tokens from transcript an
   expect(await (await call(`/sessions/${parent.id}/children/${child.id}`)).text()).not.toContain(
     token,
   );
-                                                                                                
+
   expect(await (await call(`/sessions/${parent.id}`)).text()).not.toContain(token);
   expect(
     (
@@ -448,7 +448,7 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   expect(error).toContain("Connect your Claude subscription first");
 
   await call("/auth/anthropic", "PUT", { token });
-                                                  
+
   await abortAllDurableObjects();
   expect(await (await call("/settings/model")).json()).toEqual({
     model: "claude-opus-5-5",
@@ -458,7 +458,7 @@ it("saves the owner's default model in Durable Object storage and applies it to 
   expect(await (await call("/sessions", "POST", {})).json()).toMatchObject({
     model: "claude-opus-5-5",
   });
-                                                   
+
   expect(await (await call("/sessions", "POST", { model: "gpt-6-sol" })).json()).toMatchObject({
     model: "gpt-6-sol",
   });

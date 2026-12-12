@@ -175,7 +175,7 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
   });
 
   const csv = bytes("region,revenue\nemea,42\napac,17\n");
-                                                                                          
+
   const zip = Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x10, 0x80, 0x7f, 0x00]);
   const csvPath = `/workspace/attachments/${(await sha256(csv)).slice(0, 16)}/usage.csv`;
   const zipPath = `/workspace/attachments/${(await sha256(zip)).slice(0, 16)}/logs.zip`;
@@ -298,7 +298,7 @@ it("stages a CSV and a zip, writes them into the sandbox before the turn reads t
 
     filesystem.files.clear();
     await instance.restart();
-                                                                       
+
     Object.assign(instance, {
       files: () =>
         Effect.promise(async () => {
@@ -337,7 +337,7 @@ it("names files safely: traversal, hidden, option-like and control-character nam
     "C:\\Users\\octocat\\report.docx",
     'line\nbreak<"x">.log',
     `${"a".repeat(200)}.tar.gz`,
-                                                                                           
+
     `${"\u0958".repeat(80)}.csv`,
   ];
 
@@ -364,7 +364,7 @@ it("names files safely: traversal, hidden, option-like and control-character nam
 
   for (const file of files ?? []) {
     expect(file.path).toMatch(ATTACHMENT_PATH);
-                                                           
+
     expect(new TextEncoder().encode(file.path.split("/").at(-1)).length).toBeLessThanOrEqual(200);
     expect(file.path.split("/")).not.toContain("..");
   }
@@ -405,19 +405,18 @@ it("refuses files past the per-file, per-message and count limits before reachin
   const half = sized(MAX_FILE_BYTES / 2 + 3);
 
   for (const files of [
-                               
     [{ name: "huge.bin", data: sized(MAX_FILE_BYTES + 3) }],
-                                                 
+
     [
       { name: "a.bin", data: half },
       { name: "b.bin", data: half },
     ],
-                      
+
     Array.from({ length: MAX_FILES + 1 }, (_, index) => ({
       name: `${index}.txt`,
       data: btoa("x"),
     })),
-                                     
+
     [{ name: "empty.txt", data: "" }],
     [{ name: "", data: btoa("x") }],
     [{ name: "broken.txt", data: "not base64!" }],

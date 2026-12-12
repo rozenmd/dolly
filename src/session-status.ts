@@ -28,7 +28,6 @@ export const STATUS_CHARS = 140;
 const STATUS_SCAN_ENTRIES = 20;
 
 export function statusText(reply: string, secrets: readonly string[]) {
-                                                                            
   const line = redact(reply, secrets).trim().split("\n")[0]?.trim() ?? "";
   const sentence = /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
 
@@ -109,7 +108,7 @@ export async function recordSessionStatus(
   const status: SessionStatus = {
     text: statusText(lastReply([...page.items].reverse()), secrets),
     at: now,
-                                                    
+
     ...(question && { ask: redact(question.trim(), secrets).slice(0, QUESTION_CHARS) }),
   };
 

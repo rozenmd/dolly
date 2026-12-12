@@ -137,7 +137,7 @@ export function GitHubSignIn({
   const [paused, setPaused] = useState(false);
   const [deviceFlowOff, setDeviceFlowOff] = useState(false);
   const failures = useRef(0);
-                                                                                            
+
   const attempt = useRef(0);
   const signedIn = useRef(onSignedIn);
   signedIn.current = onSignedIn;

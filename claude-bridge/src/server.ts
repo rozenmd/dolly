@@ -1,4 +1,3 @@
-
 import { mkdirSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
@@ -7,7 +6,6 @@ import { createBridge, type ClaudeEnv } from "./bridge.ts";
 declare global {
   namespace NodeJS {
     interface ProcessReport {
-                                                                                                       
       excludeNetwork: boolean;
     }
   }
@@ -68,7 +66,7 @@ function toRequest(incoming: IncomingMessage, outgoing: ServerResponse) {
 
 async function respond(response: Response, outgoing: ServerResponse) {
   outgoing.writeHead(response.status, Object.fromEntries(response.headers));
-                                                                             
+
   outgoing.flushHeaders();
 
   if (!response.body) {
@@ -91,7 +89,6 @@ async function respond(response: Response, outgoing: ServerResponse) {
 }
 
 export function startServer(port: number, source: NodeJS.ProcessEnv) {
-
   process.report.excludeNetwork = true;
 
   const cwd = source.BRIDGE_CWD ?? `${source.HOME ?? "/tmp"}/bridge-cwd`;

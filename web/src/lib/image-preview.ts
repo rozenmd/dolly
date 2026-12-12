@@ -2,13 +2,13 @@ import { useSyncExternalStore } from "react";
 
 export type PreviewImage = {
   src: string;
-                                                                     
+
   name: string;
-                                                    
+
   opener: HTMLElement | null;
-                                                                       
+
   composer: HTMLElement | null;
-                                                                           
+
   id?: string;
 };
 

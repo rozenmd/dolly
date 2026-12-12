@@ -1,13 +1,12 @@
-
 import { Option, Schema } from "effect";
 
 export type OutputSection = { kind: "stdout" | "stderr" | "text"; text: string };
 
 export type ToolOutput = {
   sections: OutputSection[];
-                                                                       
+
   exitCode?: number;
-                                                                
+
   failed?: boolean;
 };
 
@@ -123,7 +122,6 @@ export function formatToolOutput(raw: string): ToolOutput {
   const success = decode(Success, value);
 
   if (success) {
-                                                    
     const file = decode(FileResult, success.result);
 
     if (file) return { sections: section("text", file.content) };

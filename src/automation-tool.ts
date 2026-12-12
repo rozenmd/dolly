@@ -45,10 +45,8 @@ export async function unanswered(
 
     for (const entry of items)
       for (const message of [...(entry.model ?? [])].reverse()) {
-
         if (message.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi.")))
           inputs.push(entry.id);
-
         else if (
           message.role === "assistant" &&
           message.stopReason === "stop" &&
@@ -85,7 +83,7 @@ export const AutomationToolInput = Schema.Struct({
   ref: Schema.optional(Schema.String),
   model: Field(Schema.String),
   mcpServers: Schema.optional(Schema.Array(Schema.String)),
-                                                                       
+
   offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   webhook: Schema.optional(Schema.Boolean),
 });
@@ -120,7 +118,6 @@ function decode<A, I>(
   input: AutomationToolInput,
   hint: string,
 ): { value: A } | { error: string } {
-                                                                                      
   if (input.ref !== undefined && !input.repository)
     return {
       error: "ref needs the repository it is a branch of: give repository and ref together",

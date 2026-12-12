@@ -33,12 +33,12 @@ test("typed Cloudflare config keeps SQLite namespaces and the sandbox image", ()
   assert.ok(Object.values(worker.env).every((binding) => binding.type !== "artifacts"));
   assert.equal(worker.exports.WorkspaceOutbound.type, "worker");
   assert.equal(worker.exports.PreviewOutbound.type, "worker");
-                                                                       
+
   assert.equal(worker.exports.SandboxOutbound.type, "worker");
   assert.equal(worker.env.BROWSER.type, "browser");
   assert.equal(worker.previewUrls, false);
   assert.equal(worker.env.ACCESS_LOCAL_DEV.value, "false");
-                                                                                  
+
   assert.equal(worker.env.DEV_SIGNED_IN, undefined);
   assert.equal(worker.env.ACCESS_TEAM_DOMAIN.type, "text");
   assert.equal(worker.env.ACCESS_AUD.type, "text");
@@ -78,7 +78,7 @@ test("typed Cloudflare config keeps SQLite namespaces and the sandbox image", ()
   assert.equal(worker.exports.Sandbox.container, containers[0]);
   assert.equal(containers[0].schedulingPolicy, "durable-object");
   assert.deepEqual(containers[0].images, { sandbox: { dockerfile: "./Dockerfile" } });
-                                                                           
+
   assert.equal(containers[1].name, "dolly-claude-code");
   assert.equal(worker.exports.ClaudeCode.container, containers[1]);
   assert.equal(worker.exports.ClaudeCode.storage, "sqlite");
@@ -153,7 +153,7 @@ test("public ingress binds only the private GitHub, Slack, automation and previe
     exportName: "AutomationIngress",
   });
   assert.equal(config.worker.exports.AutomationIngress.type, "worker");
-                                                                              
+
   assert.deepEqual(ingress.worker.env.PREVIEWS, {
     type: "worker",
     worker: config.worker.name,

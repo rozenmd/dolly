@@ -189,9 +189,9 @@ export type PreviewRoute = {
   sandboxId: string;
   token: string;
   hostname: string;
-                                                                                
+
   socketKey?: string;
-                                                                                                 
+
   socketOrigin?: string;
 };
 

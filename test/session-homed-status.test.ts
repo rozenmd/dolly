@@ -205,7 +205,7 @@ async function seedSecret(secret: string, provider = "openai") {
       type: "oauth",
       access: ACCESS,
       refresh: secret,
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -377,7 +377,7 @@ beforeEach(async () => {
       type: "oauth",
       access: ACCESS,
       refresh: REFRESH,
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -536,7 +536,6 @@ it("refuses a session in its own object whose root is not the web app, or which 
 }, 180_000);
 
 it("lets a read-only worker read its own parent, and refuses it every stranger", async () => {
-
   const parent = await webSessionInObject({ repository: "octo/app" });
 
   const spawned = await runInDurableObject(object(parent), (agent) =>
@@ -631,13 +630,12 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
 
     await agent["harness"].commit(async (tx) => {
       for (const message of [
-                                                                                                 
         invoked("call_command", "shell", { command: `echo ${"c".repeat(50)}${SECRET}` }),
         result("call_command", "shell", JSON.stringify({ exitCode: 0, stdout: "ok" }), false),
 
         invoked("call_failed", "shell", { command: `cat ${"d".repeat(192)}${SECRET}` }),
         result("call_failed", "shell", `${"e".repeat(195)}${SECRET}${"f".repeat(500)}`, true),
-                                                                                                   
+
         invoked("call_commit", "workspace", {
           action: "commit",
           message: `${"g".repeat(70)}${SECRET}`,
@@ -690,7 +688,6 @@ it("reads a session owner hosts from a session in its own object, as an owner-ho
 }, 180_000);
 
 it("lets a session in its own object read the session owner hosts that spawned it", async () => {
-
   const parent = await webSessionInOwner({ repository: "octo/app" });
 
   await runInDurableObject(owner(), async (agent) => {
@@ -1022,7 +1019,6 @@ it("stops its own child in its own object idempotently, and nothing it did not s
 }, 180_000);
 
 it("refuses a session in its own object its own id, whatever started it", async () => {
-
   const web = await webSessionInObject();
 
   expect(await statusIn(sessionObjectNameOf(web), await adoptedConversation(web), web)).toEqual({
@@ -1184,7 +1180,7 @@ it("adds no read and no call on any path when nothing is homed", async () => {
   ).toBeUndefined();
 
   expect(counted(direct)).toEqual({ get: 0, put: 0, list: 0, delete: 0 });
-                                                                                                  
+
   expect(commits).not.toHaveBeenCalled();
   expect(documents.mock.calls.length).toBe(documentsBefore);
 

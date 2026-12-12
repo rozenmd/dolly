@@ -102,7 +102,6 @@ export async function browserRoute(
   };
 
   try {
-                                                                                 
     const connection = await browser.launch({
       keepAlive: 60_000,
       guardrails: { allowedDomains: [...networkHosts] },
@@ -140,9 +139,7 @@ export async function browserRoute(
       for (const socket of [upstream, server])
         try {
           socket.close(closeCode(code), reason);
-        } catch {
-                            
-        }
+        } catch {}
     }
 
     upstream.addEventListener("message", (event) => server.send(event.data));

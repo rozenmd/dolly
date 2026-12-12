@@ -41,7 +41,7 @@ function fakeContainer(scripts: Record<string, Script>) {
   return {
     kills,
     running: true,
-                                                                                        
+
     exec: async (argv: string[], options: { env?: Record<string, string> }) => {
       const command = options.env?.["DOLLY_COMMAND"];
 
@@ -58,7 +58,6 @@ function fakeContainer(scripts: Record<string, Script>) {
         new ReadableStream<Uint8Array>({
           start: (controller) =>
             void exitCode.then(() => {
-                                                                      
               try {
                 controller.close();
               } catch {}
@@ -279,7 +278,7 @@ it(
       "Then run the tests",
       "Also check the logs",
     ]);
-                                                                               
+
     expect(texts[1]).toContain(INTERRUPT_NOTE);
     expect(stripInterruptNote(texts[1]!)).not.toContain("Delivery note");
 
@@ -354,7 +353,6 @@ it(
   "steers each message sent while the agent works into the turn, in order, ahead of follow-ups",
   { timeout: 45_000 },
   async () => {
-                                                                                            
     const { id, container } = await start({}, (index) =>
       index === 1 ? { command: "serve" } : { text: `Answer ${index}` },
     );
@@ -409,7 +407,6 @@ it(
   "still logs a failure of the run that replaced the interrupted one",
   { timeout: 45_000 },
   async () => {
-                                                                                       
     const { id, requests } = await start({ selfkill: async () => 143 }, (index) =>
       index === 1 ? { command: "selfkill" } : { text: `Answer ${index}` },
     );
@@ -471,7 +468,7 @@ it("finishes an interrupt a restart cut short", { timeout: 45_000 }, async () =>
   expect(requests[answered]).toContain(INTERRUPT_NOTE.slice(0, 60));
   await expect.poll(async () => (await liveRun(id))?.run, { timeout: 15_000 }).toBeUndefined();
   expect(steer).toBeGreaterThan(0);
-                                                                                  
+
   expect(await toolPapercuts(id)).toEqual([]);
 
   const marked = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>

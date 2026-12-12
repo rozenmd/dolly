@@ -38,7 +38,7 @@ describe("orchestrator workers", () => {
     expect(
       readExpandedOrchestrators(storage(JSON.stringify({ api: true, billing: false }))),
     ).toEqual({ api: true, billing: false });
-                                                                                                
+
     expect(readExpandedOrchestrators(storage(JSON.stringify({ api: "yes", billing: 1 })))).toEqual(
       {},
     );
@@ -79,7 +79,6 @@ describe("orchestrator workers", () => {
   });
 
   it("flips what this tab rendered, so a stale tab's first Show click opens", () => {
-                                                                                             
     const saved = storage(JSON.stringify({ platform: true }));
 
     expect(toggleExpandedOrchestrator("platform", {}, ["platform"], saved)).toEqual({

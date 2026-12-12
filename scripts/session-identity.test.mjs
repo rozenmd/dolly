@@ -28,7 +28,6 @@ const CALLER_FIRST_ARGUMENT = {
 };
 
 const NOT_A_CALLER_ARGUMENT = {
-                                                               
   chiefSettings: "no caller: the chief of staff's display name, an owner setting",
   ownerClaudeTransport: "no caller: the owner's Claude transport",
   ownerCoauthor: "no caller: the owner's commit identity",
@@ -350,7 +349,6 @@ function fieldExpression(argument, field) {
       argument.startsWith(`${field}:`, index) &&
       !/[A-Za-z0-9_$]/.test(argument[index - 1] ?? "")
     ) {
-
       const fieldDepth = depth;
       let end = index + field.length + 1;
       let inner = depth;

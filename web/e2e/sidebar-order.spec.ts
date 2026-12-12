@@ -16,7 +16,7 @@ const fixture = (): SavedSession[] => [
   session({
     id: "deploy",
     title: "Watch the deploy",
-                                                                            
+
     updatedAt: minutes(1),
     promptedAt: minutes(180),
     createdAt: minutes(300),
@@ -35,7 +35,7 @@ const fixture = (): SavedSession[] => [
     promptedAt: minutes(120),
     createdAt: minutes(500),
   }),
-                                                                                                
+
   session({
     id: "worker-old",
     parentId: "docs",
@@ -58,7 +58,7 @@ const fixture = (): SavedSession[] => [
     promptedAt: minutes(20),
     createdAt: minutes(115),
   }),
-                                                                                         
+
   session({
     id: "orch-old",
     title: "Billing",
@@ -172,7 +172,7 @@ test("orders workspaces and their workers by the owner's last prompt, and only i
   ]);
 
   await expect.poll(() => feeds.length).toBe(1);
-                                                                       
+
   sessions = sessions.map((item) =>
     item.id === "deploy" || item.id === "worker-old"
       ? { ...item, updatedAt: Date.now(), running: true }

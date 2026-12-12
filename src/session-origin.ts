@@ -1,4 +1,3 @@
-
 import type { PublicSessionId } from "./session-id";
 
 export const SESSION_ORIGIN_PREFIX = "session-origin:";
@@ -9,34 +8,30 @@ export function sessionOriginKey(publicId: PublicSessionId): string {
 
 export type SessionOriginRecord =
   | {
-                                                                                                         
       kind: "web";
-                                                                                           
+
       orchestrator?: true;
-                                                                          
+
       at: number;
     }
   | {
-                                                                                            
       kind: "automation";
-                                                                                                        
+
       automationId: string;
-                                                                                
+
       at: number;
     };
 
 export type SessionOriginEntry =
   | {
-                                                                                   
       kind: "web";
-                                                     
+
       orchestrator?: boolean;
       at: number;
     }
   | {
-                                                                                             
       kind: "automation";
-                                           
+
       automationId: string;
       at: number;
     };

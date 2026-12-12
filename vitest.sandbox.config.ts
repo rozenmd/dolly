@@ -20,7 +20,7 @@ export default defineConfig(async () => ({
     sequence: { sequencer: TimingSequencer },
     include: ["test/container/*.test.ts"],
     testTimeout: 300_000,
-                                                                        
+
     fsModuleCache: false,
   },
 }));

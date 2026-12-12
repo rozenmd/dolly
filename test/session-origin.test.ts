@@ -196,7 +196,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -384,7 +384,6 @@ it("answers a parentless session where it came from, as a web-started session in
 }, 60_000);
 
 it("stores a push's kind only when owner's own records agree with it", async () => {
-
   const worker = mintObjectSessionId();
 
   await runInDurableObject(owner(), (_, state) =>
@@ -618,7 +617,6 @@ it("treats an automation origin record as a home a message can reach (homedTarge
 });
 
 it("delivers to an automation origin record as it does to a web one (deliverFrom)", async () => {
-
   const sender = await webSessionInObject();
   const webTarget = await webSessionInObject();
   const automation = mintObjectSessionId();
@@ -701,7 +699,6 @@ it("refuses an automation origin record where the record is decoded on its own (
 });
 
 it("lets an automation origin record read a status outside its own family, as a run owner hosts does (statusFrom)", async () => {
-
   const target = await webSessionInObject();
   const automation = mintObjectSessionId();
 

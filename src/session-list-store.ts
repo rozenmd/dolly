@@ -61,7 +61,7 @@ export type ServedList = {
   entries: ServedEntry[];
   lineage: SessionLineage;
   counts: SessionListCounts;
-                                                                                            
+
   expiry: number;
 
   remote?: readonly SavedSession[];
@@ -71,17 +71,17 @@ export type ServedEntry = {
   id: string;
   parentId?: string | undefined;
   workspaceId?: string | undefined;
-                                                                                         
+
   text: string;
-                                                                                        
+
   rowWorkspace?: string | undefined;
 };
 
 export type SessionListStoreDeps = {
   storage: DurableObjectStorage;
-                                                                            
+
   build: (conversationId: ConversationId) => Promise<BuiltSessionRow | null>;
-                                                                                      
+
   conversations: (
     cursor: Cursor | undefined,
     limit: number,
@@ -297,7 +297,6 @@ export class SessionListStore {
     let marked = 0;
 
     if (remaining !== 0)
-
       marked += this.sql.exec(
         `INSERT INTO session_list_dirty (id, at)
          SELECT conversation_id, ? FROM session_list WHERE running = 1${
@@ -514,7 +513,7 @@ export class SessionListStore {
 
   private storedCounts(): SessionListCounts {
     const row = this.sql
-                                                                             
+
       .exec<{
         active: number;
         archived: number;
@@ -668,7 +667,7 @@ export class SessionListStore {
     maxMs = Infinity,
   ) {
     const upto = this.dirtySnapshot();
-                                                                                   
+
     const limit = Number.isFinite(budget) ? budget : -1;
     const started = Date.now();
 
@@ -692,7 +691,6 @@ export class SessionListStore {
         this.clearDirty([id, conversationId, built.row.id], upto);
         rebuilt += 1;
       } else {
-                                                                                 
         this.remove(conversationId);
         this.clearDirty([id], upto);
       }
@@ -727,7 +725,7 @@ export class SessionListStore {
     let checked = 0;
     let cursor = start?.cursor;
     let last: ConversationId | undefined;
-                                                                                     
+
     let after = start?.after;
     const hasDirty = this.dirtyCount() > 0;
 
@@ -848,7 +846,7 @@ export class SessionListStore {
 
     let checked = 0;
     let cursor = start?.cursor;
-                                                                                     
+
     let after = start?.after;
     const missing: string[] = [];
 
@@ -938,7 +936,7 @@ export class SessionListStore {
     builts: readonly BuiltSessionRow[],
     complete: boolean,
     version: number,
-                                                                        
+
     upto: number,
   ) {
     const written = this.putAll(builts, version, redaction);
@@ -953,7 +951,6 @@ export class SessionListStore {
     this.setMeta(REDACTION_KEY, redaction);
 
     if (complete) {
-
       if (this.dirtyCount() <= DIRTY_LIMIT) this.setFilled();
       else this.markFillScanned();
     }

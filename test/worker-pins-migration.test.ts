@@ -37,7 +37,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     });
   });
-                                                                                                
+
   mockFetch(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
   );

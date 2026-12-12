@@ -1,21 +1,20 @@
 import * as Schema from "effect/Schema";
 
 export const GUIDANCE_CODES = [
-                                                                                                     
   "not_found",
-                                                               
+
   "stale_commit",
-                                                        
+
   "job_in_progress",
-                                                                                               
+
   "not_actions_job",
-                                                                       
+
   "preview_running",
-                                                                       
+
   "dev_server_exited",
-                                                                                        
+
   "selector_missing",
-                                                                                  
+
   "shell_jobs_busy",
 ] as const;
 

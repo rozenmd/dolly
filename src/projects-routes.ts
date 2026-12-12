@@ -55,7 +55,6 @@ export async function trackerSwitch(
   try {
     return (await run()).enabled === true;
   } catch (cause) {
-
     console.error("projects_switch_unreadable", exceptionDetails(cause).message);
 
     return false;
@@ -78,7 +77,6 @@ function announceProjects(c: Context<{ Bindings: Env }>, codes?: readonly string
   try {
     c.executionCtx.waitUntil(announce);
   } catch {
-                                                                                              
     void announce;
   }
 }
@@ -95,7 +93,6 @@ async function callProjects<A>(
   run: () => Promise<A>,
 ): Promise<Read<A>> {
   try {
-
     return { ok: true, value: await Effect.runPromise(rpc(operation, run)) };
   } catch (cause) {
     const details = exceptionDetails(cause);
@@ -214,13 +211,13 @@ const AnsweredProject = Schema.Struct({
   createdAt: Schema.Finite,
 
   objectName: Schema.optional(Schema.String),
-                                                                                                   
+
   counts: Schema.optional(AnsweredProjectCounts),
 });
 
 export const ProjectsAnswer = Schema.Struct({
   projects: Schema.Array(AnsweredProject),
-                                                                                             
+
   enabled: Schema.optional(Schema.Boolean),
 });
 
@@ -230,7 +227,7 @@ export type ProjectView = {
   readonly description: string | null;
   readonly archived: boolean;
   readonly createdAt: number;
-                                                                                             
+
   readonly counts?: CountsView3;
 };
 
@@ -276,9 +273,9 @@ const AnsweredIssue = Schema.Struct({
   number: Schema.Finite,
   code: Schema.String,
   key: Schema.String,
-                                                                                 
+
   epicNumber: Schema.optional(Schema.NullOr(Schema.Finite)),
-                                                                                               
+
   sessionId: Schema.optional(Schema.NullOr(Schema.String)),
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
@@ -319,7 +316,7 @@ export const IssuePageAnswer = Schema.Struct({
 export type IssuePageView = {
   readonly issues: typeof IssuePageAnswer.Type.issues;
   readonly counts?: CountsView;
-                                                                                         
+
   readonly nextCursor: string | null;
 };
 
@@ -354,7 +351,7 @@ export type IssueThreadView = {
   readonly issue: typeof ThreadAnswer.Type.issue;
   readonly comments: typeof ThreadAnswer.Type.comments;
   readonly pulls: readonly (typeof AnsweredPull.Type)[];
-                                                                                               
+
   readonly nextCommentId: number | null;
 };
 
@@ -504,7 +501,6 @@ async function repairProjectCounts(
       try {
         c.executionCtx.waitUntil(recorded);
       } catch {
-                                                                                                  
         void recorded;
       }
     }),
@@ -514,13 +510,11 @@ async function repairProjectCounts(
 }
 
 projectsRoutes.get("/api/projects", async (c) => {
-
   const read = await callProjects("projects.list", "Not found", () =>
     directory(c).listProjects({ includeArchived: true }),
   );
 
   if (!read.ok) {
-
     if (!(await trackerOn(c))) return c.notFound();
 
     return c.json({ error: read.error }, read.status);
@@ -743,7 +737,6 @@ projectsRoutes.get("/api/projects/events", async (c) => {
       new Request("https://projects/events", { headers: { Upgrade: "websocket" } }),
     );
   } catch (cause) {
-
     console.error("projects_feed_failed", exceptionDetails(cause).message);
 
     return c.notFound();
@@ -794,7 +787,7 @@ const CREATE_ISSUE_RULE =
 const CreateIssueBody = Schema.Struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
-                                                                                
+
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
   epic: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   requestId: Schema.String.check(Schema.isUUID()),
@@ -807,7 +800,7 @@ const UpdateIssueBody = Schema.Struct({
   title: Schema.optional(Schema.String),
   description: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
-                                                                    
+
   epic: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
   comment: Schema.optional(Schema.String),
   requestId: Schema.String.check(Schema.isUUID()),
@@ -982,7 +975,6 @@ projectsRoutes.post("/api/projects/:code/rename", async (c) => {
   announceProjects(c, [code.toUpperCase(), renamed.code]);
 
   if (answer.value.codeRevision >= 1) {
-
     if (!isProjectCode(renamed.code) || !isProjectObjectName(renamed.objectName))
       return unreadable(c, "projects.rename");
 

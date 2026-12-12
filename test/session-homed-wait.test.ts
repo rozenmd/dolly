@@ -280,7 +280,7 @@ beforeEach(async () => {
       type: "oauth",
       access: ACCESS,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -400,7 +400,6 @@ it("wakes a wait on an already idle target at once, and names idle ones when sev
 }, 120_000);
 
 it("times a wait on a target in its own object out, in the wake the timeout always writes", async () => {
-                                                                                       
   holdTurns("Never arrives");
 
   const waiter = await webSessionInOwner();
@@ -410,7 +409,7 @@ it("times a wait on a target in its own object out, in the wake the timeout alwa
 
   const waited = await waitIn("owner", waiter.conversation, {
     session_id: target,
-                                                                                
+
     timeout_minutes: 0.02,
   });
 
@@ -614,7 +613,6 @@ it("wakes a wait on a session owner hosts that is already idle, at once", async 
 }, 120_000);
 
 it("times a wait on a session owner hosts out, in the wake the timeout always writes", async () => {
-                                                                                       
   holdTurns("Never arrives");
 
   const waiter = await webSessionInObject();
@@ -629,7 +627,7 @@ it("times a wait on a session owner hosts out, in the wake the timeout always wr
 
   const waited = await waitIn(sessionObjectNameOf(waiter), conversation, {
     session_id: target.publicId,
-                                                                                
+
     timeout_minutes: 0.02,
   });
 
@@ -645,7 +643,6 @@ it("times a wait on a session owner hosts out, in the wake the timeout always wr
 }, 150_000);
 
 it("wakes a waiter on a hosted turn the owner stopped as cancelled", async () => {
-
   mockFetch(async (_, init) => {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
 
@@ -1003,7 +1000,7 @@ it("adds no read, no write and no call on any path when nothing is homed", async
 
   expect(asked).not.toHaveBeenCalled();
   expect(registered).not.toHaveBeenCalled();
-                                                                          
+
   expect(spies.get.mock.calls.flatMap(getKeys)).not.toContain("waiters");
   expect(spies.put.mock.calls.flatMap((call) => [String(call[0])])).not.toContain("waiters");
   expect(spies.delete.mock.calls.flatMap((call) => [String(call[0])])).not.toContain("waiters");

@@ -20,7 +20,6 @@ const session = (fields: Partial<SavedSession> & { id: string; title: string }):
 });
 
 const fixtures = (): SavedSession[] => [
-                                                                                         
   session({
     id: "platform",
     title: "Own the public API",
@@ -212,11 +211,11 @@ test("the chevron toggles without opening; the row opens without toggling", asyn
   await expect(
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Paginate the search" }),
   ).toBeVisible();
-                                    
+
   await expect(
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Read the CI logs" }),
   ).toBeVisible();
-                                            
+
   expect(await page.evaluate(() => window.location.pathname)).toBe("/feed");
 
   await api.click();
@@ -262,7 +261,6 @@ test("remembers one orchestrator's choice across reloads, per browser", async ({
 });
 
 test("merges a toggle into another tab's saved choice instead of erasing it", async ({ page }) => {
-                                                                                               
   await page.evaluate(
     (name) => localStorage.setItem(name, JSON.stringify({ billing: true, gone: true })),
     key,
@@ -349,11 +347,11 @@ test("shows only the open worker under a collapsed orchestrator, and no longer o
   await expect(orchestrators(page).locator(".workspace-child")).toHaveText(
     /Add rate limit headers/,
   );
-                                                                     
+
   await expect(
     orchestrators(page).locator("#orchestrator-workers-platform .workspace-child"),
   ).toHaveCount(1);
-                                                                                    
+
   expect(await stored(page)).toBeNull();
 
   await page
@@ -369,7 +367,6 @@ test("shows only the open worker under a collapsed orchestrator, and no longer o
 test("toggles from the keyboard, keeps focus on the chevron, and catches a hidden worker's focus", async ({
   page,
 }) => {
-                                                     
   await page.getByRole("button", { name: "New orchestrator", exact: true }).focus();
   await page.keyboard.press("Tab");
 

@@ -162,7 +162,6 @@ export class PreviewSocketIngress extends WorkerEntrypoint<Env> {
     let id: DurableObjectId;
 
     try {
-                                                                                      
       id = this.env.SANDBOX.idFromString(ticket.sandbox);
     } catch {
       return new Response("Not found", { status: 404 });

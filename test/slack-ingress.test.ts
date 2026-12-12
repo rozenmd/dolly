@@ -22,7 +22,7 @@ const profile = {
   enabled: true,
   botToken,
   signingSecret,
-                                                                                   
+
   allowedUserId: "UOWNER",
   defaultRepository: "example/project",
   teamId: "THOME",
@@ -176,7 +176,7 @@ it("saves Slack settings through auth.test and never returns the credentials", a
   const members = (list: unknown[]) => put("/members", { members: list });
 
   expect((await put("", { enabled: true, defaultRepository: "" })).status).toBe(409);
-                                          
+
   expect((await members([{ slackId: "UOWNER", github: "octocat" }])).status).toBe(409);
   expect(
     (
@@ -188,14 +188,14 @@ it("saves Slack settings through auth.test and never returns the credentials", a
       })
     ).status,
   ).toBe(200);
-                                                
+
   expect((await members([{ slackId: "not an id", github: "octocat" }])).status).toBe(400);
   expect((await members([{ slackId: "UOWNER", github: "not a login!" }])).status).toBe(400);
 
   const saved = await members([
     { slackId: "UOLD", github: "octocat" },
     { slackId: "UPARTNER", github: "hubot" },
-                                                                  
+
     { slackId: "UOWNER", github: "OctoCat" },
   ]);
 
@@ -206,7 +206,7 @@ it("saves Slack settings through auth.test and never returns the credentials", a
       { slackId: "UPARTNER", github: "hubot" },
     ],
   });
-                                      
+
   expect(
     (await put("", { enabled: true, botToken, signingSecret, defaultRepository: "" })).status,
   ).toBe(200);

@@ -1,4 +1,3 @@
-
 export const COMMENTS_PAGE_BYTES = 45_000;
 
 export const COMMENTS_SNAPSHOT_MS = 10 * 60_000;
@@ -37,11 +36,11 @@ export type Post = {
 export type CommentItem = {
   type: "comment" | "review" | "thread";
   id: number;
-                                                                      
+
   at: string;
-                                                                                                 
+
   fields: { readonly [key: string]: Scalar };
-                      
+
   posts: readonly Post[];
 };
 

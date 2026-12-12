@@ -1,4 +1,3 @@
-                                                                                                               
 export const INVESTIGATION_MODES =
   "mode `ask` for investigation in the repository, or `scratch` when it needs no repository or uses connected MCP servers";
 

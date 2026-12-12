@@ -1,4 +1,3 @@
-                                                                                                
 export const pnpmFallbackFixture = `set -eu
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT

@@ -1,4 +1,3 @@
-                                             
 export function ago(at: number, now = Date.now()) {
   return duration(Math.max(0, now - at));
 }

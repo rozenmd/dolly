@@ -108,7 +108,7 @@ test("summary card stands at the top right beside the conversation and follows e
   await expect(summary(page)).toHaveCount(0);
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
   expect((await layout(page)).composerRight).toBeGreaterThan(open.composerRight);
-                                               
+
   await page.reload({ waitUntil: "networkidle" });
   await expect(page.getByRole("heading", { name: "Plain task", exact: true })).toBeVisible();
   await expect(summary(page)).toHaveCount(0);
@@ -125,7 +125,7 @@ for (const width of [900, 390]) {
     page,
   }) => {
     await workspace(page, width, 844);
-                                                                              
+
     await expect(summary(page)).toHaveCount(0);
     await toggle(page).click();
     await expect(summary(page)).toContainText("Pull request open");

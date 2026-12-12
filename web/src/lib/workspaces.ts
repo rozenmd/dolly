@@ -3,17 +3,17 @@ import { ownerPromptAt, SECTION_ORDER } from "./sidebar-order";
 type Member = {
   id: string;
   parentId?: string;
-                                                                                        
+
   sidebarParentId?: string;
   workspaceId?: string;
   kept?: boolean;
-                                                                                  
+
   chief?: boolean;
-                                                                                                           
+
   automation?: "review";
   createdAt?: number;
   updatedAt: number;
-                                                                   
+
   promptedAt?: number;
 };
 
@@ -85,7 +85,6 @@ const tabOrder = (sessions: readonly Member[], a: Member, b: Member) => {
 
   return (
     Number(Boolean(a.automation)) - Number(Boolean(b.automation)) ||
-                                                                                             
     Number(!spawnedByChief(sessions, a)) - Number(!spawnedByChief(sessions, b)) ||
     Number(Boolean(a.parentId) && !spawnedByChief(sessions, a)) -
       Number(Boolean(b.parentId) && !spawnedByChief(sessions, b)) ||
@@ -136,12 +135,12 @@ export type WorkspaceChild<P = unknown> = {
   running: boolean;
   depth: number;
   updatedAt: number;
-                                                                                          
+
   promptedAt: number;
   pullRequest?: P;
-                                                                            
+
   attention?: RowAttention;
-                                                                                
+
   tab?: { id: string; title: string };
 };
 
@@ -202,7 +201,7 @@ function archivedChildren<T extends Row>(members: readonly T[], tabs: readonly T
     .map((session): WorkspaceChild<T["pullRequest"]> & { repository: string } => ({
       id: session.id,
       title: session.title,
-                                                                      
+
       repository: session.repository,
       running: Boolean(session.running),
       depth: 0,
@@ -219,7 +218,6 @@ function chiefOf<T extends Row>(sessions: readonly T[], main: T) {
 }
 
 export function workspaceRows<T extends Row>(sessions: readonly T[]) {
-
   const membersByWorkspace = new Map<string, T[]>();
 
   for (const session of sessions) {
@@ -255,9 +253,9 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
 
     const live = work.filter((session) => !session.archived);
     const newest = [...members].sort((a, b) => b.updatedAt - a.updatedAt);
-                                                                                   
+
     const updatedAt = Math.max(...tabs.map((session) => session.updatedAt));
-                                                                                                 
+
     const promptedAt = Math.max(...work.map(ownerPromptAt));
     const pins = tabs.flatMap((session) => (session.pinnedAt ? [session.pinnedAt] : []));
     const chief = chiefOf(sessions, main);
@@ -273,7 +271,7 @@ export function workspaceRows<T extends Row>(sessions: readonly T[]) {
         archived: live.length === 0,
         ...(pins.length > 0 && { pinnedAt: Math.min(...pins) }),
         running: members.some((session) => session.running),
-                                                                                           
+
         attention: attentionOf(members),
         pullRequest: newest.find((session) => session.pullRequest)?.pullRequest,
         children: workspaceChildren(members, tabs),

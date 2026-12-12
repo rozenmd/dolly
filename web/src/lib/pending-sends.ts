@@ -3,17 +3,16 @@ import type { Attachment } from "./images";
 import { markEntry } from "./turn-rail";
 
 export type Sending = {
-                                                                                  
   requestId: string;
-                                                                                    
+
   session: string;
   content: string;
   attachments: readonly Attachment[];
-                                                                                               
+
   after: number;
-                                                                                               
+
   submissionId?: number;
-                                                                                              
+
   acked?: boolean;
 };
 
@@ -51,11 +50,10 @@ export function pendingSends(
   const prompts = turns.flatMap((turn) => prompt(turn) ?? []);
   const claimed = new Set<number>();
   const pending: Sending[] = [];
-                                                                                                  
+
   let settled = 0;
 
   for (const held of open) {
-
     const item = settled > held.after ? { ...held, after: settled } : held;
     const text = item.content.trim();
 

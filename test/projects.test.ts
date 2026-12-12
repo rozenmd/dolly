@@ -8,7 +8,6 @@ const NOW = 1_700_000_000_000;
 const directory = () => env.PROJECTS.getByName("projects");
 
 beforeEach(async () => {
-
   await directory().setSettings({ enabled: false });
 });
 
@@ -71,7 +70,6 @@ it("creates the schema once and survives a second initialisation", async () => {
 });
 
 it("decides each object's role from its name, and refuses a name it does not use", async () => {
-                                             
   await expect(directory().listProjects()).resolves.toEqual({ projects: [], enabled: false });
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
@@ -144,7 +142,6 @@ it("decides each object's role from its name, and refuses a name it does not use
 });
 
 it("refuses every method on an object with no name", async () => {
-
   const object = env.PROJECTS.get(env.PROJECTS.newUniqueId());
 
   await expect(runInDurableObject(object, (instance) => instance.listProjects())).rejects.toThrow(
@@ -219,7 +216,6 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
 });
 
 it("keeps today's caps on the write path and reads a stored answer without them", async () => {
-                                                                           
   await expect(
     call("projects", (object) =>
       object.createProject(NOW, {
@@ -347,7 +343,6 @@ it("refuses codes that are not 3 to 6 letters, or are reserved", async () => {
 });
 
 it("refuses a project call that names another code", async () => {
-
   await expect(
     call(projectObjectName("ACME"), (object) => object.describe({ code: "OTHER" })),
   ).rejects.toThrow(/answers only for its own code/);
@@ -412,7 +407,6 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
 });
 
 it("refuses text storage would change, and keeps well-formed text exactly", async () => {
-
   // SAFETY: what the RPC receives is a JSON body, and an unpaired surrogate is one of the strings a
   // body can carry even though no caller should send one.
   const loneSurrogate = {

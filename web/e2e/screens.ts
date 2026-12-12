@@ -74,7 +74,6 @@ export async function measure(page: Page, name: string, within = ".issues-view")
   if (!screens) return;
 
   const controls = await page.evaluate((scope: string) => {
-                                                                                              
     const roots = document.querySelector("dialog[open]")
       ? [document.querySelector("dialog[open]")!]
       : [...document.querySelectorAll(scope)];
@@ -157,7 +156,6 @@ export async function captureState(
   }: { crop?: Crop; focus?: string; within?: string } = {},
 ) {
   if (!screens) {
-                                                                                         
     await page.setViewportSize({ width: 1280, height: 900 });
 
     return;

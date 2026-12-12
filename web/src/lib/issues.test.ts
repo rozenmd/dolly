@@ -510,7 +510,7 @@ it("matches a live frame by the URL code or the loaded canonical code", () => {
   expect(liveCodesMatch(undefined, "ACME")).toBe(true);
   expect(liveCodesMatch(["ACME"], "")).toBe(true);
   expect(liveCodesMatch(["BOLT"], "ACME")).toBe(false);
-                                                                                       
+
   expect(liveCodesMatch(["NEW"], "OLD", undefined)).toBe(false);
   expect(liveCodesMatch(["ACME"], "OLD", "ACME")).toBe(true);
   expect(liveCodesMatch(["GEN"], "ACME", undefined)).toBe(false);

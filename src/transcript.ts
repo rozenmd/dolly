@@ -56,7 +56,7 @@ export const Snapshot = Schema.Struct({
       id: Schema.Number,
       kind: Schema.String,
       model: Schema.optional(Schema.Array(Message)),
-                                                                                    
+
       data: Schema.optional(Schema.Unknown),
     }),
   ),
@@ -76,9 +76,9 @@ export const PromptIndex = Schema.Struct({
       text: Schema.String,
       at: Schema.optional(Schema.Number),
       images: Schema.optional(Schema.Number),
-                                                         
+
       documents: Schema.optional(Schema.Number),
-                                                                
+
       files: Schema.optional(Schema.Number),
       reply: Schema.optional(Schema.String),
     }),

@@ -60,7 +60,7 @@ const Body = Schema.Struct({
       Schema.Struct({
         repository: Schema.String,
         ref: Schema.optional(Schema.String),
-                                                                                        
+
         networkHosts: Schema.optional(Schema.Array(Schema.String)),
       }),
     ),
@@ -372,7 +372,7 @@ test("edits send only what changed, so they never undo a pause or move a schedul
       id: "a1",
       name: "Morning check",
       prompt: "Check the deploys.",
-                                                                
+
       schedule: "0 9 * * *",
       enabled: true,
       readOnly: false,
@@ -501,7 +501,7 @@ test("edits send only what changed, so they never undo a pause or move a schedul
       readOnly: false,
       mcpServers: [],
       workspace: { repository: "octocat/other", ref: "main" },
-                                                                                          
+
       accessWas: {
         readOnly: false,
         mcpServers: [],
@@ -811,7 +811,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
   const updates: unknown[] = [];
   let finishRotation: () => void = () => {};
   const rotation = new Promise<void>((resolve) => (finishRotation = resolve));
-                                                                                              
+
   let holdList: Promise<void> | undefined;
   let finishList: () => void = () => {};
 
@@ -914,7 +914,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
     "https://dolly-ingress.example.workers.dev/hooks/automations/a1?secret=first-secret",
   );
   await page.getByRole("button", { name: "New URL" }).click();
-                                                                                 
+
   await expect(page.getByRole("button", { name: "Replacing…" })).toBeDisabled();
 
   await page.getByRole("button", { name: "Cancel" }).click();
@@ -942,7 +942,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
     "https://dolly-ingress.example.workers.dev/hooks/automations/a1?secret=second-secret",
   );
   finishList();
-                                                              
+
   expect(updates).toEqual([{ webhook: "rotate" }]);
 
   await page.evaluate(() => {
@@ -955,7 +955,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
       },
     });
   });
-                                                                
+
   await page.getByRole("button", { name: "Copy", exact: true }).click();
   await expect
     .poll(() => page.evaluate(() => document.body.dataset.copied))

@@ -67,7 +67,6 @@ function withoutSecrets(state: GitHubAppState): GitHubAppState {
 }
 
 export async function readGitHubAppState(storage: DurableObjectStorage): Promise<GitHubAppState> {
-
   const values = await storage.get<Schema.Json>([...GITHUB_APP_KEYS]);
   const state: Partial<Record<GitHubAppKey, Schema.Json>> = {};
 
@@ -114,7 +113,6 @@ export class BorrowedGitHubState {
         return state;
       })
       .finally(() => {
-                                                                                                 
         if (this.loading === loading) this.loading = undefined;
       });
 

@@ -54,7 +54,7 @@ const IssueRecord = Schema.Struct({
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
   doneAt: Schema.NullOr(Schema.Finite),
-                                                                              
+
   sessionId: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
@@ -72,7 +72,7 @@ export type IssueCounts = typeof CountsRecord.Type;
 const IssuePageAnswer = Schema.Struct({
   code: Schema.String,
   issues: Schema.Array(IssueRecord),
-                                                                                            
+
   counts: Schema.optional(CountsRecord),
   nextCursor: Schema.NullOr(Schema.String),
 });
@@ -130,7 +130,6 @@ export function liveCodesMatch(
   return (
     !codes ||
     codes.length === 0 ||
-                                                                                
     wanted.includes("") ||
     wanted.some((code) => code !== undefined && codes.includes(code))
   );

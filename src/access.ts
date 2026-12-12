@@ -81,9 +81,9 @@ type Rotation = {
 
 type AccessKeySet = {
   keys: AccessSigningKey[];
-                                                                           
+
   expiresAt: number;
-                                                                        
+
   rotation?: Rotation | undefined;
   generation: number;
 };
@@ -242,7 +242,6 @@ export const authorizeAccess = Effect.fn("Access.authorize")(function* (
 
       return "allowed" as const;
     } catch (cause) {
-                                                                                               
       if (cause instanceof Error && cause.name.startsWith("Jwt")) return "denied" as const;
       throw cause;
     }

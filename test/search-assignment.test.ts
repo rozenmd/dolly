@@ -121,7 +121,7 @@ async function connectOpenAI() {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -480,7 +480,7 @@ it("keeps a tree together when the parent's id reaches owner in another case", a
 
   const child = await owner().createChildForSessionObject({
     spawnKey: crypto.randomUUID(),
-                                                                                                    
+
     parentPublicId: root.toUpperCase(),
     searchShard: "search-1",
     model: MODEL,
@@ -784,7 +784,6 @@ it("finds a turn's text in the object its session was assigned, and in no other"
 }, 90_000);
 
 it("costs an owner-hosted session's spawn nothing at all when the switch is off", async () => {
-
   mockFetch(() => new Promise<Response>(() => {}));
 
   const createdSession = await owner().createSession({});

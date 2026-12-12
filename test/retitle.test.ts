@@ -139,7 +139,6 @@ it("retitles a session on the cheapest model of the default provider", async () 
     const body = await request.json<ClaudeRequest>();
 
     if (!body.tools?.length) {
-                                                           
       if (text(body).includes("short title")) titleRequests.push(body);
 
       return claude({ text: '"Add onboarding flow."' });
@@ -184,7 +183,7 @@ it("retitles a session on the cheapest model of the default provider", async () 
     .toBe("Add onboarding flow");
 
   expect(titleRequests).toHaveLength(1);
-                                                                                    
+
   expect(titleRequests[0]?.model).toBe("claude-haiku-5-5");
   expect(text(titleRequests[0]!)).toContain("Build the onboarding flow for new users");
 
@@ -580,7 +579,6 @@ async function storeMcpSecret(secret = MCP_SECRET) {
     method: "POST",
     headers,
     body: JSON.stringify({
-
       name: "keyed",
       url: "https://keyed.example/mcp",
       headers: { "X-Secret-Key": secret },
@@ -695,7 +693,6 @@ it("redacts a long MCP header value the title would clip", async () => {
 });
 
 it("lists stored and first-line titles with MCP secrets redacted", async () => {
-                                                                    
   titledModel(() =>
     Response.json(
       { type: "error", error: { type: "invalid_request_error", message: "No titles today" } },
@@ -779,7 +776,7 @@ it("names a spawned session from its task at once, without its boilerplate, whil
   const [request] = titleRequests;
   expect(spawnTitle(request!)).toBe(true);
   expect(request?.model).toBe("claude-haiku-5-5");
-                                                                                         
+
   const task = text(request!).split("Task:").at(-1) ?? "";
   expect(task).toContain('\\"\\"\\"\\nmake chat links open in a new browser tab');
   expect(task).not.toContain("octo/app");
@@ -872,7 +869,7 @@ it("keeps a spawned session's first line when every title call fails", async () 
 
   const listed = (await sessions()).find((session) => session.id === child);
   expect(listed?.running).toBe(false);
-                                                                  
+
   expect(listed?.title).toBe(SPAWN_PROMPT.split("\n")[0]?.slice(0, 80));
 });
 

@@ -30,7 +30,7 @@ const encoder = new TextEncoder();
 export type Identity = {
   readonly login: string;
   readonly ownerId: number;
-                                                             
+
   readonly sid: string;
 };
 
@@ -183,9 +183,7 @@ async function fetchKeySet(env: Env, now: number): Promise<VerificationKeys | un
           cryptoKey: await hmacKey(key.secret, ["verify"]),
           verifyUntil: key.verifyUntil,
         });
-      } catch {
-                                                                                      
-      }
+      } catch {}
     }
 
     return { current: list.current, owner: list.owner, keys };

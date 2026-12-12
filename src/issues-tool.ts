@@ -37,21 +37,21 @@ export const IssuesToolInput = Schema.Struct({
   ]),
 
   project: Schema.optional(Schema.String),
-                                                                                                        
+
   number: Schema.optional(Number),
   title: Schema.optional(Schema.String),
   description: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(Status),
-                                                                                              
+
   comment: Schema.optional(Schema.String),
-                                                                                       
+
   epic: Schema.optional(Schema.NullOr(Number)),
-                                                              
+
   repository: Schema.optional(Schema.String),
   pull_number: Schema.optional(Number),
-                                                                                            
+
   requestId: Schema.optional(Schema.String),
-                                                                                     
+
   after: Schema.optional(
     Schema.Struct({
       updatedAt: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),

@@ -51,7 +51,6 @@ test("each image's hash covers every file its Dockerfile copies", () => {
     assert.ok(image.inputs.includes(dockerfile), `${dockerfile} is an input`);
 
     for (const [instruction, ...args] of copyInstructions(join(root, dockerfile))) {
-                                                                                                   
       if (args.some((arg) => arg.startsWith("--from="))) continue;
 
       const sources = args.filter((arg) => !arg.startsWith("--")).slice(0, -1);

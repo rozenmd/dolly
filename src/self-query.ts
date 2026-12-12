@@ -140,7 +140,6 @@ export const SelfQueryToolInput = Schema.Struct({
 });
 
 export type TranscriptMessage = {
-                                                                                   
   entry: number;
   role: string;
   at?: number;
@@ -163,11 +162,10 @@ export type TranscriptWindow = {
 };
 
 export type TailWindow = {
-                                                             
   messages: TranscriptMessage[];
-                                               
+
   more: boolean;
-                                             
+
   newer: boolean;
 
   bounded?: true;
@@ -178,61 +176,57 @@ export type SessionTail = TailWindow & { session: SavedSession };
 export type SearchResult = {
   total: number;
   hits: Omit<IndexHit, "text">[];
-                                                                                     
+
   quoted: boolean;
   indexedThrough?: number;
   backfillComplete: boolean;
 };
 
 export type HomedSearchHit = {
-                                                                          
   session: string;
 
   seq?: number;
-                                                                                         
+
   entry: number;
   role: "user" | "assistant" | "toolCall" | "toolResult" | "compaction";
   tool?: string;
-                                                                                           
+
   time?: number;
-                                                                                           
+
   snippet: string;
 };
 
 export type HomedSearchApplied = {
-                                                                                         
   repository?: string;
 
   publicOnly?: true;
 };
 
 export type HomedSearchSource = {
-                                                                                                  
   hits: readonly HomedSearchHit[];
-                                                                          
+
   total: number;
 
   partial?: true;
-                                                                                                 
+
   applied?: HomedSearchApplied;
 };
 
 type HomedSearchAnswers = {
   sources: readonly HomedSearchSource[];
-                                                                                                
+
   malformed: boolean;
 };
 
 export type HomedSearchFilter = {
-                                                                           
   query: string;
-                                                                                             
+
   session?: string;
 
   repository?: string;
 
   publicOnly?: true;
-                                                                       
+
   roles: readonly SearchRole[];
   since?: number;
   until?: number;
@@ -243,25 +237,25 @@ export type HomedSearchFilter = {
 export interface SelfQueryDeps {
   usage: (refresh: boolean) => Promise<UsageReport[]>;
   sessions: () => Promise<SavedSession[]>;
-                                                                      
+
   sessionTail: (session: string, window: TranscriptWindow) => Promise<SessionTail | undefined>;
 
   remoteTail: (session: string, window: TranscriptWindow) => Promise<TailWindow | undefined>;
 
   remoteSession: (session: string) => Promise<SavedSession | undefined>;
-                                                              
+
   conversationIds: () => Promise<Map<string, number>>;
-                                                                             
+
   search: (filter: SearchFilter) => Promise<SearchResult>;
 
   homedSearch?: (filter: HomedSearchFilter) => Promise<readonly HomedSearchSource[]>;
-                                                                               
+
   visibilities: (repositories: readonly string[]) => Promise<Record<string, Visibility>>;
-                                                                                                 
+
   attachedRepositories: (conversations: readonly number[]) => Promise<Map<number, string[]>>;
-                                                                
+
   callerRepository: () => Promise<string | undefined>;
-                                                                                              
+
   canReadSessions: () => Promise<boolean>;
   lastUsageRefresh: () => Promise<number | undefined>;
   markUsageRefresh: (at: number) => Promise<void>;
@@ -300,7 +294,6 @@ async function usage(refresh: boolean, deps: SelfQueryDeps) {
       observedAt: iso(report.usage?.observedAt),
       source: report.usage?.source,
       limits: (report.usage?.windows ?? []).map((window) => {
-                                                                          
         const reset = window.resetsAt !== null && window.resetsAt <= now;
 
         return {
@@ -445,7 +438,6 @@ export function boundWindow(
     after?: number | undefined;
   },
 ): TailWindow {
-
   if (tail.bounded && JSON.stringify(tail.messages).length <= limits.maxTotalChars) return tail;
 
   const messages = tail.messages.map((message) => clipMessage(message, limits.maxChars));
@@ -481,7 +473,6 @@ export function boundWindow(
   }
 
   if (messages.length && size() > limits.maxTotalChars) {
-
     const kept = new Set(messages.map((message) => message.entry));
     const originals = tail.messages.filter((message) => kept.has(message.entry));
     const at = (limit: number) => originals.map((message) => clipMessage(message, limit));
@@ -535,7 +526,6 @@ async function readSession(
   const tail = await deps.sessionTail(id, window);
 
   if (tail) {
-                                                                                              
     return await transcriptAnswer(request, deps, tail, LOCAL_PAGE_NOTE, async () => {
       const conversation = localConversation(tail.session.id, await deps.conversationIds());
 
@@ -575,7 +565,7 @@ async function transcriptAnswer(
   deps: SelfQueryDeps,
   tail: SessionTail,
   pageNote: string,
-                                                                                             
+
   exposed: () => Promise<boolean>,
 ) {
   const full = request.full ?? false;
@@ -653,7 +643,6 @@ function localConversation(id: string, conversations: ReadonlyMap<string, number
 }
 
 async function hostedSession(deps: SelfQueryDeps, id: string): Promise<SavedSession | undefined> {
-
   const publicId = parsePublicId(id);
 
   if (publicId === undefined) return undefined;
@@ -662,7 +651,6 @@ async function hostedSession(deps: SelfQueryDeps, id: string): Promise<SavedSess
 }
 
 async function hostedReadSession(deps: SelfQueryDeps, session: SavedSession) {
-
   const privateSession = await privateNote(deps, async () => true);
 
   return {
@@ -837,7 +825,6 @@ async function searchSessions(
   let scope: number[] | undefined;
 
   if (wanted !== undefined || repository || kind !== "all" || request.visibility) {
-
     if (wanted !== undefined && target === undefined && !asksHomed)
       return bySession.has(canonicalSessionId(wanted))
         ? {
@@ -935,7 +922,6 @@ async function searchSessions(
   let mergedSources = 0;
 
   if (merging) {
-
     const proved = publicOnly
       ? sources.filter((source) => source.applied?.publicOnly === true)
       : sources;
@@ -1015,7 +1001,6 @@ async function searchSessions(
     if (asked.malformed || proved.some((source) => source.partial))
       partialReasons.push(FAILED_SOURCE_NOTE);
   } else if (asksHomed) {
-
     partialReasons.push(DEPTH_NOTE);
   }
 

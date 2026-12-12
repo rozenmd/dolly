@@ -119,7 +119,7 @@ it("relays a fresh Browser Run session with clean upgrade headers and closes it 
   );
 
   expect(response.status).toBe(101);
-                                                                                          
+
   expect([...response.headers.keys()]).toEqual([]);
   expect(launch).toHaveBeenCalledWith({
     keepAlive: 60_000,
@@ -143,7 +143,7 @@ it("relays a fresh Browser Run session with clean upgrade headers and closes it 
   expect(closeSession).not.toHaveBeenCalled();
   client.close(1000, "done");
   await closed;
-                                                                                             
+
   await vi.waitFor(() => expect(waitUntil).toHaveBeenCalledTimes(1));
   await settled();
   expect(open.size).toBe(0);

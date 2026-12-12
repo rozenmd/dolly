@@ -12,7 +12,7 @@ export type RowsCallCounts = Record<string, number>;
 export type RowsKeyCounters = RowsCounters & {
   key: string;
   caller: string;
-                                                                                           
+
   statement: string;
 };
 
@@ -20,7 +20,7 @@ export type RowsLogLine = {
   event: "rows_read";
   window_s: number;
   total: RowsCounters;
-                                                               
+
   calls: RowsCallCounts;
   top: RowsKeyCounters[];
   other: RowsCounters;
@@ -30,15 +30,14 @@ export type RowsHour = {
   hour: string;
   since: string;
   total: RowsCounters;
-                                                                                
+
   other: RowsCounters;
   keys: RowsKeyCounters[];
-                                                                                            
+
   calls: RowsCallCounts;
 };
 
 export type RowsReport = {
-                                                                                               
   since: string | null;
   now: string;
 
@@ -53,14 +52,13 @@ export type RowsAllSession = ({ id: string } & RowsObjectTotals) | { id: string;
 export type RowsObjectTotals = { totals: RowsTotals; databaseSize: number };
 
 export type RowsAllReport = {
-                                               
   hours: number;
   owner: RowsReport;
-                                                                                                     
+
   sessions: RowsAllSession[];
-                                                         
+
   total: RowsTotals;
-                                                                                                 
+
   truncated: boolean;
 };
 
@@ -68,7 +66,7 @@ export type RowsSnapshot = {
   since: number;
   windowStart: number;
   keys: RowsKeyCounters[];
-                                                                 
+
   calls: RowsCallCounts;
 };
 
@@ -78,7 +76,7 @@ type StoredHour = {
   total: RowsCounters;
   other: RowsCounters;
   keys: RowsKeyCounters[];
-                                                                
+
   calls?: RowsCallCounts;
 };
 
@@ -242,7 +240,6 @@ function splitKey(key: string): KeyParts {
 }
 
 export class RowsMeter {
-                                                                                   
   readonly sql: SqlStorage;
 
   readonly storage: MeteredStorage;
@@ -250,20 +247,20 @@ export class RowsMeter {
   private readonly target: DurableObjectStorage;
   private readonly labels = new AsyncLocalStorage<string>();
   private readonly counts = new Map<string, RowsCounters>();
-                                                                     
+
   private readonly calls = new Map<string, number>();
   private readonly descriptions = new Map<string, string>();
   private readonly pending: PendingCursor[] = [];
   private readonly openedAt = Date.now();
   private windowStart = this.openedAt;
   private prunedHour?: number;
-                                                         
+
   private readonly queued: PendingWindow[] = [];
-                                                                                            
+
   private openTransactions = 0;
-                                                                                            
+
   private held = 0;
-                                                                             
+
   private writing: Promise<void> = Promise.resolve();
 
   constructor(storage: DurableObjectStorage) {
@@ -308,17 +305,13 @@ export class RowsMeter {
 
       this.calls.set(name, (this.calls.get(name) ?? 0) + 1);
       this.maybeFlush();
-    } catch {
-                                                 
-    }
+    } catch {}
   }
 
   flush(): Promise<void> {
     try {
       this.settlePending();
-    } catch {
-                                                                                          
-    }
+    } catch {}
 
     if (!this.counts.size && !this.calls.size)
       return this.queued.length ? this.drain() : this.writing;
@@ -407,9 +400,7 @@ export class RowsMeter {
       this.closeHour();
 
       key = `${this.labels.getStore() ?? "unscoped"}|${this.describe(query)}`;
-    } catch {
-                                                      
-    }
+    } catch {}
 
     const cursor = target.exec<T>(query, ...bindings);
 
@@ -420,7 +411,7 @@ export class RowsMeter {
 
       this.pending.push(entry);
       this.record(key, { statements: 1, rowsRead: 0, rowsWritten: 0 });
-                                                                                           
+
       this.settle(entry);
       this.maybeFlush();
 
@@ -506,7 +497,6 @@ export class RowsMeter {
       read = entry.cursor.rowsRead;
       written = entry.cursor.rowsWritten;
     } catch {
-                                                                                           
       this.forget(entry);
 
       return;
@@ -602,7 +592,6 @@ export class RowsMeter {
   }
 
   private maybeFlush(): void {
-                                                                                                   
     if (this.held > 0) return;
 
     if (Date.now() - this.windowStart < FLUSH_INTERVAL_MS) return;
@@ -627,7 +616,6 @@ export class RowsMeter {
     calls: RowsCallCounts,
     since: number,
   ): Promise<void> {
-                                                                                                   
     const hour = hourStart(since);
     const key = hourKey(hour);
     const stored = await this.target.get<StoredHour>(key);

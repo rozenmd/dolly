@@ -155,7 +155,7 @@ beforeEach(async () => {
       type: "oauth",
       access: ACCESS,
       refresh: REFRESH,
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -208,7 +208,6 @@ it("delivers a web-started session's message to a web session in its own object,
 }, 60_000);
 
 it("keeps two senders' identical delivery ids apart, so neither message is dropped", async () => {
-
   const first = await webSessionInOwner();
   const second = await webSessionInOwner();
 
@@ -249,7 +248,6 @@ it("still reaches a web session in its own object after the web switch is turned
 }, 60_000);
 
 it("refuses a sender the existing rule does not let reach every session", async () => {
-                                                                                         
   const sender = await webSessionInOwner({ repository: "octo/app" });
   const target = await webSessionInObject();
   const refusal = `No task/session with id \`${target}\`.`;

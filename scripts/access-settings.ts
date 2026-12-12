@@ -25,7 +25,6 @@ export const accessSettingsPath = new URL("../infra/access.generated.json", impo
 
 export function readAccessSettings(path = accessSettingsPath, env = process.env) {
   if (!existsSync(path)) {
-                                                                                            
     if (env.ACCESS_AUD || env.ACCESS_TEAM_DOMAIN || env.WORKERS_CI) {
       return Schema.decodeUnknownSync(BuildAccessSettings)({
         ACCESS_AUD: env.ACCESS_AUD,

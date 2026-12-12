@@ -135,7 +135,7 @@ it("propagates rejected workspace calls without unhandled RPC rejections", async
   await runInDurableObject(sandbox, async (_, state) => {
     await state.storage.put("workspace", config);
   });
-                                                                                               
+
   expect(await sandbox.prepareSettled({ ...config, ref: "other" })).toEqual({
     failure: {
       operation: "workspace.configure",
@@ -331,7 +331,6 @@ function withContainer(
   state: DurableObjectState,
   container: ReturnType<typeof fakeContainer>,
 ) {
-                                                                                             
   const ctx = {
     id: state.id,
     storage: state.storage,

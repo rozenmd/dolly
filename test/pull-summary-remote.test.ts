@@ -497,7 +497,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
     await state.storage.put("github:connected", { app, repositories: [repository] });
@@ -523,7 +523,6 @@ afterEach(async () => {
 });
 
 it("lists a session object's pull request with its state, title and ready badge", async () => {
-
   const warnings = vi.spyOn(console, "warn");
   const { publicId, home } = await remoteChild();
 
@@ -588,7 +587,7 @@ it("answers the row route with the row the list serves, pull fields included", a
   const route = await response.text();
 
   expect(JSON.parse(route)).toEqual(JSON.parse(JSON.stringify(row)));
-                                                                                            
+
   expect(await stored(sessionObjectNameOf(publicId), summaryKey)).toBeUndefined();
 }, 60_000);
 
@@ -616,7 +615,7 @@ it("clears the ready badge when the owner sees it, and keeps it cleared", async 
   const cleared = await listedWithPull(publicId, (settled) => settled.attention === undefined);
 
   expect(cleared.attention).toBeUndefined();
-                                                                                    
+
   expect(cleared.pullRequest?.state).toBe("open");
 
   const renamed = await SELF.fetch(`https://worker/api/sessions/${publicId}/title`, {
@@ -999,7 +998,7 @@ it("publishes the merged pull read and its badge expiry in the feed projection",
     changedFiles: 1,
   });
   expect(projected.row.attention).toMatchObject({ reason: "pr_ready" });
-                                                                                       
+
   expect(projected.expiresAt).toBe(checked + READY_FRESH_MS);
 
   expect(advanceScopes(baselines, 7, 8, [], [projected])).toBe("advanced");
@@ -1066,7 +1065,6 @@ it("converges when the claim lands after the push that named its pull request", 
 }, 60_000);
 
 it("reads no batched pull cache inside a refresh window when nothing is in its own object", async () => {
-
   const created = await owner().createSession({});
 
   if (!("id" in created)) throw new Error("owner could not create a session");
@@ -1084,7 +1082,7 @@ it("reads no batched pull cache inside a refresh window when nothing is in its o
       number: pull.number,
       url: `https://github.com/${repository}/pull/${pull.number}`,
     });
-                                                                          
+
     await agent["ctx"].storage.put(summaryKey, {
       summary: { state: "open", title: summary.title },
       checked: Date.now(),

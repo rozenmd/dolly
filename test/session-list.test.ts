@@ -33,7 +33,7 @@ async function seed() {
     );
 
     await state.storage.put("session:legacy-id", conversation.id);
-                                                                        
+
     await state.storage.delete(`session-meta:${conversation.id}`);
     await harness.commit(async (tx) => {
       const workspace = await tx.doc(ConversationWorkspace, conversation.id);
@@ -41,7 +41,7 @@ async function seed() {
         { repository: "octocat/project", ref: "main" },
         String(conversation.id),
       );
-                                                                
+
       (await tx.doc(SessionIndex)).ids = {};
       await tx.appendEntry(conversation.id, {
         kind: "pi.input",
@@ -66,7 +66,7 @@ it("discovers legacy sessions without browser storage and retains their public I
   const expected = [
     {
       id: "legacy-id",
-                                                                                   
+
       workspaceId: "legacy-id",
       title: "Fix mobile discovery",
       model: "gpt-6-luna",
@@ -74,7 +74,7 @@ it("discovers legacy sessions without browser storage and retains their public I
       repository: "octocat/project",
       ref: "main",
       updatedAt: 259,
-                                                                                 
+
       promptedAt: 259,
       archived: false,
       running: false,
@@ -668,7 +668,6 @@ it("says what a running session is doing, redacted, and tells open sidebars when
   const session = async () => (await list()).find((item) => item.id === id);
 
   try {
-                                                                                      
     await expect
       .poll(async () => (await session())?.activity)
       .toBe("schedule_prompt in 1h · Deploy with [redacted]");
@@ -680,7 +679,7 @@ it("says what a running session is doing, redacted, and tells open sidebars when
       const entry = sessionsFeed["watched"].get(String(conversation));
 
       if (!entry) throw new Error("the running session is not watched");
-                                                                                         
+
       sessionsFeed["clearTrailing"]();
       entry.text = undefined;
       sessionsFeed["dirty"].add(String(conversation));
@@ -717,7 +716,7 @@ it("says what a running session is doing, redacted, and tells open sidebars when
 
     servePage();
     await expect.poll(async () => (await session())?.running).toBe(false);
-                                                     
+
     expect((await session())?.activity).toBeUndefined();
   } finally {
     startStreaming();
@@ -785,7 +784,6 @@ it("keeps a round's running call in reach and folds several sessions' moves into
   };
 
   try {
-                                                                                           
     await expect.poll(() => waiting.size).toBe(3);
     expect(await activities()).toEqual(tags.map((tag) => `schedule_prompt in 5h · ${tag} 5`));
 

@@ -123,7 +123,7 @@ test("a settled tool-only turn opens its work log without a missing-reply notice
   const log = page.locator("details.work-log");
 
   await expect(log).toHaveCount(1);
-                                                                                       
+
   await expect(log).toHaveJSProperty("open", true);
   await expect(log.locator("> summary")).toContainText("Worked");
   await expect(log.locator("> summary")).toContainText("1 step");
@@ -151,7 +151,7 @@ test("a steer starts a new turn without a notice on the tool-only turn before it
 
   await expect(prompts).toHaveCount(2);
   await expect(prompts.nth(1)).toContainText("Also check the logs");
-                                                                                            
+
   await expect(page.getByRole("article", { name: "assistant message" })).toContainText(
     "The logs look clean.",
   );
@@ -226,7 +226,7 @@ test("stopped, failed and interrupted turns keep their own messages", async ({ p
     failed,
     user(9, "Stop and read the issue", 6),
     worked(10, "shell", { command: "cat issue.md" }, "An issue", 7),
-                                                                        
+
     user(12, `Actually, fix the docs\n\n${INTERRUPT_NOTE_BLOCK}`, 8),
   ]);
 
@@ -237,7 +237,7 @@ test("stopped, failed and interrupted turns keep their own messages", async ({ p
   await expect(page.getByText("Task ended without an answer")).toBeVisible();
   await expect(page.getByText("The model request failed with 529.")).toBeVisible();
   await expect(page.getByText("Interrupted to send your next message.")).toBeVisible();
-                                                                                      
+
   await expect(page.getByRole("alert")).toHaveCount(1);
   await noMissingReplyNotice(page);
 });

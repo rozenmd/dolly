@@ -58,7 +58,6 @@ async function askGate(owner: DurableObjectStub<Agent>) {
   try {
     answer = await owner.hasHomes();
   } catch (error) {
-                                                                                                   
     if (!gateFailureLogged) {
       gateFailureLogged = true;
       console.warn("session_home.gate", error);
@@ -73,9 +72,8 @@ async function askGate(owner: DurableObjectStub<Agent>) {
 }
 
 type GateAnswer = {
-                                          
   any: boolean;
-                                                                             
+
   cached: boolean;
 };
 
@@ -90,11 +88,10 @@ async function homesExist(owner: DurableObjectStub<Agent>, write: boolean): Prom
 }
 
 type Destination = {
-                                            
   stub: DurableObjectStub<Agent>;
-                                                                 
+
   homed: boolean;
-                                                                                            
+
   cachedNoHomes: boolean;
 };
 
@@ -103,7 +100,6 @@ async function destination(
   sessionId: string,
   options: { write?: boolean },
 ): Promise<Destination> {
-
   const id = canonicalSessionId(sessionId);
   const publicId = parsePublicId(id);
 
@@ -136,7 +132,6 @@ async function destination(
   try {
     recorded = await owner.homeOf(id);
   } catch (error) {
-                                                                                                    
     if (!homeLookupFailureLogged) {
       homeLookupFailureLogged = true;
       console.warn("session_home.lookup", error);

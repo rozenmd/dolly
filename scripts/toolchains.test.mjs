@@ -86,7 +86,7 @@ test("prefers mise.toml, then .tool-versions, then each tool's own file, and rep
         ["go", "1.22.5", ".tool-versions"],
         ["terraform", "1.9.8", "mise.toml"],
       ],
-                                                                                             
+
       unsupported: ["python"],
     },
   );

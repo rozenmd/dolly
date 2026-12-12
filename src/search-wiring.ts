@@ -35,22 +35,20 @@ export type SearchObject = {
 };
 
 export type HomedSearchObjects = {
-                                                                                           
   count: number;
-                                                                                         
+
   object: (name: string) => SearchObject | undefined;
-                                                                                               
+
   row: (id: string) => SavedSession | undefined;
-                                                                         
+
   secrets: () => Promise<readonly string[]>;
 
   visibilities: (names: readonly string[]) => Promise<Readonly<Record<string, Visibility>>>;
 };
 
 type Candidate = {
-                                                                             
   shard: string;
-                                                                         
+
   session: string;
   hit: SearchHit;
 };
@@ -92,7 +90,6 @@ export async function searchHomed(
       const keep =
         row !== undefined &&
         (publicSessions === undefined || publicSessions.has(session)) &&
-
         (repository === undefined || comparedRepository(row.repository) === repository);
 
       if (!keep) {
@@ -195,7 +192,6 @@ async function publicNow(
   objects: HomedSearchObjects,
   pages: readonly (Page | undefined)[],
 ): Promise<Set<string>> {
-                                                                   
   const echoed = new Map<string, readonly string[]>();
 
   for (const page of pages)
@@ -305,7 +301,6 @@ async function readParts(
   session: string,
   seqs: readonly number[],
 ): Promise<readonly { seq: number; text: string }[]> {
-
   let raw: SearchObjectAnswer | undefined;
 
   try {

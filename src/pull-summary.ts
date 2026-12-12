@@ -30,26 +30,24 @@ export function pullReadyDeadline(cached: CachedPullSummary | undefined, now: nu
 }
 
 export type PullRow = {
-
   summary?: PullRequestSummary | undefined;
-                                                                                    
+
   readySince?: number | undefined;
-                                                                                         
+
   expiresAt?: number | undefined;
 };
 
 export function pullRow(input: {
-                                                                                        
   namesPull: boolean;
-                                                                             
+
   cached?: CachedPullSummary | undefined;
-                                                                                              
+
   now: number;
-                                                                                             
+
   created: boolean;
-                                                                                                  
+
   waitingOn?: string | undefined;
-                                                                                     
+
   running: boolean;
 }): PullRow {
   const { cached, namesPull } = input;

@@ -41,7 +41,7 @@ beforeEach(async () => {
       expires: Date.now() + 3_600_000,
     }),
   );
-                                                                                             
+
   mockFetch(() => {
     throw new Error("no model request expected");
   });
@@ -158,11 +158,11 @@ type Counts = {
   get: number;
   list: number;
   statements: number;
-                                                                          
+
   shardKey: number;
   query: number;
   parts: number;
-                                                                                           
+
   snapshot: number;
   commit: number;
 };
@@ -440,7 +440,7 @@ it("withholds a snippet whose text holds a secret configured after it was pushed
 
   expect(after(1)).not.toBe(SNIPPET_WITHHELD);
   expect(after(2)).toBe(SNIPPET_WITHHELD);
-                                                         
+
   expect(JSON.stringify(queries.mock.calls)).not.toContain(LATER_SECRET);
   expect(JSON.stringify(reads.mock.calls)).not.toContain(LATER_SECRET);
 });
@@ -465,7 +465,7 @@ it("contributes nothing from an object that fails, times out or answers a malfor
   const malformed = await search({ action: "search_sessions", query: "needle" }, caller);
 
   expect(malformed.reply.ok).toBe(true);
-                                                                              
+
   expect(hitsOf(malformed.reply).map((hit) => hit.session)).toEqual([other]);
   expect(malformed.reply.partial).toBe(true);
 
@@ -499,7 +499,7 @@ it("asks every object for a public-only request, and serves only what it can pro
   await push("search-1", privateRow, [{ entry: 5, text: "a private needle" }]);
 
   queries
-                                                                                        
+
     .mockResolvedValueOnce({
       hits: [hit(proved, 3, "a public needle"), hit(privateRow, 5, "a private needle")],
       total: 2,
@@ -509,7 +509,7 @@ it("asks every object for a public-only request, and serves only what it can pro
         [privateRow]: { repositories: ["example-org/public"] },
       },
     })
-                                                                                               
+
     .mockResolvedValueOnce({
       hits: [hit(unproven, 7, "an unproven needle")],
       total: 1,
@@ -531,7 +531,7 @@ it("asks every object for a public-only request, and serves only what it can pro
   );
 
   expect(reply.ok).toBe(true);
-                                                    
+
   expect(counts.query).toBe(2);
   expect(JSON.stringify(queries.mock.calls)).toContain('"publicOnly":true');
 
@@ -551,7 +551,7 @@ it("drops a hit when a repository name the answer lists is private now", async (
     hits: [hit(id, 3, "a public needle")],
     total: 1,
     applied: { publicOnly: true },
-                                                                                    
+
     sessions: { [id]: { repositories: ["example-org/public", "example-org/secret"] } },
   });
   reads.mockResolvedValue({ parts: [] });
@@ -726,11 +726,10 @@ it("calls a batch public only when every repository it names is public now", asy
 
 it("never calls a batch public when the primary is private, unknown or unreadable", async () => {
   const cases = [
-                                  
     { visibility: { "example-org/app": "private" } },
-                                                          
+
     { visibility: { "example-org/app": "unknown" } },
-                                                                               
+
     { visibility: undefined },
   ];
 
@@ -776,7 +775,7 @@ it("never asks an object for a repository filter, and decides it from owner's ro
   const [source] = await sources({ query: "needle", repository: "example-org/wanted" });
 
   expect(JSON.stringify(queries.mock.calls)).not.toContain('"repository"');
-                                                                                                   
+
   expect(source?.hits.map((hit) => hit.session)).toEqual([inside]);
   expect(source?.applied).toBeUndefined();
 });
@@ -1005,6 +1004,6 @@ it("finds a session indexed before metadata existed through a repository filter"
 
   expect(JSON.stringify(queries.mock.calls)).not.toContain('"repository"');
   expect(hitsOf(reply).map((hit) => hit.session)).toEqual([old]);
-                                                                                           
+
   expect(reply.partial).toBe(true);
 });

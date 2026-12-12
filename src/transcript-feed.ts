@@ -11,28 +11,26 @@ import type { TranscriptRole } from "./transcript-index";
 export const FEED_CURSOR_KEY = "search-feed:cursor";
 
 export type FeedRow = {
-                                                                                  
   entryId: number;
-                                                                                   
+
   seq: number;
-                                                    
+
   role: TranscriptRole;
-                                                                     
+
   kind: SearchPart["kind"];
-                                                            
+
   tool?: string;
-                                                                                            
+
   at?: number;
-                                                                                
+
   text: string;
 };
 
 export type FeedPosition = { entryId: number; seq: number };
 
 export type FeedCursor = {
-                                                            
   local: FeedPosition;
-                                                                                                    
+
   pushed: number;
 };
 
@@ -58,11 +56,10 @@ export const FEED_STUCK_REASONS = [
 export type FeedStuckReason = (typeof FEED_STUCK_REASONS)[number];
 
 export type FeedStuck = {
-
   pushed: number;
-                                                                             
+
   reason: FeedStuckReason;
-                                                
+
   at: number;
 };
 
@@ -73,13 +70,12 @@ export const FeedStuckSchema = Schema.Struct({
 });
 
 export type FeedBatch = {
-                                                                                            
   push: SearchPush;
-                                                                                                          
+
   sent: readonly FeedRow[];
-                                                                                                 
+
   next: FeedCursor;
-                                                                                                 
+
   more: boolean;
 };
 
@@ -113,13 +109,12 @@ function sessionMetadata(input: {
 }
 
 export function feedBatch(input: {
-                                                                            
   session: string;
   cursor: FeedCursor;
   rows: readonly FeedRow[];
-                                                                                                      
+
   repositories?: readonly string[];
-                                                                                                   
+
   public?: boolean;
 }): FeedBatch | undefined {
   const parts: SearchPart[] = [];
@@ -172,7 +167,6 @@ export function feedSettled(
   sent: readonly FeedRow[],
   watermark: number,
 ): FeedCursor | undefined {
-
   if (watermark <= cursor.pushed) return cursor;
 
   const reached = sent[watermark - cursor.pushed - 1];

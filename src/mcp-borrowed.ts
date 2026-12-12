@@ -1,4 +1,3 @@
-
 import {
   borrowableGrant,
   currentMcpRecord,
@@ -84,11 +83,11 @@ export class BorrowedMcpStore implements McpStore {
   readonly writable = false;
   private cached: { at: number; state: BorrowedMcpState } | undefined;
   private loading: Promise<BorrowedMcpState> | undefined;
-                                                                                             
+
   private generation = 0;
-                                                                                                   
+
   private readonly catalog = new Map<string, ToolList>();
-                                                                                                  
+
   private readonly seen = new Set<string>();
 
   constructor(
@@ -97,7 +96,7 @@ export class BorrowedMcpStore implements McpStore {
       name: string,
       binding: McpServerBinding,
     ) => Promise<McpGrant | undefined>,
-                                                                                 
+
     private readonly now: () => number = () => Date.now(),
   ) {}
 
@@ -212,7 +211,6 @@ export class BorrowedMcpStore implements McpStore {
         return state;
       })
       .finally(() => {
-                                                                                                
         if (this.loading === loading) this.loading = undefined;
       });
 
@@ -232,7 +230,6 @@ export class BorrowedMcpStore implements McpStore {
   }
 
   private remember(grant: McpGrant) {
-
     this.seen.add(grant.tokens.accessToken);
 
     if (grant.tokens.refreshToken !== undefined) this.seen.add(grant.tokens.refreshToken);

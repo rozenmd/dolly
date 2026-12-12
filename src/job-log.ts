@@ -28,9 +28,9 @@ export type JobLog = {
   total_lines: number;
   start_line: number;
   end_line: number;
-                                                                              
+
   next_offset: number | null;
-                                                                            
+
   errors: { line: number; text: string }[];
   errors_truncated: boolean;
   content: string;

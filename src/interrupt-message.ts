@@ -1,4 +1,3 @@
-
 export const INTERRUPT_NOTE =
   "Delivery note: the user sent this while your previous turn was still " +
   "executing; that turn was interrupted to deliver it. Treat it as a mid-task " +

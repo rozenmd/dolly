@@ -32,7 +32,7 @@ export function Modal({
   children: ReactNode;
   onClose: () => void;
   className?: string;
-                                                                              
+
   bare?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -54,7 +54,6 @@ export function Modal({
       aria-labelledby="modal-title"
       onCancel={onClose}
       onClick={(event) => {
-                                                                   
         if (bare && event.target === event.currentTarget) onClose();
       }}
     >

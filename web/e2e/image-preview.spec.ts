@@ -215,7 +215,7 @@ test("opens sent images from the served screenshot route, including after a relo
     "src",
     `/api/screenshots/png/${hash}`,
   );
-                                                                       
+
   await expect(page.getByText("design.pdf")).toBeVisible();
   await expect(page.getByRole("button", { name: /Preview design/ })).toHaveCount(0);
 

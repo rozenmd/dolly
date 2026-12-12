@@ -89,7 +89,7 @@ export function pruneChildren(
   state: ChildrenState,
   working: ReadonlyMap<string, unknown>,
   keep: string,
-                                                                                             
+
   settledRemote: ReadonlySet<string> = new Set(),
 ) {
   const entries = Object.entries(state.children);
@@ -137,16 +137,16 @@ type ChildFields = {
   model: string;
 
   content?: string;
-                                                                          
+
   title?: string;
-                                                                                  
+
   digest?: string;
-                                                                                       
+
   mode?: ChildMode;
   createdAt?: number;
-                                                                          
+
   lastReportAt?: number;
-                                                                    
+
   notifiedAt?: number;
 
   notifiedRun?: string;
@@ -227,10 +227,9 @@ export const Anchor = defineTask<null, { phase: "done" }, null>({
 const DELIVERY = "app.child-delivery";
 
 export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback"> & {
-                                                                                                  
   spawned?: boolean;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
-                                                                                                                   
+
   startedOn?: { from: string; to: string; returnThinkingLevel: Effort };
 };
 
@@ -305,7 +304,7 @@ type LiveTaskId = Awaited<ReturnType<Tx["scanTasks"]>>["items"][number]["id"];
 
 export async function workingChildren(tx: Tx, parent: ConversationId) {
   const working = new Map<string, LiveTaskId[]>();
-                                                                          
+
   const under = new Map<string, string | null>();
 
   const childOf = async (id: ConversationId) => {
@@ -338,7 +337,6 @@ export async function workingChildren(tx: Tx, parent: ConversationId) {
       { status, background: false },
       { status, kind: DELIVERY },
     ]) {
-
       for (const task of (await scanLive(tx, query)).items) {
         const child = await childOf(task.conversationId);
 
@@ -365,7 +363,7 @@ export async function subtreeOf(
   harness: Harness,
   id: ConversationId,
   context: Context,
-                                                                                       
+
   remote: string[] = [],
 ) {
   const ids = [id];
@@ -535,7 +533,7 @@ export type SpawnResult =
       model: string;
       url: string;
       createdAt: number;
-                                                                                                  
+
       remote?: true;
     }
   | { ok: false; error: string };
@@ -568,28 +566,26 @@ type RemoteSpawn = {
   now: number;
   ownerModel: string | undefined;
   parentWorkspace: WorkspaceState | undefined;
-                                                                                               
+
   childTitle: string;
 };
 
 export type WorkerSettings = {
-                                                                                                  
   model?: string;
   thinkingLevel?: string;
   speed?: Speed;
   autoFallback?: boolean;
-                                                                                          
+
   fallback?: { model: string; thinkingLevel?: string | null; speed?: Speed | null };
-                                                                                                       
+
   startedOn?: { from: string; reason: string };
-                                                                                                   
+
   error?: string;
 };
 
 export type ParentReport = {
-                                                                                   
   to: string;
-                                                                                  
+
   send(input: {
     message: string;
     deliveryId: string;
@@ -597,15 +593,14 @@ export type ParentReport = {
 };
 
 export type CoordinationDeps = {
-
   depth?: (id: ConversationId) => Promise<number | undefined>;
 
   worker?: (id: ConversationId) => Promise<boolean | undefined>;
 
   report?: () => ParentReport | undefined;
-                                                                                                  
+
   repository?: (name: string, context: Context) => Promise<string>;
-                                                                                                     
+
   reachesAll?: (id: ConversationId) => Promise<boolean>;
 
   issueLink?: (input: {
@@ -621,7 +616,7 @@ export type CoordinationDeps = {
 
   deliverFrom?: (input: {
     to: string;
-                                                                                                          
+
     requestId: string;
     content: string;
     whenBusy?: "steer" | "followUp";
@@ -636,13 +631,13 @@ export type CoordinationDeps = {
     lines: number,
     readOnly: () => Promise<boolean>,
   ) => Promise<RemoteStatus | { error: string } | undefined>;
-                                                                                                        
+
   stopped?: (id: ConversationId) => Promise<void>;
 
   cancelElsewhere?: (id: string) => Promise<string | undefined>;
-                                         
+
   link?: (id: string) => Promise<string>;
-                                                    
+
   title?: (id: ConversationId) => Promise<string | undefined>;
 
   childrenAskOwner?: (id: ConversationId) => Promise<boolean>;
@@ -654,7 +649,7 @@ export type CoordinationDeps = {
   ) => Promise<Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback">>;
 
   modelUnavailable?: (model: string) => Promise<string | undefined>;
-                                                                                           
+
   alias?: (id: string) => Promise<ConversationId | undefined>;
 
   spawned?: (id: ConversationId, createdAt: number, start: ChildStart) => Promise<void>;
@@ -795,9 +790,7 @@ export class Coordination {
         const status = await remote.status(publicId, 1, { stateOnly: true });
 
         if (status.state !== "running") settled.add(publicId);
-      } catch {
-                                                       
-      }
+      } catch {}
     }
 
     return settled;
@@ -823,9 +816,7 @@ export class Coordination {
 
         pruneChildren(state, working, key, settled);
       }, context);
-    } catch {
-                                                                                                  
-    }
+    } catch {}
   }
 
   private now() {
@@ -879,7 +870,6 @@ export class Coordination {
     const target = indexed(id) ?? (alias === undefined ? undefined : indexed(String(alias)));
 
     if (target === undefined) {
-
       const hosted = await this.hostedChild(caller, id, context);
 
       if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
@@ -1251,7 +1241,7 @@ export class Coordination {
         const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
         await configure(tx, child.id, {
           model: { provider: modelProvider(model), modelId: model },
-                                                                                  
+
           ...(thinkingLevel !== undefined && { thinkingLevel }),
         });
 
@@ -1375,7 +1365,6 @@ export class Coordination {
         const existing = state.children[input.requestId];
 
         if (existing !== undefined)
-                                                                                               
           return samePrompt(existing, input.prompt, digest) &&
             (ownerModel === undefined || existing.model === model)
             ? { state: "recorded", existing: { ...existing } }
@@ -1410,7 +1399,7 @@ export class Coordination {
 
     const { workspace, checkout } = childWorkspace({
       parent: parentWorkspace,
-                                                                                                 
+
       parentId: parentWorkspaceName,
 
       childId: REMOTE_CHILD_PLACEHOLDER,
@@ -1440,7 +1429,7 @@ export class Coordination {
         ...(thinkingLevel !== undefined && { thinkingLevel }),
         prompt: buildChildSessionPrompt({
           prompt: input.prompt,
-                                                                                                  
+
           parentSessionId: parentAddress,
           checkout,
         }),
@@ -1549,7 +1538,6 @@ export class Coordination {
       const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
 
       if (homed !== undefined)
-
         return yield* attempt("session.homed_deliver", () =>
           this.deliverToObject(caller, input, homed, "Session"),
         ).pipe(
@@ -1748,7 +1736,6 @@ export class Coordination {
           if (!remote) return;
 
           try {
-                                                                                              
             const status = await remote.status(refOf(child), 1, { stateOnly: true });
 
             found.set(refOf(child), status.state === "running" ? "running" : "idle");
@@ -1995,7 +1982,7 @@ export class Coordination {
       ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
 
       ...(reply.trim() && { lastAssistant: lastReplyTail(redact(reply, secrets)) }),
-                                                                                              
+
       tail: transcriptTail(entries, lines, (text) => redact(text, secrets)).split("\n"),
       evidence,
     } satisfies RemoteStatus;
@@ -2032,7 +2019,6 @@ export class Coordination {
       const elsewhere = this.deps.cancelElsewhere;
 
       if (elsewhere !== undefined && this.deps.elsewhereId?.(id) === true) {
-
         const answered = yield* Effect.orElseSucceed(
           attempt("session.cancel_elsewhere", () => elsewhere(id)),
           () => undefined,
@@ -2062,7 +2048,6 @@ export class Coordination {
 
   stopTask(target: ConversationId, id: string, context: Context = BACKGROUND_CONTEXT) {
     return Effect.gen({ self: this }, function* (this: Coordination) {
-
       const hosted: string[] = [];
 
       const ids = yield* attempt("target.subtree", () =>
@@ -2107,7 +2092,6 @@ export class Coordination {
               try {
                 state = (await remote.status(publicId, 1, { stateOnly: true })).state;
               } catch {
-                                                                                     
                 state = "running";
               }
 
@@ -2193,10 +2177,10 @@ export class Coordination {
   notifyRemoteParentOfFailedRun = async (input: {
     parent: ConversationId;
     child: string;
-                                                                                             
+
     runKey: string;
     error: string;
-                                                                                        
+
     evidence?: string;
     now: number;
   }): Promise<
@@ -2267,7 +2251,6 @@ export class Coordination {
         replay: "safe",
         executionMode: "sequential",
         execute: async (input, api, context) => {
-
           const result = await run(
             this.spawn(
               api.conversationId,

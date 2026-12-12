@@ -13,7 +13,7 @@ const chief = {
   chief: true,
   model: "gpt-6-sol",
   repository: "",
-                                                      
+
   updatedAt: now - 30 * 86_400_000,
   archived: false,
 };
@@ -195,7 +195,7 @@ test("lists each session the chief spawns as a workspace of its repository, mark
     {
       id: "delegated",
       parentId: "chief",
-                                                                   
+
       workspaceId: "chief",
       title: "Fix the sidebar grouping",
       model: "gpt-6-sol",
@@ -302,10 +302,10 @@ test("lists orchestrators in their own section below the chief of staff, and sta
 
   const chiefList = page.getByRole("navigation", { name: "Chief of staff", exact: true });
   const orchestrators = page.getByRole("navigation", { name: "Orchestrators", exact: true });
-                                         
+
   await expect(chiefList.locator(".workspace-row")).toHaveCount(1);
   await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
-                                                                               
+
   await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
   await expect(orchestrators.locator(".workspace-child")).toHaveText(/Add rate limit headers/);
 
@@ -362,7 +362,7 @@ test("shows an orchestrator's status, not a pull request, while its workers keep
       updatedAt: now - 60_000,
       createdAt: now - 86_400_000,
       archived: false,
-                                                                
+
       pullRequest: pull(41),
     },
     {
@@ -489,7 +489,7 @@ test("archives a worker under an orchestrator, leaving the orchestrator and its 
       parentId: "api",
       title: "Document the pagination cursors",
       model: "gpt-6-sol",
-                                                                 
+
       repository: "octocat/docs",
       updatedAt: now - 40_000,
       createdAt: now - 45_000,
@@ -509,7 +509,7 @@ test("archives a worker under an orchestrator, leaving the orchestrator and its 
   });
 
   await expect(workers.locator(".workspace-child")).toHaveCount(2);
-                                                    
+
   await expect(workers.getByRole("button", { name: /^Pin/ })).toHaveCount(0);
 
   await expect(archive).toHaveCSS("opacity", "0");
@@ -526,7 +526,7 @@ test("archives a worker under an orchestrator, leaving the orchestrator and its 
   await expect.poll(() => updates).toEqual([{ id: "cursors", body: { archived: true } }]);
   await expect(workers.locator(".workspace-child")).toHaveCount(1);
   await expect(workers).not.toContainText("Document the pagination cursors");
-                                                                
+
   await expect(orchestrators.locator(".workspace-row")).toHaveText(/Own the public API/);
   await expect(workers).toContainText("Add rate limit headers");
 
@@ -588,13 +588,13 @@ test("archives an orchestrator from its session, never from its sidebar row", as
 
   await orchestrators.getByRole("button", { name: "Show workers of Own the public API" }).click();
   await api.hover();
-                                                                                          
+
   await expect(
     api.getByRole("button", { name: "Rename workspace: Own the public API", exact: true }),
   ).toHaveCSS("opacity", "1");
   await expect(api.getByRole("button", { name: /^Pin workspace/ })).toHaveCount(0);
   await expect(api.getByRole("button", { name: /^Archive workspace/ })).toHaveCount(0);
-                                                                                                   
+
   await expect(api.locator(".workspace-row")).toHaveCSS("padding-right", "36px");
 
   const worker = orchestrators
@@ -716,6 +716,6 @@ test("a pending worker archive doesn't pull the owner away from the session they
 
   release();
   await expect(workers.locator(".workspace-child")).toHaveCount(1);
-                                                                   
+
   await expect(page).toHaveURL(/\/session\/worker-1$/);
 });

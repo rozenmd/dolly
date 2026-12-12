@@ -7,9 +7,8 @@ import { VERDICT_INSTRUCTION, type LastReview } from "./review-handoff";
 import { PUBLIC_WRITE_RULE } from "./repository-privacy";
 
 export type ThreadComment = {
-                                                                     
   id: number | null;
-                                                             
+
   review: number | null;
   author: string;
   bot: boolean;
@@ -30,12 +29,12 @@ export type PullReviewContext = {
   author: string;
   body: string;
   baseRef: string;
-                                           
+
   self: string;
-                                             
+
   discussion: readonly { author: string; bot: boolean; body: string; createdAt: string }[];
   threads: readonly ReviewThread[];
-                                         
+
   reviews: readonly {
     id: number | null;
     author: string;
@@ -111,9 +110,9 @@ export type PriorFinding = {
   path: string;
   title: string;
   reply?: string;
-                                                                                            
+
   id: number | null;
-                                                          
+
   resolved: boolean;
 };
 
@@ -181,7 +180,6 @@ Converge, don't escalate:
 Close the threads you have settled: for each of your findings marked "thread open" below whose fix you checked and found correct (or whose author's rationale you accept), call github resolve_review_thread with the repository, PR number and that thread's comment id, once per thread. Never resolve a thread whose finding still holds, and leave human reviewers' threads alone. Resolving is bookkeeping, not a substitute for your review: still publish it.`;
 
 export function priorReviewSection(opts: {
-                                                              
   rounds?: number;
   lastReview?: LastReview;
   priorFindings: readonly PriorFinding[];

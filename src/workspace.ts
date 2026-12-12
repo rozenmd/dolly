@@ -134,7 +134,6 @@ export function selectRepository(
     );
 
   if (!existing) {
-                                                                      
     const config = workspaceConfig(
       { ...input, networkHosts: state.config?.networkHosts ?? [] },
       id,
@@ -142,7 +141,6 @@ export function selectRepository(
     );
 
     if (!state.config && input.action === "checkout") state.config = config;
-
     else state.attached = [...(state.attached ?? []), config];
   }
 
@@ -270,7 +268,7 @@ export function pinReviewWorkspace(
 
 export function workspacePrompt(
   state: WorkspaceState | null | undefined,
-                                                                                  
+
   visibility: Readonly<Record<string, Visibility>> = {},
 ) {
   const active = activeWorkspace(state, "context")?.config;
@@ -312,9 +310,9 @@ export type WorkspaceSnapshot = { id: string; turnId?: string; savedAt?: number 
 
 export type WorkspaceRestore = {
   restoredAt: number;
-                                                                      
+
   unsavedSince: number;
-                                                                                          
+
   snapshot: WorkspaceSnapshot | null;
   ref: string;
   branch: string;
@@ -380,7 +378,6 @@ export function checkoutScript(config: WorkspaceConfig) {
 export const PUSH_SCAN_LIMIT = 24_000;
 
 export function pushScanScript(names: readonly string[], revisions: readonly string[]) {
-                                                                               
   const patterns = names
     .map((name) => `-e ${shellQuote(`.?${name.replace(/[^A-Za-z0-9/_-]/g, "\\$&")}.{0,2}`)}`)
     .join(" ");

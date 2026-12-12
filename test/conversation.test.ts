@@ -88,7 +88,7 @@ it("promotes the original queued input atomically without duplication or crossin
   try {
     const first = await send("Work on this");
     await expect.poll(() => model.mock.calls.length).toBeGreaterThan(0);
-                                                                                                 
+
     const queued = await queueInput(id, "Actually, use pnpm", "followUp", true);
     const later = await queueInput(id, "Then run tests", "followUp", true);
 
@@ -937,7 +937,7 @@ it.each([
     const other = await SELF.fetch("https://worker/api/sessions", { method: "POST", headers });
     expect(other.status).toBe(201);
     expect(await other.json()).toMatchObject({ model: "gpt-6-luna" });
-                                                                                     
+
     await abortAllDurableObjects();
 
     const body = JSON.stringify({
@@ -969,7 +969,7 @@ it.each([
     expect(transcript.status).toBe(200);
     expect(transcript.headers.get("Content-Type")).toContain("application/json");
     const snapshot = await transcript.json();
-                                                                                              
+
     const browserSnapshot = Schema.decodeUnknownSync(Snapshot)(snapshot);
     expect(browserSnapshot.entries.length).toBeGreaterThan(0);
     expect(
@@ -1049,7 +1049,7 @@ it("switches an existing session's model, refusing providers that aren't connect
 
   const switched = await settings({ model: "gpt-6-sol" });
   expect(switched.status).toBe(200);
-                                                                            
+
   expect(await switched.json()).toEqual({ model: "gpt-6-sol", thinkingLevel: "high" });
   expect(await current()).toEqual({ model: "gpt-6-sol", thinkingLevel: "high" });
 
@@ -1072,7 +1072,6 @@ it("switches an existing session's model, refusing providers that aren't connect
 });
 
 it("keeps a compaction summary out of the rail's prompt index", async () => {
-                                                                                              
   mockFetch(async () =>
     Response.json({ error: { message: "Model unavailable" } }, { status: 400 }),
   );

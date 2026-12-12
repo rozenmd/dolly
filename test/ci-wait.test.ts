@@ -154,27 +154,27 @@ type FakeGitHub = {
     state: string;
     merged: boolean;
     sha: string;
-                                                                      
+
     mergeable?: boolean | null;
     mergeableState?: string;
-                                                                                                    
+
     draft?: boolean;
     user?: string;
   };
   checks: Check[];
   run?: Run;
-                                                                                               
+
   reads: number;
   pulls: number;
   graphql: number;
-                                              
+
   opened: number;
-                                                                              
+
   reviews: FakeReview[];
   threads: FakeThread[];
-                                                                                            
+
   reviewReads: number;
-                                                                         
+
   summaryDown?: boolean;
   pullUnavailable?: boolean;
 };
@@ -585,7 +585,7 @@ async function at(ms: number) {
   await abortAllDurableObjects();
   vi.spyOn(Date, "now").mockImplementation(() => started.at + ms);
   await runDurableObjectAlarm(env.AGENT.getByName("owner"));
-                                                                              
+
   await new Promise((resolve) => setTimeout(resolve, 150));
 }
 
@@ -614,7 +614,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                            
+
       expires: Date.now() + 30 * 86_400_000,
     });
     await state.storage.put("github:connected", {
@@ -846,7 +846,7 @@ it(
   { timeout: 20_000 },
   async () => {
     github.checks = [pending("test")];
-                                               
+
     github.pull.mergeable = null;
     github.pull.mergeableState = "unknown";
     const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
@@ -916,7 +916,7 @@ it(
 
 it("passing checks wait for mergeability; a conflict found with review feedback doesn't settle them", async () => {
   github.checks = [done("lint", "success"), done("test", "success")];
-                                                                    
+
   github.pull.mergeable = null;
   github.pull.mergeableState = "unknown";
   const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
@@ -1137,7 +1137,7 @@ it("waits for the automatic review on a draft a session opened, like any other p
   });
 
   expect(created.status).toBe(201);
-                                                                                                 
+
   github.pull.draft = true;
   github.checks = [done("lint", "success"), done("test", "success")];
   const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
@@ -1168,7 +1168,7 @@ it("doesn't wait for a review that never comes on someone else's draft", async (
   });
 
   expect(created.status).toBe(201);
-                                                                                              
+
   github.pull.draft = true;
   github.pull.user = "trusted";
   github.checks = [done("lint", "success"), done("test", "success")];
@@ -1721,7 +1721,7 @@ it("a pull_request webhook updates the sidebar's PR state before the cache expir
       pull_request: { merged: true, head: { sha: "a".repeat(40) } },
     }),
   ).toBe(202);
-                                                                                        
+
   await expect.poll(() => feed.messages.length, { timeout: 4000 }).toBeGreaterThan(0);
   expect(feed.messages.some((message) => JSON.parse(message).type === "sessions")).toBe(true);
   expect((await state())?.state).toBe("merged");
@@ -1896,7 +1896,7 @@ it("a pull request isn't ready until the automatic review of its head has posted
   const id = await root();
   await prompt(id, "Open a PR");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
-                                                                                                
+
   await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
 
   const listed = async () =>
@@ -1970,7 +1970,7 @@ it("a pull request with no checks on its head is never ready", async () => {
   const id = await root();
   await prompt(id, "Open a PR");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Opened");
-                                                 
+
   await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
 
   const listed = async () =>

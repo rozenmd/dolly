@@ -33,31 +33,31 @@ export type WorkspaceRow = {
   title: string;
   repository: string;
   updatedAt: number;
-                                                                                    
+
   promptedAt?: number;
   running: boolean;
   archived?: boolean;
-                                                                                     
+
   pinnedAt?: number;
   pullRequest?: SavedSession["pullRequest"];
-                                                                                           
+
   attention?: RowAttention | undefined;
-                                                         
+
   automationRun?: string;
-                                                                                                 
+
   from?: string;
-                                                                                   
+
   chief?: boolean;
-                                                                                            
+
   orchestrator?: boolean;
   createdAt?: number;
-                                                                                  
+
   children?: readonly WorkspaceChild<SavedSession["pullRequest"]>[];
-                                                                               
+
   archivedChildren?: readonly (WorkspaceChild<SavedSession["pullRequest"]> & {
     repository: string;
   })[];
-                                                                                                 
+
   worker?: boolean;
 };
 
@@ -215,12 +215,12 @@ function SidebarRow({
 }: {
   row: WorkspaceRow;
   active: boolean;
-                                                
+
   session: string;
   now: number;
-                                                                                                   
+
   workersShown: boolean;
-                                                                                         
+
   workersLocked: boolean;
   onToggleWorkers: (id: string) => void;
   onSelect: (id: string) => void;
@@ -232,7 +232,7 @@ function SidebarRow({
 }) {
   const pinned = Boolean(row.pinnedAt);
   const allChildren = row.archived ? [] : (row.children ?? []);
-                                                                                                   
+
   const collapsible = Boolean(row.orchestrator) && !row.archived;
   const collapsed = collapsible && !workersShown;
 
@@ -248,7 +248,6 @@ function SidebarRow({
   const rename = useTitleEdit((title) => onRename(row.id, title), rowButton);
 
   const toggleWorkers = () => {
-                                                                                          
     const active = document.activeElement;
     const focused = active instanceof Element ? active.closest("[data-child-id]") : null;
     const kept = visibleWorkers(allChildren, { expanded: false, open: session })[0];
@@ -307,7 +306,7 @@ function SidebarRow({
             <RowStatus row={row} />
             <RepoBadge repository={row.repository} />
             <span className="workspace-title">{row.title}</span>
-            {                                                                                     }
+            {}
             {collapsed && workerCount > 0 && (
               <span className="workspace-worker-count">
                 {workerCount}
@@ -334,7 +333,7 @@ function SidebarRow({
                 <SparklesIcon />
               </span>
             )}
-            {                                                                                        }
+            {}
             <span className="workspace-time">
               {ago(row.archived ? row.updatedAt : ownerPromptAt(row), now)}
             </span>
@@ -351,7 +350,7 @@ function SidebarRow({
             >
               <PencilSquareIcon />
             </IconButton>
-            {                                                                                       }
+            {}
             {!row.orchestrator && (
               <IconButton
                 label={`${pinned ? "Unpin" : "Pin"} workspace: ${row.title}`}
@@ -362,7 +361,7 @@ function SidebarRow({
                 <PinIcon off={pinned} />
               </IconButton>
             )}
-            {                                                                                         }
+            {}
             {!row.orchestrator && (
               <IconButton
                 label={`Archive workspace: ${row.title}`}
@@ -384,7 +383,6 @@ function SidebarRow({
           hidden={children.length === 0}
         >
           {children.flatMap((child, index) => [
-                                                                                                
             ...(!collapsed && child.tab && child.tab.id !== children[index - 1]?.tab?.id
               ? [
                   <li key={`tab-${child.tab.id}`} className="workspace-children-tab">
@@ -467,21 +465,21 @@ export function Sidebar({
 }: {
   rows: readonly WorkspaceRow[];
   selected: string;
-                                                                                 
+
   session: string;
   connected: boolean;
-                                                                                       
+
   loading: boolean;
   open: boolean;
   feed: boolean;
-                                                         
+
   issuesOpen: boolean;
-                                                                      
+
   issues?: { readonly count: number };
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
-                                                                      
+
   onArchiveSession: (id: string) => void;
   onPin: (id: string) => void;
   onRename: SidebarRename;
@@ -491,9 +489,9 @@ export function Sidebar({
   onClose: () => void;
   onFeed: () => void;
   onIssues: () => void;
-                                                                                
+
   onScope?: (scope: "active" | "archived" | "search") => void;
-                                                                             
+
   archivedCount?: number;
 }) {
   const [searching, setSearching] = useState(false);
@@ -501,11 +499,11 @@ export function Sidebar({
   const [archived, setArchived] = useState(false);
   const [showOlder, setShowOlder] = useState(false);
   const [chiefOpen, toggleChief] = useChiefSectionOpen();
-                                                                                              
+
   const [expandedOrchestrators, setExpandedOrchestrators] = useState(readExpandedOrchestrators);
   const now = Date.now();
   const chief = rows.find((row) => row.chief);
-                                                                                     
+
   const leads = rows.filter((row) => row.orchestrator && !row.chief && !row.archived);
 
   const workspaces = rows.filter((row) => row !== chief && !leads.includes(row));
@@ -544,7 +542,7 @@ export function Sidebar({
   const orchestrators = archived ? [] : leads.filter(matches).sort(SECTION_ORDER.orchestrators);
 
   const pinned = archived ? [] : lists.pinned.filter(matches);
-                                                                                                
+
   const chiefExpanded = chiefOpen || searched;
 
   const fromChief = archived
@@ -554,7 +552,6 @@ export function Sidebar({
   const older = owned.older + (chiefExpanded ? delegated.older : 0);
 
   const toggleWorkers = (id: string) => {
-                                                                                               
     const live = rows.map((row) => row.id);
 
     setExpandedOrchestrators(toggleExpandedOrchestrator(id, expandedOrchestrators, live));
@@ -656,7 +653,7 @@ export function Sidebar({
             />
           </nav>
         )}
-        {                                                                                                            }
+        {}
         {connected && !archived && (orchestrators.length > 0 || !searched) && (
           <>
             <div className="sidebar-heading">
@@ -701,7 +698,7 @@ export function Sidebar({
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
-                                                                                             
+
               onScope?.("search");
             }}
             onKeyDown={(event) => {

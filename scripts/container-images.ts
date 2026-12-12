@@ -9,13 +9,12 @@ const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const revision = "1";
 
 export interface ContainerImage {
-                                                         
   readonly repository: string;
-                                                                                                  
+
   readonly context: string;
-                                                                                          
+
   readonly dockerfile: string;
-                                                                                           
+
   readonly inputs: readonly string[];
 }
 
@@ -85,9 +84,8 @@ export function containerImageReference(image: ContainerImage) {
 export const prebuiltImagesPath = join(repositoryRoot, ".cloudflare", "prebuilt-images.json");
 
 export interface PrebuiltImage {
-                                                                                         
   readonly tag: string;
-                                                                          
+
   readonly reference: string;
 }
 
@@ -157,11 +155,10 @@ function cf(args: string[], capture: boolean) {
 }
 
 export interface Registry {
-                                           
   readonly origin: string;
-                                                                              
+
   readonly accountId: string;
-                                                  
+
   readonly authorization: string;
 }
 
@@ -204,7 +201,7 @@ function registryFromCf(): Registry {
   return {
     origin: `https://${credentials.registry_host}`,
     accountId: credentials.account_id,
-                                                                                         
+
     authorization: `Basic ${Buffer.from(`v1:${credentials.password}`).toString("base64")}`,
   };
 }
@@ -241,7 +238,7 @@ export async function manifestDigest(registry: Registry, repository: string, tag
 
 export async function ensurePushed(
   image: ContainerImage,
-                                                                                            
+
   registry: () => Registry,
   build = (reference: string) =>
     void cf(["containers", "build", image.context, "--tag", reference, "--push"], false),

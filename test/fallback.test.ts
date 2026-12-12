@@ -642,7 +642,6 @@ it("classifies each provider's failures: usage, transient and other", () => {
   const now = Date.UTC(2026, 11, 8, 10, 0, 0);
 
   const cases: [Parameters<typeof modelError>[0], string, ReturnType<typeof modelError>][] = [
-                                                                    
     [
       "openai",
       '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}',
@@ -658,19 +657,19 @@ it("classifies each provider's failures: usage, transient and other", () => {
       "has reached their Subscription Sharing usage limit",
       { kind: "usage", resetsAt: undefined },
     ],
-                                                                                                    
+
     [
       "openai",
       '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached. Please try again later.","resets_in_seconds":3600}}',
       { kind: "usage", resetsAt: now + 3_600_000 },
     ],
-                                                                            
+
     [
       "openai",
       '{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details"}}',
       { kind: "usage", resetsAt: undefined },
     ],
-                                                                                                  
+
     [
       "openai",
       'Quota exceeded for quota metric "Generate requests per minute" and limit "Requests per minute" of service "generativelanguage.googleapis.com"',
@@ -681,17 +680,17 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded: 20 requests per minute"}}',
       { kind: "transient" },
     ],
-                                                                                       
+
     [
       "openai",
       'Quota exceeded for quota metric "tokens per day" and limit "Tokens per day" of service "generativelanguage.googleapis.com"',
       { kind: "usage", resetsAt: undefined },
     ],
-                                                                                        
+
     ["openai", "Rate limit reached for requests", { kind: "transient" }],
-                                                                 
+
     ["openai", "429", { kind: "transient" }],
-                                                             
+
     [
       "openai",
       '{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}',
@@ -699,7 +698,7 @@ it("classifies each provider's failures: usage, transient and other", () => {
     ],
     ["openai", '503 {"error":{"message":"Service unavailable"}}', { kind: "transient" }],
     ["openai", "fetch failed", { kind: "transient" }],
-                                                                                                     
+
     [
       "openai",
       "OpenAI Responses stream ended before a terminal response event",
@@ -715,7 +714,7 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"error":{"type":"invalid_request_error","message":"Unsupported parameter: temperature"}}',
       { kind: "other" },
     ],
-                                                                                  
+
     [
       "anthropic",
       "You've hit your session limit · resets 12:50pm (UTC)",
@@ -751,13 +750,13 @@ it("classifies each provider's failures: usage, transient and other", () => {
       '{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be positive"}}',
       { kind: "other" },
     ],
-                                                                                                                    
+
     [
       "opencode-go",
       "429 rate-limited: the 5-hour limit is used up",
       { kind: "usage", resetsAt: undefined },
     ],
-                                                                                    
+
     [
       "opencode-go",
       'opencode-go API error (429): {"error":{"type":"GoUsageLimitError","message":"Weekly limit reached. Enable available balance usage to continue."}}',
@@ -787,7 +786,7 @@ it("reads a reset time only from a payload that gives one", () => {
       now,
     ),
   ).toBe(now + 3_600_000);
-                                                                          
+
   expect(resetAt('{"error":{"code":"insufficient_quota"}}', now)).toBeUndefined();
   expect(resetAt("limit reached", now)).toBeUndefined();
 });

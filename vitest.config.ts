@@ -31,13 +31,12 @@ export default defineConfig({
     }),
   ],
   test: {
-
     isolate: false,
     setupFiles: ["./test/setup.ts"],
     sequence: { sequencer: TimingSequencer },
     onConsoleLog: (log) => !EXPECTED_FAILURE_LOG.test(log),
     include: ["test/*.test.ts"],
-                                                                        
+
     fsModuleCache: false,
   },
 });

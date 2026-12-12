@@ -54,7 +54,7 @@ export const SlackDelivery = Schema.Struct({
   threadTs: Ts,
   user: SlackId,
   text: Schema.String,
-                                                                              
+
   reply: Schema.Boolean,
   files: Schema.Array(
     Schema.Struct({

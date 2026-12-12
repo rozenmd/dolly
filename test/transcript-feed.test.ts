@@ -296,7 +296,7 @@ it("builds one contiguous push of at most 64 parts and says when rows are left o
   expect(batch?.push.parts.map((part) => part.seq)).toEqual(
     Array.from({ length: 64 }, (_, index) => index + 1),
   );
-                                                                                    
+
   expect(batch?.push.parts.map((part) => part.text)).toEqual(rows.slice(0, 64).map((r) => r.text));
   expect(batch?.more).toBe(true);
   expect(batch?.next).toEqual({ local: { entryId: 64, seq: 1 }, pushed: 64 });
@@ -459,14 +459,14 @@ it("settles the cursor on the part the shard's watermark names, and never guesse
     local: { entryId: 11, seq: 1 },
     pushed: 102,
   });
-                                                                            
+
   expect(feedSettled(cursor, batch.sent, 103)).toEqual({
     local: { entryId: 12, seq: 1 },
     pushed: 103,
   });
-                                                                                            
+
   expect(feedSettled(cursor, batch.sent, 100)).toBe(cursor);
-                                                                                                  
+
   expect(feedSettled(cursor, batch.sent, 104)).toBeUndefined();
 });
 

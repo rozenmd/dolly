@@ -1,4 +1,3 @@
-
 declare const publicSessionId: unique symbol;
 
 export type PublicSessionId = string & { readonly [publicSessionId]: true };

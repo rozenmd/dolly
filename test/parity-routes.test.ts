@@ -57,7 +57,6 @@ forEachHome(
     };
   },
   {
-                                                                                             
     baseline: (observation) => {
       expect(observation.sent).toEqual({ status: 202, accepted: true });
       expect(observation.transcript).toEqual({
@@ -117,7 +116,6 @@ forEachHome(
     };
   },
   {
-                                                                                                   
     baseline: (observation) => {
       expect(observation.sent).toEqual({ status: 202, accepted: true });
       expect(observation.stopped).toEqual({ status: 200, state: "aborted" });
@@ -158,7 +156,6 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation.renamed).toEqual({ status: 200, title: "Parity rename" });
       expect(observation.archived).toEqual({ status: 200, archived: true });
@@ -215,7 +212,6 @@ forEachHome(
     if (row === undefined) throw new Error(`no sidebar row for ${home.publicId}`);
 
     return {
-
       created: {
         status: created.status,
         fields: Object.keys(created.body).sort(),
@@ -460,7 +456,7 @@ it("masks the row fields only owner's facts sanitizer masks", async () => {
       repository: "octocat/[redacted]",
       ref: "[redacted]",
     });
-                                                                                       
+
     expect(JSON.parse(body)).toEqual(
       JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
     );
@@ -518,9 +514,9 @@ it("reads owner's secret list once per row request on an idle object", async () 
   const delta = (key: string) => (after[key] ?? 0) - (before[key] ?? 0);
 
   expect(delta("ownerServices.secrets")).toBe(1);
-                                                                               
+
   expect(delta("ownerServices.rowOrigin")).toBe(1);
-                                              
+
   expect(delta("remoteSessionRow")).toBe(0);
 }, 60_000);
 
@@ -602,7 +598,7 @@ it("masks a row with the secrets owner has now, not the borrow it took a minute 
 
     expect(body).not.toContain(secret);
     expect(JSON.parse(body)).toMatchObject({ title: "Investigation of [redacted]" });
-                                                                                                
+
     expect(JSON.parse(body)).toEqual(
       JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
     );
@@ -680,7 +676,7 @@ it("answers a chief's child row from its own workspace, as owner does", async ()
     expect(row.workspaceId).not.toBe(chiefWorkspace);
 
     expect(row.automation).toBeUndefined();
-                                                                     
+
     expect(JSON.parse(JSON.stringify(row))).toEqual(
       JSON.parse(JSON.stringify(await ownerStub().remoteSessionRow(home.publicId))),
     );
@@ -743,12 +739,11 @@ forEachHome(
     };
   },
   {
-
     baseline: (observation) => {
       expect(observation).toEqual({
         id: "the session",
         parentId: "the parent",
-                                                                                                
+
         workspaceId: "<id>",
         joinsParentWorkspace: true,
         repository: "octocat/project",

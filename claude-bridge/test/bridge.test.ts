@@ -1,4 +1,3 @@
-
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -26,7 +25,7 @@ function claudeProcesses() {
 
     try {
       const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-                                                           
+
       const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
       const zombie = stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
 
@@ -36,9 +35,7 @@ function claudeProcesses() {
         readFileSync(`/proc/${entry}/cmdline`, "utf8").includes("claude")
       )
         pids.push(Number(entry));
-    } catch {
-                                            
-    }
+    } catch {}
   }
 
   return pids.sort((a, b) => a - b);
@@ -394,7 +391,7 @@ test("answers through real Claude Code with its subscription identity and the cl
   assert.equal(requests.length, 1);
   const [upstream] = requests;
   assert.ok(upstream);
-                                                                                                 
+
   assert.equal(upstream.headers.authorization, `Bearer ${PLACEHOLDER_TOKEN}`);
   assert.equal(upstream.headers["x-app"], "cli");
   assert.match(String(upstream.headers["user-agent"]), /^claude-cli\/\d/);
@@ -463,7 +460,7 @@ test("hands tool calls to the client in one model call and resumes the same proc
     stop_reason: "tool_use",
     stop_sequence: null,
   });
-                                                                                
+
   assert.equal(requests.length, 1);
 
   const kept = claudeProcesses().filter((pid) => !before.includes(pid));
@@ -584,7 +581,7 @@ function chunk(offset: number) {
 
 function chunkReader(body: UpstreamBody): Reply {
   const [result] = lastResults(body);
-                                                                
+
   const read = result ? resultText(result) : JSON.stringify(body.messages.at(-1));
 
   if (/last chunk/.test(read))
@@ -649,7 +646,7 @@ test("works through many tool rounds in one turn, each call reading the result b
     assert.doesNotMatch(body, TURN_ENDING);
 
     if (index === 0) return;
-                                                                                        
+
     const offset = offsets[index - 1]!;
     const results = lastResults(upstream.body);
 
@@ -713,7 +710,7 @@ test("hands a round's parallel calls over together, past Claude Code's default c
 
   assert.deepEqual(answer.content, [{ type: "text", text: "Read all twelve." }]);
   assert.equal(requests.length, 2);
-                                                                                             
+
   assert.deepEqual(
     lastResults(requests[1]!.body)
       .map((block) => [block.tool_use_id, resultText(block)])
@@ -971,7 +968,7 @@ test("moves on when the client abandons a tool loop for a new prompt", async () 
   const answer = await ask(messages, "conversation-abandoned");
 
   assert.deepEqual(answer.content, [{ type: "text", text: "Hi there" }]);
-                                                                                          
+
   assert.equal(requests.length, 2);
   assert.match(JSON.stringify(requests.at(-1)?.body.messages), /Just say hi/);
 
@@ -1039,12 +1036,11 @@ test("starts a new Claude Code process when a request needs different options", 
   }
 
   assert.equal(requests[1]?.body.max_tokens, 2048);
-                                                                                    
+
   assert.doesNotMatch(JSON.stringify(requests[1]?.body.messages), /\[Your previous reply\]/);
 });
 
 test("offers a session the client's redeployed tools and system prompt on its next turn", async () => {
-                                                                                            
   const before = {
     name: "retitle_session",
     description: "Regenerate this session's title.",
@@ -1128,7 +1124,7 @@ test("offers a session the client's redeployed tools and system prompt on its ne
   assert.match(JSON.stringify(offered(2)), /Set or regenerate/);
   assert.match(JSON.stringify(requests[2]?.body.system), /Prompt of build B/);
   assert.doesNotMatch(JSON.stringify(requests[2]?.body.system), /Prompt of build A/);
-                                                                                        
+
   assert.doesNotMatch(JSON.stringify(requests[2]?.body.messages), /\[Your previous reply\]/);
   assert.match(JSON.stringify(requests[2]?.body.messages), /Call it Dolly/);
 });
@@ -1193,7 +1189,7 @@ test("retries a turn whose process died mid-answer without doubling it", linux, 
   );
 
   await partialSent;
-                                                                            
+
   await new Promise((resolve) => setTimeout(resolve, 1000));
   process.kill(waiting, "SIGKILL");
   replies.push({ content: [{ type: "text", text: "Answer two" }], stop: "end_turn" });
@@ -1306,12 +1302,11 @@ test("stops Claude Code's upstream request when the client goes away", async () 
   await held;
   controller.abort();
   await assert.rejects(response.text());
-                                                              
+
   await upstreamClosed;
 });
 
 test("replays instead of resuming when the session id last carried another conversation", async () => {
-                                                                                            
   replies.push({ content: [{ type: "text", text: "Summary written" }], stop: "end_turn" });
   await events(
     await send(

@@ -125,7 +125,7 @@ export function AutomationsSettings() {
 
   const [rotating, setRotating] = useState<ReadonlySet<string>>(() => new Set());
   const origin = useIngressOrigin();
-                                                                                                
+
   const loads = useRef(0);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -145,7 +145,7 @@ export function AutomationsSettings() {
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
-                                                                                  
+
     const timer = setInterval(() => void load(controller.signal), 15_000);
 
     return () => {
@@ -232,10 +232,9 @@ export function AutomationsSettings() {
 
       {editing && (
         <AutomationForm
-                                                                                                    
           key={editing === "new" ? "new" : `${editing.id}:${editing.updatedAt}`}
           automation={editing === "new" ? undefined : editing}
-                                                                                           
+
           reviewer={
             automations?.find(
               (automation) =>
@@ -276,7 +275,7 @@ export function AutomationsSettings() {
         <ul className="settings-card mcp-list" aria-label="Automations">
           {automations.map((automation) => {
             const last = automation.runs[0];
-                                                                                  
+
             const running = automation.runs.some((run) => run.status === "running");
 
             return (
@@ -315,7 +314,7 @@ export function AutomationsSettings() {
                       )}
                     </div>
                   </div>
-                  {                                                                                         }
+                  {}
                   {!automation.event && (
                     <button
                       type="button"
@@ -430,14 +429,14 @@ type FormValues = {
   when: When;
   schedule: string;
   timeZone: string;
-                                                      
+
   runAt: string;
   repository: string;
   ref: string;
   readOnly: boolean;
   model: string;
   mcpServers: readonly string[];
-                                      
+
   webhook: boolean;
   enabled: boolean;
 };
@@ -454,7 +453,7 @@ function initialValues(automation: Automation | undefined): FormValues {
           ? "once"
           : "manual",
     schedule: automation?.schedule ?? SCHEDULE_PRESETS[1].schedule,
-                                                                                                   
+
     timeZone: automation?.schedule ? (automation.timeZone ?? "UTC") : localTimeZone(),
     runAt: dateTimeInput(
       new Date(automation?.runAt ?? Math.ceil((Date.now() + 3_600_000) / 3_600_000) * 3_600_000),
@@ -509,7 +508,6 @@ function bodyOf(values: FormValues): { error: string } | { body: ApiBody } {
         ? {
             repository: values.repository,
             ...(values.ref && { ref: values.ref }),
-
           }
         : null,
     },
@@ -519,7 +517,6 @@ function bodyOf(values: FormValues): { error: string } | { body: ApiBody } {
 const differs = <T,>(a: T, b: T) => JSON.stringify(a) !== JSON.stringify(b);
 
 function patchOf(body: ApiBody, initial: ApiBody): ApiBody {
-
   const access =
     differs(body.workspace, initial.workspace) ||
     differs(body.readOnly, initial.readOnly) ||
@@ -558,18 +555,17 @@ function AutomationForm({
   onSaved,
 }: {
   automation?: Automation;
-                                                                                        
+
   reviewer: string | undefined;
   origin: string;
-                                                                         
+
   webhookPath: string | undefined;
-                                                                                     
+
   rotating: boolean;
   onRotate: () => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
-                                                                                                 
   const [opened] = useState(automation);
   const [initial] = useState(() => initialValues(opened));
   const [name, setName] = useState(initial.name);
@@ -584,14 +580,14 @@ function AutomationForm({
   const [model, setModel] = useState(initial.model);
   const [mcpServers, setMcpServers] = useState(initial.mcpServers);
   const [available, setAvailable] = useState<readonly string[]>([]);
-                                                                                            
+
   const [loaded, setLoaded] = useState(false);
-                                                                               
+
   const [connected, setConnected] = useState<readonly string[]>([]);
   const [connectionsFailed, setConnectionsFailed] = useState(false);
   const [enabled, setEnabled] = useState(initial.enabled);
   const [webhook, setWebhook] = useState(initial.webhook);
-                                                                                              
+
   const [copied, setCopied] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -698,9 +694,8 @@ function AutomationForm({
           <span className="field-help">Start from a recipe</span>
           <div className="automation-recipe-list">
             {AUTOMATION_RECIPES.map((recipe) => {
-
               const missing = recipe.mcpServers.filter((server) => !connected.includes(server));
-                                                           
+
               const taken = recipe.event === "pull_request" && reviewer !== undefined;
 
               return (
@@ -936,7 +931,7 @@ function AutomationForm({
             value={repository}
             onChange={(next, defaultRef) => {
               setRepository(next);
-                                                                                                  
+
               setRef(
                 next === automation?.workspace?.repository
                   ? (automation.workspace.ref ?? "")

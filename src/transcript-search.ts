@@ -70,7 +70,7 @@ type HitRow = {
 type ShardFilter = {
   match: string;
   session?: string | undefined;
-                                                                                               
+
   repository?: string | undefined;
   roles: readonly SearchRole[];
   since?: number | undefined;
@@ -140,7 +140,6 @@ function pushFailures(value: SearchPush) {
   const fields = SearchPushInput.fields;
 
   const failed = [
-
     Option.isNone(Schema.decodeUnknownOption(fields.session)(value?.session)) ? "session" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.after)(value?.after)) ? "after" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.parts)(value?.parts)) ? "parts" : "",
@@ -160,7 +159,6 @@ function queryFailures(value: SearchQuery) {
   const fields = SearchQueryInput.fields;
 
   const failed = [
-
     Option.isNone(Schema.decodeUnknownOption(fields.match)(value?.match)) ? "match" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.session)(value?.session)) ? "session" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.repository)(value?.repository))
@@ -183,7 +181,6 @@ function partsFailures(value: SearchParts) {
   const fields = SearchPartsInput.fields;
 
   const failed = [
-
     Option.isNone(Schema.decodeUnknownOption(fields.session)(value?.session)) ? "session" : "",
     Option.isNone(Schema.decodeUnknownOption(fields.seqs)(value?.seqs)) ? "seqs" : "",
   ].filter((name) => name !== "");
@@ -192,7 +189,6 @@ function partsFailures(value: SearchParts) {
 }
 
 export class TranscriptSearch extends DurableObject<Env> {
-                                                                            
   private ready = false;
 
   private version = SEARCH_SCHEMA_VERSION;
@@ -457,7 +453,6 @@ export class TranscriptSearch extends DurableObject<Env> {
         try {
           parsed = JSON.parse(row.repositories);
         } catch {
-
           continue;
         }
 
@@ -614,7 +609,7 @@ export class TranscriptSearch extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const where = ["app_search_fts MATCH ?"];
     const args: (string | number)[] = [filter.match];
-                                                                                            
+
     let usesText = false;
 
     if (filter.session !== undefined) {

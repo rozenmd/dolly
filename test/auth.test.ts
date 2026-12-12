@@ -486,7 +486,7 @@ describe("sign-out failures", () => {
 
     expect(failed.status).toBe(502);
     expect(await failed.json()).toEqual({ error: "Request failed; check Worker logs" });
-                                                                                  
+
     expect(failed.headers.getSetCookie()).toEqual([]);
     expect((await request(renewalCookie())).status).toBe(404);
 

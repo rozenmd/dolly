@@ -40,7 +40,6 @@ function assistant(text: string, stopReason: AssistantMessage["stopReason"]): Me
 }
 
 it("keeps a handoff unanswered when its reply was stopped mid-stream", async () => {
-
   expect(
     await transcript(
       ["pi.user", user("[Review handoff] Add a nightly automation.")],
@@ -59,7 +58,6 @@ it("keeps a handoff unanswered when its reply was stopped mid-stream", async () 
 });
 
 it("doesn't count a compaction summary as an input", async () => {
-
   expect(
     await transcript(
       ["pi.user", user("Earlier request")],

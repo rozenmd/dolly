@@ -1,4 +1,3 @@
-
 import * as Schema from "effect/Schema";
 
 export type Json =
@@ -67,7 +66,6 @@ export class CdpConnection {
   }
 
   static async connect(url: string, token?: string) {
-
     const socket: WebSocket = Reflect.construct(WebSocket, [
       url,
       { headers: token ? { Authorization: `Bearer ${token}` } : {} },

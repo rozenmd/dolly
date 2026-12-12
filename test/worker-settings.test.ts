@@ -157,7 +157,6 @@ const configure = (id: string, body: Record<string, string | boolean | null>) =>
   call(`/sessions/${id}/settings`, "PUT", body);
 
 it("leaves children as they were when no worker settings are set", async () => {
-
   expect((await call("/settings/model", "PUT", { thinkingLevel: "low" })).status).toBe(200);
   const parent = await root({ thinkingLevel: "high", speed: "fast", autoFallback: false });
 
@@ -197,7 +196,7 @@ it("starts new children with the worker effort, speed and auto-fallback, normali
     speed: "fast",
     autoFallback: false,
   });
-                                                  
+
   await expect
     .poll(() => requests.find((request) => request.task === first.task), { timeout: 4000 })
     .toEqual({ task: first.task, model: "gpt-6-luna", tier: "priority" });
@@ -397,7 +396,7 @@ it("refuses children when their saved worker model can't run and no worker fallb
 
   expect(refused.status).not.toBe(202);
   expect(await refused.text()).toContain("claude-opus-5-5 can't run");
-                                                              
+
   expect(await listed(parent)).toMatchObject({
     workerModel: "claude-opus-5-5",
     workerThinkingLevel: "high",
@@ -462,7 +461,6 @@ it("gives a grandchild the worker model its parent is configured on, not the fal
 
 const fallbackOf = (id: string) =>
   runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-                                                                                             
     const conversation = (await state.storage.get<string>(`session:${id}`)) ?? id;
 
     const metadata = await state.storage.get<{

@@ -96,13 +96,12 @@ function Prose({ text }: { text: string }) {
 }
 
 export type OlderHistory = {
-                                                                                                   
   before?: number;
   loading: boolean;
   error: string;
-                                                                                          
+
   load: (until?: number) => void;
-                                                                                                   
+
   index?: readonly RailMark[];
 };
 
@@ -124,13 +123,13 @@ export function Conversation({
   sessionId: string;
   loading: boolean;
   older?: OlderHistory;
-                                                                                              
+
   steering?: readonly QueuedMessage[];
-                                                                                                  
+
   sending?: readonly Sending[];
-                                                                                           
+
   onInterrupt?: (id: number) => void;
-                                                           
+
   interrupting?: boolean;
 } & ThreadLookup) {
   const scroll = useRef<HTMLDivElement>(null);
@@ -138,7 +137,7 @@ export function Conversation({
   const pinned = useRef(true);
   const reader = useRef(readerInput());
   const lastTop = useRef(0);
-                                                                                                      
+
   const anchor = useRef<{ before: number; height: number }>(undefined);
   const load = useRef(older?.load);
   const before = older?.before;
@@ -186,7 +185,6 @@ export function Conversation({
     const entry = markEntry(seeking);
 
     if (entry === undefined || before === undefined || entry > before) {
-                                                               
       setSeeking(undefined);
 
       return;
@@ -205,11 +203,9 @@ export function Conversation({
     if (pinned.current) {
       if (!selecting(element)) element.scrollTop = element.scrollHeight;
     } else if (anchor.current && anchor.current.before !== before) {
-                                                                                 
       element.scrollTop += element.scrollHeight - anchor.current.height;
       anchor.current = undefined;
     } else if (anchor.current) {
-                                                                                     
       anchor.current.height = element.scrollHeight;
     }
   }, [turns, before, steering.length]);
@@ -252,13 +248,10 @@ export function Conversation({
 
           if (event.deltaY < 0) {
             if (!innerScroller(event.target, event.currentTarget)) pinned.current = false;
-          }
-                                                                                           
-          else if (event.deltaY > 0 && atBottom(event.currentTarget)) pinned.current = true;
+          } else if (event.deltaY > 0 && atBottom(event.currentTarget)) pinned.current = true;
         }}
         onTouchStart={(event) => reader.current.touch(event.touches[0]?.clientY)}
         onTouchMove={(event) => {
-                                                                                            
           if (
             reader.current.touch(event.touches[0]?.clientY) > 0 &&
             !innerScroller(event.target, event.currentTarget)
@@ -488,13 +481,13 @@ function readerInput() {
     mark() {
       last = performance.now();
     },
-                                                                               
+
     hold() {
       held = true;
       window.addEventListener("pointerup", release);
       window.addEventListener("pointercancel", release);
     },
-                                                                                     
+
     touch(y: number | undefined) {
       lastTouch = performance.now();
       const moved = y === undefined || touchY === undefined ? 0 : y - touchY;
@@ -890,7 +883,7 @@ export function TurnList({
   onOpenThread,
 }: {
   turns: readonly Turn[];
-                                                                                           
+
   choices: Map<string, boolean>;
   now: number;
 } & ThreadLookup) {
@@ -920,7 +913,6 @@ function useDisclosure(id: string, initial: boolean) {
 }
 
 function WorkLog({ turn, now }: { turn: Turn; now: number }) {
-
   const [open, setOpen] = useState(() => turn.running || Boolean(turn.failure) || !turn.answer);
 
   const disclosure = {
@@ -1233,7 +1225,6 @@ export function Composer({
   onReorderQueue,
   activity,
 }: {
-
   onSend: (
     content: string,
     requestId: string,
@@ -1242,17 +1233,17 @@ export function Composer({
   onStop: () => void;
   pending: boolean;
   running: boolean;
-                                                                           
+
   modelControl: ReactNode;
   draftKey: string;
-                                                                                     
+
   queued: readonly QueuedMessage[];
   onSteerQueued: (id: number) => void;
 
   onEditQueued: (id: number) => Promise<{ content: string } | "refused" | "unknown">;
   onDeleteQueued: (id: number) => void;
   onReorderQueue: (order: readonly number[]) => Promise<boolean>;
-                                                                                               
+
   activity: number;
 }) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -1353,7 +1344,7 @@ export function Composer({
     setDrafts((values) => ({ ...values, [draftKey]: "" }));
     setImages((values) => ({ ...values, [draftKey]: [] }));
     setAttachError("");
-                                                                                                
+
     closeImagePreview();
 
     if (await onSend(content, requestId, attachments)) return;

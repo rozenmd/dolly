@@ -5,9 +5,8 @@ export const PREFERENCES_KEY = "settings:preferences";
 export const BusySend = Schema.Literals(["steer", "queue"]);
 
 export const Preferences = Schema.Struct({
-                                                                                            
   chiefWorkspacesOpen: Schema.Boolean,
-                                                                     
+
   busySend: BusySend,
 });
 

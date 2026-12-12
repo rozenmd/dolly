@@ -20,7 +20,7 @@ export const Automation = Schema.Struct({
   schedule: Schema.optional(Schema.String),
   timeZone: Schema.optional(Schema.String),
   runAt: Schema.optional(Schema.Number),
-                                                                               
+
   event: Schema.optional(Schema.Literal("pull_request")),
   enabled: Schema.Boolean,
   readOnly: Schema.Boolean,
@@ -37,7 +37,7 @@ export const Automation = Schema.Struct({
   createdAt: Schema.Number,
   updatedAt: Schema.Number,
   nextRunAt: Schema.optional(Schema.Number),
-                                                                                    
+
   webhookPath: Schema.optional(Schema.String),
   runs: Schema.Array(AutomationRun),
 });
@@ -133,7 +133,6 @@ export function shortDateTime(at: number) {
 }
 
 export async function rotateWebhook(id: string) {
-                                                                                         
   return saveAutomation(id, { webhook: "rotate" });
 }
 

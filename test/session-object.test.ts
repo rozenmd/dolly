@@ -339,7 +339,7 @@ beforeEach(async () => {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -374,9 +374,9 @@ it("starts a session object with none of the control plane's global work", async
   expect(await refusal(stub.createSession({}))).toContain("owner only");
   expect(await refusal(stub.sessions())).toContain("owner only");
   expect(await refusal(stub.homeOf(publicId))).toContain("owner only");
-                                                                                             
+
   expect(await refusal(stub.rowsReport(1))).toContain("owner only");
-                                                                                           
+
   expect(await refusal(stub.storageReport({}))).toContain("owner only");
 
   expect(await refusal(stub.ownerRefreshCredential("openai"))).toContain("owner only");
@@ -454,9 +454,9 @@ it("resolves its own public ID in any case, and only that one", async () => {
   const lower = await stub.transcript(publicId);
 
   expect(lower).toBeDefined();
-                                                                                                     
+
   expect(await stub.transcript(publicId.toUpperCase())).toBe(lower);
-                                                                     
+
   expect(await stub.transcript(mintPublicId())).toBeUndefined();
 }, 20_000);
 
@@ -550,7 +550,6 @@ it("resumes its harness from its own alarm after an eviction mid-run", async () 
   let answered = false;
 
   const model = mockFetch(async () => {
-                                                                                                  
     if (!answered) {
       await blocked;
       answered = true;
@@ -582,7 +581,6 @@ it("resumes its harness from its own alarm after an eviction mid-run", async () 
 }, 20_000);
 
 it("serves the queue, the scheduler, the wait and the workspace from its own conversation", async () => {
-
   let release!: () => void;
 
   const held = new Promise<void>((resolve) => {
@@ -856,7 +854,6 @@ it("restarts a checkout it owns, and never one it shares with another session", 
 }, 30_000);
 
 it("stages and reads an attachment in the session's own sandbox, not one named by the local ID", async () => {
-
   const created = await owner().createSession({});
 
   if (!("id" in created)) throw new Error("owner could not create a session");
@@ -913,7 +910,6 @@ it("stages and reads an attachment in the session's own sandbox, not one named b
 }, 20_000);
 
 it("redacts a transcript it serves against the owner's secrets", async () => {
-
   mockFetch(async () => answer("The token is test-refresh, as stored."));
 
   const { publicId, stub } = spawned();
@@ -1215,7 +1211,6 @@ function sqLiteText(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => {
     const tables = [
       ...state.storage.sql.exec<{ name: string }>(
-                                                                                            
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'",
       ),
     ];
@@ -1356,7 +1351,7 @@ it("searches and calls a server with the owner's header, and keeps no MCP state 
   const transcript = await transcriptOf(stub, publicId);
 
   expect(transcript).toContain("Created the issue");
-                                                                                               
+
   expect(new Set(calls.map((entry) => entry.authorization))).toEqual(new Set([MCP_HEADER]));
   expect(transcript).not.toContain(MCP_HEADER);
 
@@ -1365,7 +1360,6 @@ it("searches and calls a server with the owner's header, and keeps no MCP state 
 }, 20_000);
 
 it("refreshes an expiring grant once in owner, and redacts the fresh token at once", async () => {
-                                                                                                  
   await saveOwnerServer({
     accessToken: STALE_TOKEN,
     refreshToken: "owner-refresh-token",
@@ -1384,7 +1378,6 @@ it("refreshes an expiring grant once in owner, and redacts the fresh token at on
   ]);
 
   network({
-                                                                                                
     ...mcpRoutes(calls, (authorization) => `created with ${authorization}`),
     [`POST ${MCP_ORIGIN}/token`]: async (request) => {
       tokenRequests.push(new URLSearchParams(await request.text()));
@@ -1418,7 +1411,7 @@ it("refreshes an expiring grant once in owner, and redacts the fresh token at on
     new Set([`Bearer ${FRESH_TOKEN}`]),
   );
   expect(await ownerCalls("ownerServices.mcpRefresh")).toBe(1);
-                                                                              
+
   expect(await ownerCalls("ownerServices.mcp")).toBe(1);
 
   const transcript = await transcriptOf(stub, publicId);
@@ -1499,7 +1492,7 @@ it("keeps using a server removed in owner only until the borrow window ends", as
     .toContain("Filed after the window");
 
   expect(await transcriptOf(stub, publicId)).toContain("No MCP server named");
-                                                                                               
+
   expect(await ownerCalls("ownerServices.mcp")).toBe(2);
 }, 30_000);
 
@@ -1571,7 +1564,7 @@ it("narrows a spawned worker to the automation run's allowlist, through the real
   expect(borrowed.scope).toEqual({ allow: ["linear"] });
   expect(Object.keys(borrowed.servers)).toEqual(["linear"]);
   expect(Object.keys(borrowed.auth)).toEqual([]);
-                                                                                            
+
   expect(
     await owner().ownerMcpRefresh(spawnedChild.id, "posthog", {
       serverId: "posthog-1",
@@ -1588,7 +1581,7 @@ it("narrows a spawned worker to the automation run's allowlist, through the real
   expect(transcript).toContain("No MCP server named");
   expect(transcript).toContain("posthog");
   expect(calls.map((entry) => entry.method)).not.toContain("tools/call");
-                                                                   
+
   expect(parentConversation).toBeTypeOf("number");
 }, 30_000);
 
@@ -1724,7 +1717,7 @@ it("refuses MCP for a worker owner cannot place, and allows every server from a 
 
   expect(borrowed.scope).toEqual({});
   expect(Object.keys(borrowed.servers).sort()).toEqual(["linear", "posthog"]);
-                                                                                       
+
   const childPrompt = prompts.at(-1) ?? "";
 
   expect(childPrompt).toContain("- linear (Linear");
@@ -1780,7 +1773,7 @@ it("adds mcp to a worker adopted before it was offered, and leaves a read-only o
   );
 
   expect(upgraded.tools).toContain("mcp");
-                                                                            
+
   expect(upgraded.tools).not.toContain("connections");
   expect(upgraded.modelTools).toContain("mcp");
   expect(await stored(name, "migration:session-mcp-tool")).toBe(true);
@@ -1910,7 +1903,6 @@ it("reaches the very next borrow when the run is narrowed, and keeps a refresh o
 }, 40_000);
 
 it("answers no grant for a binding that is not one, instead of throwing in owner", async () => {
-
   await saveOwnerServer({ accessToken: "owner-access", expiresAt: Date.now() + 3_600_000 });
 
   const { publicId, stub } = spawned();
@@ -2283,7 +2275,6 @@ it("keeps a rejected papercut forward from failing the capture that reported it"
         : original(name)) as typeof bindings.getByName;
 
     try {
-                                                                                           
       return await agent["capturePapercut"]("system:reject-test", "boom");
     } finally {
       bindings.getByName = original;
@@ -2775,7 +2766,6 @@ it("does not leave a session object waking for the owner's draft sweep", async (
   if (!("conversationId" in adopted)) throw new Error("the session object adopted nothing");
 
   const after = await runInDurableObject(env.AGENT.getByName(name), async (agent, state) => {
-
     Object.assign(agent, {
       githubExecute: async () => ({
         ok: true as const,
@@ -2944,7 +2934,6 @@ it("borrows the commit identity once for repeated shell environments", async () 
 });
 
 it("drops a borrowed App key it cannot reduce", async () => {
-                                                                                  
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put({
       "github:connected": {
@@ -3123,7 +3112,6 @@ function recordParent(publicId: string, parent: string) {
 }
 
 it("resolves a parent by its record, not its shape: a decimal naming no conversation refuses", async () => {
-
   const ghost = spawned();
 
   await recordParent(ghost.publicId, "424242");
@@ -3135,7 +3123,6 @@ it("resolves a parent by its record, not its shape: a decimal naming no conversa
 });
 
 it("refuses the scope for a cycle, an over-long chain and a dangling hop, without hanging", async () => {
-                                                                                      
   const [first, second] = [spawned(), spawned()];
 
   await recordParent(first.publicId, second.publicId);

@@ -258,7 +258,7 @@ export const saveOpenCodeGo = (
     const checked = yield* Effect.tryPromise({
       try: (signal) =>
         fetchOpenCodeGoUsage(key, AbortSignal.any([signal, AbortSignal.timeout(15_000)])),
-                                                                                      
+
       catch: (cause) =>
         cause instanceof OpenCodeGoUsageError
           ? cause

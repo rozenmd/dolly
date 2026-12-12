@@ -17,14 +17,14 @@ export type PullWatchStage = "session" | "parent" | "owner";
 export type PullWatchState = {
   repository: string;
   number: number;
-                                                  
+
   opener: string;
   stage: PullWatchStage;
-                                           
+
   head?: string;
-                                                                      
+
   problems: readonly string[];
-                                                                                
+
   stuckSince?: number;
 };
 
@@ -34,18 +34,18 @@ export type PullWatchRecord = {
   opener: string;
   stage: PullWatchStage;
   head?: string;
-                                                                                   
+
   problems: string[];
   stuckSince?: number;
-                                                                                       
+
   headSince?: number;
-                                                                                       
+
   evaluatedAt?: number;
-                                                                           
+
   failures?: number;
-                                                                                      
+
   pausedForQuestion?: boolean;
-                                                                                      
+
   submission?: SubmissionId;
 
   nudged?: { stage: PullWatchStage; head?: string; at: number };
@@ -77,9 +77,8 @@ type Pull = Pick<PullWatchRecord, "repository" | "number" | "opener" | "remote">
 type Read = { head: string; problems: string[]; awaitingReview: boolean };
 
 export type RemoteWatch = {
-
   parent(publicId: string): Promise<RemoteParent | undefined>;
-                                                                                                 
+
   available(publicId: string): Promise<"available" | "busy" | "unavailable">;
 
   deliver(
@@ -106,7 +105,7 @@ export class DraftWatch {
       id: ConversationId,
       pull: Pull,
     ) => Promise<"available" | "busy" | "question" | "unavailable">,
-                                                                                                 
+
     private readonly remote?: RemoteWatch,
   ) {}
 
@@ -179,7 +178,7 @@ export class DraftWatch {
         await this.evaluate(key, pull, read, now);
       } catch (error) {
         console.warn("draft_watch_evaluate_failed", { key, error: String(error) });
-                                                                                           
+
         await this.harness.commit(async (tx) => {
           const watch = (await tx.doc(PullWatches)).watches[key];
 

@@ -83,7 +83,6 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
         try {
           status = await reads()(task.input.sandboxId, task.input.jobId);
         } catch {
-                                                                                     
           status = undefined;
         }
 
@@ -126,7 +125,7 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
                 "Act on this result if your work depends on it; otherwise carry on with what you were doing.",
             }),
             requestId: `shell-job:${task.id}`,
-                                                                        
+
             whenBusy: "steer",
           });
 
@@ -157,7 +156,7 @@ export async function followShellJob(
     await tx.createTask(
       task,
       { ...input, createdAt: Date.now() },
-                                                                                               
+
       { ownership: { kind: "conversation" }, background: true },
     );
   }, context);

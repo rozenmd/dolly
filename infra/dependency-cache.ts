@@ -1,4 +1,3 @@
-                                                                                  
 export const dependencyCacheBucket = {
   name: "dolly-dependency-cache",
   locationHint: "weur",

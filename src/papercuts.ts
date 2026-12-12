@@ -102,19 +102,19 @@ export type Papercut = {
   kind: string;
   source: string;
   message: string;
-                                                       
+
   signature: string;
   created_at: number;
   resolved_at: number | null;
-                                              
+
   resolution_reason: ResolutionReason | null;
-                                                                             
+
   resolution_note: string | null;
-                                                                                  
+
   area: PapercutArea | null;
-                                                                                                      
+
   occurrences: number;
-                                                                   
+
   last_seen_at: number | null;
 };
 
@@ -123,7 +123,7 @@ export type PapercutSummary = Omit<
   "message" | "resolved_at" | "resolution_reason" | "resolution_note" | "area" | "last_seen_at"
 > & {
   message: string;
-                                                                                             
+
   message_length?: number;
   resolved_at?: number;
   resolution_reason?: ResolutionReason;
@@ -133,25 +133,24 @@ export type PapercutSummary = Omit<
 };
 
 export type PapercutGroup = {
-                                                                                                
   signature?: string;
-                                                                                                      
+
   area?: string;
   kind: string;
   source: string;
   count: number;
   sessions: number;
-                                                                                         
+
   repositories: string[];
   repository_count: number;
   first_seen: number;
   last_seen: number;
   sample_ids: string[];
   sample_message: string;
-                                                                                
+
   last_resolved_at?: number;
   last_resolution_reason?: ResolutionReason;
-                                                                                   
+
   recurred_after_resolve?: boolean;
 };
 
@@ -217,7 +216,7 @@ type Filter = {
   repository?: string;
   status?: "open" | "fixed";
   signature?: string;
-                                                    
+
   area?: string;
 };
 
@@ -261,14 +260,14 @@ export type ToolFailureGroup = {
   source: string;
   count: number;
   sessions: number;
-                                           
+
   days: number;
-                                                                                         
+
   repositories: string[];
   repository_count: number;
   first_seen: number;
   last_seen: number;
-                                                           
+
   sample_message: string;
 };
 
@@ -397,7 +396,6 @@ export class Papercuts {
 
     for (const row of this.sql
       .exec<{ id: string; source: string; message: string; signature: string | null }>(
-                                                                                              
         "SELECT id, source, message, signature FROM app_papercuts WHERE resolved_at IS NULL AND source != 'agent'",
       )
       .toArray()) {
@@ -453,7 +451,7 @@ export class Papercuts {
       const shared = [...words].filter((word) => other.has(word)).length;
 
       if (shared < 3) continue;
-                                                                                                  
+
       const score = shared / (words.size + other.size - shared);
 
       if (score >= 0.5 && score > best) {
@@ -489,7 +487,6 @@ export class Papercuts {
     }
 
     if (input.conversationId !== undefined) {
-
       const agent = isAgentSource(input.source);
 
       const match = agent
@@ -828,7 +825,7 @@ export class Papercuts {
     id?: string;
     ids?: readonly string[];
     signature?: string;
-                                                                    
+
     repository?: string;
     before?: number;
     reason?: ResolutionReason;
@@ -1097,12 +1094,12 @@ const ToolReply = Schema.fromJsonString(
     timedOut: Schema.optional(Schema.Boolean),
     stdout: Schema.optional(Schema.String),
     stderr: Schema.optional(Schema.String),
-                                                                       
+
     stdoutTail: Schema.optional(Schema.String),
     command: Schema.optional(Schema.String),
-                                                                                           
+
     program: Schema.optional(Schema.String),
-                                                                                                       
+
     state: Schema.optional(Schema.Json),
     message: Schema.optional(Schema.Json),
     code: Schema.optional(Schema.Json),
@@ -1246,7 +1243,6 @@ export function shellCommands(command: string) {
     else if (char === ")" && depth > 0) depth--;
 
     if (char === "\n" && heredocs.length > 0) {
-                                                         
       let at = index + 1;
 
       for (const { delimiter, strip } of heredocs.splice(0)) {
@@ -1363,7 +1359,7 @@ function summarize(
     ...(reply.ok === false && { ok: false }),
     ...(isSetup(reply) && { state: setupState(reply) }),
     ...(command && { command: head(command, COMMAND_MAX) }),
-                                                                                        
+
     ...(command &&
       command.length > COMMAND_MAX &&
       commandName(command) && { program: head(commandName(command), FIELD_MAX) }),
@@ -1477,7 +1473,7 @@ const NOISE = /^(?:at\s|node:internal\/|triggerUncaughtException\(|\^+$)/;
 
 function candidates(value: string) {
   const lines: string[] = [];
-                                                                                 
+
   let frame = false;
 
   for (const raw of value.replace(ANSI, "").split(/\r?\n/)) {
@@ -1619,10 +1615,9 @@ const HARNESS_LINE = /^Tool (?:call blocked: |\S+ (?:was|is|could|failed|ended) 
 const CONTEXT_LINE = /\n\[github [^\]\n]*\]$/;
 
 export function papercutSignature(source: string, logged: string) {
-
   const attributed = withoutWorker(source);
   const parsed = decodeReply(logged);
-                                                                                                
+
   const message = Option.isSome(parsed) ? logged : logged.replace(CONTEXT_LINE, "");
   let exit = "";
   let line: string;
@@ -1646,7 +1641,6 @@ export function papercutSignature(source: string, logged: string) {
       commandName(reply.command) ||
       (reply.timedOut ? "timed out" : "");
   } else if (message.trimStart().startsWith("{")) {
-
     const own = message.replace(/,"workspaceSetup":\{[\s\S]*$/, "");
 
     const field = (name: string) =>

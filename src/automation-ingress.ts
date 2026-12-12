@@ -16,7 +16,7 @@ export async function deliveryOf(headers: Headers) {
     const value = headers.get(name)?.trim();
 
     if (!value) continue;
-                                                                                              
+
     const token = /^"(.*)"$/.exec(value)?.[1] ?? value;
 
     if (/^[\w.:-]{1,200}$/.test(token)) return token;

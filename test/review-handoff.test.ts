@@ -142,14 +142,13 @@ async function modelRequest(init: RequestInit | undefined) {
 }
 
 type FakeGitHub = {
-                                                                                                    
   number: number;
-                                                                       
+
   heads: Record<string, string>;
   refs: Record<string, string>;
   reviews: { id: number; number: number; commit_id: string; body: string }[];
   comments: { number: number; body: string }[];
-                                                                 
+
   resolved: string[];
 };
 
@@ -321,7 +320,7 @@ function pullReview(number: number) {
           body: "The null config is intentional for now.",
           createdAt: "2026-01-01T00:00:00Z",
         },
-                                                                   
+
         ...github.comments
           .filter((comment) => comment.number === number)
           .map((comment) => ({
@@ -406,7 +405,7 @@ function pullReview(number: number) {
                 author: bot,
                 body: "**P2** — The cache never expires.",
               },
-                                                                            
+
               {
                 fullDatabaseId: "4652901598",
                 pullRequestReview: null,
@@ -437,7 +436,6 @@ function pullReview(number: number) {
     },
     reviews: {
       nodes: [
-                                                                           
         {
           fullDatabaseId: "6005728001",
           author: user("trusted"),
@@ -452,7 +450,7 @@ function pullReview(number: number) {
           body: "Fine once the handle leak is fixed.",
           commit: { oid: "0".repeat(40) },
         },
-                                                    
+
         {
           fullDatabaseId: "6005728003",
           author: { login: "ci-helper", __typename: "Bot" },
@@ -516,7 +514,7 @@ const laterThreads = (number: number) => ({
         nodes: [
           {
             fullDatabaseId: "4652901599",
-                                              
+
             pullRequestReview: currentReview(number),
             author: bot,
             body: "**P1** — late() never returns.",
@@ -555,7 +553,6 @@ async function model({
   }
 
   if (lastUser.includes("Publishing the review (required)")) {
-                                                                    
     if (!lastIsTool) return call("shell", { command: "git rev-parse HEAD" });
     await reviewGate;
     reviewPrompts.push(lastUser);
@@ -843,7 +840,7 @@ it("hands an unsatisfied review back to the session that opened the PR, until a 
   expect(handoffs[0]).not.toContain("VERDICT");
 
   expect(handoffs[0]).toContain("<untrusted-review-findings>");
-                                                                               
+
   expect(handoffs[0]).toContain(
     "[@dolly-test[bot] review 6005728200 commented] Found a null dereference",
   );
@@ -851,13 +848,13 @@ it("hands an unsatisfied review back to the session that opened the PR, until a 
     "[@dolly-test[bot] · comment 4652901592] src/parse.ts:12 — **P1** — parse() dereferences a null config.",
   );
   expect(handoffs[0]).toContain("[@trusted · comment 4652901595] src/load.ts:7");
-                                                         
+
   expect(handoffs[0]).toContain("[@dolly-test[bot] · comment 4652901599] src/late.ts:4");
-                                                                                               
+
   expect(handoffs[0]).toContain(
     "[@dolly-test[bot] · reply in the thread of comment 4652901597] src/cache.ts:20 — Intentional",
   );
-                                                                                     
+
   expect(handoffs[0]).toContain("[@trusted review 6005728002 approved] Fine once the handle leak");
   expect(handoffs[0]).not.toContain("Please split the parser.");
   expect(handoffs[0]).not.toContain("Coverage dropped.");
@@ -871,10 +868,10 @@ it("hands an unsatisfied review back to the session that opened the PR, until a 
   );
   expect(handoffs[0]).toContain(`git merge-base --is-ancestor ${first} HEAD`);
   expect(handoffs[0]).toContain("Never merge the PR");
-                                                                                 
+
   expect(handoffs[0]).toContain("with the smallest change that fixes it inside this PR's goal");
   expect(handoffs[0]).toContain("new mechanism the PR never set out to build");
-                                                                                          
+
   expect(handoffs[0]).toContain("Only a push starts a review");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Handled 1");
 
@@ -891,7 +888,7 @@ it("hands an unsatisfied review back to the session that opened the PR, until a 
   expect(reviewPrompts[1]).toContain("You previously reviewed PR example/project#8");
   expect(reviewPrompts[1]).toContain("You reviewed `aaaaaaa`");
   expect(reviewPrompts[1]).toContain("request changes, confidence 2/5, 2 findings (1 blocking)");
-                                                                                    
+
   expect(reviewPrompts[1]).toContain(
     "[still open · thread open · comment 4652901592] `src/parse.ts` — **P1** — parse() dereferences a null config.",
   );
@@ -906,7 +903,7 @@ it("hands an unsatisfied review back to the session that opened the PR, until a 
   expect(reviewPrompts[1]).not.toContain("freshest scrutiny");
   expect(reviewPrompts[1]).toContain("Intentional: entries are immutable.");
   expect(reviewPrompts[1]).toContain("[addressed · thread resolved] `src/old.ts`");
-                                                                                       
+
   expect(reviewPrompts[1]).toContain("call github resolve_review_thread");
   expect(handoffs[0]).toContain("Don't resolve the threads yourself");
   expect(reviewPrompts[1]).toContain("@mallory on `src/parse.ts:3`");
@@ -970,7 +967,7 @@ it("gives a PR's first review a full audit even when a push triggered it", async
   expect(reviewPrompts[0]).toContain("You haven't reviewed it before: review the whole PR.");
   expect(reviewPrompts[0]).not.toContain("You previously reviewed");
   expect(reviewPrompts[0]).not.toContain("What a re-review is for");
-                                                
+
   expect(reviewPrompts[0]).toContain("@mallory on `src/parse.ts:3`");
 }, 60_000);
 
@@ -996,11 +993,11 @@ it("holds an automatic review's GitHub writes to the pull request and head it wa
     { ...target, event: "PENDING" },
     { action: "reply_to_review_comment", repository, number: 17, comment_id: 5, body: "Ok" },
     target,
-                                            
+
     target,
   ];
   github.heads["17"] = sha;
-                                                                                                 
+
   github.reviews.push({ id: 900, number: 17, commit_id: sha, body: "" });
   expect(await pullRequestHook("opened", 17, sha)).toBe(202);
   await expect.poll(() => writeResults, { timeout: 15_000 }).toHaveLength(6);
@@ -1008,7 +1005,7 @@ it("holds an automatic review's GitHub writes to the pull request and head it wa
   for (const refused of writeResults.slice(0, 4)) expect(refused).toContain("read_only");
 
   expect(writeResults[0]).toContain(`can only publish one COMMENT review on ${repository}#17`);
-                                                                              
+
   expect(writeResults[4]).toContain('"ok":true');
   expect(writeResults[5]).toContain("already_published");
   expect(github.reviews.filter((review) => review.number === 17)).toEqual([
@@ -1032,18 +1029,17 @@ it("lets an automatic review resolve its own threads on its pull request, and no
   });
 
   reviewWrites = [
-                                                                          
     resolve(4652901592, 99),
-                                                         
+
     resolve(4652901594),
-                                     
+
     resolve(1),
-                                                                                   
+
     resolve(4652901592),
     resolve(4652901598),
-                                                     
+
     resolve(4652901599),
-                                       
+
     resolve(4652901596),
 
     resolve(4652901592),
@@ -1135,7 +1131,7 @@ it("posts a head's review despite reply records, and hands its findings over bef
 
   const sha = "a".repeat(40);
   github.heads["20"] = sha;
-                                                                                             
+
   github.reviews.push({ id: 901, number: 20, commit_id: sha, body: "" });
   bulkyPulls = [20];
   verdicts.push(
@@ -1164,7 +1160,7 @@ it("treats a review posted before the stamp as the head's review, and keeps its 
 
   const sha = "a".repeat(40);
   github.heads["22"] = sha;
-                                                                                                
+
   github.reviews.push({
     id: 902,
     number: 22,
@@ -1262,7 +1258,6 @@ it("never publishes a review of a head that moved while it ran", async () => {
 }, 60_000);
 
 it("posts the reviewer's own words, never a merge claim or the pull request's state", async () => {
-
   const cases: { number: number; answer: string; posts: string }[] = [
     {
       number: 31,
@@ -1270,67 +1265,56 @@ it("posts the reviewer's own words, never a merge claim or the pull request's st
       posts: "Nothing else to say.",
     },
     {
-                                                                                               
       number: 34,
       answer: "Safe once the P1 below is fixed.",
       posts: "Safe once the P1 below is fixed.",
     },
     {
-                                                                              
       number: 33,
       answer: "Safe to merge.",
       posts: "No blocking findings in this diff.",
     },
     {
-                                                                                   
       number: 47,
       answer: "The auth bypass at src/auth.ts:12 is a real hole, but otherwise safe to merge.",
       posts: "The auth bypass at src/auth.ts:12 is a real hole, but otherwise unconfirmed.",
     },
     {
-                                                                                                
       number: 44,
       answer: "Safe to merge once the P1 below is fixed.",
       posts: "Unconfirmed once the P1 below is fixed.",
     },
     {
-
       number: 53,
       answer: "The parser crash is a blocker, but otherwise safe to merge.",
       posts: "The parser crash is a blocker, but otherwise unconfirmed.",
     },
     {
-                                                                                                    
       number: 54,
       answer: "The error path is not covered, but otherwise safe to merge.",
       posts: "The error path is not covered, but otherwise unconfirmed.",
     },
     {
-                                                                                          
       number: 40,
       answer: "Verdict: Safe to merge — nice work.",
       posts: "Verdict: unconfirmed — nice work.",
     },
     {
-                                                             
       number: 37,
       answer: "**Safe to merge.** Nothing else to say.",
       posts: "Nothing else to say.",
     },
     {
-                                                              
       number: 52,
       answer: "Findings on the diff so far: none.\nSafe to merge.",
       posts: "Findings on the diff so far: none.",
     },
     {
-                                                                                   
       number: 46,
       answer: "It is not safe to merge until the P1 is fixed.",
       posts: "It is not safe to merge until the P1 is fixed.",
     },
     {
-                                                                          
       number: 45,
       answer: "Safe once the P1 below is fixed.",
       posts: "Safe once the P1 below is fixed.",
@@ -1359,7 +1343,7 @@ it("posts the reviewer's own words, never a merge claim or the pull request's st
     expect(posted?.body).toBe(`${item.posts}\n\n<!-- dolly:automatic-review -->`);
 
     expect(posted?.body).not.toMatch(/(?<!not )(?:safe|ready|good)[\s-]+to[\s-]+merge/i);
-                                                                               
+
     expect(posted?.body).not.toMatch(
       /not ready to merge|checks are|conflicts with its base|\bdraft\b/i,
     );
@@ -1555,7 +1539,7 @@ it("stops after the round cap with one comment on the PR and one wrap-up, and le
   await expect.poll(() => github.reviews, { timeout: 15_000 }).toHaveLength(3);
   await new Promise((resolve) => setTimeout(resolve, 500));
   expect(handoffs).toHaveLength(1);
-                                                                            
+
   await expect
     .poll(async () => (await handoffState())?.pulls[`${repository}#12`], { timeout: 15_000 })
     .toEqual({ rounds: 0, lastReview: expect.objectContaining({ sha: "e".repeat(40) }) });
@@ -1618,7 +1602,6 @@ it("doesn't hand findings to an archived session, or when the review gave no ver
 }, 60_000);
 
 it("hands findings to the session that opened the PR, whichever branch it pushed", async () => {
-
   github.number = 11;
   await opener("allow-raw-githubusercontent");
 
@@ -1626,7 +1609,7 @@ it("hands findings to the session that opened the PR, whichever branch it pushed
   expect(await pullRequestHook("opened", 11, "a".repeat(40))).toBe(202);
   await expect.poll(() => handoffs, { timeout: 15_000 }).toHaveLength(1);
   expect(handoffs[0]).toContain("fix round 1/6");
-                                                                                                  
+
   expect(handoffs[0]).toContain(
     `--force-with-lease=refs/heads/allow-raw-githubusercontent:${"a".repeat(40)} origin HEAD:refs/heads/allow-raw-githubusercontent`,
   );
@@ -1635,7 +1618,7 @@ it("hands findings to the session that opened the PR, whichever branch it pushed
     "Use the workspace tool's `attach` with repository example/project and no ref",
   );
   expect(handoffs[0]).toContain("`mktemp -d /workspace/review-11-aaaaaaaaaaaa-XXXXXX`");
-                                                                                             
+
   expect(handoffs[0]).toContain("begin each one with `cd <that path> &&`");
   expect(handoffs[0]).toContain("give read_file, write_file and edit_file absolute paths under it");
   expect(handoffs[0]).toContain("git fetch origin refs/heads/allow-raw-githubusercontent");
@@ -1781,14 +1764,13 @@ it("pausing the review automation skips a review that is still queued", async ()
 
   await expect.poll(() => reviewsSettled(14), { timeout: 15_000 }).toBe(true);
   expect(reviewPrompts).toHaveLength(1);
-                                                                       
+
   expect(github.reviews).toEqual([]);
-                                                      
+
   expect((await reviewSandboxes(14, [pushed]))[0]?.pin).toBeUndefined();
 }, 60_000);
 
 it("a review automation made to replace a deleted one doesn't run reviews queued for the old one", async () => {
-                                                                                
   github.number = 24;
   await opener();
 
@@ -1822,7 +1804,7 @@ it("a review automation made to replace a deleted one doesn't run reviews queued
   release();
 
   await expect.poll(() => reviewsSettled(24), { timeout: 15_000 }).toBe(true);
-                                                                           
+
   expect(reviewPrompts).toHaveLength(1);
   expect(reviewPrompts.join("\n")).not.toContain("Replacement review instructions.");
   expect((await reviewSandboxes(24, [pushed]))[0]?.pin).toBeUndefined();
@@ -1921,7 +1903,6 @@ const usageLimit = () =>
   );
 
 it("keeps a review automation on its own model or the owner's fallback when it runs out, never a third model", async () => {
-
   await connectEveryProvider();
 
   const updated = await SELF.fetch(`https://worker/api/automations/${reviewAutomation}`, {
@@ -1997,12 +1978,11 @@ it("keeps a review automation on its own model or the owner's fallback when it r
     model: "claude-opus-5-5",
     thinkingLevel: "low",
   });
-                                                                                    
+
   expect(hosts).toEqual(["api.openai.com", "api.anthropic.com"]);
 }, 60_000);
 
 it("refuses a review whose model can't run, and starts it on the owner's fallback when one is set", async () => {
-
   await connectEveryProvider();
 
   const updated = await SELF.fetch(`https://worker/api/automations/${reviewAutomation}`, {
@@ -2153,7 +2133,6 @@ it("retries a hand-off whose delivery rejected, on the same request id", async (
 }, 60_000);
 
 it("hands an automatic review's findings to a session in its own object, exactly once", async () => {
-                                                                                     
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) => agent.setSessionObjects(true));
 
   const { id: parent } = await root();
@@ -2321,7 +2300,6 @@ it("tells the PR once when a session in its own object is read-only, and sends i
 }, 60_000);
 
 it("adds no storage operation or object RPC to a hand-off for a session owner hosts", async () => {
-                                                                                                
   const id = await opener();
 
   const conversation = String(

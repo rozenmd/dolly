@@ -83,7 +83,7 @@ async function connectOpenAI() {
       type: "oauth",
       access,
       refresh: "test-refresh",
-                                                                                        
+
       expires: Date.now() + 30 * 86_400_000,
     });
   });
@@ -93,7 +93,7 @@ type WebStart = {
   speed?: "standard" | "fast" | "ultrafast";
   autoFallback?: boolean;
   thinkingLevel?: string;
-                                                                                                       
+
   orchestrator?: boolean;
 };
 
@@ -307,7 +307,6 @@ it("spawns a worker from a parentless session, lets it spawn one, and refuses th
 }, 60_000);
 
 it("keeps a parentless session out of the worker inheritance its own workers get", async () => {
-
   const parent = await createWebSession({
     speed: "fast",
     autoFallback: false,
@@ -600,7 +599,6 @@ it("pins an object-hosted session exactly as owner-hosted one, and stores the pi
 }, 60_000);
 
 it("keeps orchestrator and its area only as owner's own record states them", async () => {
-
   const plain = await createWebSession();
   const plainFacts = await pushed(plain);
 
@@ -717,7 +715,6 @@ it("masks a pushed area before clipping it, as the object masks the title it is 
 }, 60_000);
 
 it("hands a parentless web root's MCP scope to its grandchild unchanged", async () => {
-
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put("mcp:servers", {
       linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
@@ -762,7 +759,6 @@ it("hands a parentless web root's MCP scope to its grandchild unchanged", async 
 }, 60_000);
 
 it("keeps spawning from a web root once the web switch and then the setting are off", async () => {
-
   const root = await createWebSession();
 
   await pushed(root);

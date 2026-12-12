@@ -92,7 +92,6 @@ it("runs Claude sessions through Claude Code without the setup token or the Clau
   const bodies: string[] = [];
 
   vi.spyOn(ClaudeCode.prototype, "fetch").mockImplementation(async (request: Request) => {
-                                                                                            
     const title = await titleResponse(request);
 
     if (title) return title;
@@ -129,7 +128,7 @@ it("runs Claude sessions through Claude Code without the setup token or the Clau
   if (!request) throw new Error("Expected a request to Claude Code");
 
   expect(new URL(request.url).pathname).toBe("/v1/messages");
-                                                                                               
+
   expect(JSON.stringify([...request.headers])).not.toContain("sk-ant-oat");
   expect(request.headers.get("x-api-key")).toBe(CLAUDE_CODE_API_KEY);
   expect(request.headers.get("x-dolly-session")).toBeTruthy();
@@ -142,7 +141,7 @@ it("runs Claude sessions through Claude Code without the setup token or the Clau
   expect(body.messages.map((message: { role: string }) => message.role)).toEqual(["user"]);
   expect(body.output_config?.effort).toBeTruthy();
   expect(JSON.stringify(body.messages)).toContain("hi there");
-                                                                             
+
   expect(body.tools.map((tool: { name: string }) => tool.name)).toContain("workspace");
   expect(JSON.stringify(body.system)).not.toContain("You are Claude Code");
 

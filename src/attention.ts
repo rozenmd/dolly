@@ -24,15 +24,15 @@ const NEUTRAL = new Set(["NEUTRAL", "SKIPPED"]);
 export type PullReadiness = {
   open: boolean;
   draft: boolean;
-                                                                     
+
   mergeable: string | undefined;
-                                                                                   
+
   checks: readonly { state: string; count: number }[];
-                                                                          
+
   trustedThreads: number;
-                                                                                     
+
   threadsComplete: boolean;
-                                                                    
+
   automaticReviewOnHead: boolean;
 };
 
@@ -57,7 +57,7 @@ export function sessionAttention(input: {
   running: boolean;
   failed?: { at: number; error: string } | undefined;
   question?: { at: number; text: string } | undefined;
-                                                                                      
+
   pullReadySince?: number | undefined;
   seenAt?: number | undefined;
 }): Attention | undefined {

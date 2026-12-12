@@ -92,7 +92,6 @@ export function Picker({
 
       if (options[active]) choose(options[active]);
     } else if (event.key === "Escape") {
-                                                    
       event.preventDefault();
       event.stopPropagation();
       close();

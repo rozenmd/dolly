@@ -8,31 +8,31 @@ export type SessionScope = typeof SessionScope.Type;
 export const SavedSession = Schema.Struct({
   id: Schema.String,
   model: Schema.String,
-                                                                             
+
   thinkingLevel: Schema.optional(Schema.String),
-                                                                                                     
+
   speed: Schema.optional(Schema.Literals(SPEEDS)),
-                                                                                         
+
   autoFallback: Schema.optional(Schema.Boolean),
-                                                                                            
+
   workerModel: Schema.optional(Schema.String),
-                                                                                              
+
   workerThinkingLevel: Schema.optional(Schema.String),
   workerSpeed: Schema.optional(Schema.Literals(SPEEDS)),
   workerAutoFallback: Schema.optional(Schema.Boolean),
-                                                                                         
+
   workerFallbackModel: Schema.optional(Schema.String),
   workerFallbackThinkingLevel: Schema.optional(Schema.String),
   workerFallbackSpeed: Schema.optional(Schema.Literals(SPEEDS)),
   title: Schema.String,
   repository: Schema.String,
-                                                                                             
+
   chief: Schema.optional(Schema.Boolean),
-                                                                                                     
+
   orchestrator: Schema.optional(Schema.Boolean),
 
   area: Schema.optional(Schema.String),
-                                                                                                 
+
   updatedAt: Schema.Number,
 
   promptedAt: Schema.optional(Schema.Number),
@@ -42,18 +42,18 @@ export const SavedSession = Schema.Struct({
 
   workspaceId: Schema.optional(Schema.String),
   createdAt: Schema.optional(Schema.Number),
-                                                                                                
+
   parentId: Schema.optional(Schema.String),
 
   sidebarParentId: Schema.optional(Schema.String),
-                                                                  
+
   kept: Schema.optional(Schema.Boolean),
 
   automation: Schema.optional(Schema.Literal("review")),
   ref: Schema.optional(Schema.String),
 
   automationRun: Schema.optional(Schema.Struct({ id: Schema.String, name: Schema.String })),
-                                                             
+
   running: Schema.optional(Schema.Boolean),
 
   activity: Schema.optional(Schema.String),

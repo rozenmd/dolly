@@ -50,9 +50,7 @@ function countStorage(storage: DurableObjectStorage, counts: Counts) {
         // oxlint-disable-next-line anti-slop/no-reflect-apply -- the dynamic storage method
         return Reflect.apply(original, storage, args);
       });
-    } catch {
-                                                                                    
-    }
+    } catch {}
   }
 }
 
@@ -368,7 +366,6 @@ suite("session list benchmark", async () => {
     await seed(requested);
 
     const result = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
-
       await agent.sessions();
 
       const globals = await agent["listGlobals"]();

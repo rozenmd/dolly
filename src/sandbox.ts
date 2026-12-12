@@ -128,11 +128,11 @@ type RunningPreview = {
   expiresAt: number;
   process: ExecProcess;
   exited: boolean;
-                                                                   
+
   ready: boolean;
-                                                                                           
+
   tickets: Map<string, PreviewTicket>;
-                                                                                                 
+
   socketFailures: Map<string, { message: string; expiresAt: number }>;
 };
 
@@ -230,11 +230,10 @@ type StreamedOutput = {
 const CONTAINER_UNCONFIGURED = "Sandbox Container binding is not configured";
 
 export type RunOptions = {
-                                                                                                
   readonly timeout?: number;
-                                                  
+
   readonly executionId?: string;
-                                                                       
+
   readonly onOutput?: (text: string) => void | Promise<void>;
 };
 
@@ -251,7 +250,6 @@ function whenDetached(signal: AbortSignal) {
 }
 
 export type ShellOptions = RunOptions & {
-                                                    
   readonly background?: boolean;
 };
 
@@ -260,7 +258,7 @@ export type RunResult = {
   readonly stderr: string;
   readonly exitCode: number;
   readonly timedOut?: true;
-                                                                                  
+
   readonly note?: string;
 };
 
@@ -309,9 +307,9 @@ type FileSystem = Pick<Files, "stat" | "readFile" | "writeFile" | "mkdir">;
 
 export type FileChange = DiffStats & {
   readonly path: string;
-                                                        
+
   readonly created?: boolean;
-                                                                      
+
   readonly replacements?: number;
 };
 
@@ -329,7 +327,6 @@ const commandTimeout = (seconds: number) =>
 
 const terminate = (process: ExecProcess) =>
   attempt("sandbox.process.terminate", async () => {
-
     process.kill(15);
     await process.exitCode;
   }).pipe(
@@ -489,16 +486,16 @@ export class Sandbox extends DurableObject<Env> {
   private readonly permit = Semaphore.makeUnsafe(1);
   private initialized = false;
   private prepared = false;
-                                                                                     
+
   private lastActivity = 0;
-                                                                 
+
   private checkpointTimeoutMs = CHECKPOINT_TIMEOUT_MS;
 
   private readonly gitGrants = new Map<
     "read" | "write",
     { token: string; at: number; used: number }
   >();
-                                                                                                        
+
   private gitGrantIdleMs = GIT_GRANT_IDLE_MS;
   private gitGrantMaxMs = GIT_GRANT_MAX_MS;
 
@@ -507,24 +504,24 @@ export class Sandbox extends DurableObject<Env> {
     | undefined;
   private setupAbort: AbortController | undefined;
   private setupOperations = 0;
-                                                               
+
   private readonly executions = new Map<string, AbortController>();
-                                                                                              
+
   private readonly earlyCancels = new Map<string, number>();
-                                                                             
+
   private readonly detachable = new Map<string, Detachable>();
   private dependencySetup: Promise<void> | undefined;
   private dependencyAbort: AbortController | undefined;
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
   private initialization?: ContainerInitialization;
-                                                                                              
+
   private jobSupervisorInstalled = false;
-                                                                                            
+
   private readonly jobProcesses = new Map<string, ExecProcess>();
 
   private attachmentsSynced = false;
-                                                                                                
+
   private attachmentsGeneration = 0;
 
   constructor(ctx: SandboxState, env: Env) {
@@ -646,7 +643,6 @@ export class Sandbox extends DurableObject<Env> {
         initialization.restoringSnapshot = !wasRunning && Boolean(snapshot);
 
         if (!wasRunning) {
-
           this.dependencyAbort?.abort();
           yield* this.timeInitialization(
             initialization,
@@ -706,7 +702,6 @@ export class Sandbox extends DurableObject<Env> {
           );
 
           if (wasRunning || snapshot) {
-
             this.initialized = true;
 
             const setup = yield* this.timeInitialization(
@@ -788,7 +783,6 @@ export class Sandbox extends DurableObject<Env> {
     env: Readonly<Record<string, string>> = {},
     streamed?: StreamedOutput,
   ) {
-
     const container = initializingContainer ?? (yield* this.container());
     const startedAt = Date.now();
     this.lastActivity = startedAt;
@@ -845,7 +839,7 @@ export class Sandbox extends DurableObject<Env> {
             },
             { concurrency: "unbounded" },
           ),
-                                                                                        
+
           this.heartbeat(container),
         ),
       (process) => (exited ? Effect.void : terminate(process)),
@@ -926,7 +920,6 @@ export class Sandbox extends DurableObject<Env> {
     }).pipe(
       Effect.onError((cause) =>
         Effect.gen({ self: this }, function* () {
-                                                                                                       
           yield* Effect.logError({
             event: "workspace_checkout_failed",
             ...context,
@@ -1176,7 +1169,7 @@ export class Sandbox extends DurableObject<Env> {
             error: redact(
               result.stderr || result.stdout || `Setup exited ${result.exitCode}`,
             ).slice(-2000),
-                                                                                      
+
             dependencies: result.exitCode === 2 ? ("installed" as const) : ("failed" as const),
           };
         }),
@@ -1700,7 +1693,7 @@ export class Sandbox extends DurableObject<Env> {
           `${SHELL_JOB_DIRECTORY}/${id}`,
           String(SHELL_JOB_MAX_SECONDS),
         ],
-                                                                         
+
         background
           ? { cwd, signal, env: commandEnv(env, command), stdout: "ignore", stderr: "ignore" }
           : { cwd, signal, env: commandEnv(env, command) },
@@ -1789,7 +1782,7 @@ export class Sandbox extends DurableObject<Env> {
               },
               { concurrency: "unbounded" },
             ),
-                                                                                          
+
             this.heartbeat(container),
           ).pipe(Effect.timeoutOption(`${timeout} seconds`));
 
@@ -1828,11 +1821,8 @@ export class Sandbox extends DurableObject<Env> {
         }),
       (process) =>
         detached
-          ?                                                                                       
-                                                                                                    
-            Effect.try(() => process.kill(10)).pipe(Effect.ignore)
+          ? Effect.try(() => process.kill(10)).pipe(Effect.ignore)
           : (exited ? Effect.void : terminate(process)).pipe(
-                                                                                                 
               Effect.andThen(Effect.sync(() => this.removeJobFiles(container, id))),
             ),
     );
@@ -1957,8 +1947,7 @@ export class Sandbox extends DurableObject<Env> {
 
         status =
           state === "missing"
-            ?                                                     
-              { ...base, state: Date.now() - record.startedAt < 10_000 ? "running" : "lost" }
+            ? { ...base, state: Date.now() - record.startedAt < 10_000 ? "running" : "lost" }
             : { ...base, ...rest, startedAt: rest.startedAt ?? record.startedAt, state };
       } else if (record.outcome) status = { ...base, ...record.outcome };
     }
@@ -2122,7 +2111,6 @@ export class Sandbox extends DurableObject<Env> {
 
   private syncAttachments() {
     return Effect.gen({ self: this }, function* () {
-
       const generation = this.attachmentsGeneration;
 
       const staged = yield* attempt("sandbox.attachments.read", () =>
@@ -2157,7 +2145,7 @@ export class Sandbox extends DurableObject<Env> {
       if (complete && generation === this.attachmentsGeneration) this.attachmentsSynced = true;
     }).pipe(
       Effect.timeout("120 seconds"),
-                                                                        
+
       Effect.catch((error) =>
         Effect.logWarning({
           event: "sandbox_attachments_failed",
@@ -2301,7 +2289,6 @@ export class Sandbox extends DurableObject<Env> {
 
       return redact(tail.text());
     } catch {
-                                                
       return "";
     }
   }
@@ -2311,7 +2298,6 @@ export class Sandbox extends DurableObject<Env> {
   }
 
   private async endPreview(preview: RunningPreview, ended: PreviewEnd) {
-                                                                                           
     if (preview.expiresAt <= Date.now()) return;
     const record = await this.ctx.storage.get<PreviewRecord>(PREVIEW_RECORD_KEY);
 
@@ -2321,10 +2307,10 @@ export class Sandbox extends DurableObject<Env> {
 
   private async stopPreviewProcess(ended: PreviewEnd = "stopped") {
     const preview = this.preview;
-    this.preview = undefined;                                              
+    this.preview = undefined;
 
     if (!preview) return;
-                                                                                             
+
     const recorded = this.endPreview(preview, ended);
     void recorded.catch(() => {});
 
@@ -2334,7 +2320,6 @@ export class Sandbox extends DurableObject<Env> {
         await preview.process.exitCode;
       }
     } catch (error) {
-                                                                           
       if (this.ctx.container?.running) throw error;
     }
 
@@ -2422,7 +2407,6 @@ export class Sandbox extends DurableObject<Env> {
             const logs = await this.previewLogs();
 
             if (!preview.exited) {
-                                                                                                  
               const hints = readinessHints(logs, port);
 
               return {
@@ -2600,7 +2584,6 @@ export class Sandbox extends DurableObject<Env> {
     let response: Response;
 
     try {
-                                                                                               
       response = await this.portFetch(
         new Request(`http://${ticket.hostname}${ticket.path}`, {
           method: request.method,
@@ -2650,12 +2633,12 @@ export class Sandbox extends DurableObject<Env> {
     const url = new URL(request.url);
     url.protocol = "http:";
     const page = url.origin;
-                                                                                       
+
     url.host = "localhost";
-                                                                                                 
+
     const headers = withoutEdgeHeaders(new Headers(request.headers));
     headers.set("Host", "localhost");
-                                                                                   
+
     localOrigin(headers, page, url.origin);
 
     return this.ctx.container!.getTcpPort(port).fetch(
@@ -2671,7 +2654,6 @@ export class Sandbox extends DurableObject<Env> {
   diagnostics() {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-
         const container = this.ctx.container;
 
         const setup = yield* attempt("workspace.setup.read", () =>
@@ -2720,7 +2702,6 @@ export class Sandbox extends DurableObject<Env> {
   }
 
   async restart() {
-                                                               
     this.setupAbort?.abort();
     this.dependencyAbort?.abort();
     await this.dependencySetup;

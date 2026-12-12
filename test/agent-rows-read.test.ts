@@ -11,9 +11,8 @@ import { sessionMetadataKey } from "../src/model-defaults";
 import { signIn } from "./session";
 
 type Meter = {
-                                                   
   rowsRead: number;
-                                                                            
+
   rowsWritten: number;
   statements: number;
 };
@@ -31,14 +30,12 @@ type SqlRow = Record<string, SqlStorageValue>;
 let patched = false;
 
 class CountedCursor<Row extends SqlRow> implements SqlStorageCursor<Row> {
-                                                    
   private readonly counted = { read: 0, written: 0 };
 
   constructor(
     private readonly inner: SqlStorageCursor<Row>,
     private readonly target: Meter,
   ) {
-
     this.settle();
   }
 
@@ -173,9 +170,9 @@ const TERMINAL_TASK_IDS = 1_000_000;
 
 type Seed = {
   parent: ConversationId;
-                                                       
+
   conversations: ConversationId[];
-                                                                               
+
   running: ConversationId[];
 };
 

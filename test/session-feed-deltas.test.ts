@@ -110,7 +110,6 @@ it("discards all trailing deltas around a structural change", async () => {
 });
 
 it("publishes and clears a live activity over the socket, then drops the settled watch", async () => {
-
   const release = Promise.withResolvers<void>();
 
   const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {

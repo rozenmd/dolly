@@ -218,7 +218,6 @@ afterEach(async () => {
 
 describe("per-kind switches on the settings route", () => {
   it("round-trips each switch and stores exactly what the PUT sent", async () => {
-
     expect(await (await put({ enabled: false, orchestrator: true })).json()).toEqual({
       enabled: false,
       orchestrator: true,
@@ -279,12 +278,11 @@ describe("per-kind switches on the settings route", () => {
     expect((await put({ enabled: true, chief: "yes" })).status).toBe(400);
     expect((await put({ enabled: true, chief: null })).status).toBe(400);
     expect((await put({ enabled: true, web: true, extra: true })).status).toBe(400);
-                                      
+
     expect(await readRaw()).toEqual({ enabled: true, web: false });
   });
 
   it("clears an omitted switch, the rule an omitted parents list already follows", async () => {
-
     expect(
       await (
         await put({
@@ -343,7 +341,6 @@ describe("per-kind switches on the settings route", () => {
 
 describe("compatibility of the stored value", () => {
   it("reads a value stored today exactly as the previous build does, with both switches off", async () => {
-                                                        
     expect(await readSetting()).toEqual({ enabled: false });
 
     const legacy: { label: string; stored: StoredValue; expected: SessionObjectsSetting }[] = [
@@ -360,7 +357,7 @@ describe("compatibility of the stored value", () => {
         stored: { enabled: true, parents: [] },
         expected: { enabled: true, parents: [] },
       },
-                                                                                                  
+
       {
         label: "a malformed allowlist",
         stored: { enabled: true, parents: URL_ID },
@@ -401,7 +398,6 @@ describe("compatibility of the stored value", () => {
   });
 
   it("is read by the base and the previous build as the setting each knew, workers included", async () => {
-
     const withSwitches = {
       enabled: true,
       parents: [URL_ID],
@@ -507,7 +503,7 @@ describe("compatibility of the stored value", () => {
     expect((await put({ enabled: true, orchestrator: 1 })).status).toBe(400);
     expect((await put({ enabled: true, automation: "true" })).status).toBe(400);
     expect((await put({ enabled: true, chief: "true" })).status).toBe(400);
-                                          
+
     expect(await readRaw()).toEqual(malformed);
   });
 });
@@ -553,7 +549,6 @@ describe("the setting's cost on owner", () => {
 
 describe("sessionObjectKindEnabled", () => {
   it("reads only its own kind's switch, and enabled never gates it", () => {
-                                     
     expect(sessionObjectKindEnabled({ enabled: true }, "web")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: true }, "orchestrator")).toBe(false);
     expect(sessionObjectKindEnabled({ enabled: true }, "automation")).toBe(false);
@@ -598,7 +593,6 @@ describe("sessionObjectKindEnabled", () => {
 
 describe("the automation switch", () => {
   it("moves no start and writes no record: a web start is hosted exactly as with it off", async () => {
-
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put("credential:openai", {
         type: "oauth",
@@ -638,7 +632,6 @@ describe("the automation switch", () => {
 
 describe("the chief switch", () => {
   it("moves the chief's creation: a new chief lives in an object of its own, in one claim put", async () => {
-
     await runInDurableObject(owner(), (_, state) =>
       state.storage.put("credential:openai", {
         type: "oauth",

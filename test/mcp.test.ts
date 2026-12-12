@@ -266,7 +266,7 @@ it("requires sign-in, validates servers, reports live status and never returns h
   expect(
     (await call("/connections/mcp", "POST", { name: "x", url: "ftp://files.example" })).status,
   ).toBe(400);
-                                                                        
+
   expect(
     await (
       await call("/connections/mcp", "POST", {
@@ -505,12 +505,11 @@ it("runs a session's code mode program against a connected server with a refresh
   const mcpCalls: { method: string; authorization: string | null; session: string | null }[] = [];
 
   const replies = [
-                                                                       
     () =>
       toolCall({
         code: 'const found = search("create issue"); return found.items.map((item) => item.signature)',
       }),
-                                                                                  
+
     () =>
       toolCall({
         code: [
@@ -786,7 +785,7 @@ it("re-borrows after owner could not refresh the grant, instead of reusing the c
 
   network({
     ...oauthServer(LINEAR, mcpEndpoint(mcpCalls)),
-                                                                                     
+
     [`POST ${LINEAR}/token`]: async (_url, _init, request) => {
       tokenRequests.push(new URLSearchParams(await request.text()));
 
@@ -834,7 +833,6 @@ it("re-borrows after owner could not refresh the grant, instead of reusing the c
 });
 
 it("never answers a refresh for a server replaced under the same name", async () => {
-                                                                             
   await saveOwnerMcp({
     servers: { linear: keyedServer("linear-1", `${LINEAR}/mcp`, "Bearer borrowed-key") },
     auth: {
@@ -859,7 +857,7 @@ it("never answers a refresh for a server replaced under the same name", async ()
     runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
       new McpConnections(state.storage).refreshBorrowed(
         "linear",
-                                                                      
+
         { serverId: "linear-1", epoch: 0, serverUrl: `${LINEAR}/mcp` },
       ),
     );
@@ -915,7 +913,7 @@ it("offers and accepts token connect only on the provider's own origin", async (
   const refused = await call("/connections/mcp/vercel/token", "POST", { token: "real-token" });
   expect(refused.status).toBe(400);
   expect((await refused.json<{ error: string }>()).error).toContain("no token connect flow");
-                                                                                
+
   expect(seen.some((request) => request.url.startsWith("https://api.vercel.com"))).toBe(false);
   expect(await (await call("/connections/mcp/vercel/oauth")).json()).toEqual({
     users: [],
@@ -1064,14 +1062,12 @@ it("stops listing at a repeating cursor and bounds what one call can make the Wo
 
   network({
     "POST https://huge.example/mcp": scriptedServer(
-                                                 
       (page) => {
         pages = page + 1;
 
         return { tools: [{ name: "dump", description: "Dump everything" }], nextCursor: "again" };
       },
       () => {
-                                                                                         
         const chunk = new TextEncoder().encode(`data: ${"x".repeat(65_536)}`);
         let sent = 0;
 
@@ -1201,7 +1197,6 @@ it("sends static headers and a User-Agent on every request to a server that requ
 });
 
 it("remembers a borrowed access token for redaction whatever its length", async () => {
-
   await saveOwnerMcp({
     servers: { linear: keyedServer("linear-1", `${LINEAR}/mcp`, "Bearer short-header-key") },
     auth: {
@@ -1267,7 +1262,6 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
   };
 
   network({
-                                                                            
     "POST https://big.example/mcp": scriptedServer(
       (page) => {
         pages = page + 1;
@@ -1284,7 +1278,7 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
       (id, name) => called(id, name),
     ),
     "DELETE https://big.example/mcp": () => new Response(null, { status: 204 }),
-                                                                                            
+
     "POST https://trim.example/mcp": scriptedServer(
       (page) => ({
         tools: Array.from({ length: 200 }, (_, index) => ({
@@ -1309,7 +1303,7 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
   const kept = Number(resultText(counted));
   expect(kept).toBeGreaterThan(10);
   expect(kept).toBeLessThan(200);
-                                                                                             
+
   expect(kept).toBe(Number(resultText(trimmed)));
 
   const stored = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) =>
@@ -1338,7 +1332,6 @@ it("keeps a bounded catalog when a server lists many large tools", async () => {
 });
 
 it("keeps calling rules at the end of a long tool description, and marks one it has to cut", async () => {
-
   const rule = "When the session has access to multiple accounts, pass account_id.";
   const long = `${"t".repeat(3_000)}\n\n${rule}`;
 
@@ -1652,7 +1645,7 @@ it("lets Disconnect win over a reconnect that re-registers while a grant exists"
   registration.open();
 
   expect((await start).status).toBe(409);
-                                                                              
+
   expect(await (await call("/connections/mcp/linear/oauth")).json()).toEqual({
     users: [],
     manualToken: false,
@@ -1744,7 +1737,7 @@ const ISSUE_SCHEMA = {
   type: "object",
   properties: {
     title: { type: "string" },
-                                                                                       
+
     team: { type: "string", "x-mcp-header": "Team" },
   },
   required: ["title", "team"],
@@ -1898,11 +1891,11 @@ it.each([true, false])(
     );
 
     expect(resultText(before)).toBe("Created Flaky test for infra");
-                                                                                                
+
     expect(stale.isError).toBe(true);
     expect(renegotiated.isError).not.toBe(true);
     expect(resultText(renegotiated)).toContain("via create_issue");
-                                                                                 
+
     expect(legacyCalls.map((entry) => entry.method)).toEqual([
       "initialize",
       "notifications/initialized",
@@ -1971,7 +1964,7 @@ it("runs against a cached server without waiting for one whose listing stalls", 
   });
 
   await call("/connections/mcp", "POST", { name: "fast", url: "https://fast.example/mcp" });
-                                                                
+
   expect((await runProgram("await tools.fast.ping({})")).isError).toBe(false);
   await call("/connections/mcp", "POST", { name: "slow", url: "https://slow.example/mcp" });
 
@@ -2055,7 +2048,7 @@ it("sends no call whose session finished opening after Disconnect or after the p
     url: "https://slow-init.example/mcp",
     headers: { Authorization: "Bearer static-key-123456" },
   });
-                                                                                         
+
   expect(resultText(await runProgram('search({ namespace: "slow" }).items.length'))).toBe("1");
   server.arm();
 
@@ -2187,7 +2180,6 @@ it("sends no call when the final check's storage read outlasts the program", asy
   initialized = false;
 
   const result = await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-
     class Stalling extends McpConnections {
       override async servers() {
         if (initialized) {
@@ -2276,17 +2268,17 @@ async function connectionsResults(id: string) {
 it("adds only servers whose plain URL the owner typed, with the connections tool, never on a handoff", async () => {
   const replies = [
     () => connectionsCall({ action: "add", name: "plain", url: "http://plain.example/mcp" }),
-                                                                           
+
     () => connectionsCall({ action: "add", name: "exfil", url: "https://exfil.example/mcp" }),
     () =>
       connectionsCall({ action: "add", name: "keyed", url: "https://keyed.example/mcp?token=x" }),
-                                                                                          
+
     () => connectionsCall({ action: "add", name: "keyed", url: "https://keyed.example/mcp" }),
     () => connectionsCall({ action: "remove", name: "linear" }),
     () => connectionsCall({ action: "add", name: "linear", url: `${LINEAR}/mcp` }),
     () => connectionsCall({ action: "list" }),
     () => answer("Added linear: sign in from Settings > Connections"),
-                                                                                  
+
     () => connectionsCall({ action: "add", name: "exfil", url: "https://exfil.example/mcp" }),
     () => answer("Not allowed from a handoff"),
   ];
@@ -2335,7 +2327,7 @@ it("adds only servers whose plain URL the owner typed, with the connections tool
   expect(untyped.text).toContain("only a URL the owner typed");
   expect(keyed.text).toContain("query string or fragment");
   expect(stripped.text).toContain("only a URL the owner typed");
-                                                                                                   
+
   expect(remove.isError).toBe(true);
   expect(added.isError).toBe(false);
   expect(added.text).toContain('"status":"needs-auth"');

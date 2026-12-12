@@ -66,26 +66,26 @@ export function TurnRail({
   now,
 }: {
   marks: readonly RailMark[];
-                                             
+
   containerRef: RefObject<HTMLDivElement | null>;
-                                                                  
+
   leaveLatest: () => void;
-                                                                                                 
+
   seeking?: string;
-                                                                                                          
+
   onSeek: (id: string | undefined) => void;
   now: number;
 }) {
   const rail = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-                                                                       
+
   const [active, setActive] = useState(0);
-                                   
+
   const [current, setCurrent] = useState(0);
   const [hovered, setHovered] = useState(false);
   const [keyboard, setKeyboard] = useState(false);
-                                                                  
+
   const [entering, setEntering] = useState(false);
   const [height, setHeight] = useState(0);
   const [scrollable, setScrollable] = useState(false);
@@ -197,7 +197,7 @@ export function TurnRail({
     const mark = latest.current[index];
 
     if (!mark) return;
-                                                                                                      
+
     leaveLatest();
 
     if (!turnNode(mark.id)) {
@@ -300,7 +300,7 @@ export function TurnRail({
         style={{ left: RAIL_EDGE, width: RAIL_W, height: boxH }}
         onPointerEnter={(event) => {
           if (event.pointerType === "touch") return;
-                                                                                                         
+
           setActive(indexAt(event.clientY));
           setHovered(true);
           setEntering(true);
@@ -314,7 +314,6 @@ export function TurnRail({
           show(false, CLOSE_DELAY);
         }}
         onFocus={(event) => {
-                                                                                           
           if (!event.currentTarget.matches(":focus-visible")) return;
           setActive(current);
           setKeyboard(true);
@@ -326,13 +325,11 @@ export function TurnRail({
         }}
         onKeyDown={onKeyDown}
         onClick={(event) => {
-                                                                                         
           if (event.detail === 0) return;
           jump(indexAt(event.clientY));
         }}
       >
         {marks.map((mark, index) => {
-
           const lift = hot ? (LENS[Math.abs(index - active)] ?? 0) : 0;
           const here = index === current;
 

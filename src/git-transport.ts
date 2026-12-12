@@ -21,14 +21,13 @@ const defaultNetworkHosts = new Set([
 ]);
 
 const readOnlyNetworkHosts: { host: string; path?: string }[] = [
-                                                                                            
   { host: "proxy.golang.org" },
   { host: "sum.golang.org" },
   { host: "storage.googleapis.com", path: "/proxy-golang-org-prod/" },
-                                                                                              
+
   { host: "releases.hashicorp.com" },
   { host: "registry.terraform.io" },
-                                                       
+
   { host: "pypi.org" },
   { host: "files.pythonhosted.org" },
 ];
@@ -61,13 +60,12 @@ export type GitFactsResult = { ok: true; facts: GitFacts } | GitRefusal;
 export type GitPolicyResult = { ok: true; policy: GitPolicy } | GitRefusal;
 
 export type GitDeps = {
-                                                                                       
   grant(request: GitGrantRequest): Promise<GitGrantResult>;
-                                                                                           
+
   facts(request: GitFactsRequest): Promise<GitFactsResult>;
-                                                                                             
+
   policy(request: GitFactsRequest): Promise<GitPolicyResult>;
-                                                                           
+
   scanPush(script: string): Promise<{ exitCode: number; stdout: string }>;
 };
 
@@ -79,7 +77,7 @@ export type CheckedPush =
   | {
       accepted: true;
       body: ReadableStream<Uint8Array>;
-                                                                                 
+
       updates: string[];
       sideband: boolean;
     }
@@ -290,7 +288,6 @@ export async function gitTransport(
     if (!granted.ok) return failure();
 
     if (request.method === "POST" && route.write) {
-
       const read = await deps.facts({ repository: workspace.repository });
 
       if (!read.ok) return failure();
@@ -356,7 +353,6 @@ export async function gitTransport(
   } catch (error) {
     return failure(error);
   } finally {
-
     if (body && !body.locked) await body.cancel().catch(() => {});
   }
 }
@@ -365,7 +361,6 @@ export class WorkspaceOutbound extends WorkerEntrypoint<
   Env,
   WorkspaceConfig & { dependencyCacheToken?: string; sandbox?: string }
 > {
-
   private checkout() {
     const id = this.ctx.props.sandbox;
 

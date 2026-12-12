@@ -27,7 +27,7 @@ const fixtures = (): SavedSession[] => [
     attention: { reason: "question", at: now - 10_000, detail: "Redirect the old page?" },
   },
   { ...base, id: "plain", title: "Recent work", updatedAt: now - 3_600_000 },
-                                                                                             
+
   {
     ...base,
     id: "api",
@@ -51,7 +51,7 @@ const fixtures = (): SavedSession[] => [
     },
     attention: { reason: "pr_ready", at: now - 20_000 },
   },
-                                                                
+
   {
     ...base,
     id: "billing",
@@ -168,7 +168,7 @@ test("shows the needs-attention dot on workspace, worker and orchestrator rows, 
   await expect(rate.getByLabel(/^Needs you/)).toHaveCount(0);
   await expect(api.getByLabel("Agent working", { exact: true })).toHaveCount(1);
   expect(seenRequests).toEqual(["rate"]);
-                                                                                                
+
   expect(seenAt.get("rate")).toBe(now - 20_000);
 
   await billing.click();

@@ -68,7 +68,7 @@ export function isBlockedAddress(host: string): boolean {
 
   if (!host.includes(":")) return false;
   const lower = host.toLowerCase();
-                                                                       
+
   const mapped = /^::(?:ffff:)?(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
 
   if (mapped) return isBlockedAddress(mapped[1]!);
@@ -78,9 +78,9 @@ export function isBlockedAddress(host: string): boolean {
   return (
     lower === "::" ||
     lower === "::1" ||
-    /^f[cd]/.test(lower) ||                         
-    /^fe[89ab]/.test(lower) ||                        
-    lower.startsWith("ff")             
+    /^f[cd]/.test(lower) ||
+    /^fe[89ab]/.test(lower) ||
+    lower.startsWith("ff")
   );
 }
 
@@ -200,7 +200,7 @@ export async function htmlToText(
         }
 
         if (target.protocol !== "http:" && target.protocol !== "https:") return;
-                                                                                                
+
         element.before("&#91;", { html: true });
         element.after(`&#93;(${escapeHtml(target.href)})`, { html: true });
       },

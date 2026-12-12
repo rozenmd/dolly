@@ -476,7 +476,6 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
     const request = await modelRequest(init);
 
     if (request.first.includes("Child job")) {
-                                                                                
       await expect.poll(() => waiting, { timeout: 6000 }).toBe(true);
 
       if (!request.outputs.length)
@@ -549,11 +548,11 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
 
   const [wake] = await sessionWakes(parent);
   expect(wake).toMatchObject({ outcome: "finished" });
-                                                                                        
+
   expect(wake?.headline).toBe(`Session \`${child}\` ("${TEST_TITLE}") is idle (turn finished).`);
   expect(wake?.trigger).toContain("Last assistant message (tail):\nChild finished");
   expect(wake?.trigger).toContain(`Use task_status with id \`${child}\``);
-                                                                         
+
   expect(wake?.trigger).toContain(
     `— evidence for \`${child}\` (computed by the server, not written by the worker) —\nstate: done · no repository checkout · 1 turn(s)`,
   );
@@ -561,7 +560,6 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
 }, 20000);
 
 it("wakes a session_turn wait at once for an idle session and refuses unreachable ones", async () => {
-                                                                             
   let seen: readonly string[] = [];
 
   mockFetch(async (_, init) => {
@@ -763,7 +761,7 @@ it("lets a parent look in on and cancel a running child with task_status and can
     `Nothing to cancel on \`${child.id}\` (idle, done, or an external run this server doesn't own).`,
   );
   expect(after).toContain(`Task \`${child.id}\` — *done* (idle)`);
-                                                                      
+
   expect(await sessionMessages(parent)).toEqual([]);
 });
 
@@ -816,7 +814,7 @@ it("enforces the spawn depth on the server, and lets a follow-up start an idle c
 
 it("keeps a child working while its own child runs, so waits, status and cancel_task see the subtree", async () => {
   const deepAborted: string[] = [];
-                                                                           
+
   let seen: readonly string[] = [];
 
   mockFetch(async (_, init) => {
@@ -877,7 +875,6 @@ it("keeps a child working while its own child runs, so waits, status and cancel_
 });
 
 it("keeps a read-only parent's children read-only, whatever mode they ask for, and lets them report", async () => {
-                                                                                                 
   const other = await root();
   const otherConversation = await conversationOf(other);
   const strayed: string[] = [];
@@ -1149,7 +1146,7 @@ it("bounds list_children and a no-id session_turn wait for a session with 100 ch
 
   expect(wait).toContain('"waiting_on":"nothing"');
   expect(wait).toContain('"idleCount":100');
-                                               
+
   expect(wait).toContain(`"idle":${JSON.stringify(seeded.slice(80))}`);
 }, 30_000);
 
@@ -1207,14 +1204,14 @@ it("shares the parent's checkout by default and isolates it on request", async (
   const ownership = "If you open a pull request, you own it until it is ready to merge";
   expect(await briefing(shared.id)).toContain(ownership);
   expect(await briefing(isolated.id)).toContain(ownership);
-                                                                                                    
+
   const draft = await briefing(isolated.id);
   expect(draft).toContain("opens as a draft");
   expect(draft).toContain("not ready for a person to review or merge");
   expect(draft).toContain("github mark_pull_request_ready only when its checks have passed");
   expect(draft).toContain("no review thread from a trusted author is unresolved");
   expect(draft).toContain("convert_pull_request_to_draft when it stops being ready");
-                                                             
+
   expect(draft).toContain("only when it is ready as above and marked ready");
   expect(await briefing(isolated.id)).toContain(
     "github list_pull_request_comments with filter unresolved",
@@ -1285,7 +1282,7 @@ it("starts root and child generations after repeated object eviction", async () 
 
 it.each([
   { rounds: 21, reply: "Finished after 21 tool turns" },
-                                                                                              
+
   { rounds: 100, reply: "Finished after 100 tool turns" },
 ])(
   "computes a child's evidence correctly after $rounds tool turns",
@@ -1300,7 +1297,7 @@ it.each([
     });
     const parent = await root();
     const child = await spawn(parent);
-                                                                                         
+
     await expect.poll(() => childState(parent, child.id), { timeout: 10000 }).toBe("idle");
     expect(turns).toBe(rounds);
     const shown = await status(parent, child.id);
@@ -1332,7 +1329,7 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
   expect(sessions.get(parent)).not.toHaveProperty("parentId");
   expect(sessions.get(child.id)).toMatchObject({
     parentId: parent,
-                                                                                
+
     title: TEST_TITLE,
   });
   expect(sessions.get(child.id)).not.toHaveProperty("kept");
@@ -1356,7 +1353,7 @@ it("lists spawned sessions with their parent and persists keeping one in the sid
   expect(await archive.json()).toEqual({ archived: true });
   await abortAllDurableObjects();
   sessions = await list();
-                                                                          
+
   expect(sessions.get(child.id)).toMatchObject({ parentId: parent, kept: true, archived: true });
 
   const invalid = await SELF.fetch(`https://worker/api/sessions/${child.id}`, {
@@ -1496,7 +1493,6 @@ it("gives spawn_task's children the worker model when the model passes none", as
 }, 20000);
 
 it("refuses a spawn_task that names a worker's model, effort or speed, and creates no child", async () => {
-                                                                                               
   const values: Record<(typeof WORKER_CHOICE_FIELDS)[number], string> = {
     model: "gpt-6.2-sol",
     workerModel: "gpt-6.2-sol",
@@ -1562,7 +1558,6 @@ it("refuses a spawn_task that names a worker's model, effort or speed, and creat
 }, 20000);
 
 it("refuses to build spawn_task from a schema that offers a worker setting, by rule rather than list", () => {
-
   const offered = [
     ...WORKER_CHOICE_FIELDS,
     "modelId",
@@ -1585,7 +1580,6 @@ it("refuses to build spawn_task from a schema that offers a worker setting, by r
 });
 
 it("builds spawn_task from the real schema, which offers no worker setting", () => {
-
   const tools = new Coordination(() => {
     throw new Error("building tools needs no harness");
   }).tools();
@@ -1971,7 +1965,7 @@ async function seedRecords(parent: string, count: number, legacy: boolean) {
         state.children[`old-${index}`] = {
           id: settled.id,
           model: "gpt-6-sol",
-                                                                                                    
+
           ...(legacy
             ? { content: `Old task ${index}\n${"x".repeat(30_000)}` }
             : { title: `Old task ${index} `.padEnd(80, "x"), digest: "f".repeat(64) }),

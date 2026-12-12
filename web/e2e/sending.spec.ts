@@ -62,11 +62,10 @@ const assistantEntry = (id: number, content: string): Entry => ({
 });
 
 type Fixture = {
-                                                 
   sent: Prompt[];
-                                                                               
+
   gates: { release: () => void }[];
-                                                             
+
   push: (snapshot: View) => void;
 };
 
@@ -203,7 +202,7 @@ test("keeps an already-running turn's reply while the steer is pending", async (
   await expect(page.getByRole("article", { name: "assistant message" })).toContainText(
     "Working on it",
   );
-                                                          
+
   await expect(prompt).not.toBeDisabled();
   await expect(composer.getByRole("button", { name: "Steer into the running turn" })).toHaveCount(
     0,
@@ -321,7 +320,7 @@ test("shows an attached image with the pending message and only once it lands", 
     content: "Look at this",
     images: [{ mimeType: "image/png", data: png, name: "shot.png" }],
   });
-                                                          
+
   await expect(composer.getByRole("img")).toHaveCount(0);
 
   fixture.gates[0].release();
@@ -340,7 +339,6 @@ test("shows an attached image with the pending message and only once it lands", 
 });
 
 test("a queued steer with the same words never passes for a failed send", async ({ page }) => {
-
   const fixture = await mock(
     page,
     {
@@ -417,7 +415,6 @@ test("sends the same words twice under their own request IDs", async ({ page }) 
 });
 
 test("does not let the first of two identical entries settle the second send", async ({ page }) => {
-
   let posts = 0;
 
   const fixture = await mock(page, { entries: [], docs: {} }, () => {

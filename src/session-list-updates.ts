@@ -30,7 +30,6 @@ export function sameCounts(a: SessionListCounts, b: SessionListCounts) {
 }
 
 function sameRow(left: SavedSession, right: SavedSession, differences?: Set<string>) {
-                                                                                
   // SAFETY: these keys were taken from the two SavedSession objects.
   const keys = new Set([...Object.keys(left), ...Object.keys(right)]) as Set<keyof SavedSession>;
   let same = true;
@@ -104,7 +103,7 @@ export function advanceScopes(
           Boolean(before.archived) !== Boolean(row.archived)
         )
           return "invalidate";
-                                                                                      
+
         after = { ...row, workspaceId, sidebarParentId: before.sidebarParentId };
         expiresAt = Math.min(expiresAt, update.expiresAt);
       }
@@ -180,7 +179,6 @@ export class PendingRowReads {
         const membership = pinChanged && (!row || (review && !row.archived));
 
         if (!row || mutated || membership) {
-
           if (finish() || mutated || membership) publish();
 
           return;

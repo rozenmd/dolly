@@ -116,24 +116,24 @@ it("briefs an orchestrator to split a request and start the pieces that can star
     "split it into every piece that can run at the same time, start together all that can start now, each on its own fresh worker, and start each remaining piece the moment its input exists rather than when the others finish",
   );
   expect(briefing).toContain("the moment its input exists");
-                                              
+
   expect(briefing).toContain(
     "For a change, that is the build, its evidence where there is any to gather (screenshots, measurements) and, from the first push, an independent read",
   );
   expect(briefing).toContain("for a diagnosis, one worker per plausible cause");
   expect(briefing).toContain("for research, one worker per source or question");
-                                                      
+
   expect(briefing).toContain("Use a single worker only when the job can't be split");
-                                                                                                  
+
   expect(briefing).toContain(
     "Never queue a new job behind a busy worker or hand one a list of jobs",
   );
-                                                                                              
+
   expect(briefing).toContain(
     "a failing check or review finding that no live worker owns gets its own worker as soon as it is known",
   );
   expect(briefing).not.toContain("screenshots and an independent read each get their own worker");
-                                                                                
+
   expect(briefing).toContain(
     "when the job can't be split. Start them with spawn_task. Never queue a new job behind a busy worker or hand one a list of jobs",
   );

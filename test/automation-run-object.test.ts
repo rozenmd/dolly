@@ -498,7 +498,6 @@ async function previousRepairPage() {
     const finished: string[] = [];
 
     for (const [marker, claimKey] of open) {
-
       const readable = Schema.is(PreviousWebClaim)(recorded.get(claimKey));
 
       if (!readable) continue;
@@ -587,7 +586,6 @@ it("finishes a creation that died after its adoption, its record, and its first 
       const realPublish = agent["publishRemote"];
 
       if (step === "after-begin") {
-
         agent["publishRemote"] = async () => {
           throw new Error("crash after begin");
         };
@@ -2084,7 +2082,6 @@ it("releases nothing when the run's object cannot say whether its prompt was adm
 
 it("settles a failed model turn exactly as a run hosted in owner", async () => {
   const failedTurn = async (own: boolean) => {
-                                                                                          
     model(() => failed());
 
     if (own) await switchOn();
@@ -2124,7 +2121,6 @@ it("settles a failed model turn exactly as a run hosted in owner", async () => {
 
 it("stops a run in its own object exactly as it stops a run hosted in owner", async () => {
   const stopped = async (own: boolean) => {
-                                                                          
     const requests = model((_, request) => hang(request));
 
     if (own) await switchOn();
@@ -2320,7 +2316,6 @@ it("settles an answered run whose end was lost to a restart, from the conversati
     await expect.poll(() => held.requests.length, { timeout: 10_000 }).toBe(1);
 
     if (own) {
-
       await runInDurableObject(
         env.AGENT.getByName(sessionObjectNameOf(publicIdOf(sessionId))),
         (agent) => {
@@ -2340,7 +2335,6 @@ it("settles an answered run whose end was lost to a restart, from the conversati
       .toBe(true);
 
     if (own) {
-                                                                                              
       expect((await runsOf(automation.id))[0]).toMatchObject({ status: "running" });
 
       await abortAllDurableObjects();
@@ -2355,7 +2349,6 @@ it("settles an answered run whose end was lost to a restart, from the conversati
     const [row] = await runsOf(automation.id);
 
     if (own) {
-                                                                               
       const publicId = publicIdOf(sessionId);
 
       await abortAllDurableObjects();

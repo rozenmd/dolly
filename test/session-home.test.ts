@@ -28,7 +28,6 @@ import { mockFetch } from "./titles";
 const TOKEN = "test-session-token";
 
 const pub = (n: number) => {
-
   const id = parsePublicId(`aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`);
 
   if (id === undefined) throw new Error(`not a public id: ${n}`);
@@ -311,7 +310,6 @@ describe("session object names", () => {
   });
 
   it("names no session object for anything but session-<canonical uuid>", () => {
-                                                                             
     expect(publicIdOf("owner")).toBeUndefined();
     expect(publicIdOf(`rows-meter-${S90001}`)).toBeUndefined();
     expect(publicIdOf(`sessions-${S90001}`)).toBeUndefined();
@@ -708,7 +706,6 @@ describe("Worker routes through a session's home", () => {
     const { env, served } = fakeAgent(homes());
 
     for (const [method, path, body] of choiceRoutes) {
-                                                                                              
       const response = await call(env, path.replace(":id", S90001), {
         method,
         body: JSON.stringify(body),
@@ -716,7 +713,7 @@ describe("Worker routes through a session's home", () => {
       });
 
       expect(response.status, `${method} ${path}`).toBe(200);
-                                                                                    
+
       expect(served.at(-1)?.object).toBe(`session-${S90001}`);
     }
 
@@ -822,14 +819,13 @@ describe("Worker routes through a session's home", () => {
     const transcript = await call(env, `/api/sessions/${upper}`);
 
     expect(transcript.status).toBe(200);
-                                                                                           
+
     expect(await transcript.json()).toEqual({ object: sessionObjectName(S90001), id: upper });
     expect(homes.lookups).toEqual([S90001]);
     expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "transcript" }]);
   });
 
   it("routes a 12-character NanoID to the object its home names", async () => {
-
     const id = mintPublicId();
     const homes = new Homes().record(id);
     const { env, served } = fakeAgent(homes);
@@ -843,7 +839,6 @@ describe("Worker routes through a session's home", () => {
   });
 
   it("routes a 16-character NanoID to `session-<id>` from its shape, asking owner nothing", async () => {
-
     const id = mintObjectSessionId();
     const homes = new Homes();
     const { env, served } = fakeAgent(homes);
@@ -987,9 +982,9 @@ describe("the row a homed session reads", () => {
     const response = await call(env, `/api/sessions/${S90001}/row`);
 
     expect(response.status).toBe(200);
-                                                                                   
+
     expect(await response.json()).toEqual({ id: S90001, object: sessionObjectName(S90001) });
-                                                                                           
+
     expect(served).toEqual([{ object: sessionObjectName(S90001), operation: "sessionRow" }]);
   });
 
@@ -1164,7 +1159,6 @@ describe("every per-session route is classified", () => {
   });
 
   it("pins the tables to the middleware the Worker actually registers", () => {
-
     expect(refusedRoutes.map(([method, path]) => `${method} ${path}`)).toEqual(
       ownerRefusedRoutes.map(([method, path]) => `${method} ${path}`),
     );
@@ -1178,7 +1172,6 @@ describe("nothing per-session still refuses on owner", () => {
   beforeEach(() => resetSessionHomesForTests());
 
   it("has no refused route left, because the session's own object serves them all", async () => {
-
     expect(refusedRoutes).toEqual([]);
 
     const { env, served } = fakeAgent(new Homes().record(S90001));
@@ -1249,7 +1242,6 @@ describe("a 16-character id names its own object", () => {
   beforeEach(() => resetSessionHomesForTests());
 
   it("routes every served route there without asking owner which object serves it", async () => {
-
     const homes = new Homes();
     const { env, served } = fakeAgent(homes);
     const id = mintObjectSessionId();
@@ -1279,14 +1271,13 @@ describe("a 16-character id names its own object", () => {
     const transcript = await call(env, `/api/sessions/${upper}`);
 
     expect(transcript.status).toBe(200);
-                                                                                           
+
     expect(await transcript.json()).toEqual({ object: sessionObjectName(id), id: upper });
     expect(homes.gateAsked).toBe(0);
     expect(served).toEqual([{ object: sessionObjectName(id), operation: "transcript" }]);
   });
 
   it("keeps a 12-character, UUID and decimal id on exactly today's path", async () => {
-                                                                                                
     const cold = new Homes();
     const { env } = fakeAgent(cold);
     const twelve = mintPublicId();
@@ -1388,7 +1379,7 @@ describe("routes the object that hosts the session serves itself", () => {
       const response = await call(env, concrete, request);
 
       expect(response.status, `${method} ${concrete}`).toBe(status);
-                                                                                                   
+
       expect(served.at(-1)?.object).toBe(sessionObjectName(S90002));
       expect(await response.text()).toContain(sessionObjectName(S90002));
     }
@@ -1397,7 +1388,6 @@ describe("routes the object that hosts the session serves itself", () => {
   });
 
   it("serves every one of them from owner, unchanged, for a session without a home", async () => {
-
     const { env, served } = fakeAgent(new Homes().record(S90001));
 
     for (const [method, path, body, status] of homedRoutes) {
@@ -1442,7 +1432,6 @@ describe("routes the object that hosts the session serves itself", () => {
   });
 
   it("never serves a numeric conversation id from a session object", async () => {
-
     const publicId = S90001;
     const homes = new Homes().record(publicId).alias("90001", publicId);
     const { env, served } = fakeAgent(homes);
@@ -1595,7 +1584,7 @@ describe("Worker routes through a real Agent object", () => {
 
     expect(id).toMatch(/^[0-9a-z]{12}$/);
     expect(id).not.toMatch(/^[0-9]+$/);
-                                                                                              
+
     expect(isObjectSessionId(id)).toBe(false);
   });
 
@@ -1846,11 +1835,10 @@ describe("Worker routes through a real Agent object", () => {
     }));
 
     expect(started).toMatchObject({
-                                                                                   
       schema: expect.arrayContaining(["session_list", "conversations", "durable_schema"]),
 
       alarm: null,
-                                                                       
+
       transport: "claude-code",
     });
 

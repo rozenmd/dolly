@@ -12,7 +12,6 @@ export type LiveTaskQuery = {
 const PAGE = 100;
 
 function matches(task: LiveTask, query: LiveTaskQuery) {
-                                                                                                   
   if (query.background !== undefined && (task.background ?? false) !== query.background)
     return false;
 

@@ -87,9 +87,9 @@ async function modelRequest(init: RequestInit | undefined) {
       request.input.find((item) => JSON.stringify(item).includes('"role":"user"')) ?? "",
     ),
     last: JSON.stringify(request.input[at] ?? ""),
-                                                               
+
     outputs: request.input.slice(at + 1).filter((item) => JSON.stringify(item).includes("output")),
-                                                                                     
+
     offersAskOwner: raw.includes('"ask_owner"'),
   };
 }
@@ -175,7 +175,7 @@ it("lights a question only for the run that asked, until the owner opens or prom
     reason: "question",
     detail: "Postgres or SQLite for the cache?",
   });
-                                                  
+
   expect((await listed(id))?.status?.waitingOn).toBe("owner");
 
   const first = (await listed(id))?.attention?.at ?? 0;
@@ -206,7 +206,6 @@ it("lights a question only for the run that asked, until the owner opens or prom
 });
 
 it("keeps a redacted ask_owner result valid JSON for the browser", async () => {
-
   const question =
     'Should I set DB_PASSWORD="example value" and send Authorization: Bearer\tabc123\n?';
 
@@ -258,7 +257,6 @@ it("keeps a redacted ask_owner result valid JSON for the browser", async () => {
 });
 
 it("keeps a pasted JSON log out of JSON redaction", async () => {
-                                                                                                
   const log = '{"recordId":9223372036854775807,"customer":"[redacted]"}';
 
   mockFetch(async () => answer(log));
@@ -391,7 +389,7 @@ it("offers ask_owner to top-level sessions only, and lights a worker's failure",
   await settled(child, (session) => session?.attention?.reason === "failed");
   expect(offered.get("root")).toBe(true);
   expect(offered.get("worker")).toBe(false);
-                                                        
+
   expect((await listed(parent))?.attention).toBeUndefined();
 
   const sent = await SELF.fetch(

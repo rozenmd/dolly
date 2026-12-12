@@ -44,7 +44,7 @@ export const SlackThreads = defineDoc<{
 
 export type SlackPrepared = {
   content: string | ({ type: "text"; text: string } | ImageContent)[];
-                                                                                 
+
   entry: SlackEntryData;
 };
 
@@ -60,15 +60,14 @@ type Checkpoint =
   | { phase: "done" };
 
 export interface SlackHost {
-                                                                                             
   prepare(input: SlackDelivery): Effect.Effect<SlackPrepared, OperationError>;
-                                                          
+
   post(thread: SlackThread, text: string): Effect.Effect<void, OperationError>;
-                                                                                                    
+
   reply(thread: SlackThread, text: string): Effect.Effect<void, OperationError>;
-                                                                                                   
+
   enabled(): Effect.Effect<boolean, OperationError>;
-                                                                                   
+
   working(message: SlackMessage, on: boolean): Effect.Effect<void, OperationError>;
 }
 
@@ -234,7 +233,7 @@ export function slackDelivery(host: Omit<SlackHost, "enabled" | "reply">) {
                   type: "input",
                   content,
                   requestId: `slack:${task.input.channel}:${task.input.ts}`,
-                                                                                        
+
                   whenBusy: "steer",
                   entry: { kind: SLACK_ENTRY_KIND, data: entry },
                 },
@@ -270,7 +269,6 @@ export function slackDelivery(host: Omit<SlackHost, "enabled" | "reply">) {
 
             yield* attempt("slack.claim", () =>
               runtime.commit(async (tx) => {
-
                 if (!text.trim())
                   return {
                     status: "terminal",
@@ -307,7 +305,7 @@ export function slackDelivery(host: Omit<SlackHost, "enabled" | "reply">) {
           }),
           { signal: context.abortSignal },
         ),
-                                                                                    
+
       done: (task, runtime, context) =>
         Effect.runPromise(
           Effect.gen(function* () {
@@ -347,9 +345,8 @@ export const SLACK_NO_ANSWER_TEXT =
   "I didn't get to an answer for this. Send it again and I'll pick it up.";
 
 export type SlackChiefReplyInput = SlackThread & {
-                                                                                              
   source: { answer: EntryId } | { unanswered: string } | "none";
-                                                                    
+
   messages: string[];
 };
 
@@ -362,7 +359,6 @@ export type LegacySlackChiefRelayInput = {
 };
 
 export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "working">) {
-                                                            
   const unmark = (input: SlackChiefReplyInput) =>
     Effect.forEach(
       input.messages,
@@ -464,7 +460,7 @@ export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "work
           }),
           { signal: context.abortSignal },
         ),
-                                                                                                  
+
       unmark: (task, runtime, context) =>
         Effect.runPromise(
           Effect.gen(function* () {
@@ -486,7 +482,7 @@ export function slackChiefReply(host: Pick<SlackHost, "post" | "enabled" | "work
 
 export type SlackRelayInput = {
   answer: EntryId;
-                                                                                                   
+
   threads: SlackThread[];
 
   direct: (SlackThread & { ts: string; routed: boolean })[];
@@ -631,7 +627,7 @@ export function slackNotice(host: Pick<SlackHost, "reply" | "enabled">) {
                   type: "input",
                   content: `${task.input.content}\n\n${SLACK_NOTICE_NOTE}`,
                   requestId: task.input.requestId,
-                                                                                                  
+
                   whenBusy: "followUp",
                 },
                 context,
@@ -724,11 +720,10 @@ export const MAX_SLACK_TEXT = 16_384;
 export const SlackDeliverInput = Schema.Struct({
   event: SlackDelivery,
   sender: Schema.Struct({
-                                                                
     listed: Schema.Boolean,
-                                     
+
     noMembers: Schema.Boolean,
-                                                                              
+
     sharedChannel: Schema.Boolean,
   }),
 });

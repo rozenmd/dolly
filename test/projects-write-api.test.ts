@@ -195,7 +195,6 @@ function trackerCalls() {
 beforeEach(signIn);
 
 beforeEach(async () => {
-                                                                                 
   await directory().setSettings({ enabled: false });
 });
 
@@ -285,7 +284,6 @@ it("refuses a cross-origin write before any tracker object is asked", async () =
 });
 
 it("keeps every tracker write answering the unmatched path while the switch is off", async () => {
-
   const unmatched = await SELF.fetch("https://worker/api/no-such-route", { headers });
   const unmatchedBody = await unmatched.text();
   const { calls, clear } = trackerCalls();
@@ -299,7 +297,7 @@ it("keeps every tracker write answering the unmatched path while the switch is o
     ["POST", "/api/projects/ACME/issues", { title: "An issue", requestId: uuid() }],
     ["PATCH", "/api/projects/ACME/issues/1", { title: "An issue", requestId: uuid() }],
     ["POST", "/api/projects/ACME/issues/1/comments", { text: "A comment", requestId: uuid() }],
-                                                                                       
+
     ["POST", "/api/projects", {}],
     ["PATCH", "/api/projects/ab", {}],
   ];
@@ -540,7 +538,7 @@ it("opens an issue, moves it and comments on it with the owner as author", async
     description: "Reproduced twice.",
     status: "done",
     epic: 99,
-                                                             
+
     author: "someone-else",
     requestId: uuid(),
   });
@@ -871,7 +869,6 @@ it("refuses bad input with a 400, a missing project or issue with a 404 and a co
 });
 
 it("reads an older answer as the shape it is, refuses one it cannot, and answers 503 without the method", async () => {
-
   const olderProject = {
     code: "ACME",
     title: "Acme work",
