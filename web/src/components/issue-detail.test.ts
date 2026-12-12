@@ -36,7 +36,7 @@ describe("ReplySentence", () => {
   it("says nobody is notified when no session is assigned", () => {
     expect(
       render(createElement(ReplySentence, { project: { code: "ACME", ownerSession: null } })),
-    ).toContain("No session is assigned to this project, so nobody is notified of your reply.");
+    ).toContain("No session is assigned, so nobody is notified of your reply.");
   });
 
   it("renders nothing for a project the loaded list does not hold", () => {

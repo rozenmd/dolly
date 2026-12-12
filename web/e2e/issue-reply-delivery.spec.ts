@@ -244,10 +244,7 @@ test(
       await captureState(page, "reply-sentence-chief", ".issue-comment-box", { crop: "element" });
 
       await open(page, issuePath(fixtures.none.code, fixtures.none.number), "#issue-comment");
-      await assertSentence(
-        page,
-        "No session is assigned to this project, so nobody is notified of your reply.",
-      );
+      await assertSentence(page, "No session is assigned, so nobody is notified of your reply.");
       await captureState(page, "reply-sentence-none", ".issue-comment-box", { crop: "element" });
 
       // 2. The two delivery states the real alarm reaches.

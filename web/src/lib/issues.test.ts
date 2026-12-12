@@ -668,7 +668,7 @@ describe("reply sentence", () => {
 
   it("says nobody is notified when no session is assigned", () => {
     expect(replySentence(replyProject(null))).toBe(
-      "No session is assigned to this project, so nobody is notified of your reply.",
+      "No session is assigned, so nobody is notified of your reply.",
     );
   });
 

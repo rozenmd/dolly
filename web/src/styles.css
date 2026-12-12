@@ -2385,13 +2385,11 @@ code.summary-label {
 .issue-comment-box .primary-button {
   align-self: flex-end;
 }
-/* Who a reply wakes: one quiet sentence under the comment box, and only on an issue. The longest
-   sentence needs a little tightening to stay one line at 12px in the panel's 392px column. */
+/* Who a reply wakes: one quiet sentence under the comment box, and only on an issue. */
 .issue-reply-notice {
   margin: -2px 0 0;
   color: var(--muted);
   font-size: 12px;
-  letter-spacing: -0.04em;
   line-height: 1.5;
 }
 /* One comment's failed delivery and its Retry, left-aligned with the comment body. */

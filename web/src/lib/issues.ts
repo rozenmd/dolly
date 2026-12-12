@@ -512,8 +512,7 @@ export const REPLY_SENTENCE_SESSION = "Your reply is sent to this project's sess
 export const REPLY_SENTENCE_CHIEF = "Your reply is sent to the chief of staff.";
 
 /** The sentence when no session is assigned, so the reply wakes nobody. */
-export const REPLY_SENTENCE_NOBODY =
-  "No session is assigned to this project, so nobody is notified of your reply.";
+export const REPLY_SENTENCE_NOBODY = "No session is assigned, so nobody is notified of your reply.";
 
 /**
  * Who an owner's reply on this project's issue wakes, as one plain sentence: the general project's
