@@ -30,6 +30,7 @@ import {
   type ToolRegistration,
   type Wake,
   type TaskId,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -227,6 +228,8 @@ import {
   GitHubPendingAnswer,
   githubInboxName,
   type GitHubCreateForAnswer,
+  type GitHubGetOrCreateAnswer,
+  type GitHubRepairThreadAnswer,
   type GitHubThreadHostAnswer,
 } from "./github-inbox-object";
 import {
@@ -2706,7 +2709,10 @@ export class Agent extends DurableObject<Env> {
             Effect.provide(this.services),
           ),
         ),
-      automaticReview: async () => (await this.reviewAutomation()) !== undefined,
+      automaticReview: () =>
+        this.role === "session"
+          ? this.env.AGENT.getByName("owner").githubAutomaticReview()
+          : this.reviewAutomation().then((reviewer) => reviewer !== undefined),
       workflowRun: (repository, target) =>
         Effect.runPromise(
           Effect.flatMap(GitHub, (github) => github.workflowRun(repository, target)).pipe(
@@ -4519,7 +4525,7 @@ export class Agent extends DurableObject<Env> {
     try {
       const answered = await this.createSessionObject(claimedGitHubCreation(marker, claim));
 
-      if ("error" in answered) this.webCycleOpen += 1;
+      if ("error" in answered && !("superseded" in answered)) this.webCycleOpen += 1;
     } catch (error) {
       this.webCycleOpen += 1;
 
@@ -5172,6 +5178,138 @@ export class Agent extends DurableObject<Env> {
     if (githubThreadKey(delivery) !== key)
       return { error: "This delivery belongs to another thread." };
 
+    const agent = await this.githubIntakeAgent(delivery);
+
+    if ("error" in agent) return { error: agent.error };
+
+    await this.arm({ active: true });
+
+    const created = await this.createGitHubSession(delivery, agent);
+
+    return "error" in created ? created : { publicId: created.publicId };
+  }
+
+  async githubGetOrCreate(key: string, event: GitHubDelivery): Promise<GitHubGetOrCreateAnswer> {
+    this.ownerOnly();
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (githubThreadKey(delivery) !== key) return { blocked: "invalid-thread" };
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[key];
+
+    const legacy =
+      "kind" in delivery
+        ? threads?.threads[`review:${delivery.repository}#${delivery.number}`]
+        : undefined;
+
+    if (
+      thread?.id !== undefined ||
+      (legacy?.id !== undefined && legacy.events[deliveryKey(delivery)] !== undefined)
+    )
+      return await this.githubDeliverLegacy(delivery);
+
+    if (thread?.publicId !== undefined) {
+      const publicId = parsePublicId(thread.publicId);
+
+      return publicId === undefined ? { blocked: "invalid-thread" } : { publicId };
+    }
+
+    const agent = await this.githubIntakeAgent(delivery);
+
+    if ("error" in agent) return { error: agent.error };
+
+    await this.arm({ active: true });
+
+    const created = await this.createSessionObject(githubSessionCreation(delivery, agent));
+
+    if (!("error" in created)) return { publicId: created.publicId };
+
+    const winner = (await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT))?.threads[key];
+
+    return winner?.id !== undefined ? await this.githubDeliverLegacy(delivery) : created;
+  }
+
+  async githubRepairThread(key: string, id: string): Promise<GitHubRepairThreadAnswer> {
+    this.ownerOnly();
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[key];
+
+    if (
+      thread?.publicId === undefined ||
+      parsePublicId(thread.publicId) !== id ||
+      thread.id !== undefined
+    )
+      return { retry: false };
+
+    const open = await this.ctx.storage.list<GitHubSessionClaim | string>({
+      prefix: `${GITHUB_CLAIM_PREFIX}${key}:`,
+      limit: 1,
+    });
+
+    const [entry] = open.entries();
+
+    if (entry === undefined) return { missing: true };
+
+    const [marker, value] = entry;
+    const claim = claimedGitHubSession(value);
+
+    if (
+      claim === undefined ||
+      claim.publicId !== id ||
+      githubThreadKey(claim.delivery) !== key ||
+      marker !== githubClaimKey(key, deliveryKey(claim.delivery))
+    )
+      return { retry: false };
+
+    const repaired = await this.createSessionObject(claimedGitHubCreation(marker, claim));
+
+    return { retry: "publicId" in repaired && repaired.publicId === id };
+  }
+
+  private async githubDeliverLegacy(delivery: GitHubDelivery): Promise<GitHubGetOrCreateAnswer> {
+    const admitted = await Effect.runPromise(
+      admitGitHub(
+        this.harness,
+        this.githubTask,
+        delivery,
+        undefined,
+        this.githubReviewRun(delivery),
+      ),
+    );
+
+    if (admitted.error !== undefined) return { error: admitted.error };
+
+    if (admitted.hostedElsewhere !== undefined) return { publicId: admitted.hostedElsewhere };
+
+    if (!admitted.duplicate) this.sessionsChanged("writer:github", [String(admitted.id)]);
+
+    await this.arm({ active: true });
+
+    return { taken: true };
+  }
+
+  private githubReviewRun(delivery: GitHubDelivery) {
+    if (!("kind" in delivery) || delivery.automation === undefined) return undefined;
+
+    const id = delivery.automation;
+
+    return (tx: Tx, conversationId: ConversationId, taskId: TaskId<null>) =>
+      recordEventRun(tx, id, {
+        key: `pull_request:${delivery.repository}#${delivery.number}@${delivery.sha}`,
+        trigger: "pull_request",
+        at: Date.now(),
+        summary: `${delivery.repository}#${delivery.number} at ${delivery.sha.slice(0, 7)}`,
+        conversationId,
+        taskId,
+      });
+  }
+
+  private async githubIntakeAgent(delivery: GitHubDelivery) {
     const access = await Effect.runPromise(this.modelAccess);
 
     if (!Object.values(access.connected).some(Boolean))
@@ -5182,15 +5320,7 @@ export class Agent extends DurableObject<Env> {
     const built =
       reviewer === undefined ? this.intakeAgent(access) : this.automationAgent(reviewer);
 
-    const agent = Effect.isEffect(built) ? await Effect.runPromise(built) : await built;
-
-    if ("error" in agent) return { error: agent.error };
-
-    await this.arm({ active: true });
-
-    const created = await this.createGitHubSession(delivery, agent);
-
-    return "error" in created ? created : { publicId: created.publicId };
+    return Effect.isEffect(built) ? await Effect.runPromise(built) : await built;
   }
 
   private async createGitHubSession(
@@ -5211,7 +5341,7 @@ export class Agent extends DurableObject<Env> {
 
   private async createGitHubSessionNow(
     plan: GitHubSessionCreation,
-  ): Promise<CreatedObjectSession | { error: string }> {
+  ): Promise<CreatedObjectSession | { error: string; superseded?: true }> {
     const opened = await this.openGitHubSession(plan);
 
     if ("error" in opened) return opened;
@@ -5228,6 +5358,8 @@ export class Agent extends DurableObject<Env> {
     }
 
     const holder = await this.recordGitHubThread(plan, opened.claim);
+
+    if (holder === undefined) return { error: "This thread is hosted in owner.", superseded: true };
 
     if (holder !== opened.claim.publicId) {
       const existing = parsePublicId(holder);
@@ -5254,12 +5386,14 @@ export class Agent extends DurableObject<Env> {
   private async recordGitHubThread(
     plan: GitHubSessionCreation,
     claim: GitHubSessionClaim,
-  ): Promise<string> {
+  ): Promise<string | undefined> {
     const key = githubThreadKey(plan.delivery);
 
     return await this.harness.commit(async (tx) => {
       const state = await tx.doc(GitHubThreads);
       const thread = state.threads[key];
+
+      if (thread?.id !== undefined) return undefined;
 
       if (thread?.publicId !== undefined) return thread.publicId;
 
@@ -5301,11 +5435,20 @@ export class Agent extends DurableObject<Env> {
 
   private async openGitHubSession(
     plan: GitHubSessionCreation,
-  ): Promise<{ publicId: PublicSessionId; claim?: GitHubSessionClaim } | { error: string }> {
+  ): Promise<
+    { publicId: PublicSessionId; claim?: GitHubSessionClaim } | { error: string; superseded?: true }
+  > {
     const recorded = await this.ctx.storage.get<string | GitHubSessionClaim>(plan.claimKey);
     const settled = claimedGitHubSession(recorded);
 
-    if (settled !== undefined) return { publicId: settled.publicId, claim: settled };
+    if (settled !== undefined) {
+      const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+
+      if (threads?.threads[githubThreadKey(plan.delivery)]?.id !== undefined)
+        return { error: "This thread is hosted in owner.", superseded: true };
+
+      return { publicId: settled.publicId, claim: settled };
+    }
 
     if (recorded !== undefined)
       return {
@@ -5315,7 +5458,7 @@ export class Agent extends DurableObject<Env> {
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const thread = threads?.threads[githubThreadKey(plan.delivery)];
 
-    if (thread?.publicId !== undefined) {
+    if (thread?.id === undefined && thread?.publicId !== undefined) {
       const recorded = parsePublicId(thread.publicId);
 
       return recorded === undefined
@@ -12617,19 +12760,24 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = this.adopted;
 
-    if (adopted === undefined || adopted.begun !== true) return { notYet: true };
+    if (adopted === undefined) return { notYet: true };
 
     const thread = adopted.thread;
 
-    if (thread !== undefined && githubThreadKey(delivery) !== thread) {
+    if (
+      (adopted.kind !== undefined && adopted.kind !== "github") ||
+      (thread !== undefined && githubThreadKey(delivery) !== thread)
+    ) {
       console.warn("github_deliver_foreign_thread", {
         event: "github_deliver_foreign_thread",
         session: adopted.publicId,
         thread: githubThreadKey(delivery),
       });
 
-      return { error: "This GitHub delivery belongs to another thread." };
+      return { error: "This GitHub delivery belongs to another thread.", invalid: true };
     }
+
+    if (adopted.begun !== true) return { notYet: true };
 
     const key = deliveryKey(delivery);
 
@@ -12869,12 +13017,15 @@ export class Agent extends DurableObject<Env> {
     let delivered = false;
 
     try {
-      const pending = await this.env.GITHUB_INBOX.getByName(githubInboxName(key)).pending(
-        key,
-        delivery,
+      const pending = Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubPendingAnswer)(
+          await this.env.GITHUB_INBOX.getByName(githubInboxName(key)).pending(key, delivery),
+        ),
       );
 
-      delivered = pending.pending === false;
+      if (pending?.blocked === true) return undefined;
+
+      delivered = pending?.pending === false;
     } catch (error) {
       console.warn("github_inbox_pending_failed", {
         event: "github_inbox_pending_failed",
@@ -12921,6 +13072,8 @@ export class Agent extends DurableObject<Env> {
       );
 
       if (answer === undefined) return undefined;
+
+      if (answer.blocked === true) return false;
 
       pending = answer.pending;
     } catch (error) {
@@ -13016,7 +13169,7 @@ export class Agent extends DurableObject<Env> {
             )
           : {};
 
-        const acknowledge = Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
+        const acknowledge = verified.eyes().pipe(
           Effect.catchTag("OperationError", (error) =>
             Effect.logError({
               event: "github_reaction_failed",
@@ -13045,17 +13198,7 @@ export class Agent extends DurableObject<Env> {
           this.githubTask,
           delivery,
           agent,
-          review &&
-            automation &&
-            ((tx, conversationId, taskId) =>
-              recordEventRun(tx, automation.id, {
-                key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
-                trigger: "pull_request",
-                at: Date.now(),
-                summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
-                conversationId,
-                taskId,
-              })),
+          this.githubReviewRun(delivery),
         );
 
         if ("error" in admitted) return { status: 503 as const };
@@ -17313,6 +17456,12 @@ export class Agent extends DurableObject<Env> {
     await this.ctx.storage.delete(LEGACY_REVIEW_MODEL_KEY);
     await this.ctx.storage.put("migration:review-automation", true);
     this.reviewsMigrated = true;
+  }
+
+  async githubAutomaticReview(): Promise<boolean> {
+    this.ownerOnly();
+
+    return (await this.automations.forEvent("pull_request")) !== undefined;
   }
 
   private async reviewAutomation() {

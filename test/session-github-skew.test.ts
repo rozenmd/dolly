@@ -748,8 +748,9 @@ it("an inbox record and an answer of an unknown shape are logged, left, and lose
 
   await runInDurableObject(inboxOf(key), (_, state) =>
     state.storage.put({
+      "inbox:thread": key,
       [`seen:${deliveryKey(delivery)}`]: 1,
-      [`pending:${"1".repeat(15)}:${deliveryKey(delivery)}`]: { thread: key, delivery, at: 1 },
+      [`pending:000000000000001:${deliveryKey(delivery)}`]: { thread: key, delivery, at: 1 },
       [unknown]: { newer: { owner: "a build after this one" } },
     }),
   );
@@ -772,7 +773,7 @@ it("an inbox record and an answer of an unknown shape are logged, left, and lose
   // SAFETY: an answer a later build writes is exactly a shape this one cannot read.
   const unreadable = { mystery: true } as never;
 
-  const host = vi.spyOn(Agent.prototype, "githubThreadHost").mockResolvedValueOnce(unreadable);
+  const host = vi.spyOn(Agent.prototype, "githubGetOrCreate").mockResolvedValueOnce(unreadable);
 
   await runInboxAlarm(key);
 
@@ -913,3 +914,46 @@ it("the review join slows after 1,440 asks, logs its slow event, and never ends 
     [deliveryKey(next)]: { task: expect.any(Number) },
   });
 }, 90_000);
+
+it("does not join a terminally invalid predecessor, but preserves an unknown join", async () => {
+  expect(
+    await owner().automationCreate({
+      name: "Review pull requests",
+      prompt: REVIEW_INSTRUCTIONS,
+      event: "pull_request",
+    }),
+  ).not.toHaveProperty("error");
+
+  const previous = review("1".repeat(40));
+  const previousKey = githubThreadKey(previous);
+  const previousId = mintObjectSessionId();
+  const next = review();
+  const nextKey = githubThreadKey(next);
+  const nextId = await created(next);
+  reviewMock([]);
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      const threads = (await tx.doc(GitHubThreads)).threads;
+      threads[previousKey] = { publicId: previousId, events: {} };
+      const successor = threads[nextKey];
+
+      if (successor === undefined) throw new Error("Missing successor");
+      successor.previous = previousKey;
+    }, BACKGROUND_CONTEXT),
+  );
+
+  const inbox = inboxOf(previousKey);
+  const key = deliveryKey(previous);
+  await runInDurableObject(inbox, (_, state) =>
+    state.storage.put({
+      "inbox:thread": previousKey,
+      [`seen:${key}`]: 1,
+      [`pending:000000000000001:${key}`]: { thread: previousKey, delivery: previous, at: 1 },
+    }),
+  );
+  expect(await owner().githubPrompt(nextId, next)).toEqual({ notYet: true });
+
+  await runInboxAlarm(previousKey);
+  expect(await owner().githubPrompt(nextId, next)).toMatchObject({ content: expect.any(String) });
+}, 60_000);

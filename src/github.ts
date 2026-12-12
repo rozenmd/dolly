@@ -1295,10 +1295,11 @@ function makeGitHub(
     return next;
   });
 
-  const accountAllowed = Effect.fn("GitHub.accountAllowed")(function* (owner: string) {
-    const allowed = yield* accounts;
+  const allowedAccount = (allowed: readonly string[], owner: string) =>
+    allowed.some((account) => account.toLowerCase() === owner.toLowerCase());
 
-    return allowed.some((account) => account.toLowerCase() === owner.toLowerCase());
+  const accountAllowed = Effect.fn("GitHub.accountAllowed")(function* (owner: string) {
+    return allowedAccount(yield* accounts, owner);
   });
 
   const configureAccounts = Effect.fn("GitHub.configureAccounts")(
@@ -1336,15 +1337,17 @@ function makeGitHub(
     return { senders: profile.senders };
   });
 
+  const unconfigured = () =>
+    new OperationError({
+      operation: "github.setup",
+      message: "Connect a GitHub App first",
+      details: null,
+    });
+
   const read = Effect.fn("GitHub.configuration")(function* () {
     const raw = yield* attempt("github.read", () => storage.get("github:connected"));
 
-    if (raw === undefined)
-      return yield* new OperationError({
-        operation: "github.setup",
-        message: "Connect a GitHub App first",
-        details: null,
-      });
+    if (raw === undefined) return yield* unconfigured();
 
     return yield* decode(Connected)(raw);
   });
@@ -1395,8 +1398,11 @@ function makeGitHub(
     connected: typeof Connected.Type,
     repository: string,
     scope: "read" | "write" | "code",
+    allowed?: readonly string[],
   ) {
-    if (!(yield* accountAllowed(repository.split("/")[0])))
+    const owner = repository.split("/")[0];
+
+    if (!(allowed === undefined ? yield* accountAllowed(owner) : allowedAccount(allowed, owner)))
       return yield* accountRefusal(repository);
 
     const key = `${repository}:${scope}`;
@@ -3770,7 +3776,8 @@ function makeGitHub(
 
     const app = yield* attempt("github.read", () => storage.get("github:connected"));
 
-    const bot = app === undefined ? undefined : `${(yield* decode(Connected)(app)).app.slug}[bot]`;
+    const connected = app === undefined ? undefined : yield* decode(Connected)(app);
+    const bot = connected === undefined ? undefined : `${connected.app.slug}[bot]`;
 
     const verified = yield* verifyWebhook(profile, body, signature, event, bot, reviews);
 
@@ -3784,16 +3791,17 @@ function makeGitHub(
       }),
     );
 
-    if (!(yield* accountAllowed(subject.repository.split("/")[0]))) return { status: 403 as const };
+    const allowed = yield* accounts;
+
+    if (!allowedAccount(allowed, subject.repository.split("/")[0])) return { status: 403 as const };
 
     if (
       verified.kind === "review" &&
-      !(yield* enrolledRepositories).some(
-        (repo) => repo.fullName.toLowerCase() === subject.repository,
-      )
+      !(yield* enrolled).some((repo) => repo.fullName.toLowerCase() === subject.repository)
     )
       return { status: 204 as const };
-    const connected = yield* read();
+
+    if (connected === undefined) return yield* unconfigured();
 
     const installation = yield* api(
       `/repos/${subject.repository}/installation`,
@@ -3814,7 +3822,18 @@ function makeGitHub(
     if (!installation || installation.id !== subject.installationId)
       return { status: 403 as const };
 
-    return verified;
+    if (verified.kind === "ci") return verified;
+
+    return {
+      ...verified,
+      eyes: () =>
+        reactWith(
+          connected,
+          verified.kind === "review" ? verified.review : verified.event,
+          "eyes",
+          allowed,
+        ),
+    };
   });
 
   const reply = Effect.fn("GitHub.reply")(function* (event: GitHubDelivery, text: string) {
@@ -3932,18 +3951,22 @@ function makeGitHub(
     return "posted" as const;
   });
 
-  const react = Effect.fn("GitHub.react")(function* (
+  const reactWith = Effect.fn("GitHub.react")(function* (
+    connected: typeof Connected.Type,
     event: GitHubDelivery,
     content: CommentReaction,
+    allowed?: readonly string[],
   ) {
-    const connected = yield* read();
-    const token = yield* tokenFor(connected, event.repository, "write");
+    const token = yield* tokenFor(connected, event.repository, "write", allowed);
 
     const target =
       "kind" in event ? `issues/${event.number}` : `issues/comments/${event.commentId}`;
 
     yield* api(`/repos/${event.repository}/${target}/reactions`, token, { content });
   });
+
+  const react = (event: GitHubDelivery, content: CommentReaction) =>
+    Effect.flatMap(read(), (connected) => reactWith(connected, event, content));
 
   const pullRequestEventsProblem = Effect.gen(function* () {
     const raw = yield* attempt("github.read", () => storage.get("github:connected"));

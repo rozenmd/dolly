@@ -31,6 +31,7 @@ const CALLER_FIRST_ARGUMENT = {
 };
 
 const NOT_A_CALLER_ARGUMENT = {
+  githubAutomaticReview: "no caller: whether the owner enabled automatic review",
   chiefSettings: "no caller: the chief of staff's display name, an owner setting",
   ownerClaudeTransport: "no caller: the owner's Claude transport",
   ownerCoauthor: "no caller: the owner's commit identity",

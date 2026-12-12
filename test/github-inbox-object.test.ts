@@ -517,6 +517,7 @@ it("keeps deliveries accepted while the session is not begun, then delivers each
   const inbox = inboxOf(threadKey());
   const { order, attempts } = recordDeliveries();
   const publicId = mintObjectSessionId();
+  vi.spyOn(Agent.prototype, "githubRepairThread").mockResolvedValueOnce({ retry: false });
   const spawnKey = `create-open-github:${threadKey()}:comment:101`;
 
   await runInDurableObject(owner(), (agent) =>
@@ -623,6 +624,11 @@ it("loses nothing and creates one session when a creation step dies, and deliver
 
   const host = inboxOf(threadKey(7));
 
+  const unavailable = new TypeError('The RPC receiver does not implement "githubGetOrCreate".');
+  vi.spyOn(Agent.prototype, "githubGetOrCreate")
+    .mockRejectedValueOnce(unavailable)
+    .mockRejectedValueOnce(unavailable);
+
   const hostSpy = vi
     .spyOn(Agent.prototype, "githubThreadHost")
     .mockRejectedValueOnce(new TypeError("the owner is unreachable"));
@@ -649,7 +655,7 @@ it("loses nothing and creates one session when a creation step dies, and deliver
   const create = inboxOf(threadKey(8));
 
   const createSpy = vi
-    .spyOn(Agent.prototype, "githubCreateFor")
+    .spyOn(Agent.prototype, "githubGetOrCreate")
     .mockRejectedValueOnce(new Error("the owner cannot create right now"));
 
   expect(await create.accept(threadKey(8), comment(21, 8))).toEqual({
@@ -673,11 +679,11 @@ it("loses nothing and creates one session when a creation step dies, and deliver
   expect(await conversationsOf(sessionObjectNameOf(second))).toHaveLength(1);
 
   const lost = inboxOf(threadKey(9));
-  const originalCreate = Agent.prototype.githubCreateFor;
+  const originalCreate = Agent.prototype.githubGetOrCreate;
   const made: string[] = [];
 
   const lostSpy = vi
-    .spyOn(Agent.prototype, "githubCreateFor")
+    .spyOn(Agent.prototype, "githubGetOrCreate")
     .mockImplementationOnce(async function (this: Agent, key: string, event: GitHubDelivery) {
       const answer = await originalCreate.call(this, key, event);
 
@@ -1194,3 +1200,135 @@ it("writes taken in the same transaction as the pending delete, so a crash start
   expect(order).toEqual(["12", "12"]);
   expect(await tasksOf(publicId)).toHaveLength(1);
 }, 90_000);
+
+it("leaves a safety wake when a quiet drain crashes after claiming a session", async () => {
+  await switchGitHubOn();
+  const inbox = inboxOf(threadKey());
+  const held = holdAlarm();
+  const original = Agent.prototype.githubDeliver;
+
+  const failure = vi.spyOn(Agent.prototype, "githubDeliver").mockImplementationOnce(async function (
+    this: Agent,
+    delivery: GitHubDelivery,
+  ) {
+    await original.call(this, delivery);
+    throw new Error("lost reply");
+  });
+
+  expect(await inbox.accept(threadKey(), comment(12))).toMatchObject({ accepted: true });
+
+  await runInDurableObject(inbox, async (_, state) => {
+    await state.storage.deleteAlarm();
+    vi.spyOn(state.storage, "put").mockImplementationOnce(() => {
+      throw new Error("crash saving backoff");
+    });
+  });
+
+  await expect(held.drain(inbox)).rejects.toThrow("crash saving backoff");
+  const alarm = await runInDurableObject(inbox, (_, state) => state.storage.getAlarm());
+  expect(alarm ?? 0).toBeGreaterThan(Date.now());
+
+  const publicId = await hostedSession(threadKey());
+  expect(await tasksOf(publicId)).toHaveLength(1);
+  failure.mockRestore();
+  await held.drain(inbox);
+  expect(await tasksOf(publicId)).toHaveLength(1);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:12"]);
+});
+
+it("blocks a missing session with no creation marker without replacing its public id", async () => {
+  await switchGitHubOn();
+  const held = holdAlarm();
+  const key = threadKey();
+  const inbox = inboxOf(key);
+  const publicId = mintObjectSessionId();
+
+  await runInDurableObject(owner(), (agent) =>
+    agent["harness"].commit(async (tx) => {
+      (await tx.doc(GitHubThreads)).threads[key] = { publicId, events: {} };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  expect(await inbox.accept(key, comment(11))).toMatchObject({ accepted: true });
+  await held.drain(inbox);
+
+  expect(await inbox.pending(key, "11")).toEqual({ pending: false, blocked: true });
+  expect(await inboxKeysOf(inbox, "pending:")).toHaveLength(1);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual([]);
+  expect(await runInDurableObject(inbox, (_, state) => state.storage.getAlarm())).toBeNull();
+  expect(await hostedSession(key)).toBe(publicId);
+  expect(await tasksOf(publicId)).toEqual([]);
+});
+
+it("retains a decodable foreign row and delivers the good row behind it", async () => {
+  await switchGitHubOn();
+  const held = holdAlarm();
+  const key = threadKey();
+  const inbox = inboxOf(key);
+  const foreign = { thread: key, delivery: comment(11, 8), at: 1 };
+  const foreignKey = "pending:000000000000001:11";
+  const { order } = recordDeliveries();
+
+  await runInDurableObject(inbox, (_, state) => state.storage.put(foreignKey, foreign));
+  expect(await inbox.accept(key, comment(12))).toMatchObject({ accepted: true });
+  await held.drain(inbox);
+
+  expect(order).toEqual(["12"]);
+  expect(await threadOf(threadKey(8))).toBeUndefined();
+  expect(await inboxValue(inbox, foreignKey)).toEqual(foreign);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:12"]);
+});
+
+it.each([false, true])(
+  "drains an accepted webhook after the switch is off (legacy winner: %s)",
+  async (legacy) => {
+    await switchGitHubOn();
+    const held = holdAlarm();
+    const key = threadKey();
+    const inbox = inboxOf(key);
+
+    expect(await hook(payload(11))).toEqual({ status: 202 });
+    await switchGitHubOff();
+
+    if (legacy) expect(await hook(payload(12))).toMatchObject({ status: 202, created: true });
+    const winner = (await threadOf(key))?.id;
+
+    await held.drain(inbox);
+
+    expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:11"]);
+    expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
+
+    if (legacy) {
+      expect(await threadOf(key)).toMatchObject({
+        id: winner,
+        events: { "11": expect.any(Number) },
+      });
+      expect((await threadOf(key))?.publicId).toBeUndefined();
+    } else {
+      const publicId = await hostedSession(key);
+      expect(await tasksOf(publicId)).toHaveLength(1);
+    }
+  },
+);
+
+it("resumes the same creation if a claimed session has not begun", async () => {
+  await switchGitHubOn();
+  const held = holdAlarm();
+  const key = threadKey();
+  const inbox = inboxOf(key);
+  vi.spyOn(Agent.prototype, "begin").mockResolvedValueOnce({ error: "The session was not ready." });
+
+  expect(await inbox.accept(key, comment(11))).toMatchObject({ accepted: true });
+  await held.drain(inbox);
+
+  const publicId = await hostedSession(key);
+  expect(await tasksOf(publicId)).toEqual([]);
+  expect(await ownerKeysUnder(`create-open-github:${key}:`)).toHaveLength(1);
+
+  await switchGitHubOff();
+  await held.drain(inbox);
+
+  expect(await hostedSession(key)).toBe(publicId);
+  expect(await tasksOf(publicId)).toHaveLength(1);
+  expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:11"]);
+});
