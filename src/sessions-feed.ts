@@ -8,6 +8,7 @@ import {
 import type { SavedSession } from "./session-contracts";
 import { exceptionDetails } from "./diagnostics";
 import { liveStepKey, sessionActivity } from "./session-activity";
+import { SignInGuard, signInFields, socketTags } from "./socket-sign-in";
 
 /** Hibernation tag for sidebar sockets, apart from the per-session transcript streams. */
 const TAG = "sessions";
@@ -94,6 +95,8 @@ export class SessionsFeed {
 
   constructor(
     private readonly ctx: DurableObjectState,
+    /** The send-side sign-in guard of the object hosting this feed (socket-sign-in.ts). */
+    private readonly signIns: SignInGuard,
     private readonly harness: () => Harness,
     /** Agent.sessionsChanged: the one place that increments the version. */
     private readonly changed: (
@@ -108,9 +111,16 @@ export class SessionsFeed {
     private readonly runningChanged: (ids: readonly string[]) => void,
   ) {}
 
-  accept() {
+  /**
+   * Take one sidebar socket. `sid` is the sign-in the Worker registered it for: it is a
+   * hibernation tag, so a sign-out finds this socket with a tag lookup, and an attachment field, so
+   * the send-side guard knows when this sign-in was last confirmed. A request that reached this
+   * object without one (an older Worker during a deploy) is accepted as before, untagged.
+   */
+  accept(sid?: string) {
     const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server, [TAG]);
+    this.ctx.acceptWebSocket(server, socketTags(TAG, sid));
+    server.serializeAttachment(signInFields({}, sid, Date.now()));
     this.resume();
 
     return new Response(null, { status: 101, webSocket: client });
@@ -241,13 +251,9 @@ export class SessionsFeed {
         (batch.rows.size ? { activities: activity } : { sessions: activity })),
     });
 
-    for (const socket of this.ctx.getWebSockets(TAG)) {
-      try {
-        socket.send(body);
-      } catch {
-        // A socket closing as we send; its close handler cleans up.
-      }
-    }
+    // Through the guard: a frame only reaches a socket whose sign-in this object confirmed inside
+    // the re-check window (a revoked one is closed here instead, with the feed's last frame).
+    this.signIns.send(this.ctx.getWebSockets(TAG), body, { frame: true });
   }
 
   listening() {
