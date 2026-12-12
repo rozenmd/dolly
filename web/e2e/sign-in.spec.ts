@@ -677,41 +677,64 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
     await page.setViewportSize({ width, height: 844 });
 
     const row = await page.evaluate(() => {
-      const element = Array.from(document.querySelectorAll(".device-row"))[1];
+      const element = document.querySelector(".device-row:nth-child(2)");
+      const label = element?.querySelector(".device-name");
+      const detail = element?.querySelector(".muted");
+      const button = element?.querySelector("button");
 
-      if (!element) return null;
+      if (!element || !label || !detail || !button) return null;
 
       const box = element.getBoundingClientRect();
-      const label = element.querySelector(".device-name")?.getBoundingClientRect();
-      const button = element.querySelector("button")?.getBoundingClientRect();
-      const detail = element.querySelector(".muted")?.getBoundingClientRect();
+      const style = getComputedStyle(element);
+
+      const content = {
+        left: box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
+        right: box.right - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight),
+      };
+
+      function measureText(node: Element) {
+        const { left, right, bottom } = node.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const fragments = Array.from(range.getClientRects());
+
+        return {
+          left: Math.min(left, ...fragments.map((rect) => rect.left)),
+          right: Math.max(right, ...fragments.map((rect) => rect.right)),
+          bottom,
+          lines: new Set(fragments.map((rect) => rect.top)).size,
+        };
+      }
+
+      const { top, height } = button.getBoundingClientRect();
 
       return {
-        overflow: document.documentElement.scrollWidth - window.innerWidth,
-        row: { width: Math.round(box.width), height: Math.round(box.height) },
-        label: label ? { width: Math.round(label.width), height: Math.round(label.height) } : null,
-        detail: detail ? { height: Math.round(detail.height) } : null,
-        button: button
-          ? {
-              width: Math.round(button.width),
-              height: Math.round(button.height),
-              top: Math.round(button.top),
-            }
-          : null,
-        labelBottom: label ? Math.round(label.bottom) : 0,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        content,
+        label: measureText(label),
+        detail: measureText(detail),
+        button: { top, height },
       };
     });
 
     console.log(`RECTS long-label-${width} ${JSON.stringify(row)}`);
 
-    expect(row).not.toBeNull();
-    // Nothing sticks out sideways, the label takes the row's width, and the button sits under it.
-    expect(row?.overflow ?? 1).toBeLessThanOrEqual(0);
-    expect(row?.label?.width ?? 0).toBeGreaterThan(width - 80);
-    expect(row?.button?.top ?? 0).toBeGreaterThanOrEqual((row?.labelBottom ?? 0) - 1);
-    expect(row?.button?.height ?? 0).toBeGreaterThanOrEqual(44);
-    // The label wraps rather than being clipped to one line.
-    expect(row?.row.height ?? 0).toBeGreaterThan(70);
+    if (!row)
+      throw new Error("Expected a second device row with a label, detail and sign-out button");
+
+    // At 390px CI measured a 327px row, a 301px label and a 15px scrollbar. At 390/320px
+    // Browser Run measured rows of 342/272px and labels of 316/246px. The label fills the padded
+    // row in both browsers; the viewport width is not the available text width.
+    expect(row.overflow).toBeLessThanOrEqual(0);
+
+    for (const text of [row.label, row.detail]) {
+      expect(text.left).toBeGreaterThanOrEqual(row.content.left);
+      expect(text.right).toBeLessThanOrEqual(row.content.right);
+      expect(text.lines).toBeGreaterThan(1);
+    }
+
+    expect(row.button.top).toBeGreaterThanOrEqual(Math.max(row.label.bottom, row.detail.bottom));
+    expect(row.button.height).toBeGreaterThanOrEqual(44);
   }
 
   await frames(page, "long-label", ".settings-section", ".device-row:nth-child(2)");
