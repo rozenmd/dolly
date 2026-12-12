@@ -980,6 +980,7 @@ export type OwnerReplyClaimAnswer =
       readonly attempt: number;
       /** The recipient recorded for this row (the first claim's), or null for none. */
       readonly session: string | null;
+      readonly canRetarget: boolean;
       /** The project's current code, for the visible id in the message. */
       readonly code: string;
       readonly issue: {
@@ -1564,7 +1565,7 @@ type OwnerReplyRow = {
   claim: number;
   /** The recipient the first claim resolved, or null when none was assigned then. */
   session: string | null;
-  /** 1 when the owner's Retry re-armed this row; a terminal failure then announces the project. */
+  /** 1 permits the first claim after explicit Retry to replace a pinned but gone recipient. */
   rearmed: number;
   next_at: number;
   state: "pending" | "claimed" | "delivered" | "failed";
@@ -1656,14 +1657,18 @@ type OwnerReplyDueRow = OwnerReplyRow & { item_number: number };
 const ONLY_FAILED_RETRY = "Only a reply that was not delivered can be retried";
 
 /** Terminal: this row will not be retried until the owner re-arms it. */
-function failOwnerReply(sql: SqlStorage, commentId: number, reason: string, at: number): void {
-  sql.exec(
-    `UPDATE owner_reply SET state = ?, reason = ?, claimed_at = NULL, settled_at = ?
-     WHERE comment_id = ?`,
-    OWNER_REPLY_FAILED,
-    reason,
-    at,
-    commentId,
+function failOwnerReply(sql: SqlStorage, commentId: number, reason: string, at: number): boolean {
+  return (
+    sql.exec(
+      `UPDATE owner_reply SET state = ?, reason = ?, claimed_at = NULL, settled_at = ?
+     WHERE comment_id = ? AND state IN (?, ?)`,
+      OWNER_REPLY_FAILED,
+      reason,
+      at,
+      commentId,
+      OWNER_REPLY_PENDING,
+      OWNER_REPLY_CLAIMED,
+    ).rowsWritten > 0
   );
 }
 
@@ -1918,17 +1923,6 @@ export class Projects extends DurableObject<Env> {
       const columns = this.columnsOf(sql, "issue");
 
       if (!columns.has("session_id")) sql.exec("ALTER TABLE issue ADD COLUMN session_id TEXT");
-
-      // Version 5's earlier shapes lack the recipient and retry columns; add them in place on an
-      // object an earlier build of this version created. Additive: a row without them re-resolves
-      // once, and is not treated as re-armed.
-      const outbox = this.columnsOf(sql, "owner_reply");
-
-      if (outbox.size > 0 && !outbox.has("session"))
-        sql.exec("ALTER TABLE owner_reply ADD COLUMN session TEXT");
-
-      if (outbox.size > 0 && !outbox.has("rearmed"))
-        sql.exec("ALTER TABLE owner_reply ADD COLUMN rearmed INTEGER NOT NULL DEFAULT 0");
     }
 
     if (role.kind === "directory") {
@@ -3631,13 +3625,35 @@ export class Projects extends DurableObject<Env> {
     if (Option.isNone(decoded))
       throw new Error(`${ADD_COMMENT_RULE} (failed: ${failedFields(AddComment.fields, value)})`);
 
-    await this.armOwnerReplyAt(at);
+    const input = decoded.value;
 
-    const answer = this.commentWrite(project, decoded.value, at, true);
+    const wake =
+      input.itemKind === "issue" &&
+      input.author === TRACKER_OWNER &&
+      !(await this.isIssueCreateComment(project.sql, input.itemNumber, input.requestId));
+
+    if (wake) await this.armOwnerReplyAt(at);
+
+    const answer = this.commentWrite(project, input, at, wake);
 
     await this.armOwnerReplies();
 
     return answer;
+  }
+
+  /** A skewed create's follow-up uses the derived id, even through the ordinary reply route. */
+  private async isIssueCreateComment(sql: SqlStorage, issue: number, requestId: string) {
+    // The immutable create receipt has already committed; no caller flag decides whether to wake.
+    const create = sql
+      .exec<{ request_key: string }>(
+        `SELECT request_key FROM request
+       WHERE kind = ? AND json_extract(result, '$.issue.number') = ? LIMIT 1`,
+        CREATE_ISSUE,
+        issue,
+      )
+      .toArray()[0];
+
+    return create !== undefined && requestId === (await commentRequestIdFor(create.request_key));
   }
 
   /** The one comment transaction both public comment methods share. */
@@ -4097,15 +4113,12 @@ export class Projects extends DurableObject<Env> {
    * message needs — the comment itself (with its STORED author), the issue's title and status, and
    * the project's current code — or `none`.
    *
-   * `none` is every case that must never become a prompt, and none of them writes a byte: no outbox
-   * row for this comment id, a row already delivered or failed, a live claim on it, a comment whose
-   * stored author is not {@link TRACKER_OWNER} (so a comment an agent's `issues` tool wrote can
-   * never be delivered even if someone calls the method), a comment on an epic, a comment whose issue
-   * number is not the one the caller named, and a row whose 24 h delivery window has run out (that
-   * one is marked `failed`/`gave-up` so the person sees it).
+   * `none` makes no outbox write if the row is missing, terminal, not due, live-claimed, or its
+   * comment is not by {@link TRACKER_OWNER} on the named issue. If the delivery window has elapsed
+   * or the issue is gone, the row also moves to a visible terminal failure.
    *
-   * A claim is pending → claimed with `attempts + 1` as its token, after {@link OWNER_REPLY_LEASE}
-   * of which an alarm may claim it again (the request id `Agent.trackerReply` derives is stable, so
+   * A claim is pending → claimed with `claim + 1` as its token. After {@link OWNER_REPLY_LEASE}
+   * an alarm may claim it again (the request id `Agent.trackerReply` derives is stable, so
    * the prompt path dedupes the second attempt). The lease alarm is set BEFORE this transaction
    * commits: a crash right after the claim still leaves one armed.
    */
@@ -4125,6 +4138,8 @@ export class Projects extends DurableObject<Env> {
     const { issue, comment, session: resolved } = decoded.value;
 
     await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
+    let failed = false;
 
     const answer = this.ctx.storage.transactionSync((): OwnerReplyClaimAnswer => {
       const row = ownerReplyRow(project.sql, comment);
@@ -4148,7 +4163,7 @@ export class Projects extends DurableObject<Env> {
         return { state: "none" };
 
       if (at - row.at >= OWNER_REPLY_GIVE_UP) {
-        failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
+        failed = failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
 
         return { state: "none" };
       }
@@ -4163,22 +4178,24 @@ export class Projects extends DurableObject<Env> {
       // after an ownership change still targets the session the first attempt resolved.
       const attempt = row.claim + 1;
       const session = row.session ?? resolved;
+      const canRetarget = row.state === OWNER_REPLY_PENDING && row.rearmed === 1;
 
       project.sql.exec(
         `UPDATE owner_reply SET state = ?, claim = ?, session = ?, claimed_at = ?,
-                               settled_at = NULL
+                               settled_at = NULL, rearmed = ?
          WHERE comment_id = ?`,
         OWNER_REPLY_CLAIMED,
         attempt,
         session,
         at,
+        canRetarget ? 1 : 0,
         comment,
       );
 
       const issueRowNow = issueRow(project.sql, issue);
 
       if (issueRowNow === undefined) {
-        failOwnerReply(project.sql, comment, OWNER_REPLY_MISSING, at);
+        failed = failOwnerReply(project.sql, comment, OWNER_REPLY_MISSING, at);
 
         return { state: "none" };
       }
@@ -4187,6 +4204,7 @@ export class Projects extends DurableObject<Env> {
         state: "claimed",
         attempt,
         session,
+        canRetarget,
         code: project.code,
         issue: {
           number: issue,
@@ -4205,15 +4223,43 @@ export class Projects extends DurableObject<Env> {
       };
     });
 
+    if (failed) await this.announceOwnerReplyFailure(project.code);
+
     await this.armOwnerReplies();
 
     return answer;
   }
 
+  /** Pin a replacement before sending to it, only on the explicit Retry's still-live claim. */
+  async ownerReplyRetarget(
+    now: number,
+    value: { comment: number; attempt: number; session: string },
+  ) {
+    const { sql } = this.project("ownerReplyRetarget");
+    const at = instant(now);
+
+    return this.ctx.storage.transactionSync(
+      () =>
+        sql.exec(
+          `UPDATE owner_reply SET session = ?, rearmed = 0
+           WHERE comment_id = ? AND state = ? AND claim = ? AND rearmed = 1
+             AND claimed_at + ? > ? AND at + ? > ?`,
+          value.session,
+          value.comment,
+          OWNER_REPLY_CLAIMED,
+          value.attempt,
+          OWNER_REPLY_LEASE,
+          at,
+          OWNER_REPLY_GIVE_UP,
+          at,
+        ).rowsWritten > 0,
+    );
+  }
+
   /**
    * Mark the delivery attempt `attempt` of one owner reply finished. Only the CURRENT claim may
    * settle a row: a stale or forged attempt (the token never came from this row's latest claim)
-   * changes nothing and answers `applied: false`. `delivered` and the two terminal failures are
+   * changes nothing and answers `applied: false`. `delivered` and terminal failures are
    * final; `transient` returns the row to `pending` at the backoff ladder's next instant, or fails
    * it `gave-up` once the row's 24 h window is spent. The failure time is capped at the window's
    * end, so an alarm always fires at the deadline that makes the give-up visible.
@@ -4234,6 +4280,8 @@ export class Projects extends DurableObject<Env> {
     const { comment, attempt, outcome } = decoded.value;
 
     await this.armOwnerReplyAt(at + OWNER_REPLY_LEASE);
+
+    let failed = false;
 
     const applied = this.ctx.storage.transactionSync((): boolean => {
       const row = ownerReplyRow(project.sql, comment);
@@ -4258,22 +4306,24 @@ export class Projects extends DurableObject<Env> {
         const terminal = {
           none: OWNER_REPLY_UNASSIGNED,
           gone: OWNER_REPLY_MISSING,
-          paused: OWNER_REPLY_PAUSED,
+          // A pinned session may already have received a prompt. Pausing must not make an
+          // ambiguous delivery look like a confirmed non-delivery.
+          paused: row.session === null ? OWNER_REPLY_PAUSED : OWNER_REPLY_GAVE_UP,
         } as const;
 
-        failOwnerReply(project.sql, comment, terminal[outcome], at);
+        failed = failOwnerReply(project.sql, comment, terminal[outcome], at);
 
         return true;
       }
 
       if (at - row.at >= OWNER_REPLY_GIVE_UP)
-        failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
+        failed = failOwnerReply(project.sql, comment, OWNER_REPLY_GAVE_UP, at);
       else {
         const attempts = row.attempts + 1;
 
         project.sql.exec(
           `UPDATE owner_reply SET state = ?, attempts = ?, claimed_at = NULL, next_at = ?,
-                                 settled_at = NULL
+                                 settled_at = NULL, rearmed = 0
            WHERE comment_id = ?`,
           OWNER_REPLY_PENDING,
           attempts,
@@ -4285,20 +4335,9 @@ export class Projects extends DurableObject<Env> {
       return true;
     });
 
+    if (failed) await this.announceOwnerReplyFailure(project.code);
+
     await this.armOwnerReplies();
-
-    // A retried reply that failed AGAIN is the one state an open issue cannot learn otherwise: the
-    // Retry action cleared its failure line while the row was pending, and no write follows. One
-    // feed event here makes the view reread and show the failure; a first-time failure is not
-    // announced (it changes no line the view was already showing).
-    const settled = ownerReplyRow(project.sql, comment);
-
-    if (applied && settled?.state === OWNER_REPLY_FAILED && settled.rearmed === 1)
-      await this.env.PROJECTS.getByName(DIRECTORY)
-        .announceProjects({ codes: [project.code] })
-        .catch((cause) =>
-          console.warn("projects_owner_reply_announce_failed", exceptionDetails(cause).message),
-        );
 
     return { applied };
   }
@@ -4341,12 +4380,14 @@ export class Projects extends DurableObject<Env> {
 
       project.sql.exec(
         `UPDATE owner_reply
-         SET state = ?, at = ?, attempts = 0, claim = 0, next_at = ?, reason = NULL,
-             claimed_at = NULL, settled_at = NULL, rearmed = 1
+         SET state = ?, at = ?, attempts = 0, next_at = ?, reason = NULL,
+             claimed_at = NULL, settled_at = NULL, session = ?, rearmed = ?
          WHERE comment_id = ?`,
         OWNER_REPLY_PENDING,
         at,
         at,
+        row.reason === OWNER_REPLY_GAVE_UP ? row.session : null,
+        row.reason === OWNER_REPLY_GAVE_UP && row.session !== null ? 1 : 0,
         comment,
       );
 
@@ -4411,9 +4452,18 @@ export class Projects extends DurableObject<Env> {
       drained += 1;
 
       if (at - row.at >= OWNER_REPLY_GIVE_UP) {
-        this.ctx.storage.transactionSync(() =>
-          failOwnerReply(sql, row.comment_id, OWNER_REPLY_GAVE_UP, at),
-        );
+        const failed = this.ctx.storage.transactionSync(() => {
+          // Earlier rows may have awaited RPCs; never expire a reply rearmed in the meantime.
+          const current = ownerReplyRow(sql, row.comment_id);
+
+          return (
+            current !== undefined &&
+            at - current.at >= OWNER_REPLY_GIVE_UP &&
+            failOwnerReply(sql, row.comment_id, OWNER_REPLY_GAVE_UP, at)
+          );
+        });
+
+        if (failed) await this.announceOwnerReplyFailure(project.code);
 
         continue;
       }
@@ -4432,29 +4482,44 @@ export class Projects extends DurableObject<Env> {
       // claim failure returns without claiming): one transient failure is recorded here, so the
       // alarm backs off instead of spinning. A claimed row may have prompted already; its lease
       // retries it with the same derived request id, which the conversation dedupes.
-      this.ctx.storage.transactionSync(() => this.ownerReplyRetryOrGiveUp(sql, row.comment_id, at));
+      const failed = this.ctx.storage.transactionSync(() =>
+        this.ownerReplyRetryOrGiveUp(sql, row.comment_id, at),
+      );
+
+      if (failed) await this.announceOwnerReplyFailure(project.code);
     }
 
     await this.armOwnerReplies();
   }
 
   /** One transient step for a row this alarm could not claim: backoff, or the visible give-up. */
-  private ownerReplyRetryOrGiveUp(sql: SqlStorage, comment: number, at: number): void {
+  private ownerReplyRetryOrGiveUp(sql: SqlStorage, comment: number, at: number): boolean {
     const current = ownerReplyRow(sql, comment);
 
-    if (current?.state !== OWNER_REPLY_PENDING || current.next_at > at) return;
+    if (current?.state !== OWNER_REPLY_PENDING || current.next_at > at) return false;
 
     const attempts = current.attempts + 1;
 
     if (at - current.at >= OWNER_REPLY_GIVE_UP)
-      failOwnerReply(sql, comment, OWNER_REPLY_GAVE_UP, at);
-    else
-      sql.exec(
-        `UPDATE owner_reply SET attempts = ?, next_at = ? WHERE comment_id = ? AND state = ?`,
-        attempts,
-        ownerReplyFailureTime(at, current.at, attempts),
-        comment,
-        OWNER_REPLY_PENDING,
+      return failOwnerReply(sql, comment, OWNER_REPLY_GAVE_UP, at);
+
+    sql.exec(
+      `UPDATE owner_reply SET attempts = ?, next_at = ? WHERE comment_id = ? AND state = ?`,
+      attempts,
+      ownerReplyFailureTime(at, current.at, attempts),
+      comment,
+      OWNER_REPLY_PENDING,
+    );
+
+    return false;
+  }
+
+  /** Failures, unlike delivery, change the thread view: invalidate it after the write. */
+  private async announceOwnerReplyFailure(code: string) {
+    await this.env.PROJECTS.getByName(DIRECTORY)
+      .announceProjects({ codes: [code] })
+      .catch((cause) =>
+        console.warn("projects_owner_reply_announce_failed", exceptionDetails(cause).message),
       );
   }
 

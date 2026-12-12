@@ -1,9 +1,9 @@
 import { env } from "cloudflare:workers";
-import { evictDurableObject, SELF } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vite-plus/test";
 import { Agent } from "../src/agent";
 import type { ProjectsEvent } from "../src/projects";
-import { DIRECTORY, Projects } from "../src/projects";
+import { DIRECTORY, projectObjectName, Projects } from "../src/projects";
 import { headers, signIn } from "./session";
 
 /**
@@ -140,9 +140,11 @@ function classCalls(target: typeof Projects | typeof Agent) {
   };
 }
 
-it("pushes one event per successful tracker write, naming its project, and none for a read", async () => {
+it("pushes one event per successful write or terminal delivery failure, and none for a read", async () => {
   await trackerOn();
 
+  // Keep the two delivery attempts pending until this test drives the real project alarm.
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
   const feed = await openFeed();
 
   try {
@@ -200,12 +202,22 @@ it("pushes one event per successful tracker write, naming its project, and none 
     await settle();
     expect(feed.events.length).toBe(5);
 
+    // ACME has no session: the alarm terminally fails each reply and the open feed sees both.
+    expect(await runDurableObjectAlarm(env.PROJECTS.getByName(projectObjectName("ACME")))).toBe(
+      true,
+    );
+    await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(7);
+    expect(feed.events.slice(5)).toEqual([
+      { type: "projects", version: expect.any(Number), codes: ["ACME"] },
+      { type: "projects", version: expect.any(Number), codes: ["ACME"] },
+    ]);
+
     // Archive and unarchive are writes to the directory's own row.
     await call("POST", "/api/projects/ACME/archive", { requestId: uuid() });
-    await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(6);
+    await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(8);
 
     await call("POST", "/api/projects/ACME/unarchive", { requestId: uuid() });
-    await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(7);
+    await expect.poll(() => feed.events.length, { timeout: 3000 }).toBe(9);
 
     // Every version moves forward: a client may compare two events it received.
     const versions = feed.events.map((event) => event.version);

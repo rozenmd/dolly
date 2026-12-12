@@ -1,4 +1,4 @@
-import { DurableObject, env } from "cloudflare:workers";
+import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -1459,6 +1459,7 @@ const OwnerReplyClaimAnswer = Schema.Struct({
     }),
   ),
   session: Schema.optional(Schema.NullOr(Schema.String)),
+  canRetarget: Schema.optional(Schema.Boolean),
   comment: Schema.optional(
     Schema.Struct({
       id: Schema.Finite,
@@ -1471,35 +1472,6 @@ const OwnerReplyClaimAnswer = Schema.Struct({
     }),
   ),
 });
-
-/**
- * Whether a tracker wake is recorded as the OWNER'S OWN input in the conversation (`OwnerInputDoc`,
- * automation-tool.ts). This is the ONE seam for that choice: the delivered prompt is the same
- * either way, but with `true` the conversation remembers the wake among the owner's messages, so it
- * can set up work that acts for the owner alone, exactly as if the owner typed it. A future decision
- * to carry less authority flips this constant (and its use below) to `false`.
- */
-const TRACKER_REPLY_IS_OWNER_INPUT = true;
-
-/**
- * A test-only pin for the seam above (`undefined` restores the built choice), the same pattern as
- * `resetSessionHomesForTests`: both answers are exercised without editing the constant.
- */
-let trackerReplyOwnerInput: boolean | undefined;
-
-export function setTrackerReplyIsOwnerInputForTests(value: boolean | undefined): void {
-  // Inert outside the test binding: an accidental import in production, or any code path that
-  // learns the name, cannot change how much authority a tracker wake carries.
-  if (env.DOLLY_TEST !== "1") return;
-
-  trackerReplyOwnerInput = value;
-}
-
-/**
- * The seam's answer for one delivery, as a method rather than a bare constant at the call sites:
- * a test pins BOTH values without editing the source, and the owner's pending decision stays a
- * one-line flip of the constant.
- */
 
 /**
  * Whether a submitted prompt interrupts a response still thinking. The base rule is "whenever the
@@ -4228,19 +4200,20 @@ export class Agent extends DurableObject<Env> {
 
     // The row's own recorded recipient wins: it is the session the FIRST claim resolved, so a
     // retry after an ownership change cannot wake a second session for the same reply.
-    ownerSession = claimed.session ?? ownerSession;
+    const recipient = claimed.session ?? ownerSession;
 
-    if (ownerSession === null) {
+    if (recipient === null) {
       await this.settleTrackerReply(project, comment, attempt, "none");
 
       return CHECKED;
     }
 
-    const key = `${code}-${issue}`;
     const requestId = `tracker-reply:${project}:${comment}`;
 
     const content = await this.trackerReplyText(
-      key,
+      code,
+      issue,
+      comment,
       claimedIssue.title,
       claimedIssue.status,
       claimedComment.body,
@@ -4250,7 +4223,27 @@ export class Agent extends DurableObject<Env> {
     let prompted: Awaited<ReturnType<Agent["prompt"]>>;
 
     try {
-      prompted = await this.promptTrackedSession(ownerSession, content, requestId);
+      prompted = await this.promptTrackedSession(recipient, content, requestId);
+
+      // The first claim of an explicit gave-up retry may repin, but only after confirming that
+      // the old recipient (whose submission record would dedupe this prompt) no longer exists.
+      if (
+        prompted === undefined &&
+        claimed.canRetarget &&
+        ownerSession !== null &&
+        ownerSession !== recipient
+      ) {
+        if (
+          !(await tracker.ownerReplyRetarget(Date.now(), {
+            comment,
+            attempt,
+            session: ownerSession,
+          }))
+        )
+          return CHECKED;
+
+        prompted = await this.promptTrackedSession(ownerSession, content, requestId);
+      }
     } catch (cause) {
       console.warn("tracker_reply_prompt_failed", exceptionDetails(cause).message);
 
@@ -4276,7 +4269,9 @@ export class Agent extends DurableObject<Env> {
    * so a stored secret can never be cut into a visible prefix, and clipping counts code points.
    */
   private async trackerReplyText(
-    key: string,
+    code: string,
+    issue: number,
+    comment: number,
     title: string,
     status: string,
     body: string,
@@ -4298,6 +4293,15 @@ export class Agent extends DurableObject<Env> {
     const length = [...transformed].length;
     const clipped = length > 600;
     const shown = clipped ? clipText(transformed, 600) : transformed;
+    const key = `${code}-${issue}`;
+
+    const read = JSON.stringify({
+      action: "get",
+      project: code,
+      number: issue,
+      limit: 1,
+      ...(comment > 1 && { after: { updatedAt: 0, number: comment - 1 } }),
+    });
 
     return [
       `[Issue tracker] The owner replied on ${key}.`,
@@ -4309,7 +4313,7 @@ export class Agent extends DurableObject<Env> {
       `${token}-END`,
       ...(clipped
         ? [
-            `The reply above is truncated (600 of ${length} characters shown). Read the full reply with \`issues get\` on ${key} (limit: 100) before acting.`,
+            `The reply above is truncated (600 of ${length} characters shown). Read the full reply before acting: call \`issues\` with \`${read}\`.`,
           ]
         : []),
       `Answer in the tracker with \`issues comment\` on ${key}.`,
@@ -4317,9 +4321,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   /**
-   * The boundary token for one wake: derived from the SAME request id a retry reuses, so a retried
-   * delivery is byte-identical, and checked against the text it will delimit. The first candidate
-   * that is absent is used; if even sixteen derived extensions occur, a run of `x` longer than any
+   * The candidates come from the stable request id; each attempt checks them against its current
+   * text, which can change with the title, status or masking rules. The first absent candidate is
+   * used; if all sixteen candidates occur, a run of `x` longer than any
    * in the text is appended, which cannot occur in it by construction.
    */
   private async trackerReplyBoundary(requestId: string, text: string): Promise<string> {
@@ -4344,11 +4348,6 @@ export class Agent extends DurableObject<Env> {
     return `${base}-${"x".repeat(longest + 1)}`;
   }
 
-  /** Whether a tracker wake counts as the owner's own input (the seam above), per delivery. */
-  private trackerReplyIsOwnerInput(): boolean {
-    return trackerReplyOwnerInput ?? TRACKER_REPLY_IS_OWNER_INPUT;
-  }
-
   /**
    * Send one tracker wake to the object that serves `publicId`, exactly as a web prompt's route
    * does (`agentFor` in session-home.ts): a 16-character object session id names its own object
@@ -4370,23 +4369,13 @@ export class Agent extends DurableObject<Env> {
         [],
         [],
         [],
-        this.trackerReplyIsOwnerInput(),
         true,
       );
 
     return this.homeOf(parsed).then((home) =>
       home === undefined
-        ? this.prompt(parsed, content, requestId, [], [], [], this.trackerReplyIsOwnerInput(), true)
-        : this.env.AGENT.getByName(home).prompt(
-            parsed,
-            content,
-            requestId,
-            [],
-            [],
-            [],
-            this.trackerReplyIsOwnerInput(),
-            true,
-          ),
+        ? this.prompt(parsed, content, requestId, [], [], [], true)
+        : this.env.AGENT.getByName(home).prompt(parsed, content, requestId, [], [], [], true),
     );
   }
 
@@ -21187,6 +21176,8 @@ export class Agent extends DurableObject<Env> {
 
         const answer = await this.env.PROJECTS.getByName(target.objectName).getIssue({
           number: required(input.number, "`get` needs the issue number"),
+          // For a thread, the existing cursor's number is a comment id; timestamps are unused.
+          ...(input.after !== undefined && { after: input.after.number }),
           limit: Math.min(input.limit ?? 20, 100),
         });
 
@@ -21712,13 +21703,12 @@ export class Agent extends DurableObject<Env> {
     images: readonly PromptImage[] = [],
     documents: readonly PromptDocument[] = [],
     files: readonly PromptFile[] = [],
-    asOwnerInput = true,
     // Only a tracker wake sets this: a deduped retry of it must not repeat the fresh prompt's
     // interrupt. Every other prompt keeps the base rule (see `promptInterrupts`).
     quietRetry = false,
   ) {
     return this.rows.scope("run", () =>
-      this.startRun(id, content, requestId, images, documents, files, asOwnerInput, quietRetry),
+      this.startRun(id, content, requestId, images, documents, files, quietRetry),
     );
   }
 
@@ -21729,7 +21719,6 @@ export class Agent extends DurableObject<Env> {
     images: readonly PromptImage[],
     documents: readonly PromptDocument[],
     files: readonly PromptFile[],
-    asOwnerInput: boolean,
     quietRetry: boolean,
   ) {
     return Effect.runPromise(
@@ -21768,6 +21757,10 @@ export class Agent extends DurableObject<Env> {
         // starts may use tools that act for the owner alone (see ownerTurn).
         const submission = yield* attempt("pi.submit", () =>
           target.commit(async (tx) => {
+            // The bounded owner-input list may have forgotten an earlier admission.
+            const retry =
+              quietRetry && (await tx.submissionByRequest(target.id, requestId)) !== undefined;
+
             const id = await target.submit(tx, {
               type: "input",
               // Persist only R2 references: beforeRequest hydrates images and beforeProviderRequest
@@ -21791,12 +21784,9 @@ export class Agent extends DurableObject<Env> {
             // Every queued message stays the owner's until its run: a follow-up queued behind a
             // run never revokes that run's own messages.
             const owner = await tx.doc(OwnerInputDoc, target.id);
-            // A retry with the same requestId gets the original submission back: not a new prompt.
-            const fresh = !owner.submissions.includes(id);
+            const fresh = quietRetry ? !retry : !owner.submissions.includes(id);
 
-            // The one seam for how much authority a tracker wake carries: a non-owner input is
-            // still a normal prompt, it is just not remembered among the owner's own messages.
-            if (fresh && asOwnerInput) owner.submissions.push(id);
+            if (fresh) owner.submissions.push(id);
             owner.submissions.splice(0, Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT));
 
             const inbox = await tx.doc(InboxDoc, target.id);
@@ -21830,14 +21820,12 @@ export class Agent extends DurableObject<Env> {
         this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
         // Only the owner's own messages move a session up the sidebar (SavedSession.promptedAt).
-        // A wake that is not the owner's input does not move it either, and a retry reports the
-        // time already recorded, so its receipt matches the original.
-        const promptedAt =
-          submission.fresh && asOwnerInput
-            ? yield* this.ownerPrompted(target.id)
-            : (yield* attempt("session.metadata.read", () =>
-                this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
-              ))?.promptedAt;
+        // A retry reports the time already recorded, so its receipt matches the original.
+        const promptedAt = submission.fresh
+          ? yield* this.ownerPrompted(target.id)
+          : (yield* attempt("session.metadata.read", () =>
+              this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
+            ))?.promptedAt;
 
         // An already active session need not be restored.
         yield* attempt("session.restore", () => this.archiveSession(id, false));

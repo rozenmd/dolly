@@ -8,15 +8,21 @@ import {
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as Schema from "effect/Schema";
-import { Agent, promptInterrupts, setTrackerReplyIsOwnerInputForTests } from "../src/agent";
+import { Agent, promptInterrupts } from "../src/agent";
 import { OwnerInputDoc } from "../src/automation-tool";
-import { DIRECTORY, Projects, projectObjectName, SCHEMA_VERSION } from "../src/projects";
+import {
+  commentRequestIdFor,
+  DIRECTORY,
+  Projects,
+  projectObjectName,
+  SCHEMA_VERSION,
+} from "../src/projects";
 import { type ChiefRecord } from "../src/chief";
 import { mintPublicId } from "../src/session-id";
 import { resetSessionHomesForTests } from "../src/session-home";
 import { type ConversationId } from "@earendil-works/pi-durable";
 import { Snapshot } from "../src/transcript";
-import { sessionMetadataKey } from "../src/model-defaults";
+import { queueInput } from "./queue-input";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Home, messageText, prepare, scripted } from "./parity";
@@ -176,11 +182,13 @@ function replyRows(code: string) {
         comment_id: number;
         at: number;
         attempts: number;
+        claim: number;
+        session: string | null;
         next_at: number;
         state: string;
         reason: string | null;
       }>(
-        "SELECT comment_id, at, attempts, next_at, state, reason FROM owner_reply ORDER BY comment_id",
+        "SELECT comment_id, at, attempts, claim, session, next_at, state, reason FROM owner_reply ORDER BY comment_id",
       )
       .toArray(),
   );
@@ -324,8 +332,6 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  setTrackerReplyIsOwnerInputForTests(undefined);
-
   for (const spy of spies) spy.mockRestore();
 
   spies = [];
@@ -899,12 +905,17 @@ it("gives up after 24 h, shows gave-up, and the re-arm action delivers", async (
   expect(await runReplyAlarm("ACME")).toBe(true);
   expect(await replyRows("ACME")).toMatchObject([{ state: "pending", attempts: 1 }]);
 
+  const announce = vi.spyOn(Projects.prototype, "announceProjects");
+  spies.push(announce);
+
   clock.mockImplementation(() => base + 24 * 60 * 60 * 1000 + 1_000);
 
   expect(await runReplyAlarm("ACME")).toBe(true);
   expect(await replyRows("ACME")).toMatchObject([{ state: "failed", reason: "gave-up" }]);
   expect((await thread("ACME", number)).comments[0]?.delivery).toBe("gave-up");
   expect(await wakes(session)).toHaveLength(0);
+
+  expect(announce.mock.calls).toEqual([[{ codes: ["ACME"] }]]);
 
   outage.mockRestore();
 
@@ -1038,17 +1049,56 @@ it("delivers to the current owner after an ownership change, and nothing to the 
   expect(await wakes(first)).toHaveLength(0);
 });
 
-it("fails missing when the assigned session does not exist, and says so per comment", async () => {
+it("retries a missing recipient against the reassigned owner without reusing a claim token", async () => {
   const gone = mintPublicId();
-
+  const current = await startSession();
   await newProject("ACME", gone);
-  const number = await newIssue("ACME");
+  const issue = await newIssue("ACME");
+  const id = commentId(await comment("ACME", issue, "Anyone there?"));
 
-  expect((await comment("ACME", number, "Anyone there?")).status).toBe(201);
   expect(await runReplyAlarm("ACME")).toBe(true);
+  expect(await replyRows("ACME")).toMatchObject([
+    { state: "failed", reason: "missing", claim: 1, session: gone },
+  ]);
+  expect((await thread("ACME", issue)).comments[0]?.delivery).toBe("missing");
 
-  expect(await replyRows("ACME")).toMatchObject([{ state: "failed", reason: "missing" }]);
-  expect((await thread("ACME", number)).comments[0]?.delivery).toBe("missing");
+  expect(
+    (await call("PUT", "/api/projects/ACME/owner", { session: current, requestId: uuid() })).status,
+  ).toBe(200);
+  expect(
+    (
+      await call("POST", `/api/projects/ACME/issues/${issue}/comments/${id}/rearm`, {
+        requestId: uuid(),
+      })
+    ).status,
+  ).toBe(200);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "pending", claim: 1, session: null }]);
+
+  const submit = Agent.prototype.prompt;
+  let late: { applied: boolean } | undefined;
+
+  const stale = vi.spyOn(Agent.prototype, "prompt").mockImplementationOnce(async function (
+    this: Agent,
+    ...args
+  ) {
+    late = await projectObject("ACME").ownerReplySettle(Date.now(), {
+      comment: id,
+      attempt: 1,
+      outcome: "gone",
+    });
+
+    return submit.apply(this, args);
+  });
+
+  spies.push(stale);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(current);
+  expect(await wakes(current)).toEqual([expect.stringContaining("Anyone there?")]);
+  expect(late).toEqual({ applied: false });
+  expect(await replyRows("ACME")).toMatchObject([
+    { state: "delivered", claim: 2, session: current },
+  ]);
 });
 
 it("wakes for a comment that comes with a status change, but not for a PATCH without one", async () => {
@@ -1291,15 +1341,26 @@ it("upgrades a version-4 project object to the outbox in place", async () => {
   expect(await projectObject("ACME").describe()).toMatchObject({ schemaVersion: SCHEMA_VERSION });
   expect(SCHEMA_VERSION).toBe(5);
 
-  const table = await runInDurableObject(projectObject("ACME"), (_instance, state) =>
+  const columns = await runInDurableObject(projectObject("ACME"), (_instance, state) =>
     state.storage.sql
-      .exec<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_reply'",
-      )
-      .toArray(),
+      .exec<{ name: string }>("PRAGMA table_info(owner_reply)")
+      .toArray()
+      .map(({ name }) => name),
   );
 
-  expect(table).toEqual([{ name: "owner_reply" }]);
+  expect(columns).toEqual([
+    "comment_id",
+    "at",
+    "attempts",
+    "claim",
+    "session",
+    "rearmed",
+    "next_at",
+    "state",
+    "reason",
+    "claimed_at",
+    "settled_at",
+  ]);
 
   expect((await comment("ACME", number, "After the upgrade")).status).toBe(201);
   expect(await replyRows("ACME")).toMatchObject([{ state: "pending" }]);
@@ -1515,14 +1576,11 @@ it("writes no row for the issues tool, whatever author or by a model sends", asy
   expect(comments.map((row) => row.author)).toEqual([home.publicId, home.publicId]);
 });
 
-it("records the tracker wake as the owner's own input through the one seam", async () => {
+it("records the tracker wake as the owner's own input", async () => {
   const session = await startSession();
   await newProject("ACME", session);
   const number = await newIssue("ACME");
 
-  // The current choice, pinned: `TRACKER_REPLY_IS_OWNER_INPUT` is true, so the conversation keeps
-  // the wake among the owner's own submissions (what may set up owner-only work). Switching the
-  // seam is a one-constant change; this test is what would have to change with it.
   const conversation = await runInDurableObject(owner(), (_agent, state) =>
     state.storage.get<number>(`session:${session}`),
   );
@@ -1616,6 +1674,43 @@ it("keeps the first claim's recipient when ownership moves before the lease retr
   expect(await replyRows("ACME")).toMatchObject([{ state: "delivered" }]);
 });
 
+it("retries an ambiguous give-up in the original conversation, not the new owner's", async () => {
+  const first = await startSession();
+  const second = await startSession();
+  await newProject("ACME", first);
+  const issue = await newIssue("ACME");
+  const id = commentId(await comment("ACME", issue, "Possibly delivered"));
+
+  const settle = vi
+    .spyOn(Projects.prototype, "ownerReplySettle")
+    .mockRejectedValueOnce(new Error("lost settle"));
+
+  spies.push(settle);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(first);
+  expect(await wakes(first)).toHaveLength(1);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "claimed", session: first }]);
+  clockAt(Date.now() + 24 * 60 * 60 * 1_000);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect((await thread("ACME", issue)).comments[0]?.delivery).toBe("gave-up");
+
+  expect(
+    (await call("PUT", "/api/projects/ACME/owner", { session: second, requestId: uuid() })).status,
+  ).toBe(200);
+  expect(
+    (
+      await call("POST", `/api/projects/ACME/issues/${issue}/comments/${id}/rearm`, {
+        requestId: uuid(),
+      })
+    ).status,
+  ).toBe(200);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "delivered", claim: 2, session: first }]);
+  expect(await wakes(first)).toHaveLength(1);
+  expect(await wakes(second)).toEqual([]);
+});
+
 it("revokes the former owner's workers' member rows when ownership moves", async () => {
   const first = await startSession();
   const second = await startSession();
@@ -1648,59 +1743,65 @@ it("revokes the former owner's workers' member rows when ownership moves", async
   ).toMatchObject({ enabled: true, code: "ACME" });
 });
 
-it("the clipped wake's `issues get` instruction reaches the full reply with limit 100", async () => {
-  const session = await startSession();
-
-  await newProject("ACME", session);
+it("follows the clipped wake through the real issues tool beyond the oldest page", async () => {
+  await prepare("owner");
+  const home = new Home("owner");
+  home.script(scripted([{ say: "Ready" }]));
+  await home.startWeb("Wait for replies", { answer: "Ready" });
+  await newProject("ACME", home.publicId);
   const number = await newIssue("ACME", "A long thread");
 
-  // Thirty comments written the tool's way (no outbox rows), then one long owner reply through the
-  // route: its wake is the only pending one.
-  for (let index = 0; index < 30; index += 1)
+  for (let index = 0; index < 150; index += 1)
     await projectObject("ACME").addComment(Date.now(), {
       itemKind: "issue",
       itemNumber: number,
       body: `Comment ${index}`,
-      author: session,
+      author: home.publicId,
       requestId: uuid(),
     });
 
-  const long = "z".repeat(601);
-
+  const long = "z".repeat(600) + "!";
   expect((await comment("ACME", number, long)).status).toBe(201);
   expect(await runReplyAlarm("ACME")).toBe(true);
-  await settled(session);
+  await settled(home.publicId);
 
-  const [wake] = await wakes(session);
+  const [wake] = await wakes(home.publicId);
 
-  expect(wake).toBeDefined();
+  const args = wake?.match(
+    /Read the full reply before acting: call `issues` with `([^`]+)`\./,
+  )?.[1];
 
-  // SAFETY: the expect above rules out undefined; `wakes` only ever returns strings.
-  const text = wake as string;
-
-  expect(text).toContain(
-    "Read the full reply with `issues get` on ACME-1 (limit: 100) before acting.",
+  expect(args).toBe(
+    '{"action":"get","project":"ACME","number":1,"limit":1,"after":{"updatedAt":0,"number":150}}',
   );
 
-  // A plain `issues get` is unchanged: the oldest page with a forward cursor, and the reply is not
-  // on it. Following the message's `limit: 100` (the tool's own cap) does return the full reply.
-  const first = await projectObject("ACME").getIssue({ number });
+  if (args === undefined) throw new Error("The wake gave no tool arguments");
 
-  expect(first.comments).toHaveLength(20);
-  expect(first.nextAfter).not.toBeNull();
-  expect(first.comments.some((entry) => entry.body === long)).toBe(false);
+  const read = Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
+  )(args);
 
-  const followed = await projectObject("ACME").getIssue({ number, limit: 100 });
+  home.script(
+    scripted([
+      {
+        call: {
+          name: "issues",
+          arguments: () => ({ action: "get", project: "ACME", number, limit: 100 }),
+        },
+      },
+      { call: { name: "issues", arguments: () => read } },
+      { say: "Read the whole reply" },
+    ]),
+  );
+  await home.prompt("Follow the wake's read instructions", { answer: "Read the whole reply" });
 
-  expect(followed.comments.at(-1)?.body).toBe(long);
-
-  // Paging forward still works, exactly as on the base.
-  const next = await projectObject("ACME").getIssue({
-    number,
-    after: first.nextAfter ?? undefined,
-  });
-
-  expect(next.comments[0]?.id).toBeGreaterThan(first.comments.at(-1)?.id ?? 0);
+  const outputs = home.modelRequests.flatMap(({ outputs }) => outputs);
+  expect(outputs.some((output) => output.includes("Comment 99") && !output.includes(long))).toBe(
+    true,
+  );
+  expect(outputs.some((output) => output.includes(long) && !output.includes("Comment 149"))).toBe(
+    true,
+  );
 });
 
 it("backs off when the claim itself fails, instead of spinning the alarm", async () => {
@@ -1832,137 +1933,60 @@ it("prunes a delivered row: no claim, Retry is 404, and nothing is redelivered",
   ).toHaveLength(1);
 });
 
-it("with the seam off, delivers once and never records the wake as the owner's input", async () => {
-  const session = await startSession();
+// These feed tests isolate delivery transitions from the routes' own write announcements.
+async function seedReplyWithoutRouteFeed() {
+  const at = Date.now() + 60_000; // The runtime alarm must not fire before the test drives it.
+  clockAt(at);
+  await directory().createProject(at, { code: "ACME", title: "ACME work", requestId: uuid() });
+  const project = projectObject("ACME");
 
-  await newProject("ACME", session);
-  const number = await newIssue("ACME");
-
-  const conversation = await runInDurableObject(owner(), (_agent, state) =>
-    state.storage.get<number>(`session:${session}`),
-  );
-
-  expect(conversation).toBeDefined();
-
-  // SAFETY: `session:<public id>` stores the conversation id `owner` hosts it under; the expect
-  // above rules out undefined.
-  const hosted = conversation as ConversationId;
-
-  const ownerInputs = () =>
-    runInDurableObject(owner(), (agent) =>
-      agent["harness"].snapshot(OwnerInputDoc, hosted, BACKGROUND_CONTEXT),
-    );
-
-  const metadata = () =>
-    runInDurableObject(owner(), (_agent, state) =>
-      state.storage.get<{ promptedAt?: number }>(sessionMetadataKey(hosted)),
-    );
-
-  const before = await ownerInputs();
-  const beforeMetadata = await metadata();
-
-  // The other answer the seam can give, pinned through its test hook (the `afterEach` restores it).
-  setTrackerReplyIsOwnerInputForTests(false);
-
-  const settle = vi
-    .spyOn(Projects.prototype, "ownerReplySettle")
-    .mockRejectedValueOnce(new Error("storage unavailable"));
-
-  spies.push(settle);
-
-  expect((await comment("ACME", number, "Not the owner's authority")).status).toBe(201);
-  expect(await runReplyAlarm("ACME")).toBe(true);
-  await settled(session);
-
-  // Delivered, but not remembered among the owner's own messages, and not pushed up the sidebar.
-  expect(await wakes(session)).toHaveLength(1);
-  expect((await ownerInputs())?.submissions.length).toBe(before?.submissions.length ?? 0);
-  expect((await metadata())?.promptedAt).toBe(beforeMetadata?.promptedAt);
-
-  settle.mockRestore();
-  clockAt(Date.now() + 31_000);
-
-  expect(await runReplyAlarm("ACME")).toBe(true);
-  await settled(session);
-
-  // The lease retry dedupes by request id: still one wake, still no owner input, still no push.
-  expect(await wakes(session)).toHaveLength(1);
-  expect((await ownerInputs())?.submissions.length).toBe(before?.submissions.length ?? 0);
-  expect((await metadata())?.promptedAt).toBe(beforeMetadata?.promptedAt);
-});
-
-it("the seam test hook is inert outside the test binding", async () => {
-  const session = await startSession();
-
-  await newProject("ACME", session);
-  const number = await newIssue("ACME");
-
-  const conversation = await runInDurableObject(owner(), (_agent, state) =>
-    state.storage.get<number>(`session:${session}`),
-  );
-
-  expect(conversation).toBeDefined();
-
-  // SAFETY: `session:<public id>` stores the conversation id `owner` hosts it under; the expect
-  // above rules out undefined.
-  const hosted = conversation as ConversationId;
-
-  const before = await runInDurableObject(owner(), (agent) =>
-    agent["harness"].snapshot(OwnerInputDoc, hosted, BACKGROUND_CONTEXT),
-  );
-
-  // Outside the test binding the setter does nothing, even though it is called successfully.
-  const previous = env.DOLLY_TEST;
-
-  try {
-    env.DOLLY_TEST = "0";
-    setTrackerReplyIsOwnerInputForTests(false);
-  } finally {
-    env.DOLLY_TEST = previous;
-  }
-
-  expect((await comment("ACME", number, "Still the owner's input")).status).toBe(201);
-  expect(await runReplyAlarm("ACME")).toBe(true);
-  await settled(session);
-
-  const after = await runInDurableObject(owner(), (agent) =>
-    agent["harness"].snapshot(OwnerInputDoc, hosted, BACKGROUND_CONTEXT),
-  );
-
-  expect(after?.submissions.length).toBe((before?.submissions.length ?? 0) + 1);
-  expect(await wakes(session)).toHaveLength(1);
-});
-
-it("announces a failure after Retry, so the open issue can show it again", async () => {
-  // No owner: every delivery fails `unassigned`.
-  await newProject("ACME");
-  const number = await newIssue("ACME");
-
-  const posted = await comment("ACME", number, "Nobody to wake");
-  const id = commentId(posted);
-
-  expect(await runReplyAlarm("ACME")).toBe(true);
-  expect(await replyRows("ACME")).toMatchObject([{ state: "failed", reason: "unassigned" }]);
-
-  const announce = vi.spyOn(Projects.prototype, "announceProjects");
-
-  spies.push(announce);
-
-  // The owner's Retry, at the object (the route announces its own write, which is not what this
-  // assertion is about). The alarm may settle the re-armed row before or after this call.
-  await projectObject("ACME").ownerReplyRetry(Date.now(), {
-    issue: number,
-    comment: id,
+  const { issue } = await project.createIssue(at, {
+    title: "Waiting on delivery",
+    author: "owner",
     requestId: uuid(),
   });
 
+  const { comment } = await project.ownerReply(at, {
+    itemKind: "issue",
+    itemNumber: issue.number,
+    body: "Reply",
+    author: "owner",
+    requestId: uuid(),
+  });
+
+  return { number: issue.number, id: comment.id };
+}
+
+it("announces the first failure and the failure after Retry once each, but not delivery", async () => {
+  const session = await startSession();
+  const { number, id } = await seedReplyWithoutRouteFeed();
+  const announce = vi.spyOn(Projects.prototype, "announceProjects");
+  spies.push(announce);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect((await thread("ACME", number)).comments[0]?.delivery).toBe("unassigned");
+  expect(announce.mock.calls).toEqual([[{ codes: ["ACME"] }]]);
+
+  // Isolate failure announcements from the Retry HTTP route's own write announcement.
+  const retry = () =>
+    projectObject("ACME").ownerReplyRetry(Date.now(), {
+      issue: number,
+      comment: id,
+      requestId: uuid(),
+    });
+
+  await retry();
   await runReplyAlarm("ACME");
+  expect((await thread("ACME", number)).comments[0]?.delivery).toBe("unassigned");
+  expect(announce.mock.calls).toEqual([[{ codes: ["ACME"] }], [{ codes: ["ACME"] }]]);
 
-  await expect.poll(async () => (await replyRows("ACME"))[0]?.state).toBe("failed");
-
-  // The failure after a Retry is announced, so an open issue that cleared its line while the row
-  // was pending rereads and shows it again.
-  expect(announce).toHaveBeenCalledWith({ codes: ["ACME"] });
+  await directory().setProjectOwner(Date.now(), { code: "ACME", session, requestId: uuid() });
+  announce.mockClear();
+  await retry();
+  await runReplyAlarm("ACME");
+  await settled(session);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "delivered" }]);
+  expect(announce).not.toHaveBeenCalled();
 });
 
 it("keeps the base interrupt rule for ordinary prompts and quiets only tracker retries", () => {
@@ -1975,8 +1999,11 @@ it("keeps the base interrupt rule for ordinary prompts and quiets only tracker r
   expect(promptInterrupts(false, true, false)).toBe(false);
 });
 
-it("uses the x-run fallback when every derived boundary candidate occurs", async () => {
-  const requestId = "tracker-reply:project-ACME:999";
+it("delivers a wake using the x-run fallback when all sixteen candidates occur", async () => {
+  const session = await startSession();
+  await newProject("ACME", session);
+  const number = await newIssue("ACME", "Boundary");
+  const requestId = "tracker-reply:project-ACME:1";
 
   const digest = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(requestId)),
@@ -1986,16 +2013,188 @@ it("uses the x-run fallback when every derived boundary candidate occurs", async
     byte.toString(16).padStart(2, "0"),
   ).join("")}`;
 
-  // The text contains the base and all fifteen extensions: every candidate the derivation would
-  // normally use is present, so the guarantee comes from the appended x-run.
-  const text = [base, ...Array.from({ length: 15 }, (_, index) => `${base}-${index + 1}`)].join(
-    "\n",
-  );
+  const body = [
+    base,
+    ...Array.from({ length: 15 }, (_, index) => `${base}-${index + 1}`),
+    "xxx",
+  ].join("\n");
 
-  const token = await runInDurableObject(owner(), (agent) =>
-    agent["trackerReplyBoundary"](requestId, text),
-  );
+  expect(commentId(await comment("ACME", number, body))).toBe(1);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(session);
 
-  expect(token).toBe(`${base}-x`);
-  expect(text.includes(token)).toBe(false);
+  const [wake] = await wakes(session);
+
+  if (wake === undefined) throw new Error("No tracker wake");
+  const token = boundaryOf(wake);
+
+  expect(token).toBe(`${base}-xxxx`);
+  expect(body.includes(token)).toBe(false);
+  expect(shownOf(wake)).toBe(body);
+});
+
+it("does not interrupt a thinking turn with a queued steer when a tracker lease retries", async () => {
+  const session = await startSession();
+  await newProject("ACME", session);
+  const issue = await newIssue("ACME");
+
+  const settle = vi
+    .spyOn(Projects.prototype, "ownerReplySettle")
+    .mockRejectedValueOnce(new Error("lost settle"));
+
+  spies.push(settle);
+  expect((await comment("ACME", issue, "Keep this once")).status).toBe(201);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(session);
+  expect(await wakes(session)).toHaveLength(1);
+
+  // Model the bounded authority history aging out the wake, without disturbing its dedupe record.
+  await runInDurableObject(owner(), async (agent, state) => {
+    const id = await state.storage.get<ConversationId>(`session:${session}`);
+
+    if (id === undefined) throw new Error("The session has no conversation");
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(OwnerInputDoc, id)).submissions.length = 0;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const finish = Promise.withResolvers<void>();
+  let started = false;
+  let interrupted = false;
+  mockFetch(async (_input, init) => {
+    if (started) return answer("Steer answered");
+    started = true;
+
+    const abort = Promise.withResolvers<void>();
+    init?.signal?.addEventListener(
+      "abort",
+      () => {
+        interrupted = true;
+        abort.resolve();
+      },
+      { once: true },
+    );
+
+    await Promise.race([finish.promise, abort.promise]);
+
+    return answer("Thinking finished normally");
+  });
+
+  try {
+    expect(
+      (
+        await call("POST", `/api/sessions/${session}/messages`, {
+          content: "Think for a while",
+          requestId: uuid(),
+        })
+      ).status,
+    ).toBe(202);
+    await expect.poll(() => started).toBe(true);
+    await queueInput(session, "This steer waits for the next boundary", "steer");
+    clockAt(Date.now() + 31_000);
+    expect(await runReplyAlarm("ACME")).toBe(true);
+    expect(await replyRows("ACME")).toMatchObject([{ state: "delivered" }]);
+    expect(interrupted).toBe(false);
+  } finally {
+    finish.resolve();
+  }
+
+  await expect
+    .poll(async () => (await inputs(session)).at(-1))
+    .toBe("This steer waits for the next boundary");
+  expect(await wakes(session)).toHaveLength(1);
+});
+
+it("does not wake on an older create's derived-id follow-up through the HTTP comment route", async () => {
+  const session = await startSession();
+  await newProject("ACME", session);
+  const create = Projects.prototype.createIssue;
+  spies.push(
+    vi.spyOn(Projects.prototype, "createIssue").mockImplementationOnce(function (
+      this: Projects,
+      now,
+      value,
+    ) {
+      const { comment: _dropped, ...older } = value;
+
+      return create.call(this, now, older);
+    }),
+    // The create has committed; the out-of-transaction fallback fails before writing.
+    vi
+      .spyOn(Projects.prototype, "addComment")
+      .mockRejectedValueOnce(new Error("older fallback unavailable")),
+  );
+  const requestId = uuid();
+  const body = "Opening context from the owner";
+
+  expect(
+    (
+      await call("POST", "/api/projects/ACME/issues", {
+        title: "Opened by an older object",
+        comment: body,
+        requestId,
+      })
+    ).status,
+  ).toBe(503);
+  expect((await thread("ACME", 1)).comments).toEqual([]);
+
+  const derived = await commentRequestIdFor(requestId);
+  expect((await comment("ACME", 1, body, derived)).status).toBe(201);
+  expect((await thread("ACME", 1)).comments).toMatchObject([{ body, author: "owner" }]);
+  expect(await replyRows("ACME")).toEqual([]);
+  expect(await runReplyAlarm("ACME")).toBe(false);
+  expect(await wakes(session)).toEqual([]);
+});
+
+it("repins an explicit gave-up retry only after the pinned recipient is confirmed gone", async () => {
+  const gone = mintPublicId();
+  const current = await startSession();
+  await newProject("ACME", gone);
+  const issue = await newIssue("ACME");
+  const id = commentId(await comment("ACME", issue, "Retry after the old recipient disappeared"));
+
+  const lost = vi
+    .spyOn(Projects.prototype, "ownerReplySettle")
+    .mockRejectedValueOnce(new Error("lost settle"));
+
+  spies.push(lost);
+
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "claimed", session: gone, claim: 1 }]);
+  clockAt(Date.now() + 24 * 60 * 60 * 1_000);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  expect((await thread("ACME", issue)).comments[0]?.delivery).toBe("gave-up");
+
+  expect(
+    (await call("PUT", "/api/projects/ACME/owner", { session: current, requestId: uuid() })).status,
+  ).toBe(200);
+  expect(
+    (
+      await call("POST", `/api/projects/ACME/issues/${issue}/comments/${id}/rearm`, {
+        requestId: uuid(),
+      })
+    ).status,
+  ).toBe(200);
+  expect(await replyRows("ACME")).toMatchObject([{ state: "pending", session: gone, claim: 1 }]);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(current);
+  expect(await wakes(current)).toHaveLength(1);
+  expect(await replyRows("ACME")).toMatchObject([
+    { state: "delivered", session: current, claim: 2 },
+  ]);
+});
+
+it("announces a claim-side deadline failure only once, even if called again", async () => {
+  const announce = vi.spyOn(Projects.prototype, "announceProjects");
+  spies.push(announce);
+  const { number: issue, id } = await seedReplyWithoutRouteFeed();
+  clockAt(Date.now() + 24 * 60 * 60 * 1_000);
+
+  const claim = () =>
+    projectObject("ACME").ownerReplyClaim(Date.now(), { issue, comment: id, session: null });
+
+  expect(await claim()).toEqual({ state: "none" });
+  expect(await claim()).toEqual({ state: "none" });
+  expect((await thread("ACME", issue)).comments[0]?.delivery).toBe("gave-up");
+  expect(announce.mock.calls).toEqual([[{ codes: ["ACME"] }]]);
 });
