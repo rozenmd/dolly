@@ -1857,3 +1857,45 @@ it("with the seam off, delivers once and never records the wake as the owner's i
   expect((await ownerInputs())?.submissions.length).toBe(before?.submissions.length ?? 0);
   expect((await metadata())?.promptedAt).toBe(beforeMetadata?.promptedAt);
 });
+
+it("the seam test hook is inert outside the test binding", async () => {
+  const session = await startSession();
+
+  await newProject("ACME", session);
+  const number = await newIssue("ACME");
+
+  const conversation = await runInDurableObject(owner(), (_agent, state) =>
+    state.storage.get<number>(`session:${session}`),
+  );
+
+  expect(conversation).toBeDefined();
+
+  // SAFETY: `session:<public id>` stores the conversation id `owner` hosts it under; the expect
+  // above rules out undefined.
+  const hosted = conversation as ConversationId;
+
+  const before = await runInDurableObject(owner(), (agent) =>
+    agent["harness"].snapshot(OwnerInputDoc, hosted, BACKGROUND_CONTEXT),
+  );
+
+  // Outside the test binding the setter does nothing, even though it is called successfully.
+  const previous = env.DOLLY_TEST;
+
+  try {
+    env.DOLLY_TEST = "0";
+    setTrackerReplyIsOwnerInputForTests(false);
+  } finally {
+    env.DOLLY_TEST = previous;
+  }
+
+  expect((await comment("ACME", number, "Still the owner's input")).status).toBe(201);
+  expect(await runReplyAlarm("ACME")).toBe(true);
+  await settled(session);
+
+  const after = await runInDurableObject(owner(), (agent) =>
+    agent["harness"].snapshot(OwnerInputDoc, hosted, BACKGROUND_CONTEXT),
+  );
+
+  expect(after?.submissions.length).toBe((before?.submissions.length ?? 0) + 1);
+  expect(await wakes(session)).toHaveLength(1);
+});

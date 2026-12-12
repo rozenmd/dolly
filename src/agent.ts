@@ -1,4 +1,4 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, env } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -1482,6 +1482,10 @@ const TRACKER_REPLY_IS_OWNER_INPUT = true;
 let trackerReplyOwnerInput: boolean | undefined;
 
 export function setTrackerReplyIsOwnerInputForTests(value: boolean | undefined): void {
+  // Inert outside the test binding: an accidental import in production, or any code path that
+  // learns the name, cannot change how much authority a tracker wake carries.
+  if (env.DOLLY_TEST !== "1") return;
+
   trackerReplyOwnerInput = value;
 }
 
