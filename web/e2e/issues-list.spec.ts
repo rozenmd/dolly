@@ -802,15 +802,21 @@ test(
       await page.locator('button[aria-label="Edit epic"]').click();
       await page.getByLabel("Description", { exact: true }).fill("Edited from the epic panel.");
       await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.getByText("Edited from the epic panel.", { exact: true })).toBeVisible({
-        timeout: 15_000,
-      });
+      // The text locator can also match the edit textarea while the modal still traps focus.
+      await expect(page.getByRole("dialog", { name: "Edit epic", exact: true })).toHaveCount(0);
+      const epicPanel = page.locator(".epic-detail");
+      await expect(epicPanel.locator(".issue-description")).toHaveText(
+        "Edited from the epic panel.",
+        { timeout: 15_000 },
+      );
 
-      await page.locator("#epic-comment").fill("The epic-level note.");
-      await page.getByRole("button", { name: "Add comment", exact: true }).click();
-      await expect(page.getByText("The epic-level note.", { exact: true })).toBeVisible({
-        timeout: 15_000,
-      });
+      const epicComment = epicPanel.locator("#epic-comment");
+      await epicComment.fill("The epic-level note.");
+      await expect(epicComment).toHaveValue("The epic-level note.");
+      await epicPanel.getByRole("button", { name: "Add comment", exact: true }).click();
+      await expect(
+        epicPanel.locator(".issue-comment-list").getByText("The epic-level note.", { exact: true }),
+      ).toBeVisible({ timeout: 15_000 });
 
       await captureState(page, "epic-detail", ".epic-detail");
 
