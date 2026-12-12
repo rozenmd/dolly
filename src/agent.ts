@@ -5465,7 +5465,7 @@ export class Agent extends DurableObject<Env> {
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const thread = threads?.threads[githubThreadKey(plan.delivery)];
 
-    if (thread?.id === undefined && thread?.publicId !== undefined) {
+    if (thread?.publicId !== undefined) {
       const recorded = parsePublicId(thread.publicId);
 
       return recorded === undefined

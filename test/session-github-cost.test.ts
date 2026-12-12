@@ -904,7 +904,6 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
   },
   list: {
     get: [
-      "chief:session",
       "settings:chief-name",
       "session-prompted-backfill",
       "session-meta:2",
