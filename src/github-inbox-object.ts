@@ -336,10 +336,12 @@ export class GitHubInbox extends DurableObject<Env> {
     let pages = 0;
 
     while (pages < PAGES_PER_DRAIN) {
+      const range = resume === undefined ? {} : { startAfter: resume };
+
       const page = await this.ctx.storage.list<unknown>({
         prefix: PENDING_PREFIX,
         limit: PENDING_PER_DRAIN,
-        ...(resume === undefined ? {} : { startAfter: resume }),
+        ...range,
       });
 
       // Past the end: the cursor has done its job and goes with it, so a delivery that sorts before
