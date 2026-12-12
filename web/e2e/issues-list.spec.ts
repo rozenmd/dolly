@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { test } from "vite-plus/test";
+import { expect as assert, test } from "vite-plus/test";
 import { CdpConnection } from "./browser/cdp";
 import { expect } from "./browser/expect";
 import { Page, sleep } from "./browser/page";
@@ -7,6 +7,7 @@ import type { Locator } from "./browser/locator";
 import { startTestWorker } from "./browser/setup";
 import {
   captureDialog,
+  captureHere,
   captureState,
   capturing,
   measure,
@@ -36,6 +37,8 @@ const ProjectsAnswer = Schema.Struct({
     Schema.Struct({
       code: Schema.String,
       title: Schema.String,
+      ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
+      isGeneral: Schema.optional(Schema.Boolean),
       archived: Schema.Boolean,
       counts: Schema.optional(
         Schema.Struct({
@@ -115,16 +118,80 @@ async function open(page: Page, path: string, ready: string) {
   await dismissDialog(page);
 }
 
+async function selectNative(page: Page, field: string, label: string) {
+  await page.getByLabel(field, { exact: true }).evaluate((element, wanted) => {
+    // SAFETY: the test passes the label of a native select.
+    const select = element as HTMLSelectElement;
+    const option = Array.from(select.options).find((entry) => entry.textContent === wanted);
+
+    if (option === undefined) throw new Error(`no option ${wanted}`);
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+
+    setter?.call(select, option.value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }, label);
+}
+
+async function dialogValueStart(page: Page, selector: string): Promise<number> {
+  const { root } = await page.session.send<{ root: { nodeId: number } }>("DOM.getDocument", {
+    depth: 0,
+  });
+
+  const { nodeId } = await page.session.send<{ nodeId: number }>("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector,
+  });
+
+  const { node } = await page.session.send<{
+    node: { shadowRoots?: { backendNodeId: number }[] };
+  }>("DOM.describeNode", { nodeId, pierce: true });
+
+  const shadow = node.shadowRoots?.[0];
+
+  if (shadow === undefined) throw new Error(`No value shadow tree for ${selector}`);
+
+  const { object } = await page.session.send<{ object: { objectId: string } }>("DOM.resolveNode", {
+    backendNodeId: shadow.backendNodeId,
+  });
+
+  try {
+    const { result } = await page.session.send<{ result: { value?: number | null } }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId: object.objectId,
+        functionDeclaration: `function() {
+          const walker = document.createTreeWalker(this, NodeFilter.SHOW_TEXT);
+          const range = document.createRange();
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            range.selectNodeContents(text);
+            const rect = range.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return rect.x;
+          }
+          return null;
+        }`,
+        returnByValue: true,
+      },
+    );
+
+    if (result.value == null) throw new Error(`No value text for ${selector}`);
+
+    return result.value;
+  } finally {
+    await page.session.send("Runtime.releaseObject", { objectId: object.objectId });
+  }
+}
+
 async function selectProject(page: Page, label: string) {
   await page.locator("#issues-project").click();
   await expect(page.getByRole("option", { name: label, exact: true })).toBeVisible();
   await page.getByRole("option", { name: label, exact: true }).click();
 }
 
-test(
-  "the issue tracker list, picker, badge and switch work against the real Worker",
+test.each(["list and detail", "create and manage forms"] as const)(
+  "the issue tracker's %s work against the real Worker",
   { timeout: 180_000 },
-  async () => {
+  async (journey) => {
     const previous = process.env.DOLLY_DEV_SIGNED_IN;
     let worker: Awaited<ReturnType<typeof startTestWorker>>;
     let connection: CdpConnection | undefined;
@@ -184,6 +251,8 @@ test(
     const createEpic = async (code: string, title: string) =>
       decodeEpic(await write("POST", `/projects/${code}/epics`, { title, requestId: uuid() }));
 
+    const FIXTURE_COMMENT = "Please pick this up.";
+
     const createIssue = async (
       code: string,
       title: string,
@@ -191,7 +260,12 @@ test(
       description?: string,
     ) => {
       const base = { title, status, requestId: uuid() } satisfies WriteBody;
-      const body = description ? { ...base, description } : base;
+
+      const body = {
+        ...base,
+        ...(status === "needs you" && { comment: FIXTURE_COMMENT }),
+        ...(description && { description }),
+      };
 
       return decodeIssue(await write("POST", `/projects/${code}/issues`, body));
     };
@@ -209,6 +283,31 @@ test(
       taken.add(bolt);
       await createProject(acme, "Acme");
       await createProject(bolt, "Bolt");
+
+      const endpoint = process.env.BROWSER_WS_ENDPOINT;
+
+      if (!endpoint) throw new Error("The browser suite did not provide a DevTools endpoint");
+
+      connection = await CdpConnection.connect(endpoint, process.env.BROWSER_CDP_TOKEN);
+      page = await Page.create(connection, process.env.E2E_PAGE_URL ?? worker.url, worker.url);
+
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      if (journey === "create and manage forms") {
+        await open(page, `/issues?project=${acme}`, ".issues-inner");
+        await exerciseForms({
+          page,
+          base,
+          bolt,
+          taken,
+          created,
+          write,
+          createProject,
+          listProjects,
+        });
+
+        return;
+      }
 
       const acmeNeeds = [
         await createIssue(
@@ -255,15 +354,6 @@ test(
       const expectedDone = sum("done");
 
       await setTracker(false);
-
-      const endpoint = process.env.BROWSER_WS_ENDPOINT;
-
-      if (!endpoint) throw new Error("The browser suite did not provide a DevTools endpoint");
-
-      connection = await CdpConnection.connect(endpoint, process.env.BROWSER_CDP_TOKEN);
-      page = await Page.create(connection, process.env.E2E_PAGE_URL ?? worker.url, worker.url);
-
-      await page.setViewportSize({ width: 1280, height: 900 });
 
       await page.addInitScript(() => {
         window.addEventListener("dolly:issue-tracker-changed", () => {
@@ -721,15 +811,20 @@ test(
       await page.locator('button[aria-label="Edit epic"]').click();
       await page.getByLabel("Description", { exact: true }).fill("Edited from the epic panel.");
       await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.getByText("Edited from the epic panel.", { exact: true })).toBeVisible({
-        timeout: 15_000,
-      });
+      await expect(page.getByRole("dialog", { name: "Edit epic", exact: true })).toHaveCount(0);
+      const epicPanel = page.locator(".epic-detail");
+      await expect(epicPanel.locator(".issue-description")).toHaveText(
+        "Edited from the epic panel.",
+        { timeout: 15_000 },
+      );
 
-      await page.locator("#epic-comment").fill("The epic-level note.");
-      await page.getByRole("button", { name: "Add comment", exact: true }).click();
-      await expect(page.getByText("The epic-level note.", { exact: true })).toBeVisible({
-        timeout: 15_000,
-      });
+      const epicComment = epicPanel.locator("#epic-comment");
+      await epicComment.fill("The epic-level note.");
+      await expect(epicComment).toHaveValue("The epic-level note.");
+      await epicPanel.getByRole("button", { name: "Add comment", exact: true }).click();
+      await expect(
+        epicPanel.locator(".issue-comment-list").getByText("The epic-level note.", { exact: true }),
+      ).toBeVisible({ timeout: 15_000 });
 
       await captureState(page, "epic-detail", ".epic-detail");
 
@@ -825,8 +920,9 @@ test(
       await page.reload();
       await dismissDialog(page);
       await expect(page.locator(".issue-detail")).toBeVisible({ timeout: 15_000 });
-      await expect(page.locator(".issue-comment")).toHaveCount(2);
-      await expect(page.locator(".issue-comment p").first()).toHaveText(
+      await expect(page.locator(".issue-comment")).toHaveCount(3);
+      await expect(page.locator(".issue-comment p").first()).toHaveText("Please pick this up.");
+      await expect(page.locator(".issue-comment p").nth(1)).toHaveText(
         "Checked the callback order.",
       );
       await expect(page.locator(".issue-comment p").last()).toHaveText(
@@ -921,140 +1017,6 @@ test(
       await expect(page).toHaveURL(new RegExp(`/issues\\?project=${acme}$`));
       await expect(page.locator(".issues-section").first()).toBeVisible();
       await expect(page.locator(".issue-detail")).toHaveCount(0);
-
-      await page.setViewportSize({ width: 1280, height: 900 });
-
-      const formProject = newCode("Q", taken);
-
-      created.add(formProject);
-
-      taken.add(formProject);
-
-      await page.getByRole("button", { name: "New project", exact: true }).click();
-      await captureDialog(page, "dialog-create-project");
-      await page.getByLabel("Code", { exact: true }).fill(formProject);
-      await page.getByLabel("Title", { exact: true }).fill("Form project");
-      await page.getByLabel("Description", { exact: true }).fill("Made in the tracker.");
-      await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${formProject}$`), {
-        timeout: 15_000,
-      });
-      await expect(page.locator("#issues-project")).toContainText(formProject);
-
-      await page.getByRole("button", { name: "New issue", exact: true }).click();
-      await captureDialog(page, "dialog-create-issue");
-      await page.getByLabel("Title", { exact: true }).fill("A form-created issue");
-      await page.getByLabel("Description", { exact: true }).fill("Opened from the toolbar.");
-      await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page).toHaveURL(
-        new RegExp(`/issues/${formProject}-1\\?project=${formProject}$`),
-        {
-          timeout: 15_000,
-        },
-      );
-      await expect(page.locator(".issue-detail h2")).toHaveText("A form-created issue");
-
-      await page.locator('button[aria-label="Edit issue"]').click();
-      await captureDialog(page, "dialog-edit-issue");
-      await page.getByLabel("Title", { exact: true }).fill("A form-created issue, renamed");
-      await page.getByLabel("Description", { exact: true }).fill("Edited in the panel.");
-      await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.locator(".issue-detail h2")).toHaveText("A form-created issue, renamed", {
-        timeout: 15_000,
-      });
-
-      await page.getByRole("button", { name: "New epic", exact: true }).click();
-      await captureDialog(page, "dialog-create-epic");
-      await page.getByLabel("Title", { exact: true }).fill("A form-created epic");
-      await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page.locator(".issue-epic[aria-pressed=true]")).toContainText(
-        "A form-created epic",
-        { timeout: 15_000 },
-      );
-
-      const renamedProject = newCode("R", taken);
-
-      created.add(renamedProject);
-
-      taken.add(renamedProject);
-      await page.getByRole("button", { name: "Manage project", exact: true }).click();
-      await captureDialog(page, "dialog-manage-project");
-      await page.setViewportSize({ width: 390, height: 844 });
-      await measureControl(
-        page,
-        "Dialog Cancel",
-        page.locator(".issue-form-actions .secondary-button"),
-      );
-      await measureControl(
-        page,
-        "Dialog Save",
-        page.locator(".issue-form-actions .primary-button"),
-      );
-      await measureControl(
-        page,
-        "Archive project",
-        page.getByRole("button", { name: "Archive project", exact: true }),
-      );
-      await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
-      await page.setViewportSize({ width: 1280, height: 900 });
-      await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");
-      await page.getByLabel("New code", { exact: true }).fill(renamedProject);
-      await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(page).toHaveURL(new RegExp(`/issues\\?project=${renamedProject}$`), {
-        timeout: 15_000,
-      });
-      await expect(page.locator("#issues-project")).toContainText(renamedProject);
-
-      await page.getByRole("button", { name: "Manage project", exact: true }).click();
-      await page.getByRole("button", { name: "Archive project", exact: true }).click();
-      await expect(
-        page.getByText(/Archive .*It will be hidden from the tracker/, { exact: false }),
-      ).toBeVisible();
-      await captureDialog(page, "dialog-archive-confirm");
-      await page.setViewportSize({ width: 390, height: 844 });
-      await measureControl(
-        page,
-        "Keep project",
-        page.getByRole("button", { name: "Keep project", exact: true }),
-      );
-      await measureControl(
-        page,
-        "Yes, archive project",
-        page.getByRole("button", { name: "Yes, archive project", exact: true }),
-      );
-      await page.setViewportSize({ width: 1280, height: 900 });
-      await page.getByRole("button", { name: "Keep project", exact: true }).click();
-      await expect(
-        page.getByRole("button", { name: "Archive project", exact: true }),
-      ).toBeVisible();
-      await page.getByRole("button", { name: "Archive project", exact: true }).click();
-      await page.getByRole("button", { name: "Yes, archive project", exact: true }).click();
-      await expect(page).toHaveURL(/\/issues$/, { timeout: 15_000 });
-      await expect(page.locator("#issues-project")).toContainText("All projects");
-      await expect(page.getByRole("option", { name: renamedProject, exact: false })).toHaveCount(0);
-
-      await open(page, "/settings/account", "#issue-tracker");
-      await expect(page.locator(".archived-projects")).toBeVisible({ timeout: 15_000 });
-      const unarchive = page.locator(`button[aria-label="Unarchive ${renamedProject}"]`);
-
-      await expect(unarchive).toBeVisible({ timeout: 15_000 });
-      await page.setViewportSize({ width: 390, height: 844 });
-      await measureControl(page, "Issue tracker switch", page.locator("#issue-tracker"), true);
-      await measureControl(
-        page,
-        "Settings Save",
-        page.locator(".connection-row:has(.chief-name-input) button[type=submit]"),
-      );
-      await measureControl(page, "Unarchive", unarchive);
-      await captureState(page, "archived-one", ".archived-projects", {
-        crop: "element",
-        within: ".issue-tracker-row, .archived-projects",
-      });
-      await unarchive.click();
-      await expect(unarchive).toHaveCount(0, { timeout: 15_000 });
-      await open(page, `/issues?project=${renamedProject}`, "#issues-project");
-      await expect(page.locator(".issues-section").first()).toBeVisible({ timeout: 15_000 });
-      await expect(page.locator("#issues-project")).toContainText(renamedProject);
 
       await page.setViewportSize({ width: 1280, height: 900 });
       await open(page, `/issues/${acmeNeeds[0]!.key}?project=${acme}`, ".issue-detail");
@@ -1197,3 +1159,400 @@ test(
     }
   },
 );
+
+async function exerciseForms({
+  page,
+  base,
+  bolt,
+  taken,
+  created,
+  write,
+  createProject,
+  listProjects,
+}: {
+  page: Page;
+  base: string;
+  bolt: string;
+  taken: Set<string>;
+  created: Set<string>;
+  write: (method: "POST" | "PUT" | "PATCH", path: string, body: WriteBody) => Promise<string>;
+  createProject: (code: string, title: string) => Promise<ReturnType<typeof decodeProject>>;
+  listProjects: (archived: boolean) => Promise<ReturnType<typeof decodeProjects>>;
+}) {
+  const formProject = newCode("Q", taken);
+
+  created.add(formProject);
+
+  taken.add(formProject);
+
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  await captureDialog(page, "dialog-create-project");
+  await page.getByLabel("Code", { exact: true }).fill(formProject);
+  await page.getByLabel("Title", { exact: true }).fill("Form project");
+  await page.getByLabel("Description", { exact: true }).fill("Made in the tracker.");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/issues\\?project=${formProject}$`), {
+    timeout: 15_000,
+  });
+  await expect(page.locator("#issues-project")).toContainText(formProject);
+
+  await page.getByRole("button", { name: "New issue", exact: true }).click();
+  await captureDialog(page, "dialog-create-issue");
+  await page.getByLabel("Title", { exact: true }).fill("A form-created issue");
+  await page.getByLabel("Description", { exact: true }).fill("Opened from the toolbar.");
+  const draftComment = page.locator(".issue-form").getByLabel("Comment", { exact: true });
+
+  await draftComment.fill("Pick this up next.");
+  await selectNative(page, "Status", "In review");
+  await expect(draftComment).toBeVisible();
+  await expect(draftComment).toHaveValue("Pick this up next.");
+  await expect(page.locator("#issue-create-comment-hint")).toHaveCount(0);
+  await captureDialog(page, "dialog-create-issue-status-changed");
+  await selectNative(page, "Status", "Needs you");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/issues/${formProject}-1\\?project=${formProject}$`), {
+    timeout: 15_000,
+  });
+  await expect(page.locator(".issue-detail h2")).toHaveText("A form-created issue");
+
+  await page.locator('button[aria-label="Edit issue"]').click();
+  await captureDialog(page, "dialog-edit-issue");
+  await page.getByLabel("Title", { exact: true }).fill("A form-created issue, renamed");
+  await page.getByLabel("Description", { exact: true }).fill("Edited in the panel.");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator(".issue-detail h2")).toHaveText("A form-created issue, renamed", {
+    timeout: 15_000,
+  });
+
+  await page.getByRole("button", { name: "New epic", exact: true }).click();
+  await captureDialog(page, "dialog-create-epic");
+  await page.getByLabel("Title", { exact: true }).fill("A form-created epic");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator(".issue-epic[aria-pressed=true]")).toContainText(
+    "A form-created epic",
+    { timeout: 15_000 },
+  );
+
+  const renamedProject = newCode("R", taken);
+
+  created.add(renamedProject);
+
+  taken.add(renamedProject);
+
+  const releasedId = "aaaaaaaaaaaaaaaa";
+  const longOwnerTitledId = "bbbbbbbbbbbbbbbb";
+  const storedOwner = "cccccccccccccccc";
+
+  const longOwnerTitle =
+    "Release manager for the whole platform and every downstream service that files issues";
+
+  const sessionRow = (id: string, title: string, updatedAt: number) => ({
+    id,
+    model: "gpt-6-sol",
+    title,
+    repository: "",
+    orchestrator: true,
+    updatedAt,
+  });
+
+  const sessionList = /\/api\/sessions\?scope=active$/;
+  let emptyOrchestrators = false;
+
+  await page.route(sessionList, (route) =>
+    route.fulfill({
+      json: emptyOrchestrators
+        ? []
+        : [
+            sessionRow(releasedId, "Release manager", 2),
+            sessionRow(longOwnerTitledId, longOwnerTitle, 1),
+          ],
+    }),
+  );
+
+  await open(page, `/issues?project=${formProject}`, ".issues-inner");
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await captureDialog(page, "dialog-manage-project");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const ownerStyles = await page.locator(".modal").evaluate((modal) => {
+    const height = (selector: string) => {
+      const element = modal.querySelector<HTMLElement>(selector);
+
+      return element === null ? null : Math.round(element.getBoundingClientRect().height);
+    };
+
+    const rows = [...modal.querySelectorAll<HTMLElement>(".issue-field")].map((field) => ({
+      label: (field.querySelector("label, span")?.textContent ?? "").trim(),
+      tag: field.querySelector("input, textarea, select")?.tagName ?? "",
+      height:
+        Math.round(
+          field.querySelector<HTMLElement>("input, textarea, select")?.getBoundingClientRect()
+            .height ?? 0,
+        ) || null,
+    }));
+
+    const owner = modal.querySelector<HTMLElement>("#project-owner");
+    const hint = modal.querySelector<HTMLElement>("#project-owner-hint");
+
+    return {
+      rows,
+      archive: height(".archive-button"),
+      owner: height("#project-owner"),
+      ownerColor: owner === null ? null : getComputedStyle(owner).color,
+      hintColor: hint === null ? null : getComputedStyle(hint).color,
+    };
+  });
+
+  assert(ownerStyles.owner).toBe(34);
+  assert(ownerStyles.ownerColor).toBe("rgb(207, 207, 207)");
+  assert(ownerStyles.hintColor).toBe("rgb(154, 154, 154)");
+  assert(ownerStyles.archive).toBe(34);
+  assert(ownerStyles.rows.filter((row) => row.tag === "INPUT").map((row) => row.height)).toEqual([
+    34, 34,
+  ]);
+
+  const newCodeInput = page.getByLabel("New code", { exact: true });
+
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+    await newCodeInput.fill("ACME");
+    await expect(newCodeInput).toHaveValue("ACME");
+
+    const titleX = await dialogValueStart(page, ".issue-form input");
+    const codeX = await dialogValueStart(page, ".issue-form input[placeholder]");
+    const ownerX = await dialogValueStart(page, "#project-owner");
+
+    console.log(`VALUE X ${width}: title=${titleX} newCode=${codeX} owner=${ownerX}`);
+    assert(Math.abs(titleX - ownerX)).toBeLessThanOrEqual(0.5);
+    assert(Math.abs(codeX - ownerX)).toBeLessThanOrEqual(0.5);
+  }
+
+  await newCodeInput.fill("");
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert(
+    await page.locator(".modal").evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+
+      return (
+        rect.left >= 0 && rect.right <= innerWidth && element.scrollWidth <= element.clientWidth
+      );
+    }),
+  ).toBe(true);
+  await measureControl(page, "Owner session at 320px", page.locator("#project-owner"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  await expect(page.getByRole("option", { name: longOwnerTitle, exact: true })).toHaveCount(1);
+  await selectNative(page, "Owner session", longOwnerTitle);
+  await expect(page.getByLabel("Owner session", { exact: true })).toHaveAttribute(
+    "title",
+    longOwnerTitle,
+  );
+  await captureDialog(page, "dialog-manage-owner-long");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await measureControl(
+    page,
+    "Dialog Cancel",
+    page.locator(".issue-form-actions .secondary-button"),
+  );
+  await measureControl(page, "Dialog Save", page.locator(".issue-form-actions .primary-button"));
+  await measureControl(
+    page,
+    "Archive project",
+    page.getByRole("button", { name: "Archive project", exact: true }),
+  );
+  await measureControl(page, "Owner session", page.getByLabel("Owner session", { exact: true }));
+  await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  emptyOrchestrators = true;
+  await open(page, `/issues?project=${formProject}`, ".issues-inner");
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await expect(page.locator("#project-owner option")).toHaveCount(1);
+  await expect(page.getByRole("option", { name: "No owner", exact: true })).toHaveCount(1);
+  await expect(page.getByLabel("Owner session", { exact: true })).toHaveValue("");
+  await captureDialog(page, "dialog-manage-owner-empty");
+  emptyOrchestrators = false;
+
+  const elsewhere = newCode("O", taken);
+
+  created.add(elsewhere);
+  taken.add(elsewhere);
+  await createProject(elsewhere, "Owned elsewhere");
+  await write("PUT", `/projects/${elsewhere}/owner`, {
+    session: releasedId,
+    requestId: uuid(),
+  });
+
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await open(page, `/issues?project=${formProject}`, ".issues-inner");
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await selectNative(page, "Owner session", "Release manager");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(
+    page.getByText(`Session \`${releasedId}\` already owns project`, { exact: false }),
+  ).toBeVisible({ timeout: 15_000 });
+  await captureDialog(page, "dialog-manage-owner-409");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(
+    page.getByText(`Session \`${releasedId}\` already owns project`, { exact: false }),
+  ).toBeVisible({ timeout: 15_000 });
+  await captureHere(page, "dialog-manage-owner-409-desktop-1440", ".modal");
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  await page.getByLabel("Title", { exact: true }).fill("Form project, saved");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(
+    page.getByText(/The project was saved, but its owner was not changed/, { exact: false }),
+  ).toBeVisible({ timeout: 15_000 });
+  await captureDialog(page, "dialog-manage-owner-partial");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(
+    page.getByText(/The project was saved, but its owner was not changed/, { exact: false }),
+  ).toBeVisible({ timeout: 15_000 });
+  await captureHere(page, "dialog-manage-owner-partial-desktop-1440", ".modal");
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  expect((await listProjects(false)).find((project) => project.code === formProject)?.title).toBe(
+    "Form project, saved",
+  );
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  const ownerPath = `/api/projects/${formProject}/owner`;
+  const ownerPut = `**${ownerPath}`;
+  let ownerResponse = 0;
+
+  await page.route(ownerPut, async (route) => {
+    const response = await fetch(new URL(ownerPath, base), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: route.request().postData(),
+    });
+
+    ownerResponse = response.status;
+    await route.abort();
+  });
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await selectNative(page, "Owner session", longOwnerTitle);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Manage project", exact: false })).toHaveCount(0);
+  expect(ownerResponse).toBe(200);
+  expect(
+    (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
+  ).toBe(longOwnerTitledId);
+  await page.unroute(ownerPut);
+
+  await write("PUT", `/projects/${formProject}/owner`, {
+    session: storedOwner,
+    requestId: uuid(),
+  });
+  await open(page, `/issues?project=${formProject}`, ".issues-inner");
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await expect(
+    page.getByRole("option", { name: `Session ${storedOwner}`, exact: true }),
+  ).toHaveCount(1);
+  await expect(page.locator("#project-owner")).toHaveValue(storedOwner);
+  await captureDialog(page, "dialog-manage-owner");
+  await selectNative(page, "Owner session", "No owner");
+
+  await page.getByLabel("New code", { exact: true }).fill("AB");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(
+    page.getByText("A new code is 3 to 6 uppercase letters, like ACME.", { exact: true }),
+  ).toBeVisible();
+  expect(
+    (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
+  ).toBe(storedOwner);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByLabel("New code", { exact: true }).fill(bolt);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText(`Project \`${bolt}\` already exists`, { exact: true })).toBeVisible();
+  expect(
+    (await listProjects(false)).find((project) => project.code === formProject)?.ownerSession,
+  ).toBe(storedOwner);
+  await captureHere(page, "dialog-manage-409-phone-390");
+  await captureHere(page, "dialog-manage-409-phone-390-2x", ".modal");
+  await captureDialog(page, "dialog-manage-409");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByLabel("New code", { exact: true }).fill("");
+
+  await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");
+  await page.getByLabel("New code", { exact: true }).fill(renamedProject);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/issues\\?project=${renamedProject}$`), {
+    timeout: 15_000,
+  });
+  await expect(page.locator("#issues-project")).toContainText(renamedProject);
+  expect(
+    (await listProjects(false)).find((project) => project.code === renamedProject)?.ownerSession,
+  ).toBe(null);
+
+  await open(page, `/issues?project=${renamedProject}`, ".issues-inner");
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await page.getByRole("button", { name: "Archive project", exact: true }).click();
+  await expect(
+    page.getByText(/Archive .*It will be hidden from the tracker/, { exact: false }),
+  ).toBeVisible();
+  await captureDialog(page, "dialog-archive-confirm");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await measureControl(
+    page,
+    "Keep project",
+    page.getByRole("button", { name: "Keep project", exact: true }),
+  );
+  await measureControl(
+    page,
+    "Yes, archive project",
+    page.getByRole("button", { name: "Yes, archive project", exact: true }),
+  );
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole("button", { name: "Keep project", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Archive project", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Archive project", exact: true }).click();
+  await page.getByRole("button", { name: "Yes, archive project", exact: true }).click();
+  await expect(page).toHaveURL(/\/issues$/, { timeout: 15_000 });
+  await expect(page.locator("#issues-project")).toContainText("All projects");
+  await expect(page.getByRole("option", { name: renamedProject, exact: false })).toHaveCount(0);
+
+  const generalCode = newCode("G", taken);
+
+  taken.add(generalCode);
+  created.add(generalCode);
+  await write("POST", "/projects/GEN/rename", {
+    newCode: generalCode,
+    requestId: uuid(),
+  });
+  await open(page, `/issues?project=${generalCode}`, ".issues-inner");
+  await page.getByRole("button", { name: "Manage project", exact: true }).click();
+  await expect(page.getByLabel("Owner session", { exact: true })).toHaveCount(0);
+  await captureDialog(page, "dialog-manage-general");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  await open(page, "/settings/account", "#issue-tracker");
+  await expect(page.locator(".archived-projects")).toBeVisible({ timeout: 15_000 });
+  const unarchive = page.locator(`button[aria-label="Unarchive ${renamedProject}"]`);
+
+  await expect(unarchive).toBeVisible({ timeout: 15_000 });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await measureControl(page, "Issue tracker switch", page.locator("#issue-tracker"), true);
+  await measureControl(
+    page,
+    "Settings Save",
+    page.locator(".connection-row:has(.chief-name-input) button[type=submit]"),
+  );
+  await measureControl(page, "Unarchive", unarchive);
+  await captureState(page, "archived-one", ".archived-projects", {
+    crop: "element",
+    within: ".issue-tracker-row, .archived-projects",
+  });
+  await unarchive.click();
+  await expect(unarchive).toHaveCount(0, { timeout: 15_000 });
+  await open(page, `/issues?project=${renamedProject}`, "#issues-project");
+  await expect(page.locator(".issues-section").first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("#issues-project")).toContainText(renamedProject);
+}

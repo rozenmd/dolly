@@ -2,11 +2,14 @@ import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { expect, it, vi } from "vite-plus/test";
+import { expect, it, vi, beforeEach } from "vite-plus/test";
 import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
+import { issuesOtherProjectRefusal } from "../src/issues-tool";
+import { transferBeforeProjectWrite } from "./project-owner-gate";
 import { mintPublicId } from "../src/session-id";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { Home, prepare, scripted } from "./parity";
+import "./meta";
 
 const uuid = () => crypto.randomUUID();
 
@@ -90,9 +93,11 @@ async function readOnly(home: Home) {
   });
 }
 
-it("links a spawned session to the issue its spawn names", async () => {
+beforeEach(async () => {
   await prepare("owner");
+});
 
+it("links a spawned session to the issue its spawn names", async () => {
   const home = new Home("owner");
 
   try {
@@ -141,9 +146,31 @@ it("links a spawned session to the issue its spawn names", async () => {
   }
 });
 
-it("redacts a spawn link's project mismatch reason", async () => {
-  await prepare("owner");
+it("keeps the spawned child but refuses its link when ownership moves before authorization", async () => {
+  const home = new Home("owner");
 
+  home.script(scripted([{ say: "Ready" }]));
+  await home.startWeb("Ready?", { answer: "Ready" });
+  await directory().setSettings({ enabled: true });
+  await newProject("ACME", home.publicId);
+  await newIssue("ACME", "Keep this unlinked");
+
+  const access = transferBeforeProjectWrite("ACME", mintPublicId());
+  const spawned = await spawnWithIssue(home, "ACME-1");
+
+  expect(access.mock.calls.map(([call]) => call.write)).toEqual([false, true]);
+  access.mockRestore();
+
+  expect(spawned.isError).toBe(false);
+  expect(spawned.child).toBeTruthy();
+  expect(spawned.text).toContain("was not linked");
+  expect(spawned.text).toContain(issuesOtherProjectRefusal("GEN"));
+  expect(await projectObject("ACME").getIssue({ number: 1 })).toMatchObject({
+    issue: { sessionId: null },
+  });
+});
+
+it("redacts a spawn link's project mismatch reason", async () => {
   const home = new Home("owner");
   const secret = "ABCDEF";
 
@@ -173,8 +200,6 @@ it("redacts a spawn link's project mismatch reason", async () => {
 }, 30_000);
 
 it("redacts a spawn link's unknown-project reason", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
   const secret = "ABCDEF";
 
@@ -202,8 +227,6 @@ it("redacts a spawn link's unknown-project reason", async () => {
 });
 
 it("checks the tracker switch before resolving any spawn issue code", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -240,8 +263,6 @@ it("checks the tracker switch before resolving any spawn issue code", async () =
 }, 30_000);
 
 it("lets the chief link an issue in another project", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -278,8 +299,6 @@ it("lets the chief link an issue in another project", async () => {
 });
 
 it("keeps the spawn when the issue cannot be linked, and says why", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {
@@ -328,8 +347,6 @@ it("keeps the spawn when the issue cannot be linked, and says why", async () => 
 });
 
 it("says an issue number does not exist, rather than the tracker being unavailable", async () => {
-  await prepare("owner");
-
   const home = new Home("owner");
 
   try {

@@ -696,6 +696,7 @@ export type ApiBody = {
 
   code?: string;
   newCode?: string;
+  session?: string | null;
 
   epic?: number | null;
 

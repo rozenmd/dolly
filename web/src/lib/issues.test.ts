@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vite-plus/test";
+import { createCommentVector } from "../../../test/create-comment-fixture";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ISSUE_STATUSES,
   STATUS_QUERIES,
@@ -9,16 +10,20 @@ import {
   epicPage,
   issuePage,
   issueThread,
+  isGeneralProject,
   mergeIssues,
   needsYouTotal,
   BODY_MAX,
   PROJECT_DESCRIPTION_MAX,
   liveCodesMatch,
   overLimit,
+  ownerChoices,
   parseEpicKey,
   parseIssueKey,
   parsePullReference,
   projectChoices,
+  createIssue,
+  setProjectOwner,
   projectList,
   projectNeedsYou,
   sectionFromPages,
@@ -35,6 +40,7 @@ const project = (code: string, title: string, archived = false): Project => ({
   code,
   title,
   description: null,
+  ownerSession: null,
   archived,
   createdAt: 1_700_000_000_000,
 });
@@ -514,4 +520,284 @@ it("matches a live frame by the URL code or the loaded canonical code", () => {
   expect(liveCodesMatch(["NEW"], "OLD", undefined)).toBe(false);
   expect(liveCodesMatch(["ACME"], "OLD", "ACME")).toBe(true);
   expect(liveCodesMatch(["GEN"], "ACME", undefined)).toBe(false);
+});
+
+describe("ownerChoices", () => {
+  it("starts with No owner, then the orchestrators by title", () => {
+    expect(
+      ownerChoices([
+        { id: "zzzzzzzzzzzz", title: "Zeta" },
+        { id: "aaaaaaaaaaaa", title: "Alpha" },
+      ]),
+    ).toEqual([
+      { value: "", label: "No owner" },
+      { value: "aaaaaaaaaaaa", label: "Alpha" },
+      { value: "zzzzzzzzzzzz", label: "Zeta" },
+    ]);
+  });
+
+  it("keeps an owner the orchestrator list does not hold, as Session <id>", () => {
+    expect(ownerChoices([{ id: "aaaaaaaaaaaa", title: "Alpha" }], "bbbbbbbbbbbb")).toEqual([
+      { value: "", label: "No owner" },
+      { value: "aaaaaaaaaaaa", label: "Alpha" },
+      { value: "bbbbbbbbbbbb", label: "Session bbbbbbbbbbbb" },
+    ]);
+  });
+
+  it("does not repeat an owner the list already holds, and lists none when there is none", () => {
+    expect(ownerChoices([{ id: "aaaaaaaaaaaa", title: "Alpha" }], "aaaaaaaaaaaa")).toEqual([
+      { value: "", label: "No owner" },
+      { value: "aaaaaaaaaaaa", label: "Alpha" },
+    ]);
+    expect(ownerChoices([])).toEqual([{ value: "", label: "No owner" }]);
+  });
+
+  it("accepts a project answer without the owner field, as an older Worker sends", () => {
+    const answered = JSON.stringify({
+      projects: [{ code: "ACME", title: "Acme", description: null, archived: false, createdAt: 1 }],
+    });
+
+    expect(projectList(answered)[0]?.ownerSession).toBeUndefined();
+  });
+});
+
+describe("setProjectOwner", () => {
+  const answer = (ownerSession: string | null) =>
+    new Response(
+      JSON.stringify({
+        project: {
+          code: "ACME",
+          title: "Acme",
+          description: null,
+          ownerSession,
+          archived: false,
+          createdAt: 1_700_000_000_000,
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  it("PUTs the session to the project's owner route and reads the project back", async () => {
+    const sent: { url: string; init: RequestInit | undefined }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return answer("abcdefghijkl");
+    });
+
+    try {
+      const updated = await setProjectOwner("ACME", "abcdefghijkl", "request-1");
+
+      expect(updated.ownerSession).toBe("abcdefghijkl");
+      expect(sent[0]?.url).toBe("/api/projects/ACME/owner");
+      expect(sent[0]?.init?.method).toBe("PUT");
+      expect(JSON.parse(String(sent[0]?.init?.body))).toEqual({
+        session: "abcdefghijkl",
+        requestId: "request-1",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("sends null to clear the owner, and shows the server's refusal text", async () => {
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).session).toBe(null);
+
+      return new Response(
+        JSON.stringify({ error: "Session `abcdefghijkl` already owns project `BETA`" }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      await expect(setProjectOwner("ACME", null)).rejects.toThrow(
+        "Session `abcdefghijkl` already owns project `BETA`",
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("createIssue", () => {
+  const record = {
+    number: 1,
+    code: "ACME",
+    key: "ACME-1",
+    epicNumber: null,
+    title: "Needs the owner",
+    description: null,
+    status: "needs you",
+    statusBy: null,
+    author: "owner",
+    authorTitle: null,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    doneAt: null,
+  };
+
+  it("sends the first comment in the create body", async () => {
+    const sent: { url: string; init: RequestInit | undefined }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return new Response(
+        JSON.stringify({
+          issue: record,
+          comment: {
+            id: 1,
+            itemKind: "issue",
+            itemNumber: 1,
+            body: "Say why",
+            author: "owner",
+            authorTitle: null,
+            createdAt: record.createdAt,
+          },
+        }),
+        {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    });
+
+    try {
+      const created = await createIssue(
+        "ACME",
+        { title: "Needs the owner", status: "needs you", comment: "Say why" },
+        "request-1",
+      );
+
+      expect(created.key).toBe("ACME-1");
+      expect(sent).toHaveLength(1);
+      expect(JSON.parse(String(sent[0]?.init?.body))).toEqual({
+        title: "Needs the owner",
+        status: "needs you",
+        comment: "Say why",
+        requestId: "request-1",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("posts the comment itself when an older Worker omits the comment field", async () => {
+    const sent: { url: string; init: RequestInit | undefined }[] = [];
+
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      sent.push({ url, init });
+
+      return new Response(
+        JSON.stringify(
+          url.endsWith("/comments")
+            ? {
+                code: "ACME",
+                comment: {
+                  id: 1,
+                  itemKind: "issue",
+                  itemNumber: 1,
+                  body: "Say why",
+                  author: "owner",
+                  authorTitle: null,
+                  createdAt: 1_700_000_000_000,
+                },
+              }
+            : { issue: record },
+        ),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      await createIssue(
+        "ACME",
+        { title: "Needs the owner", status: "needs you", comment: "Say why" },
+        createCommentVector.requestId,
+      );
+
+      expect(sent.map((entry) => entry.url)).toEqual([
+        "/api/projects/ACME/issues",
+        "/api/projects/ACME/issues/1/comments",
+      ]);
+      expect(JSON.parse(String(sent[1]?.init?.body)).text).toBe("Say why");
+
+      const derived = String(JSON.parse(String(sent[1]?.init?.body)).requestId);
+
+      expect(derived).toBe(createCommentVector.commentId);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not post a follow-up when the create explicitly answers comment: null", async () => {
+    const send = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ issue: record, comment: null }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await createIssue("ACME", { title: "A retry", comment: "Do not publish" });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refuses an invalid comment before sending a create to an older Worker", async () => {
+    const send = vi.fn();
+
+    vi.stubGlobal("fetch", send);
+
+    try {
+      await expect(
+        createIssue("ACME", { title: "Invalid", comment: "a".repeat(20_001) }),
+      ).rejects.toThrow("1 to 20,000");
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the text and says why when the follow-up comment is refused", async () => {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.endsWith("/comments")
+        ? new Response(JSON.stringify({ error: "The tracker is off." }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          })
+        : new Response(JSON.stringify({ issue: record }), {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          }),
+    );
+
+    try {
+      await expect(
+        createIssue("ACME", { title: "Needs the owner", comment: "Say why" }, "request-1"),
+      ).rejects.toThrow(/tracker is off|Request failed/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("isGeneralProject", () => {
+  it("uses the answer's own flag, so a renamed general project is still general", () => {
+    expect(isGeneralProject({ code: "GEN" })).toBe(true);
+    expect(isGeneralProject({ code: "GENMAIN", isGeneral: true })).toBe(true);
+    expect(isGeneralProject({ code: "ACME", isGeneral: false })).toBe(false);
+  });
+
+  it("falls back to the code for an older Worker that answers no flag", () => {
+    expect(isGeneralProject({ code: "ACME" })).toBe(false);
+    expect(isGeneralProject({ code: "GENMAIN" })).toBe(false);
+  });
 });

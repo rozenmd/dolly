@@ -9,9 +9,13 @@ import { devSignedIn } from "./dev-seed";
 import { exceptionDetails } from "./diagnostics";
 import { rpc } from "./operations";
 import {
+  CommentBody as CommentText,
+  commentRequestIdFor,
+  createNeedsYouCommentError,
   DIRECTORY,
   GENERAL_BOOTSTRAP_REQUEST,
   GENERAL_ARCHIVE_REFUSAL,
+  GENERAL_OWNER_REFUSAL,
   isProjectCode,
   isProjectObjectName,
   type IssueStatus,
@@ -126,7 +130,8 @@ type Refused = {
 
 const INVALID_INPUT = /\(failed: | is a reserved project code$/;
 
-const CONFLICT = /already exists$|was retired|already answered a `|already owns project/;
+const CONFLICT =
+  /already exists$|was retired|already answered a `|already owns project|^Project `[A-Z]{3,6}` is archived;/;
 
 async function callWrite<A>(
   operation: string,
@@ -146,6 +151,8 @@ async function callWrite<A>(
     if (INVALID_INPUT.test(message)) return { ok: false, status: 400, error: message };
 
     if (message === GENERAL_ARCHIVE_REFUSAL) return { ok: false, status: 409, error: message };
+
+    if (message === GENERAL_OWNER_REFUSAL) return { ok: false, status: 409, error: message };
 
     if (message.includes("The general project is archived"))
       return { ok: false, status: 503, error: message };
@@ -211,6 +218,8 @@ const AnsweredProject = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
+  ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
+  isGeneral: Schema.optional(Schema.Boolean),
   archivedAt: Schema.NullOr(Schema.Finite),
   createdAt: Schema.Finite,
 
@@ -229,6 +238,8 @@ export type ProjectView = {
   readonly code: string;
   readonly title: string;
   readonly description: string | null;
+  readonly ownerSession: string | null;
+  readonly isGeneral?: boolean;
   readonly archived: boolean;
   readonly createdAt: number;
 
@@ -241,6 +252,8 @@ export function projectView(project: {
   readonly code: string;
   readonly title: string;
   readonly description: string | null;
+  readonly ownerSession?: string | null;
+  readonly isGeneral?: boolean;
   readonly archivedAt: number | null;
   readonly createdAt: number;
   readonly counts?: CountsView3;
@@ -249,6 +262,8 @@ export function projectView(project: {
     code: project.code,
     title: project.title,
     description: project.description,
+    ownerSession: project.ownerSession ?? null,
+    ...(project.isGeneral !== undefined && { isGeneral: project.isGeneral }),
     archived: project.archivedAt !== null,
     createdAt: project.createdAt,
     ...(project.counts !== undefined && { counts: project.counts }),
@@ -796,6 +811,13 @@ const REQUEST_RULE = "Expected { requestId: UUID }";
 
 const RequestBody = Schema.Struct({ requestId: Schema.String.check(Schema.isUUID()) });
 
+const SET_OWNER_RULE = "Expected { session: a session public id or null, requestId: UUID }";
+
+const SetProjectOwnerBody = Schema.Struct({
+  session: Schema.NullOr(Schema.String),
+  requestId: Schema.String.check(Schema.isUUID()),
+});
+
 const RENAME_RULE = "Expected { newCode: string, requestId: UUID }";
 
 const RenameBody = Schema.Struct({
@@ -804,13 +826,14 @@ const RenameBody = Schema.Struct({
 });
 
 const CREATE_ISSUE_RULE =
-  "Expected { title: string, description?: string, status?: `needs you` | `in review` | `done`, epic?: positive integer, requestId: UUID }";
+  "Expected { title: string, description?: string, status?: `needs you` | `in review` | `done`, comment?: string, epic?: positive integer, requestId: UUID }";
 
 const CreateIssueBody = Schema.Struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
 
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
+  comment: Schema.optional(CommentText),
   epic: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   requestId: Schema.String.check(Schema.isUUID()),
 });
@@ -835,7 +858,10 @@ const CommentBody = Schema.Struct({
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
-const IssueAnswer = Schema.Struct({ issue: AnsweredIssue });
+const IssueAnswer = Schema.Struct({
+  issue: AnsweredIssue,
+  comment: Schema.optional(Schema.NullOr(AnsweredComment)),
+});
 
 const IssueUpdateAnswer = Schema.Struct({
   issue: AnsweredIssue,
@@ -944,6 +970,39 @@ projectsRoutes.post("/api/projects/:code/archive", (c) => setArchived(c, true));
 
 projectsRoutes.post("/api/projects/:code/unarchive", (c) => setArchived(c, false));
 
+projectsRoutes.put("/api/projects/:code/owner", async (c) => {
+  if (!(await trackerOn(c))) return c.notFound();
+
+  const code = c.req.param("code");
+
+  if (code === undefined || !isProjectCode(code)) return c.json({ error: CODE_RULE }, 400);
+
+  const input = await readBody(c, SetProjectOwnerBody);
+
+  if (Option.isNone(input)) return c.json({ error: SET_OWNER_RULE }, 400);
+
+  const write = await callWrite(
+    "projects.setOwner",
+    () =>
+      directory(c).setProjectOwner(Date.now(), {
+        code,
+        session: input.value.session,
+        requestId: input.value.requestId,
+      }),
+    "Project not found",
+  );
+
+  if (!write.ok) return c.json({ error: write.error }, write.status);
+
+  const answer = Schema.decodeUnknownOption(ProjectAnswer)(write.value);
+
+  if (Option.isNone(answer)) return unreadable(c, "projects.setOwner");
+
+  announceProjects(c, [answer.value.project.code]);
+
+  return c.json({ project: projectView(answer.value.project) });
+});
+
 const SYNC_NAMESPACE = "dolly/projects/rename-sync";
 
 async function syncRequestId(objectName: string, revision: number): Promise<string> {
@@ -1016,6 +1075,38 @@ projectsRoutes.post("/api/projects/:code/rename", async (c) => {
   return c.json({ project: projectView(renamed) });
 });
 
+async function addCreateComment(
+  c: Context<{ Bindings: Env }>,
+  objectName: string,
+  value: {
+    readonly itemKind: "issue" | "epic";
+    readonly itemNumber: number;
+    readonly body: string;
+    readonly requestId: string;
+  },
+): Promise<
+  | { readonly ok: true; readonly value: typeof AnsweredComment.Type }
+  | { readonly ok: false; readonly error: string; readonly status: Refused["status"] }
+> {
+  const write = await callWrite("issues.comment", () =>
+    c.env.PROJECTS.getByName(objectName).addComment(Date.now(), {
+      itemKind: value.itemKind,
+      itemNumber: value.itemNumber,
+      body: value.body,
+      author: OWNER,
+      requestId: value.requestId,
+    }),
+  );
+
+  if (!write.ok) return write;
+
+  const answer = Schema.decodeUnknownOption(CommentAnswer)(write.value);
+
+  if (Option.isNone(answer)) return { ok: false, error: UNAVAILABLE, status: 503 };
+
+  return { ok: true, value: answer.value.comment };
+}
+
 projectsRoutes.post("/api/projects/:code/issues", async (c) => {
   if (!(await trackerOn(c))) return c.notFound();
 
@@ -1026,6 +1117,9 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
   const input = await readBody(c, CreateIssueBody);
 
   if (Option.isNone(input)) return c.json({ error: CREATE_ISSUE_RULE }, 400);
+
+  if (input.value.status === "needs you" && input.value.comment === undefined)
+    return c.json({ error: createNeedsYouCommentError().message }, 400);
 
   const project = await resolveProject(c, code);
 
@@ -1038,6 +1132,7 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
         title: input.value.title,
         ...(input.value.description !== undefined && { description: input.value.description }),
         ...(input.value.status !== undefined && { status: input.value.status }),
+        ...(input.value.comment !== undefined && { comment: input.value.comment }),
         ...(input.value.epic !== undefined && { epicNumber: input.value.epic }),
         author: OWNER,
         requestId: input.value.requestId,
@@ -1051,10 +1146,29 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "issues.create");
 
+  let comment = answer.value.comment;
+
+  if (input.value.comment !== undefined && comment === undefined) {
+    const completed = await addCreateComment(c, project.value.objectName, {
+      itemKind: "issue",
+      itemNumber: answer.value.issue.number,
+      body: input.value.comment,
+      requestId: await commentRequestIdFor(input.value.requestId),
+    });
+
+    if (!completed.ok) return c.json({ error: completed.error }, completed.status);
+
+    comment = completed.value;
+  }
+
   announceProjects(c, [project.value.code]);
 
   return c.json(
-    { code: project.value.code, issue: issueView(answer.value.issue, project.value.code) },
+    {
+      code: project.value.code,
+      issue: issueView(answer.value.issue, project.value.code),
+      comment: comment ?? null,
+    },
     201,
   );
 });
@@ -1181,7 +1295,10 @@ export const EpicThreadAnswer = Schema.Struct({
   nextAfter: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
 });
 
-const EpicAnswer = Schema.Struct({ epic: AnsweredEpic });
+const EpicAnswer = Schema.Struct({
+  epic: AnsweredEpic,
+  comment: Schema.optional(Schema.NullOr(AnsweredComment)),
+});
 
 const EpicUpdateAnswer = Schema.Struct({
   epic: AnsweredEpic,
@@ -1193,11 +1310,14 @@ const PullsAnswer = Schema.Struct({
   removed: Schema.optional(Schema.Boolean),
 });
 
-const CREATE_EPIC_RULE = "Expected { title: string, description?: string, requestId: UUID }";
+const CREATE_EPIC_RULE =
+  "Expected { title: string, description?: string, comment?: string, requestId: UUID }";
 
 const CreateEpicBody = Schema.Struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
+  status: Schema.optional(Schema.Unknown),
+  comment: Schema.optional(CommentText),
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
@@ -1319,6 +1439,9 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
 
   if (Option.isNone(input)) return c.json({ error: CREATE_EPIC_RULE }, 400);
 
+  if (input.value.status === "needs you" && input.value.comment === undefined)
+    return c.json({ error: createNeedsYouCommentError().message }, 400);
+
   const project = await resolveProject(c, code);
 
   if (!project.ok) return c.json({ error: project.error }, project.status);
@@ -1327,6 +1450,7 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
     c.env.PROJECTS.getByName(project.value.objectName).createEpic(Date.now(), {
       title: input.value.title,
       ...(input.value.description !== undefined && { description: input.value.description }),
+      ...(input.value.comment !== undefined && { comment: input.value.comment }),
       author: OWNER,
       requestId: input.value.requestId,
     }),
@@ -1338,10 +1462,29 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "epics.create");
 
+  let comment = answer.value.comment;
+
+  if (input.value.comment !== undefined && comment === undefined) {
+    const completed = await addCreateComment(c, project.value.objectName, {
+      itemKind: "epic",
+      itemNumber: answer.value.epic.number,
+      body: input.value.comment,
+      requestId: await commentRequestIdFor(input.value.requestId),
+    });
+
+    if (!completed.ok) return c.json({ error: completed.error }, completed.status);
+
+    comment = completed.value;
+  }
+
   announceProjects(c, [project.value.code]);
 
   return c.json(
-    { code: project.value.code, epic: epicView(answer.value.epic, project.value.code) },
+    {
+      code: project.value.code,
+      epic: epicView(answer.value.epic, project.value.code),
+      comment: comment ?? null,
+    },
     201,
   );
 });

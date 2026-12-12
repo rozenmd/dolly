@@ -340,7 +340,14 @@ import {
   IssuesToolInput,
   issuesOtherProjectRefusal,
 } from "./issues-tool";
-import { DIRECTORY, isProjectObjectName, type Projects } from "./projects";
+import {
+  CommentBody,
+  commentRequestIdFor,
+  createNeedsYouCommentError,
+  DIRECTORY,
+  isProjectObjectName,
+  type Projects,
+} from "./projects";
 import {
   Papercuts,
   PapercutRequest,
@@ -17513,7 +17520,7 @@ export class Agent extends DurableObject<Env> {
             };
           }
 
-          if (access.code !== target.code)
+          if (access.objectName !== target.objectName)
             return {
               linked: false,
               reason: await safeReason(issuesOtherProjectRefusal(access.code)),
@@ -17527,6 +17534,12 @@ export class Agent extends DurableObject<Env> {
         });
 
         if (!joined.enabled) return { linked: false, reason: ISSUES_OFF };
+
+        if (joined.objectName !== target.objectName)
+          return {
+            linked: false,
+            reason: await safeReason(issuesOtherProjectRefusal(joined.code)),
+          };
 
         objectName = target.objectName;
         code = target.code;
@@ -17625,6 +17638,24 @@ export class Agent extends DurableObject<Env> {
       throw new Error(redact(message, secrets));
     };
 
+    let firstComment: string | undefined;
+
+    if (input.action === "create" || input.action === "epic_create") {
+      if (input.comment !== undefined) {
+        const decodeComment = Schema.decodeUnknownOption(CommentBody);
+        const comment = decodeComment(input.comment);
+        const masked = Option.flatMap(comment, (value) => decodeComment(redact(value, secrets)));
+
+        if (Option.isNone(masked))
+          throw new Error("Expected a comment of 1 to 20,000 characters, with well-formed text");
+
+        firstComment = masked.value;
+      }
+
+      if (input.status === "needs you" && firstComment === undefined)
+        throw createNeedsYouCommentError();
+    }
+
     const targetFor = async (code: string, refuseArchived: boolean) => {
       try {
         return await this.namedIssuesTarget(code, refuseArchived);
@@ -17689,19 +17720,20 @@ export class Agent extends DurableObject<Env> {
         if (access === undefined) throw new Error(ISSUES_UNAVAILABLE);
 
         if (namedWrite) {
-          if (input.project!.toUpperCase() === access.code) {
-            await accessFor(true);
-            writeTarget = { code: access.code, objectName: access.objectName };
-          } else {
-            const target = await targetFor(input.project!, false);
+          const target =
+            input.project!.toUpperCase() === access.code
+              ? access
+              : await targetFor(input.project!, false);
 
-            if (target.code !== access.code) refuse(issuesOtherProjectRefusal(access.code));
+          if (target.objectName !== access.objectName)
+            refuse(issuesOtherProjectRefusal(access.code));
 
-            await accessFor(true);
-            writeTarget = target;
-          }
+          const joined = await accessFor(true);
 
-          if (writeTarget === undefined) throw new Error(ISSUES_UNAVAILABLE);
+          if (joined.objectName !== target.objectName)
+            refuse(issuesOtherProjectRefusal(joined.code));
+
+          writeTarget = target;
         } else {
           writeTarget = { code: access.code, objectName: access.objectName };
         }
@@ -17782,6 +17814,8 @@ export class Agent extends DurableObject<Env> {
 
       case "create": {
         const title = required(input.title, "`create` needs a title");
+        const comment = firstComment;
+        const call = requestId();
 
         const answer = await object.createIssue(now, {
           title: await redactText(title),
@@ -17789,14 +17823,29 @@ export class Agent extends DurableObject<Env> {
             description: input.description === null ? null : await redactText(input.description),
           }),
           ...(input.status !== undefined && { status: input.status }),
+          ...(comment !== undefined && { comment }),
           ...(input.epic !== undefined && input.epic !== null && { epicNumber: input.epic }),
           author: actor.id,
-          requestId: requestId(),
+          requestId: call,
         });
+
+        let storedComment = answer.comment;
+
+        if (comment !== undefined && storedComment === undefined) {
+          const completed = await object.addComment(now, {
+            itemKind: "issue",
+            itemNumber: answer.issue.number,
+            body: comment,
+            author: actor.id,
+            requestId: await commentRequestIdFor(call),
+          });
+
+          storedComment = completed.comment;
+        }
 
         announce(code);
 
-        return finish({ project: code, ...answer });
+        return finish({ project: code, ...answer, comment: storedComment ?? null });
       }
 
       case "update": {
@@ -17858,19 +17907,36 @@ export class Agent extends DurableObject<Env> {
 
       case "epic_create": {
         const title = required(input.title, "`epic_create` needs a title");
+        const comment = firstComment;
+        const call = requestId();
 
         const answer = await object.createEpic(now, {
           title: await redactText(title),
           ...(input.description !== undefined && {
             description: input.description === null ? null : await redactText(input.description),
           }),
+          ...(comment !== undefined && { comment }),
           author: actor.id,
-          requestId: requestId(),
+          requestId: call,
         });
+
+        let storedComment = answer.comment;
+
+        if (comment !== undefined && storedComment === undefined) {
+          const completed = await object.addComment(now, {
+            itemKind: "epic",
+            itemNumber: answer.epic.number,
+            body: comment,
+            author: actor.id,
+            requestId: await commentRequestIdFor(call),
+          });
+
+          storedComment = completed.comment;
+        }
 
         announce(code);
 
-        return finish({ project: code, ...answer });
+        return finish({ project: code, ...answer, comment: storedComment ?? null });
       }
 
       case "epic_update": {
