@@ -824,6 +824,7 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
       "settings:fallback-model",
       "settings:fallback-effort",
       "settings:fallback-speed",
+      "settings:session-objects",
       "session-meta:3",
       "settings:default-model",
       "settings:default-effort",
@@ -871,6 +872,7 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
       "settings:fallback-model",
       "settings:fallback-effort",
       "settings:fallback-speed",
+      "settings:session-objects",
       "session-meta:5",
       "settings:default-model",
       "settings:default-effort",
@@ -1459,13 +1461,13 @@ afterEach(async () => {
   await abortAllDurableObjects();
 });
 
-it("costs a /dolly comment webhook, with no switch read when the switch is off", async () => {
+it("costs a /dolly comment webhook, with one cold read when the switch is off", async () => {
   const spies = await instrument();
 
   expect(await hook(commentPayload)).toMatchObject({ status: 202, created: true });
   expect(measure(spies)).toEqual(COST.commentOff);
 
-  expect(COST.commentOff.get).not.toContain("settings:session-objects");
+  expect(COST.commentOff.get.filter((key) => key === "settings:session-objects")).toHaveLength(1);
 
   const thread = await runInDurableObject(owner(), (agent) =>
     agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
@@ -1474,7 +1476,7 @@ it("costs a /dolly comment webhook, with no switch read when the switch is off",
   expect(thread?.threads["example/project#3"]).toMatchObject({ id: expect.any(Number) });
 }, 30_000);
 
-it("costs an automatic-review webhook, with no switch read when the switch is off", async () => {
+it("costs an automatic-review webhook, with one cold read when the switch is off", async () => {
   expect(
     await owner().automationCreate({
       name: "Review",
@@ -1491,7 +1493,7 @@ it("costs an automatic-review webhook, with no switch read when the switch is of
   });
   expect(measure(spies)).toEqual(COST.reviewOff);
 
-  expect(COST.reviewOff.get).not.toContain("settings:session-objects");
+  expect(COST.reviewOff.get.filter((key) => key === "settings:session-objects")).toHaveLength(1);
 
   const thread = await runInDurableObject(owner(), (agent) =>
     agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),

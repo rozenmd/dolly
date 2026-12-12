@@ -149,7 +149,7 @@ afterEach(async () => {
   await abortAllDurableObjects();
 });
 
-it("makes one worker spawn the writes and RPCs it made on main, in the same order", async () => {
+it("keeps the worker creation order without rewriting the homes flag", async () => {
   mockFetch(async () => answer("Spawned through one creator"));
 
   await owner().setSessionObjects(true);
@@ -192,13 +192,13 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
     published.mockClear();
   };
 
-  const sequenceOf = (parent: number, requestId: string, publicId: string) => [
+  const sequenceOf = (parent: number, requestId: string, publicId: string, first: boolean) => [
     `put ${[
       `spawn:${parent}:${requestId}`,
       homeKey(publicId),
       remoteParentKey(publicId),
       `child-branch:${publicId}`,
-      "homes:any",
+      ...(first ? ["homes:any"] : []),
     ].join(",")}`,
     `adopt ${publicId}`,
     `begin ${requestId}`,
@@ -219,7 +219,10 @@ it("makes one worker spawn the writes and RPCs it made on main, in the same orde
     const spawned = await spawnChild(parent, content, requestId);
     const publicId = asPublicId(spawned.id);
 
-    measured.push({ expected: sequenceOf(conversation, requestId, publicId), actual: sequence() });
+    measured.push({
+      expected: sequenceOf(conversation, requestId, publicId, measured.length === 0),
+      actual: sequence(),
+    });
 
     expect(await stored<ClaimRecord>("owner", `spawn:${conversation}:${requestId}`)).toEqual({
       publicId,
