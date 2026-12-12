@@ -7,16 +7,17 @@ import { parseSync } from "vite-plus";
 const requireVite = createRequire(import.meta.resolve("vite"));
 const tokenizeCss = requireVite("postcss/lib/tokenize");
 const CssInput = requireVite("postcss/lib/input");
+const { transform: compileCss } = requireVite("lightningcss");
 const extensions = /\.(?:[cm]?js|tsx?|css)$/;
 
 const excluded =
-  /(?:^|\/)(?:\.[^/]+|node_modules|dist|build|coverage|generated|vendor|vendored|third_party|fixtures?|__fixtures__|__snapshots__)(?:\/|$)|\.(?:gen|generated|min)\.[^/]+$|^tools\/oxlint\/anti-slop\//i;
+  /(?:^|\/)(?:\.[^/]+|node_modules|dist|build|coverage|generated|vendor|vendored|third_party|fixtures?|__fixtures__|__snapshots__)(?:\/|$)|\.(?:gen|generated|min)\.[^/]+$|^tools\/oxlint\/anti-slop\/|^test\/container\/(?:dev-engines-lockfile|package-manager-fixture)\.ts$/i;
 
 const license =
   /(?:\bcopyright\b|\bSPDX-License-Identifier:|@licen[cs]e\b|@preserve\b|\bMIT licen[cs]e\b|third_party\/[^\s)]+\/LICENSE\b)/i;
 
 const directive =
-  /^(?:[\s*]*)(?:@ts-(?:expect-error|ignore|nocheck|check)\b|<\s*(?:reference|amd-module|amd-dependency)\b|(?:eslint|oxlint|biome|prettier|oxfmt|vp(?:-lint|-fmt)?)[ -](?:disable|enable|ignore)(?:\b|_)|(?:eslint(?:-env)?|oxlint|global|globals|exported)\s+\S|@(?:vitest|jest)-environment\b|[@#]__(?:PURE|NO_SIDE_EFFECTS|INLINE|NOINLINE)__\b|(?:webpack|rollup|rolldown)[A-Z]\w*\b|@?vite-ignore\b|(?:istanbul|v8|c8)\s+ignore\b|[@#]\s*source(?:Mapping)?URL\s*=|@jsx(?:ImportSource|Runtime|Frag)?\b|SAFETY\s*:\s*\S)/m;
+  /^(?:[\s*]*)(?:@ts-(?:expect-error|ignore|nocheck|check)\b|(?:eslint|oxlint|biome|prettier|oxfmt|vp(?:-lint|-fmt)?)[ -](?:disable|enable|ignore)(?:\b|_)|(?:eslint(?:-env)?|oxlint|global|globals|exported)\s+\S|@(?:vitest|jest)-environment\b|[@#]__(?:PURE|NO_SIDE_EFFECTS|INLINE|NOINLINE)__\b|(?:webpack|rollup|rolldown)[A-Z]\w*\b|@?vite-ignore\b|(?:istanbul|v8|c8)\s+ignore\b|[@#]\s*source(?:Mapping)?URL\s*=|@jsx(?:ImportSource|Runtime|Frag)?\b|SAFETY\s*:\s*\S)/m;
 
 const literalTypes = new Set(["Literal", "TemplateElement", "JSXText", "Hashbang"]);
 
@@ -75,11 +76,20 @@ function preservedComments(source, comments) {
     const legal = license.test(comment.value) || comment.value.startsWith("!");
     const safety = /(?:^|\s)SAFETY\s*:/.test(comment.value);
 
-    if (!legal && !safety && !directive.test(comment.value)) continue;
+    const tripleSlash =
+      comment.type === "Line" &&
+      /^\/[ \t]*<(?:reference|amd-module|amd-dependency)\b/.test(comment.value);
+
+    if (!legal && !safety && !tripleSlash && !directive.test(comment.value)) continue;
 
     kept.add(comment);
 
     if (comment.type !== "Line" || (!legal && !safety)) continue;
+
+    const lineStart = source.lastIndexOf("\n", comment.start - 1) + 1;
+    const indent = source.slice(lineStart, comment.start);
+
+    if (!/^[ \t]*$/.test(indent)) continue;
 
     let previous = comment;
 
@@ -88,7 +98,7 @@ function preservedComments(source, comments) {
 
       if (
         following.type !== "Line" ||
-        !/^\r?\n[ \t]*$/.test(source.slice(previous.end, following.start))
+        source.slice(previous.end, following.start).replace(/^\r?\n/, "\n") !== `\n${indent}`
       )
         break;
 
@@ -117,7 +127,7 @@ function strip(file, source) {
   for (const comment of removed) {
     masked += source.slice(end, comment.start);
     const text = source.slice(comment.start, comment.end);
-    const replacement = text.replace(/[^\r\n\u2028\u2029]/g, css ? "" : " ");
+    const replacement = css ? "" : text.replace(/[^\r\n\u2028\u2029]/g, " ");
 
     while (protectedRanges[rangeIndex]?.start < comment.start) {
       const range = protectedRanges[rangeIndex];
@@ -140,7 +150,7 @@ function strip(file, source) {
   let next = 0;
 
   return masked.replace(
-    /^[ \t]*(?:\r?\n[ \t]*)+(?=\r?\n|$)|\r?\n(?:[ \t]*\r?\n){2,}|[ \t]+(?=\r?$)/g,
+    /^[ \t]*(?:\r?\n[ \t]*)+(?=\r?\n|$)|\r?\n(?:[ \t]*\r?\n){2,}|[ \t]+(?=\r?\n|$)/g,
     (match, start) => {
       while (protectedRanges[next] && protectedRanges[next].end <= start) next += 1;
 
@@ -186,6 +196,14 @@ for (const file of [...new Set(files)].sort()) {
   const stripped = strip(file, source);
 
   if (source === stripped) continue;
+
+  if (!check && file.endsWith(".css")) {
+    const compile = (content) => compileCss({ filename: file, code: Buffer.from(content) }).code;
+
+    if (!compile(source).equals(compile(stripped))) {
+      throw new Error(`${file}: removing comments changes the parsed CSS`);
+    }
+  }
 
   changed.push([file, stripped]);
 }
