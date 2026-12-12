@@ -941,8 +941,7 @@ it("keeps the test seam inert without the test binding", async () => {
     // The same replaced call a skew test installs, which would refuse every sign-in.
     socketHostForTests(async () => ({ state: "refused" }));
 
-    const owner = env.AGENT.getByName("owner");
-    const previous = await runInDurableObject(owner, (agent) => {
+    const previous = await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
       const held = agent["env"].DOLLY_TEST;
 
       agent["env"].DOLLY_TEST = "0";
@@ -976,7 +975,7 @@ it("keeps the test seam inert without the test binding", async () => {
         env.DOLLY_TEST = previousWorker;
       }
     } finally {
-      await runInDurableObject(owner, (agent) => {
+      await runInDurableObject(env.AGENT.getByName("owner"), (agent) => {
         agent["env"].DOLLY_TEST = previous;
       });
     }
