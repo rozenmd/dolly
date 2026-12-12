@@ -304,8 +304,6 @@ export function WorkspaceApp() {
     [connected, sessions, pendingTitles, selected, selectedRunning],
   );
 
-  // The sessions a project can be made the tracker of: the same live orchestrators the sidebar
-  // lists, by title, from the list it already holds (no request of its own).
   const issueOwners = useMemo(
     () =>
       rows

@@ -2532,26 +2532,19 @@ code.summary-label {
 .issue-field .input {
   width: 100%;
 }
-/* One line under a dialog field: what the control it belongs to means, not a second label. */
 .issue-field-hint {
   color: var(--faint);
   font-size: 12px;
 }
-/* The manage dialog's owner select lines up with that dialog's other rows, which are 34px on
-   desktop: a native select's own metrics make it 36px. Scoped to this control (the New issue and
-   epic selects keep their own), and the phone rule below lifts every `.issue-form .input` to 44px,
-   which overrides this height. */
 .issue-owner-select {
   height: 34px;
   padding-block: 0;
+  padding-inline-start: 6px;
   overflow: hidden;
   color: #cfcfcf;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The only text explaining the control, so it takes the muted token (5.58:1 on the dialog's
-   #232323) rather than the faint one the other hints use (3.31:1, below the 4.5:1 the small
-   text needs). */
 .issue-owner-hint {
   color: var(--muted);
 }

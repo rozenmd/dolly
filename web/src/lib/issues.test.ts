@@ -725,9 +725,6 @@ describe("createIssue", () => {
       ]);
       expect(JSON.parse(String(sent[1]?.init?.body)).text).toBe("Say why");
 
-      // A derived id, so a retried save posts the comment once.
-      // SAFETY: the body is the JSON this test just had parsed, and its `requestId` is the string
-      // the client sent.
       const derived = String(JSON.parse(String(sent[1]?.init?.body)).requestId);
 
       expect(derived).toBe(createCommentVector.commentId);
@@ -802,8 +799,6 @@ describe("isGeneralProject", () => {
 
   it("falls back to the code for an older Worker that answers no flag", () => {
     expect(isGeneralProject({ code: "ACME" })).toBe(false);
-    // An older Worker cannot say a renamed GEN is general; the dialog then offers the control, and
-    // the server (which refuses GEN an owner) is still the authority on the write.
     expect(isGeneralProject({ code: "GENMAIN" })).toBe(false);
   });
 });

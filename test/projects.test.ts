@@ -537,7 +537,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     requestId: crypto.randomUUID(),
   });
 
-  // A code that names nothing is the same "not found" every write answers with.
   await expect(
     call("projects", (object) =>
       object.setProjectOwner(NOW, {
@@ -548,8 +547,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     ),
   ).rejects.toThrow(/Project `GONE` was not found/);
 
-  // Only a canonical public id is an id a session's stored identity can have: a local-looking
-  // string, a decimal, a wrong length, the object name and empty text are all refused by field.
   for (const bad of [
     "",
     "session-1",
@@ -569,8 +566,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
       bad,
     ).rejects.toThrow(/failed: session/);
 
-  // The same id in another case names the same session, and is stored in the canonical form: the
-  // one `issuesAccess` compares byte for byte with the id a session object records.
   await expect(
     directory().setProjectOwner(NOW, {
       code: "ACME",
@@ -579,7 +574,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     }),
   ).resolves.toMatchObject({ project: { ownerSession: legacy } });
 
-  // GEN is every session's fallback, so it cannot be given an owner at all.
   await directory().ensureGeneralProject(NOW, {
     requestId: GENERAL_BOOTSTRAP_REQUEST,
     bootstrap: true,
@@ -594,8 +588,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     ),
   ).rejects.toThrow(/The general project cannot have an owner/);
 
-  // An archived project takes no new owner, but it lets one go: a session may own only one
-  // project, so refusing to clear would strand it on a project nobody lists.
   await directory().setProjectOwner(NOW, {
     code: "BETA",
     session: objectHosted,
@@ -624,8 +616,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     { code: "GEN", ownerSession: null },
   ]);
 
-  // One project per session, the same refusal a create makes: the owner of ACME cannot also own
-  // BETA (the archived state is what refuses this one first, so unarchive it).
   await directory().unarchiveProject(NOW, { code: "BETA", requestId: crypto.randomUUID() });
   await expect(
     call("projects", (object) =>
@@ -637,7 +627,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     ),
   ).rejects.toThrow(/Session `aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee` already owns project `ACME`/);
 
-  // Changing and clearing are allowed: it is the signed-in owner's call, not a session's.
   await expect(
     directory().setProjectOwner(NOW, {
       code: "BETA",
@@ -654,8 +643,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     }),
   ).resolves.toMatchObject({ project: { code: "BETA", ownerSession: null } });
 
-  // Setting the owner the project already has is a no-op success, and the request id replays it
-  // even when the retry names another owner: one request id, one answer.
   const held = crypto.randomUUID();
 
   const settled = await directory().setProjectOwner(NOW, {
@@ -671,13 +658,9 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     directory().setProjectOwner(NOW + 2, { code: "BETA", session: owner, requestId: held }),
   ).resolves.toEqual(settled);
 
-  // A write that changes nothing claims its id and writes no second answer: the same owner again is
-  // one project row, and no member row was ever written (member rows are a write call's, not this).
   expect(await inObject("projects", (sql) => count(sql, "member"))).toBe(0);
   expect(await inObject("projects", (sql) => count(sql, "code_alias"))).toBe(0);
 
-  // The decisive effect: the session's `issues` tool resolves through the OWNER path now, and an
-  // owner with no project of its own still resolves to GEN.
   await directory().setSettings({ enabled: true });
 
   await expect(
@@ -687,7 +670,6 @@ it("sets, moves and clears a project's owner session, and refuses one it cannot 
     directory().issuesAccess({ actor: mintPublicId(), ancestors: [], write: false }),
   ).resolves.toMatchObject({ enabled: true, code: "GEN" });
 
-  // Clearing it puts the same session back on GEN.
   await directory().setProjectOwner(NOW, {
     code: "ACME",
     session: null,
@@ -724,20 +706,17 @@ it("stops a cleared or moved owner resolving there, and leaves what it filed", a
         .toArray(),
     );
 
-  // Writing while it owns the project claims one member row, `via owner`.
   await expect(
     directory().issuesAccess({ actor: first, ancestors: [], write: true }),
   ).resolves.toMatchObject({ enabled: true, code: "ACME" });
   expect(await members()).toEqual([{ public_id: first, project: "ACME", via: "owner" }]);
 
-  // What it filed stays filed: the issues are the project's, not the ownership's.
   const filed = await projectObject("ACME").createIssue(NOW, {
     title: "Filed while owning",
     author: first,
     requestId: crypto.randomUUID(),
   });
 
-  // Clearing the owner removes that row in the same write, so its next write resolves to GEN.
   await expect(
     directory().setProjectOwner(NOW + 1, {
       code: "ACME",
@@ -754,7 +733,6 @@ it("stops a cleared or moved owner resolving there, and leaves what it filed", a
     projectObject("ACME").getIssue({ number: filed.issue.number }),
   ).resolves.toMatchObject({ issue: { author: first, title: "Filed while owning" } });
 
-  // Moving the owner: the new session is in, the old one does not resolve to the project any more.
   await directory().setProjectOwner(NOW + 2, {
     code: "ACME",
     session: second,
@@ -770,7 +748,6 @@ it("stops a cleared or moved owner resolving there, and leaves what it filed", a
     directory().issuesAccess({ actor: second, ancestors: [], write: true }),
   ).resolves.toMatchObject({ enabled: true, code: "ACME" });
 
-  // A replay of the move writes nothing at all: a member row made after it is not deleted again.
   await expect(
     directory().setProjectOwner(NOW + 3, {
       code: "ACME",
@@ -814,8 +791,6 @@ it("revokes every membership that resolved into the project, and leaves a fallba
         .toArray(),
     );
 
-  // Three ways to land in a project: owning it, resolving through the session that owns it, and
-  // having no project at all (GEN, everyone's fallback).
   await directory().issuesAccess({ actor: owner, ancestors: [], write: true });
   await directory().issuesAccess({ actor: worker, ancestors: [owner], write: true });
   await directory().issuesAccess({ actor: alone, ancestors: [], write: true });
@@ -832,8 +807,5 @@ it("revokes every membership that resolved into the project, and leaves a fallba
     requestId: crypto.randomUUID(),
   });
 
-  // Every row that resolved into the project goes with the ownership that let it in: the owner's
-  // own row and the worker's `parent` row. A row for another project (GEN's fallback) was never
-  // this project's and stays.
   expect(await members()).toEqual([{ public_id: alone, project: "GEN", via: "general" }]);
 });

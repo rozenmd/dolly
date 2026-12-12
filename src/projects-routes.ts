@@ -269,8 +269,6 @@ async function callWrite<A>(
 
     if (message === GENERAL_ARCHIVE_REFUSAL) return { ok: false, status: 409, error: message };
 
-    // GEN is everyone's fallback, so an owner for it is a conflict with what it is, not a state the
-    // caller can fix by unarchiving: 409 in the object's own words.
     if (message === GENERAL_OWNER_REFUSAL) return { ok: false, status: 409, error: message };
 
     // An archived general project is a state the owner can fix (unarchive it in Settings), not an
@@ -357,16 +355,7 @@ const AnsweredProject = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
-  /**
-   * The session that owns the project's tracker, or null. Optional here because a directory object
-   * still on the previous build answers no such field for a few minutes after a deploy; the view
-   * below then says null rather than failing the whole answer.
-   */
   ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
-  /**
-   * Whether this is the general project, by its code or after a rename. Optional for the same
-   * reason `ownerSession` is: a directory object still on the previous build answers none.
-   */
   isGeneral: Schema.optional(Schema.Boolean),
   archivedAt: Schema.NullOr(Schema.Finite),
   createdAt: Schema.Finite,
@@ -395,16 +384,7 @@ export type ProjectView = {
   readonly code: string;
   readonly title: string;
   readonly description: string | null;
-  /**
-   * The session whose tracker this project is, or null. A directory from before this field answers
-   * none, and the view then says null: the Manage dialog shows "No owner" and saving an owner
-   * writes it, which is the same answer an ownerless project gives.
-   */
   readonly ownerSession: string | null;
-  /**
-   * Whether this is the general project, which can be renamed and still is the general project.
-   * Absent from an older answer: a client then falls back to the code it shows.
-   */
   readonly isGeneral?: boolean;
   readonly archived: boolean;
   readonly createdAt: number;
@@ -1118,11 +1098,9 @@ const CREATE_PROJECT_RULE =
  * object's, and its refusal is the route's 400.
  *
  * `ownerSession` is the public id of the orchestrator the project belongs to, when the web app
- * creates one for a session. The directory records it — in the canonical form `parsePublicId` gives,
- * the only form a session's own identity is compared with — and refuses a second project owned by
- * the same session, so "the project this session owns" always names one. A value that is not a
- * public id is the object's 400. A project can also be given an owner after it exists, through
- * `PUT /api/projects/:code/owner`.
+ * creates one for a session. The directory records it and refuses a second project owned by the
+ * same session, so "the project this session owns" always names one; the id is opaque here, and a
+ * session's own `issues` tool resolves its project through it.
  */
 const CreateProjectBody = Schema.Struct({
   code: Schema.String,
@@ -1149,11 +1127,6 @@ const RequestBody = Schema.Struct({ requestId: Schema.String.check(Schema.isUUID
 
 const SET_OWNER_RULE = "Expected { session: a session public id or null, requestId: UUID }";
 
-/**
- * The owner write's body: `session` is required and may be null, so a request that means to clear
- * the owner says so rather than looking like a body that forgot the field. Whether the id is one a
- * session can have is the object's rule (its 400), not this shape's.
- */
 const SetProjectOwnerBody = Schema.Struct({
   session: Schema.NullOr(Schema.String),
   requestId: Schema.String.check(Schema.isUUID()),
@@ -1175,7 +1148,6 @@ const CreateIssueBody = Schema.Struct({
   description: Schema.optional(Schema.String),
   /** The stored spelling a record answers with, not the query's `needs-you`. */
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
-  /** The issue's first comment, stored by the same write; required for `needs you` by the object. */
   comment: Schema.optional(CommentText),
   epic: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   requestId: Schema.String.check(Schema.isUUID()),
@@ -1208,7 +1180,6 @@ const CommentBody = Schema.Struct({
 });
 
 /** A created issue, an updated one with the comment it may have written, and one comment. */
-/** A create's answer: the issue, and the first comment when the object confirms it stored one. */
 const IssueAnswer = Schema.Struct({
   issue: AnsweredIssue,
   comment: Schema.optional(Schema.NullOr(AnsweredComment)),
@@ -1352,23 +1323,6 @@ projectsRoutes.post("/api/projects/:code/archive", (c) => setArchived(c, true));
 
 projectsRoutes.post("/api/projects/:code/unarchive", (c) => setArchived(c, false));
 
-/**
- * `PUT /api/projects/:code/owner`: make a session the project's tracker, move it to another one, or
- * clear the owner (`session: null`). This is the only way an EXISTING session is made the owner of
- * an EXISTING project; creating one with `ownerSession` (`POST /api/projects`) is the other half,
- * and the two rules are the object's: the session must be a public id, GEN cannot be owned, an
- * archived project is refused, and one session owns at most one project.
- *
- * The caller is the signed-in owner, like every write here: the tracker's `issues` tool has no
- * action for this, so no session can change which project it (or another session) owns. Setting the
- * owner it already has is a no-op success, so a double click or a retry writes nothing new. The
- * answer is the project as the read routes show it, and the write announces the project on the feed.
- *
- * An object still on the previous build has no `setProjectOwner` for a few minutes after a deploy,
- * which `callWrite` answers as the app's 503; a retry converges once the object is upgraded.
- *
- * Calls: two on the directory (the switch, the write) and none on a project object.
- */
 projectsRoutes.put("/api/projects/:code/owner", async (c) => {
   if (!(await trackerOn(c))) return c.notFound();
 
@@ -1518,13 +1472,6 @@ projectsRoutes.post("/api/projects/:code/rename", async (c) => {
   return c.json({ project: projectView(renamed) });
 });
 
-/**
- * The comment an older project object dropped from a create. The create has committed by the time
- * this runs, so the route adds the comment itself under a request id derived from the create's: a
- * retried create derives the same one and the comment lands once (the object replays a request id
- * it has already answered). A build that understood `comment` confirms it in the create answer, and
- * this never runs.
- */
 async function addCreateComment(
   c: Context<{ Bindings: Env }>,
   objectName: string,
@@ -1605,10 +1552,6 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "issues.create");
 
-  // An older project object drops a `comment` its schema does not know, and the create has already
-  // committed. The route finishes the job itself with a request id derived from the create's, so a
-  // retried create adds the comment exactly once. A build that understood the field confirms it in
-  // the answer, and this does nothing.
   let comment = answer.value.comment;
 
   if (input.value.comment !== undefined && comment === undefined) {
@@ -1784,7 +1727,6 @@ export const EpicThreadAnswer = Schema.Struct({
   nextAfter: Schema.optional(Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0)))),
 });
 
-/** An epic create's answer: the epic, and the first comment when the object confirms one. */
 const EpicAnswer = Schema.Struct({
   epic: AnsweredEpic,
   comment: Schema.optional(Schema.NullOr(AnsweredComment)),
@@ -1807,9 +1749,7 @@ const CREATE_EPIC_RULE =
 const CreateEpicBody = Schema.Struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
-  // Status is derived; only inspect an explicit needs-you request for the create preflight.
   status: Schema.optional(Schema.Unknown),
-  /** The epic's first comment, stored by the same write. */
   comment: Schema.optional(CommentText),
   requestId: Schema.String.check(Schema.isUUID()),
 });
@@ -1976,8 +1916,6 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
 
   if (Option.isNone(answer)) return unreadable(c, "epics.create");
 
-  // The same skew the issue route covers: an older object drops the comment, so the route adds it
-  // once, under a request id derived from the create's.
   let comment = answer.value.comment;
 
   if (input.value.comment !== undefined && comment === undefined) {

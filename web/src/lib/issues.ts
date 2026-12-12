@@ -43,13 +43,7 @@ const ProjectRecord = Schema.Struct({
   code: Schema.String,
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
-  /**
-   * The session whose tracker this project is, or null. Optional because a Worker still on the
-   * previous build answers no such field for a few minutes after a deploy: the dialog then shows
-   * "No owner", and saving an owner writes the one the user picks.
-   */
   ownerSession: Schema.optional(Schema.NullOr(Schema.String)),
-  /** The general project, by its code or after a rename; absent from an older Worker's answer. */
   isGeneral: Schema.optional(Schema.Boolean),
   archived: Schema.Boolean,
   createdAt: Schema.Finite,
@@ -201,15 +195,8 @@ export function projectChoices(projects: readonly Project[]): ProjectChoice[] {
   ];
 }
 
-/** One session a project can be made the tracker of: the orchestrators the sidebar lists. */
 export type OwnerChoice = { readonly id: string; readonly title: string };
 
-/**
- * The Manage project dialog's "Owner session" options: "No owner" first, then the user's
- * orchestrators by title. A project whose owner is not in that list (a session that was archived or
- * is not an orchestrator) is still shown, as `Session <id>`, so reopening the dialog never pretends
- * the project has no owner and saving cannot silently clear it.
- */
 export function ownerChoices(
   owners: readonly OwnerChoice[],
   current?: string | null,
@@ -242,11 +229,6 @@ export function projectNeedsYou(projects: readonly Project[]): number | null {
   return total;
 }
 
-/**
- * Whether a project is the general one: the answer's own flag, or — from a Worker that answers no
- * flag yet — its code. The Manage dialog hides the owner control for it, because the server refuses
- * an owner for GEN however its code was renamed.
- */
 export function isGeneralProject(project: Pick<Project, "code" | "isGeneral">): boolean {
   return project.isGeneral ?? project.code === "GEN";
 }
@@ -686,12 +668,6 @@ export async function unarchiveProject(
   ).project;
 }
 
-/**
- * `PUT /api/projects/:code/owner`: make a session this project's tracker (`session` is its public
- * id) or clear the owner (`null`). The server refuses an id that is not a session public id, a
- * project that is GEN or archived, and a session that already owns another project; those refusals
- * are the dialog's error text, unchanged.
- */
 export async function setProjectOwner(
   code: string,
   session: string | null,
@@ -707,17 +683,11 @@ export async function setProjectOwner(
   ).project;
 }
 
-/** A create answer: the issue, and the first comment when the Worker confirms it stored one. */
 const CreatedIssueAnswer = Schema.Struct({
   issue: IssueRecord,
   comment: Schema.optional(Schema.NullOr(CommentRecord)),
 });
 
-/**
- * The request id a create posts a comment under when the Worker it reached did not store it: a UUID
- * derived from the create's own id, so a retried save derives the same one and the comment lands
- * once. The server has the same derivation (src/projects.ts) for the object and tool paths.
- */
 async function commentRequestIdFor(requestId: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -734,21 +704,13 @@ async function commentRequestIdFor(requestId: string): Promise<string> {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/**
- * `POST /api/projects/:code/issues`: open an issue.
- *
- * An older Worker's body schema does not know `comment`, so it drops it while creating the issue.
- * The answer then carries no comment: the page posts it itself, under an id derived from the
- * create's, rather than losing text the person typed. A failure posting it is thrown, so the dialog
- * keeps the text and shows why.
- */
+/** `POST /api/projects/:code/issues`: open an issue. */
 export async function createIssue(
   code: string,
   fields: {
     readonly title: string;
     readonly description?: string;
     readonly status?: IssueStatus;
-    /** The issue's first comment, stored by the same write; a `needs you` issue requires one. */
     readonly comment?: string;
     readonly epic?: number;
   },

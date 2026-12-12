@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import { olderProjectCreates } from "./older-project";
+import { transferBeforeProjectWrite } from "./project-owner-gate";
 import { Agent } from "../src/agent";
 import { abortAllDurableObjects, runInDurableObject, SELF } from "cloudflare:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -35,12 +36,6 @@ import "./meta";
  * conversation is handled without a stack or a missing tool.
  */
 
-/**
- * Every scenario starts from a full reset, but the reset is setup, not the test: it runs here, in
- * the hook's own 10 s budget, so a loaded CI machine cannot spend a test's 5 s budget on storage
- * alone. A scenario whose spawns are hosted by the session's own object says so with `meta.home`;
- * the parity harness prepares each home itself and marks its tests `prepared`.
- */
 beforeEach(async (context) => {
   if (context.task.meta.prepared === true) return;
 
@@ -857,6 +852,43 @@ it("refuses a chief's archived or unknown project name and resolves renamed alia
   }
 });
 
+it.each(["ACME", "ZENO"])(
+  "refuses a write to %s if ownership moves before authorization",
+  async (code) => {
+    const home = new Home("owner");
+
+    home.script(scripted([{ say: "Ready" }]));
+    await home.start("Wait for the project", { answer: "Ready", orchestrator: true });
+    await trackerOn();
+    await newProject("ACME", home.parent);
+    await directory().renameProjectCode(Date.now(), {
+      code: "ACME",
+      newCode: "ZENO",
+      requestId: uuid(),
+    });
+
+    const access = transferBeforeProjectWrite("ZENO", mintPublicId());
+
+    home.script(
+      issueCall(
+        { action: "create", project: code, title: "Not filed", requestId: uuid() },
+        "Checked",
+      ),
+    );
+
+    await home.prompt("File it", { answer: "Checked" });
+
+    expect(access.mock.calls.map(([call]) => call.write)).toEqual([false, true]);
+    access.mockRestore();
+    expect(await issueResult(home)).toMatchObject({
+      isError: true,
+      text: issuesOtherProjectRefusal("GEN"),
+    });
+    expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+    expect((await projectObject("GEN").listIssues({})).issues).toEqual([]);
+  },
+);
+
 it("refuses a GitHub-started session with no tracker call at all", async () => {
   const home = new Home("owner");
 
@@ -1168,34 +1200,27 @@ forEachHome(
     await trackerOn();
     await newProject("ACME");
 
-    // The session has written before, and its first write had no owned or member project: it landed
-    // in GEN and claimed its one member row there. That is the state in which the owner is set.
     home.script(issueCall({ action: "create", title: "Before", requestId: uuid() }, "Made"));
     await home.prompt("File it", { answer: "Made" });
 
     const before = await issueResult(home);
 
-    // The signed-in owner makes this EXISTING session the owner of the EXISTING project, through the
-    // tracker's own route: the session itself has no way to do it.
     const owned = await SELF.fetch("https://worker/api/projects/ACME/owner", {
       method: "PUT",
       headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ session: home.publicId, requestId: uuid() }),
     });
-    // SAFETY: the route answers a project view, whose id and owner are the fields read here.
 
+    // SAFETY: the successful owner route returns the project with its owner.
     const ownerAnswer = (await owned.json()) as {
       project: { code: string; ownerSession: string | null };
     };
 
-    // The NEXT write resolves through the owner path: no member row moved and none had to.
     home.script(issueCall({ action: "create", title: "After", requestId: uuid() }, "Made after"));
     await home.prompt("File it again", { answer: "Made after" });
 
     const after = await issueResult(home);
 
-    // A worker it SPAWNS, through the real route and the object that hosts the orchestrator, then
-    // runs the tool itself: the owner of the orchestrator is the project of the worker.
     home.script(
       issueCall({ action: "create", title: "From the worker", requestId: uuid() }, "Filed"),
     );
@@ -1205,11 +1230,10 @@ forEachHome(
       requestId: uuid(),
     });
 
-    // SAFETY: the spawn route answers `{ id, model, url }` for a child it started.
+    // SAFETY: the successful spawn route returns the child ID.
     const spawnedBody = (await spawned.json()) as { id?: string };
     const worker = spawnedBody.id ?? "";
 
-    // The worker's write lands in ACME, authored by the worker's own id (never the orchestrator's).
     await expect
       .poll(
         async () =>
@@ -1248,8 +1272,6 @@ forEachHome(
         ownerIsSelf: true,
         before: "GEN",
         after: "ACME",
-        // The orchestrator's own row was written while it had no project (GEN); the worker's is the
-        // family row its write through the orchestrator's ownership claimed (ACME, via parent).
         members: [
           { project: "ACME", via: "parent" },
           { project: "GEN", via: "general" },
@@ -1280,8 +1302,6 @@ forEachHome(
       refusal: string;
     }[] = [];
 
-    // Each round answers with its own words: `settled` waits for that answer, so two rounds cannot
-    // be read as each other.
     for (const status of ["needs you", "in review", "done"] as const)
       for (const withComment of [false, true]) {
         const label = `${status} ${withComment ? "with a comment" : "with none"}`;
@@ -1301,8 +1321,7 @@ forEachHome(
         await home.prompt("File it", { answer: `Made ${label}` });
 
         const created = await issueResult(home);
-        // SAFETY: a create answer's `issue` is the issue record src/projects.ts describes; an error
-        // answer carries none, which is exactly what this reads.
+        // SAFETY: the create tool returns the issue record, or omits it on refusal.
         const number = (created.body.issue as { number?: number } | undefined)?.number;
         let comments = -1;
 
@@ -1312,8 +1331,7 @@ forEachHome(
 
           const got = await issueResult(home);
 
-          // SAFETY: a get answer's `comments` is the array of comment records src/projects.ts
-          // describes; this test counts them.
+          // SAFETY: the get tool returns the comment records under `comments`.
           comments = (got.body.comments as unknown[] | undefined)?.length ?? 0;
         }
 
@@ -1328,8 +1346,6 @@ forEachHome(
         });
       }
 
-    // A retried create is one issue and one comment: the same request id replays the answer, and
-    // never writes the comment a second time.
     const requestId = uuid();
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1348,7 +1364,7 @@ forEachHome(
     }
 
     const retried = await issueResult(home);
-    // SAFETY: as above: the create answer's `issue` is that record, or absent on a refusal.
+    // SAFETY: the retried create returns the original issue record.
     const retriedNumber = (retried.body.issue as { number?: number } | undefined)?.number;
 
     home.script(issueCall({ action: "get", number: retriedNumber ?? 0 }, "Got the retry"));
@@ -1356,7 +1372,7 @@ forEachHome(
 
     const retriedGet = await issueResult(home);
 
-    // SAFETY: a get answer's `comments` is the array of comment records src/projects.ts describes.
+    // SAFETY: the get tool returns the comment records under `comments`.
     const retryComments = (retriedGet.body.comments as unknown[] | undefined)?.length ?? 0;
 
     return {
@@ -1399,7 +1415,6 @@ it("refuses a non-chief's write to a project another session owns", async () => 
     await home.startWeb("Ready?", { answer: "Ready" });
     await trackerOn();
 
-    // Another session owns another project, and this one has a project of its own.
     await newProject("OTHER");
     await newProject("MINE", home.publicId);
 
@@ -1420,8 +1435,6 @@ it("refuses a non-chief's write to a project another session owns", async () => 
 
     const refused = await issueResult(home);
 
-    // The owner of another project is not a grant: the refusal is the same one as before, it names
-    // this session's own project, and no tracker write happened.
     expect(refused.isError).toBe(true);
     expect(refused.text).toBe(issuesOtherProjectRefusal("MINE"));
     expect(create).not.toHaveBeenCalled();
@@ -1989,7 +2002,7 @@ forEachHome(
       author: home.publicId,
       authorTitle: null,
     });
-    // SAFETY: the create answer's `issue` is the issue record src/projects.ts describes.
+    // SAFETY: the create tool returns the new issue under `issue`.
     const number = (created.body.issue as { number?: number } | undefined)?.number ?? 0;
 
     home.script(issueCall({ action: "get", number }, "Got it"));
@@ -1998,9 +2011,10 @@ forEachHome(
     const got = await issueResult(home);
 
     return {
-      comments:
-        // SAFETY: a get answer's `comments` is the array of comment records src/projects.ts describes.
-        ((got.body.comments as { body: string }[] | undefined) ?? []).map((entry) => entry.body),
+      // SAFETY: the get tool returns comment records with their text under `body`.
+      comments: ((got.body.comments as { body: string }[] | undefined) ?? []).map(
+        (entry) => entry.body,
+      ),
       issues: (await projectObject("ACME").listIssues({})).issues.length,
     };
   },
@@ -2020,7 +2034,6 @@ forEachHome(
     await trackerOn();
     await newProject("ACME", home.publicId);
 
-    // The same request id twice: the second call answers the epic the first wrote.
     const requestId = uuid();
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -2039,7 +2052,7 @@ forEachHome(
     }
 
     const created = await issueResult(home);
-    // SAFETY: an `epic_create` answer's `epic` is the epic record src/projects.ts describes.
+    // SAFETY: the epic create tool returns the new epic under `epic`.
     const number = (created.body.epic as { number?: number } | undefined)?.number ?? 0;
     const thread = await projectObject("ACME").getEpic({ number });
 
@@ -2118,7 +2131,6 @@ forEachHome(
     await trackerOn();
     await newProject("ACME", home.publicId);
 
-    // Its first write resolves through the ownership and claims the one member row (`via owner`).
     home.script(
       issueCall(
         { action: "create", title: "While owning", requestId: uuid() },
@@ -2129,15 +2141,12 @@ forEachHome(
 
     const owned = await issueResult(home);
 
-    // The signed-in owner clears the owner over HTTP: it is not a tool action.
     const cleared = await SELF.fetch("https://worker/api/projects/ACME/owner", {
       method: "PUT",
       headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ session: null, requestId: uuid() }),
     });
 
-    // The next tool write no longer resolves into the project: it lands in GEN, as every session
-    // with no owned or member project does.
     home.script(
       issueCall(
         { action: "create", title: "After clearing", requestId: uuid() },

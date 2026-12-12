@@ -206,10 +206,6 @@ const GENERAL_ARCHIVED =
 /** The general project is the tracker's home and can never be archived. */
 export const GENERAL_ARCHIVE_REFUSAL = "The general project cannot be archived.";
 
-/**
- * The general project is every session's fallback home, so it cannot be given an owner: naming one
- * would make GEN resolve as that session's owned project and take it away from everyone else.
- */
 export const GENERAL_OWNER_REFUSAL = "The general project cannot have an owner.";
 
 /** Whether a project row is the general project, including one renamed to another code. */
@@ -382,7 +378,6 @@ const ArchiveProject = Schema.Struct({ code: Code, requestId: RequestId });
 
 const SetProjectOwner = Schema.Struct({
   code: Code,
-  /** A session's public id, or null to clear the owner. Checked against `parsePublicId` below. */
   session: Schema.NullOr(Schema.String),
   requestId: RequestId,
 });
@@ -412,7 +407,6 @@ const CreateIssue = Schema.Struct({
   title: Title,
   description: Schema.optional(Schema.NullOr(Body)),
   status: Schema.optional(IssueStatus),
-  /** The comment the issue opens with, stored in the same transaction as the issue itself. */
   comment: Schema.optional(CommentBody),
   author: SessionName,
   authorTitle: Schema.optional(Title),
@@ -447,7 +441,6 @@ const UpdateIssue = Schema.Struct({
 const CreateEpic = Schema.Struct({
   title: Title,
   description: Schema.optional(Schema.NullOr(Body)),
-  /** The comment the epic opens with, stored in the same transaction as the epic itself. */
   comment: Schema.optional(CommentBody),
   author: SessionName,
   authorTitle: Schema.optional(Title),
@@ -590,7 +583,6 @@ const StoredProject = Schema.Struct({
   title: Schema.String,
   description: Schema.NullOr(Schema.String),
   ownerSession: Schema.NullOr(Schema.String),
-  /** Absent from an answer recorded before it existed: then derived from the code and object. */
   isGeneral: Schema.optional(Schema.Boolean),
   createdAt: Schema.Finite,
   archivedAt: Schema.NullOr(Schema.Finite),
@@ -651,7 +643,6 @@ const StoredComment = Schema.Struct({
   createdAt: Schema.Finite,
 });
 
-/** A create's answer: the issue, and the first comment when the call stored one. */
 const StoredIssueAnswer = Schema.Struct({
   ...StoredIssueAnswerBase.fields,
   comment: Schema.optional(Schema.NullOr(StoredComment)),
@@ -692,7 +683,6 @@ const StoredEpic = Schema.Struct({
 
 const StoredEpicAnswerBase = Schema.Struct({ epic: StoredEpic });
 
-/** An epic create's answer: the epic, and the first comment when the call stored one. */
 const StoredEpicAnswer = Schema.Struct({
   ...StoredEpicAnswerBase.fields,
   comment: Schema.optional(Schema.NullOr(StoredComment)),
@@ -731,11 +721,6 @@ export type ProjectRecord = {
   readonly title: string;
   readonly description: string | null;
   readonly ownerSession: string | null;
-  /**
-   * Whether this is the general project, by its code or after a rename. The object name is what
-   * makes a renamed GEN recognisable, so a caller (the web's Manage dialog) must not have to guess
-   * from the code it now shows.
-   */
   readonly isGeneral: boolean;
   readonly createdAt: number;
   readonly archivedAt: number | null;
@@ -813,7 +798,6 @@ export type EpicRecord = typeof StoredEpic.Type;
 
 export type IssueAnswer = {
   readonly issue: IssueRecord;
-  /** Null means no comment was stored; a legacy object can omit the field. */
   readonly comment?: CommentRecord | null;
 };
 
@@ -841,7 +825,6 @@ export type CommentAnswer = { readonly comment: CommentRecord };
 
 export type EpicAnswer = {
   readonly epic: EpicRecord;
-  /** Null means no comment was stored; a legacy object can omit the field. */
   readonly comment?: CommentRecord | null;
 };
 
@@ -1046,25 +1029,14 @@ function projectNotFound(code: string) {
   return new Error(`Project \`${code}\` was not found`);
 }
 
-/**
- * The one sentence a create or an update answers when an issue is put in `needs you` without the
- * comment that says what the person has to do. Both paths write the rule from here, so the wording
- * cannot drift: a model or a person reads one instruction, not two.
- */
 function needsYouNeedsComment(rule: string, what = "moving an issue to `needs you`") {
   return new Error(`${rule} (failed: comment): ${what} needs a comment in the same call`);
 }
 
-/** Preflight for callers that may reach a project object from before this rule. */
 export function createNeedsYouCommentError() {
   return needsYouNeedsComment(CREATE_ISSUE_RULE, "creating a `needs you` issue");
 }
 
-/**
- * The request id a create uses to finish a comment an older build dropped: a UUID derived from the
- * create's own id, so a retried create derives the same one and the comment lands once (the object
- * replays a request id it has already answered).
- */
 export async function commentRequestIdFor(requestId: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -1073,7 +1045,6 @@ export async function commentRequestIdFor(requestId: string): Promise<string> {
 
   const bytes = new Uint8Array(digest).subarray(0, 16);
 
-  // The UUID shape `Schema.isUUID()` reads: version 4 in the version nibble, RFC 4122 variant.
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
 
@@ -2147,9 +2118,6 @@ export class Projects extends DurableObject<Env> {
     const ownerSession = decoded.value.ownerSession;
     const owner = ownerSession === undefined ? undefined : parsePublicId(ownerSession);
 
-    // An owner is compared byte for byte with the id a session object records, so a value that is
-    // not a canonical public id could never match: refuse it here rather than store an owner that
-    // owns nothing.
     if (ownerSession !== undefined && owner === undefined)
       throw new Error(`${CREATE_PROJECT_RULE} (failed: ownerSession)`);
 
@@ -2170,7 +2138,6 @@ export class Projects extends DurableObject<Env> {
       title: decoded.value.title,
       description: decoded.value.description ?? null,
       ownerSession: owner ?? null,
-      // A created project is never the general one: GEN is reserved and only the bootstrap mints it.
       isGeneral: false,
       createdAt: at,
       archivedAt: null,
@@ -2414,33 +2381,6 @@ export class Projects extends DurableObject<Env> {
     });
   }
 
-  /**
-   * Give a project an owner session, move it to another one, or clear it (`session: null`). The
-   * owner is what a session's `issues` tool resolves first (`issuesAccess`): a session that owns a
-   * project writes there, and the workers it starts resolve to it through the family chain, so this
-   * is how an EXISTING session is made the home of an EXISTING project. The project's object and
-   * its issues are not touched: what the old owner already filed stays, and the member row its
-   * ownership wrote is removed, so a cleared or moved owner stops resolving there.
-   *
-   * Only the tracker's own HTTP route calls this, and that route is the signed-in owner's alone: a
-   * session's `issues` tool has no action for it, so no session can make itself (or another) the
-   * owner of a project. The session named must be an id a session's stored identity can be — a
-   * public id in `parsePublicId`'s canonical form (`src/session-id.ts`) — and it is stored in that
-   * canonical form, because `issuesAccess` compares the column with the id a session object
-   * records, byte for byte. Anything else is refused as a bad input, before storage is read. A
-   * conversation with no public alias resolves by its decimal id (`issuesFamilyIds` in agent.ts),
-   * which is not a public id, so such a session cannot be named here; every orchestrator the web
-   * app starts is minted with one, which is the list the dialog offers.
-   *
-   * The general project is everyone's fallback and cannot be owned; an archived project is refused
-   * until it is unarchived (the refusal says so), because changing who resolves to a project nobody
-   * lists is not what the route is for; and a session owns at most one project, the same rule
-   * `createProject` applies. Setting the owner a project already has is a
-   * no-op success that still claims its request id, so a retry of a create-then-own is one write.
-   *
-   * The answer and the request id are one transaction, exactly like every other write here: a
-   * retry with the same id replays the answer the first call wrote, even if storage changed since.
-   */
   async setProjectOwner(now: number, value: typeof SetProjectOwner.Type): Promise<ProjectAnswer> {
     const { sql } = this.directory("setProjectOwner");
     const at = instant(now);
@@ -2459,8 +2399,6 @@ export class Projects extends DurableObject<Env> {
     if (named !== null) {
       const parsed = parsePublicId(named);
 
-      // The stored id is the canonical one, because a session object records that form and
-      // `issuesAccess` compares this column with it byte for byte.
       if (parsed === undefined) throw new Error(`${SET_PROJECT_OWNER_RULE} (failed: session)`);
 
       session = parsed;
@@ -2476,20 +2414,11 @@ export class Projects extends DurableObject<Env> {
 
       if (row === undefined) throw projectNotFound(code);
 
-      // GEN is the fallback every session without an owned or member project resolves to, so an
-      // owner would turn it into that one session's project. There is no state to fix here.
       if (isGeneralProject(row)) throw new Error(GENERAL_OWNER_REFUSAL);
 
-      // A project write on an archived project is refused (rename and update too): unarchive it
-      // first, which this says, rather than changing what a project nobody lists resolves to. One
-      // exception: CLEARING the owner. A session may own only one project, so refusing to let one
-      // go would strand the session on a project nobody lists; clearing takes nothing away from a
-      // project that is already out of the tracker, and setting a new owner is still refused.
       if (row.archived_at !== null && session !== null)
         throw new Error(`Project \`${row.code}\` is archived; unarchive it first`);
 
-      // One project per session, the rule `createProject` applies: a second would make "the project
-      // this session owns" ambiguous, and `issuesAccess` would answer one of them by accident.
       if (session !== null) {
         const owned = sql
           .exec<{ code: string }>(
@@ -2505,13 +2434,6 @@ export class Projects extends DurableObject<Env> {
       const changed = row.owner_session !== session;
 
       if (changed) {
-        // This assumes no direct-join feature: every membership here comes from ownership.
-        // Changing (or clearing) the owner revokes EVERY member row that resolves into this
-        // project: a worker's `via = 'parent'` row was written because its parent owned the
-        // project, so leaving it would let the old owner's workers keep writing there after the
-        // move. Rows for other projects (GEN's fallback included) are untouched. A former member
-        // that still resolves to the project — the new owner or one of its workers — writes a
-        // fresh row on its next write; anyone else falls back to general.
         const object = objectNameOf(row.code, row.object_name);
 
         sql.exec(
@@ -2790,12 +2712,6 @@ export class Projects extends DurableObject<Env> {
    * class does not authenticate it. An issue opens `in review` unless the caller says otherwise; a
    * create is not a status change, so it records no `status_by`, and `done_at` is set only when it
    * opens already done.
-   *
-   * A `comment` given here is stored in the SAME transaction as the issue, so a create never leaves
-   * an issue without the comment it was opened with, and a retry replays the recorded issue answer
-   * (no second comment). An issue opened `needs you` needs that comment, exactly as an update that
-   * moves one there does: it is the one state where the person is being asked for something, so it
-   * always says what. The refusal is the update path's own wording, and it writes nothing.
    */
   async createIssue(now: number, value: typeof CreateIssue.Type): Promise<IssueAnswer> {
     const project = this.project("createIssue");
@@ -2810,14 +2726,11 @@ export class Projects extends DurableObject<Env> {
     const result = this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, CREATE_ISSUE);
 
-      if (prior !== undefined) {
-        const answer = storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId));
-
+      if (prior !== undefined)
         return {
-          answer: { ...answer, comment: answer.comment ?? null },
+          answer: storedIssueAnswer(replay(StoredIssueAnswer, prior, input.requestId)),
           counts: projectStatusCounts(project.sql),
         };
-      }
 
       // An epic this call names must exist before a number is spent on the issue.
       if (input.epicNumber !== undefined && epicRow(project.sql, input.epicNumber) === undefined)
@@ -2825,8 +2738,6 @@ export class Projects extends DurableObject<Env> {
 
       const status = input.status ?? "in review";
 
-      // The same rule an update enforces, in the same words, before a number is spent or a row is
-      // written: an issue that needs the person says what it needs.
       if (status === "needs you" && input.comment === undefined) throw createNeedsYouCommentError();
 
       const number = nextNumber(project.sql);
@@ -2866,11 +2777,6 @@ export class Projects extends DurableObject<Env> {
         issue.doneAt,
       );
 
-      // The comment is the issue's own first one, written by the same transaction: a create that
-      // returns has both, and a retry returns the answer already recorded above without a second.
-      // The answer names it, which is how a caller knows a build that understands `comment` wrote
-      // it: an older object drops the field and answers no comment, and the caller finishes the
-      // job itself (src/projects-routes.ts, src/agent.ts, web/src/lib/issues.ts).
       const comment =
         input.comment === undefined
           ? null
@@ -3266,10 +3172,6 @@ export class Projects extends DurableObject<Env> {
    * Open an epic. Its number comes from the sequence issues and epics share, so one number names
    * exactly one item in the project. An epic has no status of its own: every read folds one from
    * its issues (`epicStatus`), and it starts with none, which reads as `needs you`.
-   *
-   * A `comment` given here is stored in the SAME transaction as the epic (the same rule an issue
-   * create follows), so a create never returns having dropped what it was told, and a retry replays
-   * the recorded epic answer without writing a second comment.
    */
   async createEpic(now: number, value: typeof CreateEpic.Type): Promise<EpicAnswer> {
     const project = this.project("createEpic");
@@ -3284,11 +3186,7 @@ export class Projects extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const prior = this.priorAnswer(project.sql, input.requestId, CREATE_EPIC);
 
-      if (prior !== undefined) {
-        const answer = replay(StoredEpicAnswer, prior, input.requestId);
-
-        return { ...answer, comment: answer.comment ?? null };
-      }
+      if (prior !== undefined) return replay(StoredEpicAnswer, prior, input.requestId);
 
       const number = nextNumber(project.sql);
 

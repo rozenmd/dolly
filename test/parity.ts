@@ -645,7 +645,6 @@ export function forEachHome(
   afterAll(resetSessionHomesForTests);
 
   for (const home of ["owner", "session-object"] as const) {
-    // The harness prepares each home itself; `meta.prepared` tells a file-level hook not to.
     it(`${name} [${home}]`, { meta: { prepared: true }, timeout: 60_000 }, async () => {
       await prepare(home);
 
