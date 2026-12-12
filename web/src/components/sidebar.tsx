@@ -5,6 +5,7 @@ import {
   ArchiveBoxIcon,
   BoltIcon,
   CodeBracketIcon,
+  ListBulletIcon,
   MagnifyingGlassIcon,
   PencilSquareIcon,
   SparklesIcon,
@@ -468,6 +469,8 @@ export function Sidebar({
   loading,
   open,
   feed,
+  issuesOpen,
+  issues,
   onSelect,
   onOpen,
   onArchive,
@@ -479,6 +482,7 @@ export function Sidebar({
   onSettings,
   onClose,
   onFeed,
+  onIssues,
   onScope,
   archivedCount,
 }: {
@@ -491,6 +495,10 @@ export function Sidebar({
   loading: boolean;
   open: boolean;
   feed: boolean;
+  /** The Issues page is open, so no workspace row is. */
+  issuesOpen: boolean;
+  /** The tracker is on: the Issues link and its `needs you` count. */
+  issues?: { readonly count: number };
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
   onArchive: (id: string) => void;
@@ -503,6 +511,7 @@ export function Sidebar({
   onSettings: () => void;
   onClose: () => void;
   onFeed: () => void;
+  onIssues: () => void;
   /** Load archived or review rows when a section or search first needs them. */
   onScope?: (scope: "active" | "archived" | "search") => void;
   /** The server's archived count, available before those rows are loaded. */
@@ -581,9 +590,10 @@ export function Sidebar({
       row={row}
       active={
         !feed &&
+        !issuesOpen &&
         (row.worker ? session === row.id : selected === row.id && !childShown(row, session))
       }
-      session={feed ? "" : session}
+      session={feed || issuesOpen ? "" : session}
       now={now}
       workersShown={!row.orchestrator || searched || workersExpanded(expandedOrchestrators, row.id)}
       workersLocked={searched}
@@ -639,6 +649,23 @@ export function Sidebar({
           <SignalIcon />
           <span>Feed</span>
         </Link>
+        {issues && (
+          <Link
+            to="/issues"
+            className={`nav-row ${issuesOpen ? "active" : ""}`}
+            aria-current={issuesOpen ? "page" : undefined}
+            onClick={onIssues}
+          >
+            <ListBulletIcon />
+            <span>Issues</span>
+            {issues.count > 0 && (
+              <span className="workspace-worker-count" style={{ marginLeft: "auto" }}>
+                {issues.count}
+                <span className="sr-only"> need you</span>
+              </span>
+            )}
+          </Link>
+        )}
         <Link to="/settings/automations" className="nav-row">
           <BoltIcon />
           <span>Automations</span>
@@ -647,7 +674,7 @@ export function Sidebar({
           <nav className="workspace-list chief-list" aria-label="Chief of staff">
             <ChiefRow
               row={chief}
-              active={selected === chief.id && !feed}
+              active={selected === chief.id && !feed && !issuesOpen}
               now={now}
               onSelect={onSelect}
             />

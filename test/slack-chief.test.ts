@@ -1,6 +1,7 @@
 import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { env } from "cloudflare:workers";
+import { DIRECTORY, Projects, projectObjectName } from "../src/projects";
 import {
   SELF,
   abortAllDurableObjects,
@@ -295,6 +296,22 @@ async function chiefRecord() {
   );
 }
 
+const directory = () => env.PROJECTS.getByName(DIRECTORY);
+
+const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
+
+async function trackerOn() {
+  await directory().setSettings({ enabled: true });
+}
+
+async function newTrackerProject(code: string) {
+  await directory().createProject(Date.now(), {
+    code,
+    title: `${code} work`,
+    requestId: crypto.randomUUID(),
+  });
+}
+
 async function sessionCount() {
   const response = await SELF.fetch("https://worker/api/sessions", { headers });
 
@@ -367,6 +384,116 @@ async function webPrompt(content: string) {
 
   expect(response.status).toBeLessThan(300);
 }
+
+it("gives a Slack-driven chief the tracker, and the same cost as a web turn", async () => {
+  const { chief, chiefBodies, replies } = fake();
+
+  await trackerOn();
+  await newTrackerProject("ACME");
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    agent["redaction"]?.invalidate();
+  });
+  await sessionCount();
+
+  const access = vi.spyOn(Projects.prototype, "issuesAccess");
+  const creates = vi.spyOn(Projects.prototype, "createIssue");
+  const baseline = { access: access.mock.calls.length, creates: creates.mock.calls.length };
+
+  const sequence = (prefix: string) => [
+    tool("issues", { action: "projects" }),
+    tool("issues", {
+      action: "create",
+      title: `${prefix} default`,
+      description: `${prefix} ${"x".repeat(190)}${claudeToken}`,
+      requestId: crypto.randomUUID(),
+    }),
+    tool("issues", {
+      action: "create",
+      project: "ACME",
+      title: `${prefix} named`,
+      requestId: crypto.randomUUID(),
+    }),
+    tool("issues", { action: "list", project: "GEN", limit: 10 }),
+    text(`${prefix} done`),
+  ];
+
+  chief.push(...sequence("slack"));
+  await dm("900.1", "tracker");
+  await chiefAnswered("slack done");
+
+  const slack = {
+    access: access.mock.calls.length - baseline.access,
+    creates: creates.mock.calls.length - baseline.creates,
+  };
+
+  expect(slack).toEqual({ access: 3, creates: 2 });
+  expect(replies().at(-1)?.body.text).toBe("slack done");
+  expect(chiefBodies.join("\n")).toContain("descriptionClipped");
+
+  const gen = (await projectObject("GEN").listIssues({})).issues;
+  const acme = (await projectObject("ACME").listIssues({})).issues;
+
+  expect(gen.map((issue) => issue.title)).toContain("slack default");
+  expect(acme.map((issue) => issue.title)).toEqual(["slack named"]);
+  expect(JSON.stringify(gen)).not.toContain(claudeToken);
+  expect(JSON.stringify(gen)).toContain("[redacted");
+
+  chief.push(...sequence("web"));
+  await webPrompt("tracker");
+  await chiefAnswered("web done");
+
+  const web = {
+    access: access.mock.calls.length - baseline.access - slack.access,
+    creates: creates.mock.calls.length - baseline.creates - slack.creates,
+  };
+
+  expect(web).toEqual(slack);
+
+  chief.push(...sequence("slack2"));
+  await dm("901.1", "tracker again");
+  await chiefAnswered("slack2 done");
+
+  const slackAgain = {
+    access: access.mock.calls.length - baseline.access - slack.access - web.access,
+    creates: creates.mock.calls.length - baseline.creates - slack.creates - web.creates,
+  };
+
+  expect(slackAgain).toEqual(slack);
+  expect((await projectObject("GEN").listIssues({})).issues.map((issue) => issue.title)).toEqual(
+    expect.arrayContaining(["slack default", "web default", "slack2 default"]),
+  );
+}, 60_000);
+
+it("keeps a Slack chief's spawned worker out of another project", async () => {
+  const { chief, worker, workerBodies } = fake();
+
+  await trackerOn();
+  await newTrackerProject("ACME");
+  await sessionCount();
+
+  const creates = vi.spyOn(Projects.prototype, "createIssue");
+
+  chief.push(
+    tool("spawn_task", { prompt: "File it as a worker", mode: "scratch" }),
+    text("Worker started"),
+  );
+  worker.push(
+    tool("issues", {
+      action: "create",
+      project: "ACME",
+      title: "Worker named",
+      requestId: crypto.randomUUID(),
+    }),
+    text("Worker done"),
+  );
+
+  await dm("902.1", "spawn a worker");
+  await chiefAnswered("Worker started");
+  await expect.poll(() => workerBodies.join("\n"), { timeout: 20_000 }).toContain("Only the chief");
+
+  expect(creates).not.toHaveBeenCalled();
+  expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
+}, 60_000);
 
 /** Move the clock `ms` past real time and fire the Agent's alarm. */
 async function advance(ms: number) {

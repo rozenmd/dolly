@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
-import { expect, it } from "vite-plus/test";
+import { beforeEach, expect, it } from "vite-plus/test";
 import { projectObjectName, type Projects } from "../src/projects";
 
 /**
@@ -18,6 +18,12 @@ import { projectObjectName, type Projects } from "../src/projects";
 const NOW = 1_700_000_000_000;
 
 const directory = () => env.PROJECTS.getByName("projects");
+
+beforeEach(async () => {
+  // These are the directory's own low-level behaviours; the default-on route behaviour is covered
+  // in test/projects-default-on.test.ts, so keep this file's switch explicitly off.
+  await directory().setSettings({ enabled: false });
+});
 
 const projectObject = (code: string) => env.PROJECTS.getByName(projectObjectName(code));
 
@@ -57,8 +63,8 @@ it("creates the schema once and survives a second initialisation", async () => {
     }));
 
   expect(await schema()).toEqual({
-    version: "2",
-    versions: 1,
+    version: "4",
+    versions: 2,
     tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 0,
   });
@@ -74,8 +80,8 @@ it("creates the schema once and survives a second initialisation", async () => {
   });
 
   expect(await schema()).toEqual({
-    version: "2",
-    versions: 1,
+    version: "4",
+    versions: 2,
     tables: ["code_alias", "member", "meta", "project", "request"],
     projects: 1,
   });
@@ -88,7 +94,7 @@ it("decides each object's role from its name, and refuses a name it does not use
   // A project object answers project methods.
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: ZERO_COUNTS,
   });
@@ -184,7 +190,7 @@ it("refuses every method on an object with no name", async () => {
 it("describes a fresh project object with zero counts", async () => {
   await expect(projectObject("ZERO").describe()).resolves.toEqual({
     code: "ZERO",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: ZERO_COUNTS,
   });
@@ -210,6 +216,7 @@ it("claims a code once, and answers a repeated requestId with the same answer", 
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
+      counts: { needsYou: 0, inReview: 0, done: 0 },
     },
   });
 
@@ -399,6 +406,7 @@ it("ignores an unknown input field and refuses one of the wrong type", async () 
       createdAt: NOW,
       archivedAt: null,
       objectName: "project-ACME",
+      counts: { needsYou: 0, inReview: 0, done: 0 },
     },
   });
 
@@ -502,7 +510,7 @@ it("rejects an issue status the tracker does not have, and counts the three it d
 
   await expect(projectObject("ACME").describe()).resolves.toEqual({
     code: "ACME",
-    schemaVersion: 2,
+    schemaVersion: 4,
     codeRevision: 0,
     counts: { needsYou: 1, inReview: 1, done: 1, epics: 2 },
   });

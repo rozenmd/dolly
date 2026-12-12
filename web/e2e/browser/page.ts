@@ -288,6 +288,7 @@ type WaitUntil = { waitUntil?: "load" | "networkidle" };
 export class Page {
   readonly session: CdpSession;
   private readonly routes: {
+    pattern: Glob;
     match: (url: string) => boolean;
     handler: RouteHandler;
   }[] = [];
@@ -462,7 +463,13 @@ export class Page {
 
   /** Later routes take precedence, as in Playwright. */
   async route(pattern: Glob, handler: RouteHandler) {
-    this.routes.push({ match: globMatcher(pattern), handler });
+    this.routes.push({ pattern, match: globMatcher(pattern), handler });
+  }
+
+  /** Remove every route installed with `route`, so a later request cannot keep waiting on one. */
+  async unroute(pattern: Glob) {
+    for (let index = this.routes.length - 1; index >= 0; index -= 1)
+      if (this.routes[index]!.pattern === pattern) this.routes.splice(index, 1);
   }
 
   async routeWebSocket(pattern: Glob, handler: SocketHandler) {
@@ -680,17 +687,24 @@ export class Page {
   /** Serve unrouted requests from Node, so a remote browser (container or Browser Run) reaches the local app. */
   private async proxy(params: PausedRequest, body?: Buffer) {
     const target = new URL(params.request.url);
+    const requestHeaders = new Headers(params.request.headers);
 
     if (target.origin === new URL(this.baseURL).origin) {
       const origin = new URL(this.origin);
       target.protocol = origin.protocol;
       target.host = origin.host;
+
+      // The page loads from its own origin and this proxy serves the test Worker. Where the Worker
+      // is concerned the request is same-origin, so its CSRF check must see it that way; without
+      // this, every real (unintercepted) write is refused as cross-site.
+      requestHeaders.set("origin", target.origin);
+      requestHeaders.set("sec-fetch-site", "same-origin");
     }
 
     try {
       const response = await fetch(target, {
         method: params.request.method,
-        headers: new Headers(params.request.headers),
+        headers: requestHeaders,
         body:
           body && !["GET", "HEAD"].includes(params.request.method)
             ? new Uint8Array(body)

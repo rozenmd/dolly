@@ -57,6 +57,7 @@ const CALLER_FIRST_ARGUMENT = {
   statusFrom: "the claimed caller of a relayed status read",
   waitFrom: "the claimed waiter of a relayed wait registration",
   cancelFrom: "the claimed parent of a relayed stop",
+  issuesOrigin: "the session in its own object asking about the tracker",
 };
 
 /**
@@ -329,6 +330,185 @@ test("a session object names itself to owner, never a caller", async () => {
     assert.ok(
       ownIdentity(source, argument, index),
       `${method} is called with ${JSON.stringify(argument)} as its caller identity, which is not the object's own record (${CALLER_FIRST_ARGUMENT[method]})`,
+    );
+  }
+});
+
+/**
+ * The tracker calls a session makes, and where the acting session's identity sits in each. The
+ * rule is the `owner` calls' rule: the value is the calling object's own record (`actor`, bound from
+ * `await this.issuesActor(...)`, which reads `this.adopted` or `owner`'s own conversation records),
+ * never tool input. The tool schema has no session, actor or parent field at all.
+ *
+ * The list is closed against the source in both directions: a tracker method called from agent.ts
+ * that is in neither list fails, and a method listed here that is no longer called fails too.
+ */
+const TRACKER_IDENTITY_FIELDS = {
+  issuesAccess: "actor",
+  createIssue: "author",
+  updateIssue: "by",
+  addComment: "author",
+  createEpic: "author",
+  updateEpic: "by",
+};
+
+const TRACKER_NO_IDENTITY = {
+  settings: "the tracker switch names no session",
+  listProjects: "the project list names no session",
+  resolve: "a code names a project, not a caller",
+  announceProjects: "codes name projects, not a caller",
+  getIssue: "reads one issue by number",
+  listIssues: "reads a page of issues",
+  linkPull: "the link names a pull request, not a caller",
+  unlinkPull: "the link names a pull request, not a caller",
+  linkSession: "the link names a child session, not the caller",
+};
+
+/** `actor.id` where `actor` is bound from `await this.issuesActor(` earlier in the same member. */
+const ISSUES_ACTOR_BINDING = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+this\.issuesActor\(/g;
+
+/** Every call to one of `methods` in `source`, with the text of its argument list. */
+function methodCalls(source, methods) {
+  const code = withoutComments(source);
+  const calls = [];
+
+  for (const method of methods) {
+    const pattern = new RegExp("[.]" + "\\s*" + method + "\\s*[(]", "g");
+
+    for (const match of source.matchAll(pattern)) {
+      const open = match.index + match[0].length - 1;
+      calls.push({ method, argument: argumentText(code, open), index: match.index });
+    }
+  }
+
+  return calls.sort((a, b) => a.index - b.index);
+}
+
+/** The text inside the parentheses at `open`, up to the matching close. */
+function argumentText(source, open) {
+  let depth = 0;
+  let quote;
+
+  for (let index = open + 1; index < source.length; index += 1) {
+    const character = source[index];
+
+    if (quote !== undefined) {
+      if (character === "\\") index += 1;
+      else if (character === quote) quote = undefined;
+
+      continue;
+    }
+
+    if (character === '"' || character === "'" || character === "`") {
+      quote = character;
+
+      continue;
+    }
+
+    if (character === "(" || character === "[" || character === "{") depth += 1;
+    else if (character === ")" || character === "]" || character === "}") {
+      if (depth === 0) return source.slice(open + 1, index);
+      depth -= 1;
+    }
+  }
+
+  throw new Error(`an unbalanced tracker call in src/agent.ts at ${open}`);
+}
+
+/** The expression of `field` in an object argument, or undefined when the argument has none. */
+function fieldExpression(argument, field) {
+  let depth = 0;
+  let quote;
+
+  for (let index = 0; index < argument.length; index += 1) {
+    const character = argument[index];
+
+    if (quote !== undefined) {
+      if (character === "\\") index += 1;
+      else if (character === quote) quote = undefined;
+
+      continue;
+    }
+
+    if (character === '"' || character === "'" || character === "`") {
+      quote = character;
+
+      continue;
+    }
+
+    if (character === "(" || character === "[" || character === "{") depth += 1;
+    else if (character === ")" || character === "]" || character === "}") depth -= 1;
+    else if (
+      argument.startsWith(`${field}:`, index) &&
+      !/[A-Za-z0-9_$]/.test(argument[index - 1] ?? "")
+    ) {
+      // The value runs to the next comma at this field's own depth, so nested objects, calls and
+      // arrays stay inside it.
+      const fieldDepth = depth;
+      let end = index + field.length + 1;
+      let inner = depth;
+
+      while (end < argument.length) {
+        const next = argument[end];
+
+        if (next === "(" || next === "[" || next === "{") inner += 1;
+        else if (next === ")" || next === "]" || next === "}") {
+          if (inner === fieldDepth) break;
+          inner -= 1;
+        } else if (next === "," && inner === fieldDepth) break;
+
+        end += 1;
+      }
+
+      return argument.slice(index + field.length + 1, end).trim();
+    }
+  }
+
+  return undefined;
+}
+
+test("a session names itself in every tracker call, never a caller", async () => {
+  const source = await readFile(AGENT, "utf8");
+  const methods = [...Object.keys(TRACKER_IDENTITY_FIELDS), ...Object.keys(TRACKER_NO_IDENTITY)];
+  const calls = methodCalls(source, methods);
+
+  assert.ok(calls.length >= 10, `only ${calls.length} tracker calls found in agent.ts`);
+
+  const seen = new Set(calls.map(({ method }) => method));
+  const unlisted = [...seen].filter((method) => !methods.includes(method)).sort();
+
+  assert.deepEqual(
+    unlisted,
+    [],
+    `agent.ts calls ${JSON.stringify(unlisted)} on a tracker object but the lists above do not classify it`,
+  );
+  assert.deepEqual(
+    methods.filter((method) => !seen.has(method)).sort(),
+    [],
+    "a tracker method listed above is no longer called from agent.ts",
+  );
+
+  for (const { method, argument, index } of calls) {
+    const field = TRACKER_IDENTITY_FIELDS[method];
+
+    if (field === undefined) continue;
+
+    const expression = fieldExpression(argument, field);
+
+    const own =
+      expression !== undefined &&
+      (OWN_IDENTITY.some((allowed) => allowed.test(expression)) ||
+        (/^([A-Za-z_$][\w$]*)\.id$/.test(expression) &&
+          boundInMember(
+            source,
+            /^([A-Za-z_$][\w$]*)\.id$/.exec(expression)[1],
+            index,
+            ISSUES_ACTOR_BINDING,
+          )));
+
+    assert.ok(
+      own,
+      `${method} is called with ${JSON.stringify(expression)} as its session identity, which is not the object's own record (${field})`,
     );
   }
 });

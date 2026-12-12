@@ -716,6 +716,19 @@ export type ApiBody = {
   /** A session's new title, as the owner typed it; the server trims and checks it. */
   title?: string;
   content?: string;
+  /** The issue tracker's writes: a status move, a description, the comment a move may need. */
+  status?: string;
+  description?: string | null;
+  comment?: string;
+  /** A tracker comment's body; the API calls it `text`. */
+  text?: string;
+  /** A linked pull request's number. */
+  number?: number;
+  /** A project's code, and a rename's new code. */
+  code?: string;
+  newCode?: string;
+  /** The epic an issue belongs to; null takes it out of one. */
+  epic?: number | null;
   /**
    * A message's own idempotency key, and on `POST /sessions` the start's: a retried request that
    * carries the same one is the same turn, or the same session, never a second one.
@@ -1037,7 +1050,7 @@ export async function request(
   path: string,
   body?: ApiBody,
   signal?: AbortSignal,
-  method: "GET" | "POST" | "PUT" | "DELETE" = body ? "POST" : "GET",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = body ? "POST" : "GET",
 ) {
   const headers = new Headers();
 
