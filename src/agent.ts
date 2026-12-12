@@ -11780,7 +11780,7 @@ export class Agent extends DurableObject<Env> {
       const alarm = yield* attempt("alarm.restore", () => this.ctx.storage.getAlarm());
 
       if (alarm !== null) {
-        this.advanceLateScheduleAlarms(alarm, false);
+        this.matchLateScheduleAlarm(alarm, false);
 
         if (this.lateScheduleAlarmAt !== undefined) {
           this.armedAt = alarm;
@@ -12292,26 +12292,18 @@ export class Agent extends DurableObject<Env> {
   private lateScheduledRepair?: Map<string, number>;
   private lateScheduleAlarmAt?: number;
 
-  private advanceLateScheduleAlarms(
-    alarm: number,
-    fired: boolean,
-  ): ReadonlySet<string> | undefined {
+  private matchLateScheduleAlarm(alarm: number, fired: boolean): ReadonlySet<string> | undefined {
     if (this.lateScheduledRepair === undefined) return undefined;
 
     let ready: Set<string> | undefined;
     let next = Infinity;
 
     for (const [id, at] of this.lateScheduledRepair) {
-      if (at < alarm || (at === alarm && fired)) {
-        this.lateScheduledRepair.delete(id);
-
-        if (at === alarm) (ready ??= new Set()).add(id);
-      } else next = Math.min(next, at);
+      if (at === alarm && fired) (ready ??= new Set()).add(id);
+      else if (at >= alarm) next = Math.min(next, at);
     }
 
     this.lateScheduleAlarmAt = next < Infinity ? next : undefined;
-
-    if (this.lateScheduledRepair.size === 0) this.lateScheduledRepair = undefined;
 
     return ready;
   }
@@ -12389,7 +12381,7 @@ export class Agent extends DurableObject<Env> {
     const firedAt = info?.scheduledTime ?? this.armedAt;
 
     const lateScheduledRepair =
-      firedAt === undefined ? undefined : this.advanceLateScheduleAlarms(firedAt, true);
+      firedAt === undefined ? undefined : this.matchLateScheduleAlarm(firedAt, true);
 
     this.armedAt = undefined;
     this.restoredScheduleAlarmAt = undefined;
@@ -12497,6 +12489,12 @@ export class Agent extends DurableObject<Env> {
                   this.repairAutomationAlarm(webRepairDue ? undefined : lateScheduledRepair),
                 ),
               );
+
+              if (runs.indexedComplete && lateScheduledRepair !== undefined) {
+                for (const id of lateScheduledRepair) this.lateScheduledRepair?.delete(id);
+
+                if (this.lateScheduledRepair?.size === 0) this.lateScheduledRepair = undefined;
+              }
 
               const webOpen = pass !== undefined && (pass.unfinished > 0 || pass.more);
               const runOpen = runs.unfinished > 0 || runs.more;
@@ -17490,14 +17488,16 @@ export class Agent extends DurableObject<Env> {
     return { unfinished, more: false };
   }
 
-  private async repairAutomationAlarm(only?: ReadonlySet<string>): Promise<WebRepairPass> {
+  private async repairAutomationAlarm(
+    only?: ReadonlySet<string>,
+  ): Promise<WebRepairPass & { indexedComplete: boolean }> {
     let available = 0;
 
     const marked = await this.repairAutomationRuns((checked) => {
       available = WEB_CREATION_REPAIR_CLAIMS - checked;
     });
 
-    if (available === 0) return marked;
+    if (available === 0) return { ...marked, indexedComplete: false };
 
     const indexed = await this.repairIndexedAutomationRuns(available, only).catch(() => {
       this.indexedRunRepairAfter = undefined;
@@ -17509,6 +17509,7 @@ export class Agent extends DurableObject<Env> {
     return {
       unfinished: indexed.unfinished + marked.unfinished,
       more: indexed.more || marked.more,
+      indexedComplete: !indexed.more && indexed.unfinished === 0,
     };
   }
 

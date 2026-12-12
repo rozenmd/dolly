@@ -5078,15 +5078,21 @@ it("lets an object automation run and its worker use the tracker at a hosted run
 }, 90_000);
 
 it.for([
-  { rollback: false, delay: 60_000, earlier: false },
-  { rollback: true, delay: 60_000, earlier: false },
-  { rollback: false, delay: 511_000, earlier: false },
-  { rollback: true, delay: 511_000, earlier: false },
-  { rollback: false, delay: 511_000, earlier: true },
-  { rollback: true, delay: 511_000, earlier: true },
+  { rollback: false, delay: 60_000, earlier: false, interruption: "none" },
+  { rollback: true, delay: 60_000, earlier: false, interruption: "none" },
+  { rollback: false, delay: 511_000, earlier: false, interruption: "none" },
+  { rollback: true, delay: 511_000, earlier: false, interruption: "none" },
+  { rollback: false, delay: 511_000, earlier: true, interruption: "none" },
+  { rollback: true, delay: 511_000, earlier: true, interruption: "none" },
+  { rollback: false, delay: 511_000, earlier: false, interruption: "write" },
+  { rollback: true, delay: 511_000, earlier: false, interruption: "write" },
+  { rollback: false, delay: 511_000, earlier: false, interruption: "cold" },
+  { rollback: true, delay: 511_000, earlier: false, interruption: "cold" },
+  { rollback: false, delay: 511_000, earlier: false, interruption: "budget" },
+  { rollback: true, delay: 511_000, earlier: false, interruption: "budget" },
 ])(
-  "repairs a one-off before its marker (rollback: $rollback; delay: $delay; earlier: $earlier)",
-  async ({ rollback, delay, earlier }) => {
+  "repairs a one-off before its marker (rollback: $rollback; delay: $delay; earlier: $earlier; interruption: $interruption)",
+  async ({ rollback, delay, earlier, interruption }) => {
     const requests = model(() => answer("Repaired one-off"));
     await switchOn();
 
@@ -5157,7 +5163,39 @@ it.for([
       await abortAllDurableObjects();
     }
 
-    await alarmAt(fired + delay);
+    if (interruption === "none") await alarmAt(fired + delay);
+    else {
+      await runInDurableObject(owner(), async (agent, state) => {
+        const first = { scheduledTime: alarm, isRetry: false, retryCount: 0 };
+
+        if (interruption === "budget") {
+          const keys = Array.from({ length: 8 }, (_, i) => `create-open:run:budget-${i}`);
+          await state.storage.put(Object.fromEntries(keys.map((key) => [key, true])));
+          await agent.alarm(first);
+          expect(await state.storage.delete(keys)).toBe(keys.length);
+        } else {
+          const fail = vi
+            .spyOn(state.storage, "setAlarm")
+            .mockRejectedValueOnce(new Error("alarm write interrupted"));
+
+          try {
+            await expect(agent.alarm(first)).rejects.toThrow("alarm write interrupted");
+          } finally {
+            fail.mockRestore();
+          }
+
+          if (interruption === "cold") await state.storage.setAlarm(fired + delay + 60_000);
+        }
+      });
+
+      expect((await runsOf(automation.id))[0]?.status).toBe("running");
+
+      if (interruption === "cold") await abortAllDurableObjects();
+
+      await runInDurableObject(owner(), (agent) =>
+        agent.alarm({ scheduledTime: alarm, isRetry: true, retryCount: 1 }),
+      );
+    }
 
     await expect.poll(async () => (await runsOf(automation.id))[0]?.status).toBe("succeeded");
 
