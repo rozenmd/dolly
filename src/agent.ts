@@ -1234,7 +1234,9 @@ function trackerOwnerText(text: string) {
 
   const end = lines.indexOf(`${token}-END`, 5);
 
-  return end < 0 ? "" : lines.slice(5, end).join("\n");
+  if (end < 0 || lines[end + 1]?.startsWith("Answer in the tracker with ") !== true) return "";
+
+  return lines.slice(5, end).join("\n");
 }
 
 const TrackerReplyInput = Schema.Struct({
