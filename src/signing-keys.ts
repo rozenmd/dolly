@@ -95,9 +95,13 @@ async function verifyingKeys(storage: DurableObjectStorage, policy: SigningKeyPo
   return keys;
 }
 
+type CachedList<T> = { readonly value: T; readonly loadedAt: number };
+
 export type KeyListCache<T, C> = {
   /** The cached list, read once when cold and again only when it is older than the window. */
-  read(context: C, now: number, refresh?: boolean): Promise<T | undefined>;
+  read(context: C, now: number, refresh?: boolean): Promise<CachedList<T> | undefined>;
+  /** Re-check the exact list after asynchronous verification, without I/O. */
+  isUsable(list: CachedList<T>, now: number): boolean;
   /** Start cold (tests do this; a Worker isolate's lifetime is the cache's lifetime). */
   reset(): void;
 };
@@ -117,27 +121,35 @@ export function keyListCache<T, C>(
   maxAgeMs: number,
   maxStaleAgeMs: number,
 ): KeyListCache<T, C> {
-  let cached: T | undefined;
-  let readAt = 0;
+  let cached: CachedList<T> | undefined;
+  let highestAt = Number.NEGATIVE_INFINITY;
   let attemptedAt = Number.NEGATIVE_INFINITY;
   let loading: Promise<void> | undefined;
-  const usable = (now: number) => (now - readAt < maxStaleAgeMs ? cached : undefined);
+
+  function usable(now: number) {
+    highestAt = Math.max(highestAt, now);
+
+    // Discard, rather than just refusing for one request: a rollback must never revive this list.
+    if (cached && (now < cached.loadedAt || highestAt - cached.loadedAt >= maxStaleAgeMs))
+      cached = undefined;
+
+    return cached;
+  }
 
   return {
     async read(context, now, refresh = false) {
-      if (cached !== undefined && !refresh && now - readAt < maxAgeMs) return cached;
+      const current = usable(now);
+
+      if (current && !refresh && highestAt - current.loadedAt < maxAgeMs) return current;
 
       if (loading === undefined) {
         // Never ask the object twice in one window, even if the last refresh failed.
-        if (now - attemptedAt < maxAgeMs) return usable(now);
+        if (highestAt - attemptedAt < maxAgeMs) return current;
 
-        attemptedAt = now;
+        attemptedAt = highestAt;
         loading = load(context, now)
           .then((loaded) => {
-            if (loaded !== undefined) {
-              cached = loaded;
-              readAt = now;
-            }
+            if (loaded !== undefined) cached = { value: loaded, loadedAt: now };
           })
           .finally(() => {
             loading = undefined;
@@ -147,11 +159,14 @@ export function keyListCache<T, C>(
       await loading;
 
       // A refresh may have been slow. Never serve an expired fallback after waiting for it.
-      return usable(Math.max(now, Date.now()));
+      return usable(Date.now());
+    },
+    isUsable(list, now) {
+      return usable(now) === list;
     },
     reset() {
       cached = undefined;
-      readAt = 0;
+      highestAt = Number.NEGATIVE_INFINITY;
       attemptedAt = Number.NEGATIVE_INFINITY;
       loading = undefined;
     },

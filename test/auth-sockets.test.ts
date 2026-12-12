@@ -16,7 +16,11 @@ import {
   SOCKET_SIGNED_OUT_REASON,
 } from "../src/auth-contract";
 import { Agent } from "../src/agent";
-import { socketCloseForTests } from "../src/auth";
+import {
+  beforeSocketCloseForTests,
+  SOCKET_CLOSE_TIMEOUT_MS,
+  socketCloseForTests,
+} from "../src/auth";
 import { DIRECTORY, Projects } from "../src/projects";
 import { SID_RECHECK_MS, socketHostForTests, type SocketAttachment } from "../src/socket-sign-in";
 import { sessionObjectNameOf } from "./session-id";
@@ -311,6 +315,7 @@ beforeEach(async () => {
 afterEach(async () => {
   socketHostForTests();
   socketCloseForTests();
+  beforeSocketCloseForTests();
   vi.useRealTimers();
   vi.restoreAllMocks();
   await abortAllDurableObjects();
@@ -1182,4 +1187,159 @@ it.each([
     true,
   );
   expect(await authAlarmAt()).toBeNull();
+});
+
+it.each(["one", "all", "self"] as const)(
+  "closes the socket by alarm when %s revocation is interrupted before the first call",
+  async (scope) => {
+    const auth = env.AUTH.getByName("auth");
+    const live = await open(sessionsFeed().path, mine.cookie);
+
+    const interrupt = vi.fn(() => {
+      throw new Error("revocation interrupted");
+    });
+
+    const owner = vi.spyOn(Agent.prototype, "authSignOut");
+
+    beforeSocketCloseForTests(interrupt);
+
+    try {
+      await runInDurableObject(auth, async (instance) => {
+        const revoke = {
+          one: () => instance.revokeSid(Date.now(), mine.sid),
+          all: () => instance.revokeAll(Date.now()),
+          self: () => instance.signOut(Date.now(), "test-session-token"),
+        }[scope];
+
+        await expect(revoke()).rejects.toThrow("revocation interrupted");
+      });
+      expect(interrupt).toHaveBeenCalledOnce();
+      expect(owner).not.toHaveBeenCalled();
+      expect(live.closed()).toBeUndefined();
+      expect(await auth.renew(Date.now(), "test-session-token")).toEqual({ state: "none" });
+      expect(await registered(mine.sid)).toMatchObject({ pending: ["agent:owner"] });
+
+      const due = await authAlarmAt();
+
+      expect(due).toBeTypeOf("number");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(dueNow(due ?? undefined));
+      expect(await runDurableObjectAlarm(auth)).toBe(true);
+      await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
+      expect(await registered(mine.sid)).toBeUndefined();
+    } finally {
+      live.socket.close();
+    }
+  },
+);
+
+it("ignores the post-commit interruption seam without the test binding", async () => {
+  const auth = env.AUTH.getByName("auth");
+  const live = await open(sessionsFeed().path, mine.cookie);
+
+  const interrupt = vi.fn(() => {
+    throw new Error("revocation interrupted");
+  });
+
+  beforeSocketCloseForTests(interrupt);
+  await runInDurableObject(auth, (instance) => {
+    Object.defineProperty(instance, "env", {
+      value: { ...instance["env"], DOLLY_TEST: "0" },
+      configurable: true,
+    });
+  });
+
+  try {
+    expect(await auth.revokeSid(Date.now(), mine.sid)).toEqual({ state: "ok" });
+    expect(interrupt).not.toHaveBeenCalled();
+    await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
+  } finally {
+    live.socket.close();
+  }
+});
+
+it("times out a hung host and reaches all twenty healthy sign-ins in two alarm passes", async () => {
+  const auth = env.AUTH.getByName("auth");
+  const due = Date.now() + 30_000;
+  const sids = Array.from({ length: 21 }, (_, index) => String(index).padStart(22, "0"));
+  const hung = sids[0]!;
+  const calls: string[] = [];
+  let release: (() => void) | undefined;
+
+  socketCloseForTests(async (_, sid) => {
+    calls.push(sid);
+
+    if (sid === hung) {
+      vi.setSystemTime(due + SOCKET_CLOSE_TIMEOUT_MS);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+  });
+  await runInDurableObject(auth, async (_, state) => {
+    for (const sid of sids)
+      await state.storage.put(`auth:sockets:${sid}`, {
+        hosts: ["agent:owner"],
+        pending: ["agent:owner"],
+        nextAt: due,
+        attempts: 1,
+        until: due + 900_000,
+      } satisfies Registration);
+
+    await state.storage.setAlarm(due);
+  });
+
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(due);
+
+  try {
+    expect(await runDurableObjectAlarm(auth)).toBe(true);
+    expect(calls).toEqual(sids.slice(0, 15));
+    expect(await authAlarmAt()).toBe(due + SOCKET_CLOSE_TIMEOUT_MS);
+    expect(await runDurableObjectAlarm(auth)).toBe(true);
+    expect(calls).toEqual(sids);
+    expect(await registered(hung)).toMatchObject({
+      pending: ["agent:owner"],
+      nextAt: due + SOCKET_CLOSE_TIMEOUT_MS + 60_000,
+    });
+    expect((await Promise.all(sids.slice(1).map(registered))).every((entry) => !entry)).toBe(true);
+    expect(await authAlarmAt()).toBe(due + SOCKET_CLOSE_TIMEOUT_MS + 60_000);
+  } finally {
+    release?.();
+  }
+});
+
+it("timestamps a successful delayed re-check at its start, not receipt", async () => {
+  const feed = sessionsFeed();
+  const live = await open(feed.path, mine.cookie);
+  const start = Date.now();
+  let calls = 0;
+
+  socketHostForTests(async () => {
+    calls += 1;
+
+    if (calls === 1) {
+      vi.setSystemTime(start + 500);
+
+      return { state: "ok" };
+    }
+
+    return { state: "refused" };
+  });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+
+  try {
+    await feed.expire(mine.sid);
+    await feed.frame(mine.cookie);
+    await frames(live);
+    expect((await feed.tags(mine.sid))[0]?.attachment.checkedAt).toBe(start);
+
+    vi.setSystemTime(start + SID_RECHECK_MS);
+    await feed.frame(mine.cookie);
+    await expect.poll(() => live.closed()).toMatchObject({ code: 4001 });
+    expect(calls).toBe(2);
+  } finally {
+    live.socket.close();
+  }
 });

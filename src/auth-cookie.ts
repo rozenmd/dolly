@@ -285,18 +285,18 @@ export async function verifyAccess(value: string, env: Env, now: number): Promis
 
   if (!parsed) return { state: "none" };
 
-  let keys = await keyCache.read(env, now);
+  let list = await keyCache.read(env, now);
 
-  if (!keys) return { state: "unavailable" };
+  if (!list) return { state: "unavailable" };
 
-  let key = keys.keys.get(parsed.claim.kid);
+  let key = list.value.keys.get(parsed.claim.kid);
 
   if (!key || key.verifyUntil <= now) {
-    keys = await keyCache.read(env, now, true);
-    key = keys?.keys.get(parsed.claim.kid);
+    list = await keyCache.read(env, Date.now(), true);
+    key = list?.value.keys.get(parsed.claim.kid);
   }
 
-  if (!keys) return { state: "unavailable" };
+  if (!list) return { state: "unavailable" };
 
   if (!key || key.verifyUntil <= now) return { state: "none" };
 
@@ -304,14 +304,18 @@ export async function verifyAccess(value: string, env: Env, now: number): Promis
     .verify("HMAC", key.cryptoKey, parsed.signature, encoder.encode(parsed.payload))
     .catch(() => false);
 
-  if (!valid || parsed.claim.exp <= now) return { state: "none" };
+  const at = Date.now();
 
-  const owner = keys.owner;
+  if (!keyCache.isUsable(list, at)) return { state: "unavailable" };
+
+  if (!valid || parsed.claim.exp <= at || key.verifyUntil <= at) return { state: "none" };
+
+  const owner = list.value.owner;
 
   if (!owner || owner.id !== parsed.claim.ownerId) return { state: "none" };
 
   // In memory: the list came with the keys, so this adds no object call and no storage read.
-  if (keys.revoked.has(parsed.claim.sid)) return { state: "revoked" };
+  if (list.value.revoked.has(parsed.claim.sid)) return { state: "revoked" };
 
   return {
     state: "ok",

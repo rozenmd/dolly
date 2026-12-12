@@ -166,6 +166,10 @@ function attachment(socket: WebSocket): SocketAttachment | undefined {
 }
 
 /** When this socket's sign-in was last confirmed: 0 for a socket that carries no sign-in. */
+function freshCheck(checkedAt: number, now: number) {
+  return now >= checkedAt && now - checkedAt < SID_RECHECK_MS;
+}
+
 function checkedAtOf(socket: WebSocket): number {
   return attachment(socket)?.checkedAt ?? 0;
 }
@@ -330,7 +334,7 @@ type Group = { readonly sid: string | undefined; readonly sockets: readonly WebS
  */
 export class SignInGuard {
   /** The checks in flight, one per sign-in: a concurrent frame waits on the same answer. */
-  private readonly inflight = new Map<string, Promise<Verdict>>();
+  private readonly inflight = new Map<string, Promise<{ verdict: Verdict; startedAt: number }>>();
 
   /** One delivery chain per sign-in, so frames to one sign-in keep their order and no other waits. */
   private readonly chains = new Map<string, Promise<void>>();
@@ -410,15 +414,12 @@ export class SignInGuard {
 
     const now = Date.now();
 
-    if (group.sockets.every((socket) => now - checkedAtOf(socket) < SID_RECHECK_MS))
-      return group.sockets;
+    if (group.sockets.every((socket) => freshCheck(checkedAtOf(socket), now))) return group.sockets;
 
-    const verdict = await this.check(group.sid);
+    const { verdict, startedAt } = await this.check(group.sid);
 
-    if (verdict === "ok") {
-      const at = Date.now();
-
-      for (const socket of group.sockets) markChecked(socket, at);
+    if (verdict === "ok" && freshCheck(startedAt, Date.now())) {
+      for (const socket of group.sockets) markChecked(socket, startedAt);
 
       return group.sockets;
     }
@@ -462,12 +463,17 @@ export class SignInGuard {
   }
 
   /** One in-flight check per sign-in: concurrent frames for one sign-in share one `Auth` call. */
-  private check(sid: string): Promise<Verdict> {
+  private check(sid: string) {
     const running = this.inflight.get(sid);
 
     if (running !== undefined) return running;
 
-    const call = ask(this.env, this.host(), sid, "recheck");
+    const startedAt = Date.now();
+
+    const call = ask(this.env, this.host(), sid, "recheck").then((verdict) => ({
+      verdict,
+      startedAt,
+    }));
 
     this.inflight.set(sid, call);
     void call.then(() => {

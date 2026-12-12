@@ -30,8 +30,7 @@ import { signingKeyRing, type SigningKeyPolicy } from "./signing-keys";
  * record. It is touched only at sign-in, sign-out, renewal and the device list — about every ten
  * minutes per browser — never on a request that presents a valid access cookie.
  *
- * Every method takes `now` from its caller, so the Worker's clock is the only clock in the auth
- * path and a test can place any moment in time without waiting for it.
+ * The object validates each caller clock but uses its own clock for expiry, deletion and retry.
  */
 
 /** Who signs in: the owner record `owner` holds, copied once so renewals read no other object. */
@@ -123,7 +122,7 @@ const Sockets = Schema.Struct({
    * before this field existed has none and falls back to the scan.
    */
   record: Schema.optional(Schema.String),
-  /** Hosts a close was asked for and has not confirmed: retried by the alarm, never dropped. */
+  /** Hosts that still owe a close confirmation, including before the first attempt. */
   pending: Schema.optional(Schema.Array(Schema.String)),
   /** Pending hosts still unattempted in a retry split by the call cap (at the front). */
   deferred: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
@@ -168,6 +167,9 @@ const SOCKET_RETRY_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 15 * 6
 const SOCKET_RETRY_SIDS = 15;
 const SOCKET_RETRY_CALLS = 30;
 
+/** A host that cannot confirm in this window stays owed; no RPC can stall the rest of a pass. */
+export const SOCKET_CLOSE_TIMEOUT_MS = 2_000;
+
 /** The backoff before the next pass, after a registration has failed this many times. */
 function retryDelay(attempts: number) {
   const step =
@@ -208,6 +210,8 @@ type Tombstone = typeof Tombstone.Type;
 type RevokedSid = typeof RevokedSid.Type;
 
 type Sockets = typeof Sockets.Type;
+
+type AuthStorage = Pick<DurableObjectStorage, "get" | "put" | "list">;
 
 type Pruned = typeof Pruned.Type;
 
@@ -253,7 +257,10 @@ async function closeOnHost(env: Env, host: string, sid: string) {
   // as `pending` and the alarm retries until the sign-in's own window ends.
   const stub = namespace === "projects" ? env.PROJECTS.getByName(name) : env.AGENT.getByName(name);
 
-  await stub.closeSocketsFor(sid);
+  const count = await stub.closeSocketsFor(sid);
+
+  if (!Number.isSafeInteger(count) || count < 0)
+    throw new Error("Invalid socket close confirmation");
 }
 
 let socketCloseOverride: SocketClose | undefined;
@@ -265,6 +272,13 @@ let socketCloseOverride: SocketClose | undefined;
  */
 export const socketCloseForTests = (next?: SocketClose) => {
   socketCloseOverride = next;
+};
+
+let beforeSocketClose: (() => void) | undefined;
+
+/** Test the interruption window after the durable revoke, before the first immediate host call. */
+export const beforeSocketCloseForTests = (next?: () => void) => {
+  beforeSocketClose = next;
 };
 
 /** The closer to use here: the test override only where the test binding says so. */
@@ -331,12 +345,15 @@ export class Auth extends DurableObject<Env> {
     const ring = await signingKeyRing(this.ctx.storage, AUTH_KEYS, now);
 
     if (ring.rotated)
-      for (const [key] of await this.ctx.storage.list({ prefix: REVOKED_PREFIX })) {
-        const tombstone = Schema.decodeUnknownOption(Tombstone)(await this.ctx.storage.get(key));
+      await this.ctx.storage.transaction(async (tx) => {
+        const at = Date.now();
 
-        if (Option.isSome(tombstone) && tombstone.value.expires <= now)
-          await this.ctx.storage.delete(key);
-      }
+        for (const [key, raw] of await tx.list({ prefix: REVOKED_PREFIX })) {
+          const tombstone = Schema.decodeUnknownOption(Tombstone)(raw);
+
+          if (Option.isSome(tombstone) && tombstone.value.expires <= at) await tx.delete(key);
+        }
+      });
 
     return ring;
   }
@@ -410,72 +427,80 @@ export class Auth extends DurableObject<Env> {
     } satisfies Pruned);
 
     try {
-      const live = new Set<string>();
-      let unreadable = 0;
+      await this.ctx.storage.transaction(async (tx) => {
+        const live = new Set<string>();
+        let unreadable = 0;
 
-      for (const [key, raw] of await this.ctx.storage.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
-        const record = Schema.decodeUnknownOption(Renewal)(raw);
+        for (const [key, raw] of await tx.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
+          const record = Schema.decodeUnknownOption(Renewal)(raw);
 
-        // A record this build cannot read is left where it is: looking odd is never a sign-out.
-        if (Option.isNone(record)) {
-          unreadable += 1;
-          continue;
+          // A record this build cannot read is left where it is: looking odd is never a sign-out.
+          if (Option.isNone(record)) {
+            unreadable += 1;
+            continue;
+          }
+
+          if (record.value.expires <= now) await tx.delete(key);
+          else live.add(record.value.signInId);
         }
 
-        if (record.value.expires <= now) await this.ctx.storage.delete(key);
-        else live.add(record.value.signInId);
-      }
+        // The prefix only: a renewal key is a credential's fingerprint, never a log line.
+        if (unreadable > 0)
+          console.error(
+            JSON.stringify({
+              event: "auth_prune_unreadable_renewal",
+              operation: "auth.maintain",
+              prefix: RENEWAL_PREFIX,
+              records: unreadable,
+            }),
+          );
 
-      // The prefix only: a renewal key is a credential's fingerprint, never a log line.
-      if (unreadable > 0)
-        console.error(
-          JSON.stringify({
-            event: "auth_prune_unreadable_renewal",
-            operation: "auth.maintain",
-            prefix: RENEWAL_PREFIX,
-            records: unreadable,
-          }),
-        );
+        const sweep = async <A, I>(
+          prefix: string,
+          schema: Schema.Codec<A, I>,
+          over: (value: A) => boolean,
+        ) => {
+          let deleted = 0;
 
-      const sweep = async <A, I>(
-        prefix: string,
-        schema: Schema.Codec<A, I>,
-        over: (value: A) => boolean,
-      ) => {
-        let deleted = 0;
+          for (const [key, raw] of await tx.list({
+            prefix,
+            limit: PRUNE_DELETIONS,
+          })) {
+            const value = Schema.decodeUnknownOption(schema)(raw);
 
-        for (const [key, raw] of await this.ctx.storage.list({
-          prefix,
-          limit: PRUNE_DELETIONS,
-        })) {
-          const value = Schema.decodeUnknownOption(schema)(raw);
+            if (deleted >= PRUNE_DELETIONS) break;
 
-          if (deleted >= PRUNE_DELETIONS) break;
+            if (Option.isSome(value) && over(value.value)) {
+              await tx.delete(key);
+              deleted += 1;
+            }
+          }
 
-          if (Option.isSome(value) && over(value.value)) {
-            await this.ctx.storage.delete(key);
-            deleted += 1;
+          return deleted;
+        };
+
+        await sweep(REVOKED_PREFIX, Tombstone, (tombstone) => tombstone.expires <= now);
+        await sweep(REVOKED_SID_PREFIX, RevokedSid, (record) => record.until <= now);
+        let socketDeletes = await sweep(SOCKETS_PREFIX, Sockets, (entry) => entry.until <= now);
+
+        for (const [key, raw] of await tx.list({ prefix: SOCKETS_PREFIX })) {
+          if (socketDeletes >= PRUNE_DELETIONS) break;
+
+          const entry = Schema.decodeUnknownOption(Sockets)(raw);
+
+          if (Option.isNone(entry)) continue;
+
+          // A close already owed to a host is never dropped by a sweep: the retry owns it.
+          if ((entry.value.pending ?? []).length > 0) continue;
+
+          // A registration for a sign-in with no record left: no socket of this object can belong to
+          // it any more, so the entry goes.
+          if (entry.value.until > now && !live.has(key.slice(SOCKETS_PREFIX.length))) {
+            await tx.delete(key);
+            socketDeletes += 1;
           }
         }
-      };
-
-      await sweep(REVOKED_PREFIX, Tombstone, (tombstone) => tombstone.expires <= now);
-      await sweep(REVOKED_SID_PREFIX, RevokedSid, (record) => record.until <= now);
-      await sweep(SOCKETS_PREFIX, Sockets, (entry) => entry.until <= now);
-
-      for (const [key, raw] of await this.ctx.storage.list({ prefix: SOCKETS_PREFIX })) {
-        const entry = Schema.decodeUnknownOption(Sockets)(raw);
-
-        if (Option.isNone(entry)) continue;
-
-        // A close already owed to a host is never dropped by a sweep: the retry owns it.
-        if ((entry.value.pending ?? []).length > 0) continue;
-
-        // A registration for a sign-in with no record left: no socket of this object can belong to
-        // it any more, so the entry goes.
-        if (entry.value.until > now && !live.has(key.slice(SOCKETS_PREFIX.length)))
-          await this.ctx.storage.delete(key);
-      }
+      });
     } catch (cause) {
       // Never the cause's details: storage errors must not carry a key or a record to a log.
       console.error(
@@ -626,16 +651,6 @@ export class Auth extends DurableObject<Env> {
 
     const hash = await tokenHash(input.value.token);
 
-    // A sign-out tombstoned this token: recording it again would put a row in the device list for a
-    // credential that no longer works, and hand the browser an access cookie for a dead sign-in.
-    // A new sign-in gets a new token from GitHub, so nothing legitimate needs a revival.
-    const tombstone = Schema.decodeUnknownOption(Tombstone)(
-      await this.ctx.storage.get(`${REVOKED_PREFIX}${hash}`),
-    );
-
-    if (Option.isSome(tombstone) && tombstone.value.expires > at)
-      return { state: "refused" as const };
-
     const renewal: Renewal = {
       signInId: base64url(crypto.getRandomValues(new Uint8Array(16))),
       ownerId: input.value.ownerId,
@@ -646,9 +661,20 @@ export class Auth extends DurableObject<Env> {
       lastUsedAt: at,
     };
 
-    await this.ctx.storage.put(`${RENEWAL_PREFIX}${hash}`, renewal);
+    const recorded = await this.ctx.storage.transaction(async (tx) => {
+      // A sign-out that committed while GitHub registration was in flight wins for this token.
+      if (await this.tokenRevoked(tx, hash, Date.now())) return false;
 
-    return this.issue(at, renewal, input.value.login);
+      await tx.put(`${RENEWAL_PREFIX}${hash}`, renewal);
+
+      return true;
+    });
+
+    if (!recorded) return { state: "refused" as const };
+
+    const issued = await this.finishRenewal(hash, renewal, input.value.login);
+
+    return issued.state === "none" ? { state: "refused" as const } : issued;
   }
 
   /**
@@ -662,61 +688,85 @@ export class Auth extends DurableObject<Env> {
   async renew(now: number, value: string): Promise<Renewed> {
     instant(now);
 
-    const at = Date.now();
     const token = Schema.decodeUnknownOption(Token)(value);
 
     if (Option.isNone(token)) return { state: "none" };
 
     const hash = await tokenHash(token.value);
+    const key = `${RENEWAL_PREFIX}${hash}`;
 
-    const tombstone = await this.ctx.storage.get(`${REVOKED_PREFIX}${hash}`);
+    const stored = await this.ctx.storage.transaction(async (tx) => {
+      const at = Date.now();
+      const tombstone = await tx.get(`${REVOKED_PREFIX}${hash}`);
 
-    if (tombstone !== undefined) {
-      const revoked = Schema.decodeUnknownOption(Tombstone)(tombstone);
+      if (tombstone !== undefined) {
+        const revoked = Schema.decodeUnknownOption(Tombstone)(tombstone);
 
-      if (Option.isSome(revoked) && revoked.value.expires <= at)
-        await this.ctx.storage.delete(`${REVOKED_PREFIX}${hash}`);
-      else return { state: "none" };
-    }
+        if (Option.isNone(revoked) || revoked.value.expires > at) return null;
 
-    const stored = Schema.decodeUnknownOption(Renewal)(
-      await this.ctx.storage.get(`${RENEWAL_PREFIX}${hash}`),
-    );
-
-    if (Option.isSome(stored)) {
-      if (stored.value.expires <= at) {
-        await this.ctx.storage.delete(`${RENEWAL_PREFIX}${hash}`);
-
-        return { state: "none" };
+        await tx.delete(`${REVOKED_PREFIX}${hash}`);
       }
 
-      const owner = await this.ownerCopy();
+      const current = Schema.decodeUnknownOption(Renewal)(await tx.get(key));
 
-      // A live record with no owner to check it against is an inconsistency, not a sign-out.
-      if (!owner) throw new Error("The owner object has no owner record");
+      if (Option.isNone(current)) return undefined;
 
-      if (owner.id !== stored.value.ownerId) return { state: "none" };
+      if (current.value.expires > at) return current.value;
 
-      // In one transaction with the read, so a revoke that deleted the record between the two
-      // cannot leave a phantom renewal record behind.
-      if (at - (stored.value.lastUsedAt ?? 0) >= LAST_USED_INTERVAL_MS)
-        await this.ctx.storage.transaction(async (tx) => {
-          const current = Schema.decodeUnknownOption(Renewal)(
-            await tx.get(`${RENEWAL_PREFIX}${hash}`),
-          );
+      await tx.delete(key);
 
-          if (Option.isNone(current) || current.value.signInId !== stored.value.signInId) return;
+      return null;
+    });
 
-          await tx.put(`${RENEWAL_PREFIX}${hash}`, {
-            ...current.value,
-            lastUsedAt: at,
-          } satisfies Renewal);
-        });
+    if (stored === null) return { state: "none" };
 
-      return this.issue(at, stored.value, owner.login);
-    }
+    if (stored === undefined) return this.adopt(token.value, hash);
 
-    return this.adopt(at, token.value, hash);
+    const owner = await this.ownerCopy();
+
+    // A live record with no owner to check it against is an inconsistency, not a sign-out.
+    if (!owner) throw new Error("The owner object has no owner record");
+
+    if (owner.id !== stored.ownerId) return { state: "none" };
+
+    return this.finishRenewal(hash, stored, owner.login);
+  }
+
+  private async finishRenewal(hash: string, stored: Renewal, login: string) {
+    const key = `${RENEWAL_PREFIX}${hash}`;
+    const issued = await this.issue(Date.now(), stored, login);
+
+    const live = await this.ctx.storage.transaction(async (tx) => {
+      const at = Date.now();
+      const current = Schema.decodeUnknownOption(Renewal)(await tx.get(key));
+
+      // Revoke can run while owner or signing is in flight. Do not mint a usable response or
+      // write last-used back into a record that is gone, expired, replaced or tombstoned.
+      if (
+        Option.isNone(current) ||
+        current.value.signInId !== stored.signInId ||
+        current.value.expires <= at ||
+        (await this.tokenRevoked(tx, hash, at))
+      )
+        return false;
+
+      if (at - (current.value.lastUsedAt ?? 0) >= LAST_USED_INTERVAL_MS)
+        await tx.put(key, { ...current.value, lastUsedAt: at } satisfies Renewal);
+
+      return true;
+    });
+
+    return live ? issued : { state: "none" as const };
+  }
+
+  private async tokenRevoked(storage: AuthStorage, hash: string, at: number) {
+    const raw = await storage.get(`${REVOKED_PREFIX}${hash}`);
+
+    if (raw === undefined) return false;
+
+    const revoked = Schema.decodeUnknownOption(Tombstone)(raw);
+
+    return Option.isNone(revoked) || revoked.value.expires > at;
   }
 
   /**
@@ -730,11 +780,11 @@ export class Auth extends DurableObject<Env> {
    * check", so it fails the request with nothing written, deleted or tombstoned and the browser
    * keeps its credential for the next one.
    */
-  private async adopt(now: number, token: string, hash: string): Promise<Renewed> {
+  private async adopt(token: string, hash: string): Promise<Renewed> {
     // A legacy record of this browser may predate the migration, so no tombstone names it. Once the
     // owner has signed out everywhere, no legacy credential may come back: signing in again writes
     // a new record, which is a new browser as far as this object is concerned.
-    if (await this.ctx.storage.get(REVOKED_ALL_KEY)) return { state: "none" };
+    if ((await this.ctx.storage.get(REVOKED_ALL_KEY)) !== undefined) return { state: "none" };
 
     const raw = await this.env.AGENT.getByName("owner").authSession(token);
 
@@ -751,7 +801,7 @@ export class Auth extends DurableObject<Env> {
     // Never the value: it is a sign-in record.
     if (Option.isNone(legacy)) return { state: "unavailable" };
 
-    if (legacy.value.expires <= now) return { state: "none" };
+    if (legacy.value.expires <= Date.now()) return { state: "none" };
 
     const remembered = await this.rememberOwner({
       id: legacy.value.ownerId,
@@ -760,59 +810,78 @@ export class Auth extends DurableObject<Env> {
 
     if (remembered.state !== "ok") return remembered;
 
-    const renewal: Renewal = {
-      signInId: base64url(crypto.getRandomValues(new Uint8Array(16))),
-      ownerId: legacy.value.ownerId,
-      expires: legacy.value.expires,
-      createdAt: now,
-      lastUsedAt: now,
-      adopted: true,
-    };
+    const record = await this.ctx.storage.transaction(async (tx) => {
+      const at = Date.now();
 
-    await this.ctx.storage.put(`${RENEWAL_PREFIX}${hash}`, renewal);
+      // The owner RPC can return a snapshot from before either kind of sign-out. Check both
+      // barriers in the transaction that would restore this token, not just before the RPC.
+      if (
+        legacy.value.expires <= at ||
+        (await tx.get(REVOKED_ALL_KEY)) !== undefined ||
+        (await this.tokenRevoked(tx, hash, at))
+      )
+        return undefined;
 
-    return this.issue(now, renewal, legacy.value.login);
+      const key = `${RENEWAL_PREFIX}${hash}`;
+      const existing = Schema.decodeUnknownOption(Renewal)(await tx.get(key));
+
+      if (Option.isSome(existing))
+        return existing.value.ownerId === legacy.value.ownerId && existing.value.expires > at
+          ? existing.value
+          : undefined;
+
+      const renewal: Renewal = {
+        signInId: base64url(crypto.getRandomValues(new Uint8Array(16))),
+        ownerId: legacy.value.ownerId,
+        expires: legacy.value.expires,
+        createdAt: at,
+        lastUsedAt: at,
+        adopted: true,
+      };
+
+      await tx.put(key, renewal);
+
+      return renewal;
+    });
+
+    return record ? this.finishRenewal(hash, record, legacy.value.login) : { state: "none" };
   }
 
-  /**
-   * Sign-out: tombstone the token, drop its record, close the sockets this sign-in opened, then
-   * delete the legacy record in `owner` as sign-out always has. The tombstone comes first so a
-   * failure after it can never leave a record that adopt would take back.
-   *
-   * The access cookie this browser already holds keeps working until it expires, which is the
-   * behaviour sign-out has always had; a copied one is bounded by nothing else.
-   */
+  /** Sign-out revokes and queues sockets atomically, before asking either host or owner. */
   async signOut(now: number, value: string) {
     instant(now);
 
-    const at = Date.now();
     const token = Schema.decodeUnknownOption(Token)(value);
 
     if (Option.isSome(token)) {
       const hash = await tokenHash(token.value);
 
-      const stored = Schema.decodeUnknownOption(Renewal)(
-        await this.ctx.storage.get(`${RENEWAL_PREFIX}${hash}`),
-      );
+      const sid = await this.ctx.storage.transaction(async (tx) => {
+        const at = Date.now();
 
-      await this.ctx.storage.put(`${REVOKED_PREFIX}${hash}`, {
-        at,
-        expires: at + RENEWAL_TTL_MS,
-      } satisfies Tombstone);
-      await this.ctx.storage.delete(`${RENEWAL_PREFIX}${hash}`);
+        const stored = Schema.decodeUnknownOption(Renewal)(
+          await tx.get(`${RENEWAL_PREFIX}${hash}`),
+        );
 
-      // The sid joins the key list for the same short window a revocation from another browser
-      // gets, so a copy of the access cookie this browser just dropped stops working inside it.
-      if (Option.isSome(stored))
-        await this.ctx.storage.put(`${REVOKED_SID_PREFIX}${stored.value.signInId}`, {
-          until: at + REVOKED_SID_TTL_MS,
-        } satisfies RevokedSid);
+        await tx.put(`${REVOKED_PREFIX}${hash}`, {
+          at,
+          expires: at + RENEWAL_TTL_MS,
+        } satisfies Tombstone);
+        await tx.delete(`${RENEWAL_PREFIX}${hash}`);
 
+        if (Option.isNone(stored)) return undefined;
+
+        const sid = stored.value.signInId;
+
+        if (await this.revokeSockets(tx, sid, at)) await this.armSocketCloses(tx);
+
+        return sid;
+      });
+
+      if (sid !== undefined) await this.closeImmediately([sid]);
+
+      // A missed owner call cannot revive the legacy token or lose an owed close.
       await this.env.AGENT.getByName("owner").authSignOut(token.value);
-
-      // The browser closes its own socket; this is what makes the socket of a copied cookie or a
-      // second tab close too.
-      if (Option.isSome(stored)) await this.closeSockets(at, stored.value.signInId);
     }
 
     return { signedIn: false };
@@ -864,8 +933,8 @@ export class Auth extends DurableObject<Env> {
   /**
    * Revoke one sign-in, whoever is asking: one transaction writes a tombstone for the record's
    * token, deletes every record of that sid, and publishes the sid to the key list for the access
-   * cookie's window. Then the socket hosts that hold a socket for it are asked to close it; a host
-   * that cannot be reached is retried by the alarm, never by the caller.
+   * cookie's window. The same transaction queues every registered host and the alarm, before
+   * asking the hosts to close. A host that cannot be reached stays owed.
    */
   async revokeSid(now: number, sid: string) {
     instant(now);
@@ -894,16 +963,14 @@ export class Auth extends DurableObject<Env> {
         await tx.delete(key);
       }
 
-      await tx.put(`${REVOKED_SID_PREFIX}${sid}`, {
-        until: at + REVOKED_SID_TTL_MS,
-      } satisfies RevokedSid);
+      if (await this.revokeSockets(tx, sid, at)) await this.armSocketCloses(tx);
 
       return true;
     });
 
     if (!revoked) return { state: "unknown" as const };
 
-    await this.closeSockets(at, sid);
+    await this.closeImmediately([sid]);
 
     return { state: "ok" as const };
   }
@@ -911,7 +978,7 @@ export class Auth extends DurableObject<Env> {
   /**
    * Revoke every sign-in, this object's own storage in one transaction: every renewal record is
    * tombstoned and deleted, every sid it named joins the key list for the access cookie's window,
-   * and every registered socket is closed afterwards.
+   * and every registered host is queued before the immediate close attempts.
    */
   async revokeAll(now: number) {
     instant(now);
@@ -941,18 +1008,17 @@ export class Auth extends DurableObject<Env> {
       for (const [key] of await tx.list({ prefix: SOCKETS_PREFIX }))
         revoked.push(key.slice(SOCKETS_PREFIX.length));
 
-      for (const sid of new Set(revoked)) {
-        if (!SID.test(sid)) continue;
+      const sids = [...new Set(revoked)].filter((sid) => SID.test(sid));
+      let owed = false;
 
-        await tx.put(`${REVOKED_SID_PREFIX}${sid}`, {
-          until: at + REVOKED_SID_TTL_MS,
-        } satisfies RevokedSid);
-      }
+      for (const sid of sids) if (await this.revokeSockets(tx, sid, at)) owed = true;
 
-      return [...new Set(revoked)].filter((sid) => SID.test(sid));
+      if (owed) await this.armSocketCloses(tx);
+
+      return sids;
     });
 
-    for (const sid of sids) await this.closeSockets(at, sid);
+    await this.closeImmediately(sids);
 
     return { state: "ok" as const, revoked: sids.length };
   }
@@ -974,8 +1040,6 @@ export class Auth extends DurableObject<Env> {
   async socketHost(now: number, sid: string, host: string, purpose: SocketHostPurpose = "upgrade") {
     instant(now);
 
-    const at = Date.now();
-
     if (!SID.test(sid)) return { state: "refused" as const };
 
     // A name that addresses no object is a failure, not a refusal: a refusal clears the browser's
@@ -983,27 +1047,43 @@ export class Auth extends DurableObject<Env> {
     if (!SOCKET_HOST.test(host))
       throw new Error("The socket host is not an object this build addresses");
 
+    const check = (storage: AuthStorage) =>
+      this.checkSocketRegistration(storage, sid, host, purpose);
+
+    // The registration and revoke must serialize, or an upgrade could overwrite the queued
+    // close or write a new registration after revoke has already taken its host snapshot.
+    return purpose === "upgrade" ? this.ctx.storage.transaction(check) : check(this.ctx.storage);
+  }
+
+  private async checkSocketRegistration(
+    storage: AuthStorage,
+    sid: string,
+    host: string,
+    purpose: SocketHostPurpose,
+  ) {
+    const at = Date.now();
+
     const revoked = Schema.decodeUnknownOption(RevokedSid)(
-      await this.ctx.storage.get(`${REVOKED_SID_PREFIX}${sid}`),
+      await storage.get(`${REVOKED_SID_PREFIX}${sid}`),
     );
 
     if (Option.isSome(revoked) && revoked.value.until > at) return { state: "refused" as const };
 
     const key = `${SOCKETS_PREFIX}${sid}`;
-    const existing = Schema.decodeUnknownOption(Sockets)(await this.ctx.storage.get(key));
+    const existing = Schema.decodeUnknownOption(Sockets)(await storage.get(key));
 
     // A send-time re-check is a fixed number of reads: the registration names the record it was
     // registered behind, so nothing lists a prefix. A registration written before that field
     // existed has none and pays one scan, without a write.
     if (purpose === "recheck" && Option.isSome(existing) && existing.value.record !== undefined) {
       // The sign-in, not this host's place in the list: an evicted host still serves a live one.
-      if (!(await this.liveRecord(existing.value.record, sid, at)))
+      if (!(await this.liveRecord(storage, existing.value.record, sid, at)))
         return { state: "refused" as const };
 
       return { state: "ok" as const };
     }
 
-    const found = await this.signInRecord(sid, at);
+    const found = await this.signInRecord(storage, sid, at);
 
     if (found === undefined) return { state: "refused" as const };
 
@@ -1026,7 +1106,7 @@ export class Auth extends DurableObject<Env> {
         host,
       ];
 
-      await this.ctx.storage.put(key, {
+      await storage.put(key, {
         ...existing.value,
         hosts,
         record: found.key,
@@ -1048,7 +1128,7 @@ export class Auth extends DurableObject<Env> {
       registered.splice(oldest, 1);
     }
 
-    await this.ctx.storage.put(key, {
+    await storage.put(key, {
       hosts: registered,
       until: at + RENEWAL_TTL_MS,
       record: found.key,
@@ -1071,18 +1151,14 @@ export class Auth extends DurableObject<Env> {
    * The live renewal record behind a sign-in, or undefined when there is none. This is the scan a
    * registration does once, at its upgrade: the key it finds is what a re-check reads directly.
    */
-  private async signInRecord(sid: string, now: number) {
-    for (const [key, raw] of await this.ctx.storage.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
+  private async signInRecord(storage: AuthStorage, sid: string, now: number) {
+    for (const [key, raw] of await storage.list<Renewal>({ prefix: RENEWAL_PREFIX })) {
       const record = Schema.decodeUnknownOption(Renewal)(raw);
 
       if (Option.isNone(record) || record.value.signInId !== sid || record.value.expires <= now)
         continue;
 
-      const tombstone = Schema.decodeUnknownOption(Tombstone)(
-        await this.ctx.storage.get(`${REVOKED_PREFIX}${key.slice(RENEWAL_PREFIX.length)}`),
-      );
-
-      if (Option.isSome(tombstone) && tombstone.value.expires > now) continue;
+      if (await this.tokenRevoked(storage, key.slice(RENEWAL_PREFIX.length), now)) continue;
 
       return { key, record: record.value };
     }
@@ -1095,74 +1171,121 @@ export class Auth extends DurableObject<Env> {
    * sid is checked here, not only at upgrade: one token can be registered twice (a replayed
    * exchange), and the older sid must not read the newer record as its own.
    */
-  private async liveRecord(key: string, sid: string, now: number) {
-    const record = Schema.decodeUnknownOption(Renewal)(await this.ctx.storage.get(key));
+  private async liveRecord(storage: AuthStorage, key: string, sid: string, now: number) {
+    const record = Schema.decodeUnknownOption(Renewal)(await storage.get(key));
 
     if (Option.isNone(record) || record.value.signInId !== sid || record.value.expires <= now)
       return false;
 
-    const tombstone = Schema.decodeUnknownOption(Tombstone)(
-      await this.ctx.storage.get(`${REVOKED_PREFIX}${key.slice(RENEWAL_PREFIX.length)}`),
-    );
-
-    return !(Option.isSome(tombstone) && tombstone.value.expires > now);
+    return !(await this.tokenRevoked(storage, key.slice(RENEWAL_PREFIX.length), now));
   }
 
-  /**
-   * Ask every host that holds a socket for this sign-in to close it. A host that fails is left in
-   * the registration's `pending` list for the alarm, and the registration goes once the last host
-   * has confirmed: the retry state lives here and nowhere else.
-   */
-  private async closeSockets(now: number, sid: string) {
+  /** Part of the revoke transaction: no committed revoke can lack a durable close and wake. */
+  private async revokeSockets(tx: DurableObjectTransaction, sid: string, at: number) {
+    await tx.put(`${REVOKED_SID_PREFIX}${sid}`, {
+      until: at + REVOKED_SID_TTL_MS,
+    } satisfies RevokedSid);
+
     const key = `${SOCKETS_PREFIX}${sid}`;
-    const existing = Schema.decodeUnknownOption(Sockets)(await this.ctx.storage.get(key));
+    const entry = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
 
-    if (Option.isNone(existing)) return;
+    if (Option.isNone(entry) || entry.value.until <= at || entry.value.hosts.length === 0)
+      return false;
 
-    const closed: string[] = [];
-    const failed: string[] = [];
+    const pending = [...new Set([...(entry.value.pending ?? []), ...entry.value.hosts])];
 
-    for (const host of existing.value.hosts) {
-      try {
-        await socketCloser(this.env)(host, sid);
-        closed.push(host);
-      } catch {
-        failed.push(host);
-      }
-    }
-
-    const remaining = existing.value.hosts.filter((host) => !closed.includes(host));
-
-    if (remaining.length === 0) {
-      await this.ctx.storage.delete(key);
-
-      return;
-    }
-
-    const attempts = (existing.value.attempts ?? 0) + 1;
-    const nextAt = now + retryDelay(attempts);
-
-    // The registration stays until every host confirms, or until the sign-in itself is over: a
-    // close that never lands is retried, never dropped.
-    await this.ctx.storage.transaction(async (tx) => {
+    if (pending.length !== (entry.value.pending?.length ?? 0))
       await tx.put(key, {
-        ...existing.value,
-        hosts: remaining,
-        pending: failed,
-        attempts,
+        ...entry.value,
+        pending,
+        attempts: entry.value.attempts ?? 1,
         deferred: undefined,
-        nextAt,
+        nextAt: Math.min(entry.value.nextAt ?? Infinity, at + retryDelay(1)),
       } satisfies Sockets);
-      await this.armSocketCloses(tx);
-    });
 
-    console.error(
-      JSON.stringify({
-        event: "auth_socket_close_failed",
-        operation: "auth.closeSocketsFor",
-        hosts: failed.length,
-      }),
-    );
+    return true;
+  }
+
+  /** Success alone confirms a close. A timeout does not cancel or acknowledge the host RPC. */
+  private async trySocketClose(host: string, sid: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const call = socketCloser(this.env)(host, sid).then(
+        () => true,
+        () => false,
+      );
+
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), SOCKET_CLOSE_TIMEOUT_MS);
+      });
+
+      return await Promise.race([call, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Apply a confirmation to the current registration, never to a stale snapshot. */
+  private async confirmSocketClose(key: string, host: string) {
+    await this.ctx.storage.transaction(async (tx) => {
+      const decoded = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+      if (Option.isNone(decoded)) return;
+
+      const entry = decoded.value;
+      const pending = entry.pending ?? [];
+      const index = pending.indexOf(host);
+
+      if (index === -1) return;
+
+      const hosts = entry.hosts.filter((name) => name !== host);
+
+      if (hosts.length === 0 && pending.length === 1) {
+        await tx.delete(key);
+
+        return;
+      }
+
+      await tx.put(key, {
+        ...entry,
+        hosts,
+        pending: pending.filter((name) => name !== host),
+        deferred:
+          entry.deferred !== undefined && index < entry.deferred
+            ? entry.deferred - 1
+            : entry.deferred,
+      } satisfies Sockets);
+    });
+  }
+
+  private async closeImmediately(sids: readonly string[]) {
+    if (sids.length === 0) return;
+
+    if (this.env.DOLLY_TEST === "1") beforeSocketClose?.();
+
+    for (const sid of sids) {
+      const key = `${SOCKETS_PREFIX}${sid}`;
+      const entry = Schema.decodeUnknownOption(Sockets)(await this.ctx.storage.get(key));
+
+      if (Option.isNone(entry) || entry.value.until <= Date.now()) continue;
+
+      let failed = 0;
+
+      for (const host of entry.value.pending ?? []) {
+        if (await this.trySocketClose(host, sid)) await this.confirmSocketClose(key, host);
+        else failed += 1;
+      }
+
+      if (failed > 0)
+        console.error(
+          JSON.stringify({
+            event: "auth_socket_close_failed",
+            operation: "auth.closeSocketsFor",
+            hosts: failed,
+          }),
+        );
+    }
   }
 
   /** Auth has one alarm. Use all pending work, not just the registrations last attempted. */
@@ -1203,72 +1326,79 @@ export class Auth extends DurableObject<Env> {
     return { ok: true };
   }
 
-  /** Retry due closes in bounded rounds, re-arming promptly for hosts the caps did not reach. */
+  /** Retry oldest due work first. A timeout in one round cannot move it ahead of the tail. */
   private async retryDueSocketCloses() {
     const at = Date.now();
-    let touched = 0;
+    const due: [string, Sockets, number][] = [];
+    const attempted: { key: string; entry: Sockets; unreached: string[] }[] = [];
     let calls = 0;
 
     for (const [key, raw] of await this.ctx.storage.list({ prefix: SOCKETS_PREFIX })) {
-      if (touched >= SOCKET_RETRY_SIDS || calls >= SOCKET_RETRY_CALLS) break;
-
       const decoded = Schema.decodeUnknownOption(Sockets)(raw);
 
-      if (Option.isNone(decoded)) continue;
+      if (Option.isNone(decoded) || !decoded.value.pending?.length) continue;
 
       const entry = decoded.value;
-      const pending = entry.pending ?? [];
+      const nextAt = Math.min(entry.until, entry.nextAt ?? 0);
 
-      if (entry.until <= at) {
-        touched += 1;
-        await this.ctx.storage.delete(key);
+      if (nextAt <= at) due.push([key, entry, nextAt]);
+    }
+
+    due.sort((left, right) => left[2] - right[2]);
+
+    for (const [key, entry] of due.slice(0, SOCKET_RETRY_SIDS)) {
+      if (calls >= SOCKET_RETRY_CALLS) break;
+
+      if (entry.until <= Date.now()) {
+        await this.ctx.storage.transaction(async (tx) => {
+          const current = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+          if (Option.isSome(current) && current.value.until <= Date.now()) await tx.delete(key);
+        });
 
         continue;
       }
 
-      if (pending.length === 0 || (entry.nextAt ?? 0) > at) continue;
-
-      touched += 1;
-
-      // If the cap split this round, the deferred hosts are first; the rest already failed and
-      // back off once this round finishes. A failed host cannot crowd out the unattempted ones.
+      const pending = entry.pending ?? [];
       const unattempted = pending.slice(0, entry.deferred ?? pending.length);
-      const failed = entry.deferred === undefined ? [] : pending.slice(entry.deferred);
       const batch = unattempted.splice(0, SOCKET_RETRY_CALLS - calls);
-      const closed = new Set<string>();
 
       for (const host of batch) {
         calls += 1;
 
-        try {
-          await socketCloser(this.env)(host, key.slice(SOCKETS_PREFIX.length));
-          closed.add(host);
-        } catch {
-          failed.push(host);
-        }
+        if (await this.trySocketClose(host, key.slice(SOCKETS_PREFIX.length)))
+          await this.confirmSocketClose(key, host);
       }
 
-      const hosts = entry.hosts.filter((host) => !closed.has(host));
-      const owed = [...unattempted, ...failed];
-
-      if (hosts.length === 0 && owed.length === 0) {
-        await this.ctx.storage.delete(key);
-
-        continue;
-      }
-
-      const deferred = unattempted.length || undefined;
-      const attempts = (entry.attempts ?? 0) + (deferred === undefined ? 1 : 0);
-
-      await this.ctx.storage.put(key, {
-        ...entry,
-        hosts,
-        pending: owed,
-        attempts,
-        deferred,
-        nextAt: deferred === undefined ? at + retryDelay(attempts) : at,
-      } satisfies Sockets);
+      attempted.push({ key, entry, unreached: unattempted });
     }
+
+    await this.ctx.storage.transaction(async (tx) => {
+      const completedAt = Date.now();
+
+      for (const { key, entry, unreached } of attempted) {
+        const current = Schema.decodeUnknownOption(Sockets)(await tx.get(key));
+
+        if (Option.isNone(current) || !current.value.pending?.length) continue;
+
+        const pending = new Set(current.value.pending);
+        const deferredHosts = unreached.filter((host) => pending.delete(host));
+        const deferred = deferredHosts.length || undefined;
+        const attempts = (entry.attempts ?? 0) + (deferred === undefined ? 1 : 0);
+
+        await tx.put(key, {
+          ...current.value,
+          pending: [...deferredHosts, ...pending],
+          attempts,
+          deferred,
+          // Unreached hosts keep their old place in the queue. Failed hosts go behind the rest.
+          nextAt:
+            deferred === undefined ? completedAt + retryDelay(attempts) : (entry.nextAt ?? at),
+        } satisfies Sockets);
+      }
+
+      await this.armSocketCloses(tx);
+    });
   }
 
   /** A storage failure must reject the alarm so the platform retries it. */

@@ -316,6 +316,40 @@ describe("an unreadable key list", () => {
 });
 
 describe("renewal", () => {
+  it("does not issue an access cookie when revoke beats a renewal's owner lookup", async () => {
+    const mine = await signIn();
+    const auth = env.AUTH.getByName("auth");
+    const original = Agent.prototype.authOwner;
+    let entered = false;
+    let resume = false;
+
+    await runInDurableObject(auth, (_, state) => state.storage.delete("auth:owner"));
+    vi.spyOn(Agent.prototype, "authOwner").mockImplementation(async function (this: Agent) {
+      const owner = await original.call(this);
+
+      entered = true;
+
+      while (!resume) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+      return owner;
+    });
+
+    const pending = request(renewalCookie());
+
+    try {
+      await expect.poll(() => entered).toBe(true);
+      expect(await auth.revokeSid(Date.now(), mine.sid)).toEqual({ state: "ok" });
+    } finally {
+      resume = true;
+    }
+
+    const answer = await pending;
+
+    expect(answer.status).toBe(401);
+    expect(setAccess(answer)).toBeUndefined();
+    expect((await auth.listDevices(Date.now(), mine.sid)).devices).toEqual([]);
+  });
+
   it("renews an expired access cookie with one auth call and sets a fresh one", async () => {
     await signIn();
     await warm();
@@ -444,6 +478,53 @@ describe("a sign-in that predates the auth object", () => {
     expect((await request(renewalCookie(legacy))).status).toBe(404);
     expect(owner).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["all", "one"])(
+    "refuses a legacy adoption paused across sign-out (%s)",
+    async (scope) => {
+      await seedLegacy();
+      const original = Agent.prototype.authSession;
+      let entered = false;
+      let resume = false;
+
+      vi.spyOn(Agent.prototype, "authSession").mockImplementation(async function (
+        this: Agent,
+        value,
+      ) {
+        const live = await original.call(this, value);
+
+        entered = true;
+
+        while (!resume) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+        return live;
+      });
+
+      const auth = env.AUTH.getByName("auth");
+      const pending = request(renewalCookie(legacy));
+
+      try {
+        await expect.poll(() => entered).toBe(true);
+
+        if (scope === "all") await auth.revokeAll(Date.now());
+        else await auth.signOut(Date.now(), legacy);
+      } finally {
+        resume = true;
+      }
+
+      const answer = await pending;
+
+      expect(answer.status).toBe(401);
+      expect(setAccess(answer)).toBeUndefined();
+      expect((await auth.listDevices(Date.now(), "")).devices).toEqual([]);
+
+      const hash = await sha256(legacy);
+
+      expect(
+        await runInDurableObject(auth, (_, state) => state.storage.get(`auth:renewal:${hash}`)),
+      ).toBeUndefined();
+    },
+  );
 
   it("cannot come back after signing out", async () => {
     await seedLegacy();
@@ -892,12 +973,50 @@ describe("the signed-in browsers", () => {
 
     vi.setSystemTime(start + 120_000);
     expect((await request(access)).status).toBe(502);
+    vi.setSystemTime(start + 119_999);
+    expect((await request(access)).status).toBe(502);
     expect((await request(other.cookie)).status).toBe(502);
     expect(renew).toHaveBeenCalledWith(expect.any(Number), "second-browser");
     expect((await request(signedIn.Cookie)).status).toBe(404);
     expect(renew).toHaveBeenCalledTimes(2);
     expect(keyList).toHaveBeenCalledTimes(2);
   });
+
+  it.each([119_999, -1])(
+    "checks key-list age again after HMAC (clock offset: %s)",
+    async (offset) => {
+      await signIn();
+      const access = signedIn.Cookie.split(";")[0]!;
+      const start = Date.now();
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(start);
+      resetAuthKeyCache();
+      await warm();
+
+      const keyList = vi
+        .spyOn(Auth.prototype, "keyList")
+        .mockRejectedValue(new Error("unavailable"));
+
+      const verify = crypto.subtle.verify.bind(crypto.subtle);
+
+      vi.setSystemTime(start + (offset > 0 ? offset : 1));
+      vi.spyOn(crypto.subtle, "verify").mockImplementationOnce(async (...args) => {
+        const valid = await verify(...args);
+
+        vi.setSystemTime(start + (offset > 0 ? offset + 1 : offset));
+
+        return valid;
+      });
+
+      expect((await request(access)).status).toBe(502);
+      expect(keyList).toHaveBeenCalledTimes(offset > 0 ? 1 : 0);
+
+      // Returning to a timestamp inside the old list's lifetime cannot revive it.
+      vi.setSystemTime(start + 1);
+      expect((await request(access)).status).toBe(502);
+    },
+  );
 
   it("clears both cookies when the caller revokes its own sign-in", async () => {
     const mine = await signIn();
@@ -1999,15 +2118,30 @@ describe("the security review's cases", () => {
     await auth.socketHost(Date.now(), mine.sid, "agent:owner", "upgrade");
     await auth.socketHost(Date.now(), mine.sid, "agent:session-1", "upgrade");
 
-    let writes = () => 0;
+    let transactionWrites = 0;
+    let plainWrites = () => 0;
 
-    await runInDurableObject(env.AUTH.getByName("auth"), async (_, state) => {
+    await runInDurableObject(auth, (_, state) => {
       const put = vi.spyOn(state.storage, "put");
+      const transaction = state.storage.transaction.bind(state.storage);
 
-      writes = () => put.mock.calls.length;
+      vi.spyOn(state.storage, "transaction").mockImplementation((callback) =>
+        transaction(async (tx) => {
+          const write = vi.spyOn(tx, "put");
+          const result = await callback(tx);
+
+          transactionWrites += write.mock.calls.length;
+          write.mockRestore();
+
+          return result;
+        }),
+      );
+      plainWrites = () => put.mock.calls.length;
     });
 
-    // The send-time re-check of the oldest host: the frame path costs one read and no write.
+    const writes = () => plainWrites() + transactionWrites;
+
+    // The send-time re-check of the oldest host: the frame path does not write.
     expect(await auth.socketHost(Date.now(), mine.sid, "agent:owner", "recheck")).toEqual({
       state: "ok",
     });
