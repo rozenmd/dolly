@@ -586,6 +586,13 @@ export type GitHubDeliveryDeps = {
    * same task under its own name, so the two never share a record.
    */
   name?: string;
+  /**
+   * Called once when this delivery's turn has ENDED - answered, skipped, superseded or failed - so
+   * `owner` can wake the reviews waiting on it. A `finally` around the phase runs it for a thrown
+   * step too; an external abort kills the fiber, so the object's own sweep covers that one. Best
+   * effort: a failure here costs a wake, never the delivery.
+   */
+  ended?: (threadKey: string) => Promise<void>;
 } & (
   | { handoff: HandoffDeps; remote?: undefined }
   | { remote: RemoteDeliveryDeps; handoff?: undefined }
@@ -612,7 +619,7 @@ export type RemoteDeliveryDeps = {
 };
 
 export function githubDelivery(deps: GitHubDeliveryDeps) {
-  const { reply, finished, name = "app.github-delivery" } = deps;
+  const { reply, finished, ended, name = "app.github-delivery" } = deps;
   // Read once: the deliver phase branches on `remote`, and the hand-off phase picks the body.
   const remote: RemoteDeliveryDeps | undefined = deps.remote;
   const handoff: HandoffDeps | undefined = deps.handoff;
@@ -636,8 +643,9 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
     version: 1,
     initial: () => ({ phase: "deliver" }),
     phases: {
-      deliver: (task, runtime, context) =>
-        Effect.runPromise(
+      deliver: async (task, runtime, context) => {
+        try {
+          await Effect.runPromise(
           Effect.gen(function* () {
             const conversation = yield* attempt("github.conversation", () =>
               runtime.conversation(task.conversationId, context),
@@ -885,7 +893,11 @@ export function githubDelivery(deps: GitHubDeliveryDeps) {
             );
           }),
           { signal: context.abortSignal },
-        ),
+        );
+        } finally {
+          await ended?.(githubThreadKey(task.input)).catch(() => undefined);
+        }
+      },
       reply: (task, runtime, context) =>
         Effect.runPromise(
           Effect.gen(function* () {

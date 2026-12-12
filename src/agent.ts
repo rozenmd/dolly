@@ -2913,6 +2913,13 @@ export class Agent extends DurableObject<Env> {
    * never the record of a thread `owner` hosts.
    */
   private readonly sessionGithubTask = githubDelivery({
+    // A review that lives here wakes its successor in `owner` the moment its turn ends; the object's
+    // own sweep covers the one end a `finally` cannot see (an external abort).
+    ended: async (threadKey) => {
+      await this.env.AGENT.getByName("owner")
+        .githubReviewEnded(this.callerName(), threadKey)
+        .catch(() => undefined);
+    },
     name: "app.github-delivery-object",
     reply: (event, text) =>
       Effect.succeed("kind" in event ? reviewBody(text) : text).pipe(
