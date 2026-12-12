@@ -18392,15 +18392,18 @@ export class Agent extends DurableObject<Env> {
     // discards a copy the abandoned object may have stored and removes its marker. The marker goes
     // whether or not the object can answer: no later path may begin that copy.
     if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
-      // The hosted task owns the run; drop any abandoned object copy best-effort and the marker
-      // unconditionally, so no later path can begin that copy.
-      try {
-        await this.env.AGENT.getByName(sessionObjectName(publicId)).discardStoredBegin(requestId);
-      } catch {
-        // Best-effort only; the marker going is what prevents a begin.
-      }
-
+      // The hosted task owns the run. The marker goes first and never waits on the object: after it
+      // is gone, no begin route remains (the stored begin is reachable only through
+      // `finishStoredBegin`, which no hosted row and no marker can reach). The copy is dropped
+      // best-effort in the background; if the object never answers, the copy stays and is never
+      // begun.
       await this.abandonRunMarker(automationId, runKey);
+
+      this.ctx.waitUntil(
+        this.env.AGENT.getByName(sessionObjectName(publicId))
+          .discardStoredBegin(requestId)
+          .catch(() => {}),
+      );
 
       return "kept";
     }
@@ -18791,27 +18794,39 @@ export class Agent extends DurableObject<Env> {
       }, BACKGROUND_CONTEXT);
 
       if (hosted === undefined) {
-        // Lost the bare-row race: answer the session the winner recorded, if it recorded one.
+        // Lost the bare-row race. A conversation is another fall-back's hosted run and is safe to
+        // answer. A recorded public id is answered only when the object confirms `begun` — a stored
+        // copy it could admit, or a committed submission. A row with an id but neither is not a run:
+        // answering it would acknowledge a body that does not exist.
         const after = (await this.automationState(automationId))?.runs.find(
           (entry) => entry.key === runKey,
         );
 
-        if (after?.publicId !== undefined) return { publicId: after.publicId };
-
         if (after?.conversationId !== undefined) return { conversationId: after.conversationId };
+
+        if (after?.publicId !== undefined) {
+          const afterId = parsePublicId(after.publicId);
+
+          if (afterId !== undefined) {
+            const answer = await this.runCreationAnswer(afterId, requestId);
+
+            if ("begun" in answer) {
+              await this.publishRemote(afterId);
+              await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+              return { publicId: after.publicId };
+            }
+          }
+        }
 
         return undefined;
       }
 
-      // The hosted task owns the body now. Drop the abandoned object creation's marker and copy
-      // best-effort; deleting the marker is what makes "never begin it" true.
-      try {
-        await stub.discardStoredBegin(requestId);
-      } catch {
-        // Best-effort only.
-      }
-
+      // The hosted task owns the body now. The marker goes before any object call and never waits
+      // on it; the copy is dropped best-effort in the background and never awaited.
       await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+      this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
 
       return hosted;
     };
@@ -19001,6 +19016,22 @@ export class Agent extends DurableObject<Env> {
     }
 
     if (!recorded) {
+      // A fall-back won this run's bare-row race while this creation was adopting: the row now
+      // names a hosted conversation and the hosted task already has the body. Answer that run as
+      // main answers a running duplicate, without another object call. The marker was deleted with
+      // the hosted row; a stored copy is discarded best-effort and is never begun.
+      const row = (await this.automationState(automationId))?.runs.find(
+        (entry) => entry.key === runKey,
+      );
+
+      if (row?.conversationId !== undefined) {
+        await this.ctx.storage.delete(runOpenKey(automationId, runKey));
+
+        if (stored) this.ctx.waitUntil(stub.discardStoredBegin(requestId).catch(() => {}));
+
+        return { conversationId: row.conversationId };
+      }
+
       // The row is gone or already settled: nothing will list this session, so nothing may begin or
       // publish it. A stored copy is never silently dropped: it stays with its marker, which the
       // repair leaves; an older object's marker goes as before.
@@ -19267,21 +19298,19 @@ export class Agent extends DurableObject<Env> {
     const state = read.state;
     const row = state?.runs.find((entry) => entry.key === run.runKey);
 
-    // A fall-back hosted this run in `owner`: discard any copy its abandoned object creation stored,
-    // and never begin it. The marker goes whether or not that discard answers, so even a deleted
-    // automation cannot let a later repair begin the copy. Its `home:` and `session-origin:` stay as
-    // they are, and the never-published object session is not listed.
+    // A fall-back hosted this run in `owner`. The marker goes first and never waits on the object:
+    // after it is gone, no begin route remains (the stored begin is reachable only through
+    // `finishStoredBegin`, which no hosted row and no marker can reach). The copy is dropped
+    // best-effort in the background; if the object never answers, the copy stays and is never begun.
+    // The `home:`/`session-origin:` stay, and the never-published object session is not listed.
     if (row !== undefined && (row.conversationId !== undefined || row.taskId !== undefined)) {
-      // Best-effort: the hosted task already carries the body, and deleting the marker first is what
-      // makes "never begin it" true even if the object is unreachable or its automation is deleted
-      // before a later repair looks. An orphan copy may remain, but it can never be begun.
-      try {
-        await this.env.AGENT.getByName(sessionObjectName(answered)).discardStoredBegin(requestId);
-      } catch {
-        // The marker still goes: no copy is ever begun for a hosted row.
-      }
-
       await this.ctx.storage.delete(runOpenKey(run.automationId, run.runKey));
+
+      this.ctx.waitUntil(
+        this.env.AGENT.getByName(sessionObjectName(answered))
+          .discardStoredBegin(requestId)
+          .catch(() => {}),
+      );
 
       return "settled";
     }

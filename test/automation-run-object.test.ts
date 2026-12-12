@@ -3170,6 +3170,138 @@ it("hosts a webhook delivery in owner when its object cannot be reached, and run
   expect(requests).toHaveLength(1);
 }, 90_000);
 
+it("deletes the marker first and leaves a never-answered copy unbegun", async () => {
+  await connect();
+
+  const requests = model(() => answer("Hosted, discard wedged"));
+
+  await switchOn();
+
+  const created = await create({ name: "Wedged discard", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-wedged-discard";
+
+  let abandoned: string | undefined;
+  let finishDiscard: () => void = () => {};
+
+  const discardPending = new Promise<void>((resolve) => {
+    finishDiscard = resolve;
+  });
+
+  const realAdopt = Agent.prototype.adopt;
+
+  const lost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(async function (
+    this: Agent,
+    input: AdoptInput,
+  ) {
+    abandoned = input.publicId;
+    await realAdopt.call(this, input);
+
+    throw new Error("the adoption committed, its answer was lost");
+  });
+
+  const discard = vi
+    .spyOn(Agent.prototype, "discardStoredBegin")
+    .mockImplementation(async () => await discardPending);
+
+  const answered = await deliver(created.id, secret, '{"issue":"wedged discard body"}', delivery);
+
+  expect(answered.status).toBe(202);
+
+  const id = answered.sessionId;
+
+  if (id === undefined) throw new Error("the fall-back answered no session");
+
+  if (abandoned === undefined) throw new Error("the adoption was never called");
+
+  expect((await keysOf("owner")).filter((key) => key.startsWith("create-open:run:"))).toEqual([]);
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+
+  // Give the background discard every chance to run; it never answers, and no begin may follow.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  expect(
+    (await keysOf(sessionObjectNameOf(asPublicId(abandoned)))).filter((key) =>
+      key.startsWith("pending-begin:"),
+    ),
+  ).toHaveLength(1);
+  expect((await owner().sessions()).some((row) => row.id === abandoned)).toBe(false);
+  expect(requests).toHaveLength(1);
+
+  finishDiscard();
+  discard.mockRestore();
+  lost.mockRestore();
+}, 90_000);
+
+it("does not acknowledge a recorded id between 120 s and 150 s when it has no body", async () => {
+  let now = Date.UTC(2033, 0, 1, 0, 0);
+
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+
+  await connect();
+
+  const requests = model(() => answer("Never runs"));
+
+  await switchOn();
+
+  const created = await create({ name: "Empty recorded id", prompt: "Triage", webhook: true });
+  const secret = secretOf(created.webhookPath!);
+  const delivery = "delivery-empty-recorded";
+  const key = `webhook:${delivery}`;
+  const id = minted();
+
+  await runInDurableObject(owner(), (owner) =>
+    owner["harness"].commit(async (tx) => {
+      const state = (await tx.doc(AutomationDoc, created.id, null)).state;
+
+      if (!state) throw new Error("the automation has no state");
+
+      state.runs.unshift({ key, trigger: "webhook", at: now, status: "running", publicId: id });
+      state.requests[key] = { at: now, publicId: id };
+    }, BACKGROUND_CONTEXT),
+  );
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(`create-open:run:${created.id}:${key}`, id),
+  );
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(sessionOriginKey(id), {
+      kind: "automation",
+      automationId: created.id,
+      at: now,
+    } satisfies SessionOriginRecord),
+  );
+
+  now += RUN_CREATION_WINDOW_MS + 5_000;
+
+  // The recorded id has no copy and no submission: the retry must not be answered as a run.
+  const retried = await deliver(created.id, secret, '{"issue":"empty recorded body"}', delivery);
+
+  expect(retried).toEqual({
+    status: 503,
+    error: "This delivery has not run yet; retry it",
+  });
+  expect(retried.sessionId).toBeUndefined();
+
+  now += RUN_CREATION_STALL_MS + 1_000;
+
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  const [row] = await runsOf(created.id);
+
+  expect(row).toMatchObject({ status: "failed" });
+  expect(row?.sessionId).toBeUndefined();
+  expect(await stored("owner", `create-open:run:${created.id}:${key}`)).toBeUndefined();
+  expect(requests).toHaveLength(0);
+}, 90_000);
+
 it("hosts the delivery when an adoption commits but its answer is lost, and never begins the copy", async () => {
   await connect();
 
@@ -3246,7 +3378,7 @@ it("hosts the delivery when an adoption commits but its answer is lost, and neve
   expect(requests).toHaveLength(1);
 }, 90_000);
 
-it("answers the recorded object when a fall-back loses the bare-row race, and repairs its copy once", async () => {
+it("answers the recorded object when its copy has begun, and never runs that copy twice", async () => {
   await connect();
 
   const requests = model(() => answer("Recorded before the fall-back"));
@@ -3293,7 +3425,9 @@ it("answers the recorded object when a fall-back loses the bare-row race, and re
 
   const marker = `create-open:run:${created.id}:${key}`;
 
-  expect(await stored("owner", marker)).toBe(id);
+  // The recorded id is answered only after its object confirms the copy has begun; the fall-back
+  // publishes that session and drops the marker, so the repair has nothing left to begin.
+  expect(await stored("owner", marker)).toBeUndefined();
 
   expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
     unfinished: 0,
