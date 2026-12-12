@@ -602,11 +602,24 @@ async function deliveryState(delivery: GitHubDelivery) {
 }
 
 async function selfOf(delivery: GitHubDelivery): Promise<{ id: string; hosted: boolean }> {
-  const record = await threadOf(delivery);
+  // The webhook's 202 means the delivery is durable in its thread's inbox; the session it creates
+  // (and the record that names it) is written by the inbox's own drain, so the record appears a
+  // moment later. Poll for it rather than assuming the admission created it inline.
+  const found = await expect
+    .poll(
+      async () => {
+        const record = await threadOf(delivery);
 
-  if (record?.publicId) return { id: record.publicId, hosted: true };
+        return record?.publicId ?? (record?.id === undefined ? undefined : String(record.id));
+      },
+      { timeout: 30_000 },
+    )
+    .not.toBeUndefined()
+    .then(() => threadOf(delivery));
 
-  if (record?.id !== undefined) return { id: String(record.id), hosted: false };
+  if (found?.publicId) return { id: found.publicId, hosted: true };
+
+  if (found?.id !== undefined) return { id: String(found.id), hosted: false };
 
   throw new Error("the thread's record names no session");
 }

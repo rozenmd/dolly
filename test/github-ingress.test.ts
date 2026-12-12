@@ -10,6 +10,7 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GitHubThreads } from "../src/github-inbox";
+import { githubInboxName } from "../src/github-inbox-object";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 import { ReviewHandoffs } from "../src/review-handoff";
 import { GitHubIngress } from "../src/github-ingress";
@@ -1628,7 +1629,17 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
 
   expect(thread?.publicId).toHaveLength(16);
   expect(thread?.id).toBeUndefined();
-  expect(Object.keys(thread?.events ?? {})).toEqual(["123"]);
+
+  // `owner` writes nothing per delivery: the receipt is the thread's inbox, whose for-ever `seen`
+  // key is the dedupe that answers a redelivery without a second turn.
+  const inbox = (deliveryKey: string) =>
+    runInDurableObject(
+      env.GITHUB_INBOX.getByName(githubInboxName("example/project#3")),
+      (_, state) => state.storage.get(`seen:${deliveryKey}`),
+    );
+
+  expect(await inbox("123")).toBeGreaterThan(0);
+  expect(Object.keys(thread?.events ?? {})).toEqual([]);
 
   // A redelivery of the same comment: no second turn, no second answer.
   expect((await hook(payload)).status).toBe(202);
@@ -1667,7 +1678,8 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   );
 
   expect(hosted?.publicId).toBe(thread?.publicId);
-  expect(Object.keys(hosted?.events ?? {})).toEqual(["123", "124"]);
+  expect(await inbox("124")).toBeGreaterThan(0);
+  expect(Object.keys(hosted?.events ?? {})).toEqual([]);
 
   // A record this build cannot read names no session: instead of refusing every delivery to the
   // thread for ever, it is dropped and the thread is recovered as one `owner` hosts.

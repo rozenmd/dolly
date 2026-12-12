@@ -8,7 +8,7 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import { GitHubThreads, githubThreadKey } from "../src/github-inbox";
+import { GitHubDeliveries, GitHubThreads, githubThreadKey } from "../src/github-inbox";
 import { ReviewHandoffs, handoffKey } from "../src/review-handoff";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 import { GitHubIngress } from "../src/github-ingress";
@@ -355,20 +355,27 @@ function threadOf(key: string) {
  */
 async function stateOf(delivery: GitHubDelivery) {
   const record = await threadOf(githubThreadKey(delivery));
-  const taskId = record?.events[deliveryKey(delivery)];
 
-  if (taskId === undefined) return "no-task";
-
+  // A thread in an object of its own: `owner` keeps no receipt (the delivery is durable in the
+  // thread's inbox), so the task is the one the session's own reply cache names for this delivery.
   if (record?.publicId)
     return await runInDurableObject(
       env.AGENT.getByName(sessionObjectNameOf(record.publicId)),
-      (agent) =>
-        agent["harness"]
-          .getTask(taskId, BACKGROUND_CONTEXT)
-          .then((task) =>
-            task === undefined ? "no-task" : JSON.parse(JSON.stringify(task.state)),
-          ),
+      async (agent) => {
+        const state = await agent["harness"].snapshot(GitHubDeliveries, BACKGROUND_CONTEXT);
+        const taskId = state?.deliveries[deliveryKey(delivery)]?.task;
+
+        if (taskId === undefined) return "no-task";
+
+        const task = await agent["harness"].getTask(taskId, BACKGROUND_CONTEXT);
+
+        return task === undefined ? "no-task" : JSON.parse(JSON.stringify(task.state));
+      },
     );
+
+  const taskId = record?.events[deliveryKey(delivery)];
+
+  if (taskId === undefined) return "no-task";
 
   return await runInDurableObject(owner(), (agent) =>
     agent["harness"]
@@ -395,11 +402,23 @@ async function setSwitch(hosted: boolean) {
 
 /** The session the thread's record names: a conversation here, a public id in an object. */
 async function sessionIdOf(delivery: GitHubDelivery) {
-  const record = await threadOf(githubThreadKey(delivery));
+  // The inbox's own drain creates the session and writes the record that names it, so the record
+  // appears a moment after the webhook's 202.
+  const found = await expect
+    .poll(
+      async () => {
+        const record = await threadOf(githubThreadKey(delivery));
 
-  if (record?.publicId) return record.publicId;
+        return record?.publicId ?? (record?.id === undefined ? undefined : String(record.id));
+      },
+      { timeout: 30_000 },
+    )
+    .not.toBeUndefined()
+    .then(() => threadOf(githubThreadKey(delivery)));
 
-  if (record?.id !== undefined) return String(record.id);
+  if (found?.publicId) return found.publicId;
+
+  if (found?.id !== undefined) return String(found.id);
 
   throw new Error("No session recorded for the thread");
 }

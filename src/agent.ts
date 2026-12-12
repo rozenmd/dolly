@@ -209,6 +209,12 @@ import {
   type HandoffTask,
 } from "./github-inbox";
 import {
+  GitHubAcceptAnswer,
+  githubInboxName,
+  type GitHubCreateForAnswer,
+  type GitHubThreadHostAnswer,
+} from "./github-inbox-object";
+import {
   admitSlack,
   admitSlackToChief,
   MAX_SLACK_FILES,
@@ -6158,6 +6164,134 @@ export class Agent extends DurableObject<Env> {
    * `agent` is the admission's own `IntakeAgent`: the model (and the fallback start) the delivery
    * was admitted for, which becomes the session's own model and is recorded in its marker.
    */
+  /** The inbox for one thread: one object per thread, named by a hash of its key. */
+  private githubInbox(key: string) {
+    return this.env.GITHUB_INBOX.getByName(githubInboxName(key));
+  }
+
+  /**
+   * Hand one delivery to its thread's inbox, decoded: an inbox this build cannot reach (or an answer
+   * it cannot read) is `undefined`, which the admission answers with a 503 - the delivery was NOT
+   * stored, and that is the one loss this design still has, listed in the pull request.
+   */
+  private async acceptInbox(key: string, delivery: GitHubDelivery) {
+    try {
+      return Option.getOrUndefined(
+        Schema.decodeUnknownOption(GitHubAcceptAnswer)(
+          await this.githubInbox(key).accept(key, delivery),
+        ),
+      );
+    } catch (error) {
+      console.warn("github_inbox_accept_failed", {
+        event: "github_inbox_accept_failed",
+        ...exceptionDetails(error),
+      });
+
+      return undefined;
+    }
+  }
+
+  /**
+   * Where a delivery of this thread goes, from `owner`'s own record and the setting:
+   *
+   * - a record with a conversation (`id`) is a thread this object hosts: `{}`, and the admission
+   *   below runs exactly as it did;
+   * - a record with a `publicId` is a thread whose session lives in an object of its own: that id,
+   *   whatever the switch says, so a thread keeps working when the switch is turned off again;
+   * - no record and the switch on: `{ inbox: true }`, the inbox creates the session;
+   * - no record and the switch off: `{}`, main's path.
+   *
+   * A `publicId` this build cannot read names no object, so the thread takes `owner`'s own path,
+   * which rewrites the record with a conversation (`admitGitHub`).
+   */
+  private async githubObjectHost(key: string): Promise<{ publicId?: string; inbox?: true }> {
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[key];
+
+    if (thread?.id !== undefined) return {};
+
+    if (thread?.publicId !== undefined) {
+      const publicId = parsePublicId(thread.publicId);
+
+      return publicId === undefined ? {} : { publicId };
+    }
+
+    const enabled = sessionObjectKindEnabled(await this.sessionObjectsSetting(), "github");
+
+    return enabled ? { inbox: true } : {};
+  }
+
+  /**
+   * `owner.githubThreadHost`: which session hosts this thread, asked by its inbox before the inbox
+   * delivers (`GitHubInbox.deliver`). Answered from `owner`'s own record, never from the caller.
+   *
+   * A thread this object hosts is refused: `owner` only hands a delivery over for a thread its own
+   * record does not host, so that answer means a record was rewritten under a pending delivery, and
+   * the inbox keeps the delivery and retries it rather than starting a second session for the
+   * thread. `{ none }` is the one answer that lets the inbox create.
+   */
+  async githubThreadHost(key: string, event: GitHubDelivery): Promise<GitHubThreadHostAnswer> {
+    this.ownerOnly();
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (githubThreadKey(delivery) !== key)
+      return { error: "This delivery belongs to another thread." };
+
+    const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
+    const thread = threads?.threads[key];
+
+    if (thread?.id !== undefined) return { error: "This thread is hosted in owner." };
+
+    if (thread?.publicId === undefined) return { none: true };
+
+    const publicId = parsePublicId(thread.publicId);
+
+    return publicId === undefined
+      ? { error: `The thread records \`${thread.publicId}\`, which is not a public session id` }
+      : { publicId };
+  }
+
+  /**
+   * `owner.githubCreateFor`: the creation a thread's inbox runs for a delivery that has no session
+   * yet. The same creation the webhook admission ran (`createGitHubSession`), with the intake agent
+   * this object builds from its own settings - the automation's, for a review, exactly as the
+   * webhook path builds it - so the object the inbox then delivers to is the one `owner` would have
+   * created itself.
+   */
+  async githubCreateFor(key: string, event: GitHubDelivery): Promise<GitHubCreateForAnswer> {
+    this.ownerOnly();
+
+    const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));
+
+    if (delivery === undefined) return { error: "A GitHub delivery this build cannot read." };
+
+    if (githubThreadKey(delivery) !== key)
+      return { error: "This delivery belongs to another thread." };
+
+    const access = await Effect.runPromise(this.modelAccess);
+
+    if (!Object.values(access.connected).some(Boolean))
+      return { error: "No model provider is connected." };
+
+    const reviewer = "kind" in delivery ? await this.reviewAutomation() : undefined;
+
+    const built =
+      reviewer === undefined ? this.intakeAgent(access) : this.automationAgent(reviewer);
+
+    const agent = Effect.isEffect(built) ? await Effect.runPromise(built) : await built;
+
+    if ("error" in agent) return { error: agent.error };
+
+    await this.arm({ active: true });
+
+    const created = await this.createGitHubSession(delivery, agent);
+
+    return "error" in created ? created : { publicId: created.publicId };
+  }
+
   private async createGitHubSession(
     delivery: GitHubDelivery,
     agent: IntakeAgent,
@@ -15412,58 +15546,69 @@ export class Agent extends DurableObject<Env> {
             ? { ...verified.review, ...(automation && { automation: automation.id }) }
             : verified.event;
 
-        // With the setting's `github` switch on, a thread that has no session yet starts one in an
-        // object of its own, and every delivery to such a thread goes to that object. With the
-        // switch off this read costs nothing on the path: the admission below reads the thread
-        // anyway, and answers the session a thread record names when that session lives in an object
-        // of its own (a switch turned off again changes nothing for a thread that already has one).
-        const objectHosted = sessionObjectKindEnabled(
-          yield* attempt("github.switch", () => this.sessionObjectsSetting()),
-          "github",
+        // Where this delivery goes, from `owner`'s own record: a thread `owner` hosts takes the
+        // admission below, byte for byte as it did; a thread whose session lives in an object of its
+        // own - and, with the switch on, a thread that has no session yet - is handed to that
+        // thread's inbox, which stores it before this answers GitHub and retries it until its
+        // session took it. The switch gates CREATION only: an object-hosted thread keeps working
+        // with it off, because its own record still names its session.
+        const host = yield* attempt("github.host", () =>
+          this.githubObjectHost(githubThreadKey(delivery)),
         );
 
-        const viaObject = objectHosted
-          ? yield* attempt("github.admit.object", () => this.admitGitHubObject(delivery, agent))
-          : undefined;
+        if (host.inbox === true || host.publicId !== undefined) {
+          const key = githubThreadKey(delivery);
 
-        if (viaObject !== undefined && "error" in viaObject) return { status: 503 as const };
+          // An inbox this build cannot reach is a delivery that was NOT stored: the answer is a
+          // 503, which GitHub does not retry, and it is listed in the pull request as the one
+          // remaining loss this design has (the same class as `owner` being unreachable).
+          const accepted = yield* attempt("github.inbox", () => this.acceptInbox(key, delivery));
+
+          if (accepted === undefined || "error" in accepted) return { status: 503 as const };
+
+          // The one visible acknowledgement, exactly as a thread `owner` hosts gets it: a first
+          // delivery is marked "eyes" on GitHub, a repeat is not. Best effort - the inbox already
+          // holds the delivery, so a failed reaction changes nothing about it.
+          if (!accepted.duplicate)
+            yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
+              Effect.catchTag("OperationError", (error) =>
+                Effect.logError({
+                  event: "github_reaction_failed",
+                  reaction: "eyes",
+                  error: exceptionDetails(error),
+                  details: error.details,
+                }),
+              ),
+            );
+
+          // Nothing is written here: the inbox holds the delivery, its own session publishes the
+          // row when it runs, and a repeat is answered by the inbox's own dedupe.
+          return { status: 202 as const };
+        }
 
         // Each review is a run of the review automation, recorded in the commit that queues it.
-        const admitted =
-          viaObject !== undefined
-            ? viaObject
-            : yield* admitGitHub(
-                this.harness,
-                this.githubTask,
-                delivery,
-                agent,
-                review &&
-                  automation &&
-                  ((tx, conversationId, taskId) =>
-                    recordEventRun(tx, automation.id, {
-                      key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
-                      trigger: "pull_request",
-                      at: Date.now(),
-                      summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
-                      conversationId,
-                      taskId,
-                    })),
-              );
+        const admitted = yield* admitGitHub(
+          this.harness,
+          this.githubTask,
+          delivery,
+          agent,
+          review &&
+            automation &&
+            ((tx, conversationId, taskId) =>
+              recordEventRun(tx, automation.id, {
+                key: `pull_request:${review.repository}#${review.number}@${review.sha}`,
+                trigger: "pull_request",
+                at: Date.now(),
+                summary: `${review.repository}#${review.number} at ${review.sha.slice(0, 7)}`,
+                conversationId,
+                taskId,
+              })),
+        );
 
-        // A thread whose session lives in an object of its own: the admission found its record, wrote
-        // nothing and named the session — the delivery goes to that object (`githubDeliver`).
-        const elsewhere = "hostedElsewhere" in admitted ? String(admitted.id) : undefined;
+        if ("error" in admitted) return { status: 503 as const };
 
-        const delivered =
-          elsewhere === undefined
-            ? admitted
-            : yield* attempt("github.admit.object", () =>
-                this.deliverGitHubObject(delivery, elsewhere, false),
-              );
+        const delivered = admitted;
 
-        if ("error" in delivered) return { status: 503 as const };
-
-        // A new review/work session is a new row (and an existing row's latest delivery moves).
         if (!delivered.duplicate) this.sessionsChanged("writer:github", [String(delivered.id)]);
 
         // A session that starts on the owner's fallback records it, so it returns to its own model
