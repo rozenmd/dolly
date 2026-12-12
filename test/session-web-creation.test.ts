@@ -158,8 +158,7 @@ function countStorage() {
 /**
  * Every object's `list` calls, which is what the one measurement that has to span an eviction needs: a
  * started instance probes the open markers from its own storage, so an instance spy would miss it. The
- * `create-open` prefix (both creations' markers: agent.ts's `CREATION_MARKER_PREFIX`) is only ever
- * asked for here, so the filter is exact.
+ * `create-open:` prefix is only ever asked for here, so the filter is exact.
  */
 function countEveryList() {
   return runInDurableObject(owner(), (_, state) => ({
@@ -1266,7 +1265,7 @@ it("puts the repair deadline back when a pass throws, and a later pass repairs",
     const real = state.storage.list.bind(state.storage);
 
     vi.spyOn(state.storage, "list").mockImplementation((options?: { prefix?: string }) =>
-      options?.prefix === "create-open:"
+      options?.prefix === "create-open"
         ? Promise.reject(new Error("storage unavailable"))
         : // SAFETY: this branch is every other caller's own options object, passed straight through to
           // the storage API, which is what typed it.
@@ -1357,4 +1356,81 @@ it("never marks a web session's row as a kept worker, whatever its metadata says
 
   expect(row?.kept).toBeUndefined();
   expect((await owner().remoteSessionRow(publicId))?.kept).toBeUndefined();
+}, 60_000);
+
+it("skips an unknown creation marker even when its value names a readable claim", async () => {
+  await switchWebOn();
+
+  const adopt = vi.spyOn(Agent.prototype, "adopt").mockResolvedValueOnce({ error: "not ready" });
+  const requestId = crypto.randomUUID();
+
+  expect(await createWebSession({ requestId })).toEqual({ error: "not ready" });
+  adopt.mockRestore();
+
+  const unknown = "create-open+future:readable";
+  const claim = `create:${requestId}`;
+  const warn = vi.spyOn(console, "warn");
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    const marker = [...(await state.storage.list({ prefix: "create-open:" })).keys()][0];
+
+    if (marker === undefined) throw new Error("No open web creation");
+
+    expect(await state.storage.get(marker)).toBe(claim);
+    expect(await state.storage.get(claim)).toBeDefined();
+    await state.storage.put(unknown, claim);
+
+    const real = agent["finishOpenCreation"];
+    const finish = vi.fn(real.bind(agent));
+
+    agent["finishOpenCreation"] = finish;
+
+    try {
+      agent["webRepairAt"] = Date.now() - 1;
+      await agent.alarm();
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(await state.storage.get(marker)).toBeUndefined();
+      expect(await state.storage.get(unknown)).toBe(claim);
+
+      agent["webRepairAt"] = Date.now() - 1;
+      await agent.alarm();
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(await state.storage.get(unknown)).toBe(claim);
+    } finally {
+      agent["finishOpenCreation"] = real;
+    }
+  });
+  expect(warn.mock.calls.filter(([event]) => event === "web_creation_unreadable")).toHaveLength(1);
+}, 60_000);
+
+it("preflights known root kinds, not an unknown adopted kind", async () => {
+  await switchWebOn();
+
+  const id = created(await createWebSession({ requestId: crypto.randomUUID() }));
+  const stub = env.AGENT.getByName(sessionObjectNameOf(id));
+
+  await runInDurableObject(stub, async (agent) => {
+    const adopted = agent["adopted"];
+
+    if (adopted === undefined) throw new Error("No adopted session");
+
+    const real = agent["deliverableModel"];
+    const preflight = vi.fn(async () => "Model unavailable");
+
+    agent["deliverableModel"] = preflight;
+
+    try {
+      const input = { requestId: crypto.randomUUID(), content: "Test preflight scope" };
+
+      expect(await agent.deliver(input)).toEqual({ ok: false, error: "Model unavailable" });
+      expect(preflight).toHaveBeenCalledTimes(1);
+
+      agent["adopted"] = Object.defineProperty({ ...adopted }, "kind", { value: "future" });
+      expect(await agent.deliver(input)).toMatchObject({ ok: true });
+      expect(preflight).toHaveBeenCalledTimes(1);
+    } finally {
+      agent["adopted"] = adopted;
+      agent["deliverableModel"] = real;
+    }
+  });
 }, 60_000);

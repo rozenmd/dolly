@@ -18,25 +18,6 @@ import { headers, signIn } from "./session";
 import { sessionObjectNameOf } from "./session-id";
 import { mockFetch } from "./titles";
 
-/**
- * How a GitHub delivery ends when its turn does not answer: stopped from the web, and a model
- * request that fails after the library's retries.
- *
- * The same four deliveries run twice, with the `github` switch off (the session lives in `owner`,
- * which is main's behaviour) and on (the session has an object of its own), through the real webhook
- * entry and the real abort route. Every assertion is the SAME on both sides and pinned from the
- * switch-off run: what a stop or a failure leaves behind is main's, not a second behaviour the
- * object happens to have.
- *
- * What is pinned, for an automatic review and for a `/dolly` comment thread: no review COMMENT and
- * no reply is posted; the reactions are exactly the acknowledgement admission makes; no hand-off
- * round is recorded or posted; the delivery ends in main's own terminal state; and the pull
- * request's NEXT head is still reviewed, so the review join never waits for ever on a dead review.
- *
- * Real Durable Objects, real storage and the real Worker routes. Only the provider and GitHub are
- * mocked (test/titles.ts and the fixture below), as in every other ingress test.
- */
-
 const pair = await crypto.subtle.generateKey(
   {
     name: "RSASSA-PKCS1-v1_5",
@@ -83,7 +64,6 @@ async function signature(body: string) {
   );
 }
 
-/** One webhook delivery, signed and sent through the ingress the way GitHub sends it. */
 async function hook<A>(value: A, event = "issue_comment") {
   const body = JSON.stringify(value);
 
@@ -141,7 +121,6 @@ const automationApi = (path: string, method: string, body?: Json) =>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-/** A Codex Responses stream answering `text`. */
 function stream(text: string) {
   const item = {
     type: "message",
@@ -176,13 +155,8 @@ function stream(text: string) {
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** How the model answers while the delivery that must not answer is running. */
 type Model = "stall" | "fail" | "answer";
 
-/**
- * GitHub's side of one case, and the model's: what was posted, reacted to, and asked of the model.
- * `head` is the pull request's current head, which a review re-reads before it posts.
- */
 function fixture(config: { model: () => Model }) {
   const posted: string[] = [];
   const reviews: { number: number; body: { commit_id: string; body: string } }[] = [];
@@ -207,7 +181,6 @@ function fixture(config: { model: () => Model }) {
           ),
         );
 
-      // A server failure the generation retries: the payload is the provider's error shape.
       if (mode === "fail")
         return Response.json(
           { error: { type: "server_error", message: "The inference service is overloaded." } },
@@ -255,8 +228,6 @@ function fixture(config: { model: () => Model }) {
         },
       ]);
 
-    // What the posting code reads before a review goes up: a ready pull request, so the reviewer's
-    // own verdict stands.
     if (parsed.pathname === "/graphql" && String(init?.body).includes("isDraft"))
       return Response.json({
         data: {
@@ -291,7 +262,6 @@ function fixture(config: { model: () => Model }) {
         },
       });
 
-    // What a review reads besides the diff: the PR's description, conversation and threads.
     if (parsed.pathname === "/graphql")
       return Response.json({
         data: {
@@ -340,7 +310,6 @@ function fixture(config: { model: () => Model }) {
   return { posted, reviews, reactions, prompts, state };
 }
 
-/** The thread's record in `owner`. */
 function threadOf(key: string) {
   return runInDurableObject(owner(), (agent) =>
     agent["harness"]
@@ -349,15 +318,9 @@ function threadOf(key: string) {
   );
 }
 
-/**
- * The delivery's own task state, wherever it is hosted: `owner` for a thread hosted here, or the
- * session object that took it.
- */
 async function stateOf(delivery: GitHubDelivery) {
   const record = await threadOf(githubThreadKey(delivery));
 
-  // A thread in an object of its own: `owner` keeps no receipt (the delivery is durable in the
-  // thread's inbox), so the task is the one the session's own reply cache names for this delivery.
   if (record?.publicId)
     return await runInDurableObject(
       env.AGENT.getByName(sessionObjectNameOf(record.publicId)),
@@ -384,7 +347,6 @@ async function stateOf(delivery: GitHubDelivery) {
   );
 }
 
-/** The pull request's hand-off record: rounds and the last review handed off. */
 function handoffsOf() {
   return runInDurableObject(owner(), (agent) =>
     agent["harness"]
@@ -393,17 +355,13 @@ function handoffsOf() {
   );
 }
 
-/** The switch this change is gated by; the same delivery runs with it off and on. */
 async function setSwitch(hosted: boolean) {
   await runInDurableObject(owner(), (agent) =>
     agent.setSessionObjects(false, undefined, hosted ? { github: true } : {}),
   );
 }
 
-/** The session the thread's record names: a conversation here, a public id in an object. */
 async function sessionIdOf(delivery: GitHubDelivery) {
-  // The inbox's own drain creates the session and writes the record that names it, so the record
-  // appears a moment after the webhook's 202.
   const found = await expect
     .poll(
       async () => {
@@ -423,10 +381,6 @@ async function sessionIdOf(delivery: GitHubDelivery) {
   throw new Error("No session recorded for the thread");
 }
 
-/**
- * Main's outcome for one delivery, pinned from the switch-off run and asserted on both sides.
- * `state` is the delivery task's own stored state; `reactions` is every reaction GitHub was sent.
- */
 type Pinned = {
   state: unknown;
   reactions: string[];
@@ -461,7 +415,6 @@ beforeEach(async () => {
       refresh: "test-refresh",
       expires: Date.now() + 3_600_000,
     });
-    // No fallback target: a failed request ends the run, it does not move to another model.
     await state.storage.delete("credential:anthropic");
     await state.storage.delete("credential:claude-code");
   });
@@ -475,7 +428,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** The `/dolly` comment of the case, and the one after it. */
 function comment(commentId = 123): GitHubDelivery {
   return {
     installationId: 7,
@@ -487,7 +439,6 @@ function comment(commentId = 123): GitHubDelivery {
   };
 }
 
-/** The reviewed head of the case, and the push after it. */
 function review(sha: string): GitHubDelivery {
   return {
     kind: "review",
@@ -499,11 +450,6 @@ function review(sha: string): GitHubDelivery {
   };
 }
 
-/**
- * One case: a delivery whose turn is stopped from the web, or whose model request fails, on one
- * side of the switch. Answers what main leaves behind: the delivery's own state, every reaction
- * GitHub was sent, and how many model requests the dead turn made.
- */
 async function stoppedTurn(
   hosted: boolean,
   kind: "comment" | "review",
@@ -535,13 +481,11 @@ async function stoppedTurn(
 
   expect(sent.status).toBe(202);
 
-  // The turn is running: the model has been asked once.
   await expect.poll(() => prompts.length, { timeout: 40_000 }).toBe(1);
 
   const id = await sessionIdOf(delivery);
 
   if (how === "abort") {
-    // Stopped from the web, through the same route a person's stop takes.
     expect(
       (await SELF.fetch(`https://worker/api/sessions/${id}/abort`, { method: "POST", headers }))
         .status,
@@ -550,11 +494,6 @@ async function stoppedTurn(
     model = "answer";
   }
 
-  // A failure runs out the library's own retries first, so the model keeps failing until the
-  // delivery is terminal; only then is every further request answered, and nothing waits on the
-  // dead turn.
-  // The delivery must have a task at all: `not.toContain("running")` alone passes vacuously on
-  // "no-task", which is exactly the state a lost delivery leaves behind.
   await expect.poll(async () => stateOf(delivery), { timeout: 60_000 }).not.toBe("no-task");
 
   await expect
@@ -569,7 +508,6 @@ async function stoppedTurn(
     modelRequests: prompts.length,
   };
 
-  // Nothing was posted for a turn that never answered, and no round was recorded or posted.
   expect(posted).toEqual([]);
   expect(reviews).toEqual([]);
 
@@ -578,7 +516,6 @@ async function stoppedTurn(
   expect(handoffs?.lastReview).toBeUndefined();
   expect(handoffs?.rounds ?? 0).toBe(0);
 
-  // The next head is still reviewed: the review join does not wait for ever on the dead one.
   if (kind === "review") {
     state.head = sha2;
     expect((await hook(pullPayload("synchronize", sha2), "pull_request")).status).toBe(202);
@@ -589,8 +526,6 @@ async function stoppedTurn(
 
     expect(reviews.map((reviewed) => reviewed.body.commit_id)).toEqual([sha2]);
   } else {
-    // A `/dolly` thread whose turn was stopped or failed still answers the next comment: the stop
-    // ended one delivery, not the session.
     expect(
       (
         await hook(
@@ -606,10 +541,8 @@ async function stoppedTurn(
   return pinned;
 }
 
-/** A stopped delivery's own task, as main ends it: the conversation's background work is aborted. */
 const ABORTED = { status: "terminal", outcome: { status: "aborted" } };
 
-/** A turn whose request failed after the library's retries: main's own reason, not a retry. */
 const FAILED = {
   status: "terminal",
   outcome: {
@@ -618,27 +551,15 @@ const FAILED = {
   },
 };
 
-/** The acknowledgement admission makes, and nothing else: no "done" reaction for a dead turn. */
 const commentEyes = ["eyes:/repos/example/project/issues/comments/123/reactions"];
 
 const reviewEyes = ["eyes:/repos/example/project/issues/8/reactions"];
 
-/** The four cases, as the keys of the measurement table below. */
 type Case = "comment:abort" | "review:abort" | "comment:fail" | "review:fail";
 
-/**
- * Main's outcome for each case, MEASURED with the switch off (the session in `owner`) and asserted
- * unchanged by BOTH sides. Filling this table from a switch-off run is the point: what a stop or a
- * failed request leaves behind is main's behaviour, and the object-hosted run must produce exactly
- * it — the same delivery state, the same reactions, the same number of model requests.
- */
 const PINNED = {
-  // A stop aborts the delivery's own task (it is background work of this conversation), which is
-  // how main ends it: one aborted outcome, the acknowledgement, and the one request that was cut.
   "comment:abort": { state: ABORTED, reactions: commentEyes, modelRequests: 1 },
   "review:abort": { state: ABORTED, reactions: reviewEyes, modelRequests: 1 },
-  // A failed request ends the run after the library's three retries, so four requests; the delivery
-  // task then ends failed with its own message rather than being retried into a second turn.
   "comment:fail": { state: FAILED, reactions: commentEyes, modelRequests: 4 },
   "review:fail": { state: FAILED, reactions: reviewEyes, modelRequests: 4 },
 } satisfies Record<Case, Pinned>;

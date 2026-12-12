@@ -1,3 +1,4 @@
+import type { ReviewOutcome } from "./session-facts";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   AgentDoc,
@@ -689,7 +690,7 @@ const isEventTrigger = (trigger: Trigger): trigger is AutomationEvent =>
   AUTOMATION_EVENTS.some((event) => event === trigger);
 
 /** How an event run's task ended, as a run status; still running while the task is live. */
-function eventRunOutcome(task: TaskRecord): Pick<AutomationRun, "status" | "error"> {
+export function eventRunOutcome(task: TaskRecord): Pick<AutomationRun, "status" | "error"> {
   if (!task) return { status: "failed", error: "The run ended without reporting back" };
 
   if (task.state.status !== "terminal") return { status: "running" };
@@ -722,14 +723,19 @@ export async function recordEventRun(
     trigger: AutomationEvent;
     at: number;
     summary: string;
-    conversationId: ConversationId;
-    taskId: TaskId<null>;
-  },
+  } & ({ conversationId: ConversationId; taskId: TaskId<null> } | { publicId: string }),
 ) {
   if (!Object.hasOwn((await tx.doc(AutomationIndex)).automations, id)) return;
   const state = (await tx.doc(AutomationDoc, id, null)).state;
 
   if (!state) return;
+
+  if ("publicId" in run) {
+    if (state.automation.event !== "pull_request" || run.trigger !== "pull_request") return;
+
+    if (state.runs.some((existing) => existing.key === run.key)) return;
+  }
+
   state.runs.unshift({ ...run, status: "running" });
 
   for (let index = state.runs.length - 1; state.runs.length > RUN_HISTORY && index >= 0; index--) {
@@ -1043,6 +1049,12 @@ async function admit(
         continue;
       }
 
+      if (run.trigger === "pull_request" && run.publicId !== undefined) {
+        if (runtime.objectLive.get(run.key) !== false) running.push(run);
+
+        continue;
+      }
+
       // A run in an object of its own has no task here: its object settles its row when its turn
       // ends (`settleRunBySession`), and this is the fallback for one that never did — asked before
       // the commit, from the object that hosts it, and for a claim whose creation never recorded a
@@ -1252,6 +1264,7 @@ export type AutomationHost = {
    * storage operation per run for asking.
    */
   objectRuns: AutomationObjectRuns;
+  reviewOutcome: (publicId: string) => Promise<ReviewOutcome | undefined>;
 };
 
 /** Reads that race a concurrent change are retried this many times. */
@@ -1398,8 +1411,15 @@ export class Automations {
         const listed = shown.runs[index]!;
 
         // By the run's own trigger, not the definition's: an edit may have changed that since.
-        if (run.status !== "running" || run.taskId === undefined || !isEventTrigger(run.trigger))
-          return listed;
+        if (run.status !== "running" || !isEventTrigger(run.trigger)) return listed;
+
+        if (run.trigger === "pull_request" && run.publicId !== undefined) {
+          const outcome = await this.host.reviewOutcome(run.publicId);
+
+          return outcome === undefined ? listed : { ...listed, ...outcome };
+        }
+
+        if (run.taskId === undefined) return listed;
 
         return {
           ...listed,
@@ -1534,6 +1554,12 @@ export class Automations {
 
     for (const run of state.runs) {
       if (run.status !== "running" || run.taskId !== undefined) continue;
+
+      if (run.trigger === "pull_request" && run.publicId !== undefined) {
+        live.set(run.key, (await this.host.reviewOutcome(run.publicId)) === undefined);
+
+        continue;
+      }
 
       // A claim whose creation is still in flight is live whatever it has recorded so far: the
       // window between its commit and the first prompt is milliseconds long, and reading it as dead

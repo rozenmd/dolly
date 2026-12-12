@@ -828,7 +828,6 @@ it("records and returns a fallback for a session in its own object, as for one o
   const text = async () =>
     (await SELF.fetch(`https://worker/api/sessions/${session.id}`, { headers })).text();
 
-  // The object recorded the same start an owner-hosted session records.
   await expect
     .poll(text, { timeout: 15_000 })
     .toContain("Switched from gpt-6-sol to claude-opus-5-5");
@@ -846,7 +845,6 @@ it("records and returns a fallback for a session in its own object, as for one o
   const later = Date.now() + 16 * 60_000;
   const now = vi.spyOn(Date, "now").mockImplementation(() => later);
 
-  // The return is the object's own alarm, exactly as it is for a session `owner` hosts.
   await runDurableObjectAlarm(env.AGENT.getByName(sessionObjectNameOf(session.id)));
   now.mockRestore();
 
@@ -1510,9 +1508,6 @@ it("reviews a new pull request in an enrolled repository once, posting the answe
 }, 30_000);
 
 it("starts a /dolly command's session in an object of its own, and delivers it once", async () => {
-  // The switch on: the thread's first delivery creates a session in an object of its own, `owner`
-  // writes the thread's record, and the delivery runs in that object. The same delivery again — a
-  // GitHub redelivery — is the same task, and the same one answer.
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -1615,12 +1610,9 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
 
   expect((await hook(payload)).status).toBe(202);
 
-  // The answer is posted once, from the session's own object.
   await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(1);
   expect(posted[0]).toContain("Read it.");
 
-  // The session lives in an object of its own: its id is the 16-character form, `owner` keeps the
-  // thread's record with no conversation of its own, and the delivery it took is recorded once.
   const thread = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     agent["harness"]
       .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
@@ -1630,8 +1622,6 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   expect(thread?.publicId).toHaveLength(16);
   expect(thread?.id).toBeUndefined();
 
-  // `owner` writes nothing per delivery: the receipt is the thread's inbox, whose for-ever `seen`
-  // key is the dedupe that answers a redelivery without a second turn.
   const inbox = (deliveryKey: string) =>
     runInDurableObject(
       env.GITHUB_INBOX.getByName(githubInboxName("example/project#3")),
@@ -1641,19 +1631,13 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   expect(await inbox("123")).toBeGreaterThan(0);
   expect(Object.keys(thread?.events ?? {})).toEqual([]);
 
-  // A redelivery of the same comment: no second turn, no second answer.
   expect((await hook(payload)).status).toBe(202);
   await new Promise((resolve) => setTimeout(resolve, 500));
   expect(posted).toHaveLength(1);
 
-  // One acknowledgement ("eyes") and one "done" ("rocket"), and never a second of either: the
-  // redelivery started no second turn.
   expect(reactions.filter((reaction) => reaction.startsWith("eyes:"))).toHaveLength(1);
   expect(reactions.filter((reaction) => reaction.startsWith("rocket:"))).toHaveLength(1);
 
-  // The switch off again changes nothing for a thread that already has its session in an object:
-  // the switch decides where a NEW thread's session starts. A later comment on the same pull
-  // request is delivered to the same session, and answered there.
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     agent.setSessionObjects(false, undefined, {}),
   );
@@ -1670,7 +1654,6 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   await expect.poll(() => posted, { timeout: 20_000 }).toHaveLength(2);
   expect(posted[1]).toContain("Read it.");
 
-  // Still one session: the second comment joined the thread's, it did not create one.
   const hosted = await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     agent["harness"]
       .snapshot(GitHubThreads, BACKGROUND_CONTEXT)
@@ -1681,8 +1664,6 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
   expect(await inbox("124")).toBeGreaterThan(0);
   expect(Object.keys(hosted?.events ?? {})).toEqual([]);
 
-  // A record this build cannot read names no session: instead of refusing every delivery to the
-  // thread for ever, it is dropped and the thread is recovered as one `owner` hosts.
   await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
     agent["harness"].commit(async (tx) => {
       const state = await tx.doc(GitHubThreads);
@@ -1715,10 +1696,6 @@ it("starts a /dolly command's session in an object of its own, and delivers it o
 }, 60_000);
 
 it("reviews a pull request from a session in its own object, prompt and hand-off in owner", async () => {
-  // A reviewed head whose session lives in an object of its own: `owner` decides the prompt
-  // (`githubPrompt`) and runs the hand-off (`githubHandoff`); the object pins its own checkout,
-  // submits, waits, and posts the review. The review is posted once, and its round is recorded in
-  // `owner` exactly where a thread `owner` hosts records it.
   const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -1818,8 +1795,6 @@ it("reviews a pull request from a session in its own object, prompt and hand-off
         { filename: "src/flag.ts", status: "added", additions: 1, deletions: 0, patch: "+x" },
       ]);
 
-    // What the posting code reads before a review goes up: a ready pull request, so the reviewer's
-    // own verdict stands.
     if (parsed.pathname === "/graphql" && String(init?.body).includes("isDraft"))
       return Response.json({
         data: {
@@ -1854,7 +1829,6 @@ it("reviews a pull request from a session in its own object, prompt and hand-off
         },
       });
 
-    // What a review reads besides the diff: the PR's description, conversation and threads.
     if (parsed.pathname === "/graphql")
       return Response.json({
         data: {
@@ -1898,7 +1872,6 @@ it("reviews a pull request from a session in its own object, prompt and hand-off
 
   await expect.poll(() => reviews, { timeout: 30_000 }).toHaveLength(1);
 
-  // A review of the head that was queued, with the verdict line stripped from what people read.
   expect(reviews[0]).toEqual({
     number: 8,
     body: {
@@ -1910,12 +1883,9 @@ it("reviews a pull request from a session in its own object, prompt and hand-off
   });
   expect(reviews[0].body.body).not.toContain("VERDICT");
 
-  // The prompt was `owner`'s: the review automation's instructions, the diff and the review rules.
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).toContain("rigorous, codebase-aware review");
 
-  // And the review's own round is recorded where `owner` records every review's, with the verdict
-  // the session ended on: the hand-off ran there, from the session's own object.
   await expect
     .poll(
       () =>

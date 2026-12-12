@@ -119,13 +119,8 @@ const OWNER_CALLS: readonly OwnerCall[] = [
   { rpc: "cancelFrom", caller: { at: "argument", index: 0 } },
   { rpc: "recordsChild", caller: { at: "argument", index: 0 } },
   { rpc: "sessionFacts", caller: { at: "field", field: "publicId" } },
-  // A GitHub delivery's session asking `owner` for its prompt, and handing a posted review back
-  // (githubPrompt / githubHandoff in agent.ts): the caller is the session `owner`'s thread record
-  // names, and nothing else in the call says who it is.
   { rpc: "githubPrompt", caller: { at: "argument", index: 0 } },
   { rpc: "githubHandoff", caller: { at: "argument", index: 0 } },
-  // A review's own object telling `owner` its delivery ended, so the reviews its record says were
-  // waiting on it are nudged (notifyReviewEnded in agent.ts): the caller is the thread's session.
   { rpc: "githubReviewEnded", caller: { at: "argument", index: 0 } },
   { rpc: "childRunFailed", caller: { at: "field", field: "childPublicId" } },
   { rpc: "pullOwned", caller: { at: "field", field: "sessionPublicId" } },
@@ -193,14 +188,6 @@ const SEAM_METHODS = SEAM_CALLS.map((call) => call.seam).sort();
  */
 const CHILD_CALLS = new Set(["sessionFacts", "ownerMcp", "recordsChild"]);
 
-/**
- * The inventory's RPCs no run of this test can reach: a GitHub delivery's session is the only caller
- * of these three, and each needs a webhook admission and a session in an object of its own. They are
- * watched like the rest (a call naming another session would be seen here), and
- * test/session-github-rpc.test.ts calls `githubPrompt` and `githubHandoff` with the thread's own
- * session and with a stranger, while the review-end test below drives `githubReviewEnded` from the
- * thread's own session and from a stranger.
- */
 const GITHUB_ONLY = new Set(["githubPrompt", "githubHandoff", "githubReviewEnded"]);
 
 /** The inventory's RPCs that carry a caller identity, sorted: one watcher per entry. */
@@ -280,15 +267,7 @@ it("refuses to adopt as a session the object is not, and writes nothing", async 
   expect(await conversations(name)).toEqual([]);
 });
 
-/**
- * The review-end RPC a GitHub delivery's session makes at its turn end: `owner` authorises it from
- * its own `GitHubThreads` record (`threads[threadKey].publicId`), and nothing in the call can say
- * otherwise. Both calls below are made from real session objects, each with the identity it reads
- * from its own adoption record, which is how `notifyReviewEnded` writes the call: the thread's own
- * session is accepted and wakes the review waiting on it, a stranger is refused and wakes nobody.
- */
 it("refuses a review end from a session object its thread record does not name", async () => {
-  // One reviewed head's thread key, the form `githubThreadKey` writes: `review:<repo>#<n>@<sha>`.
   const thread = `review:octo/app#7@${"a".repeat(40)}`;
 
   const host = await adoptedSession();
@@ -296,16 +275,11 @@ it("refuses a review end from a session object its thread record does not name",
 
   await recordReviewThread(thread, host.publicId);
 
-  // The review waiting on this one: `owner`'s own record of the same pull request's next head, whose
-  // object is what an accepted review end nudges — and what a stranger's end must not reach.
   await recordReviewThread(`review:octo/app#7@${"b".repeat(40)}`, mintPublicId(), thread);
 
   const rpc = vi.spyOn(Agent.prototype, "githubReviewEnded");
   const nudged = vi.spyOn(Agent.prototype, "nudgeReview");
 
-  // The stranger's own object asks with the identity it stores, exactly as its turn end would: the
-  // thread's record names another session, so `owner` refuses before it reads a waiting review and
-  // wakes nobody — an object cannot end another session's review whatever it says about itself.
   const strangerCaller = await runInDurableObject(stranger.stub, async (agent: Agent) => {
     const own = agent["callerName"]();
 
@@ -318,8 +292,6 @@ it("refuses a review end from a session object its thread record does not name",
   expect(strangerCaller.refused).toEqual({ ok: false });
   expect(nudged.mock.calls).toEqual([]);
 
-  // The host's own object, through the call site itself: the value that travels as the caller is
-  // that object's own record, never a name the call is handed.
   const hostCaller = await runInDurableObject(host.stub, async (agent: Agent) => {
     await agent["notifyReviewEnded"](thread, "identity-review-ended");
 
@@ -328,9 +300,6 @@ it("refuses a review end from a session object its thread record does not name",
 
   expect(rpc.mock.calls.map(([caller]) => caller)).toEqual([strangerCaller.caller, hostCaller]);
 
-  // And the host's end was accepted, not merely sent: `owner` nudged the waiting review's object. A
-  // call it refuses nudges nobody, so this is what says the authorisation above can say yes — the
-  // refusal test alone would also pass if `owner` refused everyone.
   expect(nudged.mock.calls).toHaveLength(1);
 });
 
@@ -505,8 +474,7 @@ it("names its own id, never another session's, on every call its tools make to o
   expect(observed.with(bId)).toEqual([]);
 
   // And it is not merely absent: every explicit site and the four former-id seam methods really ran
-  // with A's id, so the assertion above has something to be about — except the GitHub-only calls,
-  // which need a delivery session (their own test makes both).
+  // with A's id, so the assertion above has something to be about.
   expect(observed.with(aId).sort()).toEqual(CALLER_RPCS.filter((rpc) => !GITHUB_ONLY.has(rpc)));
 
   // The rule over the whole run: every call of every watched RPC names A, except the three the
@@ -758,11 +726,6 @@ function home(publicId: string) {
   return env.AGENT.getByName(sessionObjectNameOf(publicId));
 }
 
-/**
- * A real session object that has adopted: its own stored identity is what `callerName()` reads, and
- * what a call site hands `owner` as the caller. It runs nothing, so no model is reached: the
- * review-end RPC answers from `owner`'s own records alone.
- */
 async function adoptedSession() {
   const publicId = mintPublicId();
   const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
@@ -773,12 +736,6 @@ async function adoptedSession() {
   return { publicId, stub };
 }
 
-/**
- * Record that `thread`'s session lives in an object of its own, as the creation path does before its
- * publication: the `GitHubThreads` record with `publicId` and no conversation. It is the only thing
- * `owner` authorises a review end by; `waitingOn` names the thread whose end this review waits for,
- * the record an accepted end nudges that session's object by.
- */
 function recordReviewThread(thread: string, publicId: string, waitingOn?: string) {
   return runInDurableObject(env.AGENT.getByName("owner"), (agent: Agent) =>
     agent["harness"].commit(async (tx) => {

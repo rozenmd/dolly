@@ -22,26 +22,6 @@ import { sessionObjectNameOf } from "./session-id";
 import { ACCESS, connectApp, messageText, scripted, type Step, type ToolArguments } from "./parity";
 import { mockFetch } from "./titles";
 
-/**
- * Parity, MEASURED: what a GitHub-started session may do, with its session in `owner` (the `github`
- * switch off - main's behaviour) and in an object of its own (the switch on).
- *
- * One scenario per kind of GitHub-started session, driven the way a real session of that kind is:
- * the delivery arrives through the real webhook entry, its session is created by the real creation
- * path, and the scripted model calls each capability as a tool in the delivery's own turn. What is
- * compared is what the model saw - the tool result of every call, in order - plus the session's
- * sidebar row and whether the sidebar list carries it. Both sides run from an empty store, so an
- * observation that is equal is equal because the behaviour is.
- *
- * The capabilities are the ones the audit lists: the read-only tool set of a review, pull-request
- * writes (its own review, the pull request itself, ready and draft), the `dolly` tool's reads of
- * other sessions, send / status / wait to another session, `spawn_task`, `ask_owner`, the `mcp`
- * tool, scheduling, a CI wait, `connections`, and the row.
- *
- * The fake provider and GitHub are the only mocks: every tool runs for real in the object that
- * hosts the session, and every answer is the answer main gives.
- */
-
 const pair = await crypto.subtle.generateKey(
   {
     name: "RSASSA-PKCS1-v1_5",
@@ -146,18 +126,10 @@ const automationApi = (path: string, method: string, body?: Json) =>
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-/** What a tool call produced, as the model read it. */
 type ToolFacts = { tool: string; isError: boolean; text: string };
 
-/** One capability the audit lists, as the call that exercises it. */
 type Capability = { name: string; call: { name: string; arguments: () => ToolArguments } };
 
-/**
- * Every capability, in the order the scripted turn calls them. The steps are the same for every
- * kind and both sides: a review is refused the tools its allowlist leaves out and the writes its
- * pinned review does not cover, and a comment thread runs them - and both must answer as they do
- * with the session in `owner`.
- */
 function capabilities(other: string): Capability[] {
   return [
     {
@@ -279,7 +251,6 @@ function capabilities(other: string): Capability[] {
   ];
 }
 
-/** A Codex Responses stream answering `text`, and one calling a tool. */
 function answer(text: string) {
   return stream({
     type: "message",
@@ -371,7 +342,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** A GitHub fixture: the App's calls, and the pull request the session is working on. */
 function github() {
   const posted: string[] = [];
   const reviews: { body: string; event: string }[] = [];
@@ -532,15 +502,12 @@ function github() {
   return { handler, posted, reviews, patches };
 }
 
-/** One model request's `input`, the part `asks` reads: an array of items or a plain string. */
 const ProviderInput = Schema.Struct({
   input: Schema.optional(Schema.Union([Schema.Array(Schema.Unknown), Schema.String])),
 });
 
-/** An input item that is a user turn. */
 const UserItem = Schema.Struct({ role: Schema.Literal("user") });
 
-/** Whether a model request's user message is `prompt` (a run this scenario did not script). */
 function asks(init: RequestInit | undefined, prompt: string): boolean {
   const body = init?.body;
 
@@ -567,7 +534,6 @@ function asks(init: RequestInit | undefined, prompt: string): boolean {
   return input.some((item) => Schema.is(UserItem)(item) && JSON.stringify(item).includes(prompt));
 }
 
-/** The thread's record in `owner`, and the id the session has there. */
 function threadOf(delivery: GitHubDelivery) {
   return runInDurableObject(owner(), (agent) =>
     agent["harness"]
@@ -576,7 +542,6 @@ function threadOf(delivery: GitHubDelivery) {
   );
 }
 
-/** The delivery's own task state, wherever it is hosted: how the turn's end is observed. */
 async function deliveryState(delivery: GitHubDelivery) {
   const record = await threadOf(delivery);
   const taskId = record?.events[deliveryKey(delivery)];
@@ -602,9 +567,6 @@ async function deliveryState(delivery: GitHubDelivery) {
 }
 
 async function selfOf(delivery: GitHubDelivery): Promise<{ id: string; hosted: boolean }> {
-  // The webhook's 202 means the delivery is durable in its thread's inbox; the session it creates
-  // (and the record that names it) is written by the inbox's own drain, so the record appears a
-  // moment later. Poll for it rather than assuming the admission created it inline.
   const found = await expect
     .poll(
       async () => {
@@ -624,12 +586,10 @@ async function selfOf(delivery: GitHubDelivery): Promise<{ id: string; hosted: b
   throw new Error("the thread's record names no session");
 }
 
-/** The object that hosts the session: `owner`, or the object the record names. */
 function hostingId(id: string, hosted: boolean) {
   return hosted ? env.AGENT.getByName(sessionObjectNameOf(id)) : owner();
 }
 
-/** The session's transcript, read from the object that hosts it. */
 async function toolResults(id: string, hosted: boolean): Promise<ToolFacts[]> {
   const text = await hostingId(id, hosted).transcript(id);
 
@@ -647,7 +607,6 @@ async function toolResults(id: string, hosted: boolean): Promise<ToolFacts[]> {
     }));
 }
 
-/** `owner`'s sidebar row for the session, through the route the web app reads. */
 async function rowOf(id: string) {
   const response = await SELF.fetch(`https://worker/api/sessions/${id}/row`, { headers });
   const text = await response.text();
@@ -667,7 +626,6 @@ async function rowOf(id: string) {
       };
 }
 
-/** Whether the sidebar list carries the session, and under what title. */
 async function listedAs(id: string) {
   const response = await SELF.fetch("https://worker/api/sessions", { headers });
   const text = await response.text();
@@ -686,12 +644,6 @@ async function listedAs(id: string) {
   };
 }
 
-/**
- * One scope's answer for this session: whether the list carries it, and the counts it sent beside
- * the rows (`X-Dolly-Counts`, `X-Dolly-Pinned`). The counts are compared as the headers themselves:
- * two homes that classify one session the same way answer byte for byte, and a home that disagrees
- * cannot hide it behind a decode.
- */
 async function scoped(scope: "active" | "archived" | "reviews", id: string) {
   const response = await SELF.fetch(`https://worker/api/sessions?scope=${scope}`, { headers });
   const text = await response.text();
@@ -709,7 +661,6 @@ async function scoped(scope: "active" | "archived" | "reviews", id: string) {
   };
 }
 
-/** The child id a `spawn_task` result names: its address, spelled differently by each host. */
 function spawnedChild(results: readonly { text: string }[]): string | undefined {
   const spawned = results
     .map((result) => /Spawned task `([^`]+)`/.exec(result.text)?.[1])
@@ -718,12 +669,9 @@ function spawnedChild(results: readonly { text: string }[]): string | undefined 
   return spawned;
 }
 
-/** Every id, time and token this run minted, replaced so two sides compare by what they mean. */
 function normalise(value: string, ids: readonly string[], child?: string) {
   let text = value;
 
-  // A spawned child is named by its conversation id in `owner` and by its public id in an object:
-  // both are that child's address (`task_status`, `wait_for` resolve either), so both read the same.
   if (child !== undefined && child.length > 0)
     text = text
       .split(`\`${child}\``)
@@ -735,8 +683,6 @@ function normalise(value: string, ids: readonly string[], child?: string) {
     if (id.length > 0 && !/^\d+$/.test(id)) {
       const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-      // An id where an id is used: as a whole value, backticked, quoted, or in a branch name. A
-      // bare number is never replaced: `owner` names a local session by its small conversation id.
       if (text.trim() === id) text = "<id>";
       else
         text = text
@@ -745,23 +691,16 @@ function normalise(value: string, ids: readonly string[], child?: string) {
           .replace(new RegExp(`dolly/session-${escaped}\\b`, "g"), "dolly/session-<id>");
     }
 
-  return (
-    text
-      // A session's own link names it: the same session, spelled as the worker's route spells it.
-      .replace(/\/session\/[0-9a-z-]+/g, "/session/<id>")
-      .split(ACCESS)
-      .join("<access>")
-      .replace(/\btool:\d+\b/g, "tool:<task>")
-      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
-      .replace(/\b\d{13}\b/g, "<ms>")
-      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<time>")
-  );
+  return text
+    .replace(/\/session\/[0-9a-z-]+/g, "/session/<id>")
+    .split(ACCESS)
+    .join("<access>")
+    .replace(/\btool:\d+\b/g, "tool:<task>")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+    .replace(/\b\d{13}\b/g, "<ms>")
+    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<time>");
 }
 
-/**
- * One kind of GitHub-started session, one side of the switch: the delivery through the real
- * webhook entry, every capability called in its own turn, and what the model and `owner` saw.
- */
 async function observe(kind: "review" | "comment", hosted: boolean) {
   const other = await owner().createSession({});
   const otherId = "id" in other ? other.id : "";
@@ -795,17 +734,11 @@ async function observe(kind: "review" | "comment", hosted: boolean) {
 
   const script = scripted(steps);
 
-  // One fake network for the whole scenario: the provider answers the scripted turn, and every
-  // other call is the GitHub App's.
   mockFetch(async (input, init) => {
     const request = new Request(input, init);
 
     if (new URL(request.url).hostname !== "api.openai.com") return githubCalls.handler(input, init);
 
-    // A run this scenario did not script - a worker, or another session it wrote to - answers,
-    // so it never eats a capability step. Only a request whose own USER message is one of those
-    // prompts is such a run: the session under test carries them in tool calls and results, which
-    // must not be mistaken for one.
     if (asks(init, "Parity child") || asks(init, "Parity: hello"))
       return answer("Not the session under test");
 
@@ -836,17 +769,12 @@ async function observe(kind: "review" | "comment", hosted: boolean) {
     ).status,
   ).toBe(202);
 
-  // The delivery ends once the scripted turn answers and its reply (or review) is posted: the
-  // task's own terminal state is that end, whichever object hosts it.
   await expect
     .poll(async () => JSON.stringify(await deliveryState(delivery)), { timeout: 120_000 })
     .not.toContain('"running"');
 
   const self = await selfOf(delivery);
 
-  // A session in an object pushes its sidebar row after its first answered turn (`remote-facts:`),
-  // and a session in `owner` has one as soon as its conversation exists: wait for the push so the
-  // row and the list are compared once both sides have one, not half way through a coalesced write.
   if (self.hosted)
     await expect
       .poll(
@@ -886,10 +814,6 @@ async function observe(kind: "review" | "comment", hosted: boolean) {
   };
 }
 
-/**
- * The two refusals `connections` gives: `owner`'s own words from the tool (a GitHub thread may not
- * change Settings > Connections), and a session object's, which is offered no such tool at all.
- */
 const CONNECTIONS = {
   owner:
     "<harness>\n[error] The connections tool is only available in sessions the owner starts from the web app. Automation runs, sessions spawned by another session, read-only sessions, and Slack or GitHub threads can't change Settings > Connections.\n</harness>",
@@ -916,12 +840,6 @@ for (const kind of ["review", "comment"] as const)
     if (off === undefined || on === undefined)
       throw new Error(`the ${off === undefined ? "owner" : "session-object"} run recorded nothing`);
 
-    // The one measured difference, asserted rather than hidden: a session object is offered no
-    // `connections` tool at all (`toolsHere`), while a GitHub comment thread hosted in `owner` is
-    // offered it and refused by the tool's own gate. Both refuse; the words differ. It is the shape
-    // every session object has on main (a worker, or a web session in an object), not something this
-    // track introduced, and it is reported to the owner rather than widened or narrowed here. A
-    // review is offered neither, so both sides say the same thing there and nothing is replaced.
     const connections = (results: readonly ToolFacts[]) =>
       results.findIndex((result) => result.tool === "connections");
 
@@ -945,10 +863,6 @@ for (const kind of ["review", "comment"] as const)
       });
     }
 
-    // The scope classification and the counts, measured rather than assumed: the same review is
-    // listed under Reviews and not under Active in BOTH homes, and the session ``owner`` hosts is
-    // not double-counted because one of them lives in an object. A comment thread is the other way
-    // round. Archived carries neither, and the pinned count is the same on both sides.
     for (const home of [off, on]) {
       expect(home.scopes.reviews.listed).toBe(kind === "review");
       expect(home.scopes.active.listed).toBe(kind === "comment");
@@ -958,7 +872,6 @@ for (const kind of ["review", "comment"] as const)
       expect(home.scopes.archived.pinned).toBe("0");
     }
 
-    // Everything else is compared as it is.
     const same = on.results.map((result, index) =>
       index === at && refusedDifferently ? off.results[index] : result,
     );
