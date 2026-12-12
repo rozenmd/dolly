@@ -231,7 +231,7 @@ const RENAME_PROJECT_RULE =
 const RESOLVE_RULE = "Expected { code: 3 to 6 letters A-Z }";
 
 const CREATE_ISSUE_RULE =
-  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, epicNumber?: positive integer, requestId: UUID }, with well-formed text";
+  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, comment?: string up to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, epicNumber?: positive integer, requestId: UUID }, with well-formed text";
 
 const GET_ISSUE_RULE =
   "Expected { number: positive integer, after?: positive integer (a comment id), limit?: positive integer (capped at 100) }";
@@ -243,7 +243,7 @@ const UPDATE_ISSUE_RULE =
   "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, status?: `needs you` | `in review` | `done`, epicNumber?: positive integer or null (null clears it), by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
 
 const CREATE_EPIC_RULE =
-  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
+  "Expected { title: 1 to 200 characters, description?: string up to 20,000 characters or null, comment?: string up to 20,000 characters, author: 1 to 128 characters, authorTitle?: 1 to 200 characters, requestId: UUID }, with well-formed text";
 
 const UPDATE_EPIC_RULE =
   "Expected { number: positive integer, title?: 1 to 200 characters, description?: string up to 20,000 characters or null, by: 1 to 128 characters, byTitle?: 1 to 200 characters, comment?: 1 to 20,000 characters, requestId: UUID }, with well-formed text";
@@ -412,6 +412,8 @@ const CreateIssue = Schema.Struct({
   title: Title,
   description: Schema.optional(Schema.NullOr(Body)),
   status: Schema.optional(IssueStatus),
+  /** The comment the issue opens with, stored in the same transaction as the issue itself. */
+  comment: Schema.optional(CommentBody),
   author: SessionName,
   authorTitle: Schema.optional(Title),
   epicNumber: Schema.optional(IssueNumber),
@@ -445,6 +447,8 @@ const UpdateIssue = Schema.Struct({
 const CreateEpic = Schema.Struct({
   title: Title,
   description: Schema.optional(Schema.NullOr(Body)),
+  /** The comment the epic opens with, stored in the same transaction as the epic itself. */
+  comment: Schema.optional(CommentBody),
   author: SessionName,
   authorTitle: Schema.optional(Title),
   requestId: RequestId,
@@ -1005,6 +1009,17 @@ function kept<T>(next: T | undefined, current: T): T {
 
 function projectNotFound(code: string) {
   return new Error(`Project \`${code}\` was not found`);
+}
+
+/**
+ * The one sentence a create or an update answers when an issue is put in `needs you` without the
+ * comment that says what the person has to do. Both paths write the rule from here, so the wording
+ * cannot drift: a model or a person reads one instruction, not two.
+ */
+function needsYouNeedsComment(rule: string) {
+  return new Error(
+    `${rule} (failed: comment): moving an issue to \`needs you\` needs a comment in the same call`,
+  );
 }
 
 /**
@@ -2686,6 +2701,12 @@ export class Projects extends DurableObject<Env> {
    * class does not authenticate it. An issue opens `in review` unless the caller says otherwise; a
    * create is not a status change, so it records no `status_by`, and `done_at` is set only when it
    * opens already done.
+   *
+   * A `comment` given here is stored in the SAME transaction as the issue, so a create never leaves
+   * an issue without the comment it was opened with, and a retry replays the recorded issue answer
+   * (no second comment). An issue opened `needs you` needs that comment, exactly as an update that
+   * moves one there does: it is the one state where the person is being asked for something, so it
+   * always says what. The refusal is the update path's own wording, and it writes nothing.
    */
   async createIssue(now: number, value: typeof CreateIssue.Type): Promise<IssueAnswer> {
     const project = this.project("createIssue");
@@ -2710,8 +2731,14 @@ export class Projects extends DurableObject<Env> {
       if (input.epicNumber !== undefined && epicRow(project.sql, input.epicNumber) === undefined)
         throw epicNotFound(project.code, input.epicNumber);
 
-      const number = nextNumber(project.sql);
       const status = input.status ?? "in review";
+
+      // The same rule an update enforces, in the same words, before a number is spent or a row is
+      // written: an issue that needs the person says what it needs.
+      if (status === "needs you" && input.comment === undefined)
+        throw needsYouNeedsComment(CREATE_ISSUE_RULE);
+
+      const number = nextNumber(project.sql);
 
       const issue: IssueRecord = {
         number,
@@ -2747,6 +2774,19 @@ export class Projects extends DurableObject<Env> {
         issue.updatedAt,
         issue.doneAt,
       );
+
+      // The comment is the issue's own first one, written by the same transaction: a create that
+      // returns has both, and a retry returns the answer already recorded above without a second.
+      if (input.comment !== undefined)
+        insertComment(
+          project.sql,
+          "issue",
+          number,
+          input.comment,
+          input.author,
+          input.authorTitle ?? null,
+          at,
+        );
 
       const answer = { issue };
 
@@ -2941,9 +2981,7 @@ export class Projects extends DurableObject<Env> {
 
       // The one transition that has to explain itself: a person is being asked for something.
       if (statusChanged && status === "needs you" && input.comment === undefined)
-        throw new Error(
-          `${UPDATE_ISSUE_RULE} (failed: comment): moving an issue to \`needs you\` needs a comment in the same call`,
-        );
+        throw needsYouNeedsComment(UPDATE_ISSUE_RULE);
 
       const comment =
         input.comment === undefined
@@ -3132,6 +3170,10 @@ export class Projects extends DurableObject<Env> {
    * Open an epic. Its number comes from the sequence issues and epics share, so one number names
    * exactly one item in the project. An epic has no status of its own: every read folds one from
    * its issues (`epicStatus`), and it starts with none, which reads as `needs you`.
+   *
+   * A `comment` given here is stored in the SAME transaction as the epic (the same rule an issue
+   * create follows), so a create never returns having dropped what it was told, and a retry replays
+   * the recorded epic answer without writing a second comment.
    */
   async createEpic(now: number, value: typeof CreateEpic.Type): Promise<EpicAnswer> {
     const project = this.project("createEpic");
@@ -3161,6 +3203,17 @@ export class Projects extends DurableObject<Env> {
         at,
         at,
       );
+
+      if (input.comment !== undefined)
+        insertComment(
+          project.sql,
+          "epic",
+          number,
+          input.comment,
+          input.author,
+          input.authorTitle ?? null,
+          at,
+        );
 
       const row = epicAggregateRow(project.sql, number);
 

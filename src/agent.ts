@@ -20721,6 +20721,7 @@ export class Agent extends DurableObject<Env> {
             description: input.description === null ? null : await redactText(input.description),
           }),
           ...(input.status !== undefined && { status: input.status }),
+          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
           ...(input.epic !== undefined && input.epic !== null && { epicNumber: input.epic }),
           author: actor.id,
           requestId: requestId(),
@@ -20796,6 +20797,7 @@ export class Agent extends DurableObject<Env> {
           ...(input.description !== undefined && {
             description: input.description === null ? null : await redactText(input.description),
           }),
+          ...(input.comment !== undefined && { comment: await redactText(input.comment) }),
           author: actor.id,
           requestId: requestId(),
         });

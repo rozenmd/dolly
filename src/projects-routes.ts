@@ -1152,7 +1152,7 @@ const RenameBody = Schema.Struct({
 });
 
 const CREATE_ISSUE_RULE =
-  "Expected { title: string, description?: string, status?: `needs you` | `in review` | `done`, epic?: positive integer, requestId: UUID }";
+  "Expected { title: string, description?: string, status?: `needs you` | `in review` | `done`, comment?: string, epic?: positive integer, requestId: UUID }";
 
 /** An issue's create body; `epic` is the object's `epicNumber`. */
 const CreateIssueBody = Schema.Struct({
@@ -1160,6 +1160,8 @@ const CreateIssueBody = Schema.Struct({
   description: Schema.optional(Schema.String),
   /** The stored spelling a record answers with, not the query's `needs-you`. */
   status: Schema.optional(Schema.Literals(["needs you", "in review", "done"])),
+  /** The issue's first comment, stored by the same write; required for `needs you` by the object. */
+  comment: Schema.optional(Schema.String),
   epic: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   requestId: Schema.String.check(Schema.isUUID()),
 });
@@ -1528,6 +1530,7 @@ projectsRoutes.post("/api/projects/:code/issues", async (c) => {
         title: input.value.title,
         ...(input.value.description !== undefined && { description: input.value.description }),
         ...(input.value.status !== undefined && { status: input.value.status }),
+        ...(input.value.comment !== undefined && { comment: input.value.comment }),
         ...(input.value.epic !== undefined && { epicNumber: input.value.epic }),
         author: OWNER,
         requestId: input.value.requestId,
@@ -1709,12 +1712,15 @@ const PullsAnswer = Schema.Struct({
   removed: Schema.optional(Schema.Boolean),
 });
 
-const CREATE_EPIC_RULE = "Expected { title: string, description?: string, requestId: UUID }";
+const CREATE_EPIC_RULE =
+  "Expected { title: string, description?: string, comment?: string, requestId: UUID }";
 
 /** An epic's create body; what the title and description must be is the object's to refuse. */
 const CreateEpicBody = Schema.Struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
+  /** The epic's first comment, stored by the same write. */
+  comment: Schema.optional(Schema.String),
   requestId: Schema.String.check(Schema.isUUID()),
 });
 
@@ -1865,6 +1871,7 @@ projectsRoutes.post("/api/projects/:code/epics", async (c) => {
     c.env.PROJECTS.getByName(project.value.objectName).createEpic(Date.now(), {
       title: input.value.title,
       ...(input.value.description !== undefined && { description: input.value.description }),
+      ...(input.value.comment !== undefined && { comment: input.value.comment }),
       author: OWNER,
       requestId: input.value.requestId,
     }),

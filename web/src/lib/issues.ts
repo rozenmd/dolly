@@ -705,6 +705,8 @@ export async function createIssue(
     readonly title: string;
     readonly description?: string;
     readonly status?: IssueStatus;
+    /** The issue's first comment, stored by the same write; a `needs you` issue requires one. */
+    readonly comment?: string;
     readonly epic?: number;
   },
   requestId: string = crypto.randomUUID(),

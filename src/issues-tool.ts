@@ -61,7 +61,7 @@ export const IssuesToolInput = Schema.Struct({
   title: Schema.optional(Schema.String),
   description: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(Status),
-  /** A comment written with `create`, `update` or `epic_update`, or the body of `comment`. */
+  /** A comment written with `create`, `epic_create`, `update` or `epic_update`, or `comment`'s body. */
   comment: Schema.optional(Schema.String),
   /** The epic an issue belongs to (`create`, `update`); `null` takes it out of one. */
   epic: Schema.optional(Schema.NullOr(Number)),

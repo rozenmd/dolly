@@ -104,6 +104,9 @@ export function IssueFormModal({
 
   const [status, setStatus] = useState<IssueStatus>("needs you");
 
+  /** A new issue's first comment: the server requires one for `needs you`, and stores any. */
+  const [comment, setComment] = useState("");
+
   const [epic, setEpic] = useState(
     form.kind === "issue-edit" && form.epic !== null ? String(form.epic) : "",
   );
@@ -180,9 +183,12 @@ export function IssueFormModal({
             title: cleanTitle,
             ...(description.trim() && { description: description.trim() }),
             status,
+            ...(comment.trim() && { comment: comment.trim() }),
             ...(epic && { epic: Number(epic) }),
           },
-          idFor(`issue-create\0${project}\0${cleanTitle}\0${description}\0${status}\0${epic}`),
+          idFor(
+            `issue-create\0${project}\0${cleanTitle}\0${description}\0${status}\0${comment}\0${epic}`,
+          ),
         );
 
         done({ kind: "issue", code: project, key: created.key });
@@ -439,6 +445,19 @@ export function IssueFormModal({
                 ))}
               </select>
             </label>
+            {status === "needs you" && (
+              <label className="issue-field">
+                <span>Comment</span>
+                <textarea
+                  className="input issue-comment-input"
+                  value={comment}
+                  onChange={(event) => setComment(event.target.value)}
+                />
+                <span className="issue-field-hint">
+                  An issue that needs you says what needs doing.
+                </span>
+              </label>
+            )}
             {projectEpics.length > 0 && (
               <label className="issue-field">
                 <span>Epic</span>

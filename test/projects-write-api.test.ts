@@ -122,6 +122,7 @@ type Body = {
     author: string;
     doneAt: number | null;
   };
+  epic?: { number: number; code: string; key: string; title: string };
   comment?: {
     id: number;
     itemKind: string;
@@ -673,6 +674,98 @@ it("opens an issue, moves it and comments on it with the owner as author", async
     "Which column order do you want?",
     "Still looking.",
   ]);
+});
+
+it("keeps the comment an issue or an epic is opened with over HTTP", async () => {
+  await trackerOn();
+
+  await newProject("ACME");
+
+  const requestId = uuid();
+
+  const created = await call("POST", "/api/projects/ACME/issues", {
+    title: "Opened with a note",
+    comment: "The note",
+    requestId,
+  });
+
+  expect(created.status).toBe(201);
+  expect(created.body.issue?.number).toBe(1);
+  expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toMatchObject([
+    { body: "The note", author: "owner" },
+  ]);
+
+  // The same request id again is one issue and one comment: a retry replays the answer.
+  expect(
+    await call("POST", "/api/projects/ACME/issues", {
+      title: "Opened with a note",
+      comment: "The note",
+      requestId,
+    }),
+  ).toMatchObject({ status: 201, body: { issue: { number: 1 } } });
+  expect((await call("GET", "/api/projects/ACME/issues/1")).body.comments).toHaveLength(1);
+
+  const written = () =>
+    inObject(projectObjectName("ACME"), (sql) => ({
+      issues: count(sql, "issue"),
+      comments: count(sql, "comment"),
+      requests: count(sql, "request"),
+    }));
+
+  const before = await written();
+
+  // An issue opened `needs you` with no comment is refused in the update path's own words, and
+  // writes nothing at all.
+  const refused = await call("POST", "/api/projects/ACME/issues", {
+    title: "Needs the owner",
+    status: "needs you",
+    requestId: uuid(),
+  });
+
+  expect(refused.status).toBe(400);
+  expect(refused.body.error).toContain(
+    "(failed: comment): moving an issue to `needs you` needs a comment in the same call",
+  );
+  expect(await written()).toEqual(before);
+
+  // With the comment it opens, and the thread shows it.
+  expect(
+    await call("POST", "/api/projects/ACME/issues", {
+      title: "Needs the owner",
+      status: "needs you",
+      comment: "Say what needs doing",
+      requestId: uuid(),
+    }),
+  ).toMatchObject({ status: 201, body: { issue: { number: 2 } } });
+  expect((await call("GET", "/api/projects/ACME/issues/2")).body).toMatchObject({
+    issue: { status: "needs you" },
+    comments: [{ body: "Say what needs doing" }],
+  });
+
+  // An epic create keeps its comment too, on the epic's own thread.
+  const epicRequest = uuid();
+
+  const epic = await call("POST", "/api/projects/ACME/epics", {
+    title: "An epic with a plan",
+    comment: "The plan",
+    requestId: epicRequest,
+  });
+
+  expect(epic.status).toBe(201);
+  expect(epic.body.epic?.number).toBeDefined();
+  expect(
+    (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
+  ).toMatchObject([{ body: "The plan", itemKind: "epic" }]);
+
+  await call("POST", "/api/projects/ACME/epics", {
+    title: "An epic with a plan",
+    comment: "The plan",
+    requestId: epicRequest,
+  });
+
+  expect(
+    (await call("GET", `/api/projects/ACME/epics/${epic.body.epic?.number}`)).body.comments,
+  ).toHaveLength(1);
 });
 
 it("syncs a rename even when the client's requestId already wrote an issue", async () => {

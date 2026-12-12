@@ -2541,6 +2541,10 @@ code.summary-label {
   min-height: 90px;
   resize: vertical;
 }
+.issue-comment-input {
+  min-height: 60px;
+  resize: vertical;
+}
 .issue-form-actions {
   display: flex;
   align-items: center;

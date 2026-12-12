@@ -854,6 +854,135 @@ it("requires a non-empty comment to move an issue to needs you", async () => {
   ).resolves.toMatchObject({ issue: { status: "in review" }, comment: null });
 });
 
+it("stores the comment an issue or an epic is created with, in the same transaction", async () => {
+  const requestId = uuid();
+
+  const first = await projectObject("ACME").createIssue(NOW, {
+    title: "With a comment",
+    comment: "What needs doing",
+    author: "owner",
+    requestId,
+  });
+
+  // The comment is the issue's own first one, read back through the thread that a `get` serves.
+  await expect(
+    projectObject("ACME").getIssue({ number: first.issue.number }),
+  ).resolves.toMatchObject({
+    comments: [
+      {
+        id: expect.any(Number),
+        itemKind: "issue",
+        itemNumber: first.issue.number,
+        body: "What needs doing",
+        author: "owner",
+        authorTitle: null,
+        createdAt: NOW,
+      },
+    ],
+  });
+
+  // A retry replays the recorded answer and writes no second comment, whatever it now says.
+  await expect(
+    projectObject("ACME").createIssue(LATER, {
+      title: "Ignored on replay",
+      comment: "Ignored on replay",
+      author: "owner",
+      requestId,
+    }),
+  ).resolves.toEqual(first);
+
+  expect(
+    (await projectObject("ACME").getIssue({ number: first.issue.number })).comments,
+  ).toHaveLength(1);
+
+  // An issue opened `needs you` needs the comment that says what needs doing: the refusal is the
+  // update path's own words, and nothing is written at all (no issue, no comment, no request row,
+  // and the shared number sequence does not move).
+  const written = () =>
+    inObject(projectObjectName("ACME"), (sql) => ({
+      issues: count(sql, "issue"),
+      comments: count(sql, "comment"),
+      requests: count(sql, "request"),
+      sequence: sql
+        .exec<{ value: number }>("SELECT value FROM seq WHERE name = 'item'")
+        .toArray()[0]?.value,
+    }));
+
+  const before = await written();
+
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.createIssue(NOW, {
+        title: "Needs the owner",
+        status: "needs you",
+        author: "owner",
+        requestId: uuid(),
+      }),
+    ),
+  ).rejects.toThrow(
+    "(failed: comment): moving an issue to `needs you` needs a comment in the same call",
+  );
+  expect(await written()).toEqual(before);
+
+  // The same create with the comment succeeds, and the issue and its comment arrive together.
+  const needs = await projectObject("ACME").createIssue(NOW, {
+    title: "Needs the owner",
+    status: "needs you",
+    comment: "Say what needs doing",
+    author: "owner",
+    requestId: uuid(),
+  });
+
+  await expect(
+    projectObject("ACME").getIssue({ number: needs.issue.number }),
+  ).resolves.toMatchObject({
+    issue: { status: "needs you" },
+    comments: [{ body: "Say what needs doing", author: "owner" }],
+  });
+
+  // A comment past the cap is refused by field name, and that refusal writes nothing either.
+  const afterNeeds = await written();
+
+  await expect(
+    call(projectObjectName("ACME"), (object) =>
+      object.createIssue(NOW, {
+        title: "Too much",
+        comment: "x".repeat(20_001),
+        author: "owner",
+        requestId: uuid(),
+      }),
+    ),
+  ).rejects.toThrow(/failed: comment/);
+  expect(await written()).toEqual(afterNeeds);
+
+  // An epic create keeps its comment exactly the same way.
+  const epicRequest = uuid();
+
+  const epic = await projectObject("ACME").createEpic(NOW, {
+    title: "An epic with a plan",
+    comment: "The plan",
+    author: "owner",
+    requestId: epicRequest,
+  });
+
+  await expect(projectObject("ACME").getEpic({ number: epic.epic.number })).resolves.toMatchObject({
+    comments: [{ itemKind: "epic", itemNumber: epic.epic.number, body: "The plan" }],
+  });
+
+  await expect(
+    projectObject("ACME").createEpic(LATER, {
+      title: "Ignored on replay",
+      comment: "Ignored on replay",
+      author: "owner",
+      requestId: epicRequest,
+    }),
+  ).resolves.toEqual(epic);
+
+  expect((await projectObject("ACME").getEpic({ number: epic.epic.number })).comments).toHaveLength(
+    1,
+  );
+});
+
 it("treats a comment as activity even when no field changed, and a no-op as an answer", async () => {
   const { issue } = await newIssue("ACME", "Nothing to change", NOW);
 

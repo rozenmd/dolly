@@ -1251,6 +1251,133 @@ forEachHome(
   },
 );
 
+forEachHome(
+  "keeps the comment given on create for every status, and requires one for needs you",
+  async (home) => {
+    home.script(scripted([{ say: "Ready" }]));
+
+    await home.startWeb("File work", { answer: "Ready" });
+    await trackerOn();
+    await newProject("ACME", home.publicId);
+
+    const cases: {
+      status: string;
+      comment: boolean;
+      isError: boolean;
+      comments: number;
+      refusal: string;
+    }[] = [];
+
+    // Each round answers with its own words: `settled` waits for that answer, so two rounds cannot
+    // be read as each other.
+    for (const status of ["needs you", "in review", "done"] as const)
+      for (const withComment of [false, true]) {
+        const label = `${status} ${withComment ? "with a comment" : "with none"}`;
+
+        home.script(
+          issueCall(
+            {
+              action: "create",
+              title: label,
+              status,
+              ...(withComment && { comment: "What needs doing" }),
+              requestId: uuid(),
+            },
+            `Made ${label}`,
+          ),
+        );
+        await home.prompt("File it", { answer: `Made ${label}` });
+
+        const created = await issueResult(home);
+        // SAFETY: a create answer's `issue` is the issue record src/projects.ts describes; an error
+        // answer carries none, which is exactly what this reads.
+        const number = (created.body.issue as { number?: number } | undefined)?.number;
+        let comments = -1;
+
+        if (number !== undefined) {
+          home.script(issueCall({ action: "get", number }, `Got ${label}`));
+          await home.prompt("Get it", { answer: `Got ${label}` });
+
+          const got = await issueResult(home);
+
+          // SAFETY: a get answer's `comments` is the array of comment records src/projects.ts
+          // describes; this test counts them.
+          comments = (got.body.comments as unknown[] | undefined)?.length ?? 0;
+        }
+
+        const at = created.text.indexOf("(failed:");
+
+        cases.push({
+          status,
+          comment: withComment,
+          isError: created.isError,
+          comments,
+          refusal: at === -1 ? "" : created.text.slice(at),
+        });
+      }
+
+    // A retried create is one issue and one comment: the same request id replays the answer, and
+    // never writes the comment a second time.
+    const requestId = uuid();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      home.script(
+        issueCall(
+          {
+            action: "create",
+            title: "Retried",
+            comment: "Said once",
+            requestId,
+          },
+          `Made the retry ${attempt}`,
+        ),
+      );
+      await home.prompt("File it again", { answer: `Made the retry ${attempt}` });
+    }
+
+    const retried = await issueResult(home);
+    // SAFETY: as above: the create answer's `issue` is that record, or absent on a refusal.
+    const retriedNumber = (retried.body.issue as { number?: number } | undefined)?.number;
+
+    home.script(issueCall({ action: "get", number: retriedNumber ?? 0 }, "Got the retry"));
+    await home.prompt("Get the retry", { answer: "Got the retry" });
+
+    const retriedGet = await issueResult(home);
+
+    // SAFETY: a get answer's `comments` is the array of comment records src/projects.ts describes.
+    const retryComments = (retriedGet.body.comments as unknown[] | undefined)?.length ?? 0;
+
+    return {
+      cases,
+      retryComments,
+      issues: (await projectObject("ACME").listIssues({})).issues.length,
+    };
+  },
+  {
+    baseline: (observation) => {
+      expect(observation).toEqual({
+        cases: [
+          {
+            status: "needs you",
+            comment: false,
+            isError: true,
+            comments: -1,
+            refusal:
+              "(failed: comment): moving an issue to `needs you` needs a comment in the same call",
+          },
+          { status: "needs you", comment: true, isError: false, comments: 1, refusal: "" },
+          { status: "in review", comment: false, isError: false, comments: 0, refusal: "" },
+          { status: "in review", comment: true, isError: false, comments: 1, refusal: "" },
+          { status: "done", comment: false, isError: false, comments: 0, refusal: "" },
+          { status: "done", comment: true, isError: false, comments: 1, refusal: "" },
+        ],
+        retryComments: 1,
+        issues: 6,
+      });
+    },
+  },
+);
+
 it("refuses a non-chief's write to a project another session owns", async () => {
   await prepare("owner");
 

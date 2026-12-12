@@ -134,6 +134,25 @@ async function open(page: Page, path: string, ready: string) {
   await dismissDialog(page);
 }
 
+/**
+ * Pick one option of the Manage project dialog's owner select by its visible label. It is a native
+ * `<select>`, whose popup the CDP harness cannot drive, so the value is set and the change event
+ * dispatched as the browser would: the form's own handler reads it from there.
+ */
+async function selectOwner(page: Page, label: string) {
+  await page.getByLabel("Owner session", { exact: true }).evaluate((element, wanted) => {
+    const select = element as HTMLSelectElement;
+    const option = Array.from(select.options).find((entry) => entry.textContent === wanted);
+
+    if (option === undefined) throw new Error(`no owner option ${wanted}`);
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+
+    setter?.call(select, option.value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }, label);
+}
+
 async function selectProject(page: Page, label: string) {
   await page.locator("#issues-project").click();
   await expect(page.getByRole("option", { name: label, exact: true })).toBeVisible();
@@ -1009,6 +1028,8 @@ test(
       await captureDialog(page, "dialog-create-issue");
       await page.getByLabel("Title", { exact: true }).fill("A form-created issue");
       await page.getByLabel("Description", { exact: true }).fill("Opened from the toolbar.");
+      // The default status is `needs you`, which needs the comment that says what needs doing.
+      await page.getByLabel("Comment", { exact: true }).fill("Pick this up next.");
       await page.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page).toHaveURL(
         new RegExp(`/issues/${formProject}-1\\?project=${formProject}$`),
@@ -1041,6 +1062,15 @@ test(
       created.add(renamedProject);
 
       taken.add(renamedProject);
+
+      // A live orchestrator, through the real API: the owner picker lists the sidebar's own
+      // orchestrators by title. Reloading after it is created is what puts it in that list.
+      const session = Schema.decodeUnknownSync(
+        Schema.fromJsonString(Schema.Struct({ id: Schema.String })),
+      )(await write("POST", "/sessions", { requestId: uuid(), orchestrator: true })).id;
+
+      await write("PUT", `/sessions/${session}/title`, { title: "Release manager" });
+      await open(page, `/issues?project=${formProject}`, ".issues-inner");
       await page.getByRole("button", { name: "Manage project", exact: true }).click();
       await captureDialog(page, "dialog-manage-project");
       await page.setViewportSize({ width: 390, height: 844 });
@@ -1066,6 +1096,31 @@ test(
       );
       await measureControl(page, "Modal close", page.locator(".modal .icon-button"), true);
       await page.setViewportSize({ width: 1280, height: 900 });
+
+      if (capturing) {
+        // The owner states the change introduces: one picked from the list, and the server's own
+        // conflict message when that session already owns another project.
+        await selectOwner(page, "Release manager");
+        await captureDialog(page, "dialog-manage-owner");
+
+        const elsewhere = newCode("O", taken);
+
+        created.add(elsewhere);
+        taken.add(elsewhere);
+        await createProject(elsewhere, "Owned elsewhere");
+        await write("PUT", `/projects/${elsewhere}/owner`, {
+          session,
+          requestId: uuid(),
+        });
+
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(page.getByText(/already owns project/)).toBeVisible({ timeout: 15_000 });
+        await captureDialog(page, "dialog-manage-owner-409");
+
+        // Back to no owner: the rest of this dialog is the save it was before.
+        await selectOwner(page, "No owner");
+      }
+
       await page.getByLabel("Title", { exact: true }).fill("Form project, renamed");
       await page.getByLabel("New code", { exact: true }).fill(renamedProject);
       await page.getByRole("button", { name: "Save", exact: true }).click();
