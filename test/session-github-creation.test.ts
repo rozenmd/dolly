@@ -23,30 +23,10 @@ import {
 import { githubInboxName } from "../src/github-inbox-object";
 import { deliveryKey, type GitHubDelivery } from "../src/github-webhook";
 
-/**
- * A GitHub delivery's session, in an object of its own: the creation the admission path takes for
- * the first delivery of a thread (`Agent.createGitHubSession` → the one creator), behind the
- * setting's `github` switch.
- *
- * What these tests prove, through the production paths and real Durable Objects: one marker
- * transaction (the marker, the home, the origin record and the gate's flag), the session object's
- * own setup — the pinned review workspace, `READ_ONLY_TOOLS` for a review and every tool for a
- * comment thread — with no prompt at all; the publication and the marker's deletion; a repeat of
- * the same delivery answers the same session and writes nothing; the switch is enforced by the
- * creator and a refusal writes nothing; and a creation that dies after its marker, after its
- * adoption or after its begin is finished by `owner`'s own alarm repair, across a restart.
- *
- * Real Durable Objects and real storage throughout. No test prompts a session (the delivery task is
- * a later stage of this branch), so no model is called: the fake provider is installed and unused,
- * and no test runs a shell command or a git operation.
- */
-
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
-/** An OpenAI catalogue model, so a session started here is one this build knows. */
 const MODEL = "gpt-6-luna";
 
-/** A reviewed head's delivery: one per head, its own thread and its own session. */
 function review(sha = "a".repeat(40)): GitHubDelivery {
   return {
     kind: "review",
@@ -58,7 +38,6 @@ function review(sha = "a".repeat(40)): GitHubDelivery {
   };
 }
 
-/** A `/dolly` comment's delivery: one thread per pull request, shared by its comments. */
 function comment(commentId = 11): GitHubDelivery {
   return {
     installationId: 1,
@@ -72,12 +51,10 @@ function comment(commentId = 11): GitHubDelivery {
 
 const owner = () => env.AGENT.getByName("owner");
 
-/** One value in one object's key-value storage. */
 function stored<T>(name: string, key: string) {
   return runInDurableObject(env.AGENT.getByName(name), (_, state) => state.storage.get<T>(key));
 }
 
-/** One key removed from one object's key-value storage. */
 function removed(name: string, key: string) {
   return runInDurableObject(
     env.AGENT.getByName(name),
@@ -85,19 +62,16 @@ function removed(name: string, key: string) {
   );
 }
 
-/** Every key one object's own key-value storage holds. */
 function keysOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (_, state) => [
     ...(await state.storage.list()).keys(),
   ]);
 }
 
-/** One session's directory record as stored, or undefined when nothing wrote one. */
 function recordOf(publicId: PublicSessionId) {
   return stored<SessionDirRecord>("owner", sessionDirKey(publicId));
 }
 
-/** The conversations one object's own Pi storage holds. */
 function conversationsOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const page = await agent["harness"].commit(
@@ -109,7 +83,6 @@ function conversationsOf(name: string) {
   });
 }
 
-/** The workspace document one object wrote for its own conversation. */
 function workspaceOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const conversation = agent["adopted"]?.conversation;
@@ -120,7 +93,6 @@ function workspaceOf(name: string) {
   });
 }
 
-/** The tools document one object wrote for its own conversation. */
 function toolsOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const conversation = agent["adopted"]?.conversation;
@@ -131,7 +103,6 @@ function toolsOf(name: string) {
   });
 }
 
-/** The inputs a session's own conversation holds: nothing, because a delivery carries the prompt. */
 function inputsOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const conversation = agent["adopted"]?.conversation;
@@ -147,14 +118,12 @@ function inputsOf(name: string) {
   });
 }
 
-/** What the creator answered, or a failure that names what it said instead. */
 function created(answered: { publicId: PublicSessionId } | { error: string }): PublicSessionId {
   if ("error" in answered) throw new Error(`owner refused the GitHub creation: ${answered.error}`);
 
   return answered.publicId;
 }
 
-/** The one entry the admission path takes, with an agent this build knows. */
 function create(delivery: GitHubDelivery) {
   return runInDurableObject(owner(), (agent) =>
     agent["createGitHubSession"](delivery, {
@@ -164,30 +133,25 @@ function create(delivery: GitHubDelivery) {
   );
 }
 
-/** The switch this change is gated by, on and alone: every other switch stays off. */
 async function switchGitHubOn() {
   await owner().setSessionObjects(false, undefined, { github: true });
 }
 
-/** The marker key one delivery's creation writes. */
 function markerKey(delivery: GitHubDelivery) {
   return githubClaimKey(githubThreadKey(delivery), deliveryKey(delivery));
 }
 
-/** The credential the fake provider's model needs, in `owner` (its only holder). */
 async function connectOpenAI() {
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("credential:openai", {
       type: "oauth",
       access,
       refresh: "test-refresh",
-      // Outlives the test, so no OAuth refresh (which would need a write) is attempted.
       expires: Date.now() + 30 * 86_400_000,
     });
   });
 }
 
-/** One repair pass, as the alarm's own block runs it. */
 function repair() {
   return runInDurableObject(owner(), (agent) => agent["repairWebCreations"]());
 }
@@ -196,8 +160,6 @@ beforeEach(async () => {
   await reset();
   await connectOpenAI();
 
-  // No test here prompts a session, so nothing calls the provider; the fake is in place so an object
-  // that decides to (a cheap one-shot) answers the same way in every run.
   mockFetch(async () => new Response("{}", { headers: { "Content-Type": "application/json" } }));
 });
 
@@ -219,8 +181,6 @@ it("writes one marker, sets the session up, publishes it and removes its marker"
   expect(adopt).toHaveBeenCalledTimes(1);
   expect(begin).toHaveBeenCalledTimes(1);
 
-  // What the marker transaction wrote, and nothing else: the home, the origin record of the kind
-  // `owner` created, and the gate's flag — and no parent edge at all.
   expect(await stored("owner", homeKey(publicId))).toBe(home);
   expect(await stored("owner", sessionOriginKey(publicId))).toEqual({
     kind: "github",
@@ -230,11 +190,9 @@ it("writes one marker, sets the session up, publishes it and removes its marker"
   expect(await stored("owner", remoteParentKey(publicId))).toBeUndefined();
   expect(await stored("owner", "homes:any")).toBe(true);
 
-  // Published, so the marker went with it: nothing is open for a repair to find.
   expect(await removed("owner", markerKey(delivery))).toBe(true);
   expect((await keysOf("owner")).filter((key) => key.startsWith(GITHUB_CLAIM_PREFIX))).toEqual([]);
 
-  // The session's own object hosts exactly one conversation, adopted as a GitHub session and begun.
   expect(await conversationsOf(home)).toHaveLength(1);
   expect(await stored(home, "session-home:adopted")).toMatchObject({
     publicId,
@@ -242,8 +200,6 @@ it("writes one marker, sets the session up, publishes it and removes its marker"
     begun: true,
   });
 
-  // Its workspace is the pull request's head, read-only, on the session's own branch — main's
-  // configuration for a review, with the branch named after the id it was minted.
   expect(await workspaceOf(home)).toMatchObject({
     config: {
       repository: "octo/app",
@@ -253,14 +209,11 @@ it("writes one marker, sets the session up, publishes it and removes its marker"
     },
   });
 
-  // A review's allowlist, exactly as main configures one, and ask_owner kept (nothing removes it).
   expect((await toolsOf(home))?.tools).toEqual([...READ_ONLY_TOOLS]);
   expect((await toolsOf(home))?.modelTools).toBeUndefined();
 
-  // No prompt: the delivery task carries it, and a begin writes no input at all.
   expect(await inputsOf(home)).toEqual([]);
 
-  // Its title is main's: none, until its first answer titles it.
   expect(
     await stored<{ title?: string }>(home, sessionMetadataKey(await conversationOf(home))),
   ).not.toHaveProperty("title");
@@ -277,7 +230,6 @@ it("starts a comment thread's session writable, with every tool and the thread's
     review: false,
   });
 
-  // The same checkout, writable: a comment thread may push to the pull request, as it may today.
   expect(await workspaceOf(home)).toMatchObject({
     config: {
       repository: "octo/app",
@@ -287,8 +239,6 @@ it("starts a comment thread's session writable, with every tool and the thread's
   });
   expect((await workspaceOf(home))?.config?.readOnly).toBeUndefined();
 
-  // And no allowlist: main offers a comment thread every tool (the default document, not
-  // `READ_ONLY_TOOLS`).
   const tools = (await toolsOf(home))?.tools ?? [];
 
   expect(tools).not.toEqual([...READ_ONLY_TOOLS]);
@@ -310,23 +260,17 @@ it("adopts one session for a duplicate delivery and writes nothing the second ti
     return spy;
   });
 
-  // The same delivery again: the thread's session, published, and no second one.
   const again = await create(delivery);
 
   expect(again).toEqual({ publicId, finished: false });
   expect(put).not.toHaveBeenCalled();
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
 
-  // A later delivery of one comment thread reaches the session that thread already has: a comment
-  // thread is one thread per pull request, so a second comment is the same session and a second
-  // review head is not.
   const thread = created(await create(comment(11)));
 
   expect(await create(comment(12))).toEqual({ publicId: thread, finished: false });
   expect(thread).not.toBe(publicId);
 
-  // A different head of the same pull request is a different thread — and its own session, as each
-  // reviewed head gets one today.
   const next = created(await create(review("b".repeat(40))));
 
   expect(next).not.toBe(publicId);
@@ -353,14 +297,11 @@ it("knows where it came from: a GitHub session in its own object is not web-root
       };
     });
 
-  // A comment thread: a GitHub session, and not web-rooted — so the scheduling gate and the CI
-  // waiter inside the object answer exactly as they do for the same thread hosted in `owner`.
   expect(await origin(commentId)).toEqual({
     origin: { kind: "github", review: false },
     web: false,
   });
 
-  // A review: the same, read-only, and allowed the reads a review has.
   expect(await origin(reviewId)).toEqual({ origin: { kind: "github", review: true }, web: false });
 }, 60_000);
 
@@ -384,8 +325,6 @@ it("finishes a creation that died after its marker, from owner's alarm, across a
 
   const delivery = review();
 
-  // The create dies where a crash between the marker and the session's object leaves it: the adoption
-  // fails, so nothing is adopted, nothing is begun and nothing is published.
   const died = vi
     .spyOn(Agent.prototype, "adopt")
     .mockImplementationOnce(() =>
@@ -405,22 +344,17 @@ it("finishes a creation that died after its marker, from owner's alarm, across a
   const publicId = key.slice("home:".length) as PublicSessionId;
   const home = sessionObjectNameOf(publicId);
 
-  // Claimed, open and nothing else: no conversation, no row, no directory record.
   expect(await stored("owner", markerKey(delivery))).toMatchObject({ publicId, review: true });
   expect(await conversationsOf(home)).toEqual([]);
   expect(await recordOf(publicId)).toBeUndefined();
   expect((await owner().sessions()).find((row) => row.id === publicId)).toBeUndefined();
 
-  // The wake it needs was written before the marker, so nothing in memory has to survive the
-  // restart: a fresh instance finds the open marker at its start and finishes the creation.
   expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toEqual(
     expect.any(Number),
   );
 
   await abortAllDurableObjects();
 
-  // The fresh instance finds the open marker at its start and makes the repair due now; the alarm
-  // that wake runs is this one. Forced due here so the assertion does not race that start probe.
   await runInDurableObject(owner(), async (agent) => {
     agent["webRepairAt"] = Date.now() - 1;
 
@@ -435,7 +369,6 @@ it("finishes a creation that died after its marker, from owner's alarm, across a
   expect(await recordOf(publicId)).toMatchObject({ home, kind: "github" });
   expect(await removed("owner", markerKey(delivery))).toBe(true);
 
-  // Idempotent: a pass with nothing open repairs nothing and starts no second session.
   expect(await repair()).toEqual({ unfinished: 0, more: false });
   expect(await conversationsOf(home)).toHaveLength(1);
 }, 60_000);
@@ -455,7 +388,6 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
     speed: "standard" as const,
   };
 
-  // The create dies where a crash between the marker and the session's object leaves it.
   const died = vi
     .spyOn(Agent.prototype, "adopt")
     .mockImplementationOnce(() =>
@@ -474,7 +406,6 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
 
   died.mockRestore();
 
-  // The marker the repair actually reads carries it - not just the in-memory plan.
   const marker = await stored<{ publicId: PublicSessionId; startedOn?: unknown }>(
     "owner",
     markerKey(delivery),
@@ -492,7 +423,6 @@ it("keeps the fallback in the marker, so the repair restores it after the creati
     ),
   );
 
-  // The repair finished the creation from the marker, and the object recorded the start.
   expect(metadata?.fallback).toMatchObject({
     from: "gpt-6-sol",
     to: "claude-opus-5-5",
@@ -505,7 +435,6 @@ it("finishes a creation that died after its adoption, and one that died after it
 
   const delivery = review();
 
-  // A crash that leaves the object adopted but not begun: the adoption succeeds and the setup fails.
   const died = vi
     .spyOn(Agent.prototype, "begin")
     .mockImplementationOnce(() => Promise.resolve({ error: "the setup could not be written" }));
@@ -526,7 +455,6 @@ it("finishes a creation that died after its adoption, and one that died after it
   expect(await stored(home, "session-home:adopted")).not.toHaveProperty("begun");
   expect((await workspaceOf(home))?.config).toBeUndefined();
 
-  // The repair finishes it: begun (the checkout and the allowlist) and published.
   expect(await repair()).toEqual({ unfinished: 0, more: false });
 
   await expect
@@ -545,9 +473,6 @@ it("answers the session a thread already has, without a marker, from the thread'
   const delivery = comment(11);
   const publicId = created(await create(delivery));
 
-  // The record the creation leaves behind, which is what remains once the marker is gone: a repeat of
-  // the creation reads it and mints nothing. The creator wrote `publicId`; the delivery stage adds the
-  // event it queued, in the same record.
   const hosted = await conversationOf(sessionObjectNameOf(publicId));
 
   await runInDurableObject(owner(), (agent) =>
@@ -560,7 +485,6 @@ it("answers the session a thread already has, without a marker, from the thread'
 
   expect(await create(delivery)).toEqual({ publicId, finished: false });
 
-  // A later delivery of the same thread is answered the same way: the thread has its session.
   expect(await create(comment(12))).toEqual({ publicId, finished: false });
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
 }, 60_000);
@@ -568,11 +492,6 @@ it("answers the session a thread already has, without a marker, from the thread'
 it("gives one thread one session when two deliveries create it at once", async () => {
   await switchGitHubOn();
 
-  // Two comments on one pull request, arriving together: one thread, two first deliveries. Neither
-  // sees the other's marker before it mints, so the marker transaction is where they agree — the
-  // first puts its marker, the second lists the thread's prefix inside its own transaction and
-  // adopts it — and the thread's record is the claim that settles the window before either marker
-  // existed.
   const [first, second] = await Promise.all([create(comment(11)), create(comment(12))]);
 
   const a = created(first);
@@ -580,8 +499,6 @@ it("gives one thread one session when two deliveries create it at once", async (
 
   expect(a).toBe(b);
 
-  // One finished, the other adopted: exactly one session was begun, with one conversation, and only
-  // the winner's creation wrote a marker (which it then removed).
   expect(
     [first, second].filter((answered) => "finished" in answered && answered.finished),
   ).toHaveLength(1);
@@ -589,7 +506,6 @@ it("gives one thread one session when two deliveries create it at once", async (
   expect(await stored("owner", markerKey(comment(11)))).toBeUndefined();
   expect(await stored("owner", markerKey(comment(12)))).toBeUndefined();
 
-  // Nothing minted for a session that was not published: every home record in `owner` names `a`.
   expect((await keysOf("owner")).filter((name) => name.startsWith("home:")).sort()).toEqual([
     `home:${a}`,
   ]);
@@ -602,10 +518,6 @@ it("begins a session another delivery's marker minted, under that marker's own k
   const second = comment(12);
   const publicId = mintObjectSessionId();
 
-  // The window the two-comment race opens: 11's marker and home are on disk, and 12 arrives before
-  // the thread's record exists. 12 adopts 11's claim — and must begin the session under 11's own
-  // spawn key, the marker that minted it, not its own: the object refuses a second one, which would
-  // answer a comment that should be delivered with a failure instead.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put({
       [markerKey(first)]: {
@@ -625,7 +537,6 @@ it("begins a session another delivery's marker minted, under that marker's own k
     });
   });
 
-  // 11's own creation has already adopted the object, under 11's spawn key.
   expect(
     await env.AGENT.getByName(sessionObjectNameOf(publicId)).adopt({
       publicId,
@@ -637,7 +548,6 @@ it("begins a session another delivery's marker minted, under that marker's own k
 
   expect(await create(second)).toMatchObject({ publicId, finished: true });
 
-  // The object hosts exactly one session, and both deliveries name it.
   expect(await conversationsOf(sessionObjectNameOf(publicId))).toHaveLength(1);
 
   const thread = await runInDurableObject(owner(), (agent) =>
@@ -656,10 +566,6 @@ it("drops the keys a creation minted when the thread already names another sessi
   const winner = mintObjectSessionId();
   const loser = mintObjectSessionId();
 
-  // The window the marker transaction cannot see: a creation that minted, and before it wrote the
-  // thread's record another delivery of the same thread published its own session. The record is
-  // the claim, so the late creation adopts it and drops what it minted — nothing is begun, so no
-  // session exists behind those keys.
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put({
       [markerKey(delivery)]: {
@@ -687,15 +593,12 @@ it("drops the keys a creation minted when the thread already names another sessi
     }, BACKGROUND_CONTEXT),
   );
 
-  // The alarm's repair finds the marker and finishes that creation: it adopts the thread's session.
   expect(await repair()).toEqual({ unfinished: 0, more: false });
 
   expect(await stored("owner", markerKey(delivery))).toBeUndefined();
   expect(await removed("owner", homeKey(loser))).toBe(true);
   expect(await removed("owner", sessionOriginKey(loser))).toBe(true);
 
-  // Nothing was begun for the session that lost the thread, and the routing flag is still the one
-  // every other session's home needs: dropping a claim never touches it.
   expect(await conversationsOf(sessionObjectNameOf(loser))).toHaveLength(0);
   expect(
     await runInDurableObject(
@@ -705,7 +608,6 @@ it("drops the keys a creation minted when the thread already names another sessi
   ).toBeUndefined();
   expect(await stored("owner", "homes:any")).toBe(true);
 
-  // And the thread still names the session that claimed it.
   expect(await create(delivery)).toEqual({ publicId: winner, finished: false });
 }, 60_000);
 
@@ -722,13 +624,9 @@ it("orders a review when its record is written, so two overlapping reviews canno
       agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT).then((state) => state?.threads),
     );
 
-  // Before either has run: the first has no predecessor, and the second already names it. Ordering
-  // is on the record, not on a receipt that a later review could have overtaken.
   expect((await threads())?.[githubThreadKey(first)]?.previous).toBeUndefined();
   expect((await threads())?.[githubThreadKey(second)]?.previous).toBe(githubThreadKey(first));
 
-  // The first review's delivery now reaches its session. It must not adopt the review admitted after
-  // it as its own predecessor (each would then wait for the other until the join times out).
   const inbox = env.GITHUB_INBOX.getByName(githubInboxName(githubThreadKey(first)));
 
   expect(await inbox.accept(githubThreadKey(first), first)).toMatchObject({ accepted: true });
@@ -769,9 +667,6 @@ it("starts on the owner's fallback in its own object, and records it like a sess
   const object = env.AGENT.getByName(sessionObjectNameOf(answered.publicId));
   const conversation = await conversationOf(sessionObjectNameOf(answered.publicId));
 
-  // The creation's marker carried the fallback into the object's begin, which recorded the same
-  // start an `owner`-hosted session records: the state it returns from, and the effort it returns
-  // to.
   const metadata = await runInDurableObject(object, async (_, state) =>
     state.storage.get<{ fallback?: { from?: string; to?: string; returnThinkingLevel?: string } }>(
       sessionMetadataKey(conversation),
@@ -791,8 +686,6 @@ it("reads a marker a build cannot decode as a creation it does not run", async (
   const delivery = review();
   const key = markerKey(delivery);
 
-  // A marker written by a later build, in a shape this one does not know: skipped by the repair and
-  // never overwritten by a creation.
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put(key, { markerFromALaterBuild: "unreadable" }),
   );
@@ -807,7 +700,6 @@ it("reads a marker a build cannot decode as a creation it does not run", async (
   expect((await keysOf("owner")).filter((name) => name.startsWith("home:"))).toEqual([]);
 });
 
-/** One session object's own conversation id, which its storage keys are written under. */
 async function conversationOf(name: string): Promise<ConversationId> {
   const conversation = await runInDurableObject(
     env.AGENT.getByName(name),

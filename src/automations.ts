@@ -729,8 +729,8 @@ export async function recordEventRun(
   const state = (await tx.doc(AutomationDoc, id, null)).state;
 
   if (!state) return;
+
   if ("publicId" in run) {
-    // A delivery can only link `owner`'s own review automation, not a non-review definition.
     if (state.automation.event !== "pull_request" || run.trigger !== "pull_request") return;
 
     if (state.runs.some((existing) => existing.key === run.key)) return;
@@ -1049,8 +1049,6 @@ async function admit(
         continue;
       }
 
-      // Object-hosted reviews project their status from facts. Admission after an edit
-      // must not rewrite the review row.
       if (run.trigger === "pull_request" && run.publicId !== undefined) {
         if (runtime.objectLive.get(run.key) !== false) running.push(run);
 

@@ -731,14 +731,8 @@ type SessionOrigin =
    */
   | { kind: "automation"; automationId: string };
 
-/** The automations tool acts for web sessions alone. */
 const StoredSessionOrigin = Schema.Struct({ kind: Schema.Literal("web") });
 
-/**
- * `homedTarget` and `deliverFrom` accept all three parentless kinds `owner` creates: a web-rooted
- * sender may message their equivalents hosted in `owner`. The narrower decoder above is for
- * `ownerAutomations`, not either target check.
- */
 const StoredCreatedSessionOrigin = Schema.Union([
   Schema.Struct({ kind: Schema.Literals(["web", "automation"]) }),
   Schema.Struct({ kind: Schema.Literal("github"), review: Schema.Boolean }),
@@ -783,7 +777,7 @@ function originMayUseTracker(origin: SessionOrigin | undefined) {
 
 /**
  * The origin one of `owner`'s own `session-origin:` records (`session-origin.ts`) names, for the way
- * `hostedFrom` reports where a parentless session came from: the web origin, a GitHub thread, or a run of an
+ * `hostedFrom` reports where a parentless session came from: the web origin, or a run of an
  * automation.
  *
  * The readers split by what they decide, and each was moved by the change that first writes an
@@ -803,13 +797,6 @@ function originMayUseTracker(origin: SessionOrigin | undefined) {
  * `remoteOwnWorkspace`, `createChildForSessionObject` — accept a record of any kind, so an
  * `automation` one is accepted there as an unknown value is: its row states its own workspace, its
  * creator publishes it, and it spawns at the top of a tree of its own (depth 0).
- * A `github` record answers exactly what a GitHub thread's session `owner` hosts answers
- * (`sessionOrigin`), so every reader of an origin decides it the same way on either host: the MCP
- * scope (neither is `web`, so none), the `dolly` tool's session reads (`originMayReadSessions`: a
- * review may read other sessions' history, a comment thread may not), the message reach of a
- * web-started session, and `statusFrom`'s widest leg (`webRooted`, so a caller with such a record
- * reads its own family and nothing else).
- *
  */
 function originFromRecord(record: SessionOriginRecord | undefined): SessionOrigin | undefined {
   if (record?.kind === "web") return { kind: "web" };
@@ -891,14 +878,6 @@ type AdoptedSession = {
    * nothing rewrites this record to add one.
    */
   shard?: string;
-  /**
-   * The GitHub thread this session hosts, when `owner` created it for one (`githubThreadKey`):
-   * recorded with the adoption, which is the first statement of it this object has, and read back at
-   * every start. `githubDeliver` refuses a delivery for any other thread, so an object named in a
-   * rewritten record cannot start a stuck task of a thread it does not host. Absent on a session
-   * adopted by a build that did not know the field - the deploy this lands in - and such a session
-   * takes every delivery as it did before.
-   */
   thread?: string;
 };
 
@@ -937,13 +916,6 @@ export type AdoptInput = {
    * never fail a spawn with one.
    */
   searchShard?: string;
-  /**
-   * The GitHub thread this session was created for (`githubThreadKey`), when `owner` created it for
-   * one. Optional in both directions of a rolling deploy: this build's `owner` always names it for a
-   * thread, an `owner` built before it sends none (and records none), and an object built before it
-   * ignores the field. A value that is not a non-empty string is dropped, so a caller can never fail
-   * an adoption with one.
-   */
   thread?: string;
   /**
    * A webhook run's first prompt, kept in this object from the adoption on: the delivery's body is
@@ -996,12 +968,7 @@ export type BeginInput =
       config: WebBeginConfig;
     }
   | {
-      /**
-       * A GitHub delivery's begin: the pinned review workspace (or the thread's writable one), the
-       * read-only allowlist for a review, and no first prompt — the delivery task carries it.
-       */
       kind: "github";
-      /** The adoption this belongs to: a session object hosts one session, under one spawn key. */
       spawnKey: string;
       config: GitHubBeginConfig;
     }
@@ -1062,21 +1029,10 @@ export type WebBeginConfig = {
   meta: WebSessionMeta;
 };
 
-/**
- * What a GitHub delivery's creation writes into its own object when it begins: the checkout the
- * thread's session works in — read-only and pinned to the head for a review, the pull request's
- * writable ref for a comment thread — and the tools a review may use. No title (main gives such a
- * session none until its first answer titles it), no first prompt (the delivery task carries it),
- * no worker start record and no secret of any kind.
- */
 export type GitHubBeginConfig = {
-  /** Its workspace document, its branch already named after the id it was minted. */
   workspace?: WorkspaceState;
-  /** `READ_ONLY_TOOLS` for a review: an allowlist, so a tool added later is not offered to it. */
   tools?: readonly string[];
-  /** The owner fallback it starts on, when its own model could not run. */
   startedOn?: GitHubFallbackStart;
-  /** The effort it runs at there: the admission's own (`IntakeAgent.thinkingLevel`). */
   thinkingLevel?: Effort;
 };
 
@@ -1197,7 +1153,6 @@ const SessionFactsInput = Schema.Struct({
    * later build sends — costs the push nothing but the field.
    */
   runEnd: Schema.optional(Schema.Unknown),
-  // Malformed optional extensions never cost a session its facts.
   reviewOutcome: Schema.optional(Schema.Unknown),
 });
 
@@ -1524,29 +1479,10 @@ export type SessionCreation = SessionCreationJob &
         workspaceSource?: WorkspaceSourceRecord;
       }
     | {
-        /**
-         * A GitHub delivery's session, in an object of its own: one pull request's comment thread,
-         * or one reviewed head. It has no parent either — `owner` created it itself, for a webhook —
-         * so its claim put records `session-origin:<public id>` (`kind: "github"`, `review`) beside
-         * its home, and it is published by its creator.
-         *
-         * Its claim is the `create-open-github:<threadKey>:<deliveryKey>` marker itself, which is
-         * deleted once the session is published; the `GitHubThreads` record (written before that
-         * deletion) is what a repeat finds afterwards, so a creation whose marker is gone is a
-         * finished one and never mints a second session.
-         */
         kind: "github";
-        /** The delivery that started it, and the record a retry and `owner`'s repair resume from. */
         delivery: GitHubDelivery;
-        /** Whether it is a review's session: read-only, with `READ_ONLY_TOOLS`, pinned to the head. */
         review: boolean;
-        /** The fallback it starts on, when its own model could not run (see `WebCreationStart`). */
         startedOn?: GitHubFallbackStart;
-        /**
-         * Its own checkout, still naming its branch by REMOTE_CHILD_TOKEN: the creator resolves it
-         * with the id it minted (session-remote.ts's `resolveWorkspaceIds`). The ref is the pull
-         * request's head, exactly as `admitGitHub` configures the thread's session today.
-         */
         workspace: WorkspaceState;
       }
   );
@@ -1557,7 +1493,6 @@ type WorkerSessionCreation = Extract<SessionCreation, { kind: "worker" }>;
 /** The web kind's shape of `SessionCreation`. */
 type WebSessionCreation = Extract<SessionCreation, { kind: "web" }>;
 
-/** The GitHub kind's shape of `SessionCreation`. */
 type GitHubSessionCreation = Extract<SessionCreation, { kind: "github" }>;
 
 /**
@@ -2444,12 +2379,12 @@ const webClaimKey = (requestId?: string) =>
  * put as the claim and deleted by the step that finishes the publication — once, never again.
  *
  * It is what the repair looks for, so a finished creation costs it nothing: an empty prefix means
- * there is nothing to finish, and the set holds only creations that are still in flight. The pass and
- * the start probe list `CREATION_MARKER_PREFIX`, which covers this marker and a GitHub session's.
+ * there is nothing to finish, and the set holds only creations that are still in flight.
  */
 const WEB_OPEN_PREFIX = "create-open:";
 
 const webOpenKey = (publicId: string) => `${WEB_OPEN_PREFIX}${publicId}`;
+
 const isWebOpenKey = (key: string) => {
   if (!key.startsWith(WEB_OPEN_PREFIX)) return false;
 
@@ -2458,23 +2393,8 @@ const isWebOpenKey = (key: string) => {
   return parsePublicId(id) === id;
 };
 
-/**
- * The common prefix of the web, automation and GitHub creation markers in `owner`'s storage.
- * One bounded start probe finds all three; the automation repair then uses its narrower prefix.
- *
- * It is not `create-open:` (the web marker's own prefix): a `:` after `create-open` does not prefix
- * `create-open-github:`, so a list on it would miss every GitHub marker — and a build that lists
- * only `create-open:` is exactly what an `owner` one deploy behind does, which is why a rollback
- * leaves GitHub markers alone rather than trying to repair a record it cannot read.
- */
 const CREATION_MARKER_PREFIX = "create-open";
 
-/**
- * `create-open:run:<automation id>:<run key>` → a run's own creation marker, written with its
- * home and `session-origin:` record and deleted after publication or fall-back. The value holds
- * its public id and any take-over state, not a web claim key. The common repair probe finds it;
- * only the automation repair handles it, using this narrower prefix.
- */
 const RUN_OPEN_PREFIX = `${WEB_OPEN_PREFIX}run:`;
 
 const runOpenKey = (automationId: string, runKey: string) =>
@@ -2850,12 +2770,6 @@ function webSessionCreation(parts: WebCreationParts): WebSessionCreation {
   };
 }
 
-/**
- * The checkout a GitHub delivery's session works in, before its branch is named: the pull request's
- * head ref, `readOnly` for a review — the same `workspaceConfig` call `admitGitHub` makes for the
- * thread's session today, with the branch named after the id the creation mints rather than after
- * the conversation's id (every session in an object of its own is named that way).
- */
 function githubWorkspace(
   delivery: Pick<GitHubDelivery, "repository" | "number">,
   review: boolean,
@@ -2869,18 +2783,6 @@ function githubWorkspace(
   };
 }
 
-/**
- * One GitHub delivery's session: the creation the one creator runs for a thread that has none yet.
- *
- * `claimKey` is the `create-open-github:<threadKey>:<deliveryKey>` marker, and it is the `spawnKey`
- * too: it is the one durable name a first delivery of a thread has, so `adopt` and `begin` converge
- * on the session it minted. Its `claim` is what the marker holds: the id, the delivery, the model
- * and effort the admission resolved, the thread's kind and when.
- *
- * The model comes from the admission's own `IntakeAgent` — the same value `configure` writes for a
- * session `owner` hosts — never from a setting read here, so a review's session runs on the model
- * the review was admitted for.
- */
 function githubSessionCreation(
   delivery: GitHubDelivery,
   agent: IntakeAgent,
@@ -2909,7 +2811,6 @@ function githubSessionCreation(
   };
 }
 
-/** What a GitHub marker records beside the id, from the delivery and the admission's own agent. */
 function githubCreationParts(delivery: GitHubDelivery, agent: IntakeAgent) {
   return {
     delivery,
@@ -2927,11 +2828,6 @@ function githubCreationParts(delivery: GitHubDelivery, agent: IntakeAgent) {
   };
 }
 
-/**
- * The marker `owner` writes for one GitHub creation: the id it minted, the delivery, the model and
- * effort the admission resolved, the thread's kind, the search object it was assigned and when.
- * Built here so the first creation and `owner`'s repair write the same shape.
- */
 function githubClaim(
   parts: {
     delivery: GitHubDelivery;
@@ -2956,11 +2852,6 @@ function githubClaim(
   };
 }
 
-/**
- * The creation a stored marker holds, read back out of its own record: how `owner`'s repair (and a
- * retried first delivery) finishes it. `claim` answers the marker unchanged — a creation that finds
- * its marker writes nothing there — so the value it produces is never used.
- */
 function claimedGitHubCreation(claimKey: string, claim: GitHubSessionClaim): GitHubSessionCreation {
   return {
     kind: "github",
@@ -2976,15 +2867,12 @@ function claimedGitHubCreation(claimKey: string, claim: GitHubSessionClaim): Git
   };
 }
 
-/** What a GitHub creation's begin writes into its own object: its checkout, and a review's tools. */
 function githubBeginConfig(
   plan: GitHubSessionCreation,
   publicId: PublicSessionId,
 ): GitHubBeginConfig {
   return {
     workspace: resolveWorkspaceIds(plan.workspace, publicId),
-    // An allowlist, so tools added later are not offered to a read-only session — main's answer for
-    // a review's session. A comment thread keeps every tool, as it does today.
     ...(plan.review && { tools: [...READ_ONLY_TOOLS] }),
     ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
     ...(plan.thinkingLevel !== undefined && {
@@ -3284,14 +3172,7 @@ export class Agent extends DurableObject<Env> {
         Effect.provide(this.slackHost()),
       ),
   });
-  /**
-   * The hand-off deps of a GitHub review, in `owner`: every read and write the hand-off makes. Shared
-   * by the delivery task that runs in the object hosting the session and by `githubHandoff`, the RPC
-   * a session in its own object calls, so the two run the same code with the same records.
-   */
   private readonly githubHandoffDeps: HandoffDeps = {
-    // The predecessor's own object keeps the wait, and `owner` writes nothing: it resolves the
-    // object from its own thread record and hands the waiter over.
     waitForReview: async (previous, waiter) => {
       const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
       const recorded = threads?.threads[previous]?.publicId;
@@ -3324,12 +3205,6 @@ export class Agent extends DurableObject<Env> {
     // `RemoteSessions.deliver`, which admits one input per request id.
     remote: (publicId, message) =>
       this.deliverToRemote(publicId, { ...message, whenBusy: "followUp", automated: true }),
-    // A review that follows one whose session lives in an object of its own: `owner` asks that
-    // object whether its delivery is still running, exactly as it asks the object that asked for a
-    // prompt. An object-hosted thread has no receipt here (`admitGitHub` hands its delivery to the
-    // thread's inbox and returns before writing one), so a missing receipt says nothing about
-    // whether the review ended: the answer comes from the records that do exist - the inbox and the
-    // object itself (`remoteReviewComing`).
     previousLive: (thread) =>
       Effect.promise(async () => {
         const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
@@ -3343,8 +3218,6 @@ export class Agent extends DurableObject<Env> {
 
         if (publicId === undefined || delivery === undefined) return false;
 
-        // A thread `owner` hosted wrote this receipt when it admitted the delivery: that task is
-        // `owner`'s own, and the object answers whether it is still running.
         if (record.events[delivery] !== undefined)
           return await this.remoteDeliveryLive(publicId, delivery);
 
@@ -3356,16 +3229,7 @@ export class Agent extends DurableObject<Env> {
         github.comment(review.repository, review.number, body),
       ).pipe(Effect.provide(this.services)),
   };
-  /**
-   * The delivery task a session object runs (`githubDeliver`): the same `githubDelivery` code with
-   * the other half of its deps. The prompt and the hand-off are `owner`'s answers (`githubPrompt`,
-   * `githubHandoff`); the pin, the submit, the wait, the reply and the reaction run here, with the
-   * conversation they belong to. Its own name, because a task record names its kind and this one is
-   * never the record of a thread `owner` hosts.
-   */
   private readonly sessionGithubTask = githubDelivery({
-    // A review that lives here wakes its successor in `owner` the moment its turn ends; the object's
-    // own sweep covers the one end a `finally` cannot see (an external abort).
     ended: async (threadKey, deliveryKey) => {
       await this.notifyReviewEnded(threadKey, deliveryKey).catch(() => undefined);
     },
@@ -3383,9 +3247,6 @@ export class Agent extends DurableObject<Env> {
         Effect.provide(this.services),
       ),
     remote: {
-      // `owner`'s own records decide: the prompt, the skip, or "not yet" while the previous review
-      // of the pull request is live. An answer this build cannot read, or a refused caller, is "not
-      // yet" too: the review has not run, so asking again is always safe and never runs it twice.
       review: (review) =>
         Effect.tryPromise({
           try: async (): Promise<GitHubDeliveryDecision | { notYet: true }> => {
@@ -3439,8 +3300,6 @@ export class Agent extends DurableObject<Env> {
 
             const decoded = readGitHubHandoffAnswer(answer);
 
-            // A refusal or an answer this build cannot read is a failure of this attempt: the task's
-            // own retry asks again, keyed on the review and its verdict.
             if (decoded === undefined || !decoded.ok)
               throw new Error(
                 decoded === undefined
@@ -3575,7 +3434,6 @@ export class Agent extends DurableObject<Env> {
   private listGenerationReady = false;
   private readonly sessionsCache: ListBaselines = new Map();
   private readonly pendingRowReads = new PendingRowReads();
-  /** Thread records whose `publicId` names no session, logged once (they fall back to `owner`). */
   private readonly unreadableGitHubThreads = new Set<string>();
   /** The next time a list row can change without a write (the ready-to-merge freshness rule). */
   private nextListExpiry = Infinity;
@@ -3613,7 +3471,6 @@ export class Agent extends DurableObject<Env> {
   private factsTimer?: ReturnType<typeof setTimeout> | undefined;
   private factsSending = false;
   private factsPending = false;
-  /** A review delivery owes an outcome until one facts push has carried its durable result. */
   private reviewDeliveryWatch: TaskId<null> | undefined;
   private reviewOutcome: ReviewOutcome | undefined;
   private reviewOutcomeSent = false;
@@ -4705,8 +4562,8 @@ export class Agent extends DurableObject<Env> {
   /**
    * The session-objects setting as stored (`settings:session-objects`): whether `spawn_task`
    * creates a worker in its own session object, the parent sessions it is limited to when it
-   * carries an allowlist, and the per-kind switches (`web`, `orchestrator`, `chief`, `automation`,
-   * `github`), off unless stored as true. Off unless the owner turned it on. It gates NEW sessions that start here, and nothing
+   * carries an allowlist, and the per-kind switches (`web`, `orchestrator`), off unless stored as
+   * true. Off unless the owner turned it on. It gates NEW sessions that start here, and nothing
    * else: a session object whose home is recorded stays reachable through `homeOf` (and through the
    * session object's own tools), and keeps spawning into objects of its own, whatever the setting
    * says now. Turning it off later therefore strands nothing and moves no stored data.
@@ -4720,8 +4577,8 @@ export class Agent extends DurableObject<Env> {
   /**
    * Store the session-objects setting. `parents` limits new remote spawns to those parent public
    * ids; omitting it lifts the limit, and an empty list allows none. `kinds` carries the per-kind
-   * switches (`web`, `orchestrator`, `chief`, `automation`, `github`), each off when omitted: this
-   * writes the whole value, so an omitted optional field clears a stored one, exactly as `parents`
+   * switches (`web`, `orchestrator`, `chief`, `automation`), each off when omitted: this writes the
+   * whole value, so an omitted optional field clears a stored one, exactly as `parents` already
    * does. Recorded, so it survives an eviction; no session, home or conversation is written, moved
    * or deleted by changing it either way, and a value stored before the list existed is only
    * replaced by the next call.
@@ -5141,10 +4998,6 @@ export class Agent extends DurableObject<Env> {
         // What its own build had seen, kept only as a finite number: it can only hide this
         // session's own `pr_ready` badge, and a value that is not a time hides nothing sane.
         ...(rest.seenAt !== undefined && Number.isFinite(rest.seenAt) && { seenAt: rest.seenAt }),
-        // The list's own evidence that this is an automatic review (`SessionFacts.review`): the
-        // origin record `owner` wrote, in the batched get this push already made. A review is listed
-        // and counted under Reviews and kept out of Active, exactly like the review `owner` hosts,
-        // and no pushed marker can claim it.
         ...(review && { review: true as const }),
         ...(outcome !== undefined && {
           reviewOutcome: {
@@ -6137,13 +5990,10 @@ export class Agent extends DurableObject<Env> {
    * - the marker is `create-open:<public id>` → the claim key, written in the claim put and deleted by
    *   the step that publishes. It is the only state this path keeps beside the claim, and it only ever
    *   holds creations still in flight;
-   * - a GitHub session's marker lives under the same prefix (`create-open-github:<thread>:
-   *   <delivery>`, github-inbox.ts) and holds the creation itself, so one pass finishes both kinds:
-   *   the value tells them apart, and only a web marker's value is read as a claim key;
-   * - one pass is one `list({ prefix: "create-open", limit: … })` and, when a web marker was found,
-   *   one batched read of the claim keys it names. With nothing open — the steady state, and the
-   *   state of an `owner` that never started a session this way — a pass is that one bounded list,
-   *   and no pass runs at all unless its deadline is due;
+   * - one pass is one `list({ prefix: "create-open:", limit: … })` and, when that is not empty, one
+   *   batched read of the claim keys it names. With nothing open — the steady state, and the state of
+   *   an `owner` that never started a web session this way — a pass is that one bounded list, and no
+   *   pass runs at all unless its deadline is due;
    * - the repairs run in cycles over the marker prefix, one page of `WEB_CREATION_REPAIR_CLAIMS` at a
    *   time: a cycle starts at the beginning of the prefix, continues from `webRepairAfter` while its
    *   pages are full, and ends at a short page. A page that never drains — markers whose objects keep
@@ -6188,8 +6038,6 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async repairWebCreationPage(): Promise<WebRepairPass> {
-    // Web and GitHub markers share this prefix with run markers. Skip run markers here; their
-    // repair lists them separately. Only web markers name claim keys that need a batched read.
     const open = await this.ctx.storage.list<string | GitHubSessionClaim | StoredRunMarker>({
       prefix: CREATION_MARKER_PREFIX,
       limit: WEB_CREATION_REPAIR_CLAIMS,
@@ -6210,11 +6058,8 @@ export class Agent extends DurableObject<Env> {
         : await this.ctx.storage.get<ClaimRead>(claimKeys);
 
     for (const [marker, value] of open) {
-      // Run markers (including take-overs) are repaired separately.
       if (marker.startsWith(RUN_OPEN_PREFIX)) continue;
 
-      // A GitHub creation's marker holds the creation itself: finish it from its own record, with
-      // the same steps a first delivery runs (adopt, begin, publish, delete this marker).
       if (marker.startsWith(GITHUB_CLAIM_PREFIX)) {
         const claim =
           Predicate.isObject(value) && "delivery" in value
@@ -6226,8 +6071,6 @@ export class Agent extends DurableObject<Env> {
         continue;
       }
 
-      // A web creation's marker names its claim, including for chief. A later marker type may
-      // also contain a string, but must not accidentally dispatch work through the web handler.
       const outcome =
         isWebOpenKey(marker) && Predicate.isString(value)
           ? await this.finishOpenCreation(value, recorded.get(value))
@@ -6271,16 +6114,6 @@ export class Agent extends DurableObject<Env> {
     return { unfinished, more: false };
   }
 
-  /**
-   * Finish one GitHub creation from its marker: the same creation a first delivery runs, rebuilt from
-   * `owner`'s own record, so adopt, begin, the publication and the marker's deletion all converge on
-   * the session the marker minted. A marker this build cannot read is logged once and left exactly as
-   * it is, counted for nobody; a refusal or a throw is an unfinished creation, so the cycle counts it
-   * and the next window tries again.
-   *
-   * GitHub does not redeliver by itself, so this is what finishes a creation whose webhook was cut
-   * off after the marker was written.
-   */
   private async repairGitHubCreation(
     marker: string,
     claim: GitHubSessionClaim | undefined,
@@ -6551,8 +6384,6 @@ export class Agent extends DurableObject<Env> {
   private async createSessionObjectNow(
     creation: SessionCreation,
   ): Promise<CreatedObjectSession | { error: string }> {
-    // A GitHub delivery's session is claimed by its own marker and resumed from that marker, which
-    // is a different shape from a claim key with a record beside it: see `createGitHubSessionNow`.
     if (creation.kind === "github") return await this.createGitHubSessionNow(creation);
 
     // The one read the claim costs, in the shape `main` reads it: the claim itself. No per-session
@@ -6796,26 +6627,10 @@ export class Agent extends DurableObject<Env> {
     return { publicId, finished: true };
   }
 
-  /**
-   * Start a GitHub delivery's session in an object of its own: the one entry the admission path
-   * takes (`admitGitHub`, github-inbox.ts) for the first delivery of a thread, and only when the
-   * setting's `github` switch is on. The switch is enforced here too, from the setting this object
-   * caches, so a caller can never create one with its kind's switch off; a refused call writes
-   * nothing at all.
-   *
-   * `agent` is the admission's own `IntakeAgent`: the model (and the fallback start) the delivery
-   * was admitted for, which becomes the session's own model and is recorded in its marker.
-   */
-  /** The inbox for one thread: one object per thread, named by a hash of its key. */
   private githubInbox(key: string) {
     return this.env.GITHUB_INBOX.getByName(githubInboxName(key));
   }
 
-  /**
-   * Hand one delivery to its thread's inbox, decoded: an inbox this build cannot reach (or an answer
-   * it cannot read) is `undefined`, which the admission answers with a 503 - the delivery was NOT
-   * stored, and that is the one loss this design still has, listed in the pull request.
-   */
   private async acceptInbox(key: string, delivery: GitHubDelivery) {
     try {
       return Option.getOrUndefined(
@@ -6833,19 +6648,6 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Where a delivery of this thread goes, from `owner`'s own record and the setting:
-   *
-   * - a record with a conversation (`id`) is a thread this object hosts: `{}`, and the admission
-   *   below runs exactly as it did;
-   * - a record with a `publicId` is a thread whose session lives in an object of its own: that id,
-   *   whatever the switch says, so a thread keeps working when the switch is turned off again;
-   * - no record and the switch on: `{ inbox: true }`, the inbox creates the session;
-   * - no record and the switch off: `{}`, main's path.
-   *
-   * A `publicId` this build cannot read names no object, so the thread takes `owner`'s own path,
-   * which rewrites the record with a conversation (`admitGitHub`).
-   */
   private async githubObjectHost(
     key: string,
     enabled: boolean,
@@ -6864,21 +6666,12 @@ export class Agent extends DurableObject<Env> {
     return enabled ? { inbox: true } : {};
   }
 
-  /** The `github-notified:<deliveryKey>` markers: one wake per delivery, whoever sends it. */
   private static readonly GITHUB_NOTIFIED_PREFIX = "github-notified:";
 
-  /**
-   * How many new markers this instance writes between prunes. A prune applies the reply cache's own
-   * rule (`GITHUB_DELIVERY_REPLY_MS`, `GITHUB_DELIVERY_KEYS_MAX`) to the whole prefix, so at most one
-   * cap of markers that the rule would drop sits past it between two prunes - and no delivery pays
-   * for a list of the prefix, which is what pruning on every write would cost this object.
-   */
   private static readonly GITHUB_NOTIFIED_PRUNE_EVERY = GITHUB_DELIVERY_KEYS_MAX;
 
-  /** New markers this instance has written: the prune runs every full cap of them. */
   private notifiedWrites = 0;
 
-  /** One delivery's wake, marked before the call so the sweep and the `finally` send it once. */
   private async notifyReviewEnded(threadKey: string, delivery: string): Promise<void> {
     if (this.role !== "session") return;
 
@@ -6892,11 +6685,6 @@ export class Agent extends DurableObject<Env> {
       .catch(() => undefined);
   }
 
-  /**
-   * Mark one delivery's wake as sent, and keep the markers within the reply cache's rule every full
-   * cap of new ones: the record is one key per delivery, and without this it would grow with every
-   * delivery the thread ever takes.
-   */
   private async markNotified(marker: string): Promise<void> {
     await this.ctx.storage.put(marker, Date.now());
 
@@ -6905,13 +6693,6 @@ export class Agent extends DurableObject<Env> {
     if (this.notifiedWrites % Agent.GITHUB_NOTIFIED_PRUNE_EVERY === 0) await this.pruneNotified();
   }
 
-  /**
-   * Every marker younger than the reply window, and at most `GITHUB_DELIVERY_KEYS_MAX` older ones:
-   * the rule `githubDeliver` applies to its own reply cache (`app.github-deliveries`), over the keys
-   * this object holds. A marker whose value is not a stamp is dropped as an old one - the value is
-   * only ever `Date.now()`, so a shape this build cannot read is a marker from a build that wrote
-   * something else, and keeping it for ever is the unbounded growth this prune exists to stop.
-   */
   private async pruneNotified(): Promise<void> {
     const markers = await this.ctx.storage.list<unknown>({
       prefix: Agent.GITHUB_NOTIFIED_PREFIX,
@@ -6928,7 +6709,6 @@ export class Agent extends DurableObject<Env> {
       older.push([marker, at]);
     }
 
-    // Newest first, so what the cap keeps is the newest of the old ones.
     older.sort(([, left], [, right]) => right - left);
 
     const drop = older.slice(GITHUB_DELIVERY_KEYS_MAX).map(([marker]) => marker);
@@ -6936,13 +6716,6 @@ export class Agent extends DurableObject<Env> {
     if (drop.length > 0) await this.ctx.storage.delete(drop);
   }
 
-  /**
-   * The ends a `finally` cannot see: a delivery task killed by an external abort, or one whose
-   * object restarted mid-run. The object already holds each delivery's task id
-   * (`app.github-deliveries`), so it looks for one that is terminal-or-aborted with no
-   * `github-notified:` marker and tells `owner` once. Cheap: one snapshot, one task read per
-   * unnotified delivery, and a marker only for a delivery that really ended.
-   */
   private async sweepEndedReviews(): Promise<string[]> {
     if (this.role !== "session") return [];
 
@@ -6989,28 +6762,14 @@ export class Agent extends DurableObject<Env> {
     return announced;
   }
 
-  /** The reviews waiting on this session's review: `github-waiters`, thread keys only. */
   private static readonly GITHUB_WAITERS_KEY = "github-waiters";
 
-  /** How many waiting reviews one predecessor keeps, and how long one may sit there. */
   private static readonly GITHUB_WAITERS_MAX = 32;
   private static readonly GITHUB_WAITERS_TTL_MS = 7 * 24 * 60 * 60_000;
 
-  /**
-   * Register a review's thread as waiting on THIS session's review: called by the waiting review's
-   * `owner` (`githubPrompt`'s `notYet`) on the predecessor's own object, so the wait lives where the
-   * thing waited on lives. Thread keys only - no session id, no delivery, no secret - and bounded:
-   * the newest 32 waiters, and one age for the whole record, not one per waiter. A write within the
-   * week adds to what is there; the first write after it starts a fresh record, so the entries of a
-   * review that has not run in a week go with it, because none of them is going to be woken.
-   */
   async githubWaitForReview(waiter: string): Promise<{ waiting: true; ended?: true }> {
     const now = Date.now();
 
-    // The sweep the registration runs is where an end this object never managed to report is found.
-    // Its answer says so, so a waiter that is AWAKE while it registers - its own ask, running this
-    // call - can use that end now instead of sleeping another backoff: the nudge a sweep sends
-    // cannot replace a running task, and this one is running.
     const announced = await this.sweepEndedReviews().catch(() => []);
 
     await this.ctx.storage.transaction(async (tx) => {
@@ -7028,17 +6787,9 @@ export class Agent extends DurableObject<Env> {
       });
     });
 
-    // `ended` only when the sweep inside this call sent one, so a caller that ignores it (every
-    // caller but `githubPrompt`) reads the same `{ waiting: true }` it always did.
     return { waiting: true, ...(announced.length > 0 && { ended: true as const }) };
   }
 
-  /**
-   * Wake this object's own delivery task: the nudge a predecessor sends when it ends. The sleeping
-   * task is REPLACED by one with the same input and the same per-head request id (so the model sees
-   * one submission), exactly as a CI wait is nudged, and the old one is aborted. Nothing is created
-   * for a task that is not waiting.
-   */
   async nudgeReview(): Promise<{ nudged: boolean }> {
     if (this.role !== "session") return { nudged: false };
 
@@ -7100,21 +6851,6 @@ export class Agent extends DurableObject<Env> {
     return { nudged: false };
   }
 
-  /**
-   * `owner.githubReviewEnded(caller, threadKey)`: the predecessor's object says its review's delivery
-   * ended. `owner` authorises the caller from its own record (`threads[threadKey].publicId` must be
-   * `caller`), finds the reviews that name this one as their predecessor in its own records, and
-   * nudges each: an object-hosted waiter through its own object, an `owner`-hosted one by replacing
-   * its own sleeping task. It writes nothing.
-   *
-   * The caller is the object's own stored identity (`callerName()`, the bare public id it adopted),
-   * compared with the public id `owner` recorded - the same comparison `ownsGitHubThread` makes, and
-   * never the object's name: `sessionObjectName(publicId)` is `session-<id>`, which a session object
-   * never sends, so comparing names refused every caller and left the waiting reviews on their
-   * 15-minute backstop. Like `owner`'s other GitHub RPCs a session object calls (`githubPrompt`,
-   * `githubHandoff`, `githubThreadHost`, `githubCreateFor`), a call that reached the wrong object is
-   * refused here rather than answered from that object's own records.
-   */
   async githubReviewEnded(caller: string, threadKey: string): Promise<{ ok: boolean }> {
     this.ownerOnly();
 
@@ -7146,7 +6882,6 @@ export class Agent extends DurableObject<Env> {
     return { ok: true };
   }
 
-  /** Replace one of `owner`'s own sleeping delivery tasks with one carrying the same input. */
   private async nudgeOwnTask(taskId: TaskId<null>) {
     const record = await this.harness.commit(
       async (tx) => (await tx.task(taskId)) ?? undefined,
@@ -7183,15 +6918,6 @@ export class Agent extends DurableObject<Env> {
     await this.arm({ active: true });
   }
 
-  /**
-   * `owner.githubThreadHost`: which session hosts this thread, asked by its inbox before the inbox
-   * delivers (`GitHubInbox.deliver`). Answered from `owner`'s own record, never from the caller.
-   *
-   * A thread this object hosts is refused: `owner` only hands a delivery over for a thread its own
-   * record does not host, so that answer means a record was rewritten under a pending delivery, and
-   * the inbox keeps the delivery and retries it rather than starting a second session for the
-   * thread. `{ none }` is the one answer that lets the inbox create.
-   */
   async githubThreadHost(key: string, event: GitHubDelivery): Promise<GitHubThreadHostAnswer> {
     this.ownerOnly();
 
@@ -7216,13 +6942,6 @@ export class Agent extends DurableObject<Env> {
       : { publicId };
   }
 
-  /**
-   * `owner.githubCreateFor`: the creation a thread's inbox runs for a delivery that has no session
-   * yet. The same creation the webhook admission ran (`createGitHubSession`), with the intake agent
-   * this object builds from its own settings - the automation's, for a review, exactly as the
-   * webhook path builds it - so the object the inbox then delivers to is the one `owner` would have
-   * created itself.
-   */
   async githubCreateFor(key: string, event: GitHubDelivery): Promise<GitHubCreateForAnswer> {
     this.ownerOnly();
 
@@ -7270,24 +6989,6 @@ export class Agent extends DurableObject<Env> {
       : { publicId: answered.publicId, finished: answered.finished };
   }
 
-  /**
-   * Create a GitHub delivery's session in an object of its own: the creation the one creator runs
-   * behind the setting's `github` switch, for the first delivery of a thread (a comment thread, or
-   * one reviewed head).
-   *
-   * Its claim is the marker itself (`create-open-github:<threadKey>:<deliveryKey>`), so there is no
-   * second record to keep beside it: the marker holds the id it minted, the delivery and what the
-   * rest of the creation needs, and it is deleted once the session is published. A creation whose
-   * marker is gone has finished — the thread's own `GitHubThreads` record, written before that
-   * deletion, names the session — so a repeat answers that id and mints nothing.
-   *
-   * The one write that brings the session into being is a `ctx.storage.transaction`, holding storage
-   * operations and nothing else: it re-reads the marker (a duplicate delivery or a retry that raced
-   * this one adopts the id it finds), mints the public id, and puts the marker, the home, the
-   * session's origin record and the routing gate's flag. Everything after it — adopt, begin, the
-   * publication, the marker's deletion — is idempotent, so a crash at any point is finished by a
-   * retry or by `owner`'s own repair, and a record never precedes the session it describes.
-   */
   private async createGitHubSessionNow(
     plan: GitHubSessionCreation,
   ): Promise<CreatedObjectSession | { error: string }> {
@@ -7295,15 +6996,17 @@ export class Agent extends DurableObject<Env> {
 
     if ("error" in opened) return opened;
 
-    // The thread already has its session: a repeat of a creation that finished answers that id and
-    // writes nothing (the web creation's `finished: false`).
     if (opened.claim === undefined) return { publicId: opened.publicId, finished: false };
 
-    // The thread's own record, before anything is begun: it is what a later delivery of the thread
-    // reads to find the session, and the one claim every creation of this thread agrees on. A
-    // creation that finds another session named there — one minted in the window before this record
-    // existed — adopts it and drops the keys it minted, so the thread stays on one session and only
-    // that session is ever begun.
+    const reviewRun =
+      "kind" in opened.claim.delivery && opened.claim.delivery.automation !== undefined;
+
+    if (reviewRun) {
+      const begun = await this.beginGitHubCreation(plan, opened.claim);
+
+      if ("error" in begun) return begun;
+    }
+
     const holder = await this.recordGitHubThread(plan, opened.claim);
 
     if (holder !== opened.claim.publicId) {
@@ -7317,32 +7020,17 @@ export class Agent extends DurableObject<Env> {
       return { publicId: existing, finished: false };
     }
 
-    const begun = await this.beginGitHubCreation(plan, opened.claim);
+    if (!reviewRun) {
+      const begun = await this.beginGitHubCreation(plan, opened.claim);
 
-    if ("error" in begun) return begun;
+      if ("error" in begun) return begun;
+    }
 
-    // The marker goes once the session is published: until then it is what a retry, a repair and a
-    // redelivery of this same delivery resume from.
     await this.publishGitHubCreation(plan, opened.claim);
 
     return { publicId: opened.claim.publicId, finished: true };
   }
 
-  /**
-   * Record the thread's session in `owner`'s own `GitHubThreads` document (`threads[<thread key>]`
-   * → `publicId`), which is the durable record of a thread that lives in an object of its own.
-   *
-   * It is written before the session is begun and before the marker is deleted, so from then on
-   * there is always a record naming the session: a repeat of the creation, a webhook redelivery and
-   * a later delivery of the same thread all find it, and a creation that dies after it is finished
-   * by the repair (whose `githubDeliver` waits for the session to be adopted). `id` (the
-   * conversation a thread hosted here runs in) is untouched, and a thread that already has one is
-   * not this creation's: the creator refuses those before it gets here.
-   *
-   * The write is also the thread's claim: the first creation to write it owns the thread, and every
-   * other creation of that thread — one that minted in the window before the record existed — reads
-   * the id it finds and adopts it instead of publishing its own (`createGitHubSessionNow`).
-   */
   private async recordGitHubThread(
     plan: GitHubSessionCreation,
     claim: GitHubSessionClaim,
@@ -7353,17 +7041,8 @@ export class Agent extends DurableObject<Env> {
       const state = await tx.doc(GitHubThreads);
       const thread = state.threads[key];
 
-      // The thread's record is the claim the marker transaction cannot read: the FIRST creation to
-      // write it owns the thread, and every other creation — one that minted in the window before
-      // this record existed, or a creation whose marker a repair picked up late — adopts the id it
-      // finds instead of publishing its own. `owner`'s commits are serialised, so this read and this
-      // write cannot interleave with another creation's.
       if (thread?.publicId !== undefined) return thread.publicId;
 
-      // A review's order is written with its record, before its task can run: a later review
-      // admitted in the same window sees it here, and this review's own predecessor is whatever was
-      // older than it NOW. Computing this again when its receipt lands would let a review admitted
-      // after it become its predecessor, each waiting for the other.
       const order =
         "kind" in claim.delivery
           ? previousReviewOf(
@@ -7400,20 +7079,6 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
   }
 
-  /**
-   * The GitHub creation's claim: the marker, minted in the one transaction, or the claim a duplicate
-   * delivery, a retry or the repair finds. `claim` is absent when the creation has already finished
-   * and the thread's record names its session.
-   *
-   * What it reads, and why each read is here:
-   *
-   * - the marker itself, once, to answer a repeat without a write;
-   * - the thread's `GitHubThreads` record, only when that marker is gone: it is the durable record
-   *   the creation leaves behind (written before the marker's deletion), and the answer "this thread
-   *   already has its session";
-   * - the search object, only when this call is about to mint: a session with no parent takes the
-   *   current one, exactly as a web creation does (search-assignment.ts).
-   */
   private async openGitHubSession(
     plan: GitHubSessionCreation,
   ): Promise<{ publicId: PublicSessionId; claim?: GitHubSessionClaim } | { error: string }> {
@@ -7422,16 +7087,11 @@ export class Agent extends DurableObject<Env> {
 
     if (settled !== undefined) return { publicId: settled.publicId, claim: settled };
 
-    // A value at the marker key that is not a marker this build can read: not a creation to guess
-    // at, so nothing is minted and nothing is overwritten (the repair skips it too).
     if (recorded !== undefined)
       return {
         error: `The marker at \`${plan.claimKey}\` is not a GitHub creation this build can read`,
       };
 
-    // The thread's own record: the creation that finished leaves this behind, so a repeat — a
-    // webhook redelivery, or a repair that listed the marker just before it was deleted — answers
-    // the session it made instead of minting a second one.
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
     const thread = threads?.threads[githubThreadKey(plan.delivery)];
 
@@ -7450,9 +7110,6 @@ export class Agent extends DurableObject<Env> {
 
     const searchShard = await this.currentSearchShard();
 
-    // The wake that finishes a creation this one does not is scheduled before the marker is written:
-    // after that put the session exists, and a crash before the adoption runs no code at all, so
-    // nothing could arm it afterwards.
     await this.armWebCreationRepair();
 
     const answer = await this.ctx.storage.transaction(
@@ -7467,13 +7124,6 @@ export class Agent extends DurableObject<Env> {
             error: `The marker at \`${plan.claimKey}\` is not a GitHub creation this build can read`,
           };
 
-        // Another delivery of the same thread may be creating its session right now (a comment and
-        // a review can arrive together, or two comments). Its marker is the thread's claim, and this
-        // list is INSIDE the transaction: a sibling's marker is either visible here or not on disk
-        // yet, and this creation's own put cannot land between a sibling's list and its mint. The
-        // thread's `GitHubThreads` record is the other half of that claim, but it is the harness's
-        // own document storage, not readable from this transaction: `claimGitHubThread` makes that
-        // half an atomic check of its own, before anything is begun.
         const creating = await tx.list<string | GitHubSessionClaim>({
           prefix: `${GITHUB_CLAIM_PREFIX}${githubThreadKey(plan.delivery)}:`,
           limit: 1,
@@ -7491,8 +7141,6 @@ export class Agent extends DurableObject<Env> {
             model: plan.model,
             ...(plan.thinkingLevel !== undefined && { thinkingLevel: plan.thinkingLevel }),
             review: plan.review,
-            // The repair reads this marker, not the plan: a creation that dies before `begin` has
-            // to find its fallback here to restore it.
             ...(plan.startedOn !== undefined && { startedOn: plan.startedOn }),
           },
           publicId,
@@ -7503,9 +7151,6 @@ export class Agent extends DurableObject<Env> {
         await tx.put({
           [plan.claimKey]: claim,
           [homeKey(publicId)]: sessionObjectName(publicId),
-          // `owner`'s own record that it created this session itself, in the put that brings the
-          // session into being: what its push, its publication and its origin are checked on
-          // (session-origin.ts).
           [sessionOriginKey(publicId)]: sessionOriginRecord({
             kind: "github",
             review: claim.review === true,
@@ -7522,45 +7167,23 @@ export class Agent extends DurableObject<Env> {
 
     this.homesRecorded = true;
 
-    // Armed again now that the marker is on disk: the arm above happened before the transaction, and
-    // a pass can take the deadline and list the prefix in between. Both arms are `min`, so this never
-    // pushes a deadline later.
     await this.armWebCreationRepair();
 
     return { publicId: answer.publicId, claim: answer };
   }
 
-  /**
-   * Drop the records a creation minted for a session it did not get: the marker, the home and the
-   * session's origin record, in one transaction. The object itself is never begun — a creation only
-   * begins a session after it has claimed the thread — so nothing is left that could be woken.
-   */
   private async dropGitHubCreation(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
     await this.ctx.storage.transaction(async (tx) => {
       await tx.delete([plan.claimKey, homeKey(claim.publicId), sessionOriginKey(claim.publicId)]);
     });
   }
 
-  /**
-   * Host the session in its own object and write what the delivery's begin built for it: its
-   * checkout (a review's read-only one, pinned to the head when the delivery runs) and, for a
-   * review, the `READ_ONLY_TOOLS` allowlist. No prompt: the delivery task carries it.
-   *
-   * Idempotent on the spawn key (the marker): `adopt` answers the conversation it already made and
-   * `begin` writes only what is missing, so a retry after a crash between any two steps converges.
-   */
   private async beginGitHubCreation(
     plan: GitHubSessionCreation,
     claim: GitHubSessionClaim,
   ): Promise<{ publicId: PublicSessionId } | { error: string }> {
-    // The marker the claim was written under — its thread and its own delivery. A creation that
-    // adopted ANOTHER delivery's claim (two comments of one pull request arriving together) begins
-    // the session that marker minted, and both `adopt` and `begin` are keyed on it: the object
-    // refuses a second spawn key for a session it already hosts.
     const spawnKey = githubClaimKey(githubThreadKey(claim.delivery), deliveryKey(claim.delivery));
 
-    // The marker is `owner`'s own record of an id it minted, and `adopt` refuses anything that is
-    // not the public id its object is named for; a value that is not one names no object here.
     const publicId = parsePublicId(claim.publicId);
 
     if (publicId === undefined)
@@ -7576,12 +7199,7 @@ export class Agent extends DurableObject<Env> {
         thinkingLevel: normalizeEffort(claim.model, claim.thinkingLevel),
       }),
       kind: "github",
-      // The thread the creation was for, recorded with the adoption: the identity this object checks
-      // every delivery against, so a record rewritten to name it for another thread cannot make it
-      // start that thread's task.
       thread: githubThreadKey(claim.delivery),
-      // The search object this session's feed pushes to, from the marker that assigned it: a retry
-      // and `owner`'s repair read the same name back, and an older object ignores the field.
       ...(claim.searchShard !== undefined && { searchShard: claim.searchShard }),
     });
 
@@ -7606,12 +7224,6 @@ export class Agent extends DurableObject<Env> {
     return { publicId };
   }
 
-  /**
-   * Publish a GitHub creation's session and delete its marker. No parent's registry holds it, so the
-   * origin record written with its home is what `publishRemote` accepts it on; once the publication
-   * has landed the marker goes, once, and the thread's own `GitHubThreads` record is what a repeat
-   * finds afterwards. Both steps are idempotent, so a crash between them costs one repair pass.
-   */
   private async publishGitHubCreation(plan: GitHubSessionCreation, claim: GitHubSessionClaim) {
     await this.publishRemote(claim.publicId);
 
@@ -8086,8 +7698,8 @@ export class Agent extends DurableObject<Env> {
     // record and a spawned worker writes no origin, so either alone would refuse this; both
     // together mean a later creation path that gains one record without the other still cannot pass.
     // The home has to name this very object, so an id whose home was rewritten elsewhere is refused.
-    // All three kinds (web starts, GitHub threads and automation runs) are message targets, just
-    // like the equivalent sessions hosted in `owner`.
+    // Either kind of record `owner` created itself is one — a web start and a run of an automation —
+    // because a run `owner` hosts is a session any web-rooted session may message on main.
     if (home !== sessionObjectName(publicId) || parent !== undefined || origin === undefined)
       return undefined;
 
@@ -8540,10 +8152,6 @@ export class Agent extends DurableObject<Env> {
     // A conversation `owner` hosts, named by its public id, its alias, or its conversation id.
     const target = await this.conversationOf(to);
 
-    // A sender that may not message it is refused in `send`'s own words: `reach`'s sentence for a
-    // session that exists here, and "no such session" only for a name nothing holds — the answer a
-    // GitHub or Slack thread gets whether its session lives in `owner` or in an object (`statusFrom`
-    // makes the same two answers for the same two cases).
     if ((!web || readOnly) && !related)
       return {
         ok: false,
@@ -8573,8 +8181,8 @@ export class Agent extends DurableObject<Env> {
     );
 
     // The home has to name this very object, as `homedTarget` requires. Then either a session
-    // `owner` created itself with no parent — a web start, GitHub thread or automation run, all reachable
-    // by web-rooted senders on main — or one of the edges above; a session another session
+    // `owner` created itself with no parent — a web start or a run of an automation, both sessions a
+    // web-rooted session may message on main — or one of the edges above; a session another session
     // spawned is its parent's, never a web session's.
     const created = parent === undefined && origin !== undefined;
     const edge = parent === from || edges.parent;
@@ -10061,8 +9669,6 @@ export class Agent extends DurableObject<Env> {
             // the session adopts with no feed, rather than failing a spawn over a bad name.
             ...(input.searchShard !== undefined &&
               isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
-            // The GitHub thread this session was created for: the one delivery identity this object
-            // has, and the only one it can check a delivery against (`githubDeliver`).
             ...(Schema.is(Schema.NonEmptyString)(input.thread) && { thread: input.thread }),
           };
 
@@ -10295,10 +9901,6 @@ export class Agent extends DurableObject<Env> {
           return { ok: true, publicId: adopted.publicId, ...(chief && { chief: true as const }) };
         }
 
-        // A GitHub delivery's begin: its own checkout — read-only for a review — and, for a review,
-        // the allowlist main gives it. It keeps ask_owner (nothing removes it), gets no title (main
-        // gives such a session none until its first answer titles it) and no prompt: the delivery
-        // task carries that. Every write is a no-op on a repeat.
         if (input.kind === "github") {
           const { workspace, tools, startedOn } = input.config;
 
@@ -10309,18 +9911,13 @@ export class Agent extends DurableObject<Env> {
               if (workspace) {
                 const state = await tx.doc(ConversationWorkspace, id);
 
-                // Its setup is already written: a repeated begin writes nothing.
                 if (state.config === null) Object.assign(state, workspace);
               }
 
-              // An allowlist, so tools added later are not offered to a read-only session.
               if (tools) (await tx.doc(AgentDoc, id)).tools = [...tools];
             }, BACKGROUND_CONTEXT),
           );
 
-          // It started on the owner's fallback because its own model could not run: the same record a
-          // session `owner` hosts keeps (state, return time, one line in the transcript, the wake that
-          // returns it) is written through the same code a web creation's start goes through.
           if (startedOn)
             yield* attempt("session.begin.github.start", () =>
               this.recordChildStart(
@@ -10337,8 +9934,6 @@ export class Agent extends DurableObject<Env> {
                   },
                   fallbackTarget: {
                     model: startedOn.to,
-                    // The effort it runs at on the fallback: the admission's own, as `owner`'s
-                    // `startOnFallback` records it for a session it hosts.
                     ...(input.config.thinkingLevel !== undefined && {
                       thinkingLevel: input.config.thinkingLevel,
                     }),
@@ -10355,8 +9950,6 @@ export class Agent extends DurableObject<Env> {
               ),
             );
 
-          // Watch its runs from here, before `owner` publishes it: the running dot on its row is
-          // this object's answer, and its first run is the delivery's first prompt.
           this.watchOwnRunsOnce();
 
           return { ok: true, publicId: adopted.publicId };
@@ -10659,9 +10252,8 @@ export class Agent extends DurableObject<Env> {
 
         if (!conversation) return { ok: false as const, error: "The adopted conversation is gone" };
 
-        // A session `owner` created itself — a web-app session, or a GitHub delivery's — has no parent
-        // to notice a run that could not start, and the sender of this message has no task_status or
-        // wait_for to read one: it is told the same
+        // A session `owner` created itself has no parent to notice a run that could not start, and
+        // the sender of this message has no task_status or wait_for to read one: it is told the same
         // refusal the local message path gives a target whose model cannot run (`Coordination.send`'s
         // `modelUnavailable` preflight), rather than handed a receipt for work the session cannot do.
         // A spawned worker is unchanged: its parent can ask `task_status` and is told when its run
@@ -11184,11 +10776,6 @@ export class Agent extends DurableObject<Env> {
     return { ok: true as const };
   }
 
-  /**
-   * The same durable delivery task the end sweep reads, observed outside its runner's fiber.
-   * Failed and externally aborted tasks settle too. A nudge replaces the task in the receipt
-   * before aborting the old one, so its cancelled sleep is not a stopped review.
-   */
   private watchReviewOutcome(key: string, task: TaskId<null>) {
     if (this.reviewOutcome !== undefined || this.reviewDeliveryWatch === task) return;
 
@@ -11221,7 +10808,6 @@ export class Agent extends DurableObject<Env> {
       this.reviewOutcome ??= { ...outcome, status: outcome.status };
   }
 
-  /** On restart the initial facts push can already carry the durable task's result. */
   private async restoreReviewOutcome(adopted: AdoptedSession) {
     if (this.reviewOutcome !== undefined || this.reviewDeliveryWatch !== undefined) return;
 
@@ -11367,8 +10953,6 @@ export class Agent extends DurableObject<Env> {
       // evicted before answering, which rejects this RPC. Keeping the push before the await is
       // what makes the retry replay the stop (and its wake) instead of a newer running state.
       if (!pushed.running || (!this.reviewOutcomeSent && pushed.reviewOutcome !== undefined)) {
-        // An unacknowledged terminal outcome also needs an exact retry if owner stored it but
-        // failed to answer, even if another task still makes the sidebar row look busy.
         this.factsWakePending = pushed;
         this.factsWakeAttempts = 1;
       }
@@ -11402,8 +10986,7 @@ export class Agent extends DurableObject<Env> {
       } else retry = true;
     } catch {
       retry = true;
-      // Until the outcome is acknowledged, retry the same sequence even on RPC rejection. Creating
-      // a new sequence after an ambiguous reply could turn one terminal write into two.
+
       const terminalRetry =
         !this.reviewOutcomeSent && this.factsWakePending?.reviewOutcome !== undefined;
 
@@ -11424,15 +11007,10 @@ export class Agent extends DurableObject<Env> {
       if (retry) {
         // The same alarm window a failed push already uses, coalesced behind any newer change.
         this.factsRetryAt = Date.now() + REMOTE_FACTS_RETRY_MS;
-        // Lazy: a harness closed while this push was in flight throws from `wake()` (it asserts the
-        // session is usable), and an eager call would throw outside the promise the `.catch` covers -
-        // an unhandled rejection from a flush nobody awaits. Inside the effect, the same throw is a
-        // failed arm this line already handles.
         await Effect.runPromise(Effect.suspend(() => this.arm(this.harness.wake()))).catch(
           () => undefined,
         );
       } else {
-        // An outcome carried by this build does not create a second push of its own.
         this.queueRemoteFacts();
       }
     }
@@ -12969,10 +12547,7 @@ export class Agent extends DurableObject<Env> {
    * identity (`this.adopted.publicId`) and never from tool input, and `owner` checks that claim
    * against its own records and nothing else — a `home:` naming this session's object, no
    * `child-parent:` (a spawned worker wrote one), and a `session-origin:` whose kind is `web`,
-   * which only `owner`'s own web creation writes. A `github` record is refused here exactly as a
-   * GitHub session `owner` hosts is refused today: the tool is the owner's, and the automations
-   * store it acts on is reachable from a session the owner started from the web app alone. That is
-   * what it can check; it cannot check that
+   * which only `owner`'s own web creation writes. That is what it can check; it cannot check that
    * the caller really is that object rather than another object naming it, and it cannot see the
    * session's transcript, so the owner-typed-turn rule stays enforced where it always was, on the
    * sender (the tool's execute) before it asks.
@@ -16000,8 +15575,6 @@ export class Agent extends DurableObject<Env> {
         // A session object's failed facts push retries here: one coalesced RPC, never a spin.
         const factsAt = this.role === "session" ? (this.factsRetryAt ?? Infinity) : Infinity;
 
-        // Keep a backstop across the terminal commit and the facts acknowledgement. On eviction
-        // a new instance recovers the result from the durable receipt.
         const reviewAt =
           this.reviewDeliveryWatch !== undefined || this.reviewOutcomeReady()
             ? now + 60_000
@@ -16154,8 +15727,8 @@ export class Agent extends DurableObject<Env> {
               );
 
               // A run of an automation that lives in an object of its own is finished in the same
-              // window and shares this deadline: the common `create-open` prefix lets one probe
-              // find all creation kinds.
+              // window, and shares this deadline: its markers sit under the same `create-open:`
+              // prefix, so one probe finds either kind and one window retries both.
               const runs = yield* Effect.promise(() =>
                 this.rows.scope("alarm:automation_runs", () => this.repairAutomationRuns()),
               );
@@ -16779,19 +16352,6 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /**
-   * A GitHub delivery to the session this object hosts (`githubDeliver`): the task that runs it
-   * here, created in the same commit as the record that answers a redelivery with that same task.
-   *
-   * `owner` sends each delivery of a thread whose session lives in an object of its own here, once.
-   * The record (`app.github-deliveries`, in this object's own storage) is what makes a GitHub
-   * redelivery, or a call whose answer was lost, find the task that already runs it instead of
-   * starting a second turn: one commit writes both, so there is no window between them.
-   *
-   * It answers `notYet` while this object has not adopted its session — the creation window, where
-   * `owner` has written the thread's record before the session exists — and `owner` asks again; a
-   * delivery that is answered `notYet` writes nothing and starts nothing.
-   */
   async githubDeliver(event: GitHubDelivery): Promise<GitHubDeliverAnswer> {
     if (this.role !== "session")
       return { error: "A GitHub delivery goes to a session object, not to owner." };
@@ -16802,16 +16362,8 @@ export class Agent extends DurableObject<Env> {
 
     const adopted = this.adopted;
 
-    // Adoption is not setup: `adopt` makes the conversation, `begin` the checkout and (for a review)
-    // the read-only allowlist. A delivery taken in between would run the task before `owner`'s repair
-    // installs them - a review without its allowlist - so it waits for the begun mark instead.
     if (adopted === undefined || adopted.begun !== true) return { notYet: true };
 
-    // The one thread this object hosts, from the creation `owner` sent it: a delivery for any other
-    // thread is refused here and starts nothing, so an object named in a rewritten record cannot run
-    // a task that will never post. `owner`'s inbox answers a refusal by keeping the delivery and
-    // retrying it - never as taken - which is the safe half: nothing is lost and nothing is started.
-    // A session adopted before this build recorded no thread, and takes every delivery as it did.
     const thread = adopted.thread;
 
     if (thread !== undefined && githubThreadKey(delivery) !== thread) {
@@ -16839,10 +16391,6 @@ export class Agent extends DurableObject<Env> {
       });
 
       const at = Date.now();
-      // A REPLY CACHE, not the dedupe: the inbox's `seen` decides whether a delivery runs at all.
-      // Everything younger than the reply window is kept, and at most `GITHUB_DELIVERY_KEYS_MAX`
-      // older entries beyond it (oldest dropped first), so a retried call always finds its task and
-      // the doc stays bounded.
 
       const entries = Object.entries({ ...state.deliveries, [key]: { task: created, at } }).sort(
         ([, left], [, right]) => right.at - left.at,
@@ -16867,17 +16415,6 @@ export class Agent extends DurableObject<Env> {
     return { task: String(task) };
   }
 
-  /**
-   * Whether the delivery this object took is still running (`githubDeliveryLive`), which is what
-   * `owner` asks the previous review's object before it lets the next review of a pull request run.
-   *
-   * Read from this object's own record and the task's own state, with the same notion of live
-   * `owner` uses for a task it hosts: pending, running, waiting, sleeping or completing. A delivery
-   * this object has no record of (a key dropped from the reply cache, which keeps everything younger
-   * than `GITHUB_DELIVERY_REPLY_MS` and at most `GITHUB_DELIVERY_KEYS_MAX` older ones, or a delivery
-   * it never took) is not live: nothing runs for it here, and waiting on it would hold the pull
-   * request for ever.
-   */
   async githubDeliveryLive(key: string): Promise<GitHubDeliveryLiveAnswer> {
     if (this.role !== "session") return { live: false };
 
@@ -16904,28 +16441,6 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
-  /**
-   * The prompt a delivery's session submits (`githubPrompt`, in the object hosting the session):
-   * `owner`'s own answer, from `owner`'s own records and nothing the caller says about itself.
-   *
-   * `fromPublicId` is the calling object's own stored identity (`this.callerName()` at the call
-   * site), never tool input. Durable Object RPC names no caller, so the authorization is `owner`'s
-   * record of the thread: `threads[githubThreadKey(event)].publicId` must be exactly that id, and a
-   * call naming any other session is refused before a read of the review automation or GitHub.
-   *
-   * What it answers, in the shapes the object decodes (`readGitHubPromptAnswer`):
-   *
-   * - a comment's prompt (pure, from the delivery), or a review's, built by the same
-   *   `reviewDelivery` the delivery task runs in `owner` today: the review automation's prompt and
-   *   state, the head, the pull request's context and the PR's last review;
-   * - `skip` when reviews were turned off meanwhile or the head moved on (main's own decision);
-   * - `notYet` while the previous review of the pull request is still live. That is the join main
-   *   makes by waiting on the previous review's task; here `owner` reads its own record of that task
-   *   (`threads[key].after`, written for a review whose predecessor runs here) and answers "not yet"
-   *   until it ends, fails or is cancelled. The object retries with its own backoff;
-   * - `error` for a caller that is not this thread's session, or an `owner` that cannot decide now
-   *   (the object treats that as "not yet" and asks again).
-   */
   async githubPrompt(fromPublicId: string, event: GitHubDelivery): Promise<GitHubPromptAnswer> {
     this.ownerOnly();
 
@@ -16942,36 +16457,22 @@ export class Agent extends DurableObject<Env> {
 
     const review = delivery;
 
-    // The join: "not yet" while the previous review of this pull request is still live. Where that
-    // review runs — `owner`'s own task, or an object of its own — is `owner`'s record of the thread.
     const previous = await this.previousReviewTask(review);
 
     if (previous !== undefined && (await this.taskLive(previous))) return { notYet: true };
 
     const inObject = await this.previousReviewObject(review);
 
-    // Read once, before the branch: whether the predecessor's object still runs its delivery.
-    // `undefined` is "it could not answer" - a restart, a crash, an older build.
     const live =
       inObject === undefined || !inObject.delivered
         ? undefined
         : await this.remoteDeliveryLive(inObject.publicId, inObject.deliveryKey);
 
     if (inObject !== undefined && (!inObject.delivered || live !== false)) {
-      // Register on the predecessor's own object before answering "not yet": its turn end calls
-      // `owner.githubReviewEnded`, which wakes this review at once. The waiting task's own
-      // 15-minute sleep is only the backstop, for the one end a notification cannot cover (an
-      // external abort, or an object that restarted before its sweep ran).
       const registered = await this.env.AGENT.getByName(sessionObjectName(inObject.publicId))
         .githubWaitForReview(githubThreadKey(review))
         .catch(() => undefined);
 
-      // Registering runs that object's own sweep, which is where an end it never managed to report is
-      // found - and its answer says whether it just sent one. The send is a nudge, and a nudge cannot
-      // replace the task it lands in while that task is awake: this call IS that task, running its own
-      // ask. So an end found by this registration is used in this pass, and the review runs instead of
-      // sleeping another backoff (a quarter of an hour for a review `owner` hosts). Only a delivery
-      // the inbox has handed over can have ended so; one it still holds has not reached its object.
       if (!inObject.delivered || registered?.ended !== true) return { notYet: true };
     }
 
@@ -16981,7 +16482,6 @@ export class Agent extends DurableObject<Env> {
           reviewer: this.githubHandoffDeps.reviewer,
           head: this.githubHandoffDeps.head,
           pull: this.githubHandoffDeps.pull,
-          // The session pins its own checkout, so this only reads the PR's last review here.
           pin: () =>
             Effect.promise(async () => {
               const state = await this.harness.snapshot(ReviewHandoffs, BACKGROUND_CONTEXT);
@@ -16991,7 +16491,6 @@ export class Agent extends DurableObject<Env> {
         },
         review,
       ).pipe(
-        // A GitHub read that failed is not a decision: the object asks again rather than skipping.
         Effect.catchTag("OperationError", (error) =>
           Effect.logWarning({
             event: "github_prompt_unavailable",
@@ -17003,22 +16502,6 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  /**
-   * Run one posted review's hand-off, for a session in an object of its own (`githubHandoff`): the
-   * body the delivery task runs in the object hosting the session, unchanged, in `owner`.
-   *
-   * The caller's identity is checked exactly as `githubPrompt`'s: `threads[key].publicId` must name
-   * the calling object, so a review's findings can only ever be handed to the session that owns its
-   * thread. The hand-off's own retries of a failed remote delivery run here, as they do in the task
-   * (a few seconds at most across four attempts); everything it writes is `owner`'s — the
-   * `ReviewHandoffs` record, the message to the session, the PR comments — and no token or secret
-   * leaves `owner` for the object.
-   *
-   * It answers `{ ok: false, error }` when the call could not run at all — an unauthorised caller, a
-   * review this build cannot read, a thrown read — and the object's task then retries the whole call,
-   * keyed on the same review and verdict: `ReviewHandoffs` records the round it reached, so a repeated
-   * call converges instead of posting twice.
-   */
   async githubHandoff(
     fromPublicId: string,
     event: GitHubDelivery,
@@ -17037,12 +16520,6 @@ export class Agent extends DurableObject<Env> {
       return { ok: false, error: `${fromPublicId} is not the session of this GitHub thread.` };
 
     try {
-      // One checkpoint carried across the body's own retries. A remote delivery that failed asks to
-      // be re-run with the attempt it recorded (`sleepUntil`); answering `ok` there would report a
-      // hand-off that never reached the session, so the loop re-runs the body with that checkpoint —
-      // the attempt count moves and the message keeps its request id, which the object admits once.
-      // Past the attempts the body allows, the call answers a failure and the object's task retries
-      // it later, keyed on the review and its verdict.
       let checkpoint: HandoffTask["state"]["checkpoint"] = {
         phase: "handoff",
         text: "",
@@ -17056,14 +16533,10 @@ export class Agent extends DurableObject<Env> {
           reviewHandoff(
             { input: delivery, state: { checkpoint } },
             {
-              // The body's commits write `owner`'s own documents for real; the state it returns is
-              // this call's checkpoint, not a task record — there is no task here.
               commit: async (work) => {
                 await this.harness.commit(async (tx) => {
                   const next = await work(tx);
 
-                  // The hand-off body only ever carries a hand-off checkpoint back; a value of
-                  // another phase is not one this call can resume from.
                   if (
                     next !== undefined &&
                     "checkpoint" in next &&
@@ -17075,8 +16548,6 @@ export class Agent extends DurableObject<Env> {
               conversation: async (id) =>
                 Option.getOrUndefined(await Effect.runPromise(this.conversation(String(id)))),
               sleepUntil: async (_until, next) => {
-                // The body's own retries are hand-off checkpoints (this is the hand-off phase); a
-                // value of another phase is not one this call can resume from.
                 if (next.phase === "handoff") again = next;
               },
               now: () => Date.now(),
@@ -17102,36 +16573,18 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Whether `owner`'s own thread record names `publicId` as the session of `event`'s thread: the one
-   * authorization both `githubPrompt` and `githubHandoff` make, and the reason neither takes the
-   * caller's word for who it is.
-   */
   private async ownsGitHubThread(publicId: PublicSessionId, event: GitHubDelivery) {
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
 
     return threads?.threads[githubThreadKey(event)]?.publicId === publicId;
   }
 
-  /**
-   * The task `owner` recorded for the previous review of this pull request, which this review waits
-   * for: the thread's `after`, written when the previous head's review was admitted. Absent for a
-   * pull request's first review, and for a predecessor whose session lives in an object (its task is
-   * that object's, and this record names none: the two reviews of one pull request that overlap are
-   * ordered by the same record only while a predecessor runs here).
-   */
   private async previousReviewTask(review: typeof GitHubReview.Type) {
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
 
     return threads?.threads[githubThreadKey(review)]?.after;
   }
 
-  /**
-   * The previous review of this pull request when it lives in an object of its own: the thread record
-   * names it (`previous`), and the review's delivery key comes from that thread key. A record that
-   * names a thread whose session is hosted here, or none at all, answers undefined: that case is
-   * `after`, `owner`'s own task.
-   */
   private async previousReviewObject(review: typeof GitHubReview.Type) {
     const threads = await this.harness.snapshot(GitHubThreads, BACKGROUND_CONTEXT);
 
@@ -17149,9 +16602,6 @@ export class Agent extends DurableObject<Env> {
 
     if (publicId === undefined || delivery === undefined) return undefined;
 
-    // A review whose delivery its inbox still holds is still coming: `owner` writes no receipt for
-    // an object-hosted thread (the delivery is durable in the thread's inbox), so the inbox is what
-    // answers "taken yet" - and an inbox that cannot answer is "not yet", the safe answer.
     let delivered = false;
 
     try {
@@ -17171,15 +16621,6 @@ export class Agent extends DurableObject<Env> {
     return { publicId, deliveryKey: delivery, delivered };
   }
 
-  /**
-   * Whether the object hosting a review still runs its delivery (`githubDeliveryLive`), asked of the
-   * object itself because its task is its own and `owner` cannot read it.
-   *
-   * `true` when it is live, `false` when its task ended or it has no record of it, and `undefined`
-   * when the object could not answer at all (unreachable, or a build without the method): the caller
-   * treats that as "not yet" and asks again, which is the only safe answer — a review that has not
-   * run must not be overtaken, and asking again never runs anything twice.
-   */
   private async remoteDeliveryLive(
     publicId: PublicSessionId,
     key: string,
@@ -17201,21 +16642,6 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Whether a review that lives in an object of its own is still coming, read from the two records
-   * that hold it: its thread's inbox (`pending`, which is `seen` written and `taken` not yet) and the
-   * object itself (`githubDeliveryLive`, the task that delivery started).
-   *
-   * `owner` writes nothing new to answer this, and could not: `admitGitHub` hands an object-hosted
-   * thread's delivery to its inbox and returns before it writes a receipt, so `events` is empty for
-   * ever for one of those threads. A missing receipt is a fact about where the thread lives, not
-   * about the review still coming - which is why this asks the two records that exist instead.
-   *
-   * `undefined` when either read failed (an unreachable inbox or object, a build without the
-   * method): the join treats that as "still coming", because a predecessor `owner` cannot see must
-   * never end the successor's delivery unposted. `false` only when both answered: the inbox has
-   * taken the delivery and the object says its task is no longer live - the review has ended.
-   */
   private async remoteReviewComing(
     thread: string,
     publicId: PublicSessionId,
@@ -17230,7 +16656,6 @@ export class Agent extends DurableObject<Env> {
         ),
       );
 
-      // An inbox this build cannot read has not answered: still coming.
       if (answer === undefined) return undefined;
 
       pending = answer.pending;
@@ -17244,18 +16669,11 @@ export class Agent extends DurableObject<Env> {
       return undefined;
     }
 
-    // Accepted and not taken yet: the delivery is on its way to the object (the creation window
-    // included), so the review has not run.
     if (pending) return true;
 
     return await this.remoteDeliveryLive(publicId, delivery);
   }
 
-  /**
-   * Whether one of `owner`'s own tasks is still live: pending, running, waiting, sleeping or
-   * completing. A task this build never wrote (an id from another object, or a record pruned long
-   * after it finished) reads as finished, so a review never waits on a task that cannot end.
-   */
   private async taskLive(taskId: TaskId) {
     try {
       const record = await this.harness.commit(
@@ -17350,15 +16768,6 @@ export class Agent extends DurableObject<Env> {
             ? { ...verified.review, ...(automation && { automation: automation.id }) }
             : verified.event;
 
-        // Where this delivery goes, from `owner`'s own record: a thread `owner` hosts takes the
-        // admission below, byte for byte as it did; a thread whose session lives in an object of its
-        // own - and, with the switch on, a thread that has no session yet - is handed to that
-        // thread's inbox, which stores it before this answers GitHub and retries it until its
-        // session took it. The switch gates CREATION only: an object-hosted thread keeps working
-        // with it off, because its own record still names its session.
-        // The switch is read ONCE, here. With it off, the routing question is answered by the
-        // admission's own read of the thread record (`hostedElsewhere` below), so a switch-off
-        // webhook keeps main's exact numbers - no snapshot of its own, no second sql statement.
         const enabled = sessionObjectKindEnabled(
           yield* attempt("github.switch", () => this.sessionObjectsSetting()),
           "github",
@@ -17373,16 +16782,10 @@ export class Agent extends DurableObject<Env> {
         if (host.inbox === true || host.publicId !== undefined) {
           const key = githubThreadKey(delivery);
 
-          // An inbox this build cannot reach is a delivery that was NOT stored: the answer is a
-          // 503, which GitHub does not retry, and it is listed in the pull request as the one
-          // remaining loss this design has (the same class as `owner` being unreachable).
           const accepted = yield* attempt("github.inbox", () => this.acceptInbox(key, delivery));
 
           if (accepted === undefined || "error" in accepted) return { status: 503 as const };
 
-          // The one visible acknowledgement, exactly as a thread `owner` hosts gets it: a first
-          // delivery is marked "eyes" on GitHub, a repeat is not. Best effort - the inbox already
-          // holds the delivery, so a failed reaction changes nothing about it.
           if (!accepted.duplicate)
             yield* Effect.flatMap(GitHub, (github) => github.react(delivery, "eyes")).pipe(
               Effect.catchTag("OperationError", (error) =>
@@ -17395,8 +16798,6 @@ export class Agent extends DurableObject<Env> {
               ),
             );
 
-          // Nothing is written here: the inbox holds the delivery, its own session publishes the
-          // row when it runs, and a repeat is answered by the inbox's own dedupe.
           return { status: 202 as const };
         }
 
@@ -17421,9 +16822,6 @@ export class Agent extends DurableObject<Env> {
 
         if ("error" in admitted) return { status: 503 as const };
 
-        // Switch off, and the admission found a thread whose session lives in an object: that is
-        // still the inbox's delivery (the thread keeps working with the switch off), and the
-        // record it was routed from is the one read admission already made.
         const elsewhere = "hostedElsewhere" in admitted ? String(admitted.id) : undefined;
 
         if (elsewhere !== undefined) {
@@ -17444,9 +16842,6 @@ export class Agent extends DurableObject<Env> {
         // Only a delivery that created the thread started a session: a later command on a pull
         // request that already has one leaves its session on the model it is running on.
         const startedOn = delivered.created ? agent.startedOn : undefined;
-        // `created` is only ever true of a thread hosted here (a thread in an object of its own is
-        // created by the admission path, which records the fallback itself), so it has a conversation.
-        // A thread whose session lives in an object has no conversation here.
         const started = "conversation" in delivered ? delivered.conversation : undefined;
 
         if (startedOn && started !== undefined)
@@ -25028,12 +24423,6 @@ export class Agent extends DurableObject<Env> {
 
     if (root === undefined) return undefined;
 
-    // The session this object hosts: `owner`'s documents name such a session by its public id, and
-    // this object's own conversation has no entry among them, so the answer comes from what this
-    // object was created as and what its own begin wrote. A GitHub session hosted in `owner` answers
-    // `github` here from its thread record; without this, the same session in its own object answers
-    // `web`, and the web-only scheduling gate and CI waiter — both of which ask `startedFromWeb`
-    // inside the object — would let a `/dolly` comment schedule work this session may not do.
     if (root === this.adopted?.conversation && this.adopted.kind === "github") {
       const readOnly = await this.harness.commit(
         async (tx) => (await tx.doc(ConversationWorkspace, root)).config?.readOnly === true,

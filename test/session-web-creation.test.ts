@@ -158,8 +158,7 @@ function countStorage() {
 /**
  * Every object's `list` calls, which is what the one measurement that has to span an eviction needs: a
  * started instance probes the open markers from its own storage, so an instance spy would miss it. The
- * `create-open` prefix (both creations' markers: agent.ts's `CREATION_MARKER_PREFIX`) is only ever
- * asked for here, so the filter is exact.
+ * `create-open:` prefix is only ever asked for here, so the filter is exact.
  */
 function countEveryList() {
   return runInDurableObject(owner(), (_, state) => ({

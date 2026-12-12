@@ -33,10 +33,7 @@ import { asPublicId } from "./session-id";
  * `previousBuildSetting` is main's worker-only decode (1a4012b), for the direction that predates
  * the per-kind switches entirely. `chiefSkewSetting` (with `chiefSkewWrite` and
  * `chiefSkewBodyAccepts`) is the build one deploy behind for the `chief` switch: main after #353
- * (1345ee0), which knows every switch this file's other tests exercise and not `chief`. The same
- * three helpers exist for the `github` switch (`githubSkewSetting`, `githubSkewWrite`,
- * `githubSkewBodyAccepts`), built from main after #356 — the build one deploy behind this one,
- * which knows `web`, `orchestrator`, `automation` and `chief` and not `github`.
+ * (1345ee0), which knows every switch this file's other tests exercise and not `chief`.
  */
 
 const owner = () => env.AGENT.getByName("owner");
@@ -275,13 +272,6 @@ function chiefSkewWrite(
   };
 }
 
-/**
- * `storedSessionObjects` exactly as the build one deploy behind this branch has it: main after #356,
- * which knows `web`, `orchestrator`, `automation` and `chief` and not `github`. That is the decode an
- * `owner` still rolling over during this deploy runs, and the one a rollback runs. The switch it does
- * not know is simply absent, so it reads off there — which is why the change that reads `github`
- * must not rely on a write made in that window.
- */
 const GithubSkewStoredSetting = Schema.Struct({
   enabled: Schema.Boolean,
   parents: PreviousBuildParents,
@@ -314,7 +304,6 @@ async function githubSkewSetting(stored: StoredValue): Promise<SessionObjectsSet
   };
 }
 
-/** That build's PUT body: a strict boolean in each switch it knows, and no `github`. */
 const GithubSkewBody = Schema.Struct({
   enabled: Schema.Boolean,
   parents: PreviousBuildParents,
@@ -324,7 +313,6 @@ const GithubSkewBody = Schema.Struct({
   chief: Schema.optional(Schema.Boolean),
 });
 
-/** Whether that build's PUT route accepts a body: `github` is a 400 there, as `chief` is above. */
 function githubSkewBodyAccepts(body: string) {
   return Option.isSome(
     Schema.decodeUnknownOption(Schema.fromJsonString(GithubSkewBody), {
@@ -333,7 +321,6 @@ function githubSkewBodyAccepts(body: string) {
   );
 }
 
-/** That build's `setSessionObjects`, shape only: it writes no `github`, whatever a caller asked. */
 function githubSkewWrite(
   enabled: boolean,
   parents: readonly string[] | undefined,
@@ -417,8 +404,6 @@ describe("per-kind switches on the settings route", () => {
     expect(await (await get()).json()).toEqual({ enabled: false, chief: true });
     expect(await readRaw()).toEqual({ enabled: false, chief: true });
 
-    // The github switch round-trips too, alone and beside the others: it is stored, answered back
-    // and read exactly as sent. Nothing in this build turns it on, and a start reads it for no kind.
     expect(await (await put({ enabled: false, github: true })).json()).toEqual({
       enabled: false,
       github: true,
@@ -541,8 +526,6 @@ describe("per-kind switches on the settings route", () => {
     });
     expect(await readRaw()).toEqual({ enabled: true, web: true });
 
-    // The github switch is one more independent switch: kept beside the others, and cleared by the
-    // first PUT that omits it.
     await put({ enabled: true, web: true, github: true });
     expect(await (await put({ enabled: true, web: true, github: true })).json()).toEqual({
       enabled: true,
@@ -692,18 +675,12 @@ describe("compatibility of the stored value", () => {
     });
     expect(sessionObjectKindEnabled(await readSetting(), "chief")).toBe(false);
 
-    // The build one deploy behind for this PR's `github` switch (main after #356) keeps every switch
-    // it knows and drops only `github`: the value it reads is the setting it knew, so nothing falls
-    // back to off and no worker spawn changes behaviour for the minutes a deploy overlaps.
     expect(await githubSkewSetting({ ...withSwitches, chief: true, github: true })).toEqual({
       ...withSwitches,
       chief: true,
     });
     expect(await githubSkewSetting({ enabled: false, github: true })).toEqual({ enabled: false });
 
-    // A rollback is a writer too: that build's route rejects `github` as an unknown key, and its own
-    // writer stores a value with no `github` in it, so the switch reads off here afterwards — the
-    // hazard the setting's doc names: turn the switch on only after a deploy has settled.
     expect(githubSkewBodyAccepts(JSON.stringify({ enabled: true, github: true }))).toBe(false);
     expect(githubSkewBodyAccepts(JSON.stringify({ enabled: true, web: true }))).toBe(true);
 
@@ -771,7 +748,6 @@ describe("compatibility of the stored value", () => {
       orchestrator: false,
       automation: false,
     });
-    // And the build one deploy behind for `github` reads its four switches as off and drops `github`.
     expect(await githubSkewSetting(malformed)).toEqual({
       enabled: true,
       parents: [URL_ID],

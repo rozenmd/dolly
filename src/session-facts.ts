@@ -27,7 +27,6 @@ import type { ActivityChange } from "./sessions-feed";
  * duplicated delivery or a push that overtook an older one cannot move a row backwards.
  */
 
-/** The terminal projection of an automatic review's delivery task. */
 export type ReviewOutcome = { status: "succeeded" | "failed"; error?: string };
 
 /** One session object's account of its own sidebar row, running state and activity. */
@@ -87,22 +86,7 @@ export type SessionFacts = {
    * drops the rest.
    */
   ownWorkspace?: true;
-  /**
-   * Recorded by `owner`, never sent by the session object: this session is an automatic pull request
-   * review, by the one record that decides it — its own `session-origin:` record, a `github` origin
-   * with `review: true` — read in the batched get the push already makes and stored with the facts.
-   *
-   * The list needs it for exactly what the local rows get from `owner`'s own reviews record: a
-   * review is listed under Reviews, counted there, and kept out of Active and Archived (session-list
-   * applies those rules to its own rows). A pushed `automation` marker is NOT that evidence — it also
-   * marks read-only workers — so a remote review's scopes and counts would otherwise read it as an
-   * ordinary active session.
-   *
-   * Absent on every value stored before the field existed, and on every session whose origin record
-   * is not a review: a row without it keeps the classification a remote row always had.
-   */
   review?: true;
-  /** The first terminal result, retained only for `owner`'s recorded review origins. */
   reviewOutcome?: ReviewOutcome;
   /**
    * Recorded by `owner` on a push that says the session stopped running, never sent by the
@@ -579,9 +563,9 @@ function inScope(facts: RowFacts, scope: SessionScope | undefined) {
 
 /**
  * One row's contribution to the five counts, by the same scope predicates the list applies, so a
- * remote row is counted exactly as a stored row with the same fields would be — a review in an
- * object under Reviews and not under Active, like the same review `owner` hosts. The tally stays on
- * `inScope` so it and the list can never disagree.
+ * remote row is counted exactly as a stored row with the same fields would be. Only Active and
+ * Archived can take a remote row (a remote row is never a review, see `inScope`); the tally stays
+ * on `inScope` so it and the list can never disagree.
  */
 function countInto(counts: SessionListCounts, facts: RowFacts, sign: 1 | -1) {
   counts.all += sign;
@@ -1015,7 +999,6 @@ export class RemoteFacts {
 
     if (!newer(facts, stored)) return { stored: false, counted: false };
 
-    // Never replace a recorded outcome, including on a push from an older object without it.
     if (facts.review === true && stored?.reviewOutcome !== undefined)
       facts = { ...facts, reviewOutcome: stored.reviewOutcome };
 

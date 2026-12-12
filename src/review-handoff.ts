@@ -35,11 +35,6 @@ export type ReviewVerdict = {
   confidence: number;
 };
 
-/**
- * The same value at an RPC boundary: a verdict a session object sends `owner` with its review's
- * hand-off (`Agent.githubHandoff`). Decoded there, so a call carrying something else is refused
- * rather than half-read.
- */
 export const ReviewVerdictSchema = Schema.Struct({
   verdict: Schema.optional(Schema.Literals(VERDICT_WORDS)),
   blocking: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),

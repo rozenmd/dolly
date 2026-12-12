@@ -65,9 +65,9 @@ const StoredKindSwitch = Schema.optional(Schema.Unknown);
 const PutKindSwitch = Schema.optional(Schema.Boolean);
 
 /**
- * The value `settings:session-objects` stores. `web`, `orchestrator`, `chief`, `automation` and
- * `github` are the per-kind switches (`SessionObjectSwitchKind`): independent of `enabled`, which
- * stays the worker switch.
+ * The value `settings:session-objects` stores. `web`, `orchestrator`, `chief` and `automation` are
+ * the per-kind switches (`SessionObjectSwitchKind`): independent of `enabled`, which stays the
+ * worker switch.
  */
 const StoredSessionObjectsSetting = Schema.Struct({
   enabled: Schema.Boolean,
@@ -108,11 +108,10 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
  * A switch on the setting, one per kind of session it can send to its own object besides a spawned
  * worker: `web` is a session the owner starts from the web app that is not an orchestrator,
  * `orchestrator` is a session started as an orchestrator, `chief` is the chief of staff, whose
- * record then names its session alone (chief.ts), `automation` is a run of an automation
- * (automations.ts) and `github` is a session a GitHub delivery starts (a comment thread or an
- * automatic pull request review, github-inbox.ts). Each is a separate switch, off unless stored as
- * true. Deliberately not `SessionObjectKind`, which `agent.ts` uses for the directory record's
- * object-hosted kind: that is what a session is, this is a switch about what to create.
+ * record then names its session alone (chief.ts), and `automation` is a run of an automation
+ * (automations.ts). Each is a separate switch, off unless stored as true. Deliberately not
+ * `SessionObjectKind`, which `agent.ts` uses for the directory record's object-hosted kind: that is
+ * what a session is, this is a switch about what to create.
  */
 export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automation" | "github";
 
@@ -123,15 +122,16 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automa
  * the parent sessions it names, and an empty list allows none. A setting stored before the list
  * existed is a plain boolean, which reads as `{ enabled }`: no list, so every spawn.
  *
- * `web`, `orchestrator`, `chief`, `automation` and `github` are the per-kind switches and mean
- * exactly what `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch)
- * and of each other, so a stored `{ enabled: false, orchestrator: true }` is a valid setting:
- * orchestrators start in their own object, workers do not. Absent (or false) is off. A setting
- * stored before they existed has none of them, so each reads as off. A stored switch of any other
- * type is off too, and never affects `enabled` or `parents`.
+ * `web`, `orchestrator`, `chief` and `automation` are the per-kind switches and mean exactly what
+ * `SessionObjectSwitchKind` says; they are independent of `enabled` (the worker switch) and of each
+ * other, so a stored `{ enabled: false, orchestrator: true }` is a valid setting: orchestrators
+ * start in their own object, workers do not. Absent (or false) is off. A setting stored before they
+ * existed has none of them, so each reads as off. A stored switch of any other type is off too, and
+ * never affects `enabled` or `parents`.
  *
- * `chief` gates creation of the chief of staff in its own object. Read the setting back before
- * relying on a write during a rolling deploy, as with `automation` below.
+ * `chief` is the chief of staff: its switch exists and nothing reads it yet — the change that does
+ * must not rely on a write made in the window a deploy overlaps, exactly as `automation`'s note
+ * below says.
  *
  * `automation` is read by `Automations.admit` (automations.ts) on every run, from `owner`'s cached
  * read of this setting: on, the run is claimed in its document and created in an object of its own
@@ -140,9 +140,6 @@ export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automa
  * an `owner` still on the previous build, whose decode does not know the field — it stores the
  * setting without `automation` and answers 200 with what it stored, so the switch can be absent
  * although the PUT asked for it. Read the setting back before relying on such a write.
- *
- * `github` is read by the GitHub delivery path alone (github-inbox.ts), for the first delivery of
- * a thread.
  */
 export type SessionObjectsSetting = {
   enabled: boolean;
@@ -152,8 +149,11 @@ export type SessionObjectsSetting = {
   /** A session started as an orchestrator. */
   orchestrator?: boolean;
   /**
-   * The chief of staff: on, a new chief is created in its own object. A write can land in the
-   * window a deploy overlaps, exactly as `automation`'s note below says.
+   * The chief of staff: read by nothing yet, like `automation` below.
+   *
+   * A write of it can land in the window a deploy overlaps, exactly as `automation`'s note below
+   * says, and nothing reads it yet: the change that does read it must not rely on a write made in
+   * that window.
    */
   chief?: boolean;
   /**
@@ -166,16 +166,6 @@ export type SessionObjectsSetting = {
    * PUT asked for it. Read the setting back before relying on such a write.
    */
   automation?: boolean;
-  /**
-   * A session a GitHub delivery starts (github-inbox.ts): one per reviewed head and one per pull
-   * request's comment thread. Read by the admission path, and nothing else.
-   *
-   * Its write crosses the same deploy window as `automation`'s note above, and this switch is read,
-   * so the hazard is real here: an `owner` on the previous build decodes the setting without
-   * `github`, stores it without the field, and answers 200 with what it stored — a switch the PUT
-   * asked for, absent, and every delivery after it hosted in `owner`. Turn it on only after a deploy
-   * has settled.
-   */
   github?: boolean;
 };
 

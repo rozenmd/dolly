@@ -16,32 +16,8 @@ import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { handoffKey, ReviewHandoffs } from "../src/review-handoff";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 
-/**
- * What one GitHub delivery costs `owner`, measured rather than argued: its key-value storage calls
- * with the keys they touched, its SQL, the harness's document snapshots and commits, and the RPCs
- * that cross to a session object (or arrive from one).
- *
- * Both sides of the new `github` switch are pinned to exact tables:
- *
- * - with the switch off, a webhook for a thread `owner` hosts costs exactly what it costs on `main`,
- *   plus the one `settings:session-objects` read the switch adds on an `owner` instance's first
- *   webhook (`main`'s numbers are beside each table);
- * - with it on, a thread's creation, a later delivery, an automatic review end to end, a delivery
- *   parked in the creation window and the drain that takes it are each a known number of calls and
- *   keys, named in full.
- *
- * A request that has nothing to do with GitHub (`sessionsPage`) is measured too: nothing homed and
- * the switch off adds nothing, and in particular no read of the setting.
- *
- * The window each table measures is "until the webhook (or the RPC) answers": a delivery's own task
- * is a later phase and is not in these numbers, except where the table says the review ran end to
- * end (case 5, which waits for the posted review and the recorded hand-off).
- */
-
-/** A webhook body: the JSON this test sends, which the real verification parses. */
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
-/** One review the mock captured, as the object posted it. */
 type PostedReview = { number: number; body: Json };
 
 const secret = "test-webhook-secret-at-least-32-characters";
@@ -69,7 +45,6 @@ const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.
 
 const sha = "a".repeat(40);
 
-/** A `/dolly` comment on a pull request. */
 const commentPayload = {
   action: "created",
   installation: { id: 7 },
@@ -82,7 +57,6 @@ const commentPayload = {
   comment: { id: 123, body: "/dolly Read the README", user: { login: "trusted" } },
 };
 
-/** A pull request becoming ready for review. */
 const reviewPayload = {
   action: "opened",
   installation: { id: 7 },
@@ -100,20 +74,16 @@ const owner = () => env.AGENT.getByName("owner");
 
 const session = (publicId: PublicSessionId) => env.AGENT.getByName(sessionObjectNameOf(publicId));
 
-/** The switch this change is gated by, on and alone. */
 async function switchGitHubOn() {
   await owner().setSessionObjects(false, undefined, { github: true });
 }
 
-/** One thread's inbox. */
 const inboxOf = (key: string) => env.GITHUB_INBOX.getByName(githubInboxName(key));
 
-/** One alarm run, driven directly: the runtime does not fire it inside these tests. */
 function runInboxAlarm(key: string) {
   return runInDurableObject(inboxOf(key), (inbox) => inbox.alarm());
 }
 
-/** Every key one inbox holds, sorted, with the arrival stamp normalised. */
 function inboxKeysOf(key: string) {
   return runInDurableObject(inboxOf(key), async (_, state) =>
     [...(await state.storage.list()).keys()]
@@ -122,7 +92,6 @@ function inboxKeysOf(key: string) {
   );
 }
 
-/** Run a thread's inbox until nothing is pending (outside a measured window). */
 async function drainInbox(key: string) {
   for (let run = 0; run < 4; run += 1) {
     await runInboxAlarm(key);
@@ -138,14 +107,12 @@ async function drainInbox(key: string) {
   throw new Error(`the inbox for ${key} did not drain`);
 }
 
-/** `owner`'s thread records. */
 function threadsOf() {
   return runInDurableObject(owner(), (agent) =>
     agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
   );
 }
 
-/** The deliveries one session object has taken. */
 function deliveriesOf(publicId: PublicSessionId) {
   return runInDurableObject(session(publicId), (agent) =>
     agent["harness"]
@@ -154,7 +121,6 @@ function deliveriesOf(publicId: PublicSessionId) {
   );
 }
 
-/** Every conversation one session object hosts. */
 function conversationsOf(publicId: PublicSessionId) {
   return runInDurableObject(session(publicId), async (agent) => {
     const page = await agent["harness"].commit(
@@ -166,7 +132,6 @@ function conversationsOf(publicId: PublicSessionId) {
   });
 }
 
-/** The keys `owner` holds under one prefix, sorted. */
 function ownerKeysWithPrefix(prefix: string) {
   return runInDurableObject(owner(), async (_, state) =>
     [...(await state.storage.list({ prefix })).keys()].sort(),
@@ -190,7 +155,6 @@ async function sign(body: string) {
   );
 }
 
-/** One real webhook into `owner`, as the ingress entrypoint calls it. */
 async function hook(value: Json, event = "issue_comment") {
   const body = JSON.stringify(value);
   const bytes = new TextEncoder().encode(body);
@@ -200,7 +164,6 @@ async function hook(value: Json, event = "issue_comment") {
   return await owner().githubWebhook(bytes.buffer as ArrayBuffer, await sign(body), event);
 }
 
-/** The owner's own state: the GitHub App, its webhook profile, its account and a model. */
 async function seedOwner() {
   await runInDurableObject(owner(), async (_, state) => {
     await state.storage.put("github:webhook", {
@@ -230,7 +193,6 @@ async function seedOwner() {
   });
 }
 
-/** The GitHub hosts every webhook below reads and the reactions it leaves. */
 function githubMock() {
   return mockFetch(async (url) => {
     const parsed = new URL(String(url));
@@ -257,10 +219,6 @@ function githubMock() {
   });
 }
 
-/**
- * The mock an object-hosted review runs on: the model answers a verdict, and GitHub serves the
- * reads `owner`'s prompt builder and the object's posting make.
- */
 function reviewMock(
   reviews: PostedReview[],
   posted: string[] = [],
@@ -422,7 +380,6 @@ type Spy = {
   mockClear: () => void;
 };
 
-/** The `this` of one recorded call: the object whose prototype method the spy wrapped. */
 function contextOf(spy: Spy, index: number): ObjectLike {
   // SAFETY: a spy on X.prototype records the X instance as `this`, which is the object identity
   // every measurement here is bucketed by.
@@ -444,7 +401,6 @@ type Instrument = {
   ownerHarness: Harness;
 };
 
-/** Every call the instrumented object makes, by the boundary it crosses. */
 type Measured = {
   get: string[];
   put: string[];
@@ -467,7 +423,6 @@ const RPC_METHODS = [
   "githubHandoff",
 ] as const;
 
-/** Count what `owner` reads, writes and calls from here on. */
 function instrument() {
   return runInDurableObject(owner(), (agent, state) => {
     const storage = Object.getPrototypeOf(state.storage);
@@ -482,8 +437,6 @@ function instrument() {
       sql: vi.spyOn(sql, "exec"),
       snapshot: vi.spyOn(harness, "snapshot"),
       commit: vi.spyOn(harness, "commit"),
-      // Only the methods this build has: the `main` baseline predates the four GitHub RPCs, and this
-      // same table must be measurable there (that is what proves the switch-off path is unchanged).
       rpc: RPC_METHODS.flatMap((method) =>
         method in Agent.prototype ? [{ method, spy: vi.spyOn(Agent.prototype, method) }] : [],
       ),
@@ -499,7 +452,6 @@ function instrument() {
   });
 }
 
-/** Clear every spy's history, so the next window measures only its own calls. */
 function clear(spies: Instrument) {
   for (const spy of [
     spies.get,
@@ -539,7 +491,6 @@ function listPrefix(call: readonly unknown[]): string | undefined {
   return (options as { prefix?: string } | undefined)?.prefix;
 }
 
-/** Only the calls whose `this` is the instrumented object's own. */
 function mine<
   Spy extends { mock: { calls: readonly (readonly unknown[])[]; contexts: readonly unknown[] } },
 >(spy: Spy, context: Agent | DurableObjectStorage | SqlStorage | Harness) {
@@ -577,7 +528,6 @@ function measure(spies: Instrument): Measured {
   };
 }
 
-/** One object's own calls: key-value storage, the harness, and the RPCs it served. */
 type ObjectCost = {
   get: string[];
   put: string[];
@@ -589,7 +539,6 @@ type ObjectCost = {
   rpc: Record<string, number>;
 };
 
-/** One object-hosted delivery, seen from the three objects it crosses. */
 type ThreeWay = { owner: ObjectCost; inbox: ObjectCost; session: ObjectCost };
 
 const AGENT_RPC = [
@@ -623,11 +572,9 @@ type AllSpies = {
   inboxSql: SqlStorage;
   inboxObject: GitHubInbox;
   transaction: Spy;
-  /** The transaction calls a window made, classified by the storage that opened the transaction. */
   txCalls: { storage: unknown; op: "get" | "put" | "delete"; call: readonly unknown[] }[];
 };
 
-/** The same instrumentation, plus the inbox and every session object the window touches. */
 async function instrumentAll(threadKey: string) {
   const inbox = await runInDurableObject(
     env.GITHUB_INBOX.getByName(githubInboxName(threadKey)),
@@ -646,9 +593,6 @@ async function instrumentAll(threadKey: string) {
     const txStorage = new WeakMap<object, unknown>();
     const watched = new Set<object>();
 
-    // A transaction's `tx.get/put/delete` do not pass through `storage.get/put/delete`, so the
-    // inbox's one-transaction accept would otherwise look like it wrote nothing. Every transaction
-    // opened by any object is tagged with the storage that opened it, and its calls recorded.
     const original = storage.transaction;
 
     // SAFETY: `transaction` is the storage API's one overload (a callback that gets the tx), and
@@ -737,7 +681,6 @@ function clearAll(spies: AllSpies) {
   spies.txCalls.length = 0;
 }
 
-/** Which of the three objects served one call. Anything but `owner` or the inbox is a session. */
 function bucketOf(spies: AllSpies, context: ObjectLike) {
   if (context === spies.ownerStorage || context === spies.ownerSql) return "owner" as const;
 
@@ -811,7 +754,6 @@ function measureAll(spies: AllSpies): ThreeWay {
   return out;
 }
 
-/** A measured cost with the minted ids and the inbox's arrival stamps replaced by stable names. */
 function pinned(cost: ObjectCost, ids: readonly string[]): ObjectCost {
   const swap = (key: string) =>
     ids
@@ -835,7 +777,6 @@ function pinnedAll(cost: ThreeWay, ids: readonly string[]): ThreeWay {
   };
 }
 
-/** Every value in one object's key-value storage and every row of its non-`_cf_` SQLite tables. */
 function dumpOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (_, state) => {
     const values = [...(await state.storage.list()).values()];
@@ -860,11 +801,6 @@ function dumpOf(name: string) {
   });
 }
 
-/**
- * The tables. Each was measured on this head; the switch-off pairs were measured again on `main`
- * (`adfe60f`) and are `main`'s exact tables with one key added — `settings:session-objects`, the
- * switch read `owner` does once per instance.
- */
 const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
   commentOff: {
     get: [
@@ -989,11 +925,6 @@ const COST: Record<"commentOff" | "reviewOff" | "list", Measured> = {
   },
 };
 
-/**
- * The switch-on tables: one object-hosted delivery, counted in the three objects it crosses.
- * `createAlarm`, `laterAlarm` and `heldRetry` are measured from a clean window after the webhook;
- * `review` is the whole end-to-end window (webhook, inbox alarm, the run's prompt and hand-off).
- */
 const COST3: Record<
   | "createWebhook"
   | "createAlarm"
@@ -1561,11 +1492,8 @@ it("costs a /dolly comment webhook, with the switch off, main's work plus one sw
   expect(await hook(commentPayload)).toMatchObject({ status: 202, created: true });
   expect(measure(spies)).toEqual(COST.commentOff);
 
-  // Main's table is this one without `settings:session-objects` (measured on `adfe60f`): the switch
-  // adds exactly one `get`, on an `owner` instance's first webhook, and nothing else at all.
   expect(COST.commentOff.get.filter((key) => key === "settings:session-objects")).toHaveLength(1);
 
-  // The thread is hosted in `owner`: one conversation, as main admits it.
   const thread = await runInDurableObject(owner(), (agent) =>
     agent["harness"].snapshot(GitHubThreads, BACKGROUND_CONTEXT),
   );
@@ -1574,7 +1502,6 @@ it("costs a /dolly comment webhook, with the switch off, main's work plus one sw
 }, 30_000);
 
 it("costs an automatic-review webhook, with the switch off, main's work plus one switch read", async () => {
-  // The review automation, enabled: it is what makes a pull request event a review at all.
   expect(
     await owner().automationCreate({
       name: "Review",
@@ -1591,7 +1518,6 @@ it("costs an automatic-review webhook, with the switch off, main's work plus one
   });
   expect(measure(spies)).toEqual(COST.reviewOff);
 
-  // The same one-key difference from main's own table, on the same first-webhook read.
   expect(COST.reviewOff.get.filter((key) => key === "settings:session-objects")).toHaveLength(1);
 
   const thread = await runInDurableObject(owner(), (agent) =>
@@ -1622,13 +1548,9 @@ it("creates a thread's session through its inbox, and `owner` writes no key for 
   expect(await hook(commentPayload)).toEqual({ status: 202 });
   expect(pinnedAll(measureAll(spies), [])).toEqual(COST3.createWebhook);
 
-  // The one fact the redesign is for: a routing `owner` writes no key at all for a delivery it
-  // hands to an inbox (no receipt, no marker, no wait).
   expect(COST3.createWebhook.owner.put).toEqual([]);
   expect(COST3.createWebhook.owner.delete).toEqual([]);
 
-  // The inbox holds it durably before answering: `seen:` (dedupe), `pending:` (the retry) and, on
-  // its first delivery, the readable thread key.
   expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "pending:<at>:123", "seen:123"]);
 
   clearAll(spies);
@@ -1640,8 +1562,6 @@ it("creates a thread's session through its inbox, and `owner` writes no key for 
   expect(id).not.toBe("undefined");
   expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.createAlarm);
 
-  // A thread whose session lives in an object has a `publicId` and no conversation, and `owner`
-  // writes no receipt for the delivery: the inbox's `taken:` is the record it was taken.
   expect(threads?.threads[key]).toEqual({ publicId: id, events: {} });
   expect(await inboxKeysOf(key)).toEqual(["inbox:thread", "seen:123", "taken:123"]);
   expect(await ownerKeysWithPrefix("create-open-github:")).toEqual([]);
@@ -1659,7 +1579,6 @@ it("creates a thread's session through its inbox, and `owner` writes no key for 
 it("delivers a later comment through the inbox, and `owner` still writes no key", async () => {
   await switchGitHubOn();
 
-  // The first delivery's own task is a different window: let it post and settle before measuring.
   const reviews: PostedReview[] = [];
   const posted: string[] = [];
   reviewMock(reviews, posted);
@@ -1687,7 +1606,6 @@ it("delivers a later comment through the inbox, and `owner` still writes no key"
 
   expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.laterAlarm);
 
-  // One inbox for the thread, and both deliveries are known and taken; `owner` wrote no receipt.
   expect(await inboxKeysOf(key)).toEqual([
     "inbox:thread",
     "seen:123",
@@ -1737,7 +1655,6 @@ it("reviews a pull request end to end through the inbox, creation, prompt and ha
   expect(id).not.toBe("undefined");
   expect(pinnedAll(measureAll(spies), [id])).toEqual(COST3.review);
 
-  // The review posted once, `owner` wrote no receipt for the delivery, and the inbox took it.
   expect(reviews).toHaveLength(1);
   expect(threads?.threads[key]).toEqual({ publicId: id, events: {}, at: expect.any(Number) });
   expect(await inboxKeysOf(key)).toEqual([
@@ -1815,6 +1732,7 @@ it("records one run and projects success with exactly one additional owner facts
     at: (await threadsOf())?.threads[reviewKey]?.at,
     status: "running",
   };
+
   const stored = { ...row, key: `pull_request:example/project#8@${sha}`, publicId: id };
 
   expect(await storedRuns(automation)).toEqual([stored]);
@@ -1854,6 +1772,35 @@ it("records one run and projects success with exactly one additional owner facts
     }),
   ).toMatchObject({ stored: true });
   expect((await ownerFacts(id))?.reviewOutcome).toEqual({ status: "succeeded" });
+}, 30_000);
+
+it("accepts the webhook before creation and writes the run only after setup", async () => {
+  const automation = await createReviewAutomation();
+  const begin = vi.spyOn(Agent.prototype, "begin").mockResolvedValueOnce({ error: "not ready" });
+
+  reviewMock([]);
+  expect(await hook(reviewPayload, "pull_request")).toEqual({ status: 202 });
+  expect(begin).not.toHaveBeenCalled();
+  expect(await storedRuns(automation)).toEqual([]);
+
+  await runInboxAlarm(reviewKey);
+  expect(begin).toHaveBeenCalledTimes(1);
+  expect(await storedRuns(automation)).toEqual([]);
+  expect(await inboxKeysOf(reviewKey)).toContain(`pending:<at>:review:${sha}`);
+
+  begin.mockRestore();
+  await drainInbox(reviewKey);
+
+  const id = (await threadsOf())?.threads[reviewKey]?.publicId;
+
+  expect(id).toBeDefined();
+  expect(await storedRuns(automation)).toMatchObject([{ publicId: id, status: "running" }]);
+  expect(await inboxKeysOf(reviewKey)).toContain(`taken:review:${sha}`);
+  await expect
+    .poll(() => owner().automationRead(automation))
+    .toMatchObject({
+      runs: [{ status: "succeeded", sessionId: id }],
+    });
 }, 30_000);
 
 it("projects a real failed delivery after its posting retries", async () => {
@@ -1934,6 +1881,7 @@ it("projects a stopped delivery from its durable aborted task", async () => {
 it("projects older facts as running and tolerates an older receiver stripping the new field", async () => {
   const automation = await createReviewAutomation();
   const send = Agent.prototype.sessionFacts;
+
   const oldDecoder = Schema.Struct({
     publicId: Schema.String,
     seq: Schema.Number,
@@ -1970,7 +1918,7 @@ it("projects older facts as running and tolerates an older receiver stripping th
 
   receiver.mockRestore();
   await abortAllDurableObjects();
-  await runInDurableObject(stub, () => undefined);
+  await runInDurableObject(env.AGENT.getByName(sessionObjectNameOf(id)), () => undefined);
   await expect
     .poll(() => owner().automationRead(automation))
     .toMatchObject({
@@ -2065,15 +2013,12 @@ it("holds a delivery whose session does not exist yet, and takes it on the next 
 
   const spies = await instrumentAll(key);
 
-  // The creation cannot run this time (the switch's own failure mode: no model, a refused
-  // adoption): the drain keeps the delivery and re-arms with its backoff.
   vi.spyOn(Agent.prototype, "githubCreateFor").mockResolvedValueOnce({ error: "not now" });
 
   await runInboxAlarm(key);
 
   expect(pinnedAll(measureAll(spies), [])).toEqual(COST3.heldFail);
 
-  // Still pending, still seen, its retry recorded: nothing is lost and nothing was delivered.
   expect(await inboxKeysOf(key)).toEqual([
     "inbox:drain",
     "inbox:thread",
@@ -2098,7 +2043,6 @@ it("holds a delivery whose session does not exist yet, and takes it on the next 
 }, 120_000);
 
 it("adds nothing to a non-GitHub request with nothing homed and the switch off", async () => {
-  // One read first, so the table is a steady-state list and not the object's own first-load work.
   await owner().sessionsPage("all", undefined);
 
   const spies = await instrument();
@@ -2108,7 +2052,6 @@ it("adds nothing to a non-GitHub request with nothing homed and the switch off",
   const measured = measure(spies);
 
   expect(measured).toEqual(COST.list);
-  // Nothing homed and the switch off: no GitHub work and, above all, no read of the setting.
   expect(measured.get).not.toContain("settings:session-objects");
   expect(measured.sent).toEqual({});
   expect(measured.received).toEqual({});
@@ -2130,8 +2073,6 @@ it("writes no token or credential into a session object or an inbox", async () =
 
   reviewMock(reviews, posted);
 
-  // Two real deliveries, accepted straight into their inboxes: a scan needs the objects a delivery
-  // builds, not the webhook in front of them, and a delivery of its own so nothing is deduped.
   const commentKey = "example/project#3";
   const reviewKey = `review:example/project#8@${sha}`;
 
@@ -2185,7 +2126,6 @@ it("writes no token or credential into a session object or an inbox", async () =
     pem.split("\n")[1] ?? "unused",
   ];
 
-  // The session object's storage and SQL, and the inbox's: neither holds a GitHub or model secret.
   const inboxes = new Set([githubInboxName(commentKey), githubInboxName(reviewKey)]);
 
   const objects = [...homes.map((home) => sessionObjectNameOf(home)), ...inboxes];
@@ -2193,14 +2133,10 @@ it("writes no token or credential into a session object or an inbox", async () =
   for (const name of objects) {
     const dump = await dumpOf(name);
 
-    // The scan really looked at the object: a session object's storage and tables are large, an
-    // inbox holds its three keys.
     expect(dump.length).toBeGreaterThan(inboxes.has(name) ? 100 : 2_000);
 
     for (const value of forbidden) expect(dump).not.toContain(value);
   }
 
-  // The one temporary key family `owner` still has is the creation marker: a finished creation
-  // leaves none, and one that is still open carries the delivery and an id, never a secret.
   expect(await ownerKeysWithPrefix("create-open-github:")).toEqual([]);
 }, 120_000);

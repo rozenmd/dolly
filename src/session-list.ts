@@ -32,12 +32,6 @@ type PullRequestRef = { repository: string; number: number; url: string };
 /** `review:<owner/repo>#<number>@<sha>` (github-inbox.ts), or the legacy shared `review:<pull>`. */
 const REVIEW_THREAD = /^review:([\w.-]+\/[\w.-]+)#(\d+)(?:@([0-9a-f]+))?$/i;
 
-/**
- * The title one automatic review's row carries, from the review its session pinned: the same words
- * `reviewTitles` builds for a review `owner` hosts, so a review reads the same wherever its session
- * runs. A session object has no `GitHubThreads` record to build it from, and its own row is built
- * here (`buildSessionRow`) before `owner` ever merges it.
- */
 function reviewTitleOf(workspace: WorkspaceState | null | undefined) {
   const target = workspace?.reviewTarget;
 
@@ -58,8 +52,6 @@ export function reviewTitles(threads: Readonly<Record<string, { id?: Conversatio
 
     if (!match) continue;
 
-    // A thread whose session lives in an object of its own has no conversation here to title: its
-    // own object titles it from the review it pinned (`buildSessionRow`'s `reviewTitleOf`).
     if (thread.id === undefined) continue;
     const [, repository, number, sha] = match;
     titles.set(

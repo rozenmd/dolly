@@ -156,11 +156,6 @@ async function recordAutomationOrigin(
   return record;
 }
 
-/**
- * The origin record a GitHub delivery's session gets: `{ kind: "github", review, at }`, written with
- * the home in the same put, exactly as the web creation writes its own. A review's session
- * (`review: true`) and a comment thread's (`review: false`) differ in that flag alone.
- */
 async function recordGitHubOrigin(publicId: PublicSessionId, review: boolean) {
   const record = sessionOriginRecord({ kind: "github", review, at: Date.now() });
 
@@ -967,14 +962,6 @@ it("knows the automation kind a later creation will write, and still creates not
   expect(await recordOf(other)).toMatchObject({ kind: "automation" });
 });
 
-/**
- * A session a GitHub delivery started in an object of its own (`session-origin.ts`'s `github` kind):
- * the record the admission path writes for a thread's first delivery, and the permissions it stands
- * for. Every answer here is the one a GitHub-started session `owner` hosts gets today — a review may
- * read other sessions, a comment thread may not, neither has MCP, neither is web-rooted for the
- * widest reach, and the automations tool refuses both — so the new host changes nothing a session may
- * do.
- */
 it("accepts a github session's first push on its origin record and records the github kind", async () => {
   const review = mintObjectSessionId();
   const thread = mintObjectSessionId();
@@ -983,8 +970,6 @@ it("accepts a github session's first push on its origin record and records the g
 
   expect(recorded).toEqual({ kind: "github", review: true, at: expect.any(Number) });
 
-  // The push states what the record says, and that is kept; the record's kind and instant are the
-  // ones `owner` wrote, never the push's.
   expect(await push(review, 1, "github")).toEqual({ stored: true, woke: true });
   expect(await stored<SessionFacts>("owner", remoteFactsKey(review))).toMatchObject({
     kind: "github",
@@ -994,10 +979,8 @@ it("accepts a github session's first push on its origin record and records the g
     kind: "github",
     createdAt: recorded.at,
   });
-  // The row has no parent at all: `owner` recorded none, and the record is what accepts the push.
   expect((await owner().sessions()).find((row) => row.id === review)?.parentId).toBeUndefined();
 
-  // A comment thread's record is the same shape with the flag off, and it is accepted the same way.
   await recordGitHubOrigin(thread, false);
   expect(await push(thread, 1, "github")).toEqual({ stored: true, woke: true });
   expect(await recordOf(thread)).toMatchObject({ kind: "github" });
@@ -1010,8 +993,6 @@ it("answers a github session where it came from, with the flag its thread has (h
   await recordGitHubOrigin(review, true);
   await recordGitHubOrigin(thread, false);
 
-  // The walk `selfQueryFor` and the MCP scope make: no `child-parent:` to follow, so the answer is
-  // the record `owner` wrote — the github origin a thread's session here reads with that flag.
   expect(await runInDurableObject(owner(), (agent) => agent["hostedFrom"](review))).toEqual({
     origin: { kind: "github", review: true },
   });
@@ -1019,8 +1000,6 @@ it("answers a github session where it came from, with the flag its thread has (h
     origin: { kind: "github", review: false },
   });
 
-  // MCP: none, exactly as a GitHub-started parent gets today (only a web-started session's run
-  // decides a scope), even with servers configured.
   await runInDurableObject(owner(), (_, state) =>
     state.storage.put("mcp:servers", {
       linear: { type: "http", id: "linear-1", url: "https://mcp.linear.example/mcp" },
@@ -1032,9 +1011,6 @@ it("answers a github session where it came from, with the flag its thread has (h
   expect(borrowed.scope).toBe(false);
   expect(borrowed.servers).toEqual({});
 
-  // The `dolly` tool's session reads: a review may read other sessions' history — it is read-only
-  // and nobody else writes in its thread — and a comment thread may not. Both are `main`'s answer
-  // for the session `owner` hosts with the same thread.
   expect(
     await owner().selfQueryFor({ caller: review, request: { action: "list_sessions" } }),
   ).toMatchObject({ ok: true });
@@ -1049,7 +1025,6 @@ it("lets a web-rooted session message a github session in its own object (homedT
 
   await recordGitHubOrigin(review, true);
 
-  // The object hosts it, as the admission path will have made it; the push arms the home checks.
   const adopted = await env.AGENT.getByName(sessionObjectNameOf(review)).adopt({
     publicId: review,
     spawnKey: crypto.randomUUID(),
@@ -1061,9 +1036,6 @@ it("lets a web-rooted session message a github session in its own object (homedT
 
   await push(review, 1, "github");
 
-  // `owner`'s own answer to `Coordination.send`'s last rung: a session it created itself with no
-  // parent is a target, whatever parentless kind it is — the session `owner` hosts with this thread
-  // is reachable from a web-started session today, and the host changes nothing about that.
   expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](review))).toBe(review);
 
   mockFetch(async () => answer("Noted"));
@@ -1082,13 +1054,10 @@ it("refuses the automations tool and the widest status reach for a github sessio
 
   await recordGitHubOrigin(review, true);
 
-  // The record is decoded on its own here, and a github one is refused exactly as the GitHub session
-  // `owner` hosts is: the `automations` tool is the web session's.
   expect(await owner().ownerAutomations(review, { action: "list" })).toMatchObject({
     refused: expect.any(String),
   });
 
-  // And it is not web-rooted, so `task_status` outside its own family is `main`'s refusal.
   expect(await owner().statusFrom(review, target, 5)).toEqual({
     error: `\`${target}\` is not a task this session spawned or its parent.`,
   });
@@ -1099,20 +1068,15 @@ it("accepts a github origin record by presence where the answer is not a permiss
 
   await recordGitHubOrigin(review, true);
 
-  // The row keeps the workspace it states, as a web record's row does.
   expect(await runInDurableObject(owner(), (agent) => agent["rowOrigin"](review))).toEqual({
     chiefChild: false,
     ownWorkspace: true,
   });
 
-  // A parentless session is at the top of a tree: a create claiming one hop out names the depth the
-  // record settles, which is the web record's answer (a worker's parent is expected at 1 instead).
   expect(await owner().createChildForSessionObject(childCreate(review, 1))).toEqual({
     error: `A session in its own object spawns from at least one hop out, and one \`owner\` created itself with no parent spawns from the top. \`${review}\` is recorded at 0, so a create cannot claim 1.`,
   });
 
-  // And the publication step accepts it: no parent's registry holds such a session, so `owner`'s
-  // origin record is the evidence — the same answer a web creation gets.
   await env.AGENT.getByName(sessionObjectNameOf(review)).adopt({
     publicId: review,
     spawnKey: crypto.randomUUID(),
@@ -1123,33 +1087,18 @@ it("accepts a github origin record by presence where the answer is not a permiss
   await expect(owner().publishRemote(review)).resolves.toBeUndefined();
 });
 
-/**
- * The deploy window for a `github` record: the previous build's decoder of the `session-origin:`
- * value, copied here as it is on main — `kind: "web"` and nothing else — so the assertions below
- * measure the build that would actually run during the first minutes of a deploy rather than a
- * guess. It is the decode `homedTarget`, `deliverFrom`'s target leg and `ownerAutomations` make,
- * and `originFromRecord` narrows the same way in every reader behind `hostedFrom`.
- */
 const OlderStoredOrigin = Schema.Struct({ kind: Schema.Literal("web") });
 
 it("reads a github record as an unknown origin on a build one deploy behind (version skew)", async () => {
   const review = mintObjectSessionId();
   const record = await recordGitHubOrigin(review, true);
 
-  // The record this build writes, and the older build's answer: not an origin it knows, exactly as
-  // it answers a value it cannot read. Nothing is misread as web, and nothing is half-accepted.
   expect(record).toEqual({ kind: "github", review: true, at: expect.any(Number) });
   expect(Option.isNone(Schema.decodeUnknownOption(OlderStoredOrigin)(record))).toBe(true);
   expect(Option.isSome(Schema.decodeUnknownOption(OlderStoredOrigin)({ kind: "web", at: 1 }))).toBe(
     true,
   );
 
-  // What that costs in the window, from `owner`'s own records: the older build's target leg refuses
-  // the session as a message target, and its automations check refuses it — both the refusal an id
-  // it cannot place gets, never a widened one. This build's answers are the test above's.
-  //
-  // The first push arms the home checks, as the tests above do; it is accepted on the record (the
-  // record is one this build reads, whatever the older build makes of it).
   await push(review, 1, "github");
 
   expect(await runInDurableObject(owner(), (agent) => agent["homedTarget"](review))).toBe(review);

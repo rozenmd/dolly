@@ -1,15 +1,13 @@
 /**
  * `owner`'s own record that it created a session in an object of its own, with no parent:
- * `session-origin:<public id>` → `{ kind, orchestrator?, at }` for a web-app session,
- * `{ kind: "automation", automationId, at }` for a run of an automation, or
- * `{ kind: "github", review, at }` for a session a GitHub delivery started.
+ * `session-origin:<public id>` → `{ kind, orchestrator?, at }` for a web-app session, or
+ * `{ kind: "automation", automationId, at }` for a run of an automation.
  *
  * Every other session in its own object was spawned for a parent, so `child-parent:<public id>` is
  * the record that says where it came from (and is the only authorization `owner` had for its
- * facts push). A session `owner` starts itself — the web app, a GitHub delivery, an automation run
- * — has no parent at all, so that key says nothing about it, and this is the record that does: what
- * kind of session it is, whether it was started as an orchestrator (web) or as a reviewed head
- * (github), and when `owner` created it.
+ * facts push). A session `owner` starts itself — the web app is the only such path — has no parent
+ * at all, so that key says nothing about it, and this is the record that does: what kind of session
+ * it is, whether it was started as an orchestrator, and when `owner` created it.
  *
  * It is written once, by the creation path, in the one write that brings the session into being —
  * the put that also records the session's home (`home:<public id>`), plus whatever else that kind of
@@ -18,7 +16,7 @@
  * dies before that put leaves no session and no record, and a retried create finds its claim and
  * writes nothing twice.
  *
- * Three creation paths write it, each behind its own switch of `settings:session-objects`:
+ * Two creation paths write it, each behind its own switch of `settings:session-objects`:
  *
  * - a session the owner starts: `owner.createWebSession` → `createSessionObjectNow` (agent.ts),
  *   reached by `POST /api/sessions` through `startSession` when that start's kind's switch is on —
@@ -26,9 +24,7 @@
  * - a run of an automation: `Agent.startAutomationRun` → `finishAutomationRun` (agent.ts), when the
  *   `automation` switch is on. Its put also records the run's open marker
  *   (`create-open:run:<automation id>:<run key>`), which is how a creation that dies before it
- *   publishes is finished later instead of being started again;
- * - a GitHub thread: `Agent.createGitHubSession` (agent.ts), when the `github` switch is on. Its
- *   transaction writes the thread's creation marker, home, origin and routing flag together.
+ *   publishes is finished later instead of being started again.
  *
  * A start or a run whose switch is off is hosted in `owner` and writes no such record.
  *
@@ -49,9 +45,6 @@
  *   session in an object of its own has none there. `statusInHomedObject` — the read `statusFrom` and
  *   `task_status` share — never reads it either: a target is placed by its `home:` and the two family
  *   edges, so the target's own kind decides nothing there.
- *   GitHub origins mirror a thread hosted in `owner`: a review may read other sessions, a comment
- *   thread may not, neither is web-rooted, and neither has MCP scope or the automations tool.
- *   Both may be targets of a web-rooted sender (`StoredCreatedSessionOrigin`).
  * - **Presence readers**, which only need to know that `owner` created this session itself, take any
  *   record it finds, whatever the kind: `sessionFacts` (the push is accepted, and its row is marked
  *   as its own workspace), `publishRemote` (the creator's evidence for publishing it), `rowOrigin`
@@ -59,7 +52,6 @@
  *   `createChildForSessionObject` (a parentless session is at the top of a tree: depth 0). A run of an
  *   automation relies on all five as they are: its row states its own workspace, its creator publishes
  *   it, and it spawns at the top of a tree of its own.
- *   A GitHub session likewise relies on these checks for its facts, publication, row and depth.
  *
  * The checks it is read by, and nothing else:
  *
@@ -101,9 +93,8 @@ export function sessionOriginKey(publicId: PublicSessionId): string {
  * A session `owner` created in an object of its own, as `owner` recorded it.
  *
  * `kind` is the creation path that made it, in the same vocabulary the directory record uses
- * (session-directory.ts): `web` is a session the owner started, `github` is one a GitHub delivery
- * started (a comment thread or a reviewed head, `review` says which). A kind is added here with its
- * creation path, never inferred.
+ * (session-directory.ts): `web` is a session the owner started, and the only path that can start
+ * one without a parent today. A kind is added here with its creation path, never inferred.
  *
  * `orchestrator` is present only for a session started as one (orchestrator.ts), and `at` is when
  * `owner` created it, from its own clock — the instant the directory record written from the
@@ -115,17 +106,10 @@ export function sessionOriginKey(publicId: PublicSessionId): string {
  * reader accepts it where it accepts the web origin a run `owner` hosts reads as, and the ones that
  * only ask whether `owner` created the session itself accept it as they accept any value (agent.ts's
  * `originFromRecord` lists both groups).
- *
- * `github` is the third: a session a GitHub delivery started. `review` is the same flag a session
- * `owner` hosts with that thread has today (`SessionOrigin.github`, agent.ts's `sessionOrigin`),
- * so the permission readers answer it exactly as they answer that session: a review may read other
- * sessions' history, a comment thread may not, and neither is web-rooted. The record is written by
- * the admission path's own marker transaction, only for a thread that has no session yet and only
- * with the setting's `github` switch on.
  */
 export type SessionOriginRecord =
   | {
-      /** What kind of session `owner` created: a web-app session (`kind: "web"`). */
+      /** What kind of session `owner` created: a web-app session (`kind: "web"`), today the only one. */
       kind: "web";
       /** Started as an orchestrator: listed under the chief of staff (orchestrator.ts). */
       orchestrator?: true;
@@ -141,19 +125,8 @@ export type SessionOriginRecord =
       at: number;
     }
   | {
-      /**
-       * A session a GitHub delivery started, in an object of its own: one per reviewed head
-       * (`review: true`) and one per pull request's `/dolly` comment thread (`review: false`).
-       */
       kind: "github";
-      /**
-       * The thread is one reviewed head's: `true` for an automatic pull request review, `false` for
-       * a comment thread. What the session came from, in the same words `SessionOrigin` uses for a
-       * session `owner` hosts (`kind: "github"`, `review`), because the permission readers compare
-       * against that shape: a review may read other sessions' history, a comment thread may not.
-       */
       review: boolean;
-      /** Epoch ms, from `owner`'s clock, when the session was created. */
       at: number;
     };
 
@@ -174,9 +147,7 @@ export type SessionOriginEntry =
       at: number;
     }
   | {
-      /** A GitHub delivery's session: a reviewed head, or a pull request's comment thread. */
       kind: "github";
-      /** The session is one reviewed head's (`true`) or one comment thread's (`false`). */
       review: boolean;
       at: number;
     };

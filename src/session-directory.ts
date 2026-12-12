@@ -43,10 +43,6 @@
  *   change and nothing writes it: an automation run is still a conversation in `owner`, so this
  *   build only knows the word — a push that states it, or an origin record of that kind, is what a
  *   later creation path's record will be built from.
- * - `kind: "github"` is a session a GitHub delivery started in an object of its own: one pull
- *   request's comment thread, or one reviewed head. Like `automation` (and unlike `worker`), it has
- *   no parent: `owner`'s `session-origin:` record is what its first push is accepted on, and what
- *   the record's `createdAt` comes from.
  *
  * A new creation path adds a kind; it never changes the meaning of one that exists, so a reader can
  * branch on `kind` without learning about the paths added after it.
@@ -70,10 +66,7 @@
  *
  * Kinds with no public id get no record, because this mints none: a locally spawned child
  * (`Coordination.spawn` with the setting off) is a conversation in `owner` with a decimal id, and an
- * automation run is not a session with a public id yet. An automatic review and a GitHub `/dolly`
- * comment thread are conversations in `owner` today, with a decimal id and no record; a GitHub
- * session started behind the setting's `github` switch is one `owner` mints a public id for, and
- * this record says `github` for it (a later stage of this branch).
+ * automation run, an automatic review and a GitHub thread are not sessions with a public id yet.
  * Sessions created before this exists have no record either: there is no backfill, no sweep and no
  * read-path repair here (those are later, batched steps), so a reader must treat "no record" as
  * "not written yet", never as "no such session".
@@ -163,15 +156,8 @@ export type SessionDirRecord =
       createdAt: number;
     }
   | {
-      /**
-       * Its own object, named after the public id it was minted with: a session a GitHub delivery
-       * started (a comment thread, or one reviewed head), which has no parent either. Whether it is
-       * a review's session is the origin record's `review` (session-origin.ts); this record says
-       * only where it lives and what it is.
-       */
       home: SessionObjectHome;
       kind: "github";
-      /** Epoch ms, from `owner`'s origin record, when `owner` created the session. */
       createdAt: number;
     };
 
@@ -208,10 +194,6 @@ export type SessionDirEntry =
       createdAt: number;
     }
   | {
-      /**
-       * A session a GitHub delivery started, from `owner`'s own `session-origin:` record: a session
-       * `owner` creates with no parent, exactly like a web one, and never a spawned child.
-       */
       kind: "github";
       publicId: PublicSessionId;
       createdAt: number;
