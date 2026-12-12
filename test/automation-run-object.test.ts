@@ -3387,6 +3387,32 @@ it("leaves a marker when its automation's document cannot be read", async () => 
   await expect.poll(async () => await stored("owner", marker), { timeout: 10_000 }).toBeUndefined();
 }, 90_000);
 
+it("leaves a marker with no origin record without counting it or re-arming the alarm", async () => {
+  await switchOn();
+
+  const created = await create({ name: "No origin", prompt: "Triage", webhook: true });
+  const id = minted();
+  const marker = `create-open:run:${created.id}:webhook:delivery-no-origin`;
+
+  await runInDurableObject(owner(), (_, state) => state.storage.put(marker, id));
+
+  const before = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  // No origin means no age to bound a release: leave it, don't count it, and don't re-arm the
+  // alarm for it. Nothing may be released or begun on a marker this build cannot age.
+  expect(await runInDurableObject(owner(), (agent) => agent["repairAutomationRuns"]())).toEqual({
+    unfinished: 0,
+    more: false,
+  });
+
+  expect(await stored("owner", marker)).toBe(id);
+  expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toBe(before);
+  expect(
+    (await keysOf(sessionObjectNameOf(id))).filter((key) => key.startsWith("pending-begin:")),
+  ).toEqual([]);
+  expect((await owner().sessions()).some((row) => row.id === id)).toBe(false);
+}, 90_000);
+
 it("does not release a stalled creation's id while its begin can still land", async () => {
   let now = Date.UTC(2032, 6, 1, 0, 0);
 

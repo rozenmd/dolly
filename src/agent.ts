@@ -19033,9 +19033,10 @@ export class Agent extends DurableObject<Env> {
    * `settled` answers a marker removed; `open` one left for a later pass and counted as unfinished,
    * so the repair's alarm comes back; `left` one this build leaves for good — a value it cannot name,
    * an object that does not implement the begun answers (a previous build, which will not answer
-   * until it is upgraded), or an object that has them but has not answered once the marker is past
-   * RUN_CREATION_UNANSWERED_MS. A `left` marker is kept and its row stays as it is until that object
-   * answers; the alarm stops asking for it, and a later creation's probe looks again.
+   * until it is upgraded), an object that has them but has not answered once the marker is past
+   * RUN_CREATION_UNANSWERED_MS, or a marker with no origin record to age it by. A `left` marker is
+   * kept and its row stays as it is until that object answers; the alarm stops asking for it, and a
+   * later creation's probe looks again.
    *
    * An unknown is never released: the first prompt may already have committed, and releasing the row
    * would let the sender's retry start a second run and submit the body again. Only an explicit
@@ -19098,9 +19099,23 @@ export class Agent extends DurableObject<Env> {
     // marker first would orphan it.
     if (row === undefined) {
       const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(answered));
-      const age = origin === undefined ? undefined : Date.now() - origin.at;
 
-      if (age === undefined || age < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
+      // No origin: this build's mint writes it with the marker in one transaction, so a marker without
+      // one has no age to bound a release. Leave it rather than open the alarm every 30 s for ever;
+      // the marker is kept and a later creation or an instance start looks again. Nothing is released
+      // or begun on an age it cannot prove.
+      if (origin === undefined) {
+        console.warn("automation_run_origin_missing", {
+          event: "automation_run_origin_missing",
+          automationId: run.automationId,
+          runKey: run.runKey,
+          publicId,
+        });
+
+        return "left";
+      }
+
+      if (Date.now() - origin.at < RUN_CREATION_WINDOW_MS + RUN_CREATION_STALL_MS) return "open";
 
       const answer = await this.runCreationAnswer(answered, requestId);
 
