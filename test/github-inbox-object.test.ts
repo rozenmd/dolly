@@ -154,6 +154,46 @@ function tasksOf(publicId: PublicSessionId) {
   });
 }
 
+async function expectDeliveredOnce(publicId: PublicSessionId, event: GitHubDelivery) {
+  const key = deliveryKey(event);
+  const [task] = await tasksOf(publicId);
+
+  if (task === undefined) throw new Error(`no task for ${key}`);
+
+  await runDurableObjectAlarm(session(publicId));
+  await expect
+    .poll(() => tasksOf(publicId))
+    .toEqual([
+      expect.objectContaining({
+        id: task.id,
+        state: expect.objectContaining({
+          status: "terminal",
+          outcome: expect.objectContaining({ status: "completed" }),
+        }),
+      }),
+    ]);
+  expect(await deliveriesOf(publicId)).toEqual({
+    [key]: expect.objectContaining({ task: task.id }),
+  });
+  expect(await hostedSession(githubThreadKey(event))).toBe(publicId);
+
+  const replies = vi.mocked(globalThis.fetch).mock.calls.filter(([input, init]) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    return (
+      url.hostname === "api.github.com" &&
+      url.pathname === `/repos/${event.repository}/issues/${event.number}/comments` &&
+      (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST"
+    );
+  });
+
+  expect(replies.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    { body: `Done.\n\n<!-- dolly:comment:${key} -->` },
+  ]);
+
+  return task.id;
+}
+
 function conversationsOf(name: string) {
   return runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const page = await agent["harness"].commit(
@@ -447,6 +487,7 @@ it("answers a redelivery whose 202 was lost as a duplicate and runs it exactly o
   expect(Object.keys((await deliveriesOf(publicId)) ?? {})).toEqual(["11"]);
   expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:11"]);
+  await expectDeliveredOnce(publicId, comment(11));
 }, 60_000);
 
 it("answers a redelivery long after as a duplicate even when the session forgot the key", async () => {
@@ -716,6 +757,7 @@ it("loses nothing and creates one session when a creation step dies, and deliver
   expect(await hostedSession(threadKey(9))).toBe(third);
   expect(await inboxKeysOf(lost, "pending:")).toEqual([]);
   expect(await inboxKeysOf(lost, "taken:")).toEqual(["taken:31"]);
+  await expectDeliveredOnce(third, comment(31, 9));
 }, 120_000);
 
 it("delivers forty deliveries of one thread, none dropped and in order", async () => {
@@ -1229,11 +1271,14 @@ it("leaves a safety wake when a quiet drain crashes after claiming a session", a
   expect(alarm ?? 0).toBeGreaterThan(Date.now());
 
   const publicId = await hostedSession(threadKey());
-  expect(await tasksOf(publicId)).toHaveLength(1);
+  const enqueued = await tasksOf(publicId);
+  expect(enqueued).toHaveLength(1);
   failure.mockRestore();
   await held.drain(inbox);
   expect(await tasksOf(publicId)).toHaveLength(1);
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:12"]);
+  expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
+  expect(await expectDeliveredOnce(publicId, comment(12))).toBe(enqueued[0]?.id);
 });
 
 it("blocks a missing session with no creation marker without replacing its public id", async () => {
@@ -1401,4 +1446,6 @@ it("resumes the same creation if a claimed session has not begun", async () => {
   expect(await hostedSession(key)).toBe(publicId);
   expect(await tasksOf(publicId)).toHaveLength(1);
   expect(await inboxKeysOf(inbox, "taken:")).toEqual(["taken:11"]);
+  expect(await inboxKeysOf(inbox, "pending:")).toEqual([]);
+  await expectDeliveredOnce(publicId, comment(11));
 });
