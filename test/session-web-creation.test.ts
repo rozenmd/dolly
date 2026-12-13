@@ -244,6 +244,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
 
   expect(counted(puts)).toMatchObject({ put: 1, list: 0, delete: 1 });
   expect(counted(puts).get).toBeLessThanOrEqual(10);
+  expect(puts.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(18);
 
   const sequence = () =>
     [
@@ -382,6 +383,7 @@ it("claims and begins an orchestrator in one put, with the flag in both records"
 
   expect(counted(puts)).toMatchObject({ put: 1, list: 0, delete: 1 });
   expect(counted(puts).get).toBeLessThanOrEqual(10);
+  expect(puts.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(18);
 
   expect(await stored("owner", `create:${requestId}`)).toMatchObject({
     publicId,

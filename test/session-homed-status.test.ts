@@ -1068,6 +1068,7 @@ it("fails closed on an unknown id, a mismatched record and a create that never f
   });
   expect(counted(spies)).toMatchObject({ put: 0, list: 0, delete: 0 });
   expect(counted(spies).get).toBeLessThanOrEqual(2);
+  expect(spies.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(2);
 
   expect(await cancelIn("owner", sender.conversation, unknownId)).toBe(cannotCancel(unknownId));
 
@@ -1092,6 +1093,7 @@ it("fails closed on an unknown id, a mismatched record and a create that never f
 
   expect(counted(mismatch)).toMatchObject({ put: 0, list: 0, delete: 0 });
   expect(counted(mismatch).get).toBeLessThanOrEqual(3);
+  expect(mismatch.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(5);
 
   const begun = mintObjectSessionId();
 
@@ -1114,6 +1116,7 @@ it("fails closed on an unknown id, a mismatched record and a create that never f
     .filter((keys) => !keys.includes("settings:default-model"));
 
   expect(checked.length).toBeLessThanOrEqual(4);
+  expect(creating.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(15);
   expect(counted(creating).put).toBe(0);
   expect(counted(creating).delete).toBe(0);
 }, 180_000);
@@ -1139,6 +1142,13 @@ it("adds no read and no call on any path when nothing is homed", async () => {
 
   expect(counted(spies)).toMatchObject({ put: 0, list: 0, delete: 0 });
   expect(counted(spies).get).toBeLessThanOrEqual(4);
+
+  const keys = spies.get.mock.calls.flatMap(getKeys);
+
+  expect(keys.length).toBeLessThanOrEqual(4);
+  expect(
+    keys.filter((key) => key !== `session:${target}` && key !== `child-parent:${target}`),
+  ).toEqual([]);
 
   expect(documents.mock.calls.map((call) => call[0])).toContain(SessionIndex);
   expect(documents.mock.calls.map((call) => call[0])).not.toContain(ConversationWorkspace);

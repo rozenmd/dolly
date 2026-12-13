@@ -477,7 +477,7 @@ it(
       });
 
       expect(sessionOps).toMatchObject({ get: 1, put: 1, list: 0, sql: 0, snapshot: 0 });
-      expect(sessionOps.commit).toBeLessThanOrEqual(1);
+      expect(sessionOps.commit).toBe(1);
 
       const ownerOps = await runInDurableObject(
         env.AGENT.getByName("owner"),
