@@ -1,5 +1,6 @@
 import { env } from "cloudflare:workers";
 import * as Predicate from "effect/Predicate";
+import { onTestFinished } from "vite-plus/test";
 import { runInDurableObject } from "cloudflare:test";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../src/auth-cookie";
 
@@ -27,6 +28,9 @@ export async function signIn(value?: string): Promise<Browser> {
   const browser = await signInBrowser(Predicate.isString(value) ? value : token);
 
   headers.Cookie = browser.cookie;
+  onTestFinished(() => {
+    headers.Cookie = "";
+  });
 
   return browser;
 }

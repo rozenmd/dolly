@@ -1,10 +1,12 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { beforeAll, expect, it, vi } from "vite-plus/test";
-import { headers, signIn } from "../session";
+import { headers, signIn, tokenHash } from "../session";
 import { ACCESS_COOKIE, RENEWAL_COOKIE } from "../../src/auth-cookie";
 import { BUILD_HEADER } from "../../src/auth-contract";
 import { chatgptProvider } from "../../src/chatgpt-login";
+
+declare const __DOLLY_BUILD__: string;
 
 beforeAll(() => reset());
 
@@ -36,10 +38,10 @@ it("serves the rendered workspace at the Worker root and its real bundled assets
 
 it("carries the build stamp on every API answer, and reports it from /api/auth", async () => {
   const health = await SELF.fetch("https://worker/api/health");
-  const stamp = health.headers.get(BUILD_HEADER);
+  const stamp = __DOLLY_BUILD__;
 
-  expect(stamp === null || /^[0-9a-f]{4,40}$/.test(stamp)).toBe(true);
-  expect(stamp).not.toBe("unknown");
+  expect(stamp).toMatch(/^[0-9a-f]{4,40}$/);
+  expect(health.headers.get(BUILD_HEADER)).toBe(stamp);
   expect(await health.json()).toEqual({ ok: true });
 
   await signIn();
@@ -135,97 +137,90 @@ it("renews a page load's access cookie and asks for none on an asset", async () 
 });
 
 it("keeps a browser signed in that only holds the cookie a previous version gave it", async () => {
-  const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-
-  expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
-
-  const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
-  );
-
-  const key = btoa(String.fromCharCode(...digest))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("auth:owner", { id: 1, login: "octocat" });
-    await state.storage.put(`auth:session:${key}`, {
-      ownerId: 1,
-      expires: Date.now() + 30 * 24 * 60 * 60 * 1000,
-    });
-  });
-
-  const jar = new Map([[RENEWAL_COOKIE, token]]);
-
-  const keep = (response: Response) => {
-    for (const header of response.headers.getSetCookie()) {
-      const [pair, ...attributes] = header.split(";").map((part) => part.trim());
-      const separator = pair.indexOf("=");
-      const name = pair.slice(0, separator);
-
-      if (attributes.some((attribute) => /^max-age=0$/i.test(attribute))) jar.delete(name);
-      else jar.set(name, pair.slice(separator + 1));
-    }
-
-    return response;
-  };
-
-  const headers = () => ({
-    Cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
-    Origin: "https://worker",
-    "Sec-Fetch-Site": "same-origin",
-    "Content-Type": "application/json",
-  });
-
-  const ask = async (path: string, init: RequestInit = {}) =>
-    keep(await SELF.fetch(`https://worker${path}`, { ...init, headers: headers() }));
-
-  const navigation = keep(
-    await SELF.fetch("https://worker/", {
-      headers: { ...headers(), "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
-    }),
-  );
-
-  expect(navigation.status).toBe(200);
-  expect(await navigation.clone().text()).toContain("dolly");
-  expect(jar.has(ACCESS_COOKIE)).toBe(true);
-
-  const auth = await ask("/api/auth");
-
-  expect(auth.status).toBe(200);
-  expect(await auth.clone().json()).toMatchObject({ user: { login: "octocat" } });
-
-  const read = await ask("/api/sessions?scope=active");
-
-  expect(read.status).toBe(200);
-
-  const write = await ask("/api/settings/model", {
-    method: "PUT",
-    body: JSON.stringify({ model: "gpt-6-luna" }),
-  });
-
-  expect(write.status).toBe(200);
-  expect(await write.json()).toMatchObject({ model: "gpt-6-luna" });
-
-  jar.delete(ACCESS_COOKIE);
+  const token = "A".repeat(43);
+  const key = await tokenHash(token);
+  const at = Date.parse("2030-01-01T00:00:00Z");
   vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date(Date.now() + 11 * 60_000));
 
-  const later = await ask("/api/auth");
+  try {
+    vi.setSystemTime(at);
 
-  expect(later.status).toBe(200);
-  expect(await later.clone().json()).toMatchObject({ user: { login: "octocat" } });
-  expect(jar.has(ACCESS_COOKIE)).toBe(true);
+    await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+      await state.storage.put("auth:owner", { id: 1, login: "octocat" });
+      await state.storage.put(`auth:session:${key}`, {
+        ownerId: 1,
+        expires: at + 30 * 24 * 60 * 60 * 1000,
+      });
+    });
 
-  const laterRead = await ask("/api/sessions?scope=active");
+    const jar = new Map([[RENEWAL_COOKIE, token]]);
 
-  expect(laterRead.status).toBe(200);
+    const keep = (response: Response) => {
+      for (const header of response.headers.getSetCookie()) {
+        const [pair, ...attributes] = header.split(";").map((part) => part.trim());
+        const separator = pair.indexOf("=");
+        const name = pair.slice(0, separator);
 
-  vi.useRealTimers();
+        if (attributes.some((attribute) => /^max-age=0$/i.test(attribute))) jar.delete(name);
+        else jar.set(name, pair.slice(separator + 1));
+      }
+
+      return response;
+    };
+
+    const headers = () => ({
+      Cookie: [...jar].map(([name, value]) => `${name}=${value}`).join("; "),
+      Origin: "https://worker",
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    });
+
+    const ask = async (path: string, init: RequestInit = {}) =>
+      keep(await SELF.fetch(`https://worker${path}`, { ...init, headers: headers() }));
+
+    const navigation = keep(
+      await SELF.fetch("https://worker/", {
+        headers: { ...headers(), "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate" },
+      }),
+    );
+
+    expect(navigation.status).toBe(200);
+    expect(await navigation.clone().text()).toContain("dolly");
+    expect(jar.has(ACCESS_COOKIE)).toBe(true);
+
+    const auth = await ask("/api/auth");
+
+    expect(auth.status).toBe(200);
+    expect(await auth.clone().json()).toMatchObject({ user: { login: "octocat" } });
+
+    const read = await ask("/api/sessions?scope=active");
+
+    expect(read.status).toBe(200);
+
+    const write = await ask("/api/settings/model", {
+      method: "PUT",
+      body: JSON.stringify({ model: "gpt-6-luna" }),
+    });
+
+    expect(write.status).toBe(200);
+    expect(await write.json()).toMatchObject({ model: "gpt-6-luna" });
+
+    const expired = jar.get(ACCESS_COOKIE);
+    vi.setSystemTime(at + 11 * 60_000);
+
+    const later = await ask("/api/auth");
+
+    expect(later.status).toBe(200);
+    expect(await later.clone().json()).toMatchObject({ user: { login: "octocat" } });
+    expect(jar.has(ACCESS_COOKIE)).toBe(true);
+    expect(jar.get(ACCESS_COOKIE)).not.toBe(expired);
+
+    const laterRead = await ask("/api/sessions?scope=active");
+
+    expect(laterRead.status).toBe(200);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("renews a navigation whose answer has no body", async () => {

@@ -470,8 +470,19 @@ it("arms the same web claim deadline once", async () => {
     vi.spyOn(state.storage, "setAlarm"),
   );
 
-  expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
-  expect(alarm.mock.calls).toHaveLength(1);
+  const at = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+
+  try {
+    expect(started(await start({ requestId: crypto.randomUUID() }))).toHaveLength(16);
+    expect(alarm.mock.calls).toHaveLength(1);
+    expect(await runInDurableObject(owner(), (_, state) => state.storage.getAlarm())).toBe(
+      at + 30_000,
+    );
+  } finally {
+    clock.mockRestore();
+    alarm.mockRestore();
+  }
 });
 
 it("does not write homes:any again after a claim survives eviction", async () => {

@@ -446,23 +446,36 @@ it("pushes a remote child's row, running state and activity to owner", async () 
 }, 40_000);
 
 it("does not republish an acknowledged idle payload when only the send time changes", async () => {
-  await owner().setSessionObjects(false, undefined, { web: true });
-  const publicId = await createSession();
-  const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
-  await expect.poll(() => owner().remoteFact(publicId), { timeout: 15_000 }).toBeDefined();
+  const at = Date.parse("2030-01-01T00:00:00Z");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(at);
 
-  await runInDurableObject(stub, async (agent) => {
-    agent["remoteFactsChanged"]();
-    await agent["flushRemoteFacts"]();
-  });
+  try {
+    await owner().setSessionObjects(false, undefined, { web: true });
+    const publicId = await createSession();
+    const stub = env.AGENT.getByName(sessionObjectNameOf(publicId));
+    await expect
+      .poll(
+        () =>
+          runInDurableObject(
+            stub,
+            (agent) => agent["factsAck"] !== undefined && !agent["factsSending"],
+          ),
+        { timeout: 15_000 },
+      )
+      .toBe(true);
 
-  const { seq } = await factsOf(publicId);
-  await runInDurableObject(stub, async (agent) => {
-    agent["remoteFactsChanged"]();
-    await agent["flushRemoteFacts"]();
-  });
+    const acknowledged = await factsOf(publicId);
+    expect(acknowledged.at).toBe(at);
 
-  expect((await factsOf(publicId)).seq).toBe(seq);
+    clock.mockReturnValue(at + 1_000);
+    await runInDurableObject(stub, async (agent) => {
+      agent["remoteFactsChanged"]();
+      await agent["flushRemoteFacts"]();
+    });
+    expect(await factsOf(publicId)).toEqual(acknowledged);
+  } finally {
+    clock.mockRestore();
+  }
 }, 30_000);
 
 it("keeps only a strictly newer push, so a stale or duplicate seq changes nothing", async () => {
