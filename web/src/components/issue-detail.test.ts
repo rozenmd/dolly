@@ -1,6 +1,6 @@
-import { createElement } from "react";
+import { Children, createElement, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { ReplyDelivery, ReplySentence } from "./issue-detail";
 
 const render = (element: Parameters<typeof renderToStaticMarkup>[0]) =>
@@ -63,6 +63,29 @@ describe("ReplyDelivery", () => {
     expect(markup).toContain('class="secondary-button"');
     expect(markup).toContain(">Retry</button>");
     expect(markup).not.toContain("disabled");
+  });
+
+  it("runs the retry callback when Retry is clicked", () => {
+    const onRetry = vi.fn();
+
+    const delivery = ReplyDelivery({
+      comment: { id: 4, delivery: "gave-up" },
+      retrying: false,
+      failed: false,
+      onRetry,
+    });
+
+    const retry = Children.toArray(delivery?.props.children).find(
+      (child) =>
+        isValidElement<{ children: string; onClick?: () => void }>(child) &&
+        child.type === "button" &&
+        child.props.children === "Retry",
+    );
+
+    if (!isValidElement<{ onClick?: () => void }>(retry)) throw new Error("Retry button missing");
+    expect(onRetry).not.toHaveBeenCalled();
+    retry.props.onClick?.();
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
   it("says the generic line for a value this client does not know", () => {

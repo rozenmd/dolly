@@ -935,7 +935,7 @@ describe("reply retry", () => {
     });
 
     try {
-      await rearmIssueReply("ACME", 7, 4, "request-one");
+      await expect(rearmIssueReply("ACME", 7, 4, "request-one")).resolves.toBeUndefined();
 
       expect(sent[0]?.url).toBe("/api/projects/ACME/issues/7/comments/4/rearm");
       expect(sent[0]?.init?.method).toBe("POST");
