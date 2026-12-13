@@ -11719,33 +11719,56 @@ export class Agent extends DurableObject<Env> {
       prearm: async (at) => {
         const token = {};
 
+        const persist = async () => {
+          const current = await this.ctx.storage.getAlarm();
+
+          if (current === null || current > at) {
+            this.armedAt = undefined;
+            await this.ctx.storage.setAlarm(at);
+            this.armedAt = at;
+            this.armedWakeSource = undefined;
+          }
+        };
+
         this.automationSaves.set(token, at);
 
         try {
-          await Effect.runPromise(
-            this.alarmPermit.withPermit(
-              attempt("alarm.prearm", async () => {
-                const current = await this.ctx.storage.getAlarm();
-
-                if (current === null || current > at) {
-                  this.armedAt = undefined;
-                  await this.ctx.storage.setAlarm(at);
-                  this.armedAt = at;
-                  this.armedWakeSource = undefined;
-                }
-              }),
-            ),
-          );
+          await Effect.runPromise(this.alarmPermit.withPermit(attempt("alarm.prearm", persist)));
         } catch (cause) {
           this.automationSaves.delete(token);
 
           throw cause;
         }
 
-        return () => this.automationSaves.delete(token);
+        return {
+          commit: (save, committed) =>
+            Effect.runPromise(
+              this.alarmPermit.withPermit(
+                attempt("alarm.save", async () => {
+                  if (this.automationSaves.get(token) !== at) await persist();
+                  const result = await save();
+
+                  if (committed(result)) {
+                    this.automationWake = Math.min(this.automationWake ?? Infinity, at);
+
+                    if (this.alarmDispatch) this.alarmDispatch.savedAutomation = true;
+                  }
+
+                  return result;
+                }),
+              ),
+            ),
+          release: () => this.automationSaves.delete(token),
+        };
       },
       rearm: async () => {
-        this.automationWake = await this.automations.nextWake();
+        await Effect.runPromise(
+          this.alarmPermit.withPermit(
+            attempt("automations.wake", async () => {
+              this.automationWake = await this.automations.nextWake();
+            }),
+          ),
+        );
         await Effect.runPromise(this.arm(this.harness.wake()));
       },
       now: () => Date.now(),
@@ -12308,7 +12331,7 @@ export class Agent extends DurableObject<Env> {
 
   private armedAt: number | undefined;
   private armedWakeSource?: "watchdog" | "harness";
-  private alarmDispatchAt?: number;
+  private alarmDispatch?: { at: number; savedAutomation: boolean };
   private restoringOwnerAlarm = true;
   private restoredScheduleAlarmAt?: number;
   private restoredIndexedRepairAt?: number;
@@ -12342,7 +12365,8 @@ export class Agent extends DurableObject<Env> {
       Effect.gen({ self: this }, function* () {
         const now = yield* Clock.currentTimeMillis;
         const owner = this.role === "owner";
-        const dispatchAt = this.alarmDispatchAt;
+        const dispatch = this.alarmDispatch;
+        const dispatchAt = dispatch?.at;
 
         const harnessWake =
           owner && wake.active && wake.at === undefined ? this.harness?.wake() : undefined;
@@ -12409,7 +12433,11 @@ export class Agent extends DurableObject<Env> {
 
         const deadlineAt = Math.min(
           harnessDeadlineAt,
-          owner ? pending(this.automationWake) : Infinity,
+          owner
+            ? dispatch?.savedAutomation
+              ? (this.automationWake ?? Infinity)
+              : pending(this.automationWake)
+            : Infinity,
           automationSaveAt,
           pending(sessionListAt),
           pending(fallbackAt),
@@ -12481,8 +12509,8 @@ export class Agent extends DurableObject<Env> {
 
     this.armedAt = undefined;
     this.restoredScheduleAlarmAt = lateScheduledRepair === undefined ? undefined : firedAt;
-    const dispatchAt = this.role === "owner" ? Date.now() : undefined;
-    this.alarmDispatchAt = dispatchAt;
+    const dispatch = this.role === "owner" ? { at: Date.now(), savedAutomation: false } : undefined;
+    this.alarmDispatch = dispatch;
 
     const work = this.rows.scope("alarm", () =>
       Effect.runPromise(
@@ -12638,7 +12666,7 @@ export class Agent extends DurableObject<Env> {
             }
           }
 
-          if (this.alarmDispatchAt === dispatchAt) this.alarmDispatchAt = undefined;
+          if (this.alarmDispatch === dispatch) this.alarmDispatch = undefined;
           yield* this.arm(this.harness.wake());
 
           if (indexedDue) {
@@ -12654,7 +12682,7 @@ export class Agent extends DurableObject<Env> {
     );
 
     return work.finally(() => {
-      if (this.alarmDispatchAt === dispatchAt) this.alarmDispatchAt = undefined;
+      if (this.alarmDispatch === dispatch) this.alarmDispatch = undefined;
     });
   }
 
@@ -18274,9 +18302,11 @@ export class Agent extends DurableObject<Env> {
   private fireAutomations = Effect.fn("Agent.fireAutomations")(function* (this: Agent) {
     yield* attempt("automations.fire", () => this.automations.fireDue()).pipe(
       Effect.andThen(
-        attempt("automations.wake", async () => {
-          this.automationWake = await this.automations.nextWake();
-        }),
+        this.alarmPermit.withPermit(
+          attempt("automations.wake", async () => {
+            this.automationWake = await this.automations.nextWake();
+          }),
+        ),
       ),
       Effect.catchTag("OperationError", (error) => {
         this.automationWake = Date.now() + 60_000;

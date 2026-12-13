@@ -6427,3 +6427,61 @@ it("backs off overdue provisional automation alarms while a save is still uncomm
   expect(times).toHaveLength(3);
   expect(times.every(({ alarm, when }) => alarm === when + 60_000)).toBe(true);
 });
+
+it("keeps the committed deadline when a stalled automation save cannot rearm", async () => {
+  const requests = model(() => answer("Run at the saved deadline"));
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const clock = vi.spyOn(Date, "now");
+
+  const alarm = await runInDurableObject(owner(), async (agent, state) => {
+    const host = agent["automations"]["host"];
+    const prearm = host.prearm;
+
+    const pause = vi.spyOn(host, "prearm").mockImplementationOnce(async (at) => {
+      const lease = await prearm(at);
+
+      expect(await state.storage.getAlarm()).toBe(due);
+      clock.mockReturnValue(due + 1);
+      await state.storage.deleteAlarm();
+      await agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 });
+
+      return lease;
+    });
+
+    const fail = vi.spyOn(host, "rearm").mockRejectedValueOnce(new Error("save rearm interrupted"));
+
+    try {
+      await expect(
+        agent.automationCreate({
+          name: "Stalled save",
+          prompt: "Run once",
+          runAt: new Date(due).toISOString(),
+        }),
+      ).rejects.toThrow("save rearm interrupted");
+    } finally {
+      fail.mockRestore();
+      pause.mockRestore();
+    }
+
+    const index = await agent["harness"].snapshot(AutomationIndex, BACKGROUND_CONTEXT);
+
+    expect(Object.values(index?.automations ?? {}).map((entry) => entry.nextRunAt)).toEqual([due]);
+
+    return await state.storage.getAlarm();
+  });
+
+  expect(alarm).toBe(due);
+
+  if (alarm === null) throw new Error("Committed save lost its alarm");
+  await abortAllDurableObjects();
+  await alarmAt(Math.max(alarm, Date.now()));
+  const automations = await owner().automationsList();
+  const [saved] = automations;
+
+  if (saved === undefined) throw new Error("Missing committed automation");
+  await expect
+    .poll(async () => (await runsOf(saved.id)).map((run) => run.status))
+    .toEqual(["succeeded"]);
+  expect(requests).toHaveLength(1);
+});

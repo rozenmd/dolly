@@ -1135,7 +1135,10 @@ export type AutomationHost = {
     agent: IntakeAgent,
   ) => Promise<void>;
 
-  prearm: (at: number) => Promise<() => void>;
+  prearm: (at: number) => Promise<{
+    commit: <A>(save: () => Promise<A>, committed: (result: A) => boolean) => Promise<A>;
+    release: () => void;
+  }>;
 
   rearm: () => Promise<void>;
   now: () => number;
@@ -1181,50 +1184,58 @@ export class Automations {
 
       let holder = "";
 
-      const release = pending === undefined ? undefined : await this.host.prearm(pending);
+      const lease = pending === undefined ? undefined : await this.host.prearm(pending);
 
       try {
-        const outcome = await this.host.harness().commit(async (tx) => {
-          const index = await tx.doc(AutomationIndex);
-          const listed = Object.hasOwn(index.automations, id);
+        const save = () =>
+          this.host.harness().commit(async (tx) => {
+            const index = await tx.doc(AutomationIndex);
+            const listed = Object.hasOwn(index.automations, id);
 
-          if (
-            create &&
-            Object.keys(index.automations).length >= MAX_AUTOMATIONS + (overLimit ? 1 : 0)
-          )
-            return "full";
+            if (
+              create &&
+              Object.keys(index.automations).length >= MAX_AUTOMATIONS + (overLimit ? 1 : 0)
+            )
+              return "full";
 
-          if (listed !== !create) return "changed";
+            if (listed !== !create) return "changed";
 
-          if (automation.event !== undefined)
-            for (const other of Object.keys(index.automations)) {
-              if (other === id) continue;
-              const taken = (await tx.doc(AutomationDoc, other, null)).state?.automation;
+            if (automation.event !== undefined)
+              for (const other of Object.keys(index.automations)) {
+                if (other === id) continue;
+                const taken = (await tx.doc(AutomationDoc, other, null)).state?.automation;
 
-              if (taken?.event === automation.event) {
-                holder = taken.name;
+                if (taken?.event === automation.event) {
+                  holder = taken.name;
 
-                return "taken";
+                  return "taken";
+                }
               }
-            }
 
-          const doc = await tx.doc(AutomationDoc, id, null);
+            const doc = await tx.doc(AutomationDoc, id, null);
 
-          if (
-            (doc.state?.revision ?? 0) !== revision ||
-            pendingAfterSave(automation, doc.state ?? undefined, now) !== pending
-          )
-            return "changed";
+            if (
+              (doc.state?.revision ?? 0) !== revision ||
+              pendingAfterSave(automation, doc.state ?? undefined, now) !== pending
+            )
+              return "changed";
 
-          if (doc.state) {
-            doc.state.automation = automation;
-            doc.state.revision = revision + 1;
-          } else doc.state = { automation, revision: 1, runs: [], requests: {} };
-          index.automations[id] ??= {};
-          setNext(index, doc.state, pending);
+            if (doc.state) {
+              doc.state.automation = automation;
+              doc.state.revision = revision + 1;
+            } else doc.state = { automation, revision: 1, runs: [], requests: {} };
+            index.automations[id] ??= {};
+            setNext(index, doc.state, pending);
 
-          return { saved: detach(view(doc.state)) };
-        }, BACKGROUND_CONTEXT);
+            return { saved: detach(view(doc.state)) };
+          }, BACKGROUND_CONTEXT);
+
+        const outcome = await (lease
+          ? lease.commit(
+              save,
+              (result) => result !== "full" && result !== "taken" && result !== "changed",
+            )
+          : save());
 
         if (outcome === "full") return { error: `Automation limit reached (${MAX_AUTOMATIONS})` };
 
@@ -1238,7 +1249,7 @@ export class Automations {
         try {
           await this.host.rearm();
         } finally {
-          release?.();
+          lease?.release();
         }
       }
     }
