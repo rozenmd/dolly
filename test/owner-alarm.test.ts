@@ -345,3 +345,61 @@ it("preserves an earlier deadline during unmatched CI traffic and dispatches eac
     .toContain("Check the scheduled task");
   expect(invocations).toHaveBeenCalledTimes(3);
 });
+
+it.each([50, 200])(
+  "keeps a due watchdog when a webhook arrives %d ms after it was due",
+  async (delay) => {
+    const { conversation } = await session();
+    const watchdogAt = start + 60_000;
+    const deadlineAt = watchdogAt + 100;
+    const task = await deadline(conversation, deadlineAt);
+
+    await expect.poll(alarm).toBe(deadlineAt);
+    await hook(1);
+    expect(await alarm()).toBe(watchdogAt);
+
+    const { invocations, sets, deletes } = await measure();
+
+    const deliveryAt = watchdogAt + delay;
+
+    time(deliveryAt);
+    await hook(2);
+    expect.soft(sets).not.toHaveBeenCalled();
+    expect.soft(deletes).not.toHaveBeenCalled();
+    expect.soft(invocations).not.toHaveBeenCalled();
+    expect.soft(await alarm()).toBe(watchdogAt);
+
+    time(Math.max(deliveryAt, deadlineAt));
+    expect(await runDurableObjectAlarm(owner())).toBe(true);
+    await expect
+      .poll(() =>
+        runInDurableObject(owner(), (agent) => agent["harness"].getTask(task, BACKGROUND_CONTEXT)),
+      )
+      .toMatchObject({ state: { status: "terminal", outcome: { result: { fired: true } } } });
+    expect(invocations).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("resumes overdue harness work on an unmatched webhook when no alarm remains", async () => {
+  const { conversation } = await session();
+  const deadlineAt = start + 15_000;
+  const task = await deadline(conversation, deadlineAt);
+
+  await expect.poll(alarm).toBe(deadlineAt);
+  await runInDurableObject(owner(), async (agent, state) => {
+    await state.storage.deleteAlarm();
+    agent["armedAt"] = undefined;
+  });
+  expect(await alarm()).toBeNull();
+
+  const { invocations } = await measure();
+
+  time(deadlineAt + 1);
+  await hook(1);
+  await expect
+    .poll(() =>
+      runInDurableObject(owner(), (agent) => agent["harness"].getTask(task, BACKGROUND_CONTEXT)),
+    )
+    .toMatchObject({ state: { status: "terminal", outcome: { result: { fired: true } } } });
+  expect(invocations).not.toHaveBeenCalled();
+});

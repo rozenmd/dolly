@@ -11731,7 +11731,7 @@ export class Agent extends DurableObject<Env> {
                   this.armedAt = undefined;
                   await this.ctx.storage.setAlarm(at);
                   this.armedAt = at;
-                  this.armedWatchdog = false;
+                  this.armedWakeSource = undefined;
                 }
               }),
             ),
@@ -12307,7 +12307,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private armedAt: number | undefined;
-  private armedWatchdog = false;
+  private armedWakeSource?: "watchdog" | "harness";
   private alarmDispatchAt?: number;
   private restoringOwnerAlarm = true;
   private restoredScheduleAlarmAt?: number;
@@ -12343,14 +12343,26 @@ export class Agent extends DurableObject<Env> {
         const now = yield* Clock.currentTimeMillis;
         const owner = this.role === "owner";
         const dispatchAt = this.alarmDispatchAt;
-        const harnessAt = wake.at ?? (owner && wake.active ? this.harness?.wake().at : undefined);
+
+        const harnessWake =
+          owner && wake.active && wake.at === undefined ? this.harness?.wake() : undefined;
+
+        const harnessAt = wake.at ?? harnessWake?.at;
+
+        const resumeHarness =
+          dispatchAt === undefined &&
+          (this.armedAt ?? Infinity) === Infinity &&
+          harnessWake?.active;
 
         const pending = (at = Infinity) =>
           dispatchAt !== undefined && at <= dispatchAt ? Infinity : at;
 
         const watchdogAt =
           wake.active || dispatchAt !== undefined
-            ? owner && this.armedWatchdog && this.armedAt !== undefined && this.armedAt > now
+            ? owner &&
+              this.armedWakeSource === "watchdog" &&
+              this.armedAt !== undefined &&
+              this.armedAt > now
               ? Math.min(this.armedAt, now + 60_000)
               : now + 60_000
             : Infinity;
@@ -12388,8 +12400,10 @@ export class Agent extends DurableObject<Env> {
 
         const feedAt = this.role === "session" ? (this.feedRetryAt ?? Infinity) : Infinity;
 
+        const harnessDeadlineAt = pending(harnessAt);
+
         const deadlineAt = Math.min(
-          pending(harnessAt),
+          harnessDeadlineAt,
           pending(automationAt),
           pending(sessionListAt),
           pending(fallbackAt),
@@ -12410,7 +12424,7 @@ export class Agent extends DurableObject<Env> {
         if (
           owner &&
           wake.active &&
-          !this.armedWatchdog &&
+          this.armedWakeSource !== undefined &&
           this.armedAt !== undefined &&
           this.armedAt <= now &&
           at > this.armedAt
@@ -12425,7 +12439,14 @@ export class Agent extends DurableObject<Env> {
           this.armedAt = at;
         }
 
-        this.armedWatchdog = watchdogAt < deadlineAt;
+        this.armedWakeSource =
+          watchdogAt < deadlineAt
+            ? "watchdog"
+            : at < Infinity && at === harnessDeadlineAt
+              ? "harness"
+              : undefined;
+
+        if (resumeHarness) this.rows.scope("run", () => this.harness.resume());
       }),
     );
   });
