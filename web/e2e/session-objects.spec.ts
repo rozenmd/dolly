@@ -124,7 +124,77 @@ test("confirms a full replacement and waits for a matching GET before success", 
   await expect(dialog.getByRole("button", { name: "Enable all" })).not.toBeDisabled();
 });
 
-for (const failure of ["mismatch", "forbidden", "invalid", "network", "readback"] as const) {
+test("a pending save and its readback survive leaving the settings page", async ({ page }) => {
+  const commit = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let on = false;
+  await page.route(endpoint, async (route) => {
+    const method = route.request().method();
+    calls.push(method);
+
+    if (method === "PUT") {
+      await commit.promise;
+      on = true;
+    }
+
+    return route.fulfill({ json: all(on) });
+  });
+
+  try {
+    await page.goto(path);
+    await page.getByRole("button", { name: "Enable all" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Enable all" }).click();
+    await expect.poll(() => calls).toEqual(["GET", "PUT"]);
+    await page.getByRole("link", { name: "Automations", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Automations", exact: true })).toBeVisible();
+    await page.getByRole("link", { name: "Session objects", exact: true }).click();
+    await expect(page.getByText("Saving and checking live settings…")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Enable all" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Disable all" })).toBeDisabled();
+    expect(calls).toEqual(["GET", "PUT"]);
+    commit.resolve();
+
+    await expect(page.getByText("Saved and verified: all on.")).toBeVisible();
+    await expect(page.getByText("All on", { exact: true })).toBeVisible();
+    expect(calls).toEqual(["GET", "PUT", "GET"]);
+  } finally {
+    commit.resolve();
+  }
+});
+
+test("keyboard confirmation moves focus to the saving and result messages", async ({ page }) => {
+  const commit = Promise.withResolvers<void>();
+  let on = false;
+  await page.route(endpoint, async (route) => {
+    if (route.request().method() === "PUT") {
+      await commit.promise;
+      on = true;
+    }
+
+    return route.fulfill({ json: all(on) });
+  });
+
+  try {
+    await page.goto(path);
+    await expect(page.getByText("All off", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Enable all" }).press("Enter");
+    await page.getByRole("dialog").getByRole("button", { name: "Enable all" }).press("Enter");
+    await expect(page.getByText("Saving and checking live settings…")).toBeFocused();
+    commit.resolve();
+    await expect(page.getByText("Saved and verified: all on.")).toBeFocused();
+  } finally {
+    commit.resolve();
+  }
+});
+
+for (const failure of [
+  "mismatch",
+  "forbidden",
+  "invalid",
+  "network",
+  "write 5xx",
+  "readback",
+] as const) {
   test(`never reports success on ${failure} and refreshes the live values`, async ({ page }) => {
     const calls: string[] = [];
     await page.route(endpoint, (route) => {
@@ -142,13 +212,19 @@ for (const failure of ["mismatch", "forbidden", "invalid", "network", "readback"
 
         if (failure === "network") return route.abort();
 
+        if (failure === "write 5xx")
+          return route.fulfill({ status: 502, json: { error: "Write failed" } });
+
         return route.fulfill({ json: all(false) });
       }
 
       if (calls.length === 1) return route.fulfill({ json: all(true) });
 
-      if (failure === "readback")
+      if (failure === "readback" && calls.length === 3)
         return route.fulfill({ status: 502, json: { error: "Read failed" } });
+
+      if (failure === "write 5xx" || failure === "readback")
+        return route.fulfill({ json: all(false) });
 
       return route.fulfill({ json: { enabled: false, parents: [], github: true } });
     });
@@ -162,6 +238,7 @@ for (const failure of ["mismatch", "forbidden", "invalid", "network", "readback"
       forbidden: "HTTP 403: Forbidden origin",
       invalid: "HTTP 400: Invalid settings",
       network: "Network error:",
+      "write 5xx": "HTTP 502: Write failed",
       readback: "HTTP 502: Read failed",
     }[failure];
 
@@ -172,7 +249,17 @@ for (const failure of ["mismatch", "forbidden", "invalid", "network", "readback"
     if (failure === "readback") {
       await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Disable all" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Enable all" })).toBeDisabled();
       await expect(page.locator("dt")).toHaveCount(0);
+      await page.getByRole("button", { name: "Retry" }).click();
+      await expect(page.getByText("All off", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Enable all" })).not.toBeDisabled();
+      await expect(page.getByRole("button", { name: "Disable all" })).not.toBeDisabled();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(page.getByText(/Saved and verified/)).toHaveCount(0);
+      expect(calls).toEqual(["GET", "PUT", "GET", "GET"]);
+    } else if (failure === "write 5xx") {
+      await expect(page.getByText("All off", { exact: true })).toBeVisible();
     } else {
       await expect(page.getByText("Mixed (1 of 6 on)")).toBeVisible();
       await expect(page.getByText("None (empty allowlist)")).toBeVisible();

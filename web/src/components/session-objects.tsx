@@ -1,83 +1,41 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { SessionObjectsSetting } from "../../../src/session-objects-contract";
-import {
-  matchesSessionObjectsTarget,
-  readSessionObjects,
-  sessionObjectsError,
-  sessionObjectsView,
-  writeSessionObjects,
-} from "../lib/session-objects";
+import { matchesSessionObjectsTarget, sessionObjectsView } from "../lib/session-objects";
+import { sessionObjectsStore } from "../lib/session-objects-state";
 import { Section } from "./settings";
 import { Modal } from "./ui";
-
-type Notice = { kind: "error" | "success"; message: string };
-
-type ReadView =
-  | { phase: "unavailable"; error: string; notice?: Notice }
-  | { phase: "ready"; setting: SessionObjectsSetting; notice?: Notice };
-
-type View = ReadView | { phase: "loading" } | { phase: "saving"; setting: SessionObjectsSetting };
-
-async function loadSettings(signal?: AbortSignal): Promise<ReadView> {
-  try {
-    return { phase: "ready", setting: await readSessionObjects(signal) };
-  } catch (cause) {
-    return { phase: "unavailable", error: sessionObjectsError(cause) };
-  }
-}
 
 const actionLabel = (on: boolean) => (on ? "Enable all" : "Disable all");
 
 export function SessionObjectsSettings() {
-  const [view, setView] = useState<View>({ phase: "loading" });
+  const view = useSyncExternalStore(
+    sessionObjectsStore.subscribe,
+    sessionObjectsStore.getSnapshot,
+    sessionObjectsStore.getServerSnapshot,
+  );
+
   const [target, setTarget] = useState<boolean | null>(null);
+  const feedback = useRef<HTMLParagraphElement>(null);
+  const focusAfterSave = useRef(false);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadSettings(controller.signal).then((next) => {
-      if (!controller.signal.aborted) setView(next);
-    });
+  useLayoutEffect(() => {
+    if (!focusAfterSave.current) return;
 
-    return () => controller.abort();
-  }, []);
+    if (view.phase === "saving" || document.activeElement === document.body)
+      feedback.current?.focus();
 
-  async function retry() {
-    setView({ phase: "loading" });
-    setView(await loadSettings());
-  }
+    if (view.phase !== "saving") focusAfterSave.current = false;
+  }, [view]);
 
-  async function save(on: boolean) {
-    if (view.phase !== "ready") return;
+  function save(on: boolean) {
+    focusAfterSave.current = true;
     setTarget(null);
-    setView({ phase: "saving", setting: view.setting });
-
-    let notice: Notice | undefined;
-
-    try {
-      await writeSessionObjects(on);
-    } catch (cause) {
-      notice = {
-        kind: "error",
-        message: `Could not save session objects. ${sessionObjectsError(cause)}`,
-      };
-    }
-
-    const next = await loadSettings();
-
-    if (!notice && next.phase === "ready") {
-      notice = matchesSessionObjectsTarget(next.setting, on)
-        ? { kind: "success", message: `Saved and verified: ${on ? "all on" : "all off"}.` }
-        : {
-            kind: "error",
-            message: "Saved value doesn't match the request. Showing the live settings below.",
-          };
-    }
-
-    setView({ ...next, notice });
+    void sessionObjectsStore.save(on);
   }
 
   const setting = "setting" in view ? view.setting : null;
   const notice = "notice" in view ? view.notice : null;
+  const saving = view.phase === "saving";
 
   return (
     <Section
@@ -89,26 +47,27 @@ export function SessionObjectsSettings() {
           Loading live settings…
         </p>
       )}
-      {view.phase === "saving" && (
-        <p role="status" className="settings-card">
-          Saving and checking live settings…
-        </p>
-      )}
-      {notice && (
+      {(saving || notice) && (
         <p
-          className={`settings-card${notice.kind === "error" ? " error-text" : ""}`}
-          role={notice.kind === "error" ? "alert" : "status"}
+          ref={feedback}
+          tabIndex={-1}
+          className={`settings-card${notice?.kind === "error" ? " error-text" : ""}`}
+          role={notice?.kind === "error" ? "alert" : "status"}
         >
-          {notice.message}
+          {saving ? "Saving and checking live settings…" : notice?.message}
         </p>
       )}
       {view.phase === "unavailable" && (
         <div className="settings-card">
-          <p role="alert" className="error-text">
+          <p ref={notice ? undefined : feedback} tabIndex={-1} role="alert" className="error-text">
             Could not read live session objects. {view.error}
           </p>
           <div className="session-objects-actions">
-            <button type="button" className="secondary-button" onClick={() => void retry()}>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => void sessionObjectsStore.refresh()}
+            >
               Retry
             </button>
           </div>
@@ -159,7 +118,7 @@ export function SessionObjectsSettings() {
             <button type="button" className="secondary-button" onClick={() => setTarget(null)}>
               Cancel
             </button>
-            <button type="button" className="primary-button" onClick={() => void save(target)}>
+            <button type="button" className="primary-button" onClick={() => save(target)}>
               {actionLabel(target)}
             </button>
           </div>
