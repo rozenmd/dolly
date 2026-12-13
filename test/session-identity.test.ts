@@ -10,6 +10,7 @@ import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import { GitHubThreads, type GitHubThreadRecord } from "../src/github-inbox";
 import { IssuesToolInput } from "../src/issues-tool";
+import { CONNECTIONS_TOOL_REFUSAL } from "../src/connections-tool";
 import { Snapshot } from "../src/transcript";
 import { sessionObjectNameOf } from "./session-id";
 import { answer, messageText, prepare, toolCall, type ToolArguments } from "./parity";
@@ -242,6 +243,11 @@ it(
     const created = await owner.createWebSession({ model: MODEL, requestId: crypto.randomUUID() });
 
     if ("error" in created) throw new Error(created.error);
+    const unaffiliated = await adoptedSession();
+    expect(await owner.ownerConnections(unaffiliated.publicId, { action: "list" })).toEqual({
+      error: CONNECTIONS_TOOL_REFUSAL,
+    });
+
     const rpc = vi.spyOn(Agent.prototype, "ownerConnections");
     mockFetch(async (_, init) => {
       const { lastOutput } = await modelRequest(init);

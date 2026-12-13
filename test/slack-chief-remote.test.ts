@@ -1138,13 +1138,13 @@ it("delivers an event past the intake's bounds once, cut to the text slice and n
 it("costs owner a handful of reads per Slack event, and writes nothing for it", async () => {
   await switchChiefOn();
 
-  fake([text("Costed.")]);
+  const { replies } = fake([text("Warmed up."), text("Costed.")]);
   await env.AGENT.getByName("owner").sessions();
 
   const { id, home } = await chief();
 
   await dm("8.8", "warm up");
-  await chiefAnswered(id, home, "Costed.");
+  await chiefAnswered(id, home, "Warmed up.");
 
   const ops = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) => {
     const spies = {
@@ -1161,6 +1161,7 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
 
   await dm("9.9", "hello again");
   await chiefAnswered(id, home, "Costed.");
+  await expect.poll(() => replies()).toHaveLength(2);
 
   // SAFETY: every `put` a Durable Object storage spy records is called with a value object.
   const written = ops.put.mock.calls.flatMap((call) => Object.keys(call[0] as object));
@@ -1183,8 +1184,10 @@ it("costs owner a handful of reads per Slack event, and writes nothing for it", 
   expect(count(CHIEF_KEY)).toBe(0);
   expect(count(identity)).toBe(4);
 
-  expect(keys.length - 10).toBeGreaterThanOrEqual(0);
-  expect(keys.length - 10).toBeLessThanOrEqual(6);
+  expect(keys.length).toBeGreaterThanOrEqual(10);
+  expect(keys.length).toBeLessThanOrEqual(16);
+  expect(ops.list.mock.calls).toHaveLength(0);
+  expect(replies()[1]?.body).toMatchObject({ channel: "D0DM", thread_ts: "9.9", text: "Costed." });
 
   expect(
     await runInDurableObject(env.AGENT.getByName("owner"), (_, state) =>
