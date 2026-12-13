@@ -10,7 +10,7 @@ export default defineConfig({
   define: { __DOLLY_BUILD__: JSON.stringify(buildId()) },
   plugins: [
     cloudflareTest({
-      main: "./src/index.ts",
+      main: "./test/worker-entry.ts",
       miniflare: {
         compatibilityDate: "2026-11-10",
         compatibilityFlags: ["nodejs_compat"],

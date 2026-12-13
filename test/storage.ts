@@ -1,25 +1,16 @@
 import { env } from "cloudflare:workers";
-import { listDurableObjectIds, reset, runInDurableObject } from "cloudflare:test";
+import { reset, runInDurableObject } from "cloudflare:test";
 import { resetAuthKeyCache } from "../src/auth-cookie";
+import { touchedObjects } from "./storage-objects";
 
 export async function resetStorage() {
-  const namespaces: DurableObjectNamespace[] = [
-    env.AGENT,
-    env.AUTH,
-    env.PROJECTS,
-    env.SEARCH,
-    env.SANDBOX,
-    env.CLAUDE_CODE,
-    env.GITHUB_INBOX,
-  ];
-
   resetAuthKeyCache();
 
-  for (const namespace of namespaces)
-    for (const id of await listDurableObjectIds(namespace))
-      await runInDurableObject(namespace.get(id), () => {});
+  for (const { name, id } of touchedObjects.values())
+    await runInDurableObject(env[name].get(id), () => {});
 
   await reset();
+  touchedObjects.clear();
 
   for (const bucket of [env.SCREENSHOTS, env.PR_SCREENSHOTS, env.DEPENDENCY_CACHE])
     for (;;) {
