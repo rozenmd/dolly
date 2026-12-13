@@ -1056,11 +1056,17 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await page.setViewportSize({ width: 1280, height: 900 });
 
       let listNeedsHits = 0;
+      let retryingList = false;
 
       await page.route("**/api/projects/*/issues?status=*&limit=50", (route) => {
         if (route.request().url().includes("status=needs-you")) listNeedsHits += 1;
 
-        return route.fulfill({ status: 500, json: { error: "The list is unavailable." } });
+        return route.fulfill({
+          status: 500,
+          json: {
+            error: retryingList ? "The list is still unavailable." : "The list is unavailable.",
+          },
+        });
       });
       await page.goto(`/issues?project=${acme}`);
       await dismissDialog(page);
@@ -1069,9 +1075,10 @@ test.each(["list and detail", "create and manage forms"] as const)(
       });
       const retry = page.getByRole("alert").getByRole("button", { name: "Retry", exact: true });
       expect(listNeedsHits).toBe(1);
+      retryingList = true;
       await retry.click();
       await expect.poll(() => listNeedsHits).toBe(2);
-      await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible();
+      await expect(page.getByText("The list is still unavailable.", { exact: true })).toBeVisible();
       await captureState(page, "error-list", ".issues-inner");
       await page.setViewportSize({ width: 390, height: 844 });
       await measureControl(page, "List Retry", page.locator(".inline-alert .secondary-button"));
