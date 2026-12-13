@@ -12,6 +12,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import type { SavedSession } from "../src/session-contracts";
+import { CiWaiter } from "../src/ci-wait";
+import { pullOwnerKey } from "../src/github";
 import { GitHubIngress } from "../src/github-ingress";
 import { ingress } from "../src/ingress";
 import { sessionObjectNameOf } from "./session-id";
@@ -176,6 +178,7 @@ type FakeGitHub = {
 
   reviewReads: number;
 
+  extraPulls?: boolean;
   summaryDown?: boolean;
   pullUnavailable?: boolean;
 };
@@ -447,6 +450,14 @@ function fakeGitHub(url: URL, init?: RequestInit) {
       head: { sha: github.pull.sha },
     });
 
+  if (github.extraPulls && /^\/repos\/example\/(project|other)\/pulls\/[89]$/.test(path))
+    return Response.json({
+      state: "open",
+      merged: false,
+      base: { ref: "main" },
+      head: { sha: (path.endsWith("/8") ? "a" : "e").repeat(40) },
+    });
+
   if (path === `/repos/${repository}/pulls/404`)
     return Response.json({ message: "Not Found" }, { status: 404 });
 
@@ -462,6 +473,12 @@ function fakeGitHub(url: URL, init?: RequestInit) {
 
   if (path.endsWith("/actions/workflows/release.yml/runs"))
     return Response.json({ workflow_runs: github.run ? [runBody(github.run)] : [] });
+
+  if (github.extraPulls && path.endsWith("/actions/runs/78"))
+    return Response.json(runBody({ id: 78, status: "in_progress", conclusion: null, jobs: [] }));
+
+  if (github.extraPulls && path.endsWith("/actions/runs/78/jobs"))
+    return Response.json({ jobs: [] });
 
   if (github.run && path.endsWith(`/actions/runs/${github.run.id}`))
     return Response.json(runBody(github.run));
@@ -525,6 +542,7 @@ type WebhookPayload = {
   state?: string;
   check_run?: { head_sha: string; conclusion: string | null; pull_requests: { number: number }[] };
   check_suite?: { head_sha: string; pull_requests: { number: number }[] };
+  workflow_job?: { run_id: number; head_sha: string; conclusion: string };
   workflow_run?: {
     id: number;
     head_sha: string;
@@ -607,6 +625,7 @@ beforeEach(async () => {
   github.reviews = [];
   github.threads = [];
   github.reviewReads = 0;
+  github.extraPulls = false;
   github.summaryDown = false;
   github.pullUnavailable = false;
   modelCalls = 0;
@@ -1629,6 +1648,276 @@ it("a matching webhook pulls the next poll forward and a duplicate does not wake
   expect(wakes).toHaveLength(1);
 });
 
+async function watchNudgeCost() {
+  const storage = await runInDurableObject(env.AGENT.getByName("owner"), (_, state) => {
+    const storage: DurableObjectStorage = Object.getPrototypeOf(state.storage);
+    const sql: SqlStorage = Object.getPrototypeOf(state.storage.sql);
+
+    return {
+      transactions: vi.spyOn(storage, "transaction"),
+      sync: vi.spyOn(storage, "transactionSync"),
+      sql: vi.spyOn(sql, "exec"),
+    };
+  });
+
+  const calls: {
+    lookups: number;
+    commits: number;
+    replacements: number;
+    statements: number;
+    transactions: number;
+  }[] = [];
+
+  const nudge = CiWaiter.prototype.nudge;
+
+  vi.spyOn(CiWaiter.prototype, "nudge").mockImplementation(async function (
+    this: CiWaiter,
+    ...args
+  ) {
+    const harness = this["harness"];
+    const conversation = harness.conversation.bind(harness);
+    let commits = 0;
+
+    const lookups = vi.spyOn(harness, "conversation").mockImplementation(async (...args) => {
+      const handle = await conversation(...args);
+
+      if (handle) {
+        const commit = handle.commit.bind(handle);
+        handle.commit = (...args) => {
+          commits += 1;
+
+          return commit(...args);
+        };
+      }
+
+      return handle;
+    });
+
+    const transactions = () =>
+      storage.transactions.mock.calls.length + storage.sync.mock.calls.length;
+
+    const before = { statements: storage.sql.mock.calls.length, transactions: transactions() };
+
+    try {
+      const replacements = await nudge.apply(this, args);
+      calls.push({
+        lookups: lookups.mock.calls.length,
+        commits,
+        replacements,
+        statements: storage.sql.mock.calls.length - before.statements,
+        transactions: transactions() - before.transactions,
+      });
+
+      return replacements;
+    } finally {
+      lookups.mockRestore();
+    }
+  });
+
+  return calls;
+}
+
+it.each([
+  { event: "workflow_job", via: "run ID", cold: false },
+  { event: "workflow_job", via: "SHA", cold: true },
+  { event: "check_run", via: "SHA", cold: true },
+  { event: "check_run", via: "PR number", cold: false },
+  { event: "check_run", via: "homed PR number", cold: true },
+] as const)(
+  "filters a signed $event delivery by $via (cold: $cold)",
+  async ({ event, via, cold }) => {
+    const home = via === "homed PR number";
+    const owner = env.AGENT.getByName("owner");
+    github.extraPulls = true;
+    github.checks = [pending("lint")];
+    github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+    const other = { kind: "pr_checks", repository, number: 9 };
+
+    const inputs = new Map<string, WaitArguments>([
+      ["other PR", other],
+      ["other run", { kind: "workflow_run", repository, run_id: 78 }],
+      ["other repo", { ...other, repository: "example/other", number: 8 }],
+      [
+        "match",
+        via === "run ID"
+          ? { kind: "workflow_run", repository, run_id: 77 }
+          : { ...other, number: 8 },
+      ],
+    ]);
+
+    const wakes: string[] = [];
+    model = ({ lastIsTool, lastUser }) => {
+      if (lastIsTool) return answer(`Registered: ${lastUser}`);
+
+      if (lastUser.includes("[CI wait ")) {
+        wakes.push(lastUser);
+
+        return answer("Woken");
+      }
+
+      const input = [...inputs].find(([label]) => lastUser.includes(JSON.stringify(label)))?.[1];
+
+      return input ? call("wait_for", input) : answer("Idle");
+    };
+
+    const idle = await root();
+    await prompt(idle, "No wait");
+    await expect.poll(() => transcript(idle)).toContain("Idle");
+    const others: string[] = [];
+
+    for (const label of ["other PR", "other run", "other repo"]) {
+      const id = await root();
+      others.push(id);
+      await prompt(id, label);
+      await expect.poll(() => wait(id)).not.toBeNull();
+    }
+
+    if (home) await owner.setSessionObjects(false, undefined, { web: true });
+    const id = await root();
+    await prompt(id, "match");
+    await expect.poll(() => wait(id)).not.toBeNull();
+
+    if (home)
+      await runInDurableObject(owner, (_, state) =>
+        state.storage.put(pullOwnerKey(repository, 8), id),
+      );
+
+    const object = home ? sessionObjectNameOf(id) : "owner";
+
+    const indexRevisions = (name: string) =>
+      runInDurableObject(
+        env.AGENT.getByName(name),
+        (_, state) =>
+          state.storage.sql
+            .exec<{ count: number }>(
+              "SELECT COUNT(*) AS count FROM document_revisions r JOIN documents d ON r.document_id = d.id WHERE d.kind = ?",
+              "app.ci-wait-index",
+            )
+            .one().count,
+      );
+
+    const locations = home ? ["owner", object] : [object];
+    const revisions = await Promise.all(locations.map(indexRevisions));
+    await at(20_000);
+
+    if (home) await runDurableObjectAlarm(env.AGENT.getByName(object));
+    const before = await wait(id);
+    expect(before?.last_seen).toBeDefined();
+    const unchanged = await Promise.all(others.map(wait));
+    expect(await Promise.all(locations.map(indexRevisions))).toEqual(revisions);
+    const deliveries = await watchNudgeCost();
+
+    const send = (matching: boolean) =>
+      event === "workflow_job"
+        ? webhook(event, {
+            action: "completed",
+            workflow_job: {
+              run_id: matching && via === "run ID" ? 77 : 42,
+              head_sha: (matching && via === "SHA" ? "a" : "d").repeat(40),
+              conclusion: "failure",
+            },
+          })
+        : webhook(event, {
+            action: "completed",
+            check_run: {
+              head_sha: (matching && via === "SHA" ? "a" : "d").repeat(40),
+              conclusion: "failure",
+              pull_requests: matching && via !== "SHA" ? [{ number: 8 }] : [],
+            },
+          });
+
+    const measure = async (matching: boolean) => {
+      const index = deliveries.length;
+      expect(await send(matching)).toBe(202);
+
+      return deliveries.slice(index);
+    };
+
+    const nonmatch = await measure(false);
+    expect((await wait(id))?.id).toBe(before?.id);
+    const near = Date.parse(before?.next_poll ?? "") - started.at - 1_000;
+    vi.spyOn(Date, "now").mockImplementation(() => started.at + near);
+    const suppressed = await measure(true);
+    expect((await wait(id))?.id).toBe(before?.id);
+    await at(near + 1_000, object);
+    const polled = await wait(id);
+    expect(Date.parse(polled?.next_poll ?? "")).toBeGreaterThan(started.at + near + 1_000);
+    expect(await Promise.all(locations.map(indexRevisions))).toEqual(revisions);
+
+    const unrelated = cold
+      ? await (async () => {
+          await abortAllDurableObjects();
+
+          return measure(false);
+        })()
+      : undefined;
+
+    if (cold) await abortAllDurableObjects();
+
+    github.checks = [done("lint", "failure")];
+    github.run = {
+      id: 77,
+      status: "in_progress",
+      conclusion: null,
+      jobs: [done("publish", "failure")],
+    };
+    const match = await measure(true);
+
+    if (via !== "run ID") {
+      await expect.poll(async () => (await wait(id))?.last_seen).toContain("1 failed");
+      const failed = await wait(id);
+      expect(failed?.id).not.toBe(before?.id);
+      await at(Date.parse(failed?.next_poll ?? "") - started.at + 30_000, object);
+    }
+
+    await expect.poll(() => wakes, { timeout: 4000 }).toHaveLength(1);
+    expect(wakes[0]).toContain(
+      via === "run ID" ? "failed · Release: 1 job(s) failed" : "failed · PR #8",
+    );
+    expect(await wait(id)).toBeNull();
+    const duplicate = await measure(true);
+    expect(wakes).toHaveLength(1);
+    expect((await Promise.all(others.map(wait))).map((wait) => wait?.id)).toEqual(
+      unchanged.map((wait) => wait?.id),
+    );
+
+    const activity = (result: Awaited<ReturnType<typeof measure>>) =>
+      result.map(({ lookups, commits, replacements }) => [lookups, commits, replacements]);
+
+    expect(activity(nonmatch)).toEqual([[0, 0, 0]]);
+    expect(activity(suppressed)).toEqual(
+      home
+        ? [
+            [0, 0, 0],
+            [0, 0, 0],
+          ]
+        : [[0, 0, 0]],
+    );
+
+    for (const cost of [...nonmatch, ...suppressed])
+      expect(cost).toMatchObject({ statements: 0, transactions: 0 });
+
+    if (unrelated) {
+      expect(activity(unrelated)).toEqual([[home ? 1 : 2, home ? 1 : 2, 0]]);
+      expect(unrelated[0]?.statements).toBeLessThanOrEqual(home ? 8 : 12);
+      expect(unrelated[0]?.transactions).toBeLessThanOrEqual(home ? 2 : 3);
+    }
+
+    expect(activity(match)).toEqual(
+      home
+        ? [
+            [1, 1, 0],
+            [1, 1, 1],
+          ]
+        : cold
+          ? [[2, 2, 1]]
+          : [[1, 1, 1]],
+    );
+    expect(duplicate.every(({ replacements }) => replacements === 0)).toBe(true);
+  },
+  30_000,
+);
+
 async function sidebarFeed() {
   const response = await SELF.fetch("https://worker/api/events", {
     headers: { ...headers, Upgrade: "websocket", Origin: "https://worker" },
@@ -1852,6 +2141,7 @@ it("marks a session whose own pull request is ready to merge, until the owner op
   });
   await expect.poll(async () => (await listed())?.attention, { timeout: 6000 }).toBeUndefined();
 
+  github.extraPulls = false;
   github.summaryDown = false;
   vi.spyOn(Date, "now").mockImplementation(() => started.at + 600_000);
   await webhook("pull_request", {

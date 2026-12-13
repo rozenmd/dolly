@@ -271,6 +271,12 @@ type CiCurrentWait = {
   poll?: PollState;
 };
 
+type NudgePoll = {
+  target: CiTarget;
+  nextPollAt: number;
+  poll?: Pick<PollState, "headSha" | "runId">;
+};
+
 type ReportedChecks = {
   key: string;
   signature?: string;
@@ -303,6 +309,7 @@ const CiWaitIndex = defineDoc<{
       conversationId: ConversationId;
 
       repository?: string;
+      target?: CiTarget;
 
       remote?: string[];
     }
@@ -916,19 +923,18 @@ function timedOut(input: WaitInput, state: PollState, now: number): Decision {
   return { kind: "deliver", outcome: "timed_out", headline: `timed out on ${what}`, detail };
 }
 
-function matches(wait: CiCurrentWait, event: CiEvent) {
-  const target = wait.target;
-  const poll = wait.poll;
-
+function matches(target: CiTarget, event: CiEvent, poll: NudgePoll["poll"] | "unknown") {
   if (target.kind === "pr_checks")
     return (
       event.pulls.includes(target.number) ||
-      (poll?.headSha !== undefined && event.shas.includes(poll.headSha))
+      (poll === "unknown"
+        ? event.shas.length > 0
+        : poll?.headSha !== undefined && event.shas.includes(poll.headSha))
     );
 
-  const runId = "runId" in target ? target.runId : poll?.runId;
+  if ("runId" in target) return event.runId === target.runId;
 
-  if (runId !== undefined && event.runId === runId) return true;
+  if (event.runId !== undefined && (poll === "unknown" || poll?.runId === event.runId)) return true;
 
   if (!("workflow" in target) || !event.workflowPath?.endsWith(`/${target.workflow}`)) return false;
 
@@ -1064,19 +1070,22 @@ async function poll(
   }
 }
 
-function ciWaitTask(reads: () => CiReads) {
+function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
   return defineTask<WaitInput, { phase: "start" } | PollState, WaitResult>({
     name: "app.ci-wait",
     version: 1,
     initial: (input) => input.resume ?? { phase: "start" },
     phases: {
-      start: (task, runtime, context) =>
-        runtime.sleepUntil(
-          Math.min(task.input.deadlineAt, task.input.createdAt + FIRST_POLL_MS),
-          { phase: "poll" },
-          context,
-        ),
+      start: async (task, runtime, context) => {
+        const nextPollAt = Math.min(task.input.deadlineAt, task.input.createdAt + FIRST_POLL_MS);
+        await runtime.sleepUntil(nextPollAt, { phase: "poll" }, context);
+
+        if (runtime.now() < nextPollAt)
+          nudgePolls.set(String(task.id), { target: task.input.target, nextPollAt });
+      },
       poll: async (task, runtime, context) => {
+        const id = String(task.id);
+        nudgePolls.delete(id);
         const before = await runtime.snapshot(CiWaits, runtime.conversationId, context);
         const key = targetKey(task.input.target);
 
@@ -1109,6 +1118,7 @@ function ciWaitTask(reads: () => CiReads) {
         const conversation = await runtime.conversation(runtime.conversationId, context);
 
         if (!conversation) throw new Error("CI wait conversation missing");
+        let rescheduled = false;
 
         await runtime.commit(async (tx) => {
           const waits = await tx.doc(CiWaits, runtime.conversationId);
@@ -1125,6 +1135,7 @@ function ciWaitTask(reads: () => CiReads) {
           if (decision.kind === "poll") {
             current.nextPollAt = decision.at;
             current.poll = decision.state;
+            rescheduled = true;
 
             return { status: "sleeping", until: decision.at, checkpoint: decision.state };
           }
@@ -1186,17 +1197,30 @@ function ciWaitTask(reads: () => CiReads) {
             outcome: { status: "completed", result: { outcome: decision.outcome } },
           };
         }, context);
+
+        if (rescheduled && decision.kind === "poll") {
+          const { headSha, runId } = decision.state;
+          nudgePolls.set(id, {
+            target: task.input.target,
+            nextPollAt: decision.at,
+            poll: { headSha, runId },
+          });
+        }
       },
     },
-    abort: (task, runtime, context) =>
-      runtime.commit(async (tx) => {
+    abort: (task, runtime, context) => {
+      const id = String(task.id);
+      nudgePolls.delete(id);
+
+      return runtime.commit(async (tx) => {
         const waits = await tx.doc(CiWaits, runtime.conversationId);
 
-        if (String(waits.current?.taskId) === String(task.id)) delete waits.current;
-        delete (await tx.doc(CiWaitIndex)).waits[String(task.id)];
+        if (String(waits.current?.taskId) === id) delete waits.current;
+        delete (await tx.doc(CiWaitIndex)).waits[id];
 
         return { status: "terminal", outcome: { status: "aborted" } };
-      }, context),
+      }, context);
+    },
   });
 }
 
@@ -1811,6 +1835,8 @@ export class CiWaiter {
   readonly task: ReturnType<typeof ciWaitTask>;
   readonly sessionTask: ReturnType<typeof sessionTurnTask>;
 
+  private readonly nudgePolls = new Map<string, NudgePoll>();
+
   private watchedRemotes?: RemoteWaiters;
   private watchedRemotesLoading?: Promise<RemoteWaiters>;
 
@@ -1827,7 +1853,7 @@ export class CiWaiter {
 
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
   ) {
-    this.task = ciWaitTask(reads);
+    this.task = ciWaitTask(reads, this.nudgePolls);
     this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.(), {
       finished: (conversationId, target, taskId) => {
         for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, conversationId, taskId);
@@ -2564,7 +2590,11 @@ export class CiWaiter {
       const index = await tx.doc(CiWaitIndex);
 
       if (previous) delete index.waits[String(previous)];
-      index.waits[String(taskId)] = { conversationId, repository: target.repository.toLowerCase() };
+      index.waits[String(taskId)] = {
+        conversationId,
+        repository: target.repository.toLowerCase(),
+        target,
+      };
 
       return { previous, taskId };
     }, context);
@@ -2616,6 +2646,16 @@ export class CiWaiter {
 
     for (const [id, entry] of Object.entries(index?.waits ?? {})) {
       if (entry.repository !== event.repository) continue;
+      const observed = this.nudgePolls.get(id);
+
+      if (observed) {
+        if (
+          !matches(observed.target, event, observed.poll) ||
+          observed.nextPollAt - now < NUDGE_MIN_MS
+        )
+          continue;
+      } else if (entry.target && !matches(entry.target, event, "unknown")) continue;
+
       const conversation = await this.harness.conversation(entry.conversationId, context);
 
       if (!conversation) continue;
@@ -2626,7 +2666,12 @@ export class CiWaiter {
 
         if (!current || !isCiWait(current) || String(current.taskId) !== id) return undefined;
 
-        if (current.nextPollAt - now < NUDGE_MIN_MS || !matches(current, event)) return undefined;
+        if (
+          current.target.repository.toLowerCase() !== event.repository ||
+          current.nextPollAt - now < NUDGE_MIN_MS ||
+          !matches(current.target, event, current.poll)
+        )
+          return undefined;
 
         const resume: PollState = { ...(current.poll ?? { phase: "poll" }) };
 
@@ -2650,7 +2695,7 @@ export class CiWaiter {
         current.nextPollAt = now;
         const waitIndex = await tx.doc(CiWaitIndex);
         delete waitIndex.waits[id];
-        waitIndex.waits[String(current.taskId)] = entry;
+        waitIndex.waits[String(current.taskId)] = { ...entry, target: current.target };
 
         return previous;
       }, context);
