@@ -1,8 +1,10 @@
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
@@ -86,25 +88,66 @@ test(
   },
 );
 
+function liveProcess(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+
+    return fields[0] === "Z" || fields[0] === "X" ? undefined : fields[19];
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ESRCH") return undefined;
+    throw error;
+  }
+}
+
+function killDescendant({ pid }) {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+}
+
 test("stop ends the whole process group and records it as stopped", linux, async () => {
   const directory = join(root, "stopped");
 
   const child = spawn("python3", ["-I", script, "run", directory, "60"], {
-    env: env("sleep 100 & sleep 100; wait"),
-    stdio: "ignore",
+    env: env('sleep 100 & first=$!; sleep 100 & second=$!; echo "$first $second"; wait'),
+    stdio: ["ignore", "pipe", "inherit"],
   });
 
-  await sleep(300);
-  assert.equal(status(directory).state, "running");
+  const exited = once(child, "exit");
+  const lines = createInterface({ input: child.stdout });
+  const descendants = [];
+  const alive = ({ pid, start }) => liveProcess(pid) === start;
 
-  const stop = spawnSync("python3", ["-I", script, "stop", directory], { encoding: "utf8" });
-  assert.equal(stop.stdout.trim(), "stopping");
-  await new Promise((resolve) => child.on("exit", resolve));
+  try {
+    const [ready] = await once(lines, "line", { signal: AbortSignal.timeout(5000) });
+    assert.match(ready, /^[1-9]\d* [1-9]\d*$/);
 
-  const outcome = status(directory);
-  assert.equal(outcome.state, "exited");
-  assert.equal(outcome.stopped, true);
-  assert.equal(outcome.exitCode, 143);
+    for (const pid of ready.split(" ").map(Number)) {
+      const start = liveProcess(pid);
+      assert.ok(start, `descendant ${pid} is alive before stop`);
+      descendants.push({ pid, start });
+    }
+
+    assert.equal(status(directory).state, "running");
+
+    const stop = spawnSync("python3", ["-I", script, "stop", directory], { encoding: "utf8" });
+    assert.equal(stop.stdout.trim(), "stopping");
+    await exited;
+
+    for (let tries = 0; tries < 20 && descendants.some(alive); tries++) await sleep(50);
+    assert.deepEqual(descendants.filter(alive), [], "no job descendants are left running");
+    const outcome = status(directory);
+    assert.equal(outcome.state, "exited");
+    assert.equal(outcome.stopped, true);
+    assert.equal(outcome.exitCode, 143);
+  } finally {
+    lines.close();
+    child.kill("SIGTERM");
+    descendants.filter(alive).forEach(killDescendant);
+  }
 });
 
 test("a command past its deadline is stopped and marked timed out", linux, () => {

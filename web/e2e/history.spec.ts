@@ -108,7 +108,7 @@ async function open(page: Page, { rounds, window }: { rounds: number; window: nu
       }),
     ),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   return asked;
 }

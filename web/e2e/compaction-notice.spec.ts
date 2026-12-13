@@ -129,7 +129,7 @@ async function open(page: Page, width: number, height: number) {
   await page.routeWebSocket("**/api/sessions/summary/events", (socket) =>
     socket.send(JSON.stringify({ entries, docs: {} })),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await expect(page.getByText("Question 2", { exact: true })).toBeVisible();
 }
 
@@ -199,7 +199,7 @@ test("keeps a compaction summary behind a notice, out of the turn navigation", a
   await page.press("Space");
   await expect(body).toBeVisible();
 
-  await page.reload({ waitUntil: "networkidle" });
+  await page.reload();
   await expect(page.getByText("Question 2", { exact: true })).toBeVisible();
   await expect(noticeBody(page)).not.toBeVisible();
 });

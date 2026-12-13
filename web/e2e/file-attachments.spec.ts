@@ -86,7 +86,7 @@ test("attaches files of any type by picker and drop, turns away oversized ones, 
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task", { exact: true }).fill("Chart this");

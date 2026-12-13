@@ -155,7 +155,7 @@ async function open(page: Page, active?: Wait, wake = CI_WAKE) {
   await page.routeWebSocket("**/api/sessions/ci/events", (socket) =>
     socket.send(JSON.stringify({ entries: entries(start, wake), docs: { "pi.live": {} } })),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   return { cancelled };
 }

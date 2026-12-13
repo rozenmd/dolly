@@ -165,7 +165,7 @@ it("attributes statements across an await to the scope, and the rest to unscoped
     meter.sql.exec("INSERT INTO meter_scope (x) VALUES (1), (2), (3)");
 
     await meter.scope("test:awaited", async () => {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await Promise.resolve();
       meter.sql.exec("SELECT x FROM meter_scope").toArray();
     });
     meter.sql.exec("SELECT x FROM meter_scope").toArray();
@@ -417,7 +417,7 @@ it("attributes statements run inside an Effect to the scope", async () => {
     await meter.scope("test:effect", () =>
       Effect.runPromise(
         Effect.gen(function* () {
-          yield* Effect.sleep(5);
+          yield* Effect.yieldNow;
           meter.sql.exec("SELECT 1 AS one").toArray();
         }),
       ),

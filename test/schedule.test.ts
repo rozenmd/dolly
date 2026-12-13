@@ -172,7 +172,7 @@ it("delivers a scheduled prompt into the same session after the delay, across ev
 
   await abortAllDurableObjects();
   await advance(60 * 60_000);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(await listScheduled(id)).toMatchObject([{ prompt: "Start the migration now" }]);
   expect(await userEntries(id)).toBe(1);
 
   await abortAllDurableObjects();
@@ -209,7 +209,7 @@ it("cancels a scheduled prompt by id so it never arrives", async () => {
   await expect.poll(() => transcript(id)).toContain("Cancelled: ");
 
   await advance(10 * 60_000);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(await listScheduled(id)).toEqual([]);
   expect(delivered).toBe(false);
   expect(await userEntries(id)).toBe(1);
 });
@@ -276,7 +276,7 @@ it("stopping the session cancels its pending scheduled prompts", async () => {
 
   expect(stopped.status).toBe(200);
   await advance(10 * 60_000);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(await listScheduled(id)).toEqual([]);
   expect(delivered).toBe(false);
   expect(await userEntries(id)).toBe(1);
 });

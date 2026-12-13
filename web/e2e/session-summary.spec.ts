@@ -51,7 +51,7 @@ async function workspace(page: Page, width: number, height = 800) {
   await page.routeWebSocket("**/api/sessions/*/events", (socket) =>
     socket.send(JSON.stringify({ entries: [], docs: {} })),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await expect(page.getByRole("heading", { name: "Pulled task", exact: true })).toBeVisible();
 }
 
@@ -109,7 +109,7 @@ test("summary card stands at the top right beside the conversation and follows e
   await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
   expect((await layout(page)).composerRight).toBeGreaterThan(open.composerRight);
 
-  await page.reload({ waitUntil: "networkidle" });
+  await page.reload();
   await expect(page.getByRole("heading", { name: "Plain task", exact: true })).toBeVisible();
   await expect(summary(page)).toHaveCount(0);
 

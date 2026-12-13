@@ -127,7 +127,7 @@ async function open(
   await page.routeWebSocket("**/api/sessions/rail/events", (socket) =>
     socket.send(JSON.stringify({ entries: shown, before, docs: {} })),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await expect(page.getByText(`Prompt ${turns - 1}`, { exact: true })).toBeVisible();
 
   return asked;

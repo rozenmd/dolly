@@ -31,9 +31,9 @@ it("migrates version 1 by dropping the old links, keeping everything else", () =
 });
 
 it("is harmless to migrate twice", () => {
-  const twice = migrate(migrate(versionOne, 1), 1);
+  const once = migrate(structuredClone(versionOne), 1);
+  const twice = migrate(once, 1);
 
-  expect(twice.origins).toEqual({});
-  expect(twice.carried).toEqual(versionOne.carried);
-  expect(twice.threads).toEqual(versionOne.threads);
+  expect(twice).toEqual({ ...versionOne, origins: {} });
+  expect(twice).toEqual(once);
 });

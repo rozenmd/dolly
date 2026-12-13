@@ -249,56 +249,42 @@ it("retries a failed load instead of keeping an empty list", async () => {
 
 it("starts a fresh load for a caller that arrives after a secret was written", async () => {
   const result = await runInDurableObject(owner(), async (agent) => {
-    let release: () => void = () => {};
-    let reached: () => void = () => {};
-    let reachedSecond: () => void = () => {};
-
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-
-    const firstReached = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-
-    const secondReached = new Promise<void>((resolve) => {
-      reachedSecond = resolve;
-    });
-
+    const firstReached = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
     const mcp = agent["mcp"];
-    const original = mcp.secrets.bind(mcp);
+    const original = mcp.secrets;
     let calls = 0;
 
-    mcp.secrets = async () => {
-      const call = ++calls;
+    const load = vi.spyOn(mcp, "secrets").mockImplementation(async () => {
+      if (++calls === 1) {
+        firstReached.resolve();
+        await releaseFirst.promise;
+      }
 
-      if (call === 1) {
-        reached();
-
-        await held;
-      } else if (call === 2) reachedSecond();
-
-      return original();
-    };
+      return original.call(mcp);
+    });
 
     const before = agent["ownerSecrets"]();
 
-    await firstReached;
-    await Effect.runPromise(
-      agent["credentials"].put("opencode-go", { type: "api_key", key: SAVED }),
-    );
+    try {
+      await firstReached.promise;
+      await Effect.runPromise(
+        agent["credentials"].put("opencode-go", { type: "api_key", key: SAVED }),
+      );
 
-    const after = agent["ownerSecrets"]();
+      const after = await agent["ownerSecrets"]();
 
-    await Promise.race([secondReached, new Promise<void>((resolve) => setTimeout(resolve, 100))]);
-    release();
+      expect(load).toHaveBeenCalledTimes(2);
+      releaseFirst.resolve();
+      await before;
 
-    const afterList = await after;
-    await before;
+      const later = await agent["ownerSecrets"]();
 
-    const later = await agent["ownerSecrets"]();
-
-    return { after: afterList.includes(SAVED), later: later.includes(SAVED) };
+      return { after: after.includes(SAVED), later: later.includes(SAVED) };
+    } finally {
+      releaseFirst.resolve();
+      load.mockRestore();
+    }
   });
 
   expect(result.after).toBe(true);

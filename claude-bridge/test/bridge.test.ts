@@ -102,8 +102,7 @@ let script: ((body: UpstreamBody) => Reply) | undefined;
 let holdNext = false;
 
 let partialNext = false;
-let partialResolve: () => void = () => undefined;
-let partialSent = new Promise<void>((resolve) => (partialResolve = resolve));
+const partialSent = Promise.withResolvers<void>();
 let heldResolve: () => void = () => undefined;
 let closedResolve: () => void = () => undefined;
 let held = new Promise<void>((resolve) => (heldResolve = resolve));
@@ -255,8 +254,8 @@ before(async () => {
           { content: [{ type: "text", text: "PARTIAL ANSWER" }], stop: "end_turn" },
           body.model,
         ).split("event: message_delta")[0],
+        (error) => (error ? partialSent.reject(error) : partialSent.resolve()),
       );
-      partialResolve();
 
       return;
     }
@@ -1188,16 +1187,16 @@ test("retries a turn whose process died mid-answer without doubling it", linux, 
     "conversation-mid-turn",
   );
 
-  await partialSent;
-
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  process.kill(waiting, "SIGKILL");
+  await partialSent.promise;
   replies.push({ content: [{ type: "text", text: "Answer two" }], stop: "end_turn" });
+  process.kill(waiting, "SIGKILL");
 
-  const response = JSON.stringify(await events(await pending));
-
-  assert.match(response, /Answer two/);
-  assert.doesNotMatch(response, /PARTIAL ANSWER/);
+  const response = await events(await pending);
+  assert.deepEqual(
+    response.filter(({ event }) => event === "content_block_delta").map(({ data }) => data.delta),
+    [{ type: "text_delta", text: "Answer two" }],
+  );
+  assert.doesNotMatch(JSON.stringify(response), /PARTIAL ANSWER/);
   const retried = JSON.stringify(requests.at(-1)?.body.messages);
 
   assert.match(retried, /Question one/);

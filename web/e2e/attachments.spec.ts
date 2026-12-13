@@ -83,7 +83,7 @@ test("attaches screenshots in both composers with picker, paste and drop, and pr
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task", { exact: true }).fill("Initial screenshot");
   await dialog.locator('input[type="file"]').setInputFiles({

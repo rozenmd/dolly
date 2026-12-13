@@ -44,6 +44,10 @@ test("Vite+ preserves the ban on module mocking through its Vitest exports", (t)
   const result = run("lint", [path]);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout + result.stderr, /anti-slop\(no-module-mocking\)/);
+
+  const legal = fixture(t, 'import { vi } from "vite-plus/test";\n\nvi.fn();\n');
+  const control = run("lint", [legal]);
+  assert.equal(control.status, 0, control.stdout + control.stderr);
 });
 
 test("oxfmt rejects unformatted source and accepts its formatted output", (t) => {

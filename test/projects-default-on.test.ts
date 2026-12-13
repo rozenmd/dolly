@@ -442,28 +442,42 @@ it(
       await home.startWeb("Ready?", { answer: "Ready" });
 
       const sessionOps = await runInDurableObject(home.stub, async (agent, state) => {
-        await state.storage.delete("migration:session-issues-tool");
+        const harness = agent["harness"];
+        const marker = "migration:session-issues-tool";
+
+        await state.storage.delete(marker);
 
         const get = vi.spyOn(state.storage, "get");
         const put = vi.spyOn(state.storage, "put");
         const list = vi.spyOn(state.storage, "list");
         const exec = vi.spyOn(state.storage.sql, "exec");
-        const snapshot = vi.spyOn(agent["harness"], "snapshot");
-        const commit = vi.spyOn(agent["harness"], "commit");
+        const snapshot = vi.spyOn(harness, "snapshot");
+        const commit = vi.spyOn(harness, "commit");
 
-        await agent["upgradeIssuesTool"]();
+        const cost = await (async () => {
+          try {
+            await agent["upgradeIssuesTool"]();
 
-        return {
-          get: get.mock.calls.length,
-          put: put.mock.calls.length,
-          list: list.mock.calls.length,
-          sql: exec.mock.calls.length,
-          snapshot: snapshot.mock.calls.length,
-          commit: commit.mock.calls.length,
-        };
+            return {
+              get: get.mock.calls.length,
+              put: put.mock.calls.length,
+              list: list.mock.calls.length,
+              sql: exec.mock.calls.length,
+              snapshot: snapshot.mock.calls.length,
+              commit: commit.mock.calls.length,
+            };
+          } finally {
+            for (const spy of [get, put, list, exec, snapshot, commit]) spy.mockRestore();
+          }
+        })();
+
+        expect(await state.storage.get(marker)).toBe(true);
+
+        return cost;
       });
 
-      expect(sessionOps).toEqual({ get: 1, put: 1, list: 0, sql: 0, snapshot: 0, commit: 1 });
+      expect(sessionOps).toMatchObject({ get: 1, put: 1, list: 0, sql: 0, snapshot: 0 });
+      expect(sessionOps.commit).toBe(1);
 
       const ownerOps = await runInDurableObject(
         env.AGENT.getByName("owner"),

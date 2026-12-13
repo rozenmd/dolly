@@ -242,7 +242,7 @@ test("creates, runs, pauses and deletes an automation, and marks its sessions in
     return route.fulfill({ json: { state: "connected" } });
   });
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await expect(
     page.getByRole("img", { name: "Started by automation Stale PR monitor" }),
   ).toBeVisible();
@@ -333,7 +333,7 @@ test("refuses to save while required fields are empty and shows server errors", 
     return route.fulfill({ json: [] });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
   await expect(page.getByText(/No automations yet/)).toBeVisible();
 
   await page.getByRole("button", { name: "New automation" }).click();
@@ -462,7 +462,7 @@ test("edits send only what changed, so they never undo a pause or move a schedul
     return route.fulfill({ json: [] });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
 
   await expect(page.getByRole("button", { name: "Running" })).toBeDisabled();
 
@@ -646,7 +646,7 @@ test("reopening Edit after a refused access edit shows the saved access, never t
     return route.fulfill({ json: [] });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
   await page.getByRole("button", { name: "Manage Linear triage" }).click();
   await page.getByRole("menuitem", { name: "Edit" }).click();
 
@@ -743,7 +743,7 @@ test("keeps recipes that need MCP servers off when connections can't be loaded",
     return route.fulfill({ json: [] });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
   await page.getByRole("button", { name: "New automation" }).click();
 
   await expect(page.getByText(/Couldn't load your connections/)).toBeVisible();
@@ -786,7 +786,7 @@ test("keeps a recipe off while an MCP server it needs is missing or not connecte
     return route.fulfill({ json: [] });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
 
   for (const _ of lists) {
     await page.getByRole("button", { name: "New automation" }).click();
@@ -900,7 +900,7 @@ test("shows an automation's webhook URL on the ingress Worker and replaces it", 
     return route.fulfill({ json: [] });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
   await expect(page.getByText("When its webhook is called")).toBeVisible();
   await expect(page.getByText("Webhook", { exact: true }).first()).toBeVisible();
   await page.getByText("Recent runs (1)").click();
@@ -1024,7 +1024,7 @@ test("sets up pull request reviews from the recipe, as the only automation that 
     return route.fulfill({ json: { state: "connected" } });
   });
 
-  await page.goto("/settings/automations", { waitUntil: "networkidle" });
+  await page.goto("/settings/automations");
   await page.getByRole("button", { name: "New automation" }).click();
   await page.getByRole("button", { name: "Review pull requests" }).click();
 

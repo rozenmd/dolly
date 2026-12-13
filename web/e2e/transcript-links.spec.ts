@@ -72,7 +72,7 @@ async function open(page: Page) {
   await page.routeWebSocket("**/api/sessions/links/events", (socket) =>
     socket.send(JSON.stringify({ entries, docs: {} })),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 }
 
 test("every link in the transcript opens in a new tab, same-origin session links included", async ({

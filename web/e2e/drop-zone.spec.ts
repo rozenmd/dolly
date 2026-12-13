@@ -86,8 +86,8 @@ async function openSession(page: Page) {
 
     return route.fulfill({ json: {} });
   });
-  await page.goto("/session/drop", { waitUntil: "networkidle" });
-  await expect(page.locator("form.composer")).toBeVisible();
+  await page.goto("/session/drop");
+  await expect(page.getByRole("textbox", { name: "Message your agent" })).toBeVisible();
 }
 
 test("shows one overlay for file drags and attaches a drop to the session composer", async ({
@@ -192,7 +192,6 @@ test("clears the overlay on leaving, Escape, blur, a hidden page and an idle dra
   await expect(overlay).toHaveCount(0);
 
   await show();
-  await page.waitForTimeout(500);
   await expect(overlay).toHaveCount(0);
 });
 
@@ -215,8 +214,8 @@ test("gives the drop to the new-session dialog, and Settings has no target", asy
   await expect(page.locator("form.composer .file-chip")).toHaveCount(0);
   await expect(page.locator("#new-session-prompt")).toBeFocused();
 
-  await page.goto("/settings", { waitUntil: "networkidle" });
-  await expect(page.locator(".settings-page")).toBeVisible();
+  await page.goto("/settings");
+  await expect(page.getByRole("heading", { name: "Account", exact: true })).toBeVisible();
   await drag(page, { type: "dragover", files: ["settings.txt"], on: "body" });
   await expect(overlay).toHaveCount(0);
   expect(await drag(page, { type: "drop", files: ["settings.txt"], on: "body" })).toBe(true);

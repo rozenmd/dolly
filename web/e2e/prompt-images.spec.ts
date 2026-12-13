@@ -138,8 +138,8 @@ async function open(page: Page, width: number, initial: View = snapshot, gate?: 
   await page.setViewportSize({ width, height: width < 500 ? 844 : 900 });
   const fixture = await mock(page, initial, gate);
 
-  await page.goto(`/session/${session.id}`, { waitUntil: "networkidle" });
-  await expect(page.locator("form.composer")).toBeVisible();
+  await page.goto(`/session/${session.id}`);
+  await expect(page.getByRole("textbox", { name: "Message your agent" })).toBeVisible();
 
   return { fixture, composer: page.locator("form.composer") };
 }

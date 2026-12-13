@@ -152,7 +152,7 @@ test("connects OpenCode Go with an API key, shows its usage and models, and disc
     return route.fulfill({ status: 404, json: { error: "unexpected" } });
   });
 
-  await page.goto("/settings/models", { waitUntil: "networkidle" });
+  await page.goto("/settings/models");
 
   const row = page.getByLabel("OpenCode Go connection");
   await expect(row).toContainText("Not connected");
