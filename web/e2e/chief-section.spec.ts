@@ -60,15 +60,13 @@ const writes: unknown[] = [];
 
 let extra: SavedSession[] = [];
 
-let nextWriteDelay = 0;
-
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+let nextWrite: { started: () => void; released: Promise<void> } | undefined;
 
 test.beforeEach(async ({ page }) => {
   saved = {};
   writes.length = 0;
   extra = [];
-  nextWriteDelay = 0;
+  nextWrite = undefined;
 
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -81,9 +79,14 @@ test.beforeEach(async ({ page }) => {
     if (path === "/api/settings/preferences") {
       if (request.method() === "PUT") {
         const body = Schema.decodeUnknownSync(PreferencesBody)(request.postDataJSON());
-        const delay = nextWriteDelay;
-        nextWriteDelay = 0;
-        await pause(delay);
+        const held = nextWrite;
+        nextWrite = undefined;
+
+        if (held) {
+          held.started();
+          await held.released;
+        }
+
         writes.push(body);
         saved = { ...saved, ...body };
       }
@@ -189,10 +192,19 @@ test("saves toggles in click order even when a save is slow", async ({ page }) =
   await page.goto("/workspace/human-1/session/human-1");
   await expect(chiefList(page)).toBeVisible();
 
-  nextWriteDelay = 1_500;
-  await toggle(page).click();
-  await toggle(page).click();
-  await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+  const started = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  nextWrite = { started: started.resolve, released: released.promise };
+
+  try {
+    await toggle(page).click();
+    await started.promise;
+    await toggle(page).click();
+    await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+  } finally {
+    released.resolve();
+  }
+
   await expect
     .poll(() => writes)
     .toEqual([{ chiefWorkspacesOpen: false }, { chiefWorkspacesOpen: true }]);

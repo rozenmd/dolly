@@ -12,6 +12,44 @@ let connected = Promise.withResolvers<WebSocketRoute>();
 let version = 1;
 let reads: string[] = [];
 
+async function holdDebounces(page: Page) {
+  await page.addInitScript(() => {
+    const browser: Window = window;
+    const nativeTimeout = browser.setTimeout.bind(browser);
+    const nativeClear = browser.clearTimeout.bind(browser);
+    const waiting = new Map<number, () => void>();
+    let next = 0;
+
+    browser.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 75 || !(callback instanceof Function))
+        return nativeTimeout(callback, delay, ...args);
+      const id = --next;
+      waiting.set(id, () => callback(...args));
+
+      return id;
+    };
+
+    browser.clearTimeout = (id) => {
+      if (id === undefined || !waiting.delete(id)) nativeClear(id);
+    };
+
+    window.addEventListener("test:session-debounce", () => {
+      document.documentElement.dataset.flushedDebounces = String(waiting.size);
+
+      const timers = Array.from(waiting);
+
+      for (const [id, callback] of timers) if (waiting.delete(id)) callback();
+    });
+  });
+
+  return () =>
+    page.evaluate(() => {
+      window.dispatchEvent(new Event("test:session-debounce"));
+
+      return Number(document.documentElement.dataset.flushedDebounces);
+    });
+}
+
 test.beforeEach(async ({ page }) => {
   connected = Promise.withResolvers<WebSocketRoute>();
   reads = [];
@@ -62,6 +100,7 @@ test.beforeEach(async ({ page }) => {
 test("replaces held rows, skips unloaded rows and coalesces version invalidations", async ({
   page,
 }) => {
+  const flush = await holdDebounces(page);
   await page.goto("/");
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
   (await connected.promise).send(
@@ -100,8 +139,11 @@ test("replaces held rows, skips unloaded rows and coalesces version invalidation
 
   for (let i = 5; i <= 7; i++)
     (await connected.promise).send(JSON.stringify({ type: "sessions", version: i }));
+  await flush();
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
-  await page.waitForTimeout(250);
+  await expect.poll(async () => (await cache(page))?.proof?.version).toBe(7);
+  await flush();
+  await page.afterPaint();
   expect(reads).toEqual(["active:none", 'active:"4:active"']);
 });
 
@@ -173,10 +215,16 @@ test("a full response newer than a racing delta installs its body, not just its 
 });
 
 test("a refused list ignores feed, poll and focus noise until focus returns", async ({ page }) => {
+  const flush = await holdDebounces(page);
   await page.addInitScript(() => {
     const browser: Window = window;
-    const interval = browser.setInterval;
-    browser.setInterval = (fn, ms, ...args) => interval(fn, ms === 60_000 ? 200 : ms, ...args);
+    const interval = browser.setInterval.bind(browser);
+    browser.setInterval = (callback, delay, ...args) => {
+      if (delay === 60_000 && callback instanceof Function)
+        window.addEventListener("test:session-poll", () => callback(...args));
+
+      return interval(callback, delay, ...args);
+    };
   });
   let calls = 0;
   await page.route("**/api/sessions*", (route) =>
@@ -187,8 +235,13 @@ test("a refused list ignores feed, poll and focus noise until focus returns", as
   await page.goto("/");
   await expect(page.getByRole("alert")).toContainText("Could not sync sessions");
   (await connected.promise).send(JSON.stringify({ type: "sessions", version: 2 }));
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await page.waitForTimeout(450);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("test:session-poll"));
+    window.dispatchEvent(new Event("test:session-poll"));
+  });
+  await flush();
+  await page.afterPaint();
   expect(calls).toBe(1);
   await page.evaluate(() => {
     window.dispatchEvent(new Event("blur"));
@@ -262,6 +315,7 @@ test("a first archived read racing a delta catches up; a later lazy read keeps i
 test("a cached startup validates first and coalesces the feed burst its 304 didn't cover", async ({
   page,
 }) => {
+  const flush = await holdDebounces(page);
   await page.addInitScript((row) => {
     localStorage.setItem(
       "dolly.sessions.cache.v2",
@@ -301,13 +355,16 @@ test("a cached startup validates first and coalesces the feed burst its 304 didn
     );
     (await connected.promise).send(JSON.stringify({ type: "sessions", version: 42 }));
     first.resolve();
+    await expect.poll(async () => (await flush()) > 0).toBe(true);
     await expect.poll(() => validators.length).toBe(2);
 
     for (let v = 43; v <= 46; v++)
       (await connected.promise).send(JSON.stringify({ type: "sessions", version: v }));
+    await page.evaluate(() => document.readyState);
     second.resolve();
     await expect(page.getByRole("heading", { name: "Authoritative", exact: true })).toBeVisible();
-    await page.waitForTimeout(200);
+    await flush();
+    await page.afterPaint();
     expect(validators).toEqual(['"40:active"', '"40:active"']);
   } finally {
     first.resolve();
@@ -421,6 +478,7 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
 test("accepts Active startup after the server resets below the cached validator", async ({
   page,
 }) => {
+  const flush = await holdDebounces(page);
   await page.addInitScript((row) => {
     localStorage.setItem(
       "dolly.sessions.cache.v2",
@@ -430,7 +488,8 @@ test("accepts Active startup after the server resets below the cached validator"
   await page.goto("/");
   await expect(page.getByRole("heading", { name: task.title, exact: true })).toBeVisible();
   await expect.poll(async () => (await cache(page))?.proof?.version).toBe(1);
-  await page.waitForTimeout(250);
+  await flush();
+  await page.afterPaint();
   expect(reads).toEqual(['active:"200:active"']);
 });
 

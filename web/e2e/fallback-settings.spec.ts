@@ -204,7 +204,7 @@ for (const viewport of [
     const value = server();
 
     await routeApi(page, value);
-    await page.goto("/settings/models", { waitUntil: "networkidle" });
+    await page.goto("/settings/models");
 
     await expect(
       page.getByText("None: a session whose model runs out stops with a notice"),
@@ -232,7 +232,7 @@ for (const viewport of [
         { fallbackSpeed: "fast" },
       ]);
 
-    await page.reload({ waitUntil: "networkidle" });
+    await page.reload();
 
     await expect(page.locator("#fallback-model")).toHaveAttribute("data-value", "claude-opus-5-5");
     await expect(page.locator("#fallback-model")).toHaveText(/Claude Opus 5\.5/);

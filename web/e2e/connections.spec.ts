@@ -107,7 +107,7 @@ test("lists MCP servers with status, connects a token server and adds a server w
     return route.fulfill({ status: 404, json: { error: "unexpected" } });
   });
 
-  await page.goto("/settings/connections", { waitUntil: "networkidle" });
+  await page.goto("/settings/connections");
 
   await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
   await expect(page.getByRole("listitem")).toHaveCount(2);

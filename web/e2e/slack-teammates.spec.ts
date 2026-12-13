@@ -50,7 +50,7 @@ test("maps approved GitHub users and new teammates to Slack member IDs", async (
 
     return route.fulfill({ status: 404, json: { error: "unexpected" } });
   });
-  await page.goto("/settings/slack", { waitUntil: "networkidle" });
+  await page.goto("/settings/slack");
 
   const teammates = page.getByRole("region", { name: "Teammates" });
 

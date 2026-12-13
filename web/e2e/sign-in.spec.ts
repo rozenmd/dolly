@@ -323,21 +323,21 @@ async function frames(page: Page, name: string, region: string, focus?: string) 
     if (!focus) return top(page);
 
     await page.locator(focus).evaluate((element) => element.scrollIntoView({ block: "center" }));
-    await sleep(150);
+    await page.afterPaint();
   };
 
   await mkdir(dir, { recursive: true });
   await page.setViewportSize({ width: 1440, height: 900 });
   await place();
-  await sleep(350);
+  await page.afterPaint();
   await page.screenshot({ path: join(dir, `${name}-after-1440.png`) });
   await page.setViewportSize({ width: 1280, height: 900 });
   await place();
-  await sleep(250);
+  await page.afterPaint();
   await crop(page, region, `${name}-after-1280-2x`);
   await page.setViewportSize({ width: 390, height: 844 });
   await place();
-  await sleep(350);
+  await page.afterPaint();
   await page.screenshot({ path: join(dir, `${name}-after-390.png`) });
   await measure(page, `${name}-after-390`, region);
   await crop(page, region, `${name}-after-390-2x`);
@@ -421,7 +421,7 @@ async function measure(page: Page, name: string, within: string) {
 }
 
 async function account(page: Page) {
-  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await page.goto("/settings/account");
   await expect(page.getByRole("heading", { name: "Account" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Browsers signed in" })).toBeVisible();
   await expect(page.locator(".device-row")).toHaveCount(3);
@@ -493,7 +493,7 @@ test("devices still on their way show a status and two skeleton rows", async ({ 
     release = resolve;
   });
 
-  await page.goto("/settings/account", { waitUntil: "load" });
+  await page.goto("/settings/account");
   await expect(page.getByRole("heading", { name: "Browsers signed in" })).toBeVisible();
   await expect(page.getByRole("status")).toContainText("Loading devices…");
   await expect(page.locator(".device-skeleton .connection-row")).toHaveCount(2);
@@ -511,7 +511,7 @@ test("an empty list says no browser is signed in, not that none could be read", 
 }) => {
   state.devices = [];
 
-  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await page.goto("/settings/account");
   await expect(page.getByRole("heading", { name: "Browsers signed in" })).toBeVisible();
   await expect(page.getByText("No browsers are signed in.")).toBeVisible();
   await expect(page.getByText("Couldn't load your devices. Try again.")).toHaveCount(0);
@@ -592,7 +592,7 @@ test("a refused sign-out everywhere keeps its confirmation and its message", asy
     await page.locator(".device-confirm").evaluate((element) => {
       element.scrollIntoView({ block: "center" });
     });
-    await sleep(250);
+    await page.afterPaint();
     await page.screenshot({ path: join(dir, "everywhere-failure-390-row.png") });
     await crop(page, ".device-confirm", "everywhere-failure-390-row-2x");
     await page.setViewportSize({ width: 1280, height: 900 });
@@ -612,7 +612,7 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
     { ...browsers(Date.now())[1], label: LONG_LABEL, country: "AE" },
   ];
 
-  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await page.goto("/settings/account");
   await expect(page.locator(".device-row")).toHaveCount(2);
 
   for (const width of [390, 320]) {
@@ -689,7 +689,7 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
     await page.locator(".device-row:nth-child(2)").evaluate((element) => {
       element.scrollIntoView({ block: "center" });
     });
-    await sleep(250);
+    await page.afterPaint();
     await page.screenshot({ path: join(dir, "long-label-row-390.png") });
     await crop(page, ".device-row:nth-child(2)", "long-label-row-390-2x");
     await page.setViewportSize({ width: 1280, height: 900 });
@@ -698,7 +698,7 @@ test("a long label and a long country wrap inside the row, at 390 and 320", asyn
 
 test("an outage is an error to retry, never an empty list", async ({ page }) => {
   state.devicesStatus = 502;
-  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await page.goto("/settings/account");
 
   await expect(page.getByText("Couldn't load your devices. Try again.")).toBeVisible();
   await expect(page.locator(".device-row")).toHaveCount(0);
@@ -753,22 +753,24 @@ test("an older server says the list is not available, and raises no banner", asy
   state.sid = false;
   state.devicesStatus = 404;
 
-  await page.goto("/settings/account", { waitUntil: "networkidle" });
+  await page.goto("/settings/account");
 
   await expect(page.getByText("Not available on this version.")).toBeVisible();
   await frames(page, "unsupported", ".settings-section");
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await shell(page);
   await expect(page.locator(".auth-banner")).toHaveCount(0);
-  await sleep(500);
+  await expect(
+    page.getByRole("heading", { name: "Fix the flaky test", exact: true }),
+  ).toBeVisible();
   await expect(page.locator(".auth-banner")).toHaveCount(0);
 });
 
 test("a revoked sign-in on a normal request is a 401 without a code, as today", async ({
   page,
 }) => {
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await shell(page);
 
   state.listStatus = 401;
@@ -782,7 +784,7 @@ test("a revoked sign-in on a normal request is a 401 without a code, as today", 
 test("a socket closed 4001 reads /api/auth once and shows the gate and the notice", async ({
   page,
 }) => {
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await shell(page);
 
   state.revoked = true;
@@ -803,7 +805,7 @@ test("a page loaded with a revoked sign-in shows the gate and the notice, not an
 }) => {
   state.revoked = true;
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
@@ -818,7 +820,7 @@ test("a first answer that is already revoked shows the gate and the notice, and 
 }) => {
   state.revokedAnswer = true;
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
@@ -841,7 +843,7 @@ test("a signed-out answer with no code is the plain gate, as today", async ({ pa
   state.sid = false;
   state.build = null;
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
   await expect(page.locator(".auth-banner")).toHaveCount(0);
@@ -855,7 +857,7 @@ test("a signed-out answer with no code is the plain gate, as today", async ({ pa
 test("a deploy raises the reload prompt once, and never reloads the page itself", async ({
   page,
 }) => {
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await shell(page);
   await expect(page.locator(".auth-banner")).toHaveCount(0);
 
@@ -946,7 +948,7 @@ test("the phone stacks the rows and keeps every target 44 tall", async ({ page }
 
 test("the phone's banner sits above the header, two lines at most", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await shell(page);
 
   state.build = "f9e8d7c";

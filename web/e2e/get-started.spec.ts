@@ -71,7 +71,7 @@ for (const width of [1280, 390]) {
 
       return route.fulfill({ json: { state: "connected" } });
     });
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/");
 
     await page.getByRole("dialog", { name: "New session" }).press("Escape");
 
@@ -125,7 +125,7 @@ test("keeps the plain empty state when setup status is unavailable", async ({ pa
 
     return route.fulfill({ json: { state: "connected" } });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await page.getByRole("dialog", { name: "New session" }).press("Escape");
   await expect(page.getByRole("heading", { name: "No workspace selected" })).toBeVisible();
   await expect(page.getByRole("region", { name: "Get dolly ready" })).toHaveCount(0);

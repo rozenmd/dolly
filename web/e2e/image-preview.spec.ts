@@ -96,8 +96,8 @@ async function mockSession(page: Page) {
 async function openSession(page: Page) {
   const sent = await mockSession(page);
 
-  await page.goto("/session/preview", { waitUntil: "networkidle" });
-  await expect(page.locator("form.composer")).toBeVisible();
+  await page.goto("/session/preview");
+  await expect(page.getByRole("textbox", { name: "Message your agent" })).toBeVisible();
 
   return sent;
 }
@@ -232,7 +232,7 @@ test("opens sent images from the served screenshot route, including after a relo
   await expect(dialog).toHaveCount(0);
   await expect(sent).toBeFocused();
 
-  await page.reload({ waitUntil: "networkidle" });
+  await page.reload();
   await expect(sent).toBeVisible();
   await sent.click();
   await expect(dialog).toBeVisible();
@@ -266,12 +266,12 @@ test("previews a draft image in the new-session dialog and Escape closes only th
 
 test("closes the preview when browser Back returns to the feed", async ({ page }) => {
   await mockSession(page);
-  await page.goto("/feed", { waitUntil: "networkidle" });
+  await page.goto("/feed");
 
   const row = page.locator(".feed-list button").first();
   await expect(row).toBeVisible();
   await row.click();
-  await expect(page.locator("form.composer")).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message your agent" })).toBeVisible();
 
   await page.getByRole("button", { name: "Preview mock.png" }).click();
   const dialog = page.getByRole("dialog", { name: "Preview: mock.png" });

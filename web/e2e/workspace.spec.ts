@@ -75,7 +75,7 @@ for (const width of [1280, 320]) {
         },
       });
     });
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/");
     const status = page.locator(".running-footer");
     await expect(status).toContainText("Thinking");
     await expect(page.getByText("Private reasoning")).toHaveCount(0);
@@ -416,7 +416,7 @@ test("edits, deletes, reorders and steers queued messages, and stops on Escape t
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   const queue = page.getByRole("region", { name: "Queued messages" });
   const field = page.getByLabel("Message your agent");
   await expect(queue).toContainText("4 messages queued");
@@ -558,7 +558,7 @@ test("one composer pill switches the session's model, effort, speed and fallback
 
     return route.fulfill({ json: { state: "connected" } });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   const pill = page.getByRole("button", { name: /^Model:/ });
   await expect(pill).toHaveText("GPT-6 LunaMedium");
@@ -730,7 +730,7 @@ test("connects Claude without ChatGPT, explicitly tests Worker inference, and st
 
     return route.fulfill({ json: {} });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   const connect = page.getByRole("dialog", { name: "Connect a model" });
   await connect.getByRole("button", { name: "Use Claude instead" }).click();
   await connect.getByLabel("Claude setup token").fill(token);
@@ -856,7 +856,7 @@ for (const outcome of ["answered", "failed", "retrying"] as const) {
 
       return route.fulfill({ json: { state: "connected" } });
     });
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/");
     await expect(page.getByRole("article", { name: "user message" })).toContainText("hi");
     await expect(page.getByText("Hidden internal prompt")).toHaveCount(0);
 
@@ -959,7 +959,7 @@ for (const repository of ["octocat/project", ""]) {
     });
 
     if (!repository) await page.setViewportSize({ width: 320, height: 740 });
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/");
 
     const navigation = repository
       ? page.getByRole("complementary", { name: "Workspace navigation" })
@@ -1056,7 +1056,7 @@ test("enrolls an App repository and anchors a new workspace to its default branc
 
     return route.fulfill({ json: { state: "connected" } });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task").fill("Cross-repo task");
   await dialog.getByRole("button", { name: "Repository", exact: true }).click();
@@ -1125,9 +1125,7 @@ test("first run creates the GitHub App from dolly with the ingress URL filled in
       body: "<!doctype html><title>Connect GitHub</title><h1>Create GitHub App</h1>",
     });
   });
-  await page.goto("/?github=GitHub%20App%20owner%20does%20not%20match", {
-    waitUntil: "networkidle",
-  });
+  await page.goto("/?github=GitHub%20App%20owner%20does%20not%20match");
   await expect(page.getByRole("heading", { name: "Set up dolly" })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveText("GitHub App owner does not match");
   expect(new URL(page.url()).search).toBe("");
@@ -1183,7 +1181,7 @@ test("GitHub device sign-in claims dolly, then continues to ChatGPT", async ({ p
 
     return route.fulfill({ json: { state: "not_connected" } });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
   await expect(page.getByRole("link", { name: "its settings" })).toHaveAttribute(
     "href",
@@ -1230,7 +1228,7 @@ test("GitHub sign-in as someone other than the owner is refused with the reason"
       },
     });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await page.getByRole("button", { name: "Sign in with GitHub" }).click();
   await expect(page.getByRole("alert")).toHaveText(
     "You signed in as @intruder, but this dolly belongs to @octocat.",
@@ -1250,7 +1248,7 @@ test("device flow turned off links straight to the GitHub App's settings", async
       json: { error: "Device flow is turned off for this GitHub App, so nobody can sign in." },
     });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await page.getByRole("button", { name: "Sign in with GitHub" }).click();
   await expect(page.getByRole("link", { name: "Open the app's settings" })).toHaveAttribute(
     "href",
@@ -1302,7 +1300,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
 
     return route.fulfill({ json: { state: "connected" } });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await page.getByRole("dialog", { name: "New session" }).press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Settings" }).click();
@@ -1345,7 +1343,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
     "/settings/automations",
   );
 
-  await page.goto("/settings", { waitUntil: "networkidle" });
+  await page.goto("/settings");
   await expect(page).toHaveURL(/\/settings\/account$/);
   await main.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("heading", { name: "Sign in to dolly" })).toBeVisible();
@@ -1355,7 +1353,7 @@ test("settings show who is signed in and update the ingress URL and GitHub acces
 test("mobile navigation and 320px layout", async ({ page }) => {
   await signedInWorkspace(page);
   await page.setViewportSize({ width: 320, height: 740 });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await page.getByRole("dialog", { name: "New session" }).press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("complementary", { name: "Workspace navigation" })).not.toBeVisible();
@@ -1429,7 +1427,7 @@ test("authenticated create, send, stop, reload, and error recovery", async ({ pa
 
     return route.fulfill({ json: { entries, docs: working ? { "pi.live": { run: {} } } : {} } });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await page.getByLabel("Task").fill("Fix flaky tests");
   await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix flaky tests");
@@ -1493,7 +1491,7 @@ test("Sign in with ChatGPT links to approval, finishes with the pasted redirect,
       json: calls.includes("POST") ? awaitingRedirect : { state: "not_connected" },
     });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   const dialog = page.getByRole("dialog", { name: "Connect a model" });
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Sign in with ChatGPT" }).click();
@@ -1570,9 +1568,29 @@ test("a new session dialog opened while sessions load stays open when they arriv
 test("cancelling ChatGPT sign-in ignores a connection that was already in flight", async ({
   page,
 }) => {
-  let deleted = false;
-  let release: () => void = () => {};
-  const held = new Promise<void>((resolve) => (release = resolve));
+  const deleteStarted = Promise.withResolvers<void>();
+  const putStarted = Promise.withResolvers<void>();
+  const releaseDelete = Promise.withResolvers<void>();
+  const releasePut = Promise.withResolvers<void>();
+
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await fetch(input, init);
+
+      if (init?.method === "PUT" && String(input) === "/api/auth/chatgpt") {
+        const text = response.text.bind(response);
+        response.text = async () => {
+          const body = await text();
+          document.documentElement.dataset.completedSignInResponse = "true";
+
+          return body;
+        };
+      }
+
+      return response;
+    };
+  });
 
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -1583,32 +1601,43 @@ test("cancelling ChatGPT sign-in ignores a connection that was already in flight
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
     if (method === "DELETE") {
-      deleted = true;
-
-      await held;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      deleteStarted.resolve();
+      await releaseDelete.promise;
 
       return route.fulfill({ json: { state: "not_connected" } });
     }
 
     if (method === "PUT") {
-      await held;
+      putStarted.resolve();
+      await releasePut.promise;
 
       return route.fulfill({ json: { state: "connected" } });
     }
 
     return route.fulfill({ json: awaitingRedirect });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   const dialog = page.getByRole("dialog", { name: "Connect a model" });
   await dialog
     .getByLabel("Address of the page that didn't load")
     .fill("http://127.0.0.1:1455/auth/callback?code=abc&state=s&client_id=app_x");
-  await dialog.getByRole("button", { name: "Connect" }).click();
-  await dialog.getByRole("button", { name: "Cancel" }).click();
-  await expect.poll(() => deleted).toBe(true);
-  release();
-  await page.waitForTimeout(1_000);
+
+  try {
+    await dialog.getByRole("button", { name: "Connect" }).click();
+    await putStarted.promise;
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await deleteStarted.promise;
+    releasePut.resolve();
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.dataset.completedSignInResponse))
+      .toBe("true");
+    await page.afterPaint();
+    await expect(dialog).toBeVisible();
+  } finally {
+    releasePut.resolve();
+    releaseDelete.resolve();
+  }
+
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Connect a model" })).toBeVisible();
 });
@@ -1660,7 +1689,7 @@ test("starts steps collapsed and respects what the user opens or closes", async 
       tools: [{ callId: "call-1", name: "bash", status: "running", output: "Linting" }],
     });
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   const group = page.locator("details.step-group");
   const steps = page.locator("details.step");
@@ -1803,7 +1832,7 @@ for (const width of [1440, 390]) {
 
       return route.fulfill({ json: { state: "connected" } });
     });
-    await page.goto("/", { waitUntil: "networkidle" });
+    await page.goto("/");
     const prompt = page.getByRole("article", { name: "user message" });
 
     await expect(prompt).toContainText("AnalyticsSQLAPIError");

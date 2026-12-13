@@ -93,7 +93,7 @@ test("the browser's sign-in reads the real Worker's answers", { timeout: 180_000
     page = await Page.create(connection, process.env.E2E_PAGE_URL ?? base, base);
     await page.setViewportSize({ width: 1280, height: 900 });
 
-    await page.goto("/settings/account", { waitUntil: "networkidle" });
+    await page.goto("/settings/account");
 
     await expect(page.getByRole("heading", { name: "Browsers signed in" })).toBeVisible();
     await expect(page.getByText("No browsers are signed in.")).toBeVisible();
@@ -161,9 +161,12 @@ test(
       page = await Page.create(connection, process.env.E2E_PAGE_URL ?? base, base);
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      await page.goto("/", { waitUntil: "networkidle" });
+      await page.goto("/");
 
       await expect(page.locator(".gate-card")).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: /^(Sign in to|Set up) dolly$/ }),
+      ).toBeVisible();
       await expect(page.getByText("Can't reach dolly")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
       await expect(page.locator(".auth-banner")).toHaveCount(0);
