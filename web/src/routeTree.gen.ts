@@ -20,6 +20,7 @@ import { Route as SettingsConnectionsRouteImport } from './routes/settings/conne
 import { Route as SettingsGithubRouteImport } from './routes/settings/github'
 import { Route as SettingsModelsRouteImport } from './routes/settings/models'
 import { Route as SettingsRepositoriesRouteImport } from './routes/settings/repositories'
+import { Route as SettingsSessionObjectsRouteImport } from './routes/settings/session-objects'
 import { Route as SettingsSlackRouteImport } from './routes/settings/slack'
 import { Route as AppIssuesIndexRouteImport } from './routes/_app/issues.index'
 import { Route as AppIssuesKeyRouteImport } from './routes/_app/issues.$key'
@@ -81,6 +82,11 @@ const SettingsRepositoriesRoute = SettingsRepositoriesRouteImport.update({
   path: '/repositories',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsSessionObjectsRoute = SettingsSessionObjectsRouteImport.update({
+  id: '/session-objects',
+  path: '/session-objects',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsSlackRoute = SettingsSlackRouteImport.update({
   id: '/slack',
   path: '/slack',
@@ -124,6 +130,7 @@ export interface FileRoutesByFullPath {
   '/settings/github': typeof SettingsGithubRoute
   '/settings/models': typeof SettingsModelsRoute
   '/settings/repositories': typeof SettingsRepositoriesRoute
+  '/settings/session-objects': typeof SettingsSessionObjectsRoute
   '/settings/slack': typeof SettingsSlackRoute
   '/settings/': typeof SettingsIndexRoute
   '/issues/$key': typeof AppIssuesKeyRoute
@@ -140,6 +147,7 @@ export interface FileRoutesByTo {
   '/settings/github': typeof SettingsGithubRoute
   '/settings/models': typeof SettingsModelsRoute
   '/settings/repositories': typeof SettingsRepositoriesRoute
+  '/settings/session-objects': typeof SettingsSessionObjectsRoute
   '/settings/slack': typeof SettingsSlackRoute
   '/': typeof AppIndexRoute
   '/settings': typeof SettingsIndexRoute
@@ -160,6 +168,7 @@ export interface FileRoutesById {
   '/settings/github': typeof SettingsGithubRoute
   '/settings/models': typeof SettingsModelsRoute
   '/settings/repositories': typeof SettingsRepositoriesRoute
+  '/settings/session-objects': typeof SettingsSessionObjectsRoute
   '/settings/slack': typeof SettingsSlackRoute
   '/_app/': typeof AppIndexRoute
   '/settings/': typeof SettingsIndexRoute
@@ -181,6 +190,7 @@ export interface FileRouteTypes {
     | '/settings/github'
     | '/settings/models'
     | '/settings/repositories'
+    | '/settings/session-objects'
     | '/settings/slack'
     | '/settings/'
     | '/issues/$key'
@@ -197,6 +207,7 @@ export interface FileRouteTypes {
     | '/settings/github'
     | '/settings/models'
     | '/settings/repositories'
+    | '/settings/session-objects'
     | '/settings/slack'
     | '/'
     | '/settings'
@@ -216,6 +227,7 @@ export interface FileRouteTypes {
     | '/settings/github'
     | '/settings/models'
     | '/settings/repositories'
+    | '/settings/session-objects'
     | '/settings/slack'
     | '/_app/'
     | '/settings/'
@@ -310,6 +322,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsRepositoriesRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/session-objects': {
+      id: '/settings/session-objects'
+      path: '/session-objects'
+      fullPath: '/settings/session-objects'
+      preLoaderRoute: typeof SettingsSessionObjectsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/slack': {
       id: '/settings/slack'
       path: '/slack'
@@ -385,6 +404,7 @@ interface SettingsRouteChildren {
   SettingsGithubRoute: typeof SettingsGithubRoute
   SettingsModelsRoute: typeof SettingsModelsRoute
   SettingsRepositoriesRoute: typeof SettingsRepositoriesRoute
+  SettingsSessionObjectsRoute: typeof SettingsSessionObjectsRoute
   SettingsSlackRoute: typeof SettingsSlackRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
 }
@@ -396,6 +416,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsGithubRoute: SettingsGithubRoute,
   SettingsModelsRoute: SettingsModelsRoute,
   SettingsRepositoriesRoute: SettingsRepositoriesRoute,
+  SettingsSessionObjectsRoute: SettingsSessionObjectsRoute,
   SettingsSlackRoute: SettingsSlackRoute,
   SettingsIndexRoute: SettingsIndexRoute,
 }

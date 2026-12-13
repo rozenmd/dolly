@@ -9,6 +9,7 @@ import {
   FolderIcon,
   LinkIcon,
   PuzzlePieceIcon,
+  Square3Stack3DIcon,
   UserIcon,
 } from "@heroicons/react/24/outline";
 import {
@@ -77,6 +78,7 @@ const sections = [
   { to: "/settings/slack", label: "Slack", Icon: ChatBubbleLeftRightIcon },
   { to: "/settings/connections", label: "Connections", Icon: PuzzlePieceIcon },
   { to: "/settings/automations", label: "Automations", Icon: BoltIcon },
+  { to: "/settings/session-objects", label: "Session objects", Icon: Square3Stack3DIcon },
 ] as const;
 
 export function SettingsLayout() {
@@ -136,7 +138,7 @@ export function SettingsLayout() {
   );
 }
 
-function Section({
+export function Section({
   title,
   description,
   children,

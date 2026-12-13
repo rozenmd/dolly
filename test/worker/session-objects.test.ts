@@ -3,6 +3,7 @@ import { SELF, abortAllDurableObjects, reset, runInDurableObject } from "cloudfl
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { headers, signIn } from "../session";
 import { mockFetch } from "../titles";
+import type { SessionObjectsSetting } from "../../src/session-remote";
 
 const origin = "https://worker";
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -111,6 +112,47 @@ async function switchObjects(enabled: boolean) {
   expect(result.status).toBe(200);
   expect(await result.json()).toMatchObject(settings);
 }
+
+it("round-trips a full replacement of the settings and clears the parents allowlist", async () => {
+  await reset();
+  await signIn();
+
+  const path = "/settings/session-objects";
+  const read = () => fetchApi(path);
+
+  const write = (
+    body: SessionObjectsSetting & { unknown?: boolean },
+    headers?: RequestInit["headers"],
+  ) => fetchApi(path, { method: "PUT", headers, body: JSON.stringify(body) });
+
+  const initial = await read();
+  expect(initial.status).toBe(200);
+  expect(await initial.json()).toEqual({ enabled: false });
+
+  const mixed = { enabled: true, parents: ["abc123def456"], automation: true };
+  expect((await write(mixed)).status).toBe(200);
+  expect(await (await read()).json()).toEqual(mixed);
+  expect((await write({ enabled: false }, { Origin: "https://other.example" })).status).toBe(403);
+  expect((await write({ enabled: false }, { "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+  expect((await write({ ...mixed, unknown: true })).status).toBe(400);
+  expect(await (await read()).json()).toEqual(mixed);
+
+  for (const on of [true, false]) {
+    const body = {
+      enabled: on,
+      web: on,
+      orchestrator: on,
+      chief: on,
+      automation: on,
+      github: on,
+    };
+
+    const response = await write(body);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(body);
+    expect(await (await read()).json()).toEqual(body);
+  }
+});
 
 it("routes mixed session homes and the authenticated lifecycle through the packaged Worker", async () => {
   await reset();

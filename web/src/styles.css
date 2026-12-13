@@ -5453,3 +5453,34 @@ label.connection-row {
     overflow: hidden;
   }
 }
+
+.session-objects-summary,
+.session-object-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.session-objects-summary {
+  justify-content: space-between;
+}
+.session-object-switches,
+.session-object-status {
+  margin: 0;
+}
+.session-object-status {
+  flex-shrink: 0;
+  min-width: 36px;
+  font-size: 13px;
+}
+.session-object-parent-ids {
+  overflow-wrap: anywhere;
+}
+.session-objects-actions {
+  display: grid;
+  gap: 8px;
+}
+@media (min-width: 761px) {
+  .session-objects-actions {
+    display: flex;
+  }
+}

@@ -6,9 +6,19 @@ import type { ChildStart } from "./coordination";
 import { branchFor, type WorkspaceConfig, type WorkspaceState } from "./workspace";
 import { isLocalConversationId, parsePublicId } from "./session-id";
 
-export type RemoteChild = { publicId: string };
+import {
+  SESSION_OBJECT_PARENTS_MAX,
+  type SessionObjectsSetting,
+  type SessionObjectSwitchKind,
+} from "./session-objects-contract";
 
-export const SESSION_OBJECT_PARENTS_MAX = 20;
+export {
+  SESSION_OBJECT_PARENTS_MAX,
+  type SessionObjectsSetting,
+  type SessionObjectSwitchKind,
+} from "./session-objects-contract";
+
+export type RemoteChild = { publicId: string };
 
 export const SESSION_OBJECTS_KEY = "settings:session-objects";
 
@@ -55,22 +65,6 @@ export function sessionObjectParents(parents: readonly string[]): readonly strin
 
   return Option.isNone(decoded) ? undefined : decoded.value;
 }
-
-export type SessionObjectSwitchKind = "web" | "orchestrator" | "chief" | "automation" | "github";
-
-export type SessionObjectsSetting = {
-  enabled: boolean;
-  parents?: readonly string[];
-
-  web?: boolean;
-
-  orchestrator?: boolean;
-
-  chief?: boolean;
-
-  automation?: boolean;
-  github?: boolean;
-};
 
 export function sessionObjectKindEnabled(
   setting: SessionObjectsSetting,
