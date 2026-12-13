@@ -62,15 +62,7 @@ function legacyRows(rows: readonly Row[]) {
     if (!main) return [];
     const members = rows.filter((row) => (row.workspaceId ?? row.id) === id || row.id === id);
 
-    return [
-      {
-        id,
-        main: main.id,
-        tabs: tabs.map((tab) => tab.id),
-        members: members.map((member) => member.id).sort(),
-        running: members.some((member) => member.running),
-      },
-    ];
+    return [{ id, main: main.id, tabs, members }];
   });
 }
 
@@ -100,7 +92,15 @@ suite("workspace row grouping benchmark", async () => {
             .sort(),
           running: row.running,
         })),
-      ).toEqual(old.value);
+      ).toEqual(
+        old.value.map((row) => ({
+          id: row.id,
+          main: row.main,
+          tabs: row.tabs.map((tab) => tab.id),
+          members: row.members.map((member) => member.id).sort(),
+          running: row.members.some((member) => member.running),
+        })),
+      );
       expect(warm.value).toEqual(next.value);
       console.log(
         JSON.stringify(
