@@ -643,10 +643,10 @@ it("enforces preview supervisor TTL and bounds logs independently of the Durable
 
   try {
     const result = await sandbox.run(
-      `DOLLY_COMMAND="python3 -c 'import time; print(\\"x\\"*40000, flush=True); time.sleep(60)'" python3 /usr/local/lib/dolly-preview.py 1 /run/sandbox/ttl.log; wc -c < /run/sandbox/ttl.log`,
+      `DOLLY_COMMAND="python3 -c 'import time; print(\\"x\\"*40000, flush=True); time.sleep(60)'" timeout 5s python3 /usr/local/lib/dolly-preview.py 1 /run/sandbox/ttl.log && wc -c < /run/sandbox/ttl.log`,
     );
 
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode, "the 1 s preview TTL plus cleanup must finish within 5 s").toBe(0);
     expect(result.stdout.trim()).toBe("32768");
   } finally {
     await sandbox.restart();
