@@ -6485,3 +6485,109 @@ it("keeps the committed deadline when a stalled automation save cannot rearm", a
     .toEqual(["succeeded"]);
   expect(requests).toHaveLength(1);
 });
+
+it("does not rearm a consumed deadline when an unrelated future save commits mid-dispatch", async () => {
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const futureAt = due + 180_000;
+
+  const old = await create({
+    name: "Due run",
+    prompt: "Consume once",
+    runAt: new Date(due).toISOString(),
+  });
+
+  vi.spyOn(Date, "now").mockReturnValue(due + 1);
+
+  const written = await runInDurableObject(owner(), async (agent, state) => {
+    expect(await state.storage.getAlarm()).toBe(due);
+    await state.storage.deleteAlarm();
+
+    const automations = agent["automations"];
+    const fire = automations.fireDue.bind(automations);
+
+    const save = vi.spyOn(automations, "fireDue").mockImplementationOnce(async () => {
+      const created = await agent.automationCreate({
+        name: "Future run",
+        prompt: "Run later",
+        runAt: new Date(futureAt).toISOString(),
+      });
+
+      expect(created).toHaveProperty("id");
+
+      return await fire();
+    });
+
+    const reject = vi
+      .spyOn(automations["host"], "agent")
+      .mockResolvedValueOnce({ error: "fixture refused admission" });
+
+    const writes = vi.spyOn(state.storage, "setAlarm");
+
+    try {
+      await agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 });
+      expect(await state.storage.getAlarm()).toBe(futureAt);
+
+      return writes.mock.calls.map(([at]) => Number(at));
+    } finally {
+      save.mockRestore();
+      reject.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  expect((await runsOf(old.id)).map((run) => run.status)).toEqual(["failed"]);
+  expect(written).toEqual([due + 60_001, futureAt]);
+});
+
+it("dispatches an unrelated alarm and resumes the harness while a scheduled save commit stalls", async () => {
+  const due = Date.now() + 120_000;
+  const futureAt = due + 180_000;
+  const clock = vi.spyOn(Date, "now");
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    await state.storage.setAlarm(due);
+
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const harness = agent["harness"];
+    const commit = harness.commit.bind(harness);
+
+    const stall = vi.spyOn(harness, "commit").mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+
+      return await commit(...args);
+    });
+
+    const resume = vi.spyOn(harness, "resume");
+    const fire = vi.spyOn(agent["automations"], "fireDue");
+
+    const save = agent.automationCreate({
+      name: "Slow commit",
+      prompt: "Run later",
+      runAt: new Date(futureAt).toISOString(),
+    });
+
+    await entered.promise;
+    clock.mockReturnValue(due + 1);
+    await state.storage.deleteAlarm();
+    const dispatch = agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 });
+
+    try {
+      await vi.waitFor(() => {
+        expect(resume).toHaveBeenCalled();
+        expect(fire).toHaveBeenCalled();
+      });
+    } finally {
+      release.resolve();
+      await Promise.all([dispatch, save]);
+      stall.mockRestore();
+      resume.mockRestore();
+      fire.mockRestore();
+    }
+
+    expect(await save).toHaveProperty("id");
+    expect(await state.storage.getAlarm()).toBe(futureAt);
+  });
+});
