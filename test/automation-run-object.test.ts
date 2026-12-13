@@ -5801,9 +5801,13 @@ it.for(
 )(
   "recovers an outstanding $origin run across eviction (rollback: $rollback; fault: $fault)",
   async ({ rollback, origin, fault }) => {
-    const requests = model((_, request) =>
-      fault === "placement" || fault === "marker" ? answer("Recovered run") : hang(request),
-    );
+    let nextTick = false;
+
+    const requests = model((_, request) => {
+      if (nextTick) return answer("Next scheduled run");
+
+      return fault === "placement" || fault === "marker" ? answer("Recovered run") : hang(request);
+    });
 
     if (fault === "marker") {
       const push = Agent.prototype.sessionFacts;
@@ -5812,7 +5816,9 @@ it.for(
         this: Agent,
         input,
       ) {
-        return input.runEnd ? { stored: false, woke: false } : await push.call(this, input);
+        return input.runEnd && !nextTick
+          ? { stored: false, woke: false }
+          : await push.call(this, input);
       });
     }
 
@@ -5905,6 +5911,10 @@ it.for(
     expect(keys).toHaveLength(fault === "marker" ? 1 : 0);
 
     const id = row?.publicId;
+    const beforeRecovery = await runsOf(automation.id);
+
+    expect(beforeRecovery).toEqual([expect.objectContaining({ status: "running" })]);
+    expect(beforeRecovery[0]?.sessionId).toBe(id);
 
     if (fault !== "placement") {
       if (id === undefined) throw new Error("missing recorded session");
@@ -5991,6 +6001,40 @@ it.for(
     }
 
     expect(requests).toHaveLength(fault === "placement" && origin === "webhook" ? 0 : 1);
+
+    if (origin !== "recurring") return;
+
+    const due = before + 10 * 60_000;
+    const nextKey = `schedule:${due}`;
+    nextTick = true;
+
+    expect(await alarm()).toBeLessThanOrEqual(due);
+    vi.spyOn(Date, "now").mockReturnValue(due);
+    expect(await runDurableObjectAlarm(owner())).toBe(true);
+    expect(await claims()).toEqual([
+      expect.objectContaining({ key: nextKey, trigger: "schedule", at: due }),
+      recovered,
+    ]);
+
+    await expect
+      .poll(() => runsOf(automation.id))
+      .toEqual([
+        expect.objectContaining({ status: "succeeded", summary: "Next scheduled run" }),
+        published[0],
+      ]);
+
+    const settled = await claims();
+    const [next] = settled;
+    const nextId = next?.publicId ?? next?.conversationId?.toString();
+
+    expect(settled).toEqual([
+      expect.objectContaining({ key: nextKey, status: "succeeded" }),
+      recovered,
+    ]);
+    expect(nextId).toEqual(expect.any(String));
+    expect(nextId).not.toBe(recoveredId);
+    expect((await runsOf(automation.id))[0]?.sessionId).toBe(nextId);
+    expect(requests).toHaveLength(2);
   },
 );
 
