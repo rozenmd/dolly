@@ -7,6 +7,8 @@ import {
   runDurableObjectAlarm,
   abortAllDurableObjects,
 } from "cloudflare:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { defineDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -1917,6 +1919,118 @@ it.each([
   },
   30_000,
 );
+
+const LegacyWaitIndex = defineDoc<{
+  waits: Record<string, { conversationId: ConversationId; repository: string }>;
+}>({
+  kind: "app.ci-wait-index",
+  version: 1,
+  scope: "session",
+  initial: () => ({ waits: {} }),
+  checkpointWhen: () => false,
+});
+
+const failedJob = {
+  action: "completed",
+  workflow_job: { run_id: 77, head_sha: "d".repeat(40), conclusion: "failure" },
+};
+
+it.each(["learned run ID", "legacy index entry"] as const)(
+  "wakes exactly once for a cold workflow_job with a %s",
+  async (kind) => {
+    const { wakes, outputs } = waiter({
+      kind: "workflow_run",
+      repository,
+      workflow: "release.yml",
+      ref: "v1.2.0",
+    });
+
+    const id = await root();
+    await prompt(id, "Wait for the release");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    expect(outputs[0]).toContain("no matching run yet");
+    github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+    await at(20_000);
+    const before = await wait(id);
+    expect(before?.last_seen).toContain("Release (run 77, attempt 1) is in_progress");
+
+    if (kind === "legacy index entry")
+      await runInDurableObject(env.AGENT.getByName("owner"), (agent) =>
+        agent["harness"].commit(async (tx) => {
+          const { waits } = await tx.doc(LegacyWaitIndex);
+          const key = before?.id ?? "";
+          const entry = waits[key];
+
+          if (!entry) throw new Error("Missing CI wait index entry");
+          waits[key] = { conversationId: entry.conversationId, repository: entry.repository };
+        }, BACKGROUND_CONTEXT),
+      );
+
+    await abortAllDurableObjects();
+    github.run.jobs = [done("publish", "failure")];
+    expect(await webhook("workflow_job", failedJob)).toBe(202);
+    await expect.poll(() => wakes).toHaveLength(1);
+    expect(wakes[0]).toContain("failed · Release: 1 job(s) failed");
+    expect(await wait(id)).toBeNull();
+    expect(await webhook("workflow_job", failedJob)).toBe(202);
+    await at(65_000);
+    expect(wakes).toHaveLength(1);
+  },
+);
+
+it("does not nudge a replacement wait from a stale signed webhook snapshot", async () => {
+  const input = { kind: "workflow_run", repository, run_id: 77 } as const;
+  github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+  const { wakes } = waiter(input);
+  const id = await root();
+  await prompt(id, "Wait for the release");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  await at(20_000);
+  const before = await wait(id);
+  expect(before?.last_seen).toContain("Release (run 77, attempt 1) is in_progress");
+  const nudge = CiWaiter.prototype.nudge;
+  let replacement: string | undefined;
+  let count: number | undefined;
+
+  vi.spyOn(CiWaiter.prototype, "nudge").mockImplementationOnce(async function (
+    this: CiWaiter,
+    ...args
+  ) {
+    const harness = this["harness"];
+    const conversation = harness.conversation.bind(harness);
+
+    const lookup = vi
+      .spyOn(harness, "conversation")
+      .mockImplementationOnce(async (conversationId, context) => {
+        const result = await this.waitFor(
+          conversationId,
+          { ...input, prompt: "The new wait" },
+          context,
+        );
+
+        if (!("id" in result))
+          throw new Error(result.error ?? "Replacement wait was not registered");
+        replacement = result.id;
+
+        return conversation(conversationId, context);
+      });
+
+    try {
+      count = await nudge.apply(this, args);
+
+      return count;
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  expect(await webhook("workflow_job", failedJob)).toBe(202);
+  expect(replacement).toBeDefined();
+  expect(replacement).not.toBe(before?.id);
+  expect(count).toBe(0);
+  expect((await wait(id))?.id).toBe(replacement);
+  expect(wakes).toHaveLength(0);
+});
 
 async function sidebarFeed() {
   const response = await SELF.fetch("https://worker/api/events", {
