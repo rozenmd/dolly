@@ -294,17 +294,13 @@ function trackerCalls(source) {
   const aliases = new Map();
   const calls = [];
 
-  const record = (method, open) => {
-    calls.push({ method, argument: argumentText(code, open), index: open });
-  };
-
   for (const match of code.matchAll(/this\.env\.PROJECTS\.getByName\s*\(/g)) {
     const open = match.index + match[0].length - 1;
     const end = open + argumentText(code, open).length + 2;
     const direct = /^\s*\.\s*([\w$]+)\s*\(/.exec(code.slice(end));
 
     if (direct !== null) {
-      record(direct[1], end + direct[0].length - 1);
+      calls.push(direct[1]);
       continue;
     }
 
@@ -321,8 +317,23 @@ function trackerCalls(source) {
   for (const match of code.matchAll(/([\w$]+)\s*\.\s*([\w$]+)\s*\(/g)) {
     const [, receiver, method] = match;
 
-    if (aliases.get(memberOf(match.index, members))?.has(receiver))
-      record(method, match.index + match[0].length - 1);
+    if (aliases.get(memberOf(match.index, members))?.has(receiver)) calls.push(method);
+  }
+
+  return calls;
+}
+
+function trackerIdentityCalls(source) {
+  const code = withoutComments(source);
+  const calls = [];
+
+  for (const match of source.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const method = match[1];
+
+    if (!Object.hasOwn(TRACKER_IDENTITY_FIELDS, method)) continue;
+
+    const open = match.index + match[0].length - 1;
+    calls.push({ method, argument: argumentText(code, open), index: open });
   }
 
   return calls;
@@ -414,7 +425,7 @@ test("a session names itself in every tracker call, never a caller", async () =>
 
   assert.ok(calls.length >= 10, `only ${calls.length} tracker calls found in agent.ts`);
 
-  const seen = new Set(calls.map(({ method }) => method));
+  const seen = new Set(calls);
   const unlisted = [...seen].filter((method) => !methods.includes(method)).sort();
 
   assert.deepEqual(
@@ -428,11 +439,8 @@ test("a session names itself in every tracker call, never a caller", async () =>
     "a tracker method listed above is no longer called from agent.ts",
   );
 
-  for (const { method, argument, index } of calls) {
+  for (const { method, argument, index } of trackerIdentityCalls(source)) {
     const field = TRACKER_IDENTITY_FIELDS[method];
-
-    if (field === undefined) continue;
-
     const expression = fieldExpression(argument, field);
 
     const own =
