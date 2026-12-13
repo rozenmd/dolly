@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createVitest } from "vite-plus/test/node";
@@ -201,9 +201,16 @@ test("CI runner executes only Vitest tests reachable from a real committed diff"
   const base = git("rev-parse", "HEAD");
   change("web/src/a.ts");
 
+  const env = {
+    ...process.env,
+    PATH: [fileURLToPath(new URL("../node_modules/.bin", import.meta.url)), process.env.PATH].join(
+      delimiter,
+    ),
+    CI_SHARD: "1/1",
+  };
   const result = spawnSync(process.execPath, [runner, "web"], {
     cwd,
-    env: { ...process.env, CI_MODE: "changed", CI_BASE: base, CI_SHARD: "1/1" },
+    env: { ...env, CI_MODE: "changed", CI_BASE: base },
     stdio: "pipe",
     encoding: "utf8",
     timeout: 30_000,
@@ -217,7 +224,7 @@ test("CI runner executes only Vitest tests reachable from a real committed diff"
 
   const full = spawnSync(process.execPath, [runner, "web"], {
     cwd,
-    env: { ...process.env, CI_MODE: "full", CI_SHARD: "1/1" },
+    env: { ...env, CI_MODE: "full" },
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -233,7 +240,7 @@ test("CI runner executes only Vitest tests reachable from a real committed diff"
 
   const empty = spawnSync(process.execPath, [runner, "web"], {
     cwd,
-    env: { ...process.env, CI_MODE: "full", CI_SHARD: "1/1" },
+    env: { ...env, CI_MODE: "full" },
     encoding: "utf8",
     timeout: 30_000,
   });
