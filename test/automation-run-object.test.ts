@@ -6554,3 +6554,86 @@ it("dispatches an unrelated alarm and resumes the harness while a scheduled save
     expect(await state.storage.getAlarm()).toBe(futureAt);
   });
 });
+
+it("backs off repeated interrupted legacy repairs across owner eviction", async () => {
+  model(() => answer("Recovered legacy run"));
+  await switchOn();
+  const due = Date.now() + 120_000;
+  const claimedAt = due + 1_000;
+  const claimAlarmAt = claimedAt + 30_000;
+
+  const legacy = await create({
+    name: "Legacy retry",
+    prompt: "Recover once",
+    runAt: new Date(due).toISOString(),
+  });
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(claimedAt);
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    agent["automationWake"] = undefined;
+
+    const start = vi
+      .spyOn(agent, "startAutomationRun")
+      .mockRejectedValueOnce(new Error("before marker"));
+
+    try {
+      await expect(agent["automations"].fireDue()).rejects.toThrow("before marker");
+    } finally {
+      start.mockRestore();
+    }
+
+    await agent["harness"].commit(async (tx) => {
+      const index = await tx.doc(AutomationIndex);
+      const entry = index.automations[legacy.id];
+
+      expect(entry).toMatchObject({ claimedAt, claimAlarmAt });
+      delete entry?.repairAt;
+    }, BACKGROUND_CONTEXT);
+    await state.storage.put("draft-watch:next", claimAlarmAt);
+    await state.storage.setAlarm(claimAlarmAt);
+  });
+
+  const attempts: { next: number; now: number }[] = [];
+  let scheduledTime = claimAlarmAt;
+
+  for (let retry = 0; retry < 3; retry++) {
+    await abortAllDurableObjects();
+    const now = Math.max(claimedAt + 511_000, scheduledTime + 1);
+
+    clock.mockReturnValue(now);
+
+    const next = await runInDurableObject(owner(), async (agent, state) => {
+      expect(await state.storage.getAlarm()).toBe(scheduledTime);
+      const put = state.storage.put.bind(state.storage);
+
+      const fail = vi.spyOn(state.storage, "put").mockImplementation((key, value) => {
+        if (Object.is(key, "draft-watch:next"))
+          return Promise.reject(new Error("draft watch write interrupted"));
+
+        return put(key, value);
+      });
+
+      try {
+        await state.storage.deleteAlarm();
+        await expect(agent.alarm({ scheduledTime, isRetry: false, retryCount: 0 })).rejects.toThrow(
+          "draft watch write interrupted",
+        );
+
+        return await state.storage.getAlarm();
+      } finally {
+        fail.mockRestore();
+      }
+    });
+
+    if (next === null) throw new Error("Interrupted repair lost its alarm");
+    attempts.push({ next, now });
+    scheduledTime = next;
+  }
+
+  expect(attempts.map(({ next, now }) => next - now)).toEqual([60_000, 60_000, 60_000]);
+  await abortAllDurableObjects();
+  clock.mockReturnValue(scheduledTime);
+  expect(await runDurableObjectAlarm(owner())).toBe(true);
+  await expect.poll(async () => (await runsOf(legacy.id))[0]?.status).toBe("succeeded");
+});
