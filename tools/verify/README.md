@@ -66,9 +66,9 @@ starts each test with `resetStorage()` from `test/storage.ts`, not `reset()` fro
 stopped by `abortAllDurableObjects()` (as `afterEach` hooks do) keeps its key-value
 storage and Pi's SQLite tables (documents, document revisions, conversations), so
 automations, review receipts and GitHub threads would carry into the next test.
-`resetStorage()` wakes every object first. It also empties the R2 buckets the tests read
-back (`SCREENSHOTS`, `PR_SCREENSHOTS`, `DEPENDENCY_CACHE`), which `reset()` never
-touches. A test that spies on `Harness.open` installs its spy in its own `beforeEach`,
+`resetStorage()` first wakes the objects constructed since the last reset. It also empties
+the R2 buckets the tests read back (`SCREENSHOTS`, `PR_SCREENSHOTS`, `DEPENDENCY_CACHE`),
+which `reset()` never touches. A test that spies on `Harness.open` installs its spy in its own `beforeEach`,
 after the setup file's reset: waking an Agent opens its harness.
 
 A Durable Object RPC that rejects is logged by workerd as `uncaught exception;
