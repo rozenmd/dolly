@@ -11731,6 +11731,7 @@ export class Agent extends DurableObject<Env> {
                   this.armedAt = undefined;
                   await this.ctx.storage.setAlarm(at);
                   this.armedAt = at;
+                  this.armedWatchdog = false;
                 }
               }),
             ),
@@ -12306,6 +12307,8 @@ export class Agent extends DurableObject<Env> {
   }
 
   private armedAt: number | undefined;
+  private armedWatchdog = false;
+  private alarmDispatchAt?: number;
   private restoringOwnerAlarm = true;
   private restoredScheduleAlarmAt?: number;
   private restoredIndexedRepairAt?: number;
@@ -12338,7 +12341,19 @@ export class Agent extends DurableObject<Env> {
     yield* this.alarmPermit.withPermit(
       Effect.gen({ self: this }, function* () {
         const now = yield* Clock.currentTimeMillis;
-        const harnessAt = wake.active ? Math.min(now + 60_000, wake.at ?? Infinity) : wake.at;
+        const owner = this.role === "owner";
+        const dispatchAt = this.alarmDispatchAt;
+        const harnessAt = wake.at ?? (owner && wake.active ? this.harness?.wake().at : undefined);
+
+        const pending = (at = Infinity) =>
+          dispatchAt !== undefined && at <= dispatchAt ? Infinity : at;
+
+        const watchdogAt =
+          wake.active || dispatchAt !== undefined
+            ? owner && this.armedWatchdog && this.armedAt !== undefined && this.armedAt > now
+              ? Math.min(this.armedAt, now + 60_000)
+              : now + 60_000
+            : Infinity;
 
         const automationAt =
           this.role === "owner"
@@ -12373,31 +12388,44 @@ export class Agent extends DurableObject<Env> {
 
         const feedAt = this.role === "session" ? (this.feedRetryAt ?? Infinity) : Infinity;
 
-        const at = Math.min(
-          harnessAt ?? Infinity,
-          automationAt,
-          sessionListAt,
-          fallbackAt,
+        const deadlineAt = Math.min(
+          pending(harnessAt),
+          pending(automationAt),
+          pending(sessionListAt),
+          pending(fallbackAt),
           factsAt,
           reviewAt,
           failedAt,
           pullOwnedAt,
           feedAt,
-          webCreationAt,
+          pending(webCreationAt),
           this.restoredScheduleAlarmAt ?? Infinity,
           this.lateScheduleAlarmAt ?? Infinity,
           this.indexedRepairAt ?? Infinity,
-
-          this.role === "owner" ? this.draftWatchAt : Infinity,
+          owner ? pending(this.draftWatchAt) : Infinity,
         );
 
-        if (at === this.armedAt) return;
+        const at = Math.min(deadlineAt, watchdogAt);
 
-        this.armedAt = undefined;
-        yield* at === Infinity
-          ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
-          : attempt("alarm.write", () => this.ctx.storage.setAlarm(at));
-        this.armedAt = at;
+        if (
+          owner &&
+          wake.active &&
+          !this.armedWatchdog &&
+          this.armedAt !== undefined &&
+          this.armedAt <= now &&
+          at > this.armedAt
+        )
+          return;
+
+        if (at !== this.armedAt) {
+          this.armedAt = undefined;
+          yield* at === Infinity
+            ? attempt("alarm.delete", () => this.ctx.storage.deleteAlarm())
+            : attempt("alarm.write", () => this.ctx.storage.setAlarm(at));
+          this.armedAt = at;
+        }
+
+        this.armedWatchdog = watchdogAt < deadlineAt;
       }),
     );
   });
@@ -12426,8 +12454,10 @@ export class Agent extends DurableObject<Env> {
 
     this.armedAt = undefined;
     this.restoredScheduleAlarmAt = undefined;
+    const dispatchAt = this.role === "owner" ? Date.now() : undefined;
+    this.alarmDispatchAt = dispatchAt;
 
-    return this.rows.scope("alarm", () =>
+    const work = this.rows.scope("alarm", () =>
       Effect.runPromise(
         Effect.gen({ self: this }, function* () {
           yield* this.arm({ ...this.harness.wake(), active: true });
@@ -12579,6 +12609,7 @@ export class Agent extends DurableObject<Env> {
             }
           }
 
+          if (this.alarmDispatchAt === dispatchAt) this.alarmDispatchAt = undefined;
           yield* this.arm(this.harness.wake());
 
           if (indexedDue) {
@@ -12592,6 +12623,10 @@ export class Agent extends DurableObject<Env> {
         }),
       ),
     );
+
+    return work.finally(() => {
+      if (this.alarmDispatchAt === dispatchAt) this.alarmDispatchAt = undefined;
+    });
   }
 
   private commitCoauthor() {
