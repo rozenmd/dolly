@@ -1258,7 +1258,6 @@ const COST3: Record<
         "home:<session>",
         "session-origin:<session>",
         "chief:session",
-        "remote-facts:<session>",
       ],
       put: [
         "create-open-github:review:example/project#8@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:review:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
