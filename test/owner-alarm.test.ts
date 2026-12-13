@@ -403,3 +403,66 @@ it("resumes overdue harness work on an unmatched webhook when no alarm remains",
     .toMatchObject({ state: { status: "terminal", outcome: { result: { fired: true } } } });
   expect(invocations).not.toHaveBeenCalled();
 });
+
+it("keeps a follow-up harness wake while an overdue automation save is still committing", async () => {
+  const { conversation } = await session();
+  const due = start + 120_000;
+  const harnessAt = due + 15_000;
+  const task = await deadline(conversation, harnessAt);
+
+  await expect.poll(alarm).toBe(harnessAt);
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    const harness = agent["harness"];
+    const commit = harness.commit.bind(harness);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+
+    const stall = vi.spyOn(harness, "commit").mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+
+      return await commit(...args);
+    });
+
+    const save = agent.automationCreate({
+      name: "Overdue save",
+      prompt: "Run once",
+      runAt: new Date(due).toISOString(),
+    });
+
+    await entered.promise;
+    expect(await state.storage.getAlarm()).toBe(due);
+    time(due + 1);
+    await state.storage.deleteAlarm();
+    let returned = false;
+
+    const dispatch = Promise.resolve(
+      agent.alarm({ scheduledTime: due, isRetry: false, retryCount: 0 }),
+    ).then(() => {
+      returned = true;
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(returned).toBe(true);
+      });
+      const followUp = await state.storage.getAlarm();
+
+      if (followUp === null) throw new Error("Pending save stranded the harness wake");
+      expect(followUp).toBeLessThanOrEqual(harnessAt);
+      time(harnessAt);
+      await state.storage.deleteAlarm();
+      await agent.alarm({ scheduledTime: followUp, isRetry: false, retryCount: 0 });
+      await expect
+        .poll(() => harness.getTask(task, BACKGROUND_CONTEXT))
+        .toMatchObject({
+          state: { status: "terminal", outcome: { status: "completed", result: { fired: true } } },
+        });
+    } finally {
+      release.resolve();
+      await Promise.all([dispatch, save]);
+      stall.mockRestore();
+    }
+  });
+});

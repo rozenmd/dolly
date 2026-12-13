@@ -6391,43 +6391,6 @@ it("recovers an interrupted legacy claim after a coincident one-off consumes its
   expect(requests).toHaveLength(1);
 });
 
-it("backs off overdue provisional automation alarms while a save is still uncommitted", async () => {
-  const due = Date.now() + 120_000;
-  const times: { alarm: number; when: number }[] = [];
-  const clock = vi.spyOn(Date, "now").mockReturnValue(due + 1);
-
-  await runInDurableObject(owner(), async (agent, state) => {
-    agent["automationSaves"].set({}, due);
-    await state.storage.setAlarm(due);
-    agent["armedAt"] = due;
-
-    const write = state.storage.setAlarm.bind(state.storage);
-
-    const spy = vi.spyOn(state.storage, "setAlarm").mockImplementation((alarm, options) => {
-      times.push({ alarm: Number(alarm), when: Date.now() });
-
-      return write(alarm, options);
-    });
-
-    try {
-      for (let dispatch = 0; dispatch < 3; dispatch++) {
-        const scheduledTime = await state.storage.getAlarm();
-
-        if (scheduledTime === null) throw new Error("The pending save lost its recovery alarm");
-        clock.mockReturnValue(Math.max(scheduledTime + 1, Date.now()));
-        await state.storage.deleteAlarm();
-        await agent.alarm({ scheduledTime, isRetry: false, retryCount: 0 });
-      }
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  expect(times.filter(({ alarm, when }) => alarm <= when)).toEqual([]);
-  expect(times).toHaveLength(3);
-  expect(times.every(({ alarm, when }) => alarm === when + 60_000)).toBe(true);
-});
-
 it("keeps the committed deadline when a stalled automation save cannot rearm", async () => {
   const requests = model(() => answer("Run at the saved deadline"));
   await switchOn();
