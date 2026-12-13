@@ -18,6 +18,7 @@ const loading = { phase: "loading" } as const;
 const listeners = new Set<() => void>();
 let snapshot: View = loading;
 let reading: AbortController | undefined;
+let readGeneration = 0;
 
 function publish(next: View) {
   snapshot = next;
@@ -34,7 +35,10 @@ async function read(signal?: AbortSignal): Promise<ReadView> {
 }
 
 async function refresh() {
-  if (reading || snapshot.phase === "saving") return;
+  if (snapshot.phase === "saving") return;
+
+  const generation = ++readGeneration;
+  reading?.abort();
 
   const controller = new AbortController();
   reading = controller;
@@ -42,17 +46,17 @@ async function refresh() {
 
   const result = await read(controller.signal);
 
-  if (controller.signal.aborted) return;
+  if (controller.signal.aborted || generation !== readGeneration) return;
   reading = undefined;
   publish(result);
 
-  return result;
+  return result.phase === "ready" ? generation : undefined;
 }
 
 function subscribe(notify: () => void) {
   listeners.add(notify);
 
-  if (snapshot.phase === "loading") void refresh();
+  if (snapshot.phase === "loading" && !reading) void refresh();
 
   return () => {
     listeners.delete(notify);
@@ -98,5 +102,7 @@ export const sessionObjectsStore = {
   getSnapshot: () => snapshot,
   getServerSnapshot: () => loading,
   refresh,
+  isCurrentRead: (generation: number) =>
+    generation === readGeneration && snapshot.phase === "ready",
   save,
 };

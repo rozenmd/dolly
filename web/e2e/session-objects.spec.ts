@@ -280,6 +280,44 @@ test("revalidates on focus and when the tab becomes visible", async ({ page }) =
   expect(reads).toBe(3);
 });
 
+test("returning to the tab supersedes a pending confirmation read", async ({ page }) => {
+  const release = Promise.withResolvers<void>();
+  let reads = 0;
+  let on = false;
+  await page.route(endpoint, async (route) => {
+    expect(route.request().method()).toBe("GET");
+    reads += 1;
+    const setting = all(on);
+
+    if (reads === 2) await release.promise;
+
+    return route.fulfill({ json: setting });
+  });
+
+  try {
+    await page.goto(path);
+    await expect(page.getByText("All off", { exact: true })).toBeVisible();
+    const disable = page.getByRole("button", { name: "Disable all", exact: true });
+    await disable.click();
+    await expect.poll(() => reads).toBe(2);
+    on = true;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    release.resolve();
+
+    await expect(page.getByText("All on", { exact: true })).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await disable.click();
+    const dialog = page.getByRole("dialog", { name: "Disable all session objects?" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).not.toContainText("The live settings already match");
+  } finally {
+    release.resolve();
+  }
+});
+
 test("keyboard confirmation moves focus to the saving and result messages", async ({ page }) => {
   const commit = Promise.withResolvers<void>();
   let on = false;

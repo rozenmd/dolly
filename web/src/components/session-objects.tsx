@@ -46,9 +46,9 @@ export function SessionObjectsSettings() {
 
   async function confirm(on: boolean, trigger: HTMLButtonElement) {
     confirmationTrigger.current = trigger;
-    const result = await sessionObjectsStore.refresh();
+    const generation = await sessionObjectsStore.refresh();
 
-    if (result?.phase === "ready") setTarget(on);
+    if (generation !== undefined && sessionObjectsStore.isCurrentRead(generation)) setTarget(on);
   }
 
   function cancelConfirmation() {
