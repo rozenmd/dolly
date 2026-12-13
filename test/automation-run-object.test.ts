@@ -6297,3 +6297,133 @@ it("does not retire an aged schedule when repair places its marker before record
   expect(await runsOf(automation.id)).toHaveLength(1);
   expect(requests).toHaveLength(1);
 });
+
+it("recovers an interrupted legacy claim after a coincident one-off consumes its deadline", async () => {
+  const requests = model(() => answer("Recovered legacy run"));
+  await switchOn();
+
+  const due = Date.now() + 120_000;
+  const claimedAt = due + 1_000;
+  const claimAlarmAt = claimedAt + 30_000;
+
+  const legacy = await create({
+    name: "Legacy claim",
+    prompt: "Recover once",
+    runAt: new Date(due).toISOString(),
+  });
+
+  const coincident = await create({
+    name: "Coincident one-off",
+    prompt: "Consume this schedule",
+    runAt: new Date(claimAlarmAt).toISOString(),
+  });
+
+  const clock = vi.spyOn(Date, "now").mockReturnValue(claimedAt);
+
+  await runInDurableObject(owner(), async (agent) => {
+    agent["automationWake"] = undefined;
+
+    const start = vi
+      .spyOn(agent, "startAutomationRun")
+      .mockRejectedValueOnce(new Error("before marker"));
+
+    try {
+      await expect(agent["automations"].fireDue()).rejects.toThrow("before marker");
+    } finally {
+      start.mockRestore();
+    }
+
+    await agent["harness"].commit(async (tx) => {
+      const index = await tx.doc(AutomationIndex);
+      const entry = index.automations[legacy.id];
+
+      expect(entry).toMatchObject({ claimedAt, claimAlarmAt });
+      delete entry?.repairAt;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  await abortAllDurableObjects();
+  clock.mockReturnValue(claimedAt + 511_000);
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    expect(await state.storage.getAlarm()).toBe(claimAlarmAt);
+
+    const host = agent["automations"]["host"];
+    const select = host.agent;
+
+    const agentFor = vi
+      .spyOn(host, "agent")
+      .mockImplementation((automation) =>
+        automation.id === coincident.id
+          ? Promise.resolve({ error: "fixture refused admission" })
+          : select(automation),
+      );
+
+    const repair = agent["repairAutomationAlarm"];
+
+    agent["repairAutomationAlarm"] = async () => {
+      throw new Error("interrupted before legacy repair");
+    };
+
+    try {
+      await state.storage.deleteAlarm();
+      await expect(
+        agent.alarm({ scheduledTime: claimAlarmAt, isRetry: false, retryCount: 0 }),
+      ).rejects.toThrow("interrupted before legacy repair");
+    } finally {
+      agentFor.mockRestore();
+      agent["repairAutomationAlarm"] = repair;
+    }
+  });
+
+  expect((await runsOf(coincident.id))[0]?.status).toBe("failed");
+  expect((await runsOf(legacy.id))[0]?.status).toBe("running");
+  const replacement = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  await abortAllDurableObjects();
+  const restored = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
+
+  expect(restored).toBe(replacement);
+
+  if (restored === null) throw new Error("Legacy repair lost its alarm across eviction");
+  await alarmAt(Math.max(Date.now(), restored));
+  await expect.poll(async () => (await runsOf(legacy.id))[0]?.status).toBe("succeeded");
+  expect(requests).toHaveLength(1);
+});
+
+it("backs off overdue provisional automation alarms while a save is still uncommitted", async () => {
+  const due = Date.now() + 120_000;
+  const times: { alarm: number; when: number }[] = [];
+  const clock = vi.spyOn(Date, "now").mockReturnValue(due + 1);
+
+  await runInDurableObject(owner(), async (agent, state) => {
+    agent["automationSaves"].set({}, due);
+    await state.storage.setAlarm(due);
+    agent["armedAt"] = due;
+
+    const write = state.storage.setAlarm.bind(state.storage);
+
+    const spy = vi.spyOn(state.storage, "setAlarm").mockImplementation((alarm, options) => {
+      times.push({ alarm: Number(alarm), when: Date.now() });
+
+      return write(alarm, options);
+    });
+
+    try {
+      for (let dispatch = 0; dispatch < 3; dispatch++) {
+        const scheduledTime = await state.storage.getAlarm();
+
+        if (scheduledTime === null) throw new Error("The pending save lost its recovery alarm");
+        clock.mockReturnValue(Math.max(scheduledTime + 1, Date.now()));
+        await state.storage.deleteAlarm();
+        await agent.alarm({ scheduledTime, isRetry: false, retryCount: 0 });
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  expect(times.filter(({ alarm, when }) => alarm <= when)).toEqual([]);
+  expect(times).toHaveLength(3);
+  expect(times.every(({ alarm, when }) => alarm === when + 60_000)).toBe(true);
+});

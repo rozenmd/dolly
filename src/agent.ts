@@ -12367,10 +12367,15 @@ export class Agent extends DurableObject<Env> {
               : now + 60_000
             : Infinity;
 
-        const automationAt =
-          this.role === "owner"
-            ? Math.min(this.automationWake ?? Infinity, ...this.automationSaves.values())
-            : Infinity;
+        let automationSaveAt = Infinity;
+
+        if (owner)
+          for (const [token, at] of this.automationSaves) {
+            const next = at <= now ? now + 60_000 : at;
+
+            if (next !== at) this.automationSaves.set(token, next);
+            automationSaveAt = Math.min(automationSaveAt, next);
+          }
 
         const sessionListAt =
           this.role === "owner"
@@ -12404,7 +12409,8 @@ export class Agent extends DurableObject<Env> {
 
         const deadlineAt = Math.min(
           harnessDeadlineAt,
-          pending(automationAt),
+          owner ? pending(this.automationWake) : Infinity,
+          automationSaveAt,
           pending(sessionListAt),
           pending(fallbackAt),
           factsAt,
@@ -12474,7 +12480,7 @@ export class Agent extends DurableObject<Env> {
     }
 
     this.armedAt = undefined;
-    this.restoredScheduleAlarmAt = undefined;
+    this.restoredScheduleAlarmAt = lateScheduledRepair === undefined ? undefined : firedAt;
     const dispatchAt = this.role === "owner" ? Date.now() : undefined;
     this.alarmDispatchAt = dispatchAt;
 
@@ -12586,6 +12592,8 @@ export class Agent extends DurableObject<Env> {
                   ),
                 ),
               );
+
+              if (lateScheduledRepair !== undefined) this.restoredScheduleAlarmAt = undefined;
 
               if (runs.indexedComplete && lateScheduledRepair !== undefined) {
                 for (const id of lateScheduledRepair) this.lateScheduledRepair?.delete(id);
