@@ -81,7 +81,7 @@ test("confirms a full replacement and waits for a matching GET before success", 
       return route.fulfill({ json: all(true) });
     }
 
-    if (calls.length === 1)
+    if (!calls.includes("PUT"))
       return route.fulfill({ json: { enabled: false, parents: [parent], web: true } });
     await verify.promise;
 
@@ -99,17 +99,17 @@ test("confirms a full replacement and waits for a matching GET before success", 
   await expect(dialog).toContainText("Existing sessions stay where they are");
   await expect(dialog).toContainText("Object-hosted descendants stay object-hosted");
   await dialog.getByRole("button", { name: "Cancel" }).click();
-  expect(calls).toEqual(["GET"]);
+  expect(calls).toEqual(["GET", "GET"]);
 
   await enable.click();
   await dialog.getByRole("button", { name: "Enable all" }).click();
   await expect(page.getByText("Saving and checking live settings…")).toBeVisible();
   await expect(enable).toBeDisabled();
   await expect(disable).toBeDisabled();
-  await expect.poll(() => calls).toEqual(["GET", "PUT"]);
+  await expect.poll(() => calls).toEqual(["GET", "GET", "GET", "PUT"]);
   put.resolve();
 
-  await expect.poll(() => calls).toEqual(["GET", "PUT", "GET"]);
+  await expect.poll(() => calls).toEqual(["GET", "GET", "GET", "PUT", "GET"]);
   await expect(enable).toBeDisabled();
   await expect(page.getByText(/Saved and verified/)).toHaveCount(0);
   verify.resolve();
@@ -144,22 +144,140 @@ test("a pending save and its readback survive leaving the settings page", async 
     await page.goto(path);
     await page.getByRole("button", { name: "Enable all" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Enable all" }).click();
-    await expect.poll(() => calls).toEqual(["GET", "PUT"]);
+    await expect.poll(() => calls).toEqual(["GET", "GET", "PUT"]);
     await page.getByRole("link", { name: "Automations", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Automations", exact: true })).toBeVisible();
     await page.getByRole("link", { name: "Session objects", exact: true }).click();
     await expect(page.getByText("Saving and checking live settings…")).toBeVisible();
     await expect(page.getByRole("button", { name: "Enable all" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "Disable all" })).toBeDisabled();
-    expect(calls).toEqual(["GET", "PUT"]);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    expect(calls).toEqual(["GET", "GET", "PUT"]);
     commit.resolve();
 
     await expect(page.getByText("Saved and verified: all on.")).toBeVisible();
     await expect(page.getByText("All on", { exact: true })).toBeVisible();
-    expect(calls).toEqual(["GET", "PUT", "GET"]);
+    expect(calls).toEqual(["GET", "GET", "PUT", "GET"]);
   } finally {
     commit.resolve();
   }
+});
+
+for (const rejected of [false, true]) {
+  test(`returning after an off-page ${rejected ? "rejected" : "successful"} save reads fresh state`, async ({
+    page,
+  }) => {
+    const commit = Promise.withResolvers<void>();
+    const refresh = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    let on = false;
+    await page.route("**/api/automations", (route) => route.fulfill({ json: { automations: [] } }));
+    await page.route(endpoint, async (route) => {
+      const method = route.request().method();
+      calls.push(method);
+
+      if (method === "PUT") {
+        await commit.promise;
+
+        if (rejected) return route.fulfill({ status: 403, json: { error: "Forbidden origin" } });
+        on = true;
+      }
+
+      if (calls.length === 5) await refresh.promise;
+
+      return route.fulfill({ json: all(on) });
+    });
+
+    try {
+      await page.goto(path);
+      await page.getByRole("button", { name: "Enable all" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Enable all" }).click();
+      await expect.poll(() => calls).toEqual(["GET", "GET", "PUT"]);
+      await page.getByRole("link", { name: "Automations", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Automations", exact: true })).toBeVisible();
+      commit.resolve();
+      await expect.poll(() => calls).toEqual(["GET", "GET", "PUT", "GET"]);
+      await expect
+        .poll(() =>
+          page.evaluate(
+            (url) => performance.getEntriesByName(new URL(url, location.href).href).length,
+            `/api${path}`,
+          ),
+        )
+        .toBe(4);
+      on = rejected;
+      await page.getByRole("link", { name: "Session objects", exact: true }).click();
+      await expect(page.getByText("Loading live settings…")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Enable all" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Disable all" })).toBeDisabled();
+      await expect.poll(() => calls).toEqual(["GET", "GET", "PUT", "GET", "GET"]);
+      refresh.resolve();
+      await expect(page.getByText(rejected ? "All on" : "All off", { exact: true })).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(page.getByText(/Saved and verified/)).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Enable all" })).not.toBeDisabled();
+    } finally {
+      commit.resolve();
+      refresh.resolve();
+    }
+  });
+}
+
+test("refreshes before confirmation and derives its no-op message from that read", async ({
+  page,
+}) => {
+  const refresh = Promise.withResolvers<void>();
+  let reads = 0;
+  await page.route(endpoint, async (route) => {
+    expect(route.request().method()).toBe("GET");
+    reads += 1;
+
+    if (reads === 1) return route.fulfill({ json: all(false) });
+    await refresh.promise;
+
+    return route.fulfill({ json: all(true) });
+  });
+
+  try {
+    await page.goto(path);
+    await expect(page.getByText("All off", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Disable all" }).click();
+    await expect.poll(() => reads).toBe(2);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Enable all" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Disable all" })).toBeDisabled();
+    refresh.resolve();
+
+    const dialog = page.getByRole("dialog", { name: "Disable all session objects?" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).not.toContainText("The live settings already match");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByRole("button", { name: "Disable all" })).toBeFocused();
+    await expect(page.getByText("All on", { exact: true })).toBeVisible();
+  } finally {
+    refresh.resolve();
+  }
+});
+
+test("revalidates on focus and when the tab becomes visible", async ({ page }) => {
+  let on = false;
+  let reads = 0;
+  await page.route(endpoint, (route) => {
+    expect(route.request().method()).toBe("GET");
+    reads += 1;
+
+    return route.fulfill({ json: all(on) });
+  });
+
+  await page.goto(path);
+  await expect(page.getByText("All off", { exact: true })).toBeVisible();
+  on = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText("All on", { exact: true })).toBeVisible();
+  on = false;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByText("All off", { exact: true })).toBeVisible();
+  expect(reads).toBe(3);
 });
 
 test("keyboard confirmation moves focus to the saving and result messages", async ({ page }) => {
@@ -218,9 +336,9 @@ for (const failure of [
         return route.fulfill({ json: all(false) });
       }
 
-      if (calls.length === 1) return route.fulfill({ json: all(true) });
+      if (!calls.includes("PUT")) return route.fulfill({ json: all(true) });
 
-      if (failure === "readback" && calls.length === 3)
+      if (failure === "readback" && calls.length === 4)
         return route.fulfill({ status: 502, json: { error: "Read failed" } });
 
       if (failure === "write 5xx" || failure === "readback")
@@ -244,7 +362,7 @@ for (const failure of [
 
     await expect(page.getByRole("alert")).toContainText(message);
     await expect(page.getByText(/Saved and verified/)).toHaveCount(0);
-    expect(calls).toEqual(["GET", "PUT", "GET"]);
+    expect(calls).toEqual(["GET", "GET", "PUT", "GET"]);
 
     if (failure === "readback") {
       await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
@@ -257,7 +375,7 @@ for (const failure of [
       await expect(page.getByRole("button", { name: "Disable all" })).not.toBeDisabled();
       await expect(page.getByRole("alert")).toHaveCount(0);
       await expect(page.getByText(/Saved and verified/)).toHaveCount(0);
-      expect(calls).toEqual(["GET", "PUT", "GET", "GET"]);
+      expect(calls).toEqual(["GET", "GET", "PUT", "GET", "GET"]);
     } else if (failure === "write 5xx") {
       await expect(page.getByText("All off", { exact: true })).toBeVisible();
     } else {

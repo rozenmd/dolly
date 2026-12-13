@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { SessionObjectsSetting } from "../../../src/session-objects-contract";
 import { matchesSessionObjectsTarget, sessionObjectsView } from "../lib/session-objects";
 import { sessionObjectsStore } from "../lib/session-objects-state";
@@ -17,6 +17,23 @@ export function SessionObjectsSettings() {
   const [target, setTarget] = useState<boolean | null>(null);
   const feedback = useRef<HTMLParagraphElement>(null);
   const focusAfterSave = useRef(false);
+  const confirmationTrigger = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    function revalidate() {
+      if (document.visibilityState !== "visible") return;
+      setTarget(null);
+      void sessionObjectsStore.refresh();
+    }
+
+    window.addEventListener("focus", revalidate);
+    document.addEventListener("visibilitychange", revalidate);
+
+    return () => {
+      window.removeEventListener("focus", revalidate);
+      document.removeEventListener("visibilitychange", revalidate);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (!focusAfterSave.current) return;
@@ -26,6 +43,18 @@ export function SessionObjectsSettings() {
 
     if (view.phase !== "saving") focusAfterSave.current = false;
   }, [view]);
+
+  async function confirm(on: boolean, trigger: HTMLButtonElement) {
+    confirmationTrigger.current = trigger;
+    const result = await sessionObjectsStore.refresh();
+
+    if (result?.phase === "ready") setTarget(on);
+  }
+
+  function cancelConfirmation() {
+    setTarget(null);
+    requestAnimationFrame(() => confirmationTrigger.current?.focus());
+  }
 
   function save(on: boolean) {
     focusAfterSave.current = true;
@@ -79,7 +108,7 @@ export function SessionObjectsSettings() {
           type="button"
           className="primary-button"
           disabled={view.phase !== "ready"}
-          onClick={() => setTarget(true)}
+          onClick={(event) => void confirm(true, event.currentTarget)}
         >
           Enable all
         </button>
@@ -87,13 +116,13 @@ export function SessionObjectsSettings() {
           type="button"
           className="secondary-button"
           disabled={view.phase !== "ready"}
-          onClick={() => setTarget(false)}
+          onClick={(event) => void confirm(false, event.currentTarget)}
         >
           Disable all
         </button>
       </div>
       {view.phase === "ready" && target !== null && (
-        <Modal title={`${actionLabel(target)} session objects?`} onClose={() => setTarget(null)}>
+        <Modal title={`${actionLabel(target)} session objects?`} onClose={cancelConfirmation}>
           <div className="settings-inline-form">
             <p>
               This replaces the entire setting, turns all six switches {target ? "on" : "off"}, and
@@ -104,6 +133,7 @@ export function SessionObjectsSettings() {
               Existing sessions stay where they are. Object-hosted descendants stay object-hosted
               regardless of these switches.
             </p>
+            <p>If you reload during a save, check the settings shown after reloading.</p>
             {matchesSessionObjectsTarget(view.setting, target) ? (
               <p>The live settings already match. You can still reapply them.</p>
             ) : view.setting.parents === undefined &&
@@ -115,7 +145,7 @@ export function SessionObjectsSettings() {
             ) : null}
           </div>
           <div className="modal-actions">
-            <button type="button" className="secondary-button" onClick={() => setTarget(null)}>
+            <button type="button" className="secondary-button" onClick={cancelConfirmation}>
               Cancel
             </button>
             <button type="button" className="primary-button" onClick={() => save(target)}>

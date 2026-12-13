@@ -45,6 +45,8 @@ async function refresh() {
   if (controller.signal.aborted) return;
   reading = undefined;
   publish(result);
+
+  return result;
 }
 
 function subscribe(notify: () => void) {
@@ -88,7 +90,7 @@ async function save(on: boolean) {
         };
   }
 
-  publish({ ...next, notice });
+  publish(listeners.size === 0 ? loading : { ...next, notice });
 }
 
 export const sessionObjectsStore = {
