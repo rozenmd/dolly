@@ -266,7 +266,8 @@ for (const [width, height] of [
       await expect(page.locator(".sidebar-skeleton").first()).toBeVisible();
       const checklist = page.getByRole("region", { name: "Get dolly ready" });
       const dialog = page.getByRole("dialog", { name: "New session" });
-      await page.afterPaint();
+      await page.waitForTimeout(3_000);
+      await expect(page.getByText("Loading sessions…", { exact: true })).toBeVisible();
       expect(
         await page.evaluate(() => document.documentElement.dataset.prematureState),
       ).toBeUndefined();

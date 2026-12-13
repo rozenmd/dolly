@@ -1067,10 +1067,11 @@ test.each(["list and detail", "create and manage forms"] as const)(
       await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible({
         timeout: 15_000,
       });
-      await page.locator(".inline-alert .secondary-button").click();
-      await sleep(500);
+      const retry = page.getByRole("alert").getByRole("button", { name: "Retry", exact: true });
+      expect(listNeedsHits).toBe(1);
+      await retry.click();
+      await expect.poll(() => listNeedsHits).toBe(2);
       await expect(page.getByText("The list is unavailable.", { exact: true })).toBeVisible();
-      expect(listNeedsHits).toBe(2);
       await captureState(page, "error-list", ".issues-inner");
       await page.setViewportSize({ width: 390, height: 844 });
       await measureControl(page, "List Retry", page.locator(".inline-alert .secondary-button"));

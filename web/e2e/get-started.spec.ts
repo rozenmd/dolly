@@ -113,6 +113,7 @@ for (const width of [1280, 390]) {
 }
 
 test("keeps the plain empty state when setup status is unavailable", async ({ page }) => {
+  let unavailable = false;
   await page.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname;
 
@@ -121,12 +122,26 @@ test("keeps the plain empty state when setup status is unavailable", async ({ pa
     if (path === "/api/auth") return route.fulfill({ json: signedIn });
 
     if (path === "/api/integrations/github/onboarding")
-      return route.fulfill({ status: 409, json: { error: "GitHub is unavailable" } });
+      return unavailable
+        ? route.fulfill({ status: 409, json: { error: "GitHub is unavailable" } })
+        : route.fulfill({
+            json: {
+              accounts: [],
+              installations: [],
+              enrolled: 0,
+              missingPermissions: [],
+              missingEvents: [],
+            },
+          });
 
     return route.fulfill({ json: { state: "connected" } });
   });
   await page.goto("/");
   await page.getByRole("dialog", { name: "New session" }).press("Escape");
+  const checklist = page.getByRole("region", { name: "Get dolly ready" });
+  await expect(checklist).toBeVisible();
+  unavailable = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByRole("heading", { name: "No workspace selected" })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Get dolly ready" })).toHaveCount(0);
+  await expect(checklist).toHaveCount(0);
 });

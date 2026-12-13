@@ -857,16 +857,39 @@ test("a signed-out answer with no code is the plain gate, as today", async ({ pa
 test("a deploy raises the reload prompt once, and never reloads the page itself", async ({
   page,
 }) => {
+  await page.route("**/api/sessions?scope=active", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/integrations/github/onboarding", (route) =>
+    route.fulfill({
+      json: {
+        accounts: [],
+        installations: [],
+        enrolled: 0,
+        missingPermissions: [],
+        missingEvents: [state.build],
+      },
+      headers: buildHeader(),
+    }),
+  );
   await page.goto("/");
   await shell(page);
+  await page.getByRole("dialog", { name: "New session" }).press("Escape");
+  const setup = page.getByRole("region", { name: "Get dolly ready" });
+  await expect(setup.getByText(builds, { exact: true })).toBeVisible();
+
+  const refresh = async (build: string) => {
+    state.build = build;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(setup.getByText(build, { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.body.dataset.bannerMarker)).toBe("kept");
+  };
+
   await expect(page.locator(".auth-banner")).toHaveCount(0);
 
   await page.evaluate(() => {
     document.body.dataset.bannerMarker = "kept";
   });
 
-  state.build = "f9e8d7c";
-  feeds[0].send(JSON.stringify({ type: "sessions", version: 2 }));
+  await refresh("f9e8d7c");
 
   await expect(page.getByRole("alert")).toContainText("Dolly was updated. Reload to continue.");
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
@@ -888,9 +911,8 @@ test("a deploy raises the reload prompt once, and never reloads the page itself"
   await frames(page, "banner-update", ".app-frame");
 
   for (const build of ["a1b2c3d", "unknown", "f9e8d7c"]) {
-    state.build = build;
-    feeds[0].send(JSON.stringify({ type: "sessions", version: 2 + feeds.length }));
-    await sleep(250);
+    await refresh(build);
+    await expect(page.locator(".auth-banner")).toHaveCount(1);
   }
 
   await sleep(500);

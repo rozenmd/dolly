@@ -411,9 +411,26 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
   };
 
   const release = Promise.withResolvers<void>();
-  const discarded = Promise.withResolvers<void>();
   const pinned: (string | undefined)[] = [];
   const archived: (string | undefined)[] = [];
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await fetch(input, init);
+
+      if (response.headers.get("X-Test-Discarded-Pinned") === "true") {
+        const text = response.text.bind(response);
+        response.text = async () => {
+          const body = await text();
+          document.documentElement.dataset.discardedPinnedRead = "true";
+
+          return body;
+        };
+      }
+
+      return response;
+    };
+  });
   await page.route("**/api/sessions?scope=active", (route) => {
     const headers = { ETag: `"${version}:active"`, "X-Dolly-Pinned": version === 1 ? "1" : "0" };
 
@@ -424,13 +441,14 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
   await page.route("**/api/sessions?scope=pinned", async (route) => {
     pinned.push(route.request().headers()["if-none-match"]);
 
-    if (pinned.length === 2) await release.promise;
-    await route.fulfill({
-      json: version === 1 ? [review] : [],
-      headers: { ETag: `"${version}:pinned"` },
-    });
+    const held = pinned.length === 2;
 
-    if (pinned.length === 2) discarded.resolve();
+    if (held) await release.promise;
+
+    return route.fulfill({
+      json: version === 1 ? [review] : [],
+      headers: { ETag: `"${version}:pinned"`, "X-Test-Discarded-Pinned": String(held) },
+    });
   });
   await page.route("**/api/sessions?scope=archived", (route) => {
     archived.push(route.request().headers()["if-none-match"]);
@@ -460,9 +478,9 @@ test("retries a discarded Pinned refresh after a concurrent Archived refusal", a
     release.resolve();
   }
 
-  await discarded.promise;
-
-  await page.waitForTimeout(100);
+  await expect(page.locator("html")).toHaveAttribute("data-discarded-pinned-read", "true");
+  await page.afterPaint();
+  expect(pinned).toEqual([undefined, '"1:pinned"']);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect.poll(() => pinned).toEqual([undefined, '"1:pinned"', '"1:pinned"']);
   await expect
