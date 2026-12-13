@@ -208,6 +208,7 @@ test("CI runner executes only Vitest tests reachable from a real committed diff"
     ),
     CI_SHARD: "1/1",
   };
+
   const result = spawnSync(process.execPath, [runner, "web"], {
     cwd,
     env: { ...env, CI_MODE: "changed", CI_BASE: base },
