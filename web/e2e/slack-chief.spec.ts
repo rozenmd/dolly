@@ -120,13 +120,13 @@ test("labels the chief's Slack messages with who sent them and where, without th
     { width: 390, height: 844 },
   ]) {
     await page.setViewportSize(size);
-    await page.goto("/session/chief", { waitUntil: "networkidle" });
+    await page.goto("/session/chief");
 
     const prompts = page.getByRole("article", { name: "user message" });
     await expect(prompts).toHaveCount(3);
-    await expect(prompts.nth(0)).toContainText("From Slack · Ada Lovelace · DM");
+    expect(await prompts.nth(0).textContent()).toContain("From Slack · Ada Lovelace · DM");
     await expect(prompts.nth(0)).toContainText("Can you check why the nightly build failed?");
-    await expect(prompts.nth(1)).toContainText(`From Slack · Grace Hopper · ${CHANNEL}`);
+    expect(await prompts.nth(1).textContent()).toContain(`From Slack · Grace Hopper · ${CHANNEL}`);
     await expect(prompts.nth(2)).toContainText("You");
 
     await expect(page.getByText("[Slack message from", { exact: false })).toHaveCount(0);

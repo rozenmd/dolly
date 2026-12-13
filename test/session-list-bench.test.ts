@@ -57,7 +57,7 @@ function countStorage(storage: DurableObjectStorage, counts: Counts) {
 async function seed(size: number) {
   await reset();
 
-  await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+  return runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const harness = agent["harness"];
     const reviews = Math.floor(size * 0.42);
     const automations = Math.floor(size * 0.1);
@@ -188,12 +188,18 @@ async function seed(size: number) {
     }, BACKGROUND_CONTEXT);
 
     expect(ids).toHaveLength(size);
+
+    return ids.map((_, number) => ({
+      id: `bench-${number}`,
+      repository: `benchmark/${number < work ? "work" : number < work + reviews ? "review" : "automation"}-${number % 40}`,
+      archived: number % 2 === 0,
+    }));
   });
 }
 
 suite("session list benchmark", async () => {
   it(`seeds ${requested} sessions and measures a warm and an evicted list build`, async () => {
-    await seed(requested);
+    const seeded = await seed(requested);
 
     const warm = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
       const counts = counter();
@@ -212,7 +218,7 @@ suite("session list benchmark", async () => {
       const sessions = await agent.sessions();
       const warmMs = performance.now() - warmStart;
 
-      expect(sessions).toHaveLength(first.length);
+      expect(sessions).toEqual(first);
       const warmCounts = { ...counts };
 
       const scopes: Record<
@@ -321,6 +327,7 @@ suite("session list benchmark", async () => {
       const backfillRows = agent["sessionList"].size();
 
       return {
+        expected: first,
         sessions: sessions.length,
         bytes,
         firstMs,
@@ -339,20 +346,49 @@ suite("session list benchmark", async () => {
       };
     });
 
+    const { expected, ...warmMetrics } = warm;
+
     await abortAllDurableObjects();
 
-    const cold = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-      const started = performance.now();
-      const sessions = await agent.sessions();
+    const cold = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      const get = vi.spyOn(state.storage, "get");
+      const list = vi.spyOn(state.storage, "list");
+      const put = vi.spyOn(state.storage, "put");
+      const remove = vi.spyOn(state.storage, "delete");
 
-      return { sessions: sessions.length, coldMs: performance.now() - started };
+      try {
+        const started = performance.now();
+        const sessions = await agent.sessions();
+        const coldMs = performance.now() - started;
+
+        expect(list.mock.calls.length).toBeLessThanOrEqual(Math.floor(requested / 1_000) + 1);
+        expect(get.mock.calls.length).toBeLessThanOrEqual(
+          2 * requested + 2 * Math.ceil(requested / 12) + 8,
+        );
+        expect(put).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        expect(sessions).toEqual(expected);
+        expect(sessions).toHaveLength(requested);
+        expect(
+          new Map(sessions.map(({ id, repository, archived }) => [id, { repository, archived }])),
+        ).toEqual(
+          new Map(seeded.map(({ id, repository, archived }) => [id, { repository, archived }])),
+        );
+
+        return { sessions: sessions.length, coldMs };
+      } finally {
+        remove.mockRestore();
+        put.mockRestore();
+        list.mockRestore();
+        get.mockRestore();
+      }
     });
 
     console.log(
       JSON.stringify(
         {
           requested,
-          warm,
+          warm: warmMetrics,
           cold,
           note: "local Miniflare; counts are KV storage calls plus snapshot/conversation calls",
         },

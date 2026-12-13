@@ -140,14 +140,15 @@ async function mock(
 
 async function open(page: Page, width: number) {
   await page.setViewportSize({ width, height: width < 500 ? 844 : 900 });
-  await page.goto(`/session/${session.id}`, { waitUntil: "networkidle" });
+  await page.goto(`/session/${session.id}`);
 
   const composer = page.locator("form.composer");
-  await expect(composer).toBeVisible();
+  const prompt = page.getByRole("textbox", { name: "Message your agent" });
+  await expect(prompt).toBeVisible();
 
   return {
     composer,
-    prompt: page.getByRole("textbox", { name: "Message your agent" }),
+    prompt,
     send: composer.getByRole("button", { name: "Send message" }),
     steer: composer.getByRole("button", { name: "Steer into the running turn" }),
     pending: page.locator("[data-sending]"),

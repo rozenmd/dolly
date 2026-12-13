@@ -957,6 +957,10 @@ it("syncs a rename even when the client's requestId already wrote an issue", asy
     (await call("POST", "/api/projects/ACME/issues", { title: "One", requestId: spent })).status,
   ).toBe(201);
 
+  expect((await projectObject("ACME").listIssues({})).issues).toMatchObject([
+    { number: 1, code: "ACME", title: "One" },
+  ]);
+
   const renamed = await call("POST", "/api/projects/ACME/rename", {
     newCode: "ZENO",
     requestId: spent,
@@ -1561,6 +1565,7 @@ it("calls the directory and the project object exactly as many times as the cont
 
   expect((await call("PUT", "/api/settings/projects", { enabled: true })).status).toBe(200);
   expect(calls()).toEqual({ ...NONE, settings: 1, ensureGeneralProject: 1, setSettings: 1 });
+  expect(await directory().settings()).toEqual({ enabled: true });
 
   const cases: {
     readonly name: string;
@@ -1707,4 +1712,15 @@ it("calls the directory and the project object exactly as many times as the cont
     expect(response.status, one.name).toBe(one.status);
     expect(calls(), one.name).toEqual({ ...NONE, ...one.calls });
   }
+
+  expect(await directory().settings()).toEqual({ enabled: false });
+  expect(
+    (await directory().listProjects({ includeArchived: true })).projects.find(
+      (project) => project.code === "ZENO",
+    ),
+  ).toMatchObject({ title: "Acme product", archivedAt: null });
+  expect(await projectObject("ACME").getIssue({ number: 1 })).toMatchObject({
+    issue: { code: "ZENO", number: 1, title: "An issue, retitled" },
+    comments: [{ id: 1, body: "A comment" }],
+  });
 });

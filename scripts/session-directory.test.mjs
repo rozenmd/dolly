@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { parseSync } from "vite";
 
 const MODULE = "src/session-directory.ts";
 
@@ -51,19 +52,61 @@ test("every use of the key is inside the put that already happens", () => {
       `${file} encodes the records its write sites write`,
     );
 
-    for (const match of source.matchAll(/sessionDirKey\(/g)) {
-      const before = source.slice(0, match.index);
-      const put = before.lastIndexOf("storage.put(");
+    const { program, errors } = parseSync(file, source);
+    assert.deepEqual(errors, []);
+    const parents = new Map();
+    const keys = [];
 
-      const read = Math.max(
-        before.lastIndexOf("storage.get("),
-        before.lastIndexOf("storage.list("),
-        before.lastIndexOf("storage.delete("),
-      );
+    function visit(node, parent) {
+      if (!node?.type) return;
+      parents.set(node, parent);
 
+      if (node.type === "CallExpression" && node.callee.name === "sessionDirKey") keys.push(node);
+
+      for (const child of Object.values(node)) {
+        if (Array.isArray(child)) for (const element of child) visit(element, node);
+        else visit(child, node);
+      }
+    }
+
+    visit(program);
+    assert.equal(keys.length, uses.keys);
+
+    for (const key of keys) {
+      const property = parents.get(key);
+      let batch = parents.get(property);
+
+      while (batch?.type === "ObjectExpression") {
+        let value = batch;
+        let parent = parents.get(value);
+
+        while (
+          parent?.type === "ParenthesizedExpression" ||
+          (parent?.type === "LogicalExpression" &&
+            parent.operator === "&&" &&
+            parent.right === value)
+        ) {
+          value = parent;
+          parent = parents.get(value);
+        }
+
+        if (parent?.type !== "SpreadElement") break;
+        batch = parents.get(parent);
+      }
+
+      const put = parents.get(batch);
       assert.ok(
-        put > read,
-        `every sessionDirKey use in ${file} is inside a storage.put batch, never a read`,
+        property?.type === "Property" &&
+          property.computed &&
+          property.key === key &&
+          batch?.type === "ObjectExpression" &&
+          put?.type === "CallExpression" &&
+          put.callee.type === "MemberExpression" &&
+          put.callee.property.name === "put" &&
+          put.callee.object.type === "MemberExpression" &&
+          put.callee.object.property.name === "storage" &&
+          put.arguments[0] === batch,
+        `every sessionDirKey use in ${file} is a key in a storage.put batch, never a read`,
       );
     }
   }

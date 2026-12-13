@@ -57,7 +57,7 @@ test("switches Claude requests between the Worker and the real Claude Code", asy
     return route.fulfill({ status: 404, json: { error: "unexpected" } });
   });
 
-  await page.goto("/settings/models", { waitUntil: "networkidle" });
+  await page.goto("/settings/models");
 
   const picker = page.getByRole("button", { name: /Claude requests/ });
   await expect(picker).toHaveText("Direct");
@@ -70,6 +70,6 @@ test("switches Claude requests between the Worker and the real Claude Code", asy
   await expect(page.getByText("Sent by the real Claude Code, in its own container")).toBeVisible();
   expect(saved).toEqual(["claude-code"]);
 
-  await page.goto("/settings/models", { waitUntil: "networkidle" });
+  await page.goto("/settings/models");
   await expect(page.getByRole("button", { name: /Claude requests/ })).toHaveText("Claude Code");
 });

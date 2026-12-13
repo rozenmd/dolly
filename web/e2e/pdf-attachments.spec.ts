@@ -88,7 +88,7 @@ test("sends attached PDFs themselves from both composers, turns away unreadable 
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   const dialog = page.getByRole("dialog", { name: "New session" });
   await dialog.getByLabel("Task", { exact: true }).fill("Summarize the report");

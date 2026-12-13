@@ -87,7 +87,8 @@ async function open(page: Page, entries: Entry[], live: typeof Live.Type = {}) {
     socket = route;
     route.send(JSON.stringify({ entries, docs: { "pi.live": live } }));
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
+  await expect(page.getByRole("article", { name: "user message" }).first()).toBeVisible();
 
   return (next: Entry[], nextLive: typeof Live.Type = live) =>
     socket!.send(JSON.stringify({ entries: next, docs: { "pi.live": nextLive } }));

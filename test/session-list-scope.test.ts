@@ -335,10 +335,15 @@ it("does not finish the prompted-at backfill from one deep-link row", async () =
     expect(await state.storage.get(PROMPTED_BACKFILL_KEY)).toBeUndefined();
   });
 
+  const started = Date.now();
+
   await list("all");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    expect(await state.storage.get(PROMPTED_BACKFILL_KEY)).toBeDefined();
+    const finishedAt = await state.storage.get<number>(PROMPTED_BACKFILL_KEY);
+
+    expect(finishedAt).toBeGreaterThanOrEqual(started);
+    expect(finishedAt).toBeLessThanOrEqual(Date.now());
   });
 });
 

@@ -189,11 +189,12 @@ it("does not flush the rows meter, even when its window is already due", async (
     meter.sql.exec("SELECT 1 AS one").toArray();
 
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+    const flush = vi.spyOn(meter, "flush");
 
     try {
       await agent.storageReport({ table: "app_transcript_text" });
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(flush).not.toHaveBeenCalled();
 
       return {
         hours: (await state.storage.list({ prefix: HOUR_KEY_PREFIX })).size,
@@ -201,6 +202,7 @@ it("does not flush the rows meter, even when its window is already due", async (
         selects: meter.snapshot().keys.find((key) => key.statement === "select")?.statements ?? 0,
       };
     } finally {
+      flush.mockRestore();
       clock.mockRestore();
     }
   });

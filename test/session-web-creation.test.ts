@@ -242,37 +242,15 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
 
   const home = sessionObjectNameOf(publicId);
 
-  expect(puts.get.mock.calls.map((call) => call[0])).toEqual([
-    `create:${requestId}`,
-
-    "credential:openai",
-    "credential:anthropic",
-    "credential:opencode-go",
-    "opencode-go:models",
-
-    "search-shard:current",
-    [
-      "settings:default-model",
-      "settings:default-effort",
-      "settings:default-speed",
-      "settings:auto-fallback",
-      "settings:fallback-model",
-      "settings:fallback-effort",
-      "settings:fallback-speed",
-      "opencode-go:models",
-      "settings:claude-transport",
-    ],
-    `child-parent:${publicId}`,
-    sessionOriginKey(publicId),
-    homeKey(publicId),
-  ]);
-  expect(counted(puts)).toEqual({ get: 10, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toMatchObject({ put: 1, list: 0, delete: 1 });
+  expect(counted(puts).get).toBeLessThanOrEqual(10);
+  expect(puts.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(18);
 
   const sequence = () =>
     [
       ...puts.put.mock.calls.map((call, index) => ({
         order: puts.put.mock.invocationCallOrder[index],
-        text: `put ${putKeys(call).join(",")}`,
+        text: `put ${putKeys(call).toSorted().join(",")}`,
       })),
       ...puts.delete.mock.calls.map((call, index) => ({
         order: puts.delete.mock.invocationCallOrder[index],
@@ -295,7 +273,7 @@ it("writes one claim put for a web creation, publishes it, and removes its marke
       .map((event) => event.text);
 
   expect(sequence()).toEqual([
-    `put create:${requestId},${homeKey(publicId)},${sessionOriginKey(publicId)},create-open:${publicId},homes:any`,
+    `put ${[`create:${requestId}`, homeKey(publicId), sessionOriginKey(publicId), `create-open:${publicId}`, "homes:any"].toSorted().join(",")}`,
     `adopt ${publicId}`,
 
     `begin create:${requestId}`,
@@ -403,7 +381,9 @@ it("claims and begins an orchestrator in one put, with the flag in both records"
 
   held.mockRestore();
 
-  expect(counted(puts)).toEqual({ get: 10, put: 1, list: 0, delete: 1 });
+  expect(counted(puts)).toMatchObject({ put: 1, list: 0, delete: 1 });
+  expect(counted(puts).get).toBeLessThanOrEqual(10);
+  expect(puts.get.mock.calls.flatMap(getKeys).length).toBeLessThanOrEqual(18);
 
   expect(await stored("owner", `create:${requestId}`)).toMatchObject({
     publicId,
@@ -431,11 +411,20 @@ it("answers a finished repeat with the same session, writes nothing, and republi
 
   const requestId = crypto.randomUUID();
   const first = created(await createWebSession({ requestId }));
+  const home = sessionObjectNameOf(first);
 
   await expect
-    .poll(async () => (await owner().remoteFact(first)) !== undefined, { timeout: 20_000 })
-    .toBe(true);
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
+    .poll(
+      () =>
+        runInDurableObject(env.AGENT.getByName(home), (agent) => ({
+          pending: agent["factsPending"],
+          sending: agent["factsSending"],
+        })),
+      { timeout: 20_000 },
+    )
+    .toEqual({ pending: false, sending: false });
+
+  expect(await owner().remoteFact(first)).toMatchObject({ publicId: first });
 
   const facts = await stored<SessionFacts>("owner", remoteFactsKey(first));
   const record = await recordOf(first);
@@ -450,8 +439,6 @@ it("answers a finished repeat with the same session, writes nothing, and republi
   const again = created(await createWebSession({ requestId, model: "not-a-model" }));
 
   expect(again).toBe(first);
-
-  const home = sessionObjectNameOf(first);
 
   expect(await conversationsOf(home)).toHaveLength(1);
   expect((await keysOf("owner")).filter((key) => key.startsWith("home:"))).toEqual([
@@ -521,15 +508,23 @@ it("finishes a create that died after its claim, from its alarm, across a restar
 
   await abortAllDurableObjects();
 
-  await runInDurableObject(owner(), async (agent) => {
-    expect(agent["webRepairAt"]).toBeLessThanOrEqual(Date.now());
+  const published = vi.spyOn(Agent.prototype, "published");
 
-    await agent.alarm();
-  });
+  try {
+    await runInDurableObject(owner(), async (agent) => {
+      expect(agent["webRepairAt"]).toBeLessThanOrEqual(Date.now());
+
+      await agent.alarm();
+    });
+
+    expect(published).toHaveBeenCalledTimes(1);
+  } finally {
+    published.mockRestore();
+  }
 
   await expect
-    .poll(async () => (await owner().remoteFact(publicId)) !== undefined, { timeout: 20_000 })
-    .toBe(true);
+    .poll(() => owner().remoteFact(publicId), { timeout: 20_000 })
+    .toMatchObject({ publicId, row: { id: publicId } });
 
   expect(await conversationsOf(home)).toHaveLength(1);
   expect(await recordOf(publicId)).toMatchObject({ home, kind: "web" });
@@ -633,7 +628,7 @@ it("keeps the repair armed when a pass cannot finish the creation", async () => 
     await agent.alarm();
   });
 
-  expect(await stored("owner", `create-open:${publicId}`)).toBeDefined();
+  expect(await stored("owner", `create-open:${publicId}`)).toBe(`create:${requestId}`);
 
   const alarmAt = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
 

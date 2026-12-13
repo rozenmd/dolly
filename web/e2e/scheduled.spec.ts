@@ -150,7 +150,7 @@ async function open(page: Page) {
   await page.routeWebSocket("**/api/sessions/later/events", (socket) =>
     socket.send(JSON.stringify({ entries: entries(start), docs: { "pi.live": {} } })),
   );
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
 
   return { created, cancelled };
 }

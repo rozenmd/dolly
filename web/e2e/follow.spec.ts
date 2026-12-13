@@ -87,7 +87,7 @@ async function open(page: Page, rounds: number) {
     socket = route;
     route.send(snapshot(rounds));
   });
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/");
   await expect(page.getByText(`Narration ${rounds - 1}`, { exact: true })).toBeVisible();
   await expect.poll(async () => (await distance(page)) <= 3).toBe(true);
 
@@ -132,7 +132,12 @@ async function wheel(page: Page, deltaY: number, over = ".conversation-scroll") 
     .toBe(true);
 }
 
-const pause = () => new Promise((resolve) => setTimeout(resolve, 1200));
+const expireWheelIntent = (page: Page) =>
+  page.evaluate(() => {
+    const now = performance.now.bind(performance);
+
+    performance.now = () => now() + 1_200;
+  });
 
 test("reading just above the bottom is not pulled down by new output", async ({ page }) => {
   const stream = await open(page, 40);
@@ -140,7 +145,7 @@ test("reading just above the bottom is not pulled down by new output", async ({ 
   await wheel(page, -40);
   const held = await scrollTop(page);
   expect(await distance(page)).toBeGreaterThan(3);
-  await pause();
+  await expireWheelIntent(page);
 
   await stream(41);
   await stream(42);
@@ -165,9 +170,9 @@ test("scrolling back to the bottom follows new output again", async ({ page }) =
   const stream = await open(page, 40);
 
   await wheel(page, -300);
-  await pause();
+  await expireWheelIntent(page);
   await wheel(page, 2000);
-  await pause();
+  await expireWheelIntent(page);
 
   await stream(41);
   await expect.poll(async () => (await distance(page)) <= 3).toBe(true);
@@ -199,7 +204,7 @@ test("scrolling inside a tool result's output keeps following the conversation",
 
   await wheel(page, -40, "[data-reading]");
   expect(await distance(page)).toBeLessThanOrEqual(3);
-  await pause();
+  await expireWheelIntent(page);
 
   await stream(41);
   await expect.poll(async () => (await distance(page)) <= 3).toBe(true);

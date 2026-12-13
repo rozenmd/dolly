@@ -279,8 +279,6 @@ type RouteHandler = (route: Route) => void | Promise<void>;
 
 type SocketHandler = (socket: WebSocketRoute) => void | Promise<void>;
 
-type WaitUntil = { waitUntil?: "load" | "networkidle" };
-
 export class Page {
   readonly session: CdpSession;
   private readonly routes: {
@@ -294,7 +292,6 @@ export class Page {
   }[] = [];
   private readonly sockets = new Map<number, WebSocketRoute>();
   private readonly inflight = new Map<string, { method: string; url: string }>();
-  private lastNetworkActivity = Date.now();
   private address = "about:blank";
   private readonly finishedListeners: ((request: Request) => void)[] = [];
   private readonly errorListeners: ((error: Error) => void)[] = [];
@@ -362,14 +359,12 @@ export class Page {
     });
     session.on("Fetch.requestPaused", (params: PausedRequest) => void this.paused(params));
     session.on("Network.requestWillBeSent", (params) => {
-      this.lastNetworkActivity = Date.now();
       this.inflight.set(params.requestId, {
         method: params.request.method,
         url: params.request.url,
       });
     });
     session.on("Network.loadingFinished", (params) => {
-      this.lastNetworkActivity = Date.now();
       const request = this.inflight.get(params.requestId);
       this.inflight.delete(params.requestId);
 
@@ -379,7 +374,6 @@ export class Page {
         listener(new Request({ ...request, headers: {} }));
     });
     session.on("Network.loadingFailed", (params) => {
-      this.lastNetworkActivity = Date.now();
       this.inflight.delete(params.requestId);
     });
     session.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
@@ -480,21 +474,17 @@ export class Page {
     });
   }
 
-  async goto(path: string, options: WaitUntil = {}) {
-    await this.navigate(
-      () => this.session.send("Page.navigate", { url: new URL(path, this.baseURL).toString() }),
-      options,
+  async goto(path: string) {
+    await this.navigate(() =>
+      this.session.send("Page.navigate", { url: new URL(path, this.baseURL).toString() }),
     );
   }
 
-  async reload(options: WaitUntil = {}) {
-    await this.navigate(() => this.session.send("Page.reload"), options);
+  async reload() {
+    await this.navigate(() => this.session.send("Page.reload"));
   }
 
-  private async navigate(
-    start: () => Promise<{ errorText?: string }>,
-    { waitUntil = "load" }: WaitUntil,
-  ) {
+  private async navigate(start: () => Promise<{ errorText?: string }>) {
     let dispose = () => {};
 
     const loaded = new Promise<void>((resolve, reject) => {
@@ -513,15 +503,6 @@ export class Page {
       await loaded;
     } finally {
       dispose();
-    }
-
-    if (waitUntil === "networkidle") {
-      const deadline = Date.now() + 30_000;
-
-      while (this.inflight.size || Date.now() - this.lastNetworkActivity < 500) {
-        if (Date.now() > deadline) throw new Error("Network did not become idle");
-        await sleep(50);
-      }
     }
   }
 
@@ -547,6 +528,15 @@ export class Page {
     const value: Awaited<R> = result.result.value;
 
     return value;
+  }
+
+  async afterPaint() {
+    await this.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
   }
 
   async screenshot({ path }: { path: string }) {
