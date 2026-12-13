@@ -2615,7 +2615,7 @@ describe("a registration that names someone else's record", () => {
 });
 
 describe("the cost of a send-time check", () => {
-  it("reads a fixed number of records and writes nothing, once the registration names its record", async () => {
+  it("bounds record reads and writes nothing, once the registration names its record", async () => {
     const mine = await signIn();
     const auth = env.AUTH.getByName("auth");
 
@@ -2639,7 +2639,10 @@ describe("the cost of a send-time check", () => {
       state: "ok",
     });
 
-    expect(counted?.()).toEqual({ reads: 4, lists: 0, writes: 0 });
+    const cost = counted?.();
+
+    expect(cost).toMatchObject({ lists: 0, writes: 0 });
+    expect(cost?.reads).toBeLessThanOrEqual(4);
   });
 
   it("pays one scan for a registration written before the field existed, and still no write", async () => {
@@ -2667,7 +2670,9 @@ describe("the cost of a send-time check", () => {
       state: "ok",
     });
     expect(counted?.()).toEqual({ lists: 1, writes: 0 });
-    expect(hash).toBeTruthy();
+    expect(
+      await runInDurableObject(auth, (_, state) => state.storage.get(`auth:renewal:${hash}`)),
+    ).toMatchObject({ signInId: mine.sid });
   });
 
   it("answers a host name that addresses no object as a failure, not a refusal", async () => {

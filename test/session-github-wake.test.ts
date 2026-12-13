@@ -637,51 +637,56 @@ it("a predecessor whose end is lost wakes the waiter on its own backstop, once p
 
   const sleptAt = Date.now();
 
+  vi.useFakeTimers({ toFake: ["Date"] });
+
   const live = vi
     .spyOn(Agent.prototype, "githubDeliveryLive")
     .mockRejectedValueOnce(
       new TypeError('The RPC receiver does not implement "githubDeliveryLive".'),
     );
 
-  await new Promise((resolve) => setTimeout(resolve, JOIN_BACKOFF_FIRST_MS + 500));
-  await runDurableObjectAlarm(session(waiting));
+  try {
+    vi.setSystemTime(Date.now() + JOIN_BACKOFF_FIRST_MS + 500);
+    await runDurableObjectAlarm(session(waiting));
 
-  await expect
-    .poll(
-      async () => {
-        await runDurableObjectAlarm(session(waiting));
+    await expect
+      .poll(
+        async () => {
+          await runDurableObjectAlarm(session(waiting));
 
-        return endsOf(githubThreadKey(first)).length;
-      },
-      { timeout: 30_000 },
-    )
-    .toBe(1);
+          return endsOf(githubThreadKey(first)).length;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(1);
 
-  live.mockRestore();
+    expect(await markers()).toHaveLength(1);
+    expect(nudged).toHaveBeenCalledTimes(1);
+    expect(Date.now() - sleptAt).toBeGreaterThanOrEqual(JOIN_BACKOFF_FIRST_MS);
 
-  expect(await markers()).toHaveLength(1);
-  expect(nudged).toHaveBeenCalledTimes(1);
-  expect(Date.now() - sleptAt).toBeGreaterThanOrEqual(JOIN_BACKOFF_FIRST_MS);
+    await expect
+      .poll(
+        async () => {
+          await runDurableObjectAlarm(session(waiting));
 
-  await expect
-    .poll(
-      async () => {
-        await runDurableObjectAlarm(session(waiting));
+          return posted.length;
+        },
+        { timeout: 60_000 },
+      )
+      .toBe(1);
 
-        return posted.length;
-      },
-      { timeout: 60_000 },
-    )
-    .toBe(1);
+    expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
 
-  expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
-
-  expect(await session(previous).githubWaitForReview(githubThreadKey(second))).toEqual({
-    waiting: true,
-  });
-  expect(endsOf(githubThreadKey(first))).toHaveLength(1);
-  expect(await markers()).toHaveLength(1);
-  expect(nudged).toHaveBeenCalledTimes(1);
+    expect(await session(previous).githubWaitForReview(githubThreadKey(second))).toEqual({
+      waiting: true,
+    });
+    expect(endsOf(githubThreadKey(first))).toHaveLength(1);
+    expect(await markers()).toHaveLength(1);
+    expect(nudged).toHaveBeenCalledTimes(1);
+  } finally {
+    live.mockRestore();
+    vi.useRealTimers();
+  }
 }, 180_000);
 
 it("a predecessor hosted in owner is not registered on: main's own wait runs the next review once", async () => {
@@ -844,10 +849,12 @@ it("a long join logs github_review_join_slow once, across two slow wakes", async
 
     vi.useFakeTimers({ now: Date.now(), toFake: ["Date"] });
 
-    for (let attempt = 0; attempt < 1_442; attempt += 1)
-      await run(task, runtime, BACKGROUND_CONTEXT);
-
-    vi.useRealTimers();
+    try {
+      for (let attempt = 0; attempt < 1_442; attempt += 1)
+        await run(task, runtime, BACKGROUND_CONTEXT);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   expect(sleeps).toHaveLength(1_442);
@@ -1306,30 +1313,35 @@ it("a sweep that nudges an awake waiter costs it no further backoff", async () =
     })
     .toBe("terminal");
 
+  vi.useFakeTimers({ toFake: ["Date"] });
+
   const live = vi
     .spyOn(Agent.prototype, "githubDeliveryLive")
     .mockRejectedValueOnce(
       new TypeError('The RPC receiver does not implement "githubDeliveryLive".'),
     );
 
-  await new Promise((resolve) => setTimeout(resolve, JOIN_BACKOFF_FIRST_MS + 500));
-  await runDurableObjectAlarm(session(waiting));
+  try {
+    vi.setSystemTime(Date.now() + JOIN_BACKOFF_FIRST_MS + 500);
+    await runDurableObjectAlarm(session(waiting));
 
-  await expect.poll(() => endsOf(githubThreadKey(first)).length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(() => endsOf(githubThreadKey(first)).length, { timeout: 30_000 }).toBe(1);
 
-  live.mockRestore();
+    await expect
+      .poll(
+        async () => {
+          await runDurableObjectAlarm(session(waiting));
 
-  await expect
-    .poll(
-      async () => {
-        await runDurableObjectAlarm(session(waiting));
+          return posted.length;
+        },
+        { timeout: 2_500 },
+      )
+      .toBe(1);
 
-        return posted.length;
-      },
-      { timeout: 2_500 },
-    )
-    .toBe(1);
-
-  expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
-  expect(await taskStateIn(session(waiting), waitingTask)).toMatchObject({ status: "terminal" });
+    expect(posted.map((entry) => entry.commit)).toEqual([shaB]);
+    expect(await taskStateIn(session(waiting), waitingTask)).toMatchObject({ status: "terminal" });
+  } finally {
+    live.mockRestore();
+    vi.useRealTimers();
+  }
 }, 240_000);

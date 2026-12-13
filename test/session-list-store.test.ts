@@ -492,15 +492,16 @@ it("does not checkpoint a fill whose publication was superseded", async () => {
     const globals = await agent["listGlobals"]();
     const pass = await agent["beginPass"](globals);
     const original = agent["buildStoredRow"].bind(agent);
-    let first = true;
+    const built: ConversationId[] = [];
 
     const complete = await agent["sessionList"].fillSlice(
       10,
       agent["sessionsVersion"],
       globals.redaction,
       async (id) => {
-        if (first) {
-          first = false;
+        built.push(id);
+
+        if (built.length === 1) {
           agent["sessionList"].adopt("newer-generation");
         }
 
@@ -510,6 +511,7 @@ it("does not checkpoint a fill whose publication was superseded", async () => {
     );
 
     return {
+      built,
       complete,
       cursor: await state.storage.get("session-list:fill-cursor"),
       rows: agent["sessionList"].size(),
@@ -519,7 +521,7 @@ it("does not checkpoint a fill whose publication was superseded", async () => {
   expect(result.complete).toBe(false);
   expect(result.cursor).toBeUndefined();
   expect(result.rows).toBe(0);
-  expect(session.id).toBeTruthy();
+  expect(result.built).toEqual([session.cid]);
 });
 
 it("resumes a fill strictly after the last ID when the budget is already spent", async () => {

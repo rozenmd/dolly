@@ -201,155 +201,152 @@ suite("session list benchmark", async () => {
   it(`seeds ${requested} sessions and measures a warm and an evicted list build`, async () => {
     const seeded = await seed(requested);
 
-    const warmResult = await runInDurableObject(
-      env.AGENT.getByName("owner"),
-      async (agent, state) => {
-        const counts = counter();
+    const warm = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+      const counts = counter();
 
-        countStorage(state.storage, counts);
+      countStorage(state.storage, counts);
 
-        const started = performance.now();
-        const first = await agent.sessions();
-        const firstMs = performance.now() - started;
-        const bytes = JSON.stringify(first).length;
-        const firstCounts = { ...counts };
+      const started = performance.now();
+      const first = await agent.sessions();
+      const firstMs = performance.now() - started;
+      const bytes = JSON.stringify(first).length;
+      const firstCounts = { ...counts };
 
-        agent["sessionsChanged"]("writer:metadata");
+      agent["sessionsChanged"]("writer:metadata");
+      Object.assign(counts, counter());
+      const warmStart = performance.now();
+      const sessions = await agent.sessions();
+      const warmMs = performance.now() - warmStart;
+
+      expect(sessions).toEqual(first);
+      const warmCounts = { ...counts };
+
+      const scopes: Record<
+        string,
+        { sessions: number; bytes: number; ms: number; counts: Counts; countsByScope: unknown }
+      > = {};
+
+      for (const scope of ["active", "archived", "reviews", "all"] as const) {
         Object.assign(counts, counter());
-        const warmStart = performance.now();
-        const sessions = await agent.sessions();
-        const warmMs = performance.now() - warmStart;
+        const start = performance.now();
+        const { sessions: rows, counts: countsByScope } = await agent["buildSessions"](scope);
+        const ms = performance.now() - start;
 
-        expect(sessions).toEqual(first);
-        const warmCounts = { ...counts };
+        scopes[scope] = {
+          sessions: rows.length,
+          bytes: JSON.stringify(rows).length,
+          ms,
+          counts: { ...counts },
+          countsByScope,
+        };
+      }
 
-        const scopes: Record<
-          string,
-          { sessions: number; bytes: number; ms: number; counts: Counts; countsByScope: unknown }
-        > = {};
+      const globals = await agent["listGlobals"]();
 
-        for (const scope of ["active", "archived", "reviews", "all"] as const) {
-          Object.assign(counts, counter());
-          const start = performance.now();
-          const { sessions: rows, counts: countsByScope } = await agent["buildSessions"](scope);
-          const ms = performance.now() - start;
+      const fillStart = performance.now();
 
-          scopes[scope] = {
-            sessions: rows.length,
-            bytes: JSON.stringify(rows).length,
-            ms,
-            counts: { ...counts },
-            countsByScope,
-          };
-        }
+      const filled = await agent["sessionList"].fill(
+        globals.redaction,
+        () => agent["sessionsVersion"],
+      );
 
-        const globals = await agent["listGlobals"]();
+      const fillMs = performance.now() - fillStart;
+      const fillRows = agent["sessionList"].size();
 
-        const fillStart = performance.now();
+      const stored: Record<
+        string,
+        { sessions: number; bytes: number; ms: number; counts: Counts }
+      > = {};
 
-        const filled = await agent["sessionList"].fill(
-          globals.redaction,
-          () => agent["sessionsVersion"],
-        );
-
-        const fillMs = performance.now() - fillStart;
-        const fillRows = agent["sessionList"].size();
-
-        const stored: Record<
-          string,
-          { sessions: number; bytes: number; ms: number; counts: Counts }
-        > = {};
-
-        for (const scope of ["active", "archived", "reviews", "all"] as const) {
-          Object.assign(counts, counter());
-          const start = performance.now();
-          const { sessions: rows } = await agent["storedSessions"](scope, undefined, globals);
-          const ms = performance.now() - start;
-
-          stored[scope] = {
-            sessions: rows.length,
-            bytes: JSON.stringify(rows).length,
-            ms,
-            counts: { ...counts },
-          };
-        }
-
-        state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
+      for (const scope of ["active", "archived", "reviews", "all"] as const) {
         Object.assign(counts, counter());
-        const expiryStart = performance.now();
-        const expired = await agent["storedSessions"]("all", undefined, globals);
-        const expiryMs = performance.now() - expiryStart;
+        const start = performance.now();
+        const { sessions: rows } = await agent["storedSessions"](scope, undefined, globals);
+        const ms = performance.now() - start;
 
-        const expiry = {
-          ms: expiryMs,
-          path: expired.path,
-          dirty: agent["sessionList"].dirtyCount(),
-          rows: expired.sessions.length,
+        stored[scope] = {
+          sessions: rows.length,
+          bytes: JSON.stringify(rows).length,
+          ms,
           counts: { ...counts },
         };
+      }
 
-        agent["sessionList"].markAllDirty();
-        Object.assign(counts, counter());
-        const rebuildStart = performance.now();
-        const { sessions: rebuilt } = await agent["storedSessions"]("all", undefined, globals);
-        const rebuildMs = performance.now() - rebuildStart;
-        const rebuildCounts = { ...counts };
+      state.storage.sql.exec("UPDATE session_list SET ready_expires = ?", Date.now() - 1);
+      Object.assign(counts, counter());
+      const expiryStart = performance.now();
+      const expired = await agent["storedSessions"]("all", undefined, globals);
+      const expiryMs = performance.now() - expiryStart;
 
-        Object.assign(counts, counter());
-        const sweepStart = performance.now();
-        await agent["sessionListMaintenance"](globals.redaction);
-        const sweepMs = performance.now() - sweepStart;
-        const maintenanceCounts = { ...counts };
+      const expiry = {
+        ms: expiryMs,
+        path: expired.path,
+        dirty: agent["sessionList"].dirtyCount(),
+        rows: expired.sessions.length,
+        counts: { ...counts },
+      };
 
-        Object.assign(counts, counter());
-        const presenceStart = performance.now();
-        await agent["sessionListMaintenance"](globals.redaction);
-        const presenceMs = performance.now() - presenceStart;
-        const presenceCounts = { ...counts };
+      agent["sessionList"].markAllDirty();
+      Object.assign(counts, counter());
+      const rebuildStart = performance.now();
+      const { sessions: rebuilt } = await agent["storedSessions"]("all", undefined, globals);
+      const rebuildMs = performance.now() - rebuildStart;
+      const rebuildCounts = { ...counts };
 
-        state.storage.sql.exec("DELETE FROM session_list");
-        state.storage.sql.exec("DELETE FROM session_list_meta");
-        state.storage.sql.exec("DELETE FROM session_list_dirty");
-        Object.assign(counts, counter());
-        const chunkStart = performance.now();
-        await agent["sessionListMaintenance"](globals.redaction);
-        const chunkMs = performance.now() - chunkStart;
-        const chunkCounts = { ...counts };
-        const chunkRows = agent["sessionList"].size();
+      Object.assign(counts, counter());
+      const sweepStart = performance.now();
+      await agent["sessionListMaintenance"](globals.redaction);
+      const sweepMs = performance.now() - sweepStart;
+      const maintenanceCounts = { ...counts };
 
-        state.storage.sql.exec("DELETE FROM session_list");
-        state.storage.sql.exec("DELETE FROM session_list_meta");
-        state.storage.sql.exec("DELETE FROM session_list_dirty");
-        await state.storage.delete("session-list:fill-cursor");
-        Object.assign(counts, counter());
-        const backfillStart = performance.now();
-        await agent["sessionListFill"](globals.redaction);
-        const backfillMs = performance.now() - backfillStart;
-        const backfillCounts = { ...counts };
-        const backfillRows = agent["sessionList"].size();
+      Object.assign(counts, counter());
+      const presenceStart = performance.now();
+      await agent["sessionListMaintenance"](globals.redaction);
+      const presenceMs = performance.now() - presenceStart;
+      const presenceCounts = { ...counts };
 
-        return {
-          expected: first,
-          sessions: sessions.length,
-          bytes,
-          firstMs,
-          firstCounts,
-          warmMs,
-          warmCounts,
-          scopes,
-          stored,
-          expiry,
-          fill: { ms: fillMs, filled, rows: fillRows },
-          chunk: { ms: chunkMs, rows: chunkRows, counts: chunkCounts },
-          backfill: { ms: backfillMs, rows: backfillRows, counts: backfillCounts },
-          rebuild: { ms: rebuildMs, rows: rebuilt.length, counts: rebuildCounts },
-          maintenance: { ms: sweepMs, counts: maintenanceCounts },
-          presence: { ms: presenceMs, counts: presenceCounts },
-        };
-      },
-    );
+      state.storage.sql.exec("DELETE FROM session_list");
+      state.storage.sql.exec("DELETE FROM session_list_meta");
+      state.storage.sql.exec("DELETE FROM session_list_dirty");
+      Object.assign(counts, counter());
+      const chunkStart = performance.now();
+      await agent["sessionListMaintenance"](globals.redaction);
+      const chunkMs = performance.now() - chunkStart;
+      const chunkCounts = { ...counts };
+      const chunkRows = agent["sessionList"].size();
 
-    const { expected, ...warm } = warmResult;
+      state.storage.sql.exec("DELETE FROM session_list");
+      state.storage.sql.exec("DELETE FROM session_list_meta");
+      state.storage.sql.exec("DELETE FROM session_list_dirty");
+      await state.storage.delete("session-list:fill-cursor");
+      Object.assign(counts, counter());
+      const backfillStart = performance.now();
+      await agent["sessionListFill"](globals.redaction);
+      const backfillMs = performance.now() - backfillStart;
+      const backfillCounts = { ...counts };
+      const backfillRows = agent["sessionList"].size();
+
+      return {
+        expected: first,
+        sessions: sessions.length,
+        bytes,
+        firstMs,
+        firstCounts,
+        warmMs,
+        warmCounts,
+        scopes,
+        stored,
+        expiry,
+        fill: { ms: fillMs, filled, rows: fillRows },
+        chunk: { ms: chunkMs, rows: chunkRows, counts: chunkCounts },
+        backfill: { ms: backfillMs, rows: backfillRows, counts: backfillCounts },
+        rebuild: { ms: rebuildMs, rows: rebuilt.length, counts: rebuildCounts },
+        maintenance: { ms: sweepMs, counts: maintenanceCounts },
+        presence: { ms: presenceMs, counts: presenceCounts },
+      };
+    });
+
+    const { expected, ...warmMetrics } = warm;
 
     await abortAllDurableObjects();
 
@@ -391,7 +388,7 @@ suite("session list benchmark", async () => {
       JSON.stringify(
         {
           requested,
-          warm,
+          warm: warmMetrics,
           cold,
           note: "local Miniflare; counts are KV storage calls plus snapshot/conversation calls",
         },
