@@ -6298,7 +6298,10 @@ it("does not retire an aged schedule when repair places its marker before record
   expect(requests).toHaveLength(1);
 });
 
-it("recovers an interrupted legacy claim after a coincident one-off consumes its deadline", async () => {
+it.each([
+  { scenario: "a coincident one-off consumes its deadline", skew: 0 },
+  { scenario: "the initial watchdog clock advances before a failed retarget write", skew: 1 },
+])("recovers an interrupted legacy claim when $scenario", async ({ skew }) => {
   const requests = model(() => answer("Recovered legacy run"));
   await switchOn();
 
@@ -6345,6 +6348,8 @@ it("recovers an interrupted legacy claim after a coincident one-off consumes its
   await abortAllDurableObjects();
   clock.mockReturnValue(claimedAt + 511_000);
 
+  const attempts: number[] = [];
+
   await runInDurableObject(owner(), async (agent, state) => {
     expect(await state.storage.getAlarm()).toBe(claimAlarmAt);
 
@@ -6365,12 +6370,34 @@ it("recovers an interrupted legacy claim after a coincident one-off consumes its
       throw new Error("interrupted before legacy repair");
     };
 
+    const harness = agent["harness"];
+    const wake = harness.wake.bind(harness);
+    const setAlarm = state.storage.setAlarm.bind(state.storage);
+
+    await state.storage.deleteAlarm();
+
+    const advance = vi.spyOn(harness, "wake").mockImplementationOnce(() => {
+      clock.mockReturnValue(claimedAt + 511_000 + skew);
+
+      return wake();
+    });
+
+    const writes = vi.spyOn(state.storage, "setAlarm").mockImplementation((at, options) => {
+      attempts.push(Number(at));
+
+      if (skew && attempts.length > 1)
+        return Promise.reject(new Error("second alarm write interrupted"));
+
+      return setAlarm(at, options);
+    });
+
     try {
-      await state.storage.deleteAlarm();
       await expect(
         agent.alarm({ scheduledTime: claimAlarmAt, isRetry: false, retryCount: 0 }),
-      ).rejects.toThrow("interrupted before legacy repair");
+      ).rejects.toThrow();
     } finally {
+      writes.mockRestore();
+      advance.mockRestore();
       agentFor.mockRestore();
       agent["repairAutomationAlarm"] = repair;
     }
@@ -6384,6 +6411,7 @@ it("recovers an interrupted legacy claim after a coincident one-off consumes its
   const restored = await runInDurableObject(owner(), (_, state) => state.storage.getAlarm());
 
   expect(restored).toBe(replacement);
+  expect(attempts).toEqual([claimedAt + 571_000 + skew]);
 
   if (restored === null) throw new Error("Legacy repair lost its alarm across eviction");
   await alarmAt(Math.max(Date.now(), restored));

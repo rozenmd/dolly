@@ -12660,12 +12660,13 @@ export class Agent extends DurableObject<Env> {
     return work
       .catch(async (error) => {
         if (lateRepairPending && lateScheduledRepair !== undefined && firedAt !== undefined) {
-          const now = Date.now();
-          const retryAt = Math.max(firedAt, now, (dispatchAt ?? now) + 60_000);
-
           await Effect.runPromise(
             this.alarmPermit.withPermit(
               attempt("alarm.legacy_retry", async () => {
+                const retryAt = await this.ctx.storage.getAlarm();
+
+                if (retryAt === null) return;
+
                 const retained = await this.harness.commit(async (tx) => {
                   const index = await tx.doc(AutomationIndex);
                   const ids: string[] = [];
@@ -12691,7 +12692,6 @@ export class Agent extends DurableObject<Env> {
               }),
             ),
           );
-          await Effect.runPromise(this.arm({ ...this.harness.wake(), active: true }));
         }
 
         throw error;
