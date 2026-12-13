@@ -23,7 +23,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
-import type { PublicSessionId } from "../src/session-id";
+import { mintObjectSessionId as minted, type PublicSessionId } from "../src/session-id";
 import { homeKey } from "../src/session-home";
 import { sessionOriginKey, type SessionOriginRecord } from "../src/session-origin";
 import { remoteFactsKey } from "../src/session-facts";
@@ -2441,8 +2441,6 @@ function objectFor(publicId: string) {
 
   return { name, stub: env.AGENT.getByName(name) };
 }
-
-const minted = () => asPublicId(crypto.randomUUID().replaceAll("-", "").slice(0, 16));
 
 function runConfig(automationId: string): RunBeginConfig {
   return {
