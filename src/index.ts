@@ -904,7 +904,11 @@ app.put("/api/sessions/:id", (c) =>
       const input = yield* Effect.tryPromise(() => c.req.json<unknown>()).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(SessionUpdate)),
         Effect.mapError(
-          () => new InvalidInput({ message: "Expected an archived, kept or pinned boolean" }),
+          () =>
+            new InvalidInput({
+              message:
+                "Expected archived, kept or pinned as a boolean, seen as a number, or a non-empty single-line scopeDescription up to 240 characters",
+            }),
         ),
       );
 

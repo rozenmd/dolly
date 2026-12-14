@@ -771,7 +771,11 @@ forEachHome(
   async (home) => {
     home.script(scripted([{ say: "Ready" }]));
 
-    await home.startWeb("Own the public API in api/", { answer: "Ready", orchestrator: true });
+    await home.startWeb("Review the first open change", {
+      answer: "Ready",
+      orchestrator: true,
+      body: { scopeDescription: "Own the public API in api/" },
+    });
 
     const row = await home.row((settled) => settled.orchestrator === true);
 
@@ -786,7 +790,7 @@ forEachHome(
           );
 
           listedOrchestrator = listed === undefined ? null : listed.orchestrator === true;
-          listedArea = listed?.area ?? null;
+          listedArea = listed?.scopeDescription ?? null;
 
           return listedArea;
         },
@@ -800,7 +804,7 @@ forEachHome(
 
       workerBriefing: home.prompted("You are a worker"),
       orchestrator: row.orchestrator === true,
-      area: row.area ?? null,
+      area: row.scopeDescription ?? null,
       listedOrchestrator,
       listedArea,
     };

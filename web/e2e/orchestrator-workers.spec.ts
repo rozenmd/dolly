@@ -1,3 +1,4 @@
+import { expect as dataExpect } from "vite-plus/test";
 import { expect, test, type Page } from "./browser";
 import type { SavedSession } from "../src/lib/api";
 
@@ -88,14 +89,35 @@ const fixtures = (): SavedSession[] => [
 ];
 
 let sessions: SavedSession[] = fixtures();
+const creates: unknown[] = [];
+const scopes: unknown[] = [];
+const messages: unknown[] = [];
 
 test.beforeEach(async ({ page }) => {
   sessions = fixtures();
+  creates.length = 0;
+  scopes.length = 0;
+  messages.length = 0;
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.route("**/api/**", (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+
+    if (path === "/api/sessions" && request.method() === "POST") {
+      creates.push(request.postDataJSON());
+
+      return route.fulfill({
+        status: 201,
+        json: { id: "new-lead", model: "gpt-6-sol", scopeDescription: "Maintain [redacted]" },
+      });
+    }
+
+    if (path === "/api/sessions/new-lead/messages" && request.method() === "POST") {
+      messages.push(request.postDataJSON());
+
+      return route.fulfill({ status: 202, json: {} });
+    }
 
     if (path === "/api/sessions") return route.fulfill({ json: sessions });
 
@@ -107,6 +129,8 @@ test.beforeEach(async ({ page }) => {
     if (path.startsWith("/api/sessions/") && request.method() === "PUT") {
       const id = path.split("/").at(-1) ?? "";
       const body = request.postDataJSON() ?? {};
+
+      if ("scopeDescription" in body) scopes.push(body);
 
       if ("seen" in body) {
         sessions = sessions.map((item) => {
@@ -422,4 +446,51 @@ test("works on a phone from the sidebar drawer, with the row's time still showin
     orchestrators(page).locator(".workspace-child").filter({ hasText: "Add rate limit headers" }),
   ).toBeVisible();
   await expect(api.locator(".workspace-time")).toBeVisible();
+});
+
+test("replaces the read-only legacy routing area on a phone without renaming the session", async ({
+  page,
+}) => {
+  sessions = sessions.map((item) =>
+    item.id === "platform" ? { ...item, area: "Legacy first task" } : item,
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/session/platform");
+  const edit = page.getByRole("button", { name: "Edit orchestrator scope" });
+  await edit.click();
+  const dialog = page.getByRole("dialog", { name: "Orchestrator scope" });
+  await expect(
+    dialog.getByText("From the first message (legacy). Set a scope to replace it."),
+  ).toBeVisible();
+  await expect(dialog.getByText("Legacy first task")).toBeVisible();
+  const field = dialog.getByRole("textbox", { name: "Scope description" });
+  await expect(field).toHaveValue("");
+  await field.fill("Maintain the public API");
+  await dialog.getByRole("button", { name: "Save scope" }).click();
+  await expect.poll(() => scopes).toEqual([{ scopeDescription: "Maintain the public API" }]);
+  await expect(dialog).toHaveCount(0);
+  await edit.click();
+  await expect(field).toHaveValue("Maintain the public API");
+  await expect(dialog.getByText("Legacy first task")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Close dialog" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Own the public API", exact: true }),
+  ).toBeVisible();
+});
+
+test("sends a new orchestrator's scope separately from its first task", async ({ page }) => {
+  await page.getByRole("button", { name: "New orchestrator", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "New orchestrator" });
+  await dialog.getByRole("textbox", { name: "Scope description" }).fill("Maintain search");
+  await dialog.getByRole("textbox", { name: "Task" }).fill("Check ranking regressions");
+  await dialog.getByRole("button", { name: "Create" }).click();
+  await expect.poll(() => creates.length).toBe(1);
+  dataExpect(creates).toMatchObject([{ orchestrator: true, scopeDescription: "Maintain search" }]);
+  await expect.poll(() => messages.length).toBe(1);
+  dataExpect(messages).toMatchObject([{ content: "Check ranking regressions" }]);
+
+  await page.getByRole("button", { name: "Edit orchestrator scope" }).click();
+  await expect(page.getByRole("textbox", { name: "Scope description" })).toHaveValue(
+    "Maintain [redacted]",
+  );
 });

@@ -860,6 +860,7 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
     speed: "standard",
     autoFallback: true,
     orchestrator: true,
+    scopeDescription: "",
     workerModel: MODEL,
     workerThinkingLevel: "high",
   });
@@ -895,7 +896,7 @@ it("starts an orchestrator in its own object when the orchestrator switch is on"
   expect(repeated.body).toEqual(answered.body);
 }, 90_000);
 
-it("briefs an orchestrator in its own object, and lists it by its area", async () => {
+it("briefs an orchestrator in its own object, and lists it by its explicit scope", async () => {
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
   const bodies: string[] = [];
@@ -906,13 +907,15 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
     return scripted([{ say: "Ready" }])(input, init);
   });
 
-  const id = started(await start({ orchestrator: true }));
+  const id = started(
+    await start({ orchestrator: true, scopeDescription: "Own the public API in api/" }),
+  );
 
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
     headers,
     body: JSON.stringify({
-      content: "Own the public API in api/\nand keep it green",
+      content: "Review the first open change",
       requestId: crypto.randomUUID(),
     }),
   });
@@ -928,7 +931,9 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
       async () => {
         const row = (await owner().sessions()).find((candidate) => candidate.id === id);
 
-        return row === undefined ? "no row" : JSON.stringify([row.orchestrator, row.area]);
+        return row === undefined
+          ? "no row"
+          : JSON.stringify([row.orchestrator, row.scopeDescription]);
       },
       { timeout: 20_000, interval: 200 },
     )
@@ -963,6 +968,7 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
             id: Schema.String,
             orchestrator: Schema.optional(Schema.Boolean),
             area: Schema.optional(Schema.String),
+            scopeDescription: Schema.optional(Schema.String),
           }),
         ),
       ),
@@ -974,10 +980,13 @@ it("briefs an orchestrator in its own object, and lists it by its area", async (
   );
 
   expect(listed.ok).toBe(true);
-  expect(listed.sessions?.find((session) => session.id === id)).toMatchObject({
+  const lead = listed.sessions?.find((session) => session.id === id);
+
+  expect(lead).toMatchObject({
     orchestrator: true,
-    area: "Own the public API in api/",
+    scopeDescription: "Own the public API in api/",
   });
+  expect(lead?.area).toBeUndefined();
   expect(listed.sessions?.some((session) => session.id === reader)).toBe(false);
 }, 90_000);
 

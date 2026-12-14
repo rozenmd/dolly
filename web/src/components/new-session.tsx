@@ -4,11 +4,12 @@ import {
   defaultModel,
   request,
   Session,
+  SCOPE_DESCRIPTION_MAX,
   type ApiBody,
   type DefaultModel,
   type SavedSession,
 } from "../lib/api";
-import { Modal, Textarea } from "./ui";
+import { Input, Modal, Textarea } from "./ui";
 import { ArrowUturnLeftIcon } from "@heroicons/react/16/solid";
 import { DEFAULT_EFFORT, ModelControl, normalizeEffort, type Speed } from "./model-select";
 import { RepositoryPicker } from "./repositories";
@@ -50,6 +51,7 @@ export function NewSessionComposer({
   const [chosenFallback, setAutoFallback] = useState<boolean | null>(null);
 
   const [orchestrator, setOrchestrator] = useState(startAsOrchestrator);
+  const [scope, setScope] = useState("");
 
   const [worker, setWorker] = useState<WorkerSettings>({});
 
@@ -122,6 +124,8 @@ export function NewSessionComposer({
         if (workspace) body.workspaceId = workspace.id;
         else if (orchestrator) {
           body.orchestrator = true;
+
+          if (scope.trim()) body.scopeDescription = scope.trim();
 
           for (const [field, value] of Object.entries(worker))
             if (value !== undefined) Object.assign(body, { [field]: value });
@@ -205,6 +209,18 @@ export function NewSessionComposer({
               setRef(branch);
             }}
           />
+          {orchestrator && !workspace && (
+            <div className="new-session-scope">
+              <label htmlFor="new-session-scope">Scope description</label>
+              <Input
+                id="new-session-scope"
+                value={scope}
+                maxLength={SCOPE_DESCRIPTION_MAX}
+                placeholder="e.g. Maintain the public API"
+                onChange={(event) => setScope(event.target.value)}
+              />
+            </div>
+          )}
           <label htmlFor="new-session-prompt" className="sr-only">
             Task
           </label>
@@ -214,7 +230,7 @@ export function NewSessionComposer({
             ref={field}
             placeholder={
               orchestrator
-                ? "What area should it own? For example: the public API in api/"
+                ? "What should the orchestrator work on first?"
                 : "What do you want to work on?"
             }
             autoFocus
