@@ -961,119 +961,121 @@ it.each([false, true])(
   },
 );
 
-it.each(["timeout", "rejection", "uncertain", "legacy root", "old positive"] as const)(
-  "uses the adoption fallback for %s",
-  async (failure) => {
-    const owner = env.AGENT.getByName("owner");
-    await owner.setSessionObjects(true);
-    const root = await claudeSession();
+it.each([
+  "timeout",
+  "rejection",
+  "uncertain",
+  "legacy root",
+  "old adoption",
+  "old positive",
+] as const)("uses the adoption fallback for %s", async (failure) => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(true);
+  const root = await claudeSession();
 
-    if (failure === "legacy root") {
-      await runInDurableObject(owner, async (agent, state) => {
-        const local = await agent["conversationOf"](root);
+  if (failure === "legacy root") {
+    await runInDurableObject(owner, async (agent, state) => {
+      const local = await agent["conversationOf"](root);
 
-        if (local === undefined) throw new Error("Missing legacy conversation");
-        await state.storage.delete(`session-alias:${local}`);
-      });
-    }
-
-    const refused = failure === "uncertain" || failure === "old positive";
-
-    if (refused)
-      vi.spyOn(Agent.prototype, "childRunFailed").mockResolvedValue({
-        ok: false,
-        retry: false,
-        error: "The parent is not listening in this fixture",
-      });
-    const policy = "SENTINEL_LEGACY_ADOPTION_POLICY";
-    await editInstruction(root, "global", "AGENTS", null, policy);
-
-    const adopt = Agent.prototype.adopt;
-
-    const oldHost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
-      this: Agent,
-      input,
-    ) {
-      const { spawnInstructionGrant: _unknownToOldHost, ...oldFormat } = input;
-
-      return adopt.call(this, oldFormat);
+      if (local === undefined) throw new Error("Missing legacy conversation");
+      await state.storage.delete(`session-alias:${local}`);
     });
+  }
 
-    const real = Agent.prototype.instructionProvenance;
-    const attempts: number[] = [];
-    const unavailable = { allowed: false, uncertain: true, reason: "No known origin" };
-    const late = Promise.withResolvers<Awaited<ReturnType<Agent["instructionProvenance"]>>>();
-    vi.spyOn(Agent.prototype, "instructionProvenance").mockImplementation(function (
-      this: Agent,
-      id,
-    ) {
-      attempts.push(Date.now());
+  const refused = failure === "uncertain" || failure === "old positive";
+  const healthy = failure === "legacy root" || failure === "old adoption";
 
-      if (attempts.length > 1 || failure === "legacy root") return real.call(this, id);
-
-      if (failure === "timeout") return late.promise;
-
-      if (failure === "rejection")
-        return Promise.reject(new Error("Simulated transient RPC rejection"));
-
-      return Promise.resolve(
-        failure === "old positive"
-          ? { allowed: true, reason: "Old owner's unchecked worker lineage" }
-          : unavailable,
-      );
+  if (refused)
+    vi.spyOn(Agent.prototype, "childRunFailed").mockResolvedValue({
+      ok: false,
+      retry: false,
+      error: "The parent is not listening in this fixture",
     });
+  const policy = "SENTINEL_LEGACY_ADOPTION_POLICY";
+  await editInstruction(root, "global", "AGENTS", null, policy);
 
-    const requests = capturePolicyPayloads(() =>
-      claude([{ type: "text", text: "One model answer" }], "end_turn"),
+  const adopt = Agent.prototype.adopt;
+
+  const oldHost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+    this: Agent,
+    input,
+  ) {
+    const { spawnInstructionGrant: _unknownToOldHost, ...oldFormat } = input;
+
+    return adopt.call(this, oldFormat);
+  });
+
+  const real = Agent.prototype.instructionProvenance;
+  const attempts: number[] = [];
+  const unavailable = { allowed: false, uncertain: true, reason: "No known origin" };
+  const late = Promise.withResolvers<Awaited<ReturnType<Agent["instructionProvenance"]>>>();
+  vi.spyOn(Agent.prototype, "instructionProvenance").mockImplementation(function (this: Agent, id) {
+    attempts.push(Date.now());
+
+    if (attempts.length > 1 || healthy) return real.call(this, id);
+
+    if (failure === "timeout") return late.promise;
+
+    if (failure === "rejection")
+      return Promise.reject(new Error("Simulated transient RPC rejection"));
+
+    return Promise.resolve(
+      failure === "old positive"
+        ? { allowed: true, reason: "Old owner's unchecked worker lineage" }
+        : unavailable,
+    );
+  });
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "One model answer" }], "end_turn"),
+  );
+
+  const input = { content: "One original child submission", requestId: crypto.randomUUID() };
+
+  try {
+    const child = await owner.spawnChild(root, input);
+
+    if (!child || "error" in child) throw new Error(JSON.stringify(child));
+    const sentGrant = oldHost.mock.calls[0]?.[0].spawnInstructionGrant;
+
+    if (failure === "legacy root") expect(sentGrant).toBeUndefined();
+    else expect(sentGrant).toBeDefined();
+    const stub = await agentFor(env, child.id);
+
+    const persisted = await runInDurableObject(stub, (_, state) =>
+      state.storage.get("session-home:adopted"),
     );
 
-    const input = { content: "One original child submission", requestId: crypto.randomUUID() };
+    expect(persisted).not.toHaveProperty("spawnInstructionGrant");
 
-    try {
-      const child = await owner.spawnChild(root, input);
+    if (refused) {
+      await expect
+        .poll(async () => live(await readSession(child.id))?.runFailure?.detail)
+        .toContain("instruction files are unavailable");
+      expect(attempts).toHaveLength(1);
+      expect(requests).toHaveLength(0);
 
-      if (!child || "error" in child) throw new Error(JSON.stringify(child));
-      const sentGrant = oldHost.mock.calls[0]?.[0].spawnInstructionGrant;
-
-      if (failure === "legacy root") expect(sentGrant).toBeUndefined();
-      else expect(sentGrant).toBeDefined();
-      const stub = await agentFor(env, child.id);
-
-      const persisted = await runInDurableObject(stub, (_, state) =>
-        state.storage.get("session-home:adopted"),
-      );
-
-      expect(persisted).not.toHaveProperty("spawnInstructionGrant");
-
-      if (refused) {
-        await expect
-          .poll(async () => live(await readSession(child.id))?.runFailure?.detail)
-          .toContain("instruction files are unavailable");
-        expect(attempts).toHaveLength(1);
-        expect(requests).toHaveLength(0);
-
-        return;
-      }
-
-      await finished(child.id, "One model answer", 6_000);
-      expect(attempts).toHaveLength(failure === "legacy root" ? 1 : 2);
-
-      if (failure !== "legacy root") {
-        const [first, second] = attempts;
-
-        if (first === undefined || second === undefined) throw new Error("Retry did not run");
-        expect(second - first).toBeGreaterThanOrEqual(failure === "timeout" ? 1_590 : 90);
-      }
-
-      expect(await owner.spawnChild(root, input)).toMatchObject({ id: child.id });
-      expect(requests).toHaveLength(1);
-      expect(occurrences(requests[0], input.content)).toBe(1);
-      expect(occurrences(requests[0], policy)).toBe(1);
-    } finally {
-      late.resolve(unavailable);
+      return;
     }
-  },
-);
+
+    await finished(child.id, "One model answer", 6_000);
+    expect(attempts).toHaveLength(healthy ? 1 : 2);
+
+    if (!healthy) {
+      const [first, second] = attempts;
+
+      if (first === undefined || second === undefined) throw new Error("Retry did not run");
+      expect(second - first).toBeGreaterThanOrEqual(failure === "timeout" ? 1_590 : 90);
+    }
+
+    expect(await owner.spawnChild(root, input)).toMatchObject({ id: child.id });
+    expect(requests).toHaveLength(1);
+    expect(occurrences(requests[0], input.content)).toBe(1);
+    expect(occurrences(requests[0], policy)).toBe(1);
+  } finally {
+    late.resolve(unavailable);
+  }
+});
 
 it("does not refresh an expired grant when the original claim repairs begin", async () => {
   const owner = env.AGENT.getByName("owner");

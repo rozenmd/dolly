@@ -185,19 +185,22 @@ export type RemoteChildConfig = {
 export interface RemoteSessions {
   enabled(parentPublicId: () => Promise<string>): Promise<boolean>;
 
-  create(input: {
-    spawnKey: string;
-    parentPublicId: string;
-    model: string;
-    thinkingLevel?: string;
-    prompt: string;
+  create(
+    input: {
+      spawnKey: string;
+      parentPublicId: string;
+      model: string;
+      thinkingLevel?: string;
+      prompt: string;
 
-    contentDigest?: string;
-    requestId: string;
-    workspace: RemoteChildConfig;
-    mode: string;
-    depth: number;
-  }): Promise<RemoteChild | { error: string }>;
+      contentDigest?: string;
+      requestId: string;
+      workspace: RemoteChildConfig;
+      mode: string;
+      depth: number;
+    },
+    ownerSpawn?: true,
+  ): Promise<RemoteChild | { error: string }>;
 
   deliver(
     publicId: string,

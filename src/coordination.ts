@@ -152,7 +152,7 @@ type ChildFields = {
   notifiedRun?: string;
 };
 
-type LocalChild = ChildFields & { id: ConversationId; remote?: false };
+type LocalChild = ChildFields & { id: ConversationId; remote?: false; ownerSpawn?: true };
 
 type RemoteChildEntry = ChildFields & { id: string; remote: true };
 
@@ -524,6 +524,7 @@ export type SpawnInput = {
 
 export type OwnerSpawn = {
   model?: string;
+  explicit?: true;
 };
 
 export type SpawnResult =
@@ -565,6 +566,7 @@ type RemoteSpawn = {
   digest: string;
   now: number;
   ownerModel: string | undefined;
+  ownerSpawn?: true;
   parentWorkspace: WorkspaceState | undefined;
 
   childTitle: string;
@@ -1195,6 +1197,7 @@ export class Coordination {
         digest,
         now,
         ownerModel: owner.model,
+        ownerSpawn: owner.explicit,
         parentWorkspace,
         childTitle,
       });
@@ -1285,6 +1288,7 @@ export class Coordination {
           digest,
           mode,
           createdAt: now,
+          ...(keepsAskOwner && owner.explicit && { ownerSpawn: true as const }),
         };
 
         const remotes = crowded ? oldestRemote(state.children) : [];
@@ -1343,6 +1347,7 @@ export class Coordination {
       digest,
       now,
       ownerModel,
+      ownerSpawn,
       parentWorkspace,
       childTitle,
     } = params;
@@ -1422,24 +1427,27 @@ export class Coordination {
     };
 
     const created = yield* attempt("child.remote_create", () =>
-      remote.create({
-        spawnKey: input.requestId,
-        parentPublicId: parentAddress,
-        model,
-        ...(thinkingLevel !== undefined && { thinkingLevel }),
-        prompt: buildChildSessionPrompt({
-          prompt: input.prompt,
+      remote.create(
+        {
+          spawnKey: input.requestId,
+          parentPublicId: parentAddress,
+          model,
+          ...(thinkingLevel !== undefined && { thinkingLevel }),
+          prompt: buildChildSessionPrompt({
+            prompt: input.prompt,
 
-          parentSessionId: parentAddress,
-          checkout,
-        }),
+            parentSessionId: parentAddress,
+            checkout,
+          }),
 
-        contentDigest: digest,
-        requestId: input.requestId,
-        workspace: config,
-        mode,
-        depth: planned.depth,
-      }),
+          contentDigest: digest,
+          requestId: input.requestId,
+          workspace: config,
+          mode,
+          depth: planned.depth,
+        },
+        ownerSpawn,
+      ),
     );
 
     if ("error" in created) return { ok: false, error: created.error } satisfies SpawnResult;

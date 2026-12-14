@@ -856,9 +856,13 @@ function clampLines(lines: number) {
   return Number.isFinite(lines) ? Math.max(1, Math.min(Math.trunc(lines), 50)) : 12;
 }
 
-type InstructionProvenance = Audience & { workerLineageChecked?: true };
+type InstructionProvenance = Audience & {
+  workerLineageChecked?: true;
+  directChief?: { parent: string; leader: InstructionScopeKey };
+};
 
 type SpawnInstructionFacts = {
+  ownerChiefSpawn?: true;
   exclusion?: InstructionExclusion;
   eligibility?: { observedAt: number; parentLeader?: InstructionScopeKey };
 };
@@ -882,6 +886,7 @@ type AdoptedSession = {
   parentPublicId?: string;
   inheritedInstructionExclusion?: InstructionExclusion;
   spawnInstructionGrant?: SpawnInstructionGrant;
+  ownerChiefSpawn?: true;
 
   begun?: boolean;
 
@@ -899,6 +904,7 @@ export type AdoptInput = {
   parentPublicId?: string;
   inheritedInstructionExclusion?: InstructionExclusion;
   spawnInstructionGrant?: SpawnInstructionGrant;
+  ownerChiefSpawn?: true;
 
   parentDepth?: number;
 
@@ -4449,10 +4455,10 @@ export class Agent extends DurableObject<Env> {
         this.role === "session"
           ? Promise.resolve(true)
           : this.sessionObjectsEnabled(parentPublicId),
-      create: (input) =>
+      create: (input, ownerSpawn) =>
         this.role === "session"
-          ? this.createChildInSessionObject(input)
-          : this.createRemoteSession(input),
+          ? this.createChildInSessionObject(input, ownerSpawn)
+          : this.createRemoteSession(input, ownerSpawn),
       deliver: (publicId, message) => this.deliverToRemote(publicId, message),
 
       status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
@@ -4505,6 +4511,7 @@ export class Agent extends DurableObject<Env> {
 
   private async createChildInSessionObject(
     input: CreateChild,
+    ownerSpawn?: true,
   ): Promise<{ publicId: string } | { error: string }> {
     const adopted = this.adopted;
 
@@ -4513,13 +4520,16 @@ export class Agent extends DurableObject<Env> {
 
     const { searchShard: _ignored, ...request } = input;
 
-    const created = await this.env.AGENT.getByName("owner").createChildForSessionObject({
-      ...request,
+    const created = await this.env.AGENT.getByName("owner").createChildForSessionObject(
+      {
+        ...request,
 
-      parentPublicId: adopted.publicId,
+        parentPublicId: adopted.publicId,
 
-      ...(adopted.shard !== undefined && { searchShard: adopted.shard }),
-    });
+        ...(adopted.shard !== undefined && { searchShard: adopted.shard }),
+      },
+      ownerSpawn,
+    );
 
     if ("error" in created) return created;
 
@@ -4530,6 +4540,7 @@ export class Agent extends DurableObject<Env> {
 
   async createChildForSessionObject(
     input: CreateChild,
+    ownerSpawn?: true,
   ): Promise<{ publicId: string } | { error: string }> {
     this.ownerOnly();
 
@@ -4603,6 +4614,7 @@ export class Agent extends DurableObject<Env> {
           keepsAskOwner: isChiefSession(chief, parentPublicId),
         },
       },
+      undefined,
       async (fresh) => {
         if (Predicate.isString(recordedParent)) {
           const hosted = await this.hostedFrom(parentPublicId, {
@@ -4637,12 +4649,17 @@ export class Agent extends DurableObject<Env> {
         if (stored?.kind !== "web")
           return { exclusion: this.excludedInstructions(originFromRecord(stored)).exclusion };
 
-        if (!fresh || isChiefSession(chief, parentPublicId)) return {};
+        if (!fresh) return {};
+        const chiefParent = isChiefSession(chief, parentPublicId);
+
+        if (chiefParent && ownerSpawn !== true) return {};
 
         return {
+          ...(chiefParent && { ownerChiefSpawn: true }),
           eligibility: {
             observedAt,
-            parentLeader: stored.orchestrator ? scopeKeyForAddress(parentPublicId) : undefined,
+            parentLeader:
+              chiefParent || stored.orchestrator ? scopeKeyForAddress(parentPublicId) : undefined,
           },
         };
       },
@@ -5132,7 +5149,11 @@ export class Agent extends DurableObject<Env> {
 
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
-    const { exclusion: inheritedInstructionExclusion, eligibility } = await plan
+    const {
+      exclusion: inheritedInstructionExclusion,
+      eligibility,
+      ownerChiefSpawn,
+    } = await plan
       .instructionFacts(recorded === undefined)
       .catch((): SpawnInstructionFacts => ({}));
 
@@ -5162,6 +5183,7 @@ export class Agent extends DurableObject<Env> {
       parentPublicId: plan.parent,
       ...(inheritedInstructionExclusion !== undefined && { inheritedInstructionExclusion }),
       ...(spawnInstructionGrant !== undefined && { spawnInstructionGrant }),
+      ...(recorded === undefined && ownerChiefSpawn && { ownerChiefSpawn }),
       parentDepth: plan.depth,
 
       ...(searchShard !== undefined && { searchShard }),
@@ -6177,6 +6199,7 @@ export class Agent extends DurableObject<Env> {
 
   private async createRemoteSession(
     input: CreateRemoteSession,
+    ownerSpawn?: true,
     instructionFacts = async (fresh: boolean): Promise<SpawnInstructionFacts> => {
       const observedAt = Date.now();
       const parent = await this.conversationOf(input.parentPublicId);
@@ -6194,6 +6217,7 @@ export class Agent extends DurableObject<Env> {
         parent,
         await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY),
         observedAt,
+        ownerSpawn,
       );
     },
   ): Promise<{ publicId: string } | { error: string }> {
@@ -7621,6 +7645,11 @@ export class Agent extends DurableObject<Env> {
               input.inheritedInstructionExclusion !== undefined &&
               Object.hasOwn(InstructionExclusions, input.inheritedInstructionExclusion) && {
                 inheritedInstructionExclusion: input.inheritedInstructionExclusion,
+              }),
+            ...(input.kind === "worker" &&
+              input.parentPublicId &&
+              input.ownerChiefSpawn === true && {
+                ownerChiefSpawn: true as const,
               }),
             ...(input.kind === "worker" &&
               input.spawnInstructionGrant !== undefined &&
@@ -21054,13 +21083,25 @@ export class Agent extends DurableObject<Env> {
     if (origin?.kind !== "web") return this.excludedInstructions(origin);
     const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
-    if (
-      (hosted && "root" in hosted && isChiefSession(chief, hosted.root)) ||
-      (hosted && "localRoot" in hosted && isChiefConversation(chief, hosted.localRoot))
-    )
-      return this.ambiguousChiefInstructions();
-
     const local = await this.conversationOf(parent);
+
+    const chiefRoot =
+      (hosted && "root" in hosted && isChiefSession(chief, hosted.root)) ||
+      (hosted && "localRoot" in hosted && isChiefConversation(chief, hosted.localRoot));
+
+    if (chiefRoot) {
+      const immediate = isChiefSession(chief, parent) || isChiefConversation(chief, local);
+
+      const leader = immediate
+        ? scopeKeyForAddress(local === undefined ? parent : String(local))
+        : undefined;
+
+      return {
+        ...this.ambiguousChiefInstructions(),
+        ...(leader !== undefined && { directChief: { parent, leader } }),
+      };
+    }
+
     const storedOrigin = local === undefined ? await this.ownedOrigin(parent) : undefined;
 
     const orchestrator =
@@ -21088,12 +21129,16 @@ export class Agent extends DurableObject<Env> {
     parent: ConversationId | undefined,
     chief: ChiefRecord | undefined,
     observedAt: number,
+    ownerSpawn?: true,
   ): Promise<SpawnInstructionFacts> {
-    if (isChiefConversation(chief, root)) return {};
+    const chiefRoot = isChiefConversation(chief, root);
+
+    if (chiefRoot && (root !== parent || ownerSpawn !== true)) return {};
+    const explicitChief = chiefRoot ? { ownerChiefSpawn: true as const } : {};
     const alias = await this.ctx.storage.get<string>(`session-alias:${root}`);
     const id = alias === undefined ? undefined : parsePublicId(alias);
 
-    if (id === undefined || isLegacyUuid(id) || isObjectSessionId(id)) return {};
+    if (id === undefined || isLegacyUuid(id) || isObjectSessionId(id)) return explicitChief;
     const forward = `session:${id}`;
     const metadata = sessionMetadataKey(root);
 
@@ -21102,16 +21147,18 @@ export class Agent extends DurableObject<Env> {
       ...(root === parent ? [metadata] : []),
     ]);
 
-    if (records.get(forward) !== root || isChiefSession(chief, id)) return {};
+    if (records.get(forward) !== root || (!chiefRoot && isChiefSession(chief, id)))
+      return explicitChief;
 
     const orchestrator = Schema.is(Schema.Struct({ orchestrator: Schema.Literal(true) }))(
       records.get(metadata),
     );
 
     return {
+      ...explicitChief,
       eligibility: {
         observedAt,
-        parentLeader: orchestrator ? scopeKeyForAddress(String(root)) : undefined,
+        parentLeader: chiefRoot || orchestrator ? scopeKeyForAddress(String(root)) : undefined,
       },
     };
   }
@@ -21192,13 +21239,22 @@ export class Agent extends DurableObject<Env> {
       if (inherited !== undefined)
         return { allowed: false, reason: InstructionExclusions[inherited], exclusion: inherited };
 
-      const worker = this.adopted.kind === "worker" || this.adopted.parentPublicId !== undefined;
+      const adopted = this.adopted;
+      const worker = adopted.kind === "worker" || adopted.parentPublicId !== undefined;
 
       const lookup = async (ms: number) => {
         const answer = await bounded(
           this.env.AGENT.getByName("owner").instructionProvenance(this.callerName()),
           ms,
         );
+
+        if (
+          adopted.kind === "worker" &&
+          adopted.ownerChiefSpawn === true &&
+          answer.directChief !== undefined &&
+          answer.directChief.parent === adopted.parentPublicId
+        )
+          return this.ownerInstructions(true, false, answer.directChief.leader);
 
         return worker && answer.allowed && answer.workerLineageChecked !== true
           ? this.unavailableInstructionOrigin()
@@ -21240,8 +21296,19 @@ export class Agent extends DurableObject<Env> {
       this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target)),
     ]);
 
-    if (parent !== undefined && isChiefConversation(chiefRecord, source.root))
-      return this.ambiguousChiefInstructions();
+    if (parent !== undefined && isChiefConversation(chiefRecord, source.root)) {
+      const children =
+        parent === source.root
+          ? await this.harness.snapshot(Children, parent, BACKGROUND_CONTEXT)
+          : undefined;
+
+      const direct = Object.values(children?.children ?? {}).some(
+        (child) => child.remote !== true && child.id === id && child.ownerSpawn === true,
+      );
+
+      if (!direct) return this.ambiguousChiefInstructions();
+    }
+
     const chief = isChiefConversation(chiefRecord, target);
 
     return this.ownerInstructions(
@@ -23831,7 +23898,7 @@ export class Agent extends DurableObject<Env> {
           },
           BACKGROUND_CONTEXT,
 
-          { model: parsed.model },
+          { model: parsed.model, explicit: true },
         );
 
         return result.ok
