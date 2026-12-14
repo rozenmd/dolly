@@ -1,3 +1,6 @@
+import { CiWaits } from "../src/ci-wait";
+import { Children } from "../src/coordination";
+import { ScheduledPrompts } from "../src/schedule";
 import { RecentTaskDeliveries, TaskLedger } from "../src/task-state";
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
@@ -1726,32 +1729,59 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
 
     if (!("id" in wait)) throw new Error(JSON.stringify(wait));
 
-    const { reads, scopedReads } = await runInDurableObject(owner, (agent) => {
+    const scopedReads = await runInDurableObject(owner, (agent) => {
       const reads = vi.spyOn(agent["harness"], "snapshot");
       const prepare = agent["prepareInstructionRequest"].bind(agent);
-      const scopedReads: number[] = [];
+      const storage = vi.spyOn(agent["ctx"].storage, "get");
+
+      const scopedReads: { live: number; documents: number[]; pulls: number; issues: number }[] =
+        [];
+
+      let issues = 0;
+
+      agent["taskTrackerLinks"] = async () => {
+        issues++;
+        throw new Error("Tracker unavailable in this fixture");
+      };
 
       agent["prepareInstructionRequest"] = async (...args) => {
         const first = reads.mock.calls.length;
+        const firstGet = storage.mock.calls.length;
+        const firstIssue = issues;
         const result = await prepare(...args);
         const [id, , , context] = args;
 
-        if (id === local)
-          scopedReads.push(
+        if (id === local) {
+          const count = (
+            token:
+              | typeof LiveDoc
+              | typeof Children
+              | typeof CiWaits
+              | typeof ScheduledPrompts
+              | typeof RecentTaskDeliveries,
+          ) =>
             reads.mock.calls
               .slice(first)
               .filter(
                 ([doc, readId, readContext]) =>
-                  Object.is(doc, LiveDoc) &&
-                  Object.is(readId, id) &&
-                  Object.is(readContext, context),
-              ).length,
-          );
+                  Object.is(doc, token) && Object.is(readId, id) && Object.is(readContext, context),
+              ).length;
+
+          scopedReads.push({
+            live: count(LiveDoc),
+            documents: [Children, CiWaits, ScheduledPrompts, RecentTaskDeliveries].map(count),
+            pulls: storage.mock.calls
+              .slice(firstGet)
+              .filter(([keys]) => Array.isArray(keys) && keys.includes(`session-created-pr:${id}`))
+              .length,
+            issues: issues - firstIssue,
+          });
+        }
 
         return result;
       };
 
-      return { reads, scopedReads };
+      return scopedReads;
     });
 
     await prompt(id, "Prompt spanning the notes edit");
@@ -1765,12 +1795,14 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
     ).toMatchObject({ id: wait.id });
     expect(live(await readSession(child.id))?.run).toBeDefined();
     expect(requests).toHaveLength(5);
-    expect(scopedReads).toEqual([1, 1]);
-    expect(
-      reads.mock.calls.filter(
-        ([doc, id]) => Object.is(doc, RecentTaskDeliveries) && Object.is(id, local),
-      ),
-    ).toHaveLength(1);
+    expect(scopedReads).toEqual([
+      { live: 1, documents: [1, 1, 1, 1], pulls: 1, issues: 1 },
+      { live: 1, documents: [0, 0, 0, 0], pulls: 0, issues: 0 },
+    ]);
+    const degraded = JSON.stringify(requests[3]);
+
+    expect(degraded).toContain('\\"unavailable\\":[\\"issues\\"]');
+    expect(degraded).not.toContain('\\"issues\\":');
     expect(requests.map((payload) => occurrences(payload, old))).toEqual([0, 1, 0, 1, 0]);
     expect(requests.map((payload) => occurrences(payload, fresh))).toEqual([0, 0, 0, 0, 1]);
     expect(JSON.stringify(requests[4])).toContain("Prompt before notes edit");
@@ -1991,7 +2023,11 @@ it.each([false, true])(
     expect(JSON.stringify(requests[0])).not.toContain("<task-state>");
     expect(
       snapshots.mock.calls.filter(
-        ([doc, id]) => Object.is(doc, RecentTaskDeliveries) && Object.is(id, local),
+        ([doc, id]) =>
+          Object.is(id, local) &&
+          [Children, CiWaits, ScheduledPrompts, RecentTaskDeliveries].some((token) =>
+            Object.is(doc, token),
+          ),
       ),
     ).toHaveLength(0);
     snapshots.mockRestore();
@@ -2071,6 +2107,7 @@ it.each([false, true])(
     expect(second).toContain("New task input");
     expect(block(requests[1])).toMatchObject({
       task: requestId,
+      schedules: [{ id: registration.id, task: "initial" }],
       late: [],
     });
 
@@ -2136,7 +2173,13 @@ it.each([false, true])(
       const reads = vi.spyOn(agent["harness"], "snapshot");
 
       try {
-        const projected = await agent["projectTaskState"](local, requestId, BACKGROUND_CONTEXT);
+        const projected = await agent["projectTaskState"](
+          local,
+          requestId,
+          BACKGROUND_CONTEXT,
+          false,
+        );
+
         expect(projected).toContain(registration.id);
         expect(commits).not.toHaveBeenCalled();
         expect(history).not.toHaveBeenCalled();

@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import { WorkspaceInput } from "./workspace";
+import { ScopeDescription } from "./session-contracts";
 import { SPEEDS } from "./model-capabilities";
 import { GO_CATALOG, OPENCODE_GO_FALLBACK_ID, OPENCODE_GO_PREFIX } from "./opencode-go-catalog";
 
@@ -143,6 +144,7 @@ export const NewSession = Schema.Struct({
   workspaceId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(100))),
 
   orchestrator: Schema.optional(Schema.Boolean),
+  scopeDescription: Schema.optional(ScopeDescription),
 
   requestId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
 });

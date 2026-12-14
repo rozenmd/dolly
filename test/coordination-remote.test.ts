@@ -664,7 +664,9 @@ it("keeps a session's workspace name and its address apart when the two differ",
 
   expect(created?.parentPublicId).toBe("parent-address");
   expect(created?.prompt).toContain("session `parent-address`");
-  expect(created?.prompt).toContain("Report back to `parent-address`");
+  expect(created?.prompt).toContain(
+    "Use send_to_session to report back to the parent/orchestrator session `parent-address`",
+  );
 
   if (!spawned.ok) return;
 

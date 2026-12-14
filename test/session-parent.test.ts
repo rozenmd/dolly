@@ -1237,15 +1237,16 @@ it("delivers full same-task child reports but fences late reports from a restric
 
     if (local === undefined || from === undefined) throw new Error("Missing parent or child");
 
-    expect(
-      await Effect.runPromise(
-        agent["coordination"].send(from, {
-          id: parent,
-          message: marker,
-          deliveryId: "late-report-local",
-        }),
-      ),
-    ).toMatchObject({ ok: true });
+    for (let delivery = 0; delivery < 2; delivery++)
+      expect(
+        await Effect.runPromise(
+          agent["coordination"].send(from, {
+            id: parent,
+            message: marker,
+            deliveryId: "late-report-local",
+          }),
+        ),
+      ).toMatchObject({ ok: true, status: "sent" });
 
     return agent["harness"].snapshot(RecentTaskDeliveries, local, BACKGROUND_CONTEXT);
   });

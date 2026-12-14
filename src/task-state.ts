@@ -17,7 +17,10 @@ type DeliveryKind = "child" | "message" | "ci" | "session" | "shell" | "schedule
 
 type DeliveryOutcome = CiWaitOutcome | "reported";
 
+type DeliveryReceipt = "sent" | "started" | "steered";
+
 type LedgerRecord = {
+  receipt?: DeliveryReceipt;
   sourceId: string;
   outcome?: DeliveryOutcome;
   task: string;
@@ -102,13 +105,19 @@ export async function deliverTaskInput(
     requestId: string;
     content: string;
     whenBusy: "steer" | "followUp";
+    receipt?: Exclude<DeliveryReceipt, "sent">;
     at: number;
   },
 ) {
   const id = await ledgerKey("delivery", event.requestId);
   const delivery = await tx.doc(TaskLedger, conversation.id, id, null);
 
-  if (delivery.record !== undefined) return "duplicate";
+  if (delivery.record !== undefined)
+    return {
+      duplicate: true,
+      status: delivery.record.status,
+      receipt: delivery.record.receipt ?? (delivery.record.status === "late" ? "sent" : undefined),
+    } as const;
 
   const current = await activeTask(tx, conversation.id);
   const task = event.task ?? current;
@@ -121,6 +130,7 @@ export async function deliverTaskInput(
     task,
     status,
     at: event.at,
+    ...(status === "delivered" && event.receipt !== undefined && { receipt: event.receipt }),
   } as const;
 
   if (status === "delivered") {
@@ -138,23 +148,56 @@ export async function deliverTaskInput(
 
   delivery.record = record;
 
-  return status;
+  return { duplicate: false, status, receipt: status === "late" ? "sent" : event.receipt } as const;
 }
 
-export function taskStateJson(state: { task: string; late: readonly DeliveryPointer[] }) {
-  const late: DeliveryPointer[] = [];
-  const output = { task: state.task, late };
-  let json = JSON.stringify(output);
+export type TaskState = {
+  task: string;
+  children: { id: string; task: string; at?: number; reportedAt?: number }[];
+  waits: { id: string; task: string; kind: string; deadline: number }[];
+  schedules: { id: string; task: string; at: number }[];
+  pulls: { repository: string; number: number }[];
+  issues: { key: string; status: string }[];
+  late: readonly DeliveryPointer[];
+  unavailable: string[];
+};
 
-  for (const row of state.late) {
-    const next = { ...output, late: [...output.late, row] };
-    const encoded = JSON.stringify(next).replaceAll("<", "\\u003c");
+export function taskStateJson(state: TaskState) {
+  const output: TaskState = {
+    task: state.task,
+    children: [],
+    waits: [],
+    schedules: [],
+    pulls: [],
+    issues: [],
+    late: [],
+    unavailable: state.unavailable,
+  };
 
-    if (utf8.encode(encoded).byteLength > MAX_TASK_STATE_BYTES) break;
+  const encode = (value: TaskState) =>
+    JSON.stringify(
+      Object.fromEntries(Object.entries(value).filter(([key]) => !state.unavailable.includes(key))),
+    ).replaceAll("<", "\\u003c");
 
-    output.late.push(row);
-    json = encoded;
-  }
+  let json = encode(output);
+
+  const add = <K extends Exclude<keyof TaskState, "task" | "unavailable">>(key: K) => {
+    for (const row of state[key]) {
+      const next = { ...output, [key]: [...output[key], row] };
+      const encoded = encode(next);
+
+      if (utf8.encode(encoded).byteLength > MAX_TASK_STATE_BYTES) break;
+      Object.assign(output, next);
+      json = encoded;
+    }
+  };
+
+  add("waits");
+  add("pulls");
+  add("issues");
+  add("late");
+  add("schedules");
+  add("children");
 
   return json;
 }

@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import type { SavedSession } from "../src/session-contracts";
 import { SlackThreads } from "../src/slack-inbox";
+import * as instructions from "../src/instructions";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -410,7 +411,7 @@ it("delivers the owner's same-task schedule in a restricted session but never re
   const payloads: string[] = [];
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
-    const { serialized } = await modelRequest(init);
+    const serialized = await new Response(init?.body).text();
 
     const label = serialized.includes("Continue the restricted task")
       ? "continued"
@@ -426,6 +427,16 @@ it("delivers the owner's same-task schedule in a restricted session but never re
   });
 
   const id = await root();
+  const ownerFile = "SENTINEL_PRIVATE_OWNER_FILE";
+
+  const written = await instructions.writeFile(env, "global", "AGENTS", {
+    base: null,
+    reason: "payload fixture",
+    text: ownerFile,
+    actor: { kind: "owner" },
+  });
+
+  expect(written.kind).toBe("ok");
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     const conversationId = await state.storage.get<ConversationId>(`session:${id}`);
@@ -454,6 +465,9 @@ it("delivers the owner's same-task schedule in a restricted session but never re
   });
 
   expect(late.status).toBe(201);
+
+  const { id: sourceId } = await late.json<{ id: string }>();
+
   await abortAllDurableObjects();
   await advance(61 * 60_000);
   await expect.poll(() => transcript(id)).toContain("scheduled work ran");
@@ -484,6 +498,10 @@ it("delivers the owner's same-task schedule in a restricted session but never re
   expect(continued).not.toContain("Follow up");
   expect(continued).not.toContain("SENTINEL_RESTRICTED_LATE");
   expect(continued).not.toContain("[Scheduled prompt pointer]");
+  expect(continued).toContain("<task-state>");
+  expect(continued).toContain(`\\"sourceId\\":\\"${sourceId}\\"`);
+  expect(continued).toContain('\\"status\\":\\"late\\"');
+  expect(payloads.every((payload) => !payload.includes(ownerFile))).toBe(true);
 });
 
 it("lists a session as waiting on the owner once its scheduled follow-up fails", async () => {

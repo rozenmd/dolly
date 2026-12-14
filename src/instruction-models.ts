@@ -74,8 +74,8 @@ export class InstructionRequests {
   >();
   private readonly unscopedSummaries = new Map<string, number>();
 
-  allowUnscoped(messages: Message[]) {
-    if (messages[0] !== undefined) this.approvals.set(messages[0], { unscoped: true });
+  allowUnscoped(messages: Message[], fullPrompt = false) {
+    if (messages[0] !== undefined) this.approvals.set(messages[0], { unscoped: true, fullPrompt });
 
     return messages;
   }

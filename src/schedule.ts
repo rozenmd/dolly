@@ -201,7 +201,7 @@ export class Scheduler {
         id: String(taskId),
         at: iso(at),
         now: iso(now),
-        note: "It will arrive in this session as a new message; end your turn now. Cancel with cancel_scheduled_prompt.",
+        note: "The prompt arrives in this session as a new message. cancel_scheduled_prompt cancels it before delivery.",
       };
     }, context);
 
@@ -247,7 +247,7 @@ export class Scheduler {
       defineTool({
         name: "schedule_prompt",
         description:
-          "Schedule a prompt to arrive in THIS session later as a new user message, then end your turn. Use it when asked to do something later (in two hours, tomorrow at 9) and instead of sleep for any wait longer than a few minutes: a long job, a deploy, a release workflow. Give exactly one of in_minutes (1–10080) or at (ISO 8601 with an offset or Z); the result reports the current time. Write the prompt to your future self with everything needed to pick the work up: the request, repository, branch, constraints, what to run, what done looks like and what to do on failure. Fires once and survives restarts; a delivered prompt can schedule its own continuation. Up to 20 pending per session; stopping the session cancels them. Only in sessions started from the web app.",
+          "Schedules a prompt to arrive in this session later as a new user message. Give exactly one of in_minutes (1–10080) or at (ISO 8601 with an offset or Z); the result reports the current time. Fires once and survives restarts; a delivered prompt can schedule its own continuation. Up to 20 pending per session; stopping the session cancels them. Only in sessions started from the web app.",
         parameters: obj({
           prompt: str({ minLength: 1, maxLength: 32_768 }),
           in_minutes: opt(int({ minimum: 1, maximum: MAX_DELAY_MINUTES })),

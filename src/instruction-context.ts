@@ -182,8 +182,8 @@ export function samePolicy(a: readonly string[], b: readonly string[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-export function instructionProviderSession(id: number, epoch: number) {
-  return `dolly:${id}:${epoch}:${crypto.randomUUID()}`;
+export function instructionProviderSession(id: number, epoch: number, task?: string) {
+  return `dolly:${id}:${epoch}:${crypto.randomUUID()}${task === undefined ? "" : ":task"}`;
 }
 
 export async function requestMessages(

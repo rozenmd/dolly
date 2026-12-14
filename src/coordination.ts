@@ -1657,18 +1657,15 @@ export class Coordination {
           outcome: "reported",
           task,
           content,
+          receipt: busy ? "steered" : "started",
           requestId: `session-message:${input.deliveryId}`,
           whenBusy: "steer",
           at: now,
         });
 
-        if (record && delivery !== "duplicate") record.lastReportAt = now;
+        if (record && !delivery.duplicate) record.lastReportAt = now;
 
-        return delivery === "late"
-          ? ("sent" as const)
-          : busy
-            ? ("steered" as const)
-            : ("started" as const);
+        return delivery.receipt ?? (busy ? "steered" : "started");
       }, context),
     );
 
@@ -2196,7 +2193,7 @@ export class Coordination {
           whenBusy: "steer",
         });
 
-        if (current && delivery !== "duplicate") current.notifiedAt = now;
+        if (current && !delivery.duplicate) current.notifiedAt = now;
       }, BACKGROUND_CONTEXT);
 
       return "sent";
@@ -2260,7 +2257,7 @@ export class Coordination {
           whenBusy: "steer",
         });
 
-        if (current && delivery !== "duplicate") {
+        if (current && !delivery.duplicate) {
           current.notifiedAt = now;
           current.notifiedRun = input.runKey;
         }
@@ -2283,7 +2280,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session; to wait for it, register wait_for kind=session_turn with its id and end your turn; poll it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout and branch cloned fresh from your base ref, or a repo other than yours; use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",
@@ -2333,7 +2330,7 @@ export class Coordination {
                 : `\nIssue: \`${input.issue}\` was not linked (${linked?.reason ?? "the issue tracker is unavailable right now"}); the task itself was created.`;
 
           return text(
-            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.${issueNote}`,
+            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. You can register wait_for kind=session_turn with session_id=${result.taskId}. task_status(taskId) returns its state; cancel_task stops it.${issueNote}`,
           );
         },
       }),
@@ -2376,7 +2373,7 @@ export class Coordination {
       defineTool({
         name: "send_to_session",
         description:
-          "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. Use this to redirect or follow up on a child without opening it. If you asked for a callback, no wait is needed. Use wait_for kind=session_turn only to observe a turn ending, which may be an interim status. A report to your own parent gets a server-computed evidence block appended.",
+          "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. A wait_for kind=session_turn observes a turn ending, which may be an interim status rather than a callback or a completed task. A report to your own parent gets a server-computed evidence block appended.",
         parameters: obj({
           id: str({ description: "The target session's id." }),
           message: str({

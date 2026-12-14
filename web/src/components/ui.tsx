@@ -39,6 +39,7 @@ export function Modal({
   useLayoutEffect(() => {
     const previous = document.activeElement;
     ref.current?.showModal();
+    ref.current?.querySelector<HTMLElement>("[data-dialog-focus]")?.focus();
 
     return () => {
       ref.current?.close();
