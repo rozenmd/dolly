@@ -105,11 +105,7 @@ async function target(c: EditorContext): Promise<Target | Answer> {
       : scope;
 
     const scopeKey =
-      canonical === "global"
-        ? GLOBAL_SCOPE_KEY
-        : (await owner(c).instructionLeaders(canonical)).find(
-            (leader) => leader.scope === canonical,
-          )?.scopeKey;
+      canonical === "global" ? GLOBAL_SCOPE_KEY : await owner(c).instructionScopeKey(canonical);
 
     if (scopeKey === undefined || !filesForScopeKey(scopeKey).includes(file))
       return { kind: "not-found" };

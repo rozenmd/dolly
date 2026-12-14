@@ -278,6 +278,44 @@ it("coalesces misses, caches absence until the hard TTL, and never serves expire
   }
 });
 
+it("replaces a stalled cache miss at the hard deadline", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const held = Promise.withResolvers<null>();
+  const reads = vi.spyOn(binding, "get").mockReturnValueOnce(held.promise);
+  const clock = vi.spyOn(Date, "now");
+  const now = Date.now();
+  const read = () => readHeads({ INSTRUCTIONS: binding }, [global]);
+
+  try {
+    clock.mockReturnValue(now);
+
+    const stalled = read();
+
+    const saved = await writeFile(env, global, "AGENTS", {
+      base: null,
+      reason: "Edit",
+      text: "new",
+      actor,
+    });
+
+    if (saved.kind !== "ok") throw new Error("Expected a committed head");
+
+    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS);
+
+    const current = new Map([[headMapKey(global, "AGENTS"), saved.head]]);
+    expect(await read()).toEqual(current);
+    expect(reads).toHaveBeenCalledTimes(2);
+
+    held.resolve(null);
+    await stalled;
+    expect(await read()).toEqual(current);
+  } finally {
+    held.resolve(null);
+    clock.mockRestore();
+  }
+});
+
 it("resolves chief and orchestrators to typed backing addresses, including an archived object leader", async () => {
   await signIn();
   await runInDurableObject(owner(), (_, state) =>
@@ -326,6 +364,10 @@ it("resolves chief and orchestrators to typed backing addresses, including an ar
   expect(localConversation).toEqual(expect.any(Number));
   expect(chief?.conversation).toEqual(expect.any(Number));
 
+  const directoryReads = await runInDurableObject(owner(), (_, state) =>
+    vi.spyOn(state.storage, "list"),
+  );
+
   const localHead = await saved(null, "local", `/orchestrator:${local}/NOTES`);
   const chiefHead = await saved(null, "chief", "/chief/CREW");
   const remoteNotes = `/orchestrator:${remote}/NOTES`;
@@ -347,6 +389,9 @@ it("resolves chief and orchestrators to typed backing addresses, including an ar
   expect(await (await env.INSTRUCTIONS.get(`v1/object-${remote}/NOTES/head`))?.json()).toEqual(
     escapedHead,
   );
+
+  expect(directoryReads.mock.calls.some(([options]) => options?.prefix === "session:")).toBe(false);
+  directoryReads.mockRestore();
 
   const directory = await api();
   expect(directory.status).toBe(200);
