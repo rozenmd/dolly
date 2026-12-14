@@ -95,6 +95,7 @@ type WebStart = {
   thinkingLevel?: string;
 
   orchestrator?: boolean;
+  scopeDescription?: string;
 };
 
 async function createWebSession(extra: WebStart = {}) {
@@ -598,7 +599,7 @@ it("pins an object-hosted session exactly as owner-hosted one, and stores the pi
   expect(restored.pinned).toBe(0);
 }, 60_000);
 
-it("keeps orchestrator and its area only as owner's own record states them", async () => {
+it("keeps orchestrator and its scope only as owner's own record states them", async () => {
   const plain = await createWebSession();
   const plainFacts = await pushed(plain);
 
@@ -608,31 +609,40 @@ it("keeps orchestrator and its area only as owner's own record states them", asy
     ...plainFacts,
     seq: plainFacts.seq + 1,
     running: false,
-    row: { ...plainFacts.row, orchestrator: true, area: "A forged area" },
+    row: {
+      ...plainFacts.row,
+      orchestrator: true,
+      area: "A forged area",
+      scopeDescription: "A forged scope",
+    },
   });
 
   const forged = await stored<SessionFacts>("owner", remoteFactsKey(plain));
 
   expect(forged?.row.orchestrator).toBeUndefined();
   expect(forged?.row.area).toBeUndefined();
+  expect(forged?.row.scopeDescription).toBeUndefined();
   expect((await listed(plain))?.orchestrator).toBeUndefined();
 
   await owner().setSessionObjects(false, undefined, { orchestrator: true });
 
-  const lead = await createWebSession({ orchestrator: true });
+  const lead = await createWebSession({
+    orchestrator: true,
+    scopeDescription: "Own the public API in api/",
+  });
 
   const prompted = await SELF.fetch(`https://worker/api/sessions/${lead}/messages`, {
     method: "POST",
     headers,
     body: JSON.stringify({
-      content: "Own the public API in api/\nand keep it green",
+      content: "Review the first open change",
       requestId: crypto.randomUUID(),
     }),
   });
 
   expect(prompted.status).toBe(202);
   await expect
-    .poll(async () => (await owner().remoteFact(lead))?.row.area, {
+    .poll(async () => (await owner().remoteFact(lead))?.row.scopeDescription, {
       timeout: 20_000,
       interval: 100,
     })
@@ -642,10 +652,10 @@ it("keeps orchestrator and its area only as owner's own record states them", asy
 
   if (leadFacts === undefined) throw new Error("the orchestrator pushed no facts");
 
-  const { orchestrator: _pushed, area: _pushedArea, ...older } = leadFacts.row;
+  const { orchestrator: _pushed, scopeDescription: _pushedScope, ...older } = leadFacts.row;
 
   expect(leadFacts.row.orchestrator).toBe(true);
-  expect(leadFacts.row.area).toBe("Own the public API in api/");
+  expect(leadFacts.row.scopeDescription).toBe("Own the public API in api/");
   expect(await stored("owner", sessionOriginKey(lead))).toMatchObject({ orchestrator: true });
 
   await abortAllDurableObjects();
@@ -660,7 +670,7 @@ it("keeps orchestrator and its area only as owner's own record states them", asy
   const kept = await stored<SessionFacts>("owner", remoteFactsKey(lead));
 
   expect(kept?.row.orchestrator).toBe(true);
-  expect(kept?.row.area).toBeUndefined();
+  expect(kept?.row.scopeDescription).toBeUndefined();
   expect((await listed(lead))?.orchestrator).toBe(true);
 }, 60_000);
 

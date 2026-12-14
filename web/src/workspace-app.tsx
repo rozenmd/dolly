@@ -10,6 +10,7 @@ import {
   InboxArrowDownIcon,
   PencilSquareIcon,
   PlusIcon,
+  MapIcon,
 } from "@heroicons/react/24/outline";
 import { PinIcon, Sidebar } from "./components/sidebar";
 import { IssueProjectPicker, IssuesView, useIssueTracker } from "./components/issues";
@@ -22,6 +23,7 @@ import { TitleEditor, useTitleEdit } from "./components/title-editor";
 import { ChatGPTLogin } from "./components/chatgpt-login";
 import { GitHubSetup, GitHubSignIn } from "./components/github";
 import { GetStarted } from "./components/get-started";
+import { OrchestratorScope } from "./components/orchestrator-scope";
 import { NewSessionComposer } from "./components/new-session";
 import { SessionImagePreview } from "./components/image-preview";
 import {
@@ -184,6 +186,7 @@ export function WorkspaceApp() {
 
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const [scopeEditor, setScopeEditor] = useState<string>();
   const [modal, setModal] = useState<"chatgpt" | "new" | "import" | null>(null);
 
   const [joining, setJoining] = useState<string>();
@@ -1812,6 +1815,14 @@ export function WorkspaceApp() {
                         <PencilSquareIcon />
                       </IconButton>
                     )}
+                    {session?.orchestrator && !session.chief && !feed && (
+                      <IconButton
+                        label="Edit orchestrator scope"
+                        onClick={() => setScopeEditor(session.id)}
+                      >
+                        <MapIcon />
+                      </IconButton>
+                    )}
                     {session && !feed && session.parentId && !parent?.chief && (
                       <IconButton
                         label={session.kept ? "Remove workspace tab" : "Keep as workspace tab"}
@@ -2078,6 +2089,24 @@ export function WorkspaceApp() {
                 </>
               )}
             </Modal>
+          )}
+          {session?.orchestrator && !session.chief && !feed && scopeEditor === session.id && (
+            <OrchestratorScope
+              key={session.id}
+              session={session}
+              onClose={() => setScopeEditor(undefined)}
+              onSaved={(scopeDescription) => {
+                updateSessions((current) =>
+                  current.map((item) => {
+                    if (item.id !== session.id) return item;
+                    const { area: _legacy, ...row } = item;
+
+                    return { ...row, scopeDescription };
+                  }),
+                );
+                setScopeEditor(undefined);
+              }}
+            />
           )}
           {modal === "new" && (
             <NewSessionComposer

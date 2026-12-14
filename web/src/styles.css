@@ -3052,6 +3052,14 @@ code.summary-label {
   max-width: 100%;
   justify-self: start;
 }
+.new-session-scope {
+  display: grid;
+  gap: 6px;
+  padding: 0 8px;
+}
+.orchestrator-legacy-scope {
+  overflow-wrap: anywhere;
+}
 .new-session-fields textarea {
   min-height: 150px;
   resize: none;

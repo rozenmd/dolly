@@ -270,6 +270,7 @@ export type SessionMetadata = {
   autoTitled?: boolean;
 
   orchestrator?: boolean;
+  scopeDescription?: string;
 
   chief?: boolean;
 

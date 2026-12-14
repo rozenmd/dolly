@@ -538,7 +538,12 @@ export async function buildSessionRow(
     ...(parentId && { parentId }),
     ...((parent || preload.spawned) && metadata?.kept && { kept: true }),
     ...(metadata?.orchestrator && { orchestrator: true }),
-    ...(metadata?.orchestrator && transcript?.title && { area: transcript.title }),
+    ...(metadata?.orchestrator &&
+      (metadata.scopeDescription === undefined
+        ? transcript?.title && { area: transcript.title }
+        : metadata.scopeDescription && {
+            scopeDescription: redact(metadata.scopeDescription, secrets),
+          })),
     ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
 
     ...(isReadOnly(workspace) &&
