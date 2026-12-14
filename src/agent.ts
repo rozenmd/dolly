@@ -11376,6 +11376,7 @@ export class Agent extends DurableObject<Env> {
               this.role === "session" &&
               this.adopted !== undefined &&
               this.unscopedInstructionSession(this.adopted.conversation),
+            () => this.hasStoredInstructionExclusion(),
           ),
           registry,
           settings: {
@@ -20855,12 +20856,18 @@ export class Agent extends DurableObject<Env> {
     return this.excludedInstructions(origin).exclusion;
   }
 
+  private hasStoredInstructionExclusion() {
+    return (
+      this.role === "session" &&
+      (this.adopted?.kind === "automation" ||
+        this.adopted?.kind === "github" ||
+        this.adopted?.inheritedInstructionExclusion !== undefined)
+    );
+  }
+
   private unscopedInstructionSession(id: ConversationId) {
     return this.role === "session"
-      ? this.adopted?.kind === "automation" ||
-          this.adopted?.kind === "github" ||
-          this.adopted?.inheritedInstructionExclusion !== undefined ||
-          this.instructionAudiences.get(id)?.allowed === false
+      ? this.hasStoredInstructionExclusion() || this.instructionAudiences.get(id)?.allowed === false
       : this.unscopedInstructionSessions.has(id);
   }
 

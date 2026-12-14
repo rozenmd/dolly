@@ -115,6 +115,7 @@ export class InstructionRequests {
     models: Models,
     check: (session: string, purpose: "summary" | "deferred") => Promise<string | null>,
     isExcludedHost: () => boolean = () => false,
+    hasStoredExclusion: () => boolean = () => false,
   ): Models {
     const compatible = withClientIdentity(models, {});
 
@@ -145,7 +146,7 @@ export class InstructionRequests {
           ...(approval.fullPrompt && { disableContinuation: true }),
         });
 
-        if (session === undefined) return stream;
+        if (session === undefined || (approval.unscoped && hasStoredExclusion())) return stream;
         const fence = approval.unscoped ? "unscoped" : session;
         const output = createAssistantMessageEventStream();
         void (async () => {
@@ -195,7 +196,10 @@ export class InstructionRequests {
       fetchDeferred: async (model, handle, options) => {
         const bound = unpin(handle);
 
-        if (bound === undefined) return failure(model, changed);
+        if (bound === undefined)
+          return hasStoredExclusion()
+            ? compatible.fetchDeferred(model, handle, options)
+            : failure(model, changed);
 
         if (bound.session === "unscoped") {
           const result = await compatible.fetchDeferred(model, bound.handle, options);

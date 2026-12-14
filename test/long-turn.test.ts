@@ -1463,6 +1463,74 @@ it("revalidates cross-host policy edits without another warm owner provenance RP
   expect(requests.slice(1).map((payload) => occurrences(payload, second))).toEqual([1, 1]);
 });
 
+it("returns the provider stream and polls raw deferred handles on durably excluded hosts", async () => {
+  const registry = createModels();
+  const model = anthropicProvider().getModels()[0];
+
+  if (model === undefined) throw new Error("Anthropic fixture model not found");
+
+  const handle = {
+    provider: model.provider,
+    api: model.api,
+    modelId: model.id,
+    id: "excluded-pending",
+    data: { fixture: true },
+  };
+
+  const pending: AssistantMessage = {
+    role: "assistant",
+    provider: model.provider,
+    api: model.api,
+    model: model.id,
+    stopReason: "deferred",
+    timestamp: Date.now(),
+    content: [],
+    deferred: handle,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  };
+
+  const stream = createAssistantMessageEventStream();
+  stream.end(pending);
+  vi.spyOn(registry, "streamSimple").mockReturnValue(stream);
+
+  const fetchDeferred = vi.spyOn(registry, "fetchDeferred").mockResolvedValue(pending);
+  const checkEpoch = vi.fn(async () => null);
+  const fence = new InstructionRequests();
+
+  const wrapped = fence.wrap(
+    registry,
+    checkEpoch,
+    () => true,
+    () => true,
+  );
+
+  const ordinary = fence.wrap(registry, checkEpoch);
+  const messages = fence.allowUnscoped([{ role: "system", content: "", timestamp: Date.now() }]);
+  const context = { messages };
+  const options = { sessionId: "excluded-provider-session" };
+
+  expect(wrapped.streamSimple(model, context, options)).toBe(stream);
+  expect(await wrapped.fetchDeferred(model, handle)).toBe(pending);
+
+  const legacy = ordinary.streamSimple(model, context, options);
+
+  expect(legacy).not.toBe(stream);
+  const { deferred } = await legacy.result();
+
+  if (deferred === undefined) throw new Error("Missing legacy deferred handle");
+  expect((await wrapped.fetchDeferred(model, deferred)).deferred).toEqual(deferred);
+  expect(await ordinary.fetchDeferred(model, handle)).toMatchObject({ stopReason: "error" });
+  expect(fetchDeferred.mock.calls.map(([, deferred]) => deferred)).toEqual([handle, handle]);
+  expect(checkEpoch).not.toHaveBeenCalled();
+});
+
 it.each(["edit", "reset"] as const)(
   "discards a deferred provider result superseded by %s",
   async (change) => {
