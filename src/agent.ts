@@ -11513,7 +11513,14 @@ export class Agent extends DurableObject<Env> {
               const resolved = await resolveAttachments(
                 this.env.SCREENSHOTS,
                 repairToolDeclarations(input),
-              );
+              ).catch(() => undefined);
+
+              if (resolved === undefined)
+                return {
+                  messages: this.instructionRequests.refuse(
+                    "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
+                  ),
+                };
 
               return {
                 messages: unscoped

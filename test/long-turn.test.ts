@@ -1397,6 +1397,86 @@ it.each(["source_missing", "home_mismatch"] as const)(
   },
 );
 
+it.each(["recovered", "exhausted", "missing", "other"] as const)(
+  "handles attachment head failures without instruction refusal telemetry (%s)",
+  async (scenario) => {
+    const id = await claudeSession();
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "Attachments received" }], "end_turn"),
+    );
+
+    const refusals = captureInstructionRefusals();
+    const headKeys: string[] = [];
+    const getKeys: string[] = [];
+    const data = [btoa("first image"), btoa("second image")];
+    const rateLimit = "head: Reduce your rate of simultaneous reads on the same object. (10058)";
+
+    await runInDurableObject(await agentFor(env, id), (agent) => {
+      const bucket = agent["env"].SCREENSHOTS;
+      const head = bucket.head.bind(bucket);
+      const get = bucket.get.bind(bucket);
+      vi.spyOn(bucket, "head").mockImplementation(async (key) => {
+        headKeys.push(key);
+
+        if (headKeys[0] === key) return head(key);
+
+        if (scenario === "missing") return null;
+
+        if (scenario === "other") throw new Error("head: Unexpected storage error (10059)");
+
+        if (scenario === "exhausted")
+          throw Object.assign(new Error("Concurrent R2 reads"), { code: 10058 });
+
+        if (headKeys.length === 2) throw new Error(rateLimit);
+
+        return head(key);
+      });
+      vi.spyOn(bucket, "get").mockImplementation(async (key) => {
+        getKeys.push(key);
+
+        return get(key);
+      });
+    });
+
+    const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: "Review these attachments",
+        images: data.map((image) => ({ mimeType: "image/png", data: image })),
+        requestId: crypto.randomUUID(),
+      }),
+    });
+
+    expect(sent.status).toBe(202);
+
+    if (scenario === "recovered") {
+      await finished(id, "Attachments received");
+      expect(requests).toHaveLength(1);
+
+      for (const image of data) expect(JSON.stringify(requests[0])).toContain(image);
+      expect(getKeys).toHaveLength(2);
+      expect(new Set(getKeys).size).toBe(2);
+      expect(headKeys).toEqual([...getKeys, getKeys[1]]);
+    } else {
+      await expect
+        .poll(async () => live(await readSession(id))?.runFailure?.detail)
+        .toBe(
+          "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
+        );
+      expect(requests).toHaveLength(0);
+      expect(getKeys).toEqual([headKeys[0]]);
+      expect(headKeys).toHaveLength(scenario === "exhausted" ? 3 : 2);
+      expect(headKeys[1]).not.toBe(headKeys[0]);
+
+      if (scenario === "exhausted") expect(headKeys[2]).toBe(headKeys[1]);
+    }
+
+    expect(refusals()).toEqual([]);
+  },
+);
+
 it.each([true, false])(
   "logs only a final refusal after both retry paths (heads recover=%s)",
   async (recover) => {

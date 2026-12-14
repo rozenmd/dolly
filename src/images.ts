@@ -70,6 +70,24 @@ const DEFAULT_BUDGET = {
   pages: MAX_DOCUMENT_PAGES,
 };
 
+async function headAttachment(bucket: R2Bucket, key: string) {
+  try {
+    return await bucket.head(key);
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      (!("code" in error && error.code === 10058) &&
+        error.message !==
+          "head: Reduce your rate of simultaneous reads on the same object. (10058)")
+    )
+      throw error;
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 50 + Math.floor(Math.random() * 101)));
+
+    return bucket.head(key);
+  }
+}
+
 export async function resolveAttachments(
   bucket: R2Bucket,
   messages: readonly Message[],
@@ -86,7 +104,7 @@ export async function resolveAttachments(
 
     if (!required && full) return { type: "text", text: omittedDocument(attached.name) };
 
-    const head = await bucket.head(attached.reference.slice(5));
+    const head = await headAttachment(bucket, attached.reference.slice(5));
 
     if (!head) return { type: "text", text: missingDocument(attached.name) };
 
@@ -118,7 +136,7 @@ export async function resolveAttachments(
 
     const key = block.data.slice(5);
 
-    const head = await bucket.head(key);
+    const head = await headAttachment(bucket, key);
 
     if (!head) throw new Error("Screenshot is missing from R2");
 
