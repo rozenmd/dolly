@@ -19,7 +19,7 @@ export default defineConfig({
           DOLLY_TEST: "1",
           PR_SCREENSHOTS_URL: "https://public-test.r2.dev",
         },
-        r2Buckets: ["SCREENSHOTS", "PR_SCREENSHOTS", "DEPENDENCY_CACHE"],
+        r2Buckets: ["SCREENSHOTS", "PR_SCREENSHOTS", "DEPENDENCY_CACHE", "INSTRUCTIONS"],
         durableObjects: {
           AGENT: { className: "Agent", useSQLite: true },
           AUTH: { className: "Auth", useSQLite: true },
