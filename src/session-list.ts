@@ -138,6 +138,28 @@ type Conversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
 const transcriptSummaryKey = (id: ConversationId) => `session-transcript-summary:${id}`;
 
+export async function recordedTaskPull(storage: DurableObjectStorage, id: ConversationId) {
+  const createdKey = `session-created-pr:${id}`;
+  const transcriptKey = transcriptSummaryKey(id);
+
+  const records = await storage.get<PullRequestRef | TranscriptSummary>([
+    createdKey,
+    transcriptKey,
+  ]);
+
+  const created = records.get(createdKey);
+  const transcript = records.get(transcriptKey);
+
+  const pull =
+    created && "repository" in created
+      ? created
+      : transcript && "tip" in transcript
+        ? transcript.pullRequest
+        : undefined;
+
+  return pull === undefined ? [] : [{ repository: pull.repository, number: pull.number }];
+}
+
 async function getMany<T>(storage: DurableObjectStorage, keys: readonly string[]) {
   const found = new Map<string, T>();
 

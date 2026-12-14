@@ -28,6 +28,7 @@ const png =
 const hash = "a".repeat(64);
 
 type Prompt = {
+  taskMode?: "new";
   content: string;
   requestId: string;
   images?: { mimeType: string; data: string; name?: string }[];
@@ -486,3 +487,47 @@ test("an acknowledged send keeps its sidebar row on remount without certifying i
 
   await expect.poll(async () => (await cached())?.proof?.version).toBe(40);
 });
+
+for (const width of [1440, 390]) {
+  test(`keeps New task after a 409 and returns to Continue after one accepted send at ${width}px`, async ({
+    page,
+  }) => {
+    let attempts = 0;
+    const reason = "Finish or stop the current run and clear queued messages to start a new task.";
+
+    const fixture = await mock(page, { entries: [], docs: {} }, () =>
+      ++attempts === 1 ? { status: 409, error: reason } : undefined,
+    );
+
+    const { prompt, composer, send, pending } = await open(page, width);
+    const mode = composer.locator('select[aria-label="Task mode"]');
+    await expect(mode).toHaveValue("continue");
+    await mode.evaluate((element) => {
+      if (!(element instanceof HTMLSelectElement)) throw new Error("Task control is not a select");
+      element.value = "new";
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await expect(mode).toHaveValue("new");
+    const newTask = composer.getByRole("button", { name: "Send new task" });
+    await prompt.fill("Separate task");
+    await newTask.click();
+    await expect(pending).toHaveCount(1);
+    await expect.poll(() => fixture.sent.length).toBe(1);
+    await expect(mode).toBeDisabled();
+    fixture.gates[0].release();
+    await expect(page.getByText(reason)).toBeVisible();
+    await expect(prompt).toHaveValue("Separate task");
+    await expect(mode).toHaveValue("new");
+    await newTask.click();
+    await expect.poll(() => fixture.sent.length).toBe(2);
+    expect(fixture.sent[1]).toEqual(fixture.sent[0]);
+    expect(fixture.sent[1]?.taskMode).toBe("new");
+    fixture.gates[1].release();
+    await expect(mode).toHaveValue("continue");
+    await prompt.fill("Continue this task");
+    await send.click();
+    await expect.poll(() => fixture.sent.length).toBe(3);
+    expect(fixture.sent[2]?.taskMode).toBeUndefined();
+    fixture.gates[2].release();
+  });
+}

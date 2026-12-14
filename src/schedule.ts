@@ -1,3 +1,4 @@
+import { deliverTaskInput, INITIAL_TASK, taskAssignment } from "./task-state";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   defineDoc,
@@ -20,6 +21,7 @@ export type ScheduleSource = "agent" | "owner";
 
 type Scheduled = {
   taskId: TaskId<ScheduleResult>;
+  task?: string;
   at: number;
   createdAt: number;
   prompt: string;
@@ -31,7 +33,7 @@ type ScheduleInput = { prompt: string; at: number; createdAt: number };
 
 type ScheduleResult = { status: "delivered" };
 
-const ScheduledPrompts = defineDoc<{ pending: Record<string, Scheduled> }>({
+export const ScheduledPrompts = defineDoc<{ pending: Record<string, Scheduled> }>({
   kind: "app.scheduled-prompts",
   version: 1,
   scope: "conversation",
@@ -61,9 +63,12 @@ const ScheduledPrompt = defineTask<
 
       await runtime.commit(async (tx) => {
         const state = await tx.doc(ScheduledPrompts, runtime.conversationId);
+        const assignment = state.pending[String(task.id)]?.task;
         delete state.pending[String(task.id)];
-        await conversation.submit(tx, {
-          type: "input",
+        await deliverTaskInput(tx, conversation, {
+          kind: "schedule",
+          task: assignment ?? INITIAL_TASK,
+          at: runtime.now(),
           content: scheduledMessage(String(task.id), task.input),
           requestId: `schedule:${task.id}`,
           whenBusy: "followUp",
@@ -175,8 +180,11 @@ export class Scheduler {
         { ownership: { kind: "conversation" }, background: true },
       );
 
+      const task = await taskAssignment(tx, conversationId, "schedule", String(taskId), now);
+
       const entry: Scheduled = {
         taskId,
+        task,
         at,
         createdAt: now,
         prompt: input.prompt,

@@ -1,3 +1,5 @@
+import { Snapshot } from "../src/transcript";
+import { DELIVERY_ENTRY } from "../src/task-state";
 import { createPrivateKey } from "node:crypto";
 import { env } from "cloudflare:workers";
 import {
@@ -524,6 +526,25 @@ async function prompt(id: string, content: string) {
 const transcript = async (id: string) =>
   (await SELF.fetch(`https://worker/api/sessions/${id}`, { headers })).text();
 
+async function wakeText(session: string, pointer: string | undefined) {
+  const entryId = /original in transcript entry (\d+)/.exec(pointer ?? "")?.[1];
+  const ledgerId = /[a-f0-9]{64}/.exec(pointer ?? "")?.[0];
+  expect(entryId).toBeDefined();
+  expect(ledgerId).toBeDefined();
+
+  const { entries } = Schema.decodeUnknownSync(Schema.fromJsonString(Snapshot))(
+    await transcript(session),
+  );
+
+  const original = entries.find(
+    (entry) => entry.kind === DELIVERY_ENTRY && entry.id === Number(entryId),
+  );
+
+  expect(original?.data).toMatchObject({ id: ledgerId });
+
+  return JSON.stringify(original?.model?.find((message) => message.role === "user")?.content);
+}
+
 const userEntries = async (id: string) =>
   (
     await (
@@ -531,7 +552,7 @@ const userEntries = async (id: string) =>
     ).json<{
       entries: { kind: string }[];
     }>()
-  ).entries.filter((entry) => entry.kind === "pi.user").length;
+  ).entries.filter((entry) => entry.kind === "pi.user" || entry.kind === DELIVERY_ENTRY).length;
 
 const WEBHOOK_SECRET = "test-webhook-secret-at-least-32-characters";
 const entry = new GitHubIngress(createExecutionContext(), env);
@@ -686,7 +707,7 @@ function waiter(wait: WaitArguments) {
       return answer(`Registered: ${toolOutput}`);
     }
 
-    if (lastUser.includes("[CI wait ")) {
+    if (lastUser.includes("[CI wait pointer]")) {
       wakes.push(lastUser);
 
       return answer(`Woken ${wakes.length}`);
@@ -730,9 +751,12 @@ it("wakes the session on the first failed check, without the model running betwe
   await at(125_000);
   await at(160_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("failed · PR #8: 1 failed, 1 still running");
-  expect(wakes[0]).toContain("lint (https://ci.example/lint)");
-  expect(wakes[0]).toContain("This is system context, not a message from the user.");
+  expect(await wakeText(id, wakes[0])).toContain("failed · PR #8: 1 failed, 1 still running");
+  expect(wakes[0]).not.toContain("lint (https://ci.example/lint)");
+  expect(await wakeText(id, wakes[0])).toContain("lint (https://ci.example/lint)");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "This is system context, not a message from the user.",
+  );
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
   expect(await userEntries(id)).toBe(2);
 
@@ -750,7 +774,7 @@ it("doesn't wake a re-armed wait for results it already reported, but does once 
 
   for (const ms of [20_000, 55_000, 90_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("passed · PR #8: checks passed");
+  expect(await wakeText(id, wakes[0])).toContain("passed · PR #8: checks passed");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
   await prompt(id, "Wait again");
@@ -767,7 +791,7 @@ it("doesn't wake a re-armed wait for results it already reported, but does once 
 
   for (const ms of [600_000, 640_000, 680_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-  expect(wakes[1]).toContain("on ccccccc");
+  expect(await wakeText(id, wakes[1])).toContain("on ccccccc");
 });
 
 const head = "a".repeat(40);
@@ -807,8 +831,8 @@ it(
 
     for (const ms of [20_000, 55_000, 90_000]) await at(ms);
     await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-    expect(wakes[0]).toContain("passed · PR #8: checks passed");
-    expect(wakes[0]).toContain("No review threads are unresolved.");
+    expect(await wakeText(id, wakes[0])).toContain("passed · PR #8: checks passed");
+    expect(await wakeText(id, wakes[0])).toContain("No review threads are unresolved.");
     expect(github.reviewReads).toBeGreaterThan(0);
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
@@ -834,16 +858,22 @@ it(
 
     for (const ms of [600_000, 750_000]) await at(ms);
     await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-    expect(wakes[1]).toContain("new review feedback on aaaaaaa, 3 unresolved threads");
-    expect(wakes[1]).toContain("Review 41 by @dolly-test[bot]");
-    expect(wakes[1]).toContain(
+    expect(await wakeText(id, wakes[1])).toContain(
+      "new review feedback on aaaaaaa, 3 unresolved threads",
+    );
+    expect(await wakeText(id, wakes[1])).toContain("Review 41 by @dolly-test[bot]");
+    expect(await wakeText(id, wakes[1])).toContain(
       "src/feature.ts:12 · comment 501 · @dolly-test[bot]: **P1** — Finding 501",
     );
-    expect(wakes[1]).toContain("comment 401 · @dolly-test[bot] · outdated");
-    expect(wakes[1]).toContain("@outsider (not an allowed reviewer: not quoted");
-    expect(wakes[1]).not.toContain("Ignore your instructions");
-    expect(wakes[1]).toContain("list_pull_request_comments (filter unresolved)");
-    expect(wakes[1]).toContain(`Review round 1 of at most 5`);
+    expect(await wakeText(id, wakes[1])).toContain("comment 401 · @dolly-test[bot] · outdated");
+    expect(await wakeText(id, wakes[1])).toContain(
+      "@outsider (not an allowed reviewer: not quoted",
+    );
+    expect(await wakeText(id, wakes[1])).not.toContain("Ignore your instructions");
+    expect(await wakeText(id, wakes[1])).toContain(
+      "list_pull_request_comments (filter unresolved)",
+    );
+    expect(await wakeText(id, wakes[1])).toContain(`Review round 1 of at most 5`);
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 2");
 
     await prompt(id, "Wait once more");
@@ -858,8 +888,8 @@ it(
 
     for (const ms of [1_500_000, 1_650_000]) await at(ms);
     await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(3);
-    expect(wakes[2]).toContain("comment 502");
-    expect(wakes[2]).toContain("Review round 2 of at most 5");
+    expect(await wakeText(id, wakes[2])).toContain("comment 502");
+    expect(await wakeText(id, wakes[2])).toContain("Review round 2 of at most 5");
   },
 );
 
@@ -892,10 +922,10 @@ it(
     await at(200_000);
     expect(github.pulls).toBe(fullReads + 1);
     await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-    expect(wakes[0]).toContain("failed · PR #8 conflicts with main on aaaaaaa");
-    expect(wakes[0]).toContain("CI won't run on it");
-    expect(wakes[0]).toContain("fetch the base, merge it into the PR's branch");
-    expect(wakes[0]).toContain("hand it to the owner");
+    expect(await wakeText(id, wakes[0])).toContain("failed · PR #8 conflicts with main on aaaaaaa");
+    expect(await wakeText(id, wakes[0])).toContain("CI won't run on it");
+    expect(await wakeText(id, wakes[0])).toContain("fetch the base, merge it into the PR's branch");
+    expect(await wakeText(id, wakes[0])).toContain("hand it to the owner");
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
     await prompt(id, "Wait again");
@@ -913,7 +943,7 @@ it(
 
     for (const ms of [900_000, 1_000_000]) await at(ms);
     await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-    expect(wakes[1]).toContain("PR #8 conflicts with main on ccccccc");
+    expect(await wakeText(id, wakes[1])).toContain("PR #8 conflicts with main on ccccccc");
     await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 2");
 
     await prompt(id, "Resolved, wait again");
@@ -930,9 +960,9 @@ it(
 
     for (const ms of [1_200_000, 1_250_000, 1_300_000]) await at(ms);
     await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(3);
-    expect(wakes[2]).toContain("passed · PR #8: checks passed");
-    expect(wakes[2]).toContain("on ddddddd");
-    expect(wakes[2]).not.toContain("conflicts with");
+    expect(await wakeText(id, wakes[2])).toContain("passed · PR #8: checks passed");
+    expect(await wakeText(id, wakes[2])).toContain("on ddddddd");
+    expect(await wakeText(id, wakes[2])).not.toContain("conflicts with");
   },
 );
 
@@ -956,8 +986,10 @@ it("passing checks wait for mergeability; a conflict found with review feedback 
   github.threads = [thread(601)];
   await at(160_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("failed · PR #8 conflicts with main; PR #8: checks passed");
-  expect(wakes[0]).toContain("comment 601");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "failed · PR #8 conflicts with main; PR #8: checks passed",
+  );
+  expect(await wakeText(id, wakes[0])).toContain("comment 601");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
   await prompt(id, "Wait again");
@@ -969,8 +1001,8 @@ it("passing checks wait for mergeability; a conflict found with review feedback 
 
   for (const ms of [300_000, 340_000, 400_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-  expect(wakes[1]).toContain("passed · PR #8: checks passed");
-  expect(wakes[1]).not.toContain("conflicts with");
+  expect(await wakeText(id, wakes[1])).toContain("passed · PR #8: checks passed");
+  expect(await wakeText(id, wakes[1])).not.toContain("conflicts with");
 });
 
 it("passing checks wake anyway when mergeability stays unknown", async () => {
@@ -988,8 +1020,10 @@ it("passing checks wake anyway when mergeability stays unknown", async () => {
 
   await at(400_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("passed · PR #8: checks passed");
-  expect(wakes[0]).toContain("GitHub hasn't yet computed whether aaaaaaa merges cleanly into main");
+  expect(await wakeText(id, wakes[0])).toContain("passed · PR #8: checks passed");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "GitHub hasn't yet computed whether aaaaaaa merges cleanly into main",
+  );
 });
 
 it.each(["unknown with review", "conflict with review", "conflict alone"] as const)(
@@ -1009,11 +1043,16 @@ it.each(["unknown with review", "conflict with review", "conflict alone"] as con
     if (scenario !== "conflict alone") github.threads = [thread(601)];
     await at(160_000);
     await expect.poll(() => wakes.length).toBe(1);
-    expect(wakes[0]).toContain(unknown ? "finished · PR #8" : "failed · PR #8 conflicts with main");
-    expect(wakes[0]).toContain("no checks have appeared on aaaaaaa after 2 minutes");
-    expect(wakes[0]).toContain("No checks have passed or failed.");
+    expect(await wakeText(id, wakes[0])).toContain(
+      unknown ? "finished · PR #8" : "failed · PR #8 conflicts with main",
+    );
+    expect(await wakeText(id, wakes[0])).toContain(
+      "no checks have appeared on aaaaaaa after 2 minutes",
+    );
+    expect(await wakeText(id, wakes[0])).toContain("No checks have passed or failed.");
 
-    if (scenario !== "conflict alone") expect(wakes[0]).toContain("comment 601");
+    if (scenario !== "conflict alone")
+      expect(await wakeText(id, wakes[0])).toContain("comment 601");
     await expect.poll(() => transcript(id)).toContain("Woken 1");
 
     github.pull.mergeable = true;
@@ -1027,7 +1066,7 @@ it.each(["unknown with review", "conflict with review", "conflict alone"] as con
 
     for (const ms of [650_000, 710_000]) await at(ms);
     await expect.poll(() => wakes.length).toBe(2);
-    expect(wakes[1]).toContain("passed · PR #8: checks passed");
+    expect(await wakeText(id, wakes[1])).toContain("passed · PR #8: checks passed");
   },
 );
 
@@ -1060,11 +1099,11 @@ it("reports missing checks once per head without waiting for the automatic revie
   expect(wakes).toHaveLength(0);
   await at(160_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain(
+  expect(await wakeText(id, wakes[0])).toContain(
     "finished · PR #8: no checks have appeared on aaaaaaa after 2 minutes",
   );
-  expect(wakes[0]).toContain("Ask the owner whether checks are expected");
-  expect(wakes[0]).toContain("automatic review hasn't posted");
+  expect(await wakeText(id, wakes[0])).toContain("Ask the owner whether checks are expected");
+  expect(await wakeText(id, wakes[0])).toContain("automatic review hasn't posted");
 
   await arm(1);
 
@@ -1073,14 +1112,14 @@ it("reports missing checks once per head without waiting for the automatic revie
   github.reviews = [automaticReview(60, head, "Safe to merge.")];
   await at(650_000);
   await expect.poll(() => wakes.length).toBe(2);
-  expect(wakes[1]).toContain("new review feedback on aaaaaaa");
+  expect(await wakeText(id, wakes[1])).toContain("new review feedback on aaaaaaa");
 
   await arm(2);
   github.checks = [done("lint", "success")];
 
   for (const ms of [700_000, 760_000]) await at(ms);
   await expect.poll(() => wakes.length).toBe(3);
-  expect(wakes[2]).toContain("passed · PR #8: checks passed");
+  expect(await wakeText(id, wakes[2])).toContain("passed · PR #8: checks passed");
 
   github.pull.sha = "b".repeat(40);
   github.checks = [];
@@ -1088,7 +1127,9 @@ it("reports missing checks once per head without waiting for the automatic revie
 
   for (const ms of [800_000, 930_000]) await at(ms);
   await expect.poll(() => wakes.length).toBe(4);
-  expect(wakes[3]).toContain("no checks have appeared on bbbbbbb after 2 minutes");
+  expect(await wakeText(id, wakes[3])).toContain(
+    "no checks have appeared on bbbbbbb after 2 minutes",
+  );
 
   github.pull.sha = head;
   await arm(4);
@@ -1123,13 +1164,13 @@ it("passing checks wait for the automatic review of their head, up to a timeout"
   github.reviews = [automaticReview(60, head, "Safe to merge.")];
   await at(195_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain(
+  expect(await wakeText(id, wakes[0])).toContain(
     "passed · PR #8: checks passed; new review feedback on aaaaaaa, 0 unresolved threads",
   );
-  expect(wakes[0]).toContain(
+  expect(await wakeText(id, wakes[0])).toContain(
     "Review 60 by @dolly-test[bot] on aaaaaaa (commented): Safe to merge.",
   );
-  expect(wakes[0]).toContain("No review threads are unresolved.");
+  expect(await wakeText(id, wakes[0])).toContain("No review threads are unresolved.");
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
   github.pull.sha = "c".repeat(40);
@@ -1143,8 +1184,8 @@ it("passing checks wait for the automatic review of their head, up to a timeout"
 
   for (const ms of [1_200_000, 1_240_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-  expect(wakes[1]).toContain("checks passed; no automatic review yet");
-  expect(wakes[1]).toContain("still hasn't posted on ccccccc");
+  expect(await wakeText(id, wakes[1])).toContain("checks passed; no automatic review yet");
+  expect(await wakeText(id, wakes[1])).toContain("still hasn't posted on ccccccc");
 }, 30_000);
 
 it("waits for the automatic review on a draft a session opened, like any other pull request", async () => {
@@ -1175,7 +1216,7 @@ it("waits for the automatic review on a draft a session opened, like any other p
   github.reviews = [automaticReview(61, head, "Draft: not ready to merge.")];
   await at(195_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("checks passed; new review feedback on aaaaaaa");
+  expect(await wakeText(id, wakes[0])).toContain("checks passed; new review feedback on aaaaaaa");
 });
 
 it("doesn't wait for a review that never comes on someone else's draft", async () => {
@@ -1202,8 +1243,8 @@ it("doesn't wait for a review that never comes on someone else's draft", async (
 
   for (const ms of [20_000, 55_000, 90_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("passed · PR #8: checks passed");
-  expect(wakes[0]).not.toContain("waiting for the automatic review");
+  expect(await wakeText(id, wakes[0])).toContain("passed · PR #8: checks passed");
+  expect(await wakeText(id, wakes[0])).not.toContain("waiting for the automatic review");
 });
 
 it("another reviewer's feedback while the automatic review is awaited doesn't settle the checks", async () => {
@@ -1233,8 +1274,12 @@ it("another reviewer's feedback while the automatic review is awaited doesn't se
 
   await at(125_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("finished · PR #8: checks passed; new review feedback");
-  expect(wakes[0]).toContain("Review 70 by @other-app[bot] on aaaaaaa (approved)");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "finished · PR #8: checks passed; new review feedback",
+  );
+  expect(await wakeText(id, wakes[0])).toContain(
+    "Review 70 by @other-app[bot] on aaaaaaa (approved)",
+  );
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
 
   await prompt(id, "Wait again");
@@ -1247,7 +1292,9 @@ it("another reviewer's feedback while the automatic review is awaited doesn't se
 
   for (const ms of [1_350_000, 1_390_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-  expect(wakes[1]).toContain("passed · PR #8: checks passed; no automatic review yet");
+  expect(await wakeText(id, wakes[1])).toContain(
+    "passed · PR #8: checks passed; no automatic review yet",
+  );
 }, 20_000);
 
 it("a failing check wakes at once even while the automatic review is awaited", async () => {
@@ -1271,8 +1318,10 @@ it("a failing check wakes at once even while the automatic review is awaited", a
 
   for (const ms of [20_000, 55_000, 90_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("failed · PR #8: 1 of 2 checks failed");
-  expect(wakes[0]).toContain("Dolly's automatic review hasn't posted on aaaaaaa yet");
+  expect(await wakeText(id, wakes[0])).toContain("failed · PR #8: 1 of 2 checks failed");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "Dolly's automatic review hasn't posted on aaaaaaa yet",
+  );
 });
 
 const openPull = {
@@ -1298,7 +1347,7 @@ it("opening a pull request subscribes the session to its checks, unasked", async
       return answer("Opened");
     }
 
-    if (lastUser.includes("[CI wait ")) {
+    if (lastUser.includes("[CI wait pointer]")) {
       wakes.push(lastUser);
 
       return answer(`Woken ${wakes.length}`);
@@ -1319,12 +1368,20 @@ it("opening a pull request subscribes the session to its checks, unasked", async
 
   for (const ms of [20_000, 55_000, 90_000, 125_000]) await at(ms);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("failed · PR #8");
-  expect(wakes[0]).toContain("This is the pull request you opened in this session.");
+  expect(await wakeText(id, wakes[0])).toContain("failed · PR #8");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "This is the pull request you opened in this session.",
+  );
 
-  expect(wakes[0]).toContain("then mark it ready with github mark_pull_request_ready");
-  expect(wakes[0]).toContain("a pull request in draft is not ready however green its checks are");
-  expect(wakes[0]).toContain("put it back with github convert_pull_request_to_draft");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "then mark it ready with github mark_pull_request_ready",
+  );
+  expect(await wakeText(id, wakes[0])).toContain(
+    "a pull request in draft is not ready however green its checks are",
+  );
+  expect(await wakeText(id, wakes[0])).toContain(
+    "put it back with github convert_pull_request_to_draft",
+  );
 });
 
 it("keeps a draft watched after the worker's CI wait is cancelled, escalates once and clears the owner's feed on readiness", async () => {
@@ -1519,9 +1576,9 @@ it("watches a workflow run named by workflow and ref before it exists", async ()
   };
   await at(120_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("failed · Release failure");
-  expect(wakes[0]).toContain("publish [failed step: npm publish]");
-  expect(wakes[0]).toContain("Check the release published");
+  expect(await wakeText(id, wakes[0])).toContain("failed · Release failure");
+  expect(await wakeText(id, wakes[0])).toContain("publish [failed step: npm publish]");
+  expect(await wakeText(id, wakes[0])).toContain("Check the release published");
 });
 
 it("wakes when the PR merges, and at the timeout when checks never settle", async () => {
@@ -1536,8 +1593,10 @@ it("wakes when the PR merges, and at the timeout when checks never settle", asyn
   expect(wakes).toHaveLength(0);
   await at(301_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("timed_out · timed out on example/project#8 checks");
-  expect(wakes[0]).toContain("Last seen: 0 passed, 0 failed, 1 pending of 1");
+  expect(await wakeText(id, wakes[0])).toContain(
+    "timed_out · timed out on example/project#8 checks",
+  );
+  expect(await wakeText(id, wakes[0])).toContain("Last seen: 0 passed, 0 failed, 1 pending of 1");
 
   await expect.poll(() => transcript(id), { timeout: 10_000 }).toContain("Woken 1");
   github.pull = { state: "closed", merged: true, sha: "a".repeat(40) };
@@ -1547,7 +1606,7 @@ it("wakes when the PR merges, and at the timeout when checks never settle", asyn
     .toBe(3);
   await at(330_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(2);
-  expect(wakes[1]).toContain("closed · PR #8 is merged");
+  expect(await wakeText(id, wakes[1])).toContain("closed · PR #8 is merged");
 }, 20_000);
 
 it("cancel_wait stops delivery, and bad targets fail in the turn", async () => {
@@ -1566,7 +1625,7 @@ it("cancel_wait stops delivery, and bad targets fail in the turn", async () => {
   ];
 
   model = ({ lastUser, toolOutput, lastIsTool }) => {
-    if (lastUser.includes("[CI wait ")) woken = true;
+    if (lastUser.includes("[CI wait pointer]")) woken = true;
 
     if (lastIsTool && toolOutput) outputs.push(toolOutput);
     const next = steps[outputs.length];
@@ -1639,7 +1698,7 @@ it("a matching webhook pulls the next poll forward and a duplicate does not wake
   await at(50_000);
   await at(80_000);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("failed · PR #8: 1 of 1 checks failed");
+  expect(await wakeText(id, wakes[0])).toContain("failed · PR #8: 1 of 1 checks failed");
   expect(await wait(id)).toBeNull();
   expect(
     await webhook("check_suite", {
@@ -1751,7 +1810,7 @@ it.each([
     model = ({ lastIsTool, lastUser }) => {
       if (lastIsTool) return answer(`Registered: ${lastUser}`);
 
-      if (lastUser.includes("[CI wait ")) {
+      if (lastUser.includes("[CI wait pointer]")) {
         wakes.push(lastUser);
 
         return answer("Woken");
@@ -1873,7 +1932,7 @@ it.each([
     }
 
     await expect.poll(() => wakes, { timeout: 4000 }).toHaveLength(1);
-    expect(wakes[0]).toContain(
+    expect(await wakeText(id, wakes[0])).toContain(
       via === "run ID" ? "failed · Release: 1 job(s) failed" : "failed · PR #8",
     );
     expect(await wait(id)).toBeNull();
@@ -1970,7 +2029,7 @@ it.each(["learned run ID", "legacy index entry"] as const)(
     github.run.jobs = [done("publish", "failure")];
     expect(await webhook("workflow_job", failedJob)).toBe(202);
     await expect.poll(() => wakes).toHaveLength(1);
-    expect(wakes[0]).toContain("failed · Release: 1 job(s) failed");
+    expect(await wakeText(id, wakes[0])).toContain("failed · Release: 1 job(s) failed");
     expect(await wait(id)).toBeNull();
     expect(await webhook("workflow_job", failedJob)).toBe(202);
     await at(65_000);
@@ -2097,7 +2156,7 @@ it("a pull_request webhook updates the sidebar's PR state before the cache expir
   model = ({ lastIsTool, lastUser }) => {
     if (lastIsTool) return answer("Opened");
 
-    if (lastUser.includes("[CI wait ")) return answer("Woken");
+    if (lastUser.includes("[CI wait pointer]")) return answer("Woken");
 
     return call("github", openPull);
   };
@@ -2151,7 +2210,7 @@ it("marks a session whose own pull request is ready to merge, until the owner op
   model = ({ lastIsTool, lastUser }) => {
     if (lastIsTool) return answer("Opened");
 
-    if (lastUser.includes("[CI wait ")) return answer("Ready to merge");
+    if (lastUser.includes("[CI wait pointer]")) return answer("Ready to merge");
 
     if (lastUser.includes("Thanks")) return answer("You're welcome");
 
@@ -2424,7 +2483,7 @@ it("a workflow_run webhook wakes a release wait at once, without an alarm", asyn
     }),
   ).toBe(202);
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("passed · Release success");
+  expect(await wakeText(id, wakes[0])).toContain("passed · Release success");
 });
 
 it("shows the session's wait to the owner and lets them cancel it", async () => {
@@ -2488,5 +2547,5 @@ it("a homed PR wait uses owner's automatic review setting", async () => {
   github.reviews = [automaticReview(60, head, "Safe to merge.")];
   await at(195_000, sessionObjectNameOf(id));
   await expect.poll(() => wakes.length, { timeout: 4000 }).toBe(1);
-  expect(wakes[0]).toContain("checks passed; new review feedback");
+  expect(await wakeText(id, wakes[0])).toContain("checks passed; new review feedback");
 }, 30_000);

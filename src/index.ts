@@ -1,3 +1,4 @@
+import { TASK_MODES } from "./task-boundary";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
@@ -106,6 +107,7 @@ const PromptMessage = Schema.Struct({
   files: Schema.optional(Schema.Array(PromptFile).check(Schema.isMaxLength(MAX_FILES))),
 
   steer: Schema.optional(Schema.Boolean),
+  taskMode: Schema.optional(Schema.Literals(TASK_MODES)),
 }).check(
   Schema.makeFilter((message) =>
     message.content.length > 0 ||
@@ -1251,6 +1253,7 @@ app.post("/api/sessions/:id/messages", (c) =>
         parsed.images,
         parsed.documents,
         parsed.files,
+        parsed.taskMode,
       );
 
       if (!result) return c.json({ error: "Session not found" }, 404);

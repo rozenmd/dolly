@@ -1,3 +1,5 @@
+import { deliverTaskInput, RecentTaskDeliveries, TaskLedger } from "../src/task-state";
+import { Children } from "../src/coordination";
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -1083,6 +1085,7 @@ it.each([false, true])(
     const fresh = "SENTINEL_MANUAL_COMPACTION_NEW";
     const delayed = Promise.withResolvers<void>();
     const filler = "large answer ".repeat(3000);
+    const wake = "[Scheduled prompt fixture] SENTINEL_COMPACTION_WAKE_BODY";
 
     const requests = capturePolicyPayloads(async (round) => {
       if (round === 3) await delayed.promise;
@@ -1100,8 +1103,28 @@ it.each([false, true])(
     if (scope === undefined) throw new Error("Expected a scope address");
     const base = await editInstruction(id, "global", "AGENTS", null, old);
     await editInstruction(id, scope, "NOTES", null, old);
-    await prompt(id, "First range entry");
+    await runInDurableObject(agent, async (instance) => {
+      if (local === undefined) throw new Error("Session missing");
+
+      const handle = await instance["harness"].conversation(local, BACKGROUND_CONTEXT);
+
+      if (handle === undefined) throw new Error("Conversation missing");
+      await handle.commit(
+        (tx) =>
+          deliverTaskInput(tx, handle, {
+            kind: "schedule",
+            requestId: "schedule:compaction-fixture",
+            content: wake,
+            at: Date.now(),
+            whenBusy: "followUp",
+          }),
+        BACKGROUND_CONTEXT,
+      );
+    });
     await finished(id, "Answer 1");
+    expect(JSON.stringify(requests[0])).toContain("[Scheduled prompt pointer]");
+    expect(JSON.stringify(requests[0])).not.toContain(wake);
+    expect(JSON.stringify((await readSession(id)).entries)).toContain(wake);
     await prompt(id, "Follow-up range entry");
     await finished(id, filler);
 
@@ -1119,6 +1142,8 @@ it.each([false, true])(
     await expect.poll(() => requests.length).toBe(3);
     expect(occurrences(requests[2], old)).toBe(0);
     expect(JSON.stringify(requests[2])).toContain("context summarization assistant");
+    expect(JSON.stringify(requests[2])).toContain("[Scheduled prompt pointer]");
+    expect(JSON.stringify(requests[2])).not.toContain(wake);
     const reset = await instructionStatus(id, "reset");
     expect(reset).toEqual({ status: "applied", epoch: 1, appliedAt: expect.any(Number) });
     await editInstruction(id, "global", "AGENTS", base, fresh);
@@ -1707,6 +1732,11 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
     );
 
     if (!("id" in wait)) throw new Error(JSON.stringify(wait));
+
+    const reads = await runInDurableObject(owner, (agent) =>
+      vi.spyOn(agent["harness"], "snapshot"),
+    );
+
     await prompt(id, "Prompt spanning the notes edit");
     await expect.poll(() => requests.length).toBe(3);
     await editInstruction(id, scope, "NOTES", note, fresh, "agent");
@@ -1718,6 +1748,11 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
     ).toMatchObject({ id: wait.id });
     expect(live(await readSession(child.id))?.run).toBeDefined();
     expect(requests).toHaveLength(4);
+    expect(
+      reads.mock.calls.filter(
+        ([doc, id]) => Object.is(doc, RecentTaskDeliveries) && Object.is(id, local),
+      ),
+    ).toHaveLength(1);
     expect(requests.map((payload) => occurrences(payload, old))).toEqual([1, 0, 1, 0]);
     expect(requests.map((payload) => occurrences(payload, fresh))).toEqual([0, 0, 0, 1]);
     expect(JSON.stringify(requests[3])).toContain("Prompt before notes edit");
@@ -1875,3 +1910,202 @@ it("resolves a chief reset without provisioning one or changing an orchestrator"
   expect((await instructionStatus(chief.session)).epoch).toBe(1);
   expect((await instructionStatus(leader)).epoch).toBe(0);
 });
+
+it.each([false, true])(
+  "starts new tasks without prior provider context and records late deliveries (own object=%s)",
+  async (remote) => {
+    if (remote)
+      await env.AGENT.getByName("owner").setSessionObjects(false, undefined, {
+        orchestrator: true,
+      });
+    const id = await claudeSession(true);
+    expect(isObjectSessionId(id)).toBe(remote);
+    let stub = await agentFor(env, id);
+    const stalePrompt = "SENTINEL_PREVIOUS_TASK_USER";
+    const staleAnswer = "SENTINEL_PREVIOUS_TASK_ASSISTANT";
+    const childTitle = "SENTINEL_CHILD_TITLE";
+    const scheduleBody = "SENTINEL_SCHEDULE_BODY";
+    const first = Promise.withResolvers<void>();
+
+    const requests = capturePolicyPayloads(async (round) => {
+      if (round === 1) await first.promise;
+
+      return claude(
+        [{ type: "text", text: round === 1 ? staleAnswer : `Task answer ${round}` }],
+        "end_turn",
+      );
+    });
+
+    const post = (content: string, requestId: string, taskMode: "new" | "continue") =>
+      SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content, requestId, taskMode }),
+      });
+
+    const requestId = crypto.randomUUID();
+    await prompt(id, stalePrompt);
+    await expect.poll(() => requests.length).toBe(1);
+
+    try {
+      const refused = await post("New task input", requestId, "new");
+      expect(refused.status).toBe(409);
+      expect(await refused.text()).toContain("Finish or stop the current run");
+    } finally {
+      first.resolve();
+    }
+
+    await finished(id, staleAnswer);
+    await runInDurableObject(stub, async (agent) => {
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Missing conversation");
+      await agent["harness"].commit(async (tx) => {
+        (await tx.doc(Children, local)).children.fixture = {
+          id: "fixture-child",
+          remote: true,
+          model: "fixture",
+          title: childTitle,
+        };
+      }, BACKGROUND_CONTEXT);
+    });
+    const now = Date.now.bind(Date);
+    const at = now() + 120_000;
+
+    const scheduled = await SELF.fetch(`https://worker/api/sessions/${id}/scheduled`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: scheduleBody,
+        requestId: crypto.randomUUID(),
+        at: new Date(at).toISOString(),
+      }),
+    });
+
+    expect(scheduled.status).toBe(201);
+    const registration = await scheduled.json<{ id: string }>();
+    const accepted = await post("New task input", requestId, "new");
+    expect(accepted.status).toBe(202);
+    const ack = await accepted.json<{ submissionId: number }>();
+    await finished(id, "Task answer 2");
+    const before = await stub.instructionContext(id, 1, false);
+    expect(before).toMatchObject({ epoch: 1 });
+    const retry = await post("New task input", requestId, "new");
+    expect(retry.status).toBe(202);
+    expect(await retry.json()).toMatchObject({ submissionId: ack.submissionId });
+    expect(await stub.instructionContext(id, 1, false)).toEqual(before);
+
+    const block = (payload: ProviderPayload | undefined) => {
+      const text = JSON.stringify(payload);
+      const start = text.indexOf("<task-state>\\n");
+      const end = text.indexOf("\\n</task-state>", start);
+      expect(start).toBeGreaterThan(text.indexOf("</repository-guidance>"));
+      expect(end).toBeGreaterThan(start);
+
+      const decoded = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.String))(
+        `"${text.slice(start + "<task-state>\\n".length, end)}"`,
+      );
+
+      expect(new TextEncoder().encode(decoded).byteLength).toBeLessThanOrEqual(4096);
+
+      return Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json))(decoded);
+    };
+
+    const second = JSON.stringify(requests[1]);
+
+    for (const sentinel of [stalePrompt, staleAnswer, childTitle, scheduleBody])
+      expect(second).not.toContain(sentinel);
+    expect(second).toContain("New task input");
+    expect(block(requests[1])).toMatchObject({
+      task: requestId,
+      children: [{ id: "fixture-child", task: "initial" }],
+      schedules: [{ id: registration.id, task: "initial" }],
+      late: [],
+    });
+
+    const records = (kind: string) =>
+      runInDurableObject(stub, async (agent) => {
+        const local = await agent["conversationOf"](id);
+
+        if (local === undefined) throw new Error("Missing conversation");
+
+        const storage = agent["piStorage"];
+
+        const page = await storage.scanDocuments(
+          { kind, scope: { kind: "conversation", conversationId: local }, at: "current" },
+          10,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+
+        return Promise.all(
+          page.items.map((row) => storage.document(row.id, "current", BACKGROUND_CONTEXT)),
+        );
+      });
+
+    const assigned = await records(TaskLedger.definition.kind);
+    expect(assigned).toHaveLength(1);
+    expect(assigned[0]?.value).toMatchObject({
+      record: { kind: "schedule", status: "assigned", task: "initial" },
+    });
+    expect(await records(RecentTaskDeliveries.definition.kind)).toEqual([]);
+
+    vi.spyOn(Date, "now").mockImplementation(() => Math.max(now(), at + 1));
+    await abortAllDurableObjects();
+    stub = await agentFor(env, id);
+    await runInDurableObject(stub, (agent) => agent.alarm());
+    await expect.poll(() => stub.scheduledPrompts(id)).toMatchObject({ scheduled: [] });
+    expect(requests).toHaveLength(2);
+    const delivered = await records(TaskLedger.definition.kind);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[0]).toEqual(assigned[0]);
+    const [recent] = await records(RecentTaskDeliveries.definition.kind);
+    expect(recent?.record.createdAt).toBe(delivered[1]?.record.createdAt);
+
+    expect((await post("Continue input", crypto.randomUUID(), "continue")).status).toBe(202);
+    await finished(id, "Task answer 3");
+    expect(await records(TaskLedger.definition.kind)).toEqual(delivered);
+    expect(await records(RecentTaskDeliveries.definition.kind)).toEqual([recent]);
+    const third = JSON.stringify(requests[2]);
+    expect(third).toContain("New task input");
+
+    for (const sentinel of [stalePrompt, staleAnswer, childTitle, scheduleBody])
+      expect(third).not.toContain(sentinel);
+    const state = block(requests[2]);
+    expect(state).toMatchObject({
+      task: requestId,
+      schedules: [],
+      late: [{ kind: "schedule", task: "initial", status: "late" }],
+    });
+
+    const late = Schema.decodeUnknownSync(
+      Schema.Struct({ late: Schema.Array(Schema.Struct({ id: Schema.String })) }),
+    )(state).late[0];
+
+    if (!late) throw new Error("Missing late delivery");
+    await runInDurableObject(stub, async (agent) => {
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Missing conversation");
+
+      const record = await agent["harness"].snapshot(
+        TaskLedger,
+        local,
+        late.id,
+        BACKGROUND_CONTEXT,
+      );
+
+      expect(record?.record).toEqual({
+        task: "initial",
+        kind: "schedule",
+        status: "late",
+        at: expect.any(Number),
+      });
+      expect(new TextEncoder().encode(JSON.stringify(record)).byteLength).toBeLessThanOrEqual(120);
+    });
+    const history = JSON.stringify((await readSession(id)).entries);
+    expect(history).toContain(stalePrompt);
+    expect(history).toContain(staleAnswer);
+    expect(history).not.toContain(scheduleBody);
+  },
+);

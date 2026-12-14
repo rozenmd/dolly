@@ -116,6 +116,11 @@ export class InstructionRequests {
     check: (session: string, purpose: "summary" | "deferred") => Promise<string | null>,
     isExcludedHost: () => boolean = () => false,
     hasStoredExclusion: () => boolean = () => false,
+    prepareSummary?: (
+      session: string,
+      messages: readonly Message[],
+      conversation?: number,
+    ) => Promise<readonly Message[]>,
   ): Models {
     const compatible = withClientIdentity(models, {});
 
@@ -178,16 +183,35 @@ export class InstructionRequests {
 
         if (session === undefined) return failure(model, changed);
 
-        if (isExcludedHost() || this.unscopedSummaries.has(session))
-          return compatible.completeSimple(model, context, options);
+        const unscoped = this.unscopedSummaries.get(session);
+
+        if (isExcludedHost() || unscoped !== undefined) {
+          const messages = await prepareSummary?.(session, context.messages, unscoped);
+
+          return compatible.completeSimple(
+            model,
+            messages === undefined ? context : { ...context, messages: [...messages] },
+            options,
+          );
+        }
+
         const refused = await check(session, "summary");
 
         if (refused !== null) return failure(model, refused);
 
-        const result = await compatible.completeSimple(model, context, {
-          ...options,
-          sessionId: crypto.randomUUID(),
-        });
+        const messages =
+          prepareSummary === undefined
+            ? context.messages
+            : await prepareSummary(session, context.messages);
+
+        const result = await compatible.completeSimple(
+          model,
+          { ...context, messages: [...messages] },
+          {
+            ...options,
+            sessionId: crypto.randomUUID(),
+          },
+        );
 
         const stale = await check(session, "summary");
 

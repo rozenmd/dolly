@@ -1,3 +1,4 @@
+import { DELIVERY_ENTRY } from "../src/task-state";
 import { env } from "cloudflare:workers";
 import {
   SELF,
@@ -115,7 +116,7 @@ const userEntries = async (id: string) =>
     ).json<{
       entries: { kind: string }[];
     }>()
-  ).entries.filter((entry) => entry.kind === "pi.user").length;
+  ).entries.filter((entry) => entry.kind === "pi.user" || entry.kind === DELIVERY_ENTRY).length;
 
 const realNow = Date.now.bind(Date);
 
@@ -156,7 +157,12 @@ it("delivers a scheduled prompt into the same session after the delay, across ev
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt ")) return answer("Ran the scheduled work");
+    if (serialized.includes("[Scheduled prompt pointer]")) {
+      expect(serialized).toContain("original in transcript entry");
+      expect(serialized).not.toContain("set at");
+
+      return answer("Ran the scheduled work");
+    }
 
     if (toolOutput) return answer(`Scheduled: ${toolOutput}`);
 
@@ -187,7 +193,7 @@ it("cancels a scheduled prompt by id so it never arrives", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt ")) {
+    if (serialized.includes("[Scheduled prompt pointer]")) {
       delivered = true;
 
       return answer("Should not run");
@@ -253,7 +259,7 @@ it("stopping the session cancels its pending scheduled prompts", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt ")) {
+    if (serialized.includes("[Scheduled prompt pointer]")) {
       delivered = true;
 
       return answer("Should not run");
@@ -338,7 +344,9 @@ it("lets the owner send a message later from the web app, retry safely and cance
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized } = await modelRequest(init);
 
-    return answer(serialized.includes("Review the PR") ? "Reviewed" : "Unexpected");
+    expect(serialized).not.toContain("Review the PR");
+
+    return answer(serialized.includes("[Scheduled prompt pointer]") ? "Reviewed" : "Unexpected");
   });
 
   const id = await root();
@@ -434,7 +442,7 @@ it("lists a session as waiting on the owner once its scheduled follow-up fails",
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt "))
+    if (serialized.includes("[Scheduled prompt pointer]"))
       return Response.json(
         {
           error: {

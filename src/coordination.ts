@@ -1,3 +1,10 @@
+import {
+  activeTask,
+  assignedTask,
+  deliverTaskInput,
+  INITIAL_TASK,
+  taskAssignment,
+} from "./task-state";
 import { ASK_OWNER_TOOL_NAME } from "./attention";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
@@ -134,6 +141,7 @@ export const SessionIndex = defineDoc<{ ids: Record<string, ConversationId> }>({
 });
 
 type ChildFields = {
+  task?: string;
   model: string;
 
   content?: string;
@@ -545,7 +553,7 @@ type ConversationHandle = NonNullable<Awaited<ReturnType<Harness["conversation"]
 
 type RemotePlan =
   | { state: "recorded"; existing: Child }
-  | { state: "fresh"; depth: number }
+  | { state: "fresh"; depth: number; task: string }
   | { state: "refused"; error: string };
 
 type RemoteSpawn = {
@@ -1280,6 +1288,7 @@ export class Coordination {
 
         state.children[key] = {
           id: child.id,
+          task: await taskAssignment(tx, parent, "child", String(child.id), now),
           model,
           title: childTitle,
           digest,
@@ -1374,7 +1383,7 @@ export class Coordination {
 
         return depth >= MAX_SPAWN_DEPTH
           ? { state: "refused", error: depthRefusal(depth) }
-          : { state: "fresh", depth };
+          : { state: "fresh", depth, task: await activeTask(tx, parent) };
       }, context),
     );
 
@@ -1472,6 +1481,7 @@ export class Coordination {
 
         state.children[key] = {
           id: created.publicId,
+          task: await taskAssignment(tx, parent, "child", created.publicId, now, planned.task),
           remote: true,
           model,
           title: childTitle,
@@ -1631,20 +1641,32 @@ export class Coordination {
       conversation.commit(async (tx) => {
         const busy = await workingIn(tx, subtree);
 
-        await conversation.submit(tx, {
-          type: "input",
+        const record = reached.parent
+          ? findChild(await tx.doc(Children, target), caller)
+          : undefined;
+
+        const task = reached.parent
+          ? (record?.task ??
+            (await assignedTask(tx, target, "child", String(caller))) ??
+            INITIAL_TASK)
+          : undefined;
+
+        const delivery = await deliverTaskInput(tx, conversation, {
+          kind: reached.parent ? "child" : "message",
+          task,
           content,
           requestId: `session-message:${input.deliveryId}`,
           whenBusy: "steer",
+          at: now,
         });
 
-        if (reached.parent) {
-          const record = findChild(await tx.doc(Children, target), caller);
+        if (record) record.lastReportAt = now;
 
-          if (record) record.lastReportAt = now;
-        }
-
-        return busy ? ("steered" as const) : ("started" as const);
+        return delivery === "late"
+          ? ("sent" as const)
+          : busy
+            ? ("steered" as const)
+            : ("started" as const);
       }, context),
     );
 
@@ -2152,8 +2174,14 @@ export class Coordination {
       if (!conversation) return "no-parent";
 
       await conversation.commit(async (tx) => {
-        await conversation.submit(tx, {
-          type: "input",
+        const current = findChild(await tx.doc(Children, parent), child);
+        await deliverTaskInput(tx, conversation, {
+          kind: "child",
+          task:
+            current?.task ??
+            (await assignedTask(tx, parent, "child", String(child))) ??
+            INITIAL_TASK,
+          at: now,
           content: workerFailureMessage({
             child: String(child),
             error,
@@ -2162,8 +2190,6 @@ export class Coordination {
           requestId: `worker-failure:${child}:${Math.floor(now / BEACON_THROTTLE_MS)}`,
           whenBusy: "steer",
         });
-
-        const current = findChild(await tx.doc(Children, parent), child);
 
         if (current) current.notifiedAt = now;
       }, BACKGROUND_CONTEXT);
@@ -2209,8 +2235,14 @@ export class Coordination {
       if (!conversation) return "no-parent";
 
       await conversation.commit(async (tx) => {
-        await conversation.submit(tx, {
-          type: "input",
+        const current = findChild(await tx.doc(Children, input.parent), input.child);
+        await deliverTaskInput(tx, conversation, {
+          kind: "child",
+          task:
+            current?.task ??
+            (await assignedTask(tx, input.parent, "child", input.child)) ??
+            INITIAL_TASK,
+          at: now,
           content: workerFailureMessage({
             child: input.child,
             error: input.error,
@@ -2219,8 +2251,6 @@ export class Coordination {
           requestId: `worker-failure:${input.child}:${input.runKey}`,
           whenBusy: "steer",
         });
-
-        const current = findChild(await tx.doc(Children, input.parent), input.child);
 
         if (current) {
           current.notifiedAt = now;

@@ -1,3 +1,4 @@
+import { deliverTaskInput, INITIAL_TASK, taskAssignment } from "./task-state";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   defineDoc,
@@ -248,6 +249,7 @@ export type CiWaitView = {
 type CurrentWait = CiCurrentWait | SessionCurrentWait;
 
 type SessionCurrentWait = {
+  task?: string;
   taskId: TaskId<WaitResult>;
   target: SessionTarget;
   prompt: string;
@@ -261,6 +263,7 @@ type SessionCurrentWait = {
 const isCiWait = (wait: CurrentWait): wait is CiCurrentWait => wait.target.kind !== "session_turn";
 
 type CiCurrentWait = {
+  task?: string;
   taskId: TaskId<WaitResult>;
   target: CiTarget;
   prompt: string;
@@ -285,7 +288,7 @@ type ReportedChecks = {
   emptyHeads?: string[];
 };
 
-const CiWaits = defineDoc<{
+export const CiWaits = defineDoc<{
   current?: CurrentWait;
   reported?: ReportedChecks;
 
@@ -1180,8 +1183,10 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
             };
           }
 
-          await conversation.submit(tx, {
-            type: "input",
+          await deliverTaskInput(tx, conversation, {
+            kind: "ci",
+            task: current.task ?? INITIAL_TASK,
+            at: runtime.now(),
             content: ciWaitMessage(String(task.id), {
               outcome: decision.outcome,
               headline: decision.headline,
@@ -1797,15 +1802,19 @@ async function deliver(
   await runtime.commit(async (tx) => {
     const waits = await tx.doc(CiWaits, runtime.conversationId);
 
-    if (String(waits.current?.taskId) !== String(taskId))
+    const current = waits.current;
+
+    if (current === undefined || String(current.taskId) !== String(taskId))
       return { status: "terminal", outcome: { status: "aborted" } };
 
     delete waits.current;
 
     if (input.target.remote?.length) delete (await tx.doc(CiWaitIndex)).waits[String(taskId)];
 
-    await conversation.submit(tx, {
-      type: "input",
+    await deliverTaskInput(tx, conversation, {
+      kind: "session",
+      task: current.task ?? INITIAL_TASK,
+      at: runtime.now(),
       content: sessionWaitMessage(String(taskId), { ...wake, prompt: input.prompt }),
       requestId: `session-wait:${taskId}`,
       whenBusy: "steer",
@@ -2089,6 +2098,7 @@ export class CiWaiter {
 
       waits.current = {
         taskId: next,
+        task: current.task ?? INITIAL_TASK,
         target,
         prompt: input.prompt,
         createdAt: input.createdAt,
@@ -2432,6 +2442,7 @@ export class CiWaiter {
 
         waits.current = {
           taskId,
+          task: await taskAssignment(tx, conversationId, "session", String(taskId), now),
           target: sessionTarget,
           prompt: input_.prompt,
           createdAt: input_.createdAt,
@@ -2584,6 +2595,7 @@ export class CiWaiter {
 
       waits.current = {
         taskId,
+        task: await taskAssignment(tx, conversationId, "ci", String(taskId), now),
         ...input_,
         nextPollAt: Math.min(input_.deadlineAt, now + FIRST_POLL_MS),
       };

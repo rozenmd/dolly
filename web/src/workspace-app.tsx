@@ -1,3 +1,4 @@
+import type { TaskMode } from "../../src/task-boundary";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMatch, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
@@ -1430,7 +1431,12 @@ export function WorkspaceApp() {
     setModal(chatgpt === false && !otherModel ? "chatgpt" : "new");
   }
 
-  async function send(content: string, requestId: string, attachments: readonly Attachment[]) {
+  async function send(
+    content: string,
+    requestId: string,
+    attachments: readonly Attachment[],
+    taskMode: TaskMode,
+  ) {
     const target = selected;
 
     const message: Sending = {
@@ -1449,6 +1455,7 @@ export function WorkspaceApp() {
       request(`/sessions/${encodeURIComponent(target)}/messages`, {
         content,
         requestId,
+        ...(taskMode === "new" && { taskMode }),
         ...attachmentsBody(attachments),
       });
 

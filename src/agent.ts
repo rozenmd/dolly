@@ -1,3 +1,15 @@
+import {
+  assignedTask,
+  deliverTaskInput,
+  INITIAL_TASK,
+  mayContainDelivery,
+  mayContainSummaryDelivery,
+  pointToDeliveries,
+  pointToSummaryDeliveries,
+  RecentTaskDeliveries,
+  taskStateJson,
+} from "./task-state";
+import type { TaskMode } from "./task-boundary";
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -139,8 +151,8 @@ import {
   type StatusFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
-import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
-import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
+import { Scheduler, SCHEDULE_TOOL_NAMES, ScheduledPrompts, scheduleTasks } from "./schedule";
+import { CI_WAIT_TOOL_NAMES, CiWaiter, CiWaits } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
   AutomationDoc,
@@ -525,6 +537,7 @@ import {
   withWorkspaces,
   type SessionListCounts,
   type SessionRowContext,
+  recordedTaskPull,
 } from "./session-list";
 import {
   assembleServed,
@@ -6538,11 +6551,12 @@ export class Agent extends DurableObject<Env> {
     const status = await conversation.commit(async (tx) => {
       const busy = await isWorking(tx, target);
 
-      await conversation.submit(tx, {
-        type: "input",
+      await deliverTaskInput(tx, conversation, {
+        kind: "message",
         content: message.content,
         requestId: message.requestId,
         whenBusy: message.whenBusy ?? "steer",
+        at: Date.now(),
       });
 
       return busy ? ("steered" as const) : ("started" as const);
@@ -6848,8 +6862,21 @@ export class Agent extends DurableObject<Env> {
     const now = Date.now();
 
     await parent.commit(async (tx) => {
-      await parent.submit(tx, {
-        type: "input",
+      const state = await tx.doc(Children, parent.id);
+
+      const record = Object.values(state.children).find(
+        (candidate) => String(candidate.id) === input.childPublicId,
+      );
+
+      const task =
+        record?.task ??
+        (await assignedTask(tx, parent.id, "child", input.childPublicId)) ??
+        INITIAL_TASK;
+
+      await deliverTaskInput(tx, parent, {
+        kind: "child",
+        task,
+        at: now,
         content: workerReportMessage({
           child: input.childPublicId,
           message: redact(input.message, secrets),
@@ -6859,12 +6886,6 @@ export class Agent extends DurableObject<Env> {
         requestId: `session-message:worker:${input.childPublicId}:${input.requestId}`,
         whenBusy: "steer",
       });
-
-      const state = await tx.doc(Children, parent.id);
-
-      const record = Object.values(state.children).find(
-        (candidate) => String(candidate.id) === input.childPublicId,
-      );
 
       if (record) record.lastReportAt = now;
     }, BACKGROUND_CONTEXT);
@@ -7968,12 +7989,22 @@ export class Agent extends DurableObject<Env> {
             const busy =
               input.receipt === true ? await isWorking(tx, adopted.conversation) : undefined;
 
-            await conversation.submit(tx, {
-              type: "input",
-              content: input.content,
-              requestId: input.requestId,
-              whenBusy: input.whenBusy ?? "steer",
-            });
+            if (input.automated === true) {
+              await conversation.submit(tx, {
+                type: "input",
+                content: input.content,
+                requestId: input.requestId,
+                whenBusy: input.whenBusy ?? "steer",
+              });
+            } else {
+              await deliverTaskInput(tx, conversation, {
+                kind: "message",
+                content: input.content,
+                requestId: input.requestId,
+                whenBusy: input.whenBusy ?? "steer",
+                at: Date.now(),
+              });
+            }
 
             return busy === undefined
               ? undefined
@@ -11179,8 +11210,18 @@ export class Agent extends DurableObject<Env> {
               const unscoped = audience === undefined || !audience.allowed;
 
               const request = unscoped
-                ? { messages, fullPrompt: false }
-                : await this.prepareInstructionRequest(id, messages, audience, context);
+                ? {
+                    messages: await this.renderTaskDeliveries(id, api.taskId, messages, context),
+                    fullPrompt: false,
+                  }
+                : await this.prepareInstructionRequest(
+                    id,
+                    api.taskId,
+                    (await api.snapshot(LiveDoc, id, context))?.run?.first,
+                    messages,
+                    audience,
+                    context,
+                  );
 
               const provider = await api.snapshot(ProviderDoc, id, context);
 
@@ -11377,6 +11418,7 @@ export class Agent extends DurableObject<Env> {
               this.adopted !== undefined &&
               this.unscopedInstructionSession(this.adopted.conversation),
             () => this.hasStoredInstructionExclusion(),
+            (session, messages, id) => this.renderTaskSummaryDeliveries(session, messages, id),
           ),
           registry,
           settings: {
@@ -20952,6 +20994,8 @@ export class Agent extends DurableObject<Env> {
 
   private async prepareInstructionRequest(
     id: ConversationId,
+    generation: TaskId,
+    run: EntryId | undefined,
     messages: readonly Message[],
     audience: Audience,
     context: Context,
@@ -20969,14 +21013,198 @@ export class Agent extends DurableObject<Env> {
       this.renderedInstructionSections(messages),
     );
 
+    const [taskState, pointed] = await Promise.all([
+      this.taskStateForRequest(id, run, resolved.state, context),
+      this.renderTaskDeliveries(id, generation, resolved.messages, context),
+    ]);
+
+    sections.push({
+      source: "task",
+      label: "task-state",
+      text: taskState,
+      editable: false,
+      status: "included",
+      reason: "Included: current task state, data only.",
+    });
+
     return {
-      messages: await requestMessages(
-        await this.redactModelTitles(resolved.messages),
-        sections,
-        revisions,
-      ),
-      fullPrompt: sections.some(({ editable, status }) => editable && status === "included"),
+      messages: await requestMessages(await this.redactModelTitles(pointed), sections, revisions),
+      fullPrompt:
+        resolved.state.taskId !== undefined ||
+        sections.some(({ editable, status }) => editable && status === "included"),
     };
+  }
+
+  private async taskRequestEntry(task: TaskId, field: "cutoff" | "tail", context: Context) {
+    const record = await this.harness.getTask(task, context);
+    const state = record?.state;
+
+    if (state === undefined || !("checkpoint" in state)) return undefined;
+
+    const entry = Schema.declare(
+      (id): id is EntryId => Predicate.isNumber(id) && Number.isSafeInteger(id) && id > 0,
+    );
+
+    const result = Schema.decodeUnknownOption(Schema.Struct({ [field]: entry }))(state.checkpoint);
+
+    return Option.getOrUndefined(result)?.[field];
+  }
+
+  private async renderTaskDeliveries(
+    id: ConversationId,
+    generation: TaskId,
+    messages: readonly Message[],
+    context: Context,
+  ) {
+    if (!mayContainDelivery(messages)) return messages;
+
+    const [conversation, at] = await Promise.all([
+      this.harness.conversation(id, context),
+      this.taskRequestEntry(generation, "cutoff", context),
+    ]);
+
+    const view = await conversation?.context(context, { at });
+
+    return view === undefined ? messages : pointToDeliveries(messages, view);
+  }
+
+  private async renderTaskSummaryDeliveries(
+    session: string,
+    messages: readonly Message[],
+    knownConversation?: number,
+  ) {
+    if (!mayContainSummaryDelivery(messages)) return messages;
+
+    const match = /^dolly:(\d+):/.exec(session);
+
+    const id =
+      this.role === "session"
+        ? this.adopted?.conversation
+        : await this.conversationOf(String(knownConversation ?? match?.[1] ?? ""));
+
+    if (id === undefined || (match !== null && match[1] !== String(id))) return messages;
+
+    const [conversation, live] = await Promise.all([
+      this.harness.conversation(id, BACKGROUND_CONTEXT),
+      this.harness.snapshot(LiveDoc, id, BACKGROUND_CONTEXT),
+    ]);
+
+    if (conversation === undefined) return messages;
+
+    const tails = await Promise.all(
+      (live?.compactions ?? []).map(({ taskId }) =>
+        this.taskRequestEntry(taskId, "tail", BACKGROUND_CONTEXT),
+      ),
+    );
+
+    const views = await Promise.all(
+      [...new Set(tails.length === 0 ? [undefined] : tails)].map((at) =>
+        conversation.context(BACKGROUND_CONTEXT, { at }),
+      ),
+    );
+
+    return views.reduce((current, view) => pointToSummaryDeliveries(current, view), messages);
+  }
+
+  private async taskTrackerLinks(id: ConversationId) {
+    const actor = await this.issuesActor(id);
+
+    if (!actor?.canRead) return [];
+
+    const directory = this.env.PROJECTS.getByName(DIRECTORY);
+
+    const access = await directory.issuesAccess({
+      actor: actor.id,
+      ancestors: [...actor.ancestors],
+      write: false,
+    });
+
+    if (!access.enabled || !isProjectObjectName(access.objectName)) return [];
+
+    const page = await this.env.PROJECTS.getByName(access.objectName).listIssues({ limit: 20 });
+
+    return page.issues
+      .filter((issue) => issue.sessionId === actor.id)
+      .map(({ key, status }) => ({ key, status }));
+  }
+
+  private readonly taskStateReads = new Map<
+    ConversationId,
+    { run: EntryId | undefined; epoch: number; projection: Promise<string> }
+  >();
+
+  private taskStateForRequest(
+    id: ConversationId,
+    run: EntryId | undefined,
+    epoch: ContextEpoch,
+    context: Context,
+  ) {
+    const existing = this.taskStateReads.get(id);
+
+    if (run !== undefined && existing?.run === run && existing.epoch === epoch.epoch)
+      return existing.projection;
+
+    const projection = this.projectTaskState(id, epoch.taskId ?? INITIAL_TASK, context).catch(
+      (error) => {
+        if (this.taskStateReads.get(id)?.projection === projection) this.taskStateReads.delete(id);
+
+        throw error;
+      },
+    );
+
+    this.taskStateReads.set(id, { run, epoch: epoch.epoch, projection });
+
+    if (this.taskStateReads.size > 64) {
+      const oldest = this.taskStateReads.keys().next().value;
+
+      if (oldest !== undefined) this.taskStateReads.delete(oldest);
+    }
+
+    return projection;
+  }
+
+  private async projectTaskState(id: ConversationId, task: string, context: Context) {
+    const [children, waits, schedules, recent, pulls, issues] = await Promise.all([
+      this.harness.snapshot(Children, id, context),
+      this.harness.snapshot(CiWaits, id, context),
+      this.harness.snapshot(ScheduledPrompts, id, context),
+      this.harness.snapshot(RecentTaskDeliveries, id, context),
+      recordedTaskPull(this.ctx.storage, id),
+      this.taskTrackerLinks(id).catch(() => []),
+    ]);
+
+    const wait = waits?.current;
+
+    return taskStateJson({
+      task,
+      children: Object.values(children?.children ?? {})
+        .slice(-12)
+        .reverse()
+        .map((child) => ({
+          id: String(child.id),
+          task: child.task ?? INITIAL_TASK,
+          at: child.createdAt,
+          reportedAt: child.lastReportAt,
+        })),
+      waits: wait
+        ? [
+            {
+              id: String(wait.taskId),
+              task: wait.task ?? INITIAL_TASK,
+              kind: wait.target.kind,
+              deadline: wait.deadlineAt,
+            },
+          ]
+        : [],
+      schedules: Object.entries(schedules?.pending ?? {}).map(([id, schedule]) => ({
+        id,
+        task: schedule.task ?? INITIAL_TASK,
+        at: schedule.at,
+      })),
+      issues,
+      pulls,
+      late: recent?.late ?? [],
+    });
   }
 
   private renderedInstructionSections(messages: readonly Message[]) {
@@ -22521,9 +22749,10 @@ export class Agent extends DurableObject<Env> {
     documents: readonly PromptDocument[] = [],
     files: readonly PromptFile[] = [],
     quietRetry = false,
+    taskMode?: TaskMode,
   ) {
     return this.rows.scope("run", () =>
-      this.startRun(id, content, requestId, images, documents, files, quietRetry),
+      this.startRun(id, content, requestId, images, documents, files, quietRetry, taskMode),
     );
   }
 
@@ -22535,6 +22764,7 @@ export class Agent extends DurableObject<Env> {
     documents: readonly PromptDocument[],
     files: readonly PromptFile[],
     quietRetry: boolean,
+    taskMode?: TaskMode,
   ) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -22565,61 +22795,99 @@ export class Agent extends DurableObject<Env> {
 
         const noteBlocks = stored.listed.length ? [filesNote(stored.listed)] : [];
 
+        let writing: RequestEpochSlot | undefined;
+
         const submission = yield* attempt("pi.submit", () =>
-          target.commit(async (tx) => {
-            const retry =
-              quietRetry && (await tx.submissionByRequest(target.id, requestId)) !== undefined;
+          target
+            .commit(async (tx) => {
+              if (taskMode === "new") {
+                const previous = await tx.submissionByRequest(target.id, requestId);
 
-            const id = await target.submit(tx, {
-              type: "input",
+                if (previous !== undefined)
+                  return { id: previous.id, fresh: false, interrupts: false };
 
-              content:
-                imageBlocks.length || documentBlocks.length || noteBlocks.length
-                  ? [
-                      ...(content ? [{ type: "text" as const, text: content }] : []),
-                      ...noteBlocks,
-                      ...documentBlocks,
-                      ...imageBlocks,
-                    ]
-                  : content,
-              requestId,
-              whenBusy: "steer",
-            });
+                const live = await tx.doc(LiveDoc, target.id);
+                const inbox = await tx.doc(InboxDoc, target.id);
 
-            const owner = await tx.doc(OwnerInputDoc, target.id);
+                if (live.run !== undefined || inbox.items.length > 0)
+                  return {
+                    error:
+                      "Finish or stop the current run and clear queued messages to start a new task.",
+                  };
 
-            const fresh = quietRetry ? !retry : !owner.submissions.includes(id);
+                writing = this.reserveRequestEpoch(target.id);
+              }
 
-            if (fresh && !quietRetry && this.adopted?.kind === "web") {
-              const agent = await tx.doc(AgentDoc, target.id);
+              const retry =
+                quietRetry && (await tx.submissionByRequest(target.id, requestId)) !== undefined;
 
-              if (Array.isArray(agent.tools) && agent.tools.includes("write_file"))
-                for (const names of [agent.tools, agent.modelTools])
-                  if (Array.isArray(names) && !names.includes(CONNECTIONS_TOOL_NAME))
-                    names.push(CONNECTIONS_TOOL_NAME);
-            }
+              const id = await target.submit(tx, {
+                type: "input",
 
-            if (fresh) owner.submissions.push(id);
-            owner.submissions.splice(0, Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT));
+                content:
+                  imageBlocks.length || documentBlocks.length || noteBlocks.length
+                    ? [
+                        ...(content ? [{ type: "text" as const, text: content }] : []),
+                        ...noteBlocks,
+                        ...documentBlocks,
+                        ...imageBlocks,
+                      ]
+                    : content,
+                requestId,
+                whenBusy: "steer",
+              });
 
-            const inbox = await tx.doc(InboxDoc, target.id);
+              if (taskMode === "new") {
+                const first = (await tx.doc(LiveDoc, target.id)).run?.first;
 
-            const index = inbox.items.findIndex((item) => item.id === id);
-            const first = inbox.items.findIndex((item) => item.mode === "followUp");
+                if (first === undefined) throw new Error("New task input was not placed");
 
-            if (index > first && first >= 0) {
-              const [item] = inbox.items.splice(index, 1);
+                await tx.appendEntry(ResetEntry, target.id, { head: first });
+                const epoch = await tx.doc(InstructionContext, target.id);
+                await this.advanceInstructionEpoch(tx, target.id, epoch, first, "owner reset");
+                epoch.taskId = requestId;
+              }
 
-              if (item) inbox.items.splice(first, 0, copyInboxItem(item));
-            }
+              const owner = await tx.doc(OwnerInputDoc, target.id);
 
-            return {
-              id,
-              fresh,
-              interrupts: promptInterrupts(fresh, quietRetry, steerQueued(inbox)),
-            };
-          }, BACKGROUND_CONTEXT),
+              const fresh = quietRetry ? !retry : !owner.submissions.includes(id);
+
+              if (fresh && !quietRetry && this.adopted?.kind === "web") {
+                const agent = await tx.doc(AgentDoc, target.id);
+
+                if (Array.isArray(agent.tools) && agent.tools.includes("write_file"))
+                  for (const names of [agent.tools, agent.modelTools])
+                    if (Array.isArray(names) && !names.includes(CONNECTIONS_TOOL_NAME))
+                      names.push(CONNECTIONS_TOOL_NAME);
+              }
+
+              if (fresh) owner.submissions.push(id);
+              owner.submissions.splice(
+                0,
+                Math.max(0, owner.submissions.length - OWNER_INPUTS_KEPT),
+              );
+
+              const inbox = await tx.doc(InboxDoc, target.id);
+
+              const index = inbox.items.findIndex((item) => item.id === id);
+              const first = inbox.items.findIndex((item) => item.mode === "followUp");
+
+              if (index > first && first >= 0) {
+                const [item] = inbox.items.splice(index, 1);
+
+                if (item) inbox.items.splice(first, 0, copyInboxItem(item));
+              }
+
+              return {
+                id,
+                fresh,
+                interrupts: promptInterrupts(fresh, quietRetry, steerQueued(inbox)),
+              };
+            }, BACKGROUND_CONTEXT)
+            .finally(() => this.releaseRequestEpoch(target.id, writing)),
         );
+
+        if ("error" in submission) return submission;
 
         if (submission.interrupts) this.steerInterrupts.interrupt(String(target.id));
 

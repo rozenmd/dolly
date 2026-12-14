@@ -1,3 +1,4 @@
+import type { TaskMode } from "./task-boundary";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -102,13 +103,14 @@ function makeAgentApi(env: Env) {
         images?: readonly PromptImage[],
         documents?: readonly PromptDocument[],
         files?: readonly PromptFile[],
+        taskMode?: TaskMode,
       ) =>
         rpc(
           "agent.prompt",
           async () =>
             await (
               await agentFor(env, id, { write: true })
-            ).prompt(id, content, requestId, images, documents, files),
+            ).prompt(id, content, requestId, images, documents, files, false, taskMode),
         ),
     ),
     scheduledPrompts: Effect.fn("AgentApi.scheduledPrompts")((id: string) =>

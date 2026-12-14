@@ -5484,3 +5484,17 @@ label.connection-row {
     display: flex;
   }
 }
+
+.composer-task-mode {
+  padding-inline: 12px;
+}
+
+.composer-task-mode select {
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 3px 5px;
+}

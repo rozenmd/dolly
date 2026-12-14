@@ -1086,6 +1086,9 @@ it("escalates a stuck draft from the remote worker to its parent, in owner", asy
     .poll(() => occurrences(stub, publicId, "[Draft pull request watch]"), { timeout: 20_000 })
     .toBe(1);
 
+  await expect
+    .poll(() => stub.status(0, true).then((view) => view.state), { timeout: 20_000 })
+    .toBe("idle");
   await sweep(Date.now() + 600_000);
   await sweep(Date.now() + 800_000);
 
@@ -1678,7 +1681,7 @@ it.each([
 
       if (lastIsTool) return answer("Registered the CI wait");
 
-      if (lastUser.includes("[CI wait ")) {
+      if (lastUser.includes("[CI wait pointer]")) {
         wakes.push(lastUser);
 
         return answer(marker);
@@ -1747,9 +1750,14 @@ it.each([
 
     await expect.poll(() => occurrences(stub(), publicId, marker), { timeout: 2_500 }).toBe(1);
     expect(wakes).toHaveLength(1);
-    expect(wakes[0]).toContain(
-      timeout ? "Timed out" : kind === "pr_checks" ? "checks passed" : "success",
-    );
+    expect(wakes[0]).toContain("original in transcript entry");
+    expect(
+      await occurrences(
+        stub(),
+        publicId,
+        timeout ? "Timed out" : kind === "pr_checks" ? "checks passed" : "success",
+      ),
+    ).toBeGreaterThan(0);
     expect(await wait()).toBeUndefined();
 
     await abortAllDurableObjects();

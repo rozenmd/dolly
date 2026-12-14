@@ -1,3 +1,4 @@
+import type { TaskMode } from "../../../src/task-boundary";
 import { modelName } from "./model-select";
 import {
   createContext,
@@ -1229,6 +1230,7 @@ export function Composer({
     content: string,
     requestId: string,
     attachments: readonly Attachment[],
+    taskMode: TaskMode,
   ) => Promise<boolean>;
   onStop: () => void;
   pending: boolean;
@@ -1247,11 +1249,16 @@ export function Composer({
   activity: number;
 }) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [taskModes, setTaskModes] = useState<Record<string, TaskMode>>({});
+  const taskMode = taskModes[draftKey] ?? "continue";
+  const [sendingTasks, setSendingTasks] = useState<Record<string, boolean>>({});
+  const sendingTask = sendingTasks[draftKey] === true;
 
   const [retry, setRetry] = useState<{
     content: string;
     requestId: string;
     session: string;
+    taskMode: TaskMode;
     attachments: readonly Attachment[];
   } | null>(null);
 
@@ -1329,11 +1336,12 @@ export function Composer({
   }
 
   async function submit() {
-    if ((!content.trim() && !attachments.length) || pending || input.reading) return;
+    if ((!content.trim() && !attachments.length) || pending || sendingTask || input.reading) return;
 
     const requestId =
       retry?.content === content &&
       retry.session === draftKey &&
+      retry.taskMode === taskMode &&
       retry.attachments.length === attachments.length &&
       retry.attachments.every((image, index) => image.id === attachments[index]?.id)
         ? retry.requestId
@@ -1347,9 +1355,19 @@ export function Composer({
 
     closeImagePreview();
 
-    if (await onSend(content, requestId, attachments)) return;
+    if (taskMode === "new") setSendingTasks((values) => ({ ...values, [draftKey]: true }));
 
-    setRetry({ content, requestId, session: draftKey, attachments });
+    const accepted = await onSend(content, requestId, attachments, taskMode).finally(() => {
+      if (taskMode === "new") setSendingTasks((values) => ({ ...values, [draftKey]: false }));
+    });
+
+    if (accepted) {
+      if (taskMode === "new") setTaskModes((values) => ({ ...values, [draftKey]: "continue" }));
+
+      return;
+    }
+
+    setRetry({ content, requestId, session: draftKey, taskMode, attachments });
     setDrafts((values) => {
       const typed = values[draftKey] ?? "";
 
@@ -1436,6 +1454,20 @@ export function Composer({
               }
             }}
           />
+          <div className="composer-task-mode">
+            <select
+              aria-label="Task mode"
+              value={taskMode}
+              disabled={pending || sendingTask}
+              onChange={(event) => {
+                const mode = event.currentTarget.value === "new" ? "new" : "continue";
+                setTaskModes((values) => ({ ...values, [draftKey]: mode }));
+              }}
+            >
+              <option value="continue">Continue</option>
+              <option value="new">New task</option>
+            </select>
+          </div>
           <div className="composer-toolbar">
             <AttachButton
               disabled={pending || input.reading}
@@ -1448,9 +1480,11 @@ export function Composer({
               disabled={pending}
               activity={activity}
               unavailable={
-                attachments.length
-                  ? "Attachments can't be sent later; remove them first"
-                  : undefined
+                taskMode === "new"
+                  ? "Send the new task before scheduling a prompt"
+                  : attachments.length
+                    ? "Attachments can't be sent later; remove them first"
+                    : undefined
               }
               onScheduled={() => setDrafts((values) => ({ ...values, [draftKey]: "" }))}
             />
@@ -1471,12 +1505,20 @@ export function Composer({
               <button
                 type="submit"
                 className="round-button send"
-                disabled={!hasDraft || pending || input.reading}
-                aria-label={running ? "Steer into the running turn" : "Send message"}
+                disabled={!hasDraft || pending || sendingTask || input.reading}
+                aria-label={
+                  taskMode === "new"
+                    ? "Send new task"
+                    : running
+                      ? "Steer into the running turn"
+                      : "Send message"
+                }
                 title={
-                  running
-                    ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
-                    : "Send (↵)"
+                  taskMode === "new"
+                    ? "Send new task (↵)"
+                    : running
+                      ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
+                      : "Send (↵)"
                 }
               >
                 <ArrowUpIcon />

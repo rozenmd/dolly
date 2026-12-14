@@ -454,6 +454,7 @@ it("creates the child in its own session object when the setting is on, and reco
   expect(await childrenOfParent(conversation)).toEqual({
     "tool:spawn-1": {
       id: "remote-1",
+      task: "initial",
       remote: true,
       model: result.model,
       title: "Child prompt",
@@ -543,6 +544,7 @@ it("spawns remotely only from listed parents when the setting names an allowlist
   expect(fromListed.taskId).toBe("remote-1");
   expect((await childrenOfParent(listedConversation))["tool:listed"]).toMatchObject({
     id: "remote-1",
+    task: "initial",
     remote: true,
   });
 

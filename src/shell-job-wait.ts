@@ -1,3 +1,4 @@
+import { activeTask, deliverTaskInput, INITIAL_TASK, taskAssignment } from "./task-state";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineTask, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { shellJobMessage, type CiWaitOutcome } from "./ci-wait-message";
@@ -5,6 +6,7 @@ import { shellJobPollDelay, type ShellJobStatus } from "./shell-job";
 
 type JobWaitInput = {
   readonly sandboxId: string;
+  readonly task?: string;
   readonly jobId: string;
   readonly command: string;
   readonly createdAt: number;
@@ -117,8 +119,10 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
         if (!conversation) throw new Error("Shell job conversation missing");
 
         await runtime.commit(async (tx) => {
-          await conversation.submit(tx, {
-            type: "input",
+          await deliverTaskInput(tx, conversation, {
+            kind: "shell",
+            task: task.input.task ?? INITIAL_TASK,
+            at: now,
             content: shellJobMessage(task.input.jobId, {
               ...notice,
               prompt:
@@ -153,11 +157,16 @@ export async function followShellJob(
   if (!conversation) throw new Error("Session not found");
 
   await conversation.commit(async (tx) => {
-    await tx.createTask(
+    const at = Date.now();
+    const assignment = await activeTask(tx, conversationId);
+
+    const id = await tx.createTask(
       task,
-      { ...input, createdAt: Date.now() },
+      { ...input, createdAt: at, task: assignment },
 
       { ownership: { kind: "conversation" }, background: true },
     );
+
+    await taskAssignment(tx, conversationId, "shell", String(id), at, assignment);
   }, context);
 }
