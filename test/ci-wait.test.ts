@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
+import { waitForTurnToSettle } from "./wait-for-turn";
 import type { SavedSession } from "../src/session-contracts";
 import { AutomationRunDoc } from "../src/automations";
 import { CiWaiter } from "../src/ci-wait";
@@ -609,10 +610,14 @@ const wait = async (id: string) =>
 const realNow = Date.now.bind(Date);
 const started = { at: 0 };
 
-async function at(ms: number, object = "owner") {
+async function runAlarmAt(ms: number, object = "owner") {
   await abortAllDurableObjects();
   vi.spyOn(Date, "now").mockImplementation(() => started.at + ms);
   await runDurableObjectAlarm(env.AGENT.getByName(object));
+}
+
+async function at(ms: number, object = "owner") {
+  await runAlarmAt(ms, object);
 
   await new Promise((resolve) => setTimeout(resolve, 150));
 }
@@ -1521,15 +1526,22 @@ it("keeps a draft watched after the worker's CI wait is cancelled, escalates onc
 
   expect(created.status).toBe(202);
   const { id } = await created.json<{ id: string }>();
-  await expect.poll(() => transcript(id)).toContain("Opened the draft");
+  await waitForTurnToSettle(id);
+  expect(await transcript(id)).toContain("Opened the draft");
   await SELF.fetch(`https://worker/api/sessions/${id}/wait`, { method: "DELETE", headers });
 
   const stuck = async () =>
     (await SELF.fetch("https://worker/api/integrations/github/stuck-pulls", { headers })).json();
 
-  await at(125_000);
-  await expect.poll(() => transcript(id)).toContain("Left in draft");
-  await at(250_000);
+  const sweepAt = async (ms: number) => {
+    await runAlarmAt(ms);
+    await waitForTurnToSettle(id);
+    await waitForTurnToSettle(parent);
+  };
+
+  await sweepAt(125_000);
+  expect(await transcript(id)).toContain("Left in draft");
+  await sweepAt(250_000);
 
   const setParentQuestion = async (open: boolean) =>
     runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
@@ -1546,7 +1558,7 @@ it("keeps a draft watched after the worker's CI wait is cancelled, escalates onc
     });
 
   await setParentQuestion(true);
-  await at(375_000);
+  await sweepAt(375_000);
   expect(await stuck()).toEqual([
     {
       repository,
@@ -1556,32 +1568,32 @@ it("keeps a draft watched after the worker's CI wait is cancelled, escalates onc
   ]);
   expect(await transcript(parent)).not.toContain("[Draft pull request watch]");
   await setParentQuestion(false);
-  await at(500_000);
-  await expect.poll(() => transcript(parent)).toContain("Left in draft");
+  await sweepAt(500_000);
+  expect(await transcript(parent)).toContain("Left in draft");
   expect(await stuck()).toEqual([]);
-  await at(625_000);
+  await sweepAt(625_000);
   expect(await stuck()).toEqual([
     { repository, number: 8, reason: "nothing blocks it but nobody marked it ready" },
   ]);
   const calls = modelCalls;
   github.pullUnavailable = true;
-  await at(750_000);
-  await at(875_000);
-  await at(1_000_000);
+  await sweepAt(750_000);
+  await sweepAt(875_000);
+  await sweepAt(1_000_000);
   expect(await stuck()).toEqual([
     { repository, number: 8, reason: expect.stringContaining("could not verify") },
   ]);
   github.pullUnavailable = false;
-  await at(1_125_000);
+  await sweepAt(1_125_000);
   expect(modelCalls).toBe(calls);
   github.pull.sha = "b".repeat(40);
-  await at(1_250_000);
+  await sweepAt(1_250_000);
   expect(await stuck()).toEqual([]);
-  await expect.poll(() => modelCalls).toBeGreaterThan(calls);
+  expect(modelCalls).toBeGreaterThan(calls);
   github.pull.draft = false;
   const after = modelCalls;
-  await at(1_375_000);
-  await at(1_500_000);
+  await sweepAt(1_375_000);
+  await sweepAt(1_500_000);
   expect(await stuck()).toEqual([]);
   expect(modelCalls).toBe(after);
 });

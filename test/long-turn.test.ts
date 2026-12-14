@@ -32,6 +32,7 @@ import {
   sessionObjectName,
 } from "../src/session-id";
 import { headers, signIn } from "./session";
+import { waitForTurnToSettle } from "./wait-for-turn";
 import { mockFetch } from "./titles";
 import { HistoryPage, Live, PromptIndex, Snapshot } from "../src/transcript";
 import { extendTranscript, prependHistory } from "../web/src/lib/transcript-history";
@@ -707,8 +708,18 @@ it.each([false, true])(
     if (scope === undefined) throw new Error("Expected a scope address");
     const firstPolicy = await editInstruction(id, "global", "AGENTS", null, old);
     const firstNote = await editInstruction(id, scope, "NOTES", null, old);
-    await prompt(id, "Initial request");
-    await finished(id, "Answer 2");
+
+    const completeTurn = async (content: string, answer: string) => {
+      await prompt(id, content);
+      await waitForTurnToSettle(id);
+      const snapshot = await readSession(id);
+
+      expect(
+        live(snapshot)?.run === undefined && JSON.stringify(snapshot.entries).includes(answer),
+      ).toBe(true);
+    };
+
+    await completeTurn("Initial request", "Answer 2");
     expect(occurrences(requests[0], old)).toBe(2);
     expect(occurrences(requests[1], old)).toBeGreaterThan(2);
     expect(JSON.stringify(requests[1])).toMatch(/tool_result.*SENTINEL_OBSOLETE_INSTRUCTION/);
@@ -723,8 +734,7 @@ it.each([false, true])(
       "agent",
     );
 
-    await prompt(id, "Notes-only request");
-    await finished(id, "Answer 3");
+    await completeTurn("Notes-only request", "Answer 3");
     expect(await instructionStatus(id)).toEqual(initial);
     expect(occurrences(requests[2], notes)).toBe(1);
     expect(JSON.stringify(requests[2])).toContain("Initial request");
@@ -743,8 +753,7 @@ it.each([false, true])(
         }),
       ]),
     });
-    await prompt(id, "Edited request");
-    await finished(id, "Answer 4");
+    await completeTurn("Edited request", "Answer 4");
     expect(occurrences(requests[3], old)).toBe(0);
     expect(occurrences(requests[3], fresh)).toBe(1);
     expect(occurrences(requests[3], notes)).toBe(0);
@@ -792,14 +801,12 @@ it.each([false, true])(
         }),
       ]),
     });
-    await prompt(id, "Restored request");
-    await finished(id, "Answer 5");
+    await completeTurn("Restored request", "Answer 5");
     expect(occurrences(requests[4], old)).toBe(1);
     expect(occurrences(requests[4], fresh)).toBe(0);
 
     const empty = await editInstruction(id, "global", "AGENTS", restored.head.revisionId, "");
-    await prompt(id, "Empty policy request");
-    await finished(id, "Answer 6");
+    await completeTurn("Empty policy request", "Answer 6");
     expect(occurrences(requests[5], old)).toBe(0);
     expect(occurrences(requests[5], fresh)).toBe(0);
     expect(requests).toHaveLength(6);
@@ -848,8 +855,7 @@ it.each([false, true])(
     });
 
     expect(refreshed.status).toBe(200);
-    await prompt(id, "Owner kept notes before the policy cut");
-    await finished(id, "Answer 7");
+    await completeTurn("Owner kept notes before the policy cut", "Answer 7");
     expect(occurrences(requests[6], notes)).toBe(1);
     expect(occurrences(requests[6], old)).toBe(0);
     expect(occurrences(requests[6], fresh)).toBe(1);
@@ -857,8 +863,7 @@ it.each([false, true])(
     const finalEpoch = await instructionStatus(id);
     const nextNotes = await refreshed.json<{ head: { revisionId: string } }>();
     await editInstruction(writer, scope, "NOTES", nextNotes.head.revisionId, notes);
-    await prompt(id, "Notes alone do not cut model context");
-    await finished(id, "Answer 8");
+    await completeTurn("Notes alone do not cut model context", "Answer 8");
     expect(occurrences(requests[7], notes)).toBe(1);
     expect(await instructionStatus(id)).toEqual(finalEpoch);
     expect(await (await agentFor(env, id)).effectiveInstructionContext(id, 1)).toMatchObject({
