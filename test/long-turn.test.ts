@@ -1234,11 +1234,128 @@ it("counts a compaction decline without counting the degraded effective context"
 });
 
 it.each([
+  ["decline", false],
+  ["decline", true],
+  ["summary pre", false],
+  ["summary pre", true],
+  ["summary post", false],
+  ["rejected lookup", true],
+  ["rejected lookup", false],
+] as const)(
+  "counts only committed compaction outcomes (%s, recovers=%s)",
+  async (point, recovers) => {
+    const id = await claudeSession();
+    const stub = await agentFor(env, id);
+    const filler = "long fixture answer ".repeat(3000);
+    const policy = "SENTINEL_COMPACTION_GENERATION_ONLY";
+    await editInstruction(id, "global", "AGENTS", null, policy);
+
+    const requests = capturePolicyPayloads((round) => {
+      const text = ["Initial answer", filler][round - 1] ?? "Fixture summary";
+
+      return claude([{ type: "text", text }], "end_turn");
+    });
+
+    await prompt(id, "First compacted entry");
+    await finished(id, "Initial answer");
+    await prompt(id, "Second compacted entry");
+    await finished(id, filler);
+    expect(occurrences(requests[0], policy)).toBe(1);
+    expect(occurrences(requests[1], policy)).toBe(1);
+    const refusals = captureInstructionRefusals();
+    let interrupted: number | undefined;
+    let closed: string | undefined;
+    const heads = instructions.readHeads;
+    const restart = point === "decline" || point === "summary pre";
+    let reads = 0;
+
+    vi.spyOn(instructions, "readHeads").mockImplementation((...args) => {
+      reads++;
+
+      if (
+        (point === "decline" && (!recovers || reads <= 2)) ||
+        (point === "summary pre" && reads > 1 && (!recovers || reads <= 3)) ||
+        (point === "summary post" && requests.length >= 3)
+      )
+        return Promise.resolve({ kind: "unavailable" });
+
+      return heads(...args);
+    });
+
+    const task = await runInDurableObject(stub, async (agent) => {
+      if (point === "rejected lookup") {
+        const lookup = vi.fn(agent["instructionAudience"].bind(agent));
+        const error = new Error("SENTINEL_REJECTED_COMPACTION_LOOKUP");
+        agent["instructionAudience"] = recovers
+          ? lookup.mockRejectedValueOnce(error)
+          : lookup.mockRejectedValue(error);
+      }
+
+      if (restart) {
+        const stage = agent["stageInstructionRefusal"].bind(agent);
+        agent["stageInstructionRefusal"] = (task, refusal) => {
+          stage(task, refusal);
+          interrupted = task;
+          void agent["harness"].closed.then((end) => {
+            closed = end.kind;
+          });
+          void agent["harness"].close(BACKGROUND_CONTEXT);
+        };
+      }
+
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Session missing");
+      const handle = await agent["harness"].conversation(local, BACKGROUND_CONTEXT);
+
+      if (handle === undefined) throw new Error("Conversation missing");
+
+      return handle.compact(undefined, BACKGROUND_CONTEXT);
+    });
+
+    if (restart) {
+      await expect.poll(() => interrupted).toBe(task);
+      await expect.poll(() => closed).toBe("closed");
+      expect(refusals()).toEqual([]);
+      expect(requests).toHaveLength(2);
+      await abortAllDurableObjects();
+    }
+
+    const outcome = await runInDurableObject(await agentFor(env, id), async (agent) => {
+      const result = await agent["harness"].waitForTask(task, BACKGROUND_CONTEXT);
+
+      return result.state.outcome;
+    });
+
+    expect(requests).toHaveLength(recovers || point === "summary post" ? 3 : 2);
+
+    if (requests.length === 3) expect(occurrences(requests[2], policy)).toBe(0);
+
+    if (recovers) {
+      expect(outcome).toMatchObject({
+        status: "completed",
+        result: { submissionId: expect.any(Number) },
+      });
+      expect(refusals()).toEqual([]);
+    } else {
+      expect(outcome.status).toBe(point === "decline" ? "completed" : "failed");
+
+      const reason =
+        point === "rejected lookup" ? "revision_or_rpc_failure" : "storage_unavailable";
+
+      expect(refusals()).toEqual([
+        [JSON.stringify({ event: "instruction_request_refused", reason })],
+      ]);
+    }
+  },
+);
+
+it.each([
   ["summary", "pre"],
   ["summary", "post"],
   ["deferred", "pre"],
   ["deferred", "post"],
-] as const)("counts the %s %s-fence refusal exactly once", async (purpose, point) => {
+] as const)("fences %s %s without logging outside a Pi task", async (purpose, point) => {
   const id = await claudeSession();
 
   const requests = capturePolicyPayloads(() =>
@@ -1328,6 +1445,98 @@ it.each([
     );
   });
   expect(requests).toHaveLength(1);
+  expect(refusals()).toEqual([]);
+});
+
+it.each(["pre", "post"] as const)("logs the committed deferred %s-fence refusal", async (point) => {
+  const resultFor = (
+    model: Pick<AssistantMessage, "provider" | "api"> & { id: string },
+  ): AssistantMessage => ({
+    role: "assistant",
+    provider: model.provider,
+    api: model.api,
+    model: model.id,
+    stopReason: "stop",
+    timestamp: Date.now(),
+    content: [{ type: "text", text: "Uncommitted deferred response" }],
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  });
+
+  const heads = vi.spyOn(instructions, "readHeads");
+
+  const failHeads = () =>
+    heads
+      .mockResolvedValueOnce({ kind: "unavailable" })
+      .mockResolvedValueOnce({ kind: "unavailable" });
+
+  const refusals = captureInstructionRefusals();
+  const calls = { stream: 0, fetch: 0, cancel: 0 };
+  const wrap = InstructionRequests.prototype.wrap;
+
+  vi.spyOn(InstructionRequests.prototype, "wrap").mockImplementation(function (
+    this: InstructionRequests,
+    models,
+    check,
+    ...exclusions
+  ) {
+    vi.spyOn(models, "streamSimple").mockImplementation((model) => {
+      calls.stream++;
+      const stream = createAssistantMessageEventStream();
+      stream.end({
+        ...resultFor(model),
+        stopReason: "deferred",
+        content: [],
+        deferred: {
+          provider: model.provider,
+          api: model.api,
+          modelId: model.id,
+          id: "fixture",
+          pollAfterMs: 1,
+        },
+      });
+
+      return stream;
+    });
+    vi.spyOn(models, "fetchDeferred").mockImplementation(async (model) => {
+      calls.fetch++;
+
+      if (point === "post") failHeads();
+
+      return resultFor(model);
+    });
+    vi.spyOn(models, "cancelDeferred").mockImplementation(async () => {
+      calls.cancel++;
+    });
+
+    return wrap.call(
+      this,
+      models,
+      (session, purpose) => {
+        if (purpose === "deferred" && point === "pre") failHeads();
+
+        return check(session, purpose);
+      },
+      ...exclusions,
+    );
+  });
+  await abortAllDurableObjects();
+  const id = await claudeSession();
+  await prompt(id, "Require deferred instructions");
+  await expect
+    .poll(async () => live(await readSession(id))?.runFailure?.detail)
+    .toBe(INSTRUCTIONS_UNAVAILABLE);
+  expect(calls).toEqual({
+    stream: 1,
+    fetch: point === "post" ? 1 : 0,
+    cancel: point === "pre" ? 1 : 0,
+  });
   expect(refusals()).toEqual([
     ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
   ]);

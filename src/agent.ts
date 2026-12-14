@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -40,6 +41,7 @@ import {
   Harness,
   ToolTask,
   section,
+  type CommitPublication,
   type ConversationId,
   type ConversationView,
   type Cursor,
@@ -790,7 +792,9 @@ const StoredCreatedSessionOrigin = Schema.Union([
 
 type RequestEpochSlot = { state?: ContextEpoch };
 
-type InstructionRefusalSlot = { latest?: { code: InstructionRefusalReason; detail: string } };
+type PendingInstructionRefusal =
+  | { kind: "decline"; code?: InstructionRefusalReason }
+  | { kind: "model_error"; code: InstructionRefusalReason; detail: string };
 
 const InstructionOrigin = Schema.Union([
   Schema.Struct({
@@ -2606,7 +2610,27 @@ export class Agent extends DurableObject<Env> {
   private factsSending = false;
   private factsPending = false;
   private reviewDeliveryWatch: TaskId<null> | undefined;
-  private readonly instructionRefusals = new Map<TaskId, InstructionRefusalSlot>();
+  private readonly instructionPhase = new AsyncLocalStorage<number>();
+  private readonly instructionRefusals = new Map<number, PendingInstructionRefusal>();
+  private readonly instructionTelemetry: Pick<Context["telemetry"], "startSpan"> = {
+    startSpan: (options, run) => {
+      const id = options.attributes?.["task.id"];
+      const kind = options.attributes?.["task.name"];
+
+      if (
+        options.name !== "pi.durable.phase" ||
+        !Schema.is(Schema.Int)(id) ||
+        (kind !== GenerationTask.definition.name && kind !== CompactionTask.definition.name)
+      )
+        return BACKGROUND_CONTEXT.telemetry.startSpan(options, run);
+
+      this.instructionRefusals.delete(id);
+
+      return this.instructionPhase.run(id, () =>
+        BACKGROUND_CONTEXT.telemetry.startSpan(options, run),
+      );
+    },
+  };
   private reviewOutcome: ReviewOutcome | undefined;
   private reviewOutcomeSent = false;
   private reviewOutcomeDeferred = false;
@@ -11169,9 +11193,6 @@ export class Agent extends DurableObject<Env> {
             return tasks.length ? { tasks } : undefined;
           },
           beforeRequest: async ({ messages }, api, context) => {
-            const pending = this.instructionRefusals.get(api.taskId);
-
-            if (pending !== undefined) delete pending.latest;
             let refusal: InstructionRefusalReason | undefined;
 
             const refuse = (code: InstructionRefusalReason | undefined) => {
@@ -11224,7 +11245,11 @@ export class Agent extends DurableObject<Env> {
               const detail = error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE;
 
               if (refusal !== undefined)
-                this.observeInstructionRefusal(api.taskId, refusal, detail);
+                this.stageInstructionRefusal(api.taskId, {
+                  kind: "model_error",
+                  code: refusal,
+                  detail,
+                });
 
               return { messages: this.instructionRequests.refuse(detail) };
             }
@@ -11327,7 +11352,10 @@ export class Agent extends DurableObject<Env> {
               : await this.instructionAudience(id);
 
             if (audience?.uncertain) {
-              this.instructionRefused(audience.refusalReason);
+              this.stageInstructionRefusal(api.taskId, {
+                kind: "decline",
+                code: audience.refusalReason,
+              });
 
               return { decline: true };
             }
@@ -11346,7 +11374,10 @@ export class Agent extends DurableObject<Env> {
             const epoch = await api.snapshot(InstructionContext, api.conversationId, context);
 
             if (files.some(({ status }) => status === "unavailable")) {
-              this.instructionRefused("storage_unavailable");
+              this.stageInstructionRefusal(api.taskId, {
+                kind: "decline",
+                code: "storage_unavailable",
+              });
 
               return { decline: true };
             }
@@ -11392,6 +11423,7 @@ export class Agent extends DurableObject<Env> {
       Harness.open(
         storage,
         {
+          telemetry: this.instructionTelemetry,
           models: this.instructionRequests.wrap(
             models,
             (session, purpose) => this.checkInstructionEpoch(session, purpose),
@@ -11466,6 +11498,10 @@ export class Agent extends DurableObject<Env> {
         BACKGROUND_CONTEXT,
       ),
     );
+    this.harness.observeCommits({
+      advance: (publication) => this.publishInstructionRefusals(publication),
+      end: () => this.instructionRefusals.clear(),
+    });
     void this.harness.closed.then((end) => {
       if (end.kind === "failed") this.ctx.abort("Harness storage failed");
     });
@@ -20987,36 +21023,60 @@ export class Agent extends DurableObject<Env> {
     console.warn(JSON.stringify({ event: "instruction_request_refused", reason }));
   }
 
-  private observeInstructionRefusal(task: TaskId, code: InstructionRefusalReason, detail: string) {
-    const latest = { code, detail };
-    const pending = this.instructionRefusals.get(task);
+  private stageInstructionRefusal(task: number, refusal: PendingInstructionRefusal) {
+    this.instructionRefusals.set(task, refusal);
+  }
 
-    if (pending !== undefined) {
-      pending.latest = latest;
+  private publishInstructionRefusals({ changes }: CommitPublication) {
+    if (this.instructionRefusals.size === 0) return;
 
-      return;
+    for (const change of changes) {
+      if (change.type !== "task" || change.value.state.status !== "terminal") continue;
+
+      const {
+        id,
+        state: { outcome },
+      } = change.value;
+
+      const refusal = this.instructionRefusals.get(id);
+      this.instructionRefusals.delete(id);
+
+      if (refusal?.kind === "decline") {
+        if (
+          outcome.status === "completed" &&
+          Predicate.isObject(outcome.result) &&
+          Object.keys(outcome.result).length === 0
+        )
+          this.instructionRefused(refusal.code);
+      } else if (
+        refusal?.kind === "model_error" &&
+        outcome.status === "failed" &&
+        outcome.error.message === refusal.detail &&
+        Predicate.hasProperty(outcome.error.detail, "reason") &&
+        outcome.error.detail.reason === "model_error"
+      ) {
+        this.instructionRefused(refusal.code);
+      }
     }
+  }
 
-    const slot: InstructionRefusalSlot = { latest };
-    this.instructionRefusals.set(task, slot);
-    this.ctx.waitUntil(
-      this.harness
-        .waitForTask(task, BACKGROUND_CONTEXT)
-        .then(({ state: { outcome } }) => {
-          const refusal = slot.latest;
+  private declineInstructionFence(
+    purpose: "summary" | "deferred",
+    code?: InstructionRefusalReason,
+  ) {
+    const task = this.instructionPhase.getStore();
 
-          if (
-            refusal !== undefined &&
-            outcome.status === "failed" &&
-            outcome.error.message === refusal.detail &&
-            Predicate.hasProperty(outcome.error.detail, "reason") &&
-            outcome.error.detail.reason === "model_error"
-          )
-            this.instructionRefused(refusal.code);
-        })
-        .catch(() => undefined)
-        .finally(() => this.instructionRefusals.delete(task)),
-    );
+    if (task !== undefined)
+      this.stageInstructionRefusal(task, {
+        kind: "model_error",
+        code: code ?? "revision_or_rpc_failure",
+        detail:
+          purpose === "summary"
+            ? `Summarization failed: ${INSTRUCTIONS_UNAVAILABLE}`
+            : INSTRUCTIONS_UNAVAILABLE,
+      });
+
+    return INSTRUCTIONS_UNAVAILABLE;
   }
 
   private async requireInstructionAudience(
@@ -21330,11 +21390,10 @@ export class Agent extends DurableObject<Env> {
       const provider = await this.harness.snapshot(ProviderDoc, id, BACKGROUND_CONTEXT);
 
       if (files.some(({ status }) => status === "unavailable")) {
-        this.instructionRefused(
+        return this.declineInstructionFence(
+          purpose,
           audience.uncertain ? audience.refusalReason : "storage_unavailable",
         );
-
-        return INSTRUCTIONS_UNAVAILABLE;
       }
 
       if (
@@ -21369,9 +21428,7 @@ export class Agent extends DurableObject<Env> {
 
       return null;
     } catch {
-      this.instructionRefused("revision_or_rpc_failure");
-
-      return INSTRUCTIONS_UNAVAILABLE;
+      return this.declineInstructionFence(purpose, "revision_or_rpc_failure");
     }
   }
 
