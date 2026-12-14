@@ -505,7 +505,7 @@ test("shows the full desktop model label when there is room", async ({ page }) =
   expect(await label.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 });
 
-for (const width of [1440, 440, 390, 360]) {
+for (const width of [1280, 440, 390, 360]) {
   test(`keeps New task after a 409 and returns to Continue after one accepted send at ${width}px`, async ({
     page,
   }) => {
@@ -554,16 +554,41 @@ for (const width of [1440, 440, 390, 360]) {
     await expect(
       composer.getByRole("button", { name: "Send later (1 scheduled)", exact: true }),
     ).toBeVisible();
-    await expect(
-      composer.getByRole("button", {
-        name: /Model: GPT-6.3 Astra, effort: Extra high, fast\. Workers:/,
-      }),
-    ).toBeVisible();
+
+    const model = composer.getByRole("button", {
+      name: /Model: GPT-6.3 Astra, effort: Extra high, fast\. Workers:/,
+    });
+
+    await expect(model).toBeVisible();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+    });
+
+    async function checkLabels() {
+      for (const selector of [
+        ".model-control-model",
+        ".model-control-effort",
+        ".model-control-workers",
+      ]) {
+        const label = model.locator(selector);
+
+        const overflow = await label.evaluate(
+          (element) => element.scrollWidth - element.clientWidth,
+        );
+
+        expect({ selector, fits: overflow <= 0 }).toEqual({ selector, fits: true });
+      }
+    }
+
+    await checkLabels();
     await expect(mode).toHaveAttribute("aria-pressed", "false");
     await expect(mode).toHaveAttribute("aria-description", "Current mode: Continue.");
     await mode.press("Space");
     await expect(mode).toHaveAttribute("aria-pressed", "true");
-    await expect(mode).toHaveText("New task");
+    await expect(
+      mode.locator(width <= 410 ? ".composer-task-mode-short" : ".composer-task-mode-full"),
+    ).toBeVisible();
+    await checkLabels();
     await expect(mode).toBeFocused();
     await expect(mode).toHaveCSS("outline-style", "solid");
     await mode.press("Enter");
@@ -596,12 +621,42 @@ for (const width of [1440, 440, 390, 360]) {
 
     if (width < 500) await checkToolbar();
     await mode.click();
+    await mode.locator("svg").click();
+    await expect(mode).toHaveAttribute("aria-pressed", "false");
+    await mode.click();
     await expect(mode).toHaveAttribute("aria-pressed", "true");
 
     if (width < 500) {
       await checkToolbar();
       await expect(composer.locator(".model-control-fast")).toBeVisible();
       await expect(composer.locator(".model-control-workers-icon")).toBeVisible();
+    }
+
+    if (width === 360) {
+      await composer.locator('input[type="file"]').setInputFiles({
+        name: "release-notes.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("Example release checklist"),
+      });
+      await expect(
+        composer.getByRole("button", { name: "Remove release-notes.txt" }),
+      ).toBeVisible();
+      await checkToolbar();
+      await checkLabels();
+      fixture.push({ entries: [], docs: { "pi.live": { run: {} } } });
+
+      const stop = composer.getByRole("button", { name: "Stop agent" });
+      await expect(stop).toBeVisible();
+      await checkLabels();
+      const stopTop = await stop.evaluate((element) => element.getBoundingClientRect().top);
+
+      expect(await newTask.evaluate((element) => element.getBoundingClientRect().top)).toBe(
+        stopTop,
+      );
+      expect(await mode.evaluate((element) => element.getBoundingClientRect().top)).toBe(stopTop);
+      expect(
+        await model.evaluate((element) => element.getBoundingClientRect().bottom),
+      ).toBeLessThanOrEqual(stopTop);
     }
 
     await newTask.click();
@@ -612,6 +667,15 @@ for (const width of [1440, 440, 390, 360]) {
     await expect(page.getByText(reason)).toBeVisible();
     await expect(prompt).toHaveValue(draft);
     await expect(mode).toHaveAttribute("aria-pressed", "true");
+
+    if (width === 360) {
+      fixture.push({ entries: [], docs: {} });
+      await expect(composer.getByRole("button", { name: "Stop agent" })).toHaveCount(0);
+      await expect(
+        composer.getByRole("button", { name: "Remove release-notes.txt" }),
+      ).toBeVisible();
+    }
+
     await newTask.click();
     await expect.poll(() => fixture.sent.length).toBe(2);
     expect(fixture.sent[1]).toEqual(fixture.sent[0]);

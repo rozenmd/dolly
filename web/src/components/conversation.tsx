@@ -28,12 +28,12 @@ import {
   CodeBracketIcon,
   CommandLineIcon,
   DocumentDuplicateIcon,
-  DocumentPlusIcon,
   DocumentTextIcon,
   ExclamationTriangleIcon,
   EyeIcon,
   FolderIcon,
   PencilIcon,
+  PlusCircleIcon,
   UsersIcon,
   WrenchIcon,
   XCircleIcon,
@@ -1500,10 +1500,16 @@ export function Composer({
               >
                 {newTaskArmed ? (
                   <>
-                    New task <XMarkIcon aria-hidden="true" />
+                    <span className="composer-task-mode-full">New task</span>
+                    <span className="composer-task-mode-short">New</span>
+                    <XMarkIcon aria-hidden="true" />
                   </>
                 ) : (
-                  <DocumentPlusIcon aria-hidden="true" />
+                  <>
+                    <PlusCircleIcon aria-hidden="true" />
+                    <span className="composer-task-mode-full">New task</span>
+                    <span className="composer-task-mode-short">Task</span>
+                  </>
                 )}
               </button>
               {running && (

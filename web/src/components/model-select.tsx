@@ -834,7 +834,7 @@ export function ModelControl({
         {worker && !worker.unset && (
           <>
             <span className="model-control-workers" aria-hidden="true">
-              · Workers: {workerSummary}
+              <span className="model-control-worker-divider">· </span>Workers: {workerSummary}
             </span>
             <UsersIcon className="model-control-workers-icon" aria-hidden="true" />
           </>
