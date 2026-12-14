@@ -560,6 +560,8 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
   const { subscribe, writes, invalidateEffective } = instructionUpdates(owner);
   const writeVersion = useSyncExternalStore(subscribe, writes, zero);
   const previousRead = useRef<InstructionContext>(undefined);
+  const requestedEpoch = useRef<number>(undefined);
+  const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const confirmed = useRef(false);
   const [confirm, setConfirm] = useState(false);
@@ -567,7 +569,8 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
   const [current, setCurrent] = useState<InstructionContext>();
   const [resetError, setResetError] = useState("");
   const [readError, setReadError] = useState("");
-  const [requiredEpoch, setRequiredEpoch] = useState(0);
+  const [checking, setChecking] = useState(false);
+  const [withdrawn, setWithdrawn] = useState(false);
   const [check, setCheck] = useState(0);
   const refresh = useCallback(() => setCheck((value) => value + 1), []);
   useVisibleRefresh(refresh);
@@ -585,22 +588,38 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
       (value) => {
         if (controller.signal.aborted) return;
 
-        if (value.epoch < requiredEpoch) {
+        const requested = requestedEpoch.current;
+
+        if (requested !== undefined && value.status === "pending" && value.epoch < requested) {
           setReadError("Could not confirm the reset yet. Check context status again.");
 
           return;
+        }
+
+        const settled = requested !== undefined && value.status === "applied";
+
+        if (settled) {
+          requestedEpoch.current = undefined;
+
+          if (value.epoch < requested) {
+            setWithdrawn(true);
+
+            if (section.current?.contains(document.activeElement)) heading.current?.focus();
+          }
         }
 
         const previous = previousRead.current;
         previousRead.current = value;
 
         if (
-          previous &&
-          (previous.epoch !== value.epoch ||
-            previous.status !== value.status ||
-            previous.lastReset?.epoch !== value.lastReset?.epoch)
+          settled ||
+          (previous &&
+            (previous.epoch !== value.epoch ||
+              previous.status !== value.status ||
+              previous.lastReset?.epoch !== value.lastReset?.epoch))
         )
           invalidateEffective();
+        setChecking(false);
         setCurrent(value);
         setReadError("");
       },
@@ -610,7 +629,7 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
     );
 
     return () => controller.abort();
-  }, [item.scope, check, busy, requiredEpoch, writeVersion, invalidateEffective]);
+  }, [item.scope, check, busy, writeVersion, invalidateEffective]);
 
   useEffect(() => {
     if (busy || current?.status !== "pending" || readError) return;
@@ -623,12 +642,14 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
     confirmed.current = true;
     setConfirm(false);
     setBusy(true);
+    setWithdrawn(false);
     setResetError("");
     setReadError("");
 
     try {
       const response = await resetInstructionContext(item.scope);
-      setRequiredEpoch(response.epoch);
+      requestedEpoch.current = response.epoch;
+      setChecking(true);
     } catch (error) {
       setResetError(
         error instanceof RequestError && error.status === 409
@@ -640,13 +661,14 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
     }
   }
 
-  const checking = requiredEpoch > (current?.epoch ?? 0);
   const error = resetError || readError;
   let status = "Context status not yet confirmed";
 
   if (busy) status = "Requesting reset…";
   else if (checking) status = "Checking context status…";
   else if (current?.status === "pending") status = "Reset pending · waits for the next turn";
+  else if (withdrawn)
+    status = "The reset was withdrawn before it took effect. You can reset again.";
   else if (current?.cause === "policy") {
     status = `Context refreshed after an instruction change · epoch ${current.epoch}`;
   } else if (current?.cause === "reset" || current?.lastReset) {
@@ -657,7 +679,7 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
   } else if (current) status = "No reset requested";
 
   return (
-    <section className="settings-card instructions-reset">
+    <section ref={section} className="settings-card instructions-reset">
       <h2 ref={heading} tabIndex={-1}>
         Reset context
       </h2>

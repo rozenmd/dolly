@@ -442,6 +442,14 @@ export function createInstructionsFixture({
     });
   }
 
+  function withdrawReset(scope: string) {
+    const current = context(scope);
+
+    if (current.status === "pending") {
+      contexts.set(contextKey(scope), { ...current, epoch: current.epoch - 1, status: "applied" });
+    }
+  }
+
   function setEffectiveUnavailable(session: string, value = true) {
     if (value) unavailable.add(session);
     else unavailable.delete(session);
@@ -727,5 +735,14 @@ export function createInstructionsFixture({
     return reply({ head: append(scope, file, value, reason, source?.revisionId) });
   }
 
-  return { respond, head, append, context, applyReset, applyPolicy, setEffectiveUnavailable };
+  return {
+    respond,
+    head,
+    append,
+    context,
+    applyReset,
+    withdrawReset,
+    applyPolicy,
+    setEffectiveUnavailable,
+  };
 }

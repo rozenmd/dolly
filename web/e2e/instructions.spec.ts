@@ -850,6 +850,62 @@ test("reset is keyboard cancellable and moves from pending to applied only on re
   }
 });
 
+test("a withdrawn pending reset restores the Reset action", async ({ page }) => {
+  const fixture = createInstructionsFixture();
+  const calls = await mount(page, fixture);
+  await page.goto(leaderPath);
+  await expect(text(page, "No reset requested")).toBeVisible();
+  const reset = button(page, "Reset context");
+  const dialog = page.getByRole("dialog");
+  await reset.click();
+  await button(dialog, "Reset context").click();
+  await expect(page.getByRole("main")).toContainText(/Reset pending/i);
+  await expect(reset).toBeDisabled();
+  fixture.withdrawReset(leaderScope);
+  await button(page, "Check context status").click();
+  await expect(page.getByRole("main")).toContainText(
+    "The reset was withdrawn before it took effect. You can reset again.",
+  );
+  await expect(reset).not.toBeDisabled();
+  await expect(page.getByRole("heading", { name: "Reset context", exact: true })).toBeFocused();
+  await reset.click();
+  await button(dialog, "Reset context").click();
+  await expect(page.getByRole("main")).toContainText(/Reset pending/i);
+  expect(writes(calls)).toMatchObject([
+    { method: "POST", path: resetPath },
+    { method: "POST", path: resetPath },
+  ]);
+});
+
+test("the first successful context read refreshes Effective if it settles a reset", async ({
+  page,
+}) => {
+  const fixture = createInstructionsFixture();
+  let requested = false;
+
+  const calls = await mount(page, fixture, ({ method, path }) => {
+    if (method === "POST" && path === resetPath) requested = true;
+
+    if (method === "GET" && path === contextPath) {
+      if (!requested) return { status: 503, json: { error: "Initial read unavailable" } };
+      fixture.applyReset(leaderScope);
+    }
+
+    return undefined;
+  });
+
+  await page.goto(`${leaderPath}?panel=effective`);
+  const main = page.getByRole("main");
+  await expect(main).toContainText(addedLine);
+  await expect(main.getByRole("alert")).toContainText("Could not read context status.");
+  await expect(text(page, "No reset requested")).toHaveCount(0);
+  const before = reads(calls, `${instructionsApi}/effective`);
+  await button(page, "Reset context").click();
+  await button(page.getByRole("dialog"), "Reset context").click();
+  await expect(main).toContainText(/Reset applied/i);
+  await expect.poll(() => reads(calls, `${instructionsApi}/effective`) > before).toBe(true);
+});
+
 test("a failed reset reports an error without implying a pending request or changing instructions", async ({
   page,
 }) => {
