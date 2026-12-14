@@ -3152,9 +3152,12 @@ code.summary-label {
   flex: none;
 }
 .composer-retry span {
+  display: -webkit-box;
+  flex: 1;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .composer-prompt {
   display: flex;
@@ -3194,11 +3197,13 @@ code.summary-label {
 .composer-commands button {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
+  width: 100%;
   min-height: 32px;
   padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 4%, var(--surface));
   color: var(--muted);
   text-align: start;
 }

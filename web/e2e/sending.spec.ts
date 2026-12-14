@@ -256,13 +256,13 @@ test("puts a failed send back in the composer with its error", async ({ page }) 
   await expect(prompt).not.toBeDisabled();
 });
 
-test("keeps what the owner typed while a failed send goes back below it", async ({ page }) => {
+test("keeps a newer ordinary draft separate from a failed send", async ({ page }) => {
   const fixture = await mock(page, { entries: [], docs: {} }, () => ({
     status: 502,
     error: "Request failed; check Worker logs",
   }));
 
-  const { prompt, send, pending } = await open(page, 390);
+  const { composer, prompt, send, pending } = await open(page, 390);
 
   await prompt.fill("Deploy it");
   await send.click();
@@ -271,7 +271,9 @@ test("keeps what the owner typed while a failed send goes back below it", async 
   await prompt.fill("And then");
   fixture.gates[0].release();
   await expect(page.getByText("Request failed; check Worker logs")).toBeVisible();
-  await expect(prompt).toHaveValue("And then\n\nDeploy it");
+  await expect(prompt).toHaveValue("And then");
+  await expect(composer.getByRole("button", { name: "Retry failed message" })).toBeVisible();
+  await expect(composer.locator(".composer-retry")).toContainText("Deploy it");
 });
 
 test("does not turn a failed Continue into a new task when /new was typed meanwhile", async ({
@@ -321,6 +323,43 @@ test("does not turn a failed Continue into a new task when /new was typed meanwh
   expect(fixture.sent[2]).toMatchObject({ content: "Start fresh", taskMode: "new" });
   expect(fixture.sent[2]?.files).toBeUndefined();
   fixture.gates[2].release();
+});
+
+test("keeps a partial /new command intact when a Continue with a file fails", async ({ page }) => {
+  let attempts = 0;
+  const error = "Request failed; check Worker logs";
+
+  const fixture = await mock(page, { entries: [], docs: {} }, () =>
+    ++attempts === 1 ? { status: 502, error } : undefined,
+  );
+
+  const { composer, prompt, send } = await open(page, 360);
+  const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
+  const retry = composer.getByRole("button", { name: "Retry failed message" });
+  const option = composer.getByRole("option", { name: "/new Start a new task" });
+
+  await prompt.fill("Continue release review");
+  await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+  await expect(remove).toBeVisible();
+  await send.click();
+  await expect.poll(() => fixture.sent.length).toBe(1);
+  await prompt.fill("/ne");
+  await expect(option).toBeVisible();
+  fixture.gates[0].release();
+  await expect(retry).toBeVisible();
+  await expect(prompt).toHaveValue("/ne");
+  await expect(option).toBeVisible();
+  await expect(remove).toHaveCount(0);
+
+  await prompt.press("End");
+  await prompt.press("w");
+  await expect(composer.getByRole("button", { name: "Arm new task" })).toBeVisible();
+  await retry.click();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  expect(fixture.sent[1]).toEqual(fixture.sent[0]);
+  fixture.gates[1].release();
+  await expect(retry).toHaveCount(0);
+  await expect(prompt).toHaveValue("/new");
 });
 
 test("retries concurrent rejected Continue and inline /new sends separately", async ({ page }) => {
@@ -648,7 +687,7 @@ test("bare /new keeps attachments, arms one send, and resets only after acceptan
   const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
   await expect(remove).toBeVisible();
   await prompt.fill("/new   ");
-  await sendNew.click();
+  await composer.getByRole("button", { name: "Arm new task" }).click();
   await expect(prompt).toHaveValue("");
   await expect(chip).toBeVisible();
   await expect(remove).toBeVisible();
@@ -696,6 +735,43 @@ test("cancels an armed new task by click, Escape or Backspace", async ({ page })
   }
 
   expect(fixture.sent).toHaveLength(0);
+});
+
+test("Escape disarms a non-empty draft without counting toward stopping a run", async ({
+  page,
+}) => {
+  await mock(page, { entries: [], docs: { "pi.live": { run: {} } } });
+  const abort = Promise.withResolvers<void>();
+  let stops = 0;
+  await page.route("**/api/sessions/*/abort", async (route) => {
+    stops++;
+    await abort.promise;
+
+    return route.fulfill({ json: {} });
+  });
+
+  const { composer, prompt, steer } = await open(page, 360);
+  const stop = composer.getByRole("button", { name: "Stop agent" });
+  const chip = composer.getByRole("button", { name: armedName });
+  await expect(stop).toBeVisible();
+  await prompt.fill("/new");
+  await prompt.press("Enter");
+  await expect(chip).toBeVisible();
+  await prompt.fill("Leave my draft alone");
+  await prompt.press("Escape");
+  await expect(chip).toHaveCount(0);
+  await expect(prompt).toHaveValue("Leave my draft alone");
+  await expect(steer).toBeVisible();
+
+  try {
+    await prompt.press("Escape");
+    await expect(stop).not.toBeDisabled();
+    expect(stops).toBe(0);
+    await prompt.press("Escape");
+    await expect.poll(() => stops).toBe(1);
+  } finally {
+    abort.resolve();
+  }
 });
 
 test("sends other spellings and leading whitespace literally as Continue", async ({ page }) => {
@@ -752,6 +828,60 @@ test("keeps a busy /new draft and its attachment for a same-payload retry", asyn
   await expect(composer.getByRole("button", { name: "Send message" })).toBeVisible();
 });
 
+for (const inline of [true, false]) {
+  test(`keeps a rejected ${inline ? "inline" : "armed"} New task separate from a newer draft`, async ({
+    page,
+  }) => {
+    const reason = "Finish or stop the current run and clear queued messages to start a new task.";
+    let attempts = 0;
+
+    const fixture = await mock(page, { entries: [], docs: {} }, () =>
+      ++attempts === 1 ? { status: 409, error: reason } : undefined,
+    );
+
+    const { composer, prompt, send } = await open(page, 360);
+    const chip = composer.getByRole("button", { name: armedName });
+    const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
+    const retry = composer.getByRole("button", { name: "Retry failed new task" });
+
+    if (!inline) {
+      await prompt.fill("/new");
+      await prompt.press("Enter");
+      await expect(chip).toBeVisible();
+    }
+
+    const draft = inline ? "/new First draft" : "First draft";
+    await prompt.fill(draft);
+    await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+    await expect(remove).toBeVisible();
+    await composer.getByRole("button", { name: sendNewName }).click();
+    await expect.poll(() => fixture.sent.length).toBe(1);
+    expect(fixture.sent[0]).toMatchObject({ content: "First draft", taskMode: "new" });
+    await prompt.fill("Next message");
+    fixture.gates[0].release();
+    await expect(page.getByText(reason)).toBeVisible();
+    await expect(retry).toBeVisible();
+    await expect(composer.locator(".composer-retry")).toContainText(draft);
+    await expect(prompt).toHaveValue("Next message");
+    await expect(chip).toHaveCount(0);
+    await expect(remove).toHaveCount(0);
+
+    await retry.click();
+    await expect.poll(() => fixture.sent.length).toBe(2);
+    expect(fixture.sent[1]).toEqual(fixture.sent[0]);
+    await expect(send).toBeDisabled();
+    fixture.gates[1].release();
+    await expect(retry).toHaveCount(0);
+    await expect(prompt).toHaveValue("Next message");
+    await prompt.press("Enter");
+    await expect.poll(() => fixture.sent.length).toBe(3);
+    expect(fixture.sent[2]?.content).toBe("Next message");
+    expect(fixture.sent[2]?.taskMode).toBeUndefined();
+    expect(fixture.sent[2]?.files).toBeUndefined();
+    fixture.gates[2].release();
+  });
+}
+
 test("offers /new via a keyboard-selectable or tappable suggestion", async ({ page }) => {
   const fixture = await mock(page, { entries: [], docs: {} });
   const { composer, prompt } = await open(page, 390);
@@ -778,7 +908,7 @@ test("offers /new via a keyboard-selectable or tappable suggestion", async ({ pa
   await expect(prompt).toHaveValue("/new ");
   await expect(prompt).toBeFocused();
   await expect(list).toHaveCount(0);
-  await expect(composer.getByRole("button", { name: sendNewName })).not.toBeDisabled();
+  await expect(composer.getByRole("button", { name: "Arm new task" })).not.toBeDisabled();
 
   await prompt.fill("/");
   await option.click();

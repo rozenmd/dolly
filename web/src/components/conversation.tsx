@@ -1224,13 +1224,15 @@ type RetryPrompt = {
   attachments: readonly Attachment[];
 };
 
+type DeferredPrompt = RetryPrompt & { draftText: string; sending?: boolean };
+
 type ComposerDraft = {
   content: string;
   armed: boolean;
   sendingTask: boolean;
   attachments: Attachment[];
   retry?: RetryPrompt;
-  deferred: (RetryPrompt & { sending?: boolean })[];
+  deferred: DeferredPrompt[];
 };
 
 const emptyDraft: ComposerDraft = {
@@ -1299,6 +1301,7 @@ export function Composer({
   const [attachError, setAttachError] = useState("");
   const command = NEW_TASK_PREFIX.exec(content);
   const prompt = command ? content.slice(command[0].length) : content;
+  const armOnly = Boolean(command && !prompt);
   const taskMode = command || newTaskArmed ? "new" : "continue";
 
   const showSuggestion =
@@ -1395,7 +1398,7 @@ export function Composer({
   async function submit() {
     if (pending || sendingTask || input.reading) return;
 
-    if (command && !prompt) {
+    if (armOnly) {
       updateDraft((draft) => ({ ...draft, armed: true, content: "" }));
       field.current?.focus();
 
@@ -1438,28 +1441,19 @@ export function Composer({
 
     updateDraft((draft) => {
       if (
-        taskMode === "continue" &&
-        (draft.sendingTask || draft.armed || NEW_TASK_PREFIX.test(draft.content))
+        draft.content ||
+        draft.attachments.length ||
+        draft.sendingTask ||
+        (draft.armed && taskMode === "continue")
       ) {
-        return { ...draft, deferred: [...draft.deferred, failed] };
+        return {
+          ...draft,
+          armed: newTaskArmed ? false : draft.armed,
+          deferred: [...draft.deferred, { ...failed, draftText: content }],
+        };
       }
 
-      const typed = draft.content;
-
-      const added = attachments.filter(
-        (item) => !draft.attachments.some((keep) => keep.id === item.id),
-      );
-
-      return {
-        ...draft,
-        retry: failed,
-        content: !typed.trim()
-          ? content
-          : command
-            ? `${content}\n\n${typed}`
-            : `${typed}\n\n${content}`,
-        attachments: [...added, ...draft.attachments],
-      };
+      return { ...draft, retry: failed, content, attachments };
     });
     field.current?.focus();
   }
@@ -1478,16 +1472,19 @@ export function Composer({
     const setSending = (sending: boolean) =>
       updateDraft((draft) => ({
         ...draft,
+        sendingTask: taskMode === "new" ? sending : draft.sendingTask,
         deferred: draft.deferred.map((item) =>
           item.requestId === requestId ? { ...item, sending } : item,
         ),
       }));
 
     setSending(true);
-    const accepted = await onSend(content, requestId, attachments, taskMode);
+
+    const accepted = await onSend(content, requestId, attachments, taskMode).finally(() =>
+      setSending(false),
+    );
 
     if (accepted) dismissRetry(requestId);
-    else setSending(false);
   }
 
   const hasDraft = Boolean(content.trim() || attachments.length);
@@ -1513,15 +1510,21 @@ export function Composer({
         >
           {deferred.map((message) => (
             <div className="composer-retry" key={message.requestId}>
+              <span id={`retry-${message.requestId}`} title={message.draftText}>
+                {oneLine(message.draftText) || "Attachments"}
+              </span>
               <button
                 type="button"
                 className="secondary-button"
+                aria-label={
+                  message.taskMode === "new" ? "Retry failed new task" : "Retry failed message"
+                }
+                aria-describedby={`retry-${message.requestId}`}
                 disabled={pending || sendingTask || message.sending}
                 onClick={() => void retryDeferred(message)}
               >
-                Retry failed message
+                Retry
               </button>
-              <span>{oneLine(message.content) || "Attachments"}</span>
               <IconButton
                 type="button"
                 label="Dismiss failed message"
@@ -1588,6 +1591,19 @@ export function Composer({
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing) return;
 
+                if (
+                  newTaskArmed &&
+                  !sendingTask &&
+                  (event.key === "Escape" || (event.key === "Backspace" && !content))
+                ) {
+                  event.preventDefault();
+                  clearTimeout(escArmed.current);
+                  escArmed.current = undefined;
+                  cancelNewTask();
+
+                  return;
+                }
+
                 if (showSuggestion) {
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                     event.preventDefault();
@@ -1609,18 +1625,6 @@ export function Composer({
 
                     return;
                   }
-                }
-
-                if (
-                  newTaskArmed &&
-                  !content &&
-                  !sendingTask &&
-                  (event.key === "Escape" || event.key === "Backspace")
-                ) {
-                  event.preventDefault();
-                  cancelNewTask();
-
-                  return;
                 }
 
                 if (event.key === "Escape" && running && !event.repeat) {
@@ -1700,18 +1704,22 @@ export function Composer({
                   className="round-button send"
                   disabled={!hasDraft || pending || sendingTask || input.reading}
                   aria-label={
-                    taskMode === "new"
-                      ? "Send new task"
-                      : running
-                        ? "Steer into the running turn"
-                        : "Send message"
+                    armOnly
+                      ? "Arm new task"
+                      : taskMode === "new"
+                        ? "Send new task"
+                        : running
+                          ? "Steer into the running turn"
+                          : "Send message"
                   }
                   title={
-                    taskMode === "new"
-                      ? "Send new task (↵)"
-                      : running
-                        ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
-                        : "Send (↵)"
+                    armOnly
+                      ? "Arm new task (↵)"
+                      : taskMode === "new"
+                        ? "Send new task (↵)"
+                        : running
+                          ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
+                          : "Send (↵)"
                   }
                 >
                   <ArrowUpIcon />
