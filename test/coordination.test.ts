@@ -469,6 +469,56 @@ it("stores no task line when the secrets to redact it against cannot be read", a
   expect(spawned.title).not.toContain(fragment);
 }, 30_000);
 
+it("keeps waiting advice only in defaults after a successful spawn", async () => {
+  const payloads: string[] = [];
+
+  mockFetch(async (_, init) => {
+    const payload = await new Response(init?.body).text();
+    const request = await modelRequest({ body: payload });
+
+    if (!request.first.includes("Delegate a search audit")) return answer();
+    payloads.push(payload);
+
+    if (!spawned(request.outputs))
+      return toolCall("spawn_task", { mode: "scratch", prompt: "Audit search ranking" });
+
+    return answer("Audit delegated");
+  });
+
+  const created = await SELF.fetch("https://worker/api/sessions", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ orchestrator: true }),
+  });
+
+  expect(created.status).toBe(201);
+  const { id } = await created.json<{ id: string }>();
+
+  roots.push(id);
+
+  const sent = await post(`${id}/messages`, {
+    content: "Delegate a search audit",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect.poll(() => payloads.length).toBe(2);
+  const second = payloads[1] ?? "";
+  const { outputs } = await modelRequest({ body: second });
+  const child = spawned(outputs) ?? "";
+
+  expect(outputs[0]).toContain(
+    `It runs in the background. You can register wait_for kind=session_turn with session_id=${child}.`,
+  );
+  expect(outputs[0]).not.toContain("end your turn");
+  expect(
+    second.split("instead of guessing a delay after spawn_task or send_to_session"),
+  ).toHaveLength(2);
+  expect(second.split("report interim status and end your turn")).toHaveLength(2);
+  expect(second.split("Use schedule_prompt rather than sleeping")).toHaveLength(2);
+  expect(second).not.toContain("then end your turn. Use it when asked");
+});
+
 it("lets the model spawn, wait with session_turn, and get the worker's report with evidence", async () => {
   let waiting = false;
   const outputs: ToolOutputs = {};
@@ -528,9 +578,11 @@ it("lets the model spawn, wait with session_turn, and get the worker's report wi
     ),
   );
   expect(spawnOutput).toContain(
-    `To wait for it, register wait_for kind=session_turn with session_id=${child} and end your turn`,
+    `You can register wait_for kind=session_turn with session_id=${child}.`,
   );
   expect(waitOutput).toContain(`"waiting_on":"session ${child}'s turn"`);
+  expect(waitOutput).toContain("This session wakes automatically");
+  expect(waitOutput).not.toContain("end this turn");
   expect(outputs.child?.[0]).toMatch(/^Delivery `tool:[^`]+` status=(started|steered): /);
 
   const [report] = await sessionMessages(parent);

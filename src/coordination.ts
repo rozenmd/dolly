@@ -2295,7 +2295,7 @@ export class Coordination {
                 : `\nIssue: \`${input.issue}\` was not linked (${linked?.reason ?? "the issue tracker is unavailable right now"}); the task itself was created.`;
 
           return text(
-            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. To wait for it, register wait_for kind=session_turn with session_id=${result.taskId} and end your turn; read its state with task_status(taskId) and stop it with cancel_task.${issueNote}`,
+            `Spawned task \`${result.taskId}\` — ${result.url}\nMetadata: model=${result.model} · createdAt=${iso(result.createdAt)}. It runs in the background. You can register wait_for kind=session_turn with session_id=${result.taskId}. task_status(taskId) returns its state; cancel_task stops it.${issueNote}`,
           );
         },
       }),
@@ -2338,7 +2338,7 @@ export class Coordination {
       defineTool({
         name: "send_to_session",
         description:
-          "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. Use this to redirect or follow up on a child without opening it. If you asked for a callback, no wait is needed. Use wait_for kind=session_turn only to observe a turn ending, which may be an interim status. A report to your own parent gets a server-computed evidence block appended.",
+          "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. A wait_for kind=session_turn observes a turn ending, which may be an interim status rather than a callback or a completed task. A report to your own parent gets a server-computed evidence block appended.",
         parameters: obj({
           id: str({ description: "The target session's id." }),
           message: str({

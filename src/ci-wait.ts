@@ -2385,7 +2385,7 @@ export class CiWaiter {
         waiting_on: "nothing",
         now: "no wait registered: none of these sessions is running, so there is nothing to wake you for",
         ...idleShown,
-        note: "Each of them has already ended its turn; read them with task_status instead of waiting.",
+        note: "Each target has already ended its turn. task_status exposes its current state.",
       };
 
     const watched = several ? busy : targets;
@@ -2506,7 +2506,7 @@ export class CiWaiter {
       ...(idle.length > 0 && idleShown),
       timeout: iso(now + minutes * MINUTE),
       replaced: registered.previous !== undefined,
-      note: "Now write the human a concise status message and end this turn. If this turn only re-armed a wait after a wake that changed nothing, one short line is enough. Do not poll or sleep; this session will be triggered automatically. One wait per session; calling wait_for again replaces it.",
+      note: "This session wakes automatically when the turn-end wait resolves. One wait per session; calling wait_for again replaces it.",
     };
   }
 
@@ -2607,7 +2607,7 @@ export class CiWaiter {
       now: status,
       timeout: iso(now + minutes * MINUTE),
       replaced: replaced.previous !== undefined,
-      note: `You'll be woken in this session when there's something to act on: a check fails, new review feedback lands, no checks appear on the head after ${PR_EMPTY_SETTLE_MS / MINUTE} minutes, the PR conflicts with its base, everything settles (checks done and, where the automatic review is enabled, its review of the head posted), the PR closes, or the wait times out. End your turn now; don't sleep or poll. One wait per session; calling wait_for again replaces it.`,
+      note: `You'll be woken in this session when there's something to act on: a check fails, new review feedback lands, no checks appear on the head after ${PR_EMPTY_SETTLE_MS / MINUTE} minutes, the PR conflicts with its base, everything settles (checks done and, where the automatic review is enabled, its review of the head posted), the PR closes, or the wait times out. One wait per session; calling wait_for again replaces it.`,
     };
   }
 
