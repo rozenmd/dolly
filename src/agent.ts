@@ -82,6 +82,7 @@ import {
   type ChiefRecord,
 } from "./chief";
 import { orchestratorNote } from "./orchestrator";
+import { scopeKeyForAddress, type InstructionLeader } from "./instructions";
 import {
   formatHandoffEvidence,
   evidenceFromTranscript,
@@ -19123,6 +19124,53 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:sessions", () => this.pageSessions(scope, validators));
   }
 
+  async instructionLeaders(scope?: string): Promise<InstructionLeader[]> {
+    this.ownerOnly();
+
+    return this.rows.scopeOuter("route:sessions", async () => {
+      const chief = await this.chiefRecord();
+      const only = scope === "chief" ? chief?.session : scope?.slice("orchestrator:".length);
+
+      if (scope !== undefined && only === undefined) return [];
+
+      const { sessions } = await this.readSessions("all", only, only !== undefined, false);
+      const leaders: InstructionLeader[] = [];
+
+      for (const row of sessions) {
+        const kind =
+          row.id === chief?.session ? "chief" : row.orchestrator ? "orchestrator" : undefined;
+
+        if (kind === undefined || (scope !== undefined && row.id !== only)) continue;
+
+        const publicId = parsePublicId(row.id);
+
+        if (publicId === undefined) continue;
+
+        const address =
+          isObjectSessionId(publicId) ||
+          (await this.homeOf(publicId)) === sessionObjectName(publicId)
+            ? publicId
+            : await this.conversationOf(publicId);
+
+        const scopeKey =
+          address === undefined ? undefined : scopeKeyForAddress(this.addressOf(address));
+
+        if (scopeKey === undefined) continue;
+
+        leaders.push({
+          scope: kind === "chief" ? "chief" : `orchestrator:${publicId}`,
+          kind,
+          id: publicId,
+          title: row.title,
+          archived: row.archived === true,
+          scopeKey,
+        });
+      }
+
+      return leaders;
+    });
+  }
+
   private async pageSessions(
     scope: SessionScope,
     validators?: number | number[],
@@ -19261,10 +19309,11 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     authoritative: boolean,
+    createChief = true,
   ) {
     const started = performance.now();
 
-    const globals = await this.listGlobals();
+    const globals = await this.listGlobals(createChief);
     const verify = this.env.DOLLY_TEST === "1";
 
     const now = Date.now();
@@ -19318,9 +19367,13 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
-  private async listGlobals(): Promise<ListGlobals> {
+  private async listGlobals(createChief = true): Promise<ListGlobals> {
     const secrets = await this.titleSecrets();
-    const chief = await this.ensureChief().catch(() => undefined);
+
+    const chief = createChief
+      ? await this.ensureChief().catch(() => undefined)
+      : await this.chiefRecord();
+
     const chiefTitle = chief && (await this.chiefSettings()).name;
 
     return { secrets, redaction: await redactionFingerprint(secrets), chief, chiefTitle };

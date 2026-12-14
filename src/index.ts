@@ -12,6 +12,7 @@ import { githubRoutes, githubSetupRoutes } from "./github-routes";
 import { slackRoutes } from "./slack-routes";
 import { mcpRoutes } from "./mcp-routes";
 import { automationRoutes } from "./automation-routes";
+import { instructionRoutes, isInstructionPath } from "./instruction-routes";
 import { projectsRoutes } from "./projects-routes";
 import { accessFailure, authorizeAccess } from "./access";
 import {
@@ -183,7 +184,7 @@ app.use("/api/*", async (c, next) => {
   if (access !== "allowed") {
     const { status, error } = accessFailure(access);
 
-    return c.json({ error }, status);
+    return c.json({ error }, status === 401 && isInstructionPath(c.req.path) ? 403 : status);
   }
 
   await next();
@@ -202,7 +203,10 @@ async function refuseHomedSession(c: Context<{ Bindings: Env }>) {
 }
 
 app.use("/api/*", async (c, next) => {
-  if (c.req.method !== "GET" && c.req.method !== "HEAD" && !sameOrigin(c.req.raw))
+  if (
+    (isInstructionPath(c.req.path) || (c.req.method !== "GET" && c.req.method !== "HEAD")) &&
+    !sameOrigin(c.req.raw)
+  )
     return c.json({ error: "Cross-origin request refused" }, 403);
 
   await next();
@@ -228,7 +232,8 @@ app.use("/api/*", async (c, next) => {
     return c.json(SIGNED_OUT_ELSEWHERE, 401);
   }
 
-  if (signedIn.state === "signed-out") return c.json({ error: "Sign in with GitHub" }, 401);
+  if (signedIn.state === "signed-out")
+    return c.json({ error: "Sign in with GitHub" }, isInstructionPath(c.req.path) ? 403 : 401);
 
   if (signedIn.state === "renewed")
     c.header("Set-Cookie", accessCookieHeader(signedIn.access), { append: true });
@@ -241,10 +246,16 @@ app.use("/api/*", (c, next) => {
 
   const prompt = c.req.method === "POST" && /^\/api\/sessions\/[^/]+\/messages$/.test(c.req.path);
 
+  const instructions = isInstructionPath(c.req.path);
+  const maxSize = prompt ? MAX_PROMPT_BYTES : instructions ? 128 * 1024 : 64 * 1024;
+
   return bodyLimit({
-    maxSize: prompt ? MAX_PROMPT_BYTES : 65_536,
+    maxSize,
     onError: (context) =>
-      context.json({ error: prompt ? "Prompt body is too large" : "Body exceeds 64 KiB" }, 413),
+      context.json(
+        { error: prompt ? "Prompt body is too large" : `Body exceeds ${maxSize / 1024} KiB` },
+        413,
+      ),
   })(c, next);
 });
 
@@ -1471,6 +1482,8 @@ app.route("/", mcpRoutes);
 app.route("/", automationRoutes);
 
 app.route("/", projectsRoutes);
+
+app.route("/", instructionRoutes);
 
 export default app;
 

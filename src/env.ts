@@ -12,6 +12,7 @@ export interface Env {
   PR_SCREENSHOTS: R2Bucket;
   PR_SCREENSHOTS_URL: string;
   DEPENDENCY_CACHE: R2Bucket;
+  INSTRUCTIONS: R2Bucket;
   BROWSER: BrowserRun;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;

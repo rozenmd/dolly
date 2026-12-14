@@ -1,0 +1,424 @@
+import * as Schema from "effect/Schema";
+import { isLocalConversationId, parsePublicId } from "./session-id";
+
+export const InstructionFile = Schema.Literals(["AGENTS", "CREW", "NOTES"]);
+
+export type InstructionFile = typeof InstructionFile.Type;
+
+export type InstructionScopeKey = "global" | `local-${string}` | `object-${string}`;
+
+export const GLOBAL_SCOPE_KEY = "global";
+
+export const scopeKeyForLocal = (id: number | string): InstructionScopeKey => `local-${id}`;
+
+export const scopeKeyForObject = (id: string): InstructionScopeKey => `object-${id}`;
+
+export function scopeKeyForAddress(address: string): InstructionScopeKey | undefined {
+  if (isLocalConversationId(address)) return scopeKeyForLocal(address);
+
+  const id = parsePublicId(address);
+
+  return id === undefined ? undefined : scopeKeyForObject(id);
+}
+
+export const InstructionScope = Schema.String.check(
+  Schema.makeFilter((scope) =>
+    scope === "global" ||
+    scope === "chief" ||
+    (scope.startsWith("orchestrator:") && parsePublicId(scope.slice("orchestrator:".length)))
+      ? undefined
+      : "Expected global, chief or orchestrator:<publicId>",
+  ),
+);
+
+export type InstructionLeader = {
+  scope: string;
+  kind: "chief" | "orchestrator";
+  id: string;
+  title: string;
+  archived: boolean;
+  scopeKey: InstructionScopeKey;
+};
+
+export const InstructionRevisionId = Schema.String.check(Schema.isUUID());
+
+export const InstructionReason = Schema.String.check(
+  Schema.makeFilter((reason) => {
+    const length = [...reason].length;
+
+    return length >= 1 && length <= 240 ? undefined : "Expected 1 to 240 characters";
+  }),
+);
+
+export const InstructionActor = Schema.Struct({
+  kind: Schema.Literals(["owner", "agent"]),
+  session: Schema.optional(Schema.String),
+});
+
+export const RevisionSummary = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  revisionId: InstructionRevisionId,
+  parentRevision: Schema.NullOr(InstructionRevisionId),
+  actor: InstructionActor,
+  reason: InstructionReason,
+  timestamp: Schema.Number,
+  restoredFrom: Schema.optional(InstructionRevisionId),
+});
+
+export const Revision = Schema.Struct({ ...RevisionSummary.fields, text: Schema.String });
+
+export type Revision = typeof Revision.Type;
+
+export const InstructionHead = Schema.Struct({ head: Schema.NullOr(Revision) });
+
+export const InstructionRevisions = Schema.Struct({
+  revisions: Schema.Array(RevisionSummary),
+  next: Schema.NullOr(InstructionRevisionId),
+});
+
+const RevisionPointer = Schema.Struct({ revisionId: Schema.NullOr(InstructionRevisionId) });
+
+export const InstructionDirectory = Schema.Struct({
+  scopes: Schema.Array(
+    Schema.Struct({
+      scope: InstructionScope,
+      kind: Schema.Literals(["global", "chief", "orchestrator"]),
+      id: Schema.optional(Schema.String),
+      title: Schema.String,
+      archived: Schema.Boolean,
+      files: Schema.Struct({
+        AGENTS: Schema.optional(RevisionPointer),
+        CREW: Schema.optional(RevisionPointer),
+        NOTES: Schema.optional(RevisionPointer),
+      }),
+    }),
+  ),
+});
+
+export const WriteInstruction = Schema.Struct({
+  base: Schema.NullOr(Schema.String),
+  reason: InstructionReason,
+  text: Schema.String,
+});
+
+export const RestoreInstruction = Schema.Struct({
+  base: WriteInstruction.fields.base,
+  reason: InstructionReason,
+  revision: InstructionRevisionId,
+});
+
+const parseRevision = Schema.decodeUnknownSync(Schema.fromJsonString(Revision), {
+  onExcessProperty: "error",
+});
+
+export const filesForScopeKey = (scopeKey: InstructionScopeKey): readonly InstructionFile[] =>
+  scopeKey === GLOBAL_SCOPE_KEY ? ["AGENTS"] : InstructionFile.literals;
+
+export const headMapKey = (scopeKey: InstructionScopeKey, file: InstructionFile) =>
+  `${scopeKey}/${file}`;
+
+const headKey = (scopeKey: InstructionScopeKey, file: InstructionFile) =>
+  `v1/${headMapKey(scopeKey, file)}/head`;
+
+const revisionKey = (scopeKey: InstructionScopeKey, file: InstructionFile, id: string) =>
+  `v1/${headMapKey(scopeKey, file)}/rev/${id}`;
+
+export const textLimit = (file: InstructionFile) => (file === "NOTES" ? 16_384 : 8_192);
+
+export const INSTRUCTION_CACHE_TTL_MS = 30_000;
+
+const CACHE_LIMIT = 256;
+
+const HISTORY_PAGE_SIZE = 20;
+
+const unavailable = { kind: "unavailable" } as const;
+
+const notFound = { kind: "not-found" } as const;
+
+export type InstructionUnavailable = typeof unavailable;
+
+type InstructionStorage = { INSTRUCTIONS: Pick<R2Bucket, "get" | "put"> };
+
+type StoredHead = { revision: Revision; etag: string } | null;
+
+async function readObject(object: R2ObjectBody, revisionId?: string) {
+  const revision = parseRevision(await object.text());
+
+  if (revisionId !== undefined && revision.revisionId !== revisionId)
+    throw new Error("Instruction revision does not match its key");
+
+  return revision;
+}
+
+async function getHead(env: InstructionStorage, key: string): Promise<StoredHead> {
+  const object = await env.INSTRUCTIONS.get(key);
+
+  return object === null ? null : { revision: await readObject(object), etag: object.etag };
+}
+
+async function getArchived(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+  id: string,
+) {
+  const object = await env.INSTRUCTIONS.get(revisionKey(scopeKey, file, id));
+
+  return object === null ? null : readObject(object, id);
+}
+
+type CacheEntry = { expires: number; pending: Promise<StoredHead> };
+
+const caches = new WeakMap<InstructionStorage["INSTRUCTIONS"], Map<string, CacheEntry>>();
+
+async function revalidate(env: InstructionStorage, key: string, previous: CacheEntry | undefined) {
+  const held = previous === undefined ? null : await previous.pending;
+
+  if (!held) return getHead(env, key);
+
+  const object = await env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } });
+
+  if (object === null) return null;
+
+  if ("body" in object) return { revision: await readObject(object), etag: object.etag };
+
+  if (object.etag === held.etag) return held;
+
+  throw new Error("Instruction ETag changed without a body");
+}
+
+function cachedHead(env: InstructionStorage, key: string) {
+  let cache = caches.get(env.INSTRUCTIONS);
+
+  if (!cache) {
+    cache = new Map();
+    caches.set(env.INSTRUCTIONS, cache);
+  }
+
+  const held = cache.get(key);
+  const now = Date.now();
+  cache.delete(key);
+
+  if (held && held.expires > now) {
+    cache.set(key, held);
+
+    return held.pending;
+  }
+
+  const entry: CacheEntry = {
+    expires: Infinity,
+    pending: revalidate(env, key, held).then(
+      (head) => {
+        entry.expires = now + INSTRUCTION_CACHE_TTL_MS;
+
+        return head;
+      },
+      (error) => {
+        if (cache.get(key) === entry) cache.delete(key);
+        throw error;
+      },
+    ),
+  };
+
+  cache.set(key, entry);
+
+  if (cache.size > CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+
+  return entry.pending;
+}
+
+export async function readHeads(
+  env: InstructionStorage,
+  scopeKeys: Iterable<InstructionScopeKey>,
+): Promise<Map<string, Revision | null> | InstructionUnavailable> {
+  const heads = new Map<string, Revision | null>();
+
+  try {
+    for (const scopeKey of new Set(scopeKeys)) {
+      await Promise.all(
+        filesForScopeKey(scopeKey).map(async (file) => {
+          const head = await cachedHead(env, headKey(scopeKey, file));
+          heads.set(headMapKey(scopeKey, file), head?.revision ?? null);
+        }),
+      );
+    }
+
+    return heads;
+  } catch {
+    return unavailable;
+  }
+}
+
+export async function readFile(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+) {
+  if (!filesForScopeKey(scopeKey).includes(file)) return notFound;
+
+  try {
+    const head = await getHead(env, headKey(scopeKey, file));
+
+    return { kind: "ok", head: head?.revision ?? null } as const;
+  } catch {
+    return unavailable;
+  }
+}
+
+export type InstructionWrite = typeof WriteInstruction.Type & {
+  actor: typeof InstructionActor.Type;
+};
+
+type InstructionRestore = typeof RestoreInstruction.Type & { actor: typeof InstructionActor.Type };
+
+async function commitFile(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+  input: InstructionWrite | InstructionRestore,
+) {
+  if (!filesForScopeKey(scopeKey).includes(file)) return notFound;
+
+  if (!Schema.is(InstructionReason)(input.reason) || !Schema.is(InstructionActor)(input.actor))
+    return { kind: "invalid" } as const;
+
+  if ("text" in input && new TextEncoder().encode(input.text).byteLength > textLimit(file))
+    return { kind: "too-large" } as const;
+
+  const key = headKey(scopeKey, file);
+
+  try {
+    const current = await getHead(env, key);
+    const parentRevision = current?.revision.revisionId ?? null;
+
+    if (parentRevision !== input.base)
+      return { kind: "conflict", head: current?.revision ?? null } as const;
+
+    const common = {
+      schemaVersion: 1,
+      revisionId: crypto.randomUUID(),
+      parentRevision,
+      actor: input.actor,
+      reason: input.reason,
+      timestamp: Date.now(),
+    } as const;
+
+    let head: Revision;
+
+    if ("revision" in input) {
+      if (!Schema.is(InstructionRevisionId)(input.revision)) return { kind: "invalid" } as const;
+
+      const restored =
+        current?.revision.revisionId === input.revision
+          ? current.revision
+          : await getArchived(env, scopeKey, file, input.revision);
+
+      if (!restored) return notFound;
+
+      head = { ...common, text: restored.text, restoredFrom: restored.revisionId };
+    } else head = { ...common, text: input.text };
+
+    if (current)
+      await env.INSTRUCTIONS.put(
+        revisionKey(scopeKey, file, current.revision.revisionId),
+        JSON.stringify(current.revision),
+        { onlyIf: { etagDoesNotMatch: "*" } },
+      );
+
+    const stored = await env.INSTRUCTIONS.put(key, JSON.stringify(head), {
+      onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
+    });
+
+    caches.get(env.INSTRUCTIONS)?.delete(key);
+
+    if (stored !== null) return { kind: "ok", head } as const;
+
+    const actual = await getHead(env, key);
+
+    return { kind: "conflict", head: actual?.revision ?? null } as const;
+  } catch {
+    return unavailable;
+  }
+}
+
+export function writeFile(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+  input: InstructionWrite,
+) {
+  return commitFile(env, scopeKey, file, input);
+}
+
+export function restoreFile(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+  input: InstructionRestore,
+) {
+  return commitFile(env, scopeKey, file, input);
+}
+
+export async function readRevision(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+  revisionId: string,
+) {
+  if (!filesForScopeKey(scopeKey).includes(file)) return notFound;
+
+  try {
+    const head = await getHead(env, headKey(scopeKey, file));
+
+    const revision =
+      head?.revision.revisionId === revisionId
+        ? head.revision
+        : await getArchived(env, scopeKey, file, revisionId);
+
+    return revision === null ? notFound : ({ kind: "ok", revision } as const);
+  } catch {
+    return unavailable;
+  }
+}
+
+export async function revisionPage(
+  env: InstructionStorage,
+  scopeKey: InstructionScopeKey,
+  file: InstructionFile,
+  cursor: string | undefined,
+) {
+  if (!filesForScopeKey(scopeKey).includes(file)) return notFound;
+
+  try {
+    const revisions: (typeof RevisionSummary.Type)[] = [];
+
+    let revision =
+      cursor === undefined
+        ? ((await getHead(env, headKey(scopeKey, file)))?.revision ?? null)
+        : await getArchived(env, scopeKey, file, cursor);
+
+    if (cursor !== undefined && revision === null) return notFound;
+
+    while (revision) {
+      const { text: _, ...summary } = revision;
+      revisions.push(summary);
+
+      const next = revision.parentRevision;
+
+      if (next === null || revisions.length === HISTORY_PAGE_SIZE)
+        return { kind: "ok", revisions, next } as const;
+
+      revision = await getArchived(env, scopeKey, file, next);
+
+      if (!revision) return unavailable;
+    }
+
+    return { kind: "ok", revisions, next: null } as const;
+  } catch {
+    return unavailable;
+  }
+}

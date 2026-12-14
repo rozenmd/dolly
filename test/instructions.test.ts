@@ -1,0 +1,375 @@
+import { env } from "cloudflare:workers";
+import { SELF, runInDurableObject } from "cloudflare:test";
+import { expect, it, vi } from "vite-plus/test";
+import { CHIEF_KEY } from "../src/chief";
+import {
+  GLOBAL_SCOPE_KEY,
+  INSTRUCTION_CACHE_TTL_MS,
+  headMapKey,
+  readHeads,
+  writeFile,
+  type Revision,
+} from "../src/instructions";
+import { headers, signIn } from "./session";
+
+const global = GLOBAL_SCOPE_KEY;
+
+const agents = "/global/AGENTS";
+
+const globalHead = "v1/global/AGENTS/head";
+
+const actor = { kind: "owner" } as const;
+
+const owner = () => env.AGENT.getByName("owner");
+
+type Payload = {
+  base: string | null;
+  reason: string;
+  text?: string;
+  revision?: string;
+  actor?: typeof actor;
+};
+
+function api(path = "", method = "GET", payload?: Payload, extra?: HeadersInit) {
+  const requestHeaders = new Headers(headers);
+
+  for (const [key, value] of new Headers(extra)) requestHeaders.set(key, value);
+
+  if (payload !== undefined) requestHeaders.set("content-type", "application/json");
+
+  return SELF.fetch(`https://worker/api/instructions${path}`, {
+    method,
+    headers: requestHeaders,
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+  });
+}
+
+const save = (base: string | null, text: string, path = agents) =>
+  api(path, "PUT", { base, text, reason: "Edit" });
+
+async function saved(base: string | null, text: string, path = agents) {
+  const response = await save(base, text, path);
+  expect(response.status).toBe(200);
+
+  return (await response.json<{ head: Revision }>()).head;
+}
+
+it("requires owner sign-in and same origin even on reads", async () => {
+  const unsigned = await api();
+  expect(unsigned.status).toBe(403);
+  expect(unsigned.headers.get("cache-control")).toBe("no-store");
+
+  await signIn();
+
+  expect((await api(agents, "GET", undefined, { "Sec-Fetch-Site": "cross-site" })).status).toBe(
+    403,
+  );
+  expect(
+    (
+      await api(
+        agents,
+        "PUT",
+        { base: null, reason: "Edit", text: "No" },
+        { Origin: "https://elsewhere" },
+      )
+    ).status,
+  ).toBe(403);
+  expect(await env.INSTRUCTIONS.head(globalHead)).toBeNull();
+});
+
+it("serves only global AGENTS and does not create the chief while opening the editor", async () => {
+  await signIn();
+
+  expect(await (await api()).json()).toEqual({
+    scopes: [
+      {
+        scope: "global",
+        kind: "global",
+        title: "Global",
+        archived: false,
+        files: { AGENTS: { revisionId: null } },
+      },
+    ],
+  });
+  expect((await api("/chief/AGENTS")).status).toBe(404);
+  expect(await (await api(agents)).json()).toEqual({ head: null });
+  expect(
+    await runInDurableObject(owner(), (_, state) => state.storage.get(CHIEF_KEY)),
+  ).toBeUndefined();
+
+  for (const file of ["CREW", "NOTES", "agents"]) {
+    expect((await api(`/global/${file}`)).status).toBe(404);
+    expect((await save(null, "No", `/global/${file}`)).status).toBe(404);
+  }
+});
+
+it("compares bases, stores Markdown verbatim, enforces strict bodies and restores as an append", async () => {
+  await signIn();
+
+  expect((await api(agents, "PUT", { base: null, reason: "Edit", text: "No", actor })).status).toBe(
+    400,
+  );
+  expect((await api(agents, "PUT", { base: null, reason: "", text: "No" })).status).toBe(400);
+  expect(
+    (await api(agents, "PUT", { base: null, reason: "r".repeat(241), text: "No" })).status,
+  ).toBe(400);
+  expect((await save(null, "🙂".repeat(2_049))).status).toBe(413);
+
+  const text = "  # Initial\r\n\r\n🙂  \n";
+  const first = await saved(null, text);
+  expect(first).toMatchObject({
+    schemaVersion: 1,
+    actor,
+    reason: "Edit",
+    text,
+    parentRevision: null,
+    timestamp: expect.any(Number),
+  });
+  expect(await (await api(agents)).json()).toEqual({ head: first });
+
+  const staleCreate = await save(null, "stale");
+  expect(staleCreate.status).toBe(409);
+  expect(await staleCreate.json()).toEqual({ head: first });
+
+  const second = await saved(first.revisionId, "");
+  expect(second).toMatchObject({ parentRevision: first.revisionId, text: "" });
+
+  const staleUpdate = await save(first.revisionId, "stale");
+  expect(staleUpdate.status).toBe(409);
+  expect(await staleUpdate.json()).toEqual({ head: second });
+  expect(await (await api(`${agents}/revisions/${first.revisionId}`)).json()).toEqual(first);
+  expect(await (await api(`${agents}/revisions/${second.revisionId}`)).json()).toEqual(second);
+
+  const restore = (base: string, revision: string) =>
+    api(`${agents}/restore`, "POST", { base, reason: "Restore", revision });
+
+  expect((await restore(second.revisionId, crypto.randomUUID())).status).toBe(404);
+  expect((await restore(first.revisionId, first.revisionId)).status).toBe(409);
+
+  const response = await restore(second.revisionId, first.revisionId);
+  expect(response.status).toBe(200);
+
+  const { head } = await response.json<{ head: Revision }>();
+  expect(head).toMatchObject({
+    text,
+    parentRevision: second.revisionId,
+    restoredFrom: first.revisionId,
+    reason: "Restore",
+  });
+  expect(head.revisionId).not.toBe(first.revisionId);
+  expect(await (await api(`${agents}/revisions/${first.revisionId}`)).json()).toEqual(first);
+});
+
+it("walks a captured revision chain across pages even as a new head arrives", async () => {
+  await signIn();
+
+  const chain: Revision[] = [];
+
+  for (let index = 0; index < 23; index++)
+    chain.push(await saved(chain.at(-1)?.revisionId ?? null, `# Edit ${index}`));
+
+  const path = `${agents}/revisions`;
+  const page = await (await api(path)).json<{ revisions: Revision[]; next: string | null }>();
+  expect(page.next).not.toBeNull();
+  expect(page.revisions[0]?.revisionId).toBe(chain.at(-1)?.revisionId);
+  expect(page.revisions.every((revision) => !Object.hasOwn(revision, "text"))).toBe(true);
+
+  await saved(chain.at(-1)?.revisionId ?? null, "After page one");
+
+  const tail = await (
+    await api(`${path}?cursor=${page.next}`)
+  ).json<{ revisions: Revision[]; next: string | null }>();
+
+  expect(tail.next).toBeNull();
+  expect([...page.revisions, ...tail.revisions].map((revision) => revision.revisionId)).toEqual(
+    chain.map((revision) => revision.revisionId).reverse(),
+  );
+  expect((await api(`${path}?cursor=${crypto.randomUUID()}`)).status).toBe(404);
+  expect((await api(`${path}?cursor=invalid`)).status).toBe(400);
+});
+
+it("preserves the old revision when a conditional update loses a race", async () => {
+  await signIn();
+
+  const first = await saved(null, "initial");
+
+  const winner = {
+    ...first,
+    parentRevision: first.revisionId,
+    revisionId: crypto.randomUUID(),
+    text: "winner",
+  };
+
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const archiveKey = `v1/global/AGENTS/rev/${first.revisionId}`;
+
+  vi.spyOn(binding, "put").mockImplementationOnce(async (key, value, options) => {
+    expect(key).toBe(archiveKey);
+
+    const archived = await bucket.put(key, value, options);
+    await bucket.put(globalHead, JSON.stringify(winner));
+
+    return archived;
+  });
+
+  const loser = await writeFile({ INSTRUCTIONS: binding }, global, "AGENTS", {
+    base: first.revisionId,
+    actor,
+    reason: "Race",
+    text: "loser",
+  });
+
+  expect(loser).toEqual({ kind: "conflict", head: winner });
+  expect(await (await bucket.get(archiveKey))?.json()).toEqual(first);
+  expect(await (await api(`${agents}/revisions/${first.revisionId}`)).json()).toEqual(first);
+  expect((await bucket.list()).objects.map((object) => object.key)).toEqual([
+    globalHead,
+    archiveKey,
+  ]);
+});
+
+it("coalesces misses, caches absence until the hard TTL, and never serves expired bytes on R2 failure", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const reads = vi.spyOn(binding, "get");
+  const clock = vi.spyOn(Date, "now");
+  const now = Date.now();
+  const scopeFile = headMapKey(global, "AGENTS");
+  const read = () => readHeads({ INSTRUCTIONS: binding }, [global]);
+  const absent = new Map([[scopeFile, null]]);
+
+  try {
+    clock.mockReturnValue(now);
+    expect(await Promise.all([read(), read()])).toEqual([absent, absent]);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    const first = await writeFile(env, global, "AGENTS", {
+      base: null,
+      reason: "Edit",
+      text: "cached",
+      actor,
+    });
+
+    if (first.kind !== "ok") throw new Error("Expected a committed head");
+
+    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS - 1);
+    expect(await read()).toEqual(absent);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS);
+
+    const present = new Map([[scopeFile, first.head]]);
+    expect(await read()).toEqual(present);
+    expect(reads).toHaveBeenCalledTimes(2);
+
+    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS * 2);
+    expect(await read()).toEqual(present);
+    expect(reads).toHaveBeenLastCalledWith(globalHead, {
+      onlyIf: { etagDoesNotMatch: expect.any(String) },
+    });
+
+    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS * 3);
+    reads.mockRejectedValueOnce(new Error("R2 unavailable"));
+    expect(await read()).toEqual({ kind: "unavailable" });
+    expect(await read()).toEqual(present);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("resolves chief and orchestrators to typed backing addresses, including an archived object leader", async () => {
+  await signIn();
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: "fixture-access",
+      refresh: "fixture-refresh",
+      expires: Date.now() + 86_400_000,
+    }),
+  );
+
+  const start = async (orchestrator: boolean) => {
+    const response = await SELF.fetch("https://worker/api/sessions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: "gpt-6-luna", orchestrator }),
+    });
+
+    expect(response.status).toBe(201);
+
+    return (await response.json<{ id: string }>()).id;
+  };
+
+  const local = await start(true);
+  const ordinary = await start(false);
+  const chiefList = await SELF.fetch("https://worker/api/sessions", { headers });
+  expect(chiefList.status).toBe(200);
+
+  await owner().setSessionObjects(false, undefined, { orchestrator: true });
+
+  const remote = await start(true);
+  expect(remote).toHaveLength(16);
+
+  const remoteAgent = env.AGENT.getByName(`session-${remote}`);
+  await remoteAgent.archiveSession(remote, true);
+  await runInDurableObject(remoteAgent, (agent) => agent["flushRemoteFacts"]());
+
+  const localConversation = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<number>(`session:${local}`),
+  );
+
+  const chief = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<{ session: string; conversation: number }>(CHIEF_KEY),
+  );
+
+  expect(localConversation).toEqual(expect.any(Number));
+  expect(chief?.conversation).toEqual(expect.any(Number));
+
+  const localHead = await saved(null, "local", `/orchestrator:${local}/NOTES`);
+  const chiefHead = await saved(null, "chief", "/chief/CREW");
+  const remoteNotes = `/orchestrator:${remote}/NOTES`;
+  const remoteHead = await saved(null, "🙂".repeat(4_096), remoteNotes);
+  expect((await save(remoteHead.revisionId, "🙂".repeat(4_097), remoteNotes)).status).toBe(413);
+
+  const escaped = "\u0000".repeat(16_384);
+  const escapedHead = await saved(remoteHead.revisionId, escaped, remoteNotes);
+  expect(escapedHead.text).toBe(escaped);
+  expect((await save(chiefHead.revisionId, "🙂".repeat(2_049), "/chief/CREW")).status).toBe(413);
+  expect((await api(`/orchestrator:${ordinary}/AGENTS`)).status).toBe(404);
+
+  expect(
+    await (await env.INSTRUCTIONS.get(`v1/local-${localConversation}/NOTES/head`))?.json(),
+  ).toEqual(localHead);
+  expect(
+    await (await env.INSTRUCTIONS.get(`v1/local-${chief?.conversation}/CREW/head`))?.json(),
+  ).toEqual(chiefHead);
+  expect(await (await env.INSTRUCTIONS.get(`v1/object-${remote}/NOTES/head`))?.json()).toEqual(
+    escapedHead,
+  );
+
+  const directory = await api();
+  expect(directory.status).toBe(200);
+  expect(await directory.json()).toEqual({
+    scopes: expect.arrayContaining([
+      expect.objectContaining({
+        scope: `orchestrator:${local}`,
+        kind: "orchestrator",
+        id: local,
+        archived: false,
+      }),
+      expect.objectContaining({
+        scope: `orchestrator:${remote}`,
+        kind: "orchestrator",
+        id: remote,
+        archived: true,
+        files: {
+          AGENTS: { revisionId: null },
+          CREW: { revisionId: null },
+          NOTES: { revisionId: escapedHead.revisionId },
+        },
+      }),
+      expect.objectContaining({ scope: "chief", kind: "chief", id: chief?.session }),
+    ]),
+  });
+});

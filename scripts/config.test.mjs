@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import { sandboxTestConfig } from "./sandbox-config.ts";
+import { instructionsBucket } from "../infra/instructions.ts";
 import config from "../cloudflare.config.ts";
 
 test("builds production Workers explicitly before prebuilt deployment or dry runs", async () => {
@@ -21,6 +22,12 @@ test("builds production Workers explicitly before prebuilt deployment or dry run
   );
   assert.equal(ingress.scripts.build, "vp build");
   assert.equal(ingress.scripts.deploy, "pnpm run build && cf deploy --prebuilt");
+});
+
+test("instruction storage binds a private bucket with no expiry lifecycle", () => {
+  assert.deepEqual(config.worker.env.INSTRUCTIONS, { type: "r2", name: "dolly-instructions" });
+  assert.equal(instructionsBucket.publicAccess, false);
+  assert.equal(instructionsBucket.lifecycleRules, undefined);
 });
 
 test("typed Cloudflare config keeps SQLite namespaces and the sandbox image", () => {
