@@ -968,6 +968,7 @@ it("briefs an orchestrator in its own object, and lists it by its explicit scope
             id: Schema.String,
             orchestrator: Schema.optional(Schema.Boolean),
             area: Schema.optional(Schema.String),
+            scopeDescription: Schema.optional(Schema.String),
           }),
         ),
       ),
@@ -979,10 +980,13 @@ it("briefs an orchestrator in its own object, and lists it by its explicit scope
   );
 
   expect(listed.ok).toBe(true);
-  expect(listed.sessions?.find((session) => session.id === id)).toMatchObject({
+  const lead = listed.sessions?.find((session) => session.id === id);
+
+  expect(lead).toMatchObject({
     orchestrator: true,
-    area: "Own the public API in api/",
+    scopeDescription: "Own the public API in api/",
   });
+  expect(lead?.area).toBeUndefined();
   expect(listed.sessions?.some((session) => session.id === reader)).toBe(false);
 }, 90_000);
 

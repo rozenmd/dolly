@@ -1107,6 +1107,7 @@ type CreatedObjectSession = {
   publicId: PublicSessionId;
   finished: boolean;
   workspaceId?: string;
+  scopeDescription?: string;
 };
 
 type StoredClaim = SessionClaim | ChiefRecord;
@@ -1116,6 +1117,7 @@ type SessionClaim = {
   contentDigest?: string;
 
   workspaceId?: string;
+  scopeDescription?: string;
 
   searchShard?: string;
 
@@ -3993,9 +3995,8 @@ export class Agent extends DurableObject<Env> {
       ...rowWithoutChief,
       ...(orchestrated && {
         orchestrator: true as const,
-        ...(scopeDescription !== undefined
-          ? { scopeDescription }
-          : pushedArea !== undefined && { area: pushedArea }),
+        ...(pushedArea !== undefined && { area: pushedArea }),
+        ...(scopeDescription !== undefined && { scopeDescription }),
       }),
       ...(selfChief && { chief: true as const }),
     };
@@ -4906,6 +4907,7 @@ export class Agent extends DurableObject<Env> {
           publicId,
           finished: false,
           ...(recorded.workspaceId !== undefined && { workspaceId: recorded.workspaceId }),
+          ...(recorded.scopeDescription && { scopeDescription: recorded.scopeDescription }),
         };
     }
 
@@ -5949,7 +5951,12 @@ export class Agent extends DurableObject<Env> {
 
     await this.ctx.storage.delete(webOpenKey(publicId));
 
-    return { publicId, finished: true, workspaceId: plan.meta.workspaceId };
+    return {
+      publicId,
+      finished: true,
+      workspaceId: plan.meta.workspaceId,
+      ...(plan.meta.scopeDescription && { scopeDescription: plan.meta.scopeDescription }),
+    };
   }
 
   private async currentSearchShard(): Promise<string> {
@@ -6112,9 +6119,7 @@ export class Agent extends DurableObject<Env> {
   private async createWebSessionWithAccess(
     input: CreateWebSession,
     access?: Effect.Success<Agent["modelAccess"]>,
-  ): Promise<
-    { publicId: PublicSessionId; workspaceId: string; finished: boolean } | { error: string }
-  > {
+  ): Promise<(CreatedObjectSession & { workspaceId: string }) | { error: string }> {
     this.ownerOnly();
 
     if (
@@ -6142,9 +6147,8 @@ export class Agent extends DurableObject<Env> {
       return { error: "The web creation answered without the workspace it belongs to" };
 
     return {
-      publicId: answered.publicId,
+      ...answered,
       workspaceId: answered.workspaceId,
-      finished: answered.finished,
     };
   }
 
@@ -16639,6 +16643,7 @@ export class Agent extends DurableObject<Env> {
             id: created.publicId,
 
             workspaceId: created.workspaceId,
+            ...(created.scopeDescription && { scopeDescription: created.scopeDescription }),
             model: modelId,
             thinkingLevel,
             speed,
@@ -16737,6 +16742,7 @@ export class Agent extends DurableObject<Env> {
         return {
           id,
           workspaceId,
+          ...(scopeDescription && { scopeDescription }),
           model: modelId,
           thinkingLevel,
           speed,
@@ -20549,7 +20555,10 @@ export class Agent extends DurableObject<Env> {
         archived: false,
         ...metadata,
         ...choices,
-        ...(maskedScope !== undefined && { scopeDescription: maskedScope }),
+        ...(maskedScope !== undefined && {
+          scopeDescription: maskedScope,
+          ...(metadata?.scopeDescription === undefined && { legacyScope: true }),
+        }),
       };
 
       if (pinned) next.pinnedAt ??= Date.now();

@@ -91,6 +91,7 @@ export function queueFromSnapshot(snapshot: typeof Snapshot.Type): QueuedMessage
 export const Session = Schema.Struct({
   id: Schema.String,
   workspaceId: Schema.optional(Schema.String),
+  scopeDescription: Schema.optional(Schema.String),
   model: Schema.String,
   thinkingLevel: Schema.optional(Schema.String),
   speed: Schema.optional(Schema.Literals(SPEEDS)),

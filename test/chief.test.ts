@@ -303,7 +303,7 @@ it("briefs the chief with its name and lets it read the owner's sessions", async
   expect(bodies[0]).toContain("Route to orchestrators first.");
   expect(bodies[0]).toContain("list them with list_sessions `orchestrator: true`");
 
-  expect(bodies[0]).toContain("a request against their `area`");
+  expect(bodies[0]).toContain("a request against their `scopeDescription`");
   expect(bodies[0]).toContain("Spawn a worker yourself only when no orchestrator covers the area.");
   expect(bodies[0]).toContain("send_to_session to that orchestrator, not spawn_task");
 

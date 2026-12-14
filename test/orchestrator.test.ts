@@ -165,7 +165,11 @@ it("briefs an orchestrator to split a request and start the pieces that can star
   );
 });
 
-async function create(input: { orchestrator?: boolean; scopeDescription?: string }) {
+async function create(input: {
+  orchestrator?: boolean;
+  scopeDescription?: string;
+  requestId?: string;
+}) {
   const response = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
@@ -174,7 +178,7 @@ async function create(input: { orchestrator?: boolean; scopeDescription?: string
 
   expect(response.status).toBe(201);
 
-  return (await response.json<{ id: string }>()).id;
+  return response.json<{ id: string; scopeDescription?: string }>();
 }
 
 async function row(id: string): Promise<SavedSession | undefined> {
@@ -191,8 +195,22 @@ const update = (id: string, scopeDescription: string) =>
     body: JSON.stringify({ scopeDescription }),
   });
 
+function lastToolOutput(body: string) {
+  const request = Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ input: Schema.Array(Schema.Unknown) })),
+  )(body);
+
+  return request.input
+    .filter(
+      Schema.is(
+        Schema.Struct({ type: Schema.Literal("function_call_output"), output: Schema.String }),
+      ),
+    )
+    .at(-1)?.output;
+}
+
 it("keeps the first message as compatibility routing data only until the owner sets a scope", async () => {
-  const id = await create({ orchestrator: true });
+  const { id } = await create({ orchestrator: true });
   await runInDurableObject(owner(), async (_, state) => {
     const conversation = await state.storage.get<ConversationId>(`session:${id}`);
     const key = sessionMetadataKey(conversation!);
@@ -229,34 +247,25 @@ it("keeps the first message as compatibility routing data only until the owner s
   await send(chief!.id, "List orchestrator routing areas");
   await expect.poll(() => bodies.length).toBe(3);
   expect(bodies[1]).not.toContain(legacy);
+  expect(bodies[1]).toContain(
+    "Fall back to the legacy first-message `area` only when `scopeDescription` is absent.",
+  );
   expect(bodies[2]).toContain(legacy);
-  expect(bodies[2]).toContain(String.raw`\"areaSource\":\"legacy-first-message\"`);
+  expect(lastToolOutput(bodies[2])).toContain(`"area":"${legacy}"`);
 
   const saved = await update(id, ` ${scope} `);
   expect(saved.status).toBe(200);
   expect(await saved.json()).toEqual({ scopeDescription: scope });
-  await expect.poll(() => row(id)).toMatchObject({ scopeDescription: scope });
-  expect((await row(id))?.area).toBeUndefined();
+  await expect.poll(() => row(id)).toMatchObject({ scopeDescription: scope, area: legacy });
   expect((await env.INSTRUCTIONS.list()).objects).toHaveLength(0);
 
   await send(chief!.id, "List routing areas again");
   await expect.poll(() => bodies.length).toBe(5);
 
-  const request = Schema.decodeUnknownSync(
-    Schema.fromJsonString(Schema.Struct({ input: Schema.Array(Schema.Unknown) })),
-  )(bodies[4]);
+  const toolOutput = lastToolOutput(bodies[4]);
 
-  const toolOutput = request.input
-    .filter(
-      Schema.is(
-        Schema.Struct({ type: Schema.Literal("function_call_output"), output: Schema.String }),
-      ),
-    )
-    .at(-1)?.output;
-
-  expect(toolOutput).toContain(`"area":"${scope}"`);
-  expect(toolOutput).toContain('"areaSource":"owner"');
-  expect(toolOutput).not.toContain(legacy);
+  expect(toolOutput).toContain(`"scopeDescription":"${scope}"`);
+  expect(toolOutput).toContain(`"area":"${legacy}"`);
 
   await send(id, "Next task");
   await expect.poll(() => bodies.length).toBe(6);
@@ -272,14 +281,29 @@ it.each([false, true])(
   "writes and edits an explicit scope in the hosting object (session object: %s)",
   async (remote) => {
     await owner().setSessionObjects(false, undefined, { orchestrator: remote });
-    const id = await create({ orchestrator: true, scopeDescription: "Public API ownership" });
-    await expect.poll(() => row(id)).toMatchObject({ scopeDescription: "Public API ownership" });
+
+    const input = {
+      orchestrator: true,
+      scopeDescription: "Public API ownership TOKEN=example",
+      requestId: "scope-create",
+    };
+
+    const { id, scopeDescription } = await create(input);
+
+    expect(scopeDescription).toBe("Public API ownership TOKEN=[redacted]");
+    await expect.poll(() => row(id)).toMatchObject({ scopeDescription });
+
+    if (remote)
+      expect(await create({ ...input, scopeDescription: "Not the recorded scope" })).toMatchObject({
+        id,
+        scopeDescription,
+      });
 
     const saved = await update(id, "Customer identity");
     expect(saved.status).toBe(200);
     await expect.poll(() => row(id)).toMatchObject({ scopeDescription: "Customer identity" });
     expect((await row(id))?.area).toBeUndefined();
     expect((await update(id, "\n")).status).toBe(400);
-    expect((await update(await create({}), "Not a leader")).status).toBe(409);
+    expect((await update((await create({})).id, "Not a leader")).status).toBe(409);
   },
 );

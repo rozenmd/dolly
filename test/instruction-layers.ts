@@ -44,4 +44,17 @@ export async function expectInstructionLayers(
   expect(body.indexOf(advice)).toBeGreaterThan(body.indexOf(defaultsTag));
   expect(body.indexOf(advice)).toBeLessThan(body.indexOf(`</${defaults}>`));
   expect(body.split(advice)).toHaveLength(2);
+
+  for (const recommendation of [
+    "instead of guessing a delay after spawn_task or send_to_session",
+    "use a CI wait instead of sleeping or polling",
+    "End your turn after opening a pull request",
+  ]) {
+    expect(exposed?.text).toContain(recommendation);
+    expect(body.split(recommendation)).toHaveLength(2);
+  }
+
+  expect(body).not.toContain("so just end your turn");
+  expect(body).not.toContain("use it instead of sleep or polling after pushing");
+  expect(body).not.toContain("so use it after spawn_task or send_to_session");
 }

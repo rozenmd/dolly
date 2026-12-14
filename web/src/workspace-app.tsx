@@ -2097,12 +2097,9 @@ export function WorkspaceApp() {
               onClose={() => setScopeEditor(undefined)}
               onSaved={(scopeDescription) => {
                 updateSessions((current) =>
-                  current.map((item) => {
-                    if (item.id !== session.id) return item;
-                    const { area: _legacy, ...row } = item;
-
-                    return { ...row, scopeDescription };
-                  }),
+                  current.map((item) =>
+                    item.id === session.id ? { ...item, scopeDescription } : item,
+                  ),
                 );
                 setScopeEditor(undefined);
               }}

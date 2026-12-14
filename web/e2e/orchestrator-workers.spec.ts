@@ -107,7 +107,10 @@ test.beforeEach(async ({ page }) => {
     if (path === "/api/sessions" && request.method() === "POST") {
       creates.push(request.postDataJSON());
 
-      return route.fulfill({ status: 201, json: { id: "new-lead", model: "gpt-6-sol" } });
+      return route.fulfill({
+        status: 201,
+        json: { id: "new-lead", model: "gpt-6-sol", scopeDescription: "Maintain [redacted]" },
+      });
     }
 
     if (path === "/api/sessions/new-lead/messages" && request.method() === "POST") {
@@ -485,4 +488,9 @@ test("sends a new orchestrator's scope separately from its first task", async ({
   dataExpect(creates).toMatchObject([{ orchestrator: true, scopeDescription: "Maintain search" }]);
   await expect.poll(() => messages.length).toBe(1);
   dataExpect(messages).toMatchObject([{ content: "Check ranking regressions" }]);
+
+  await page.getByRole("button", { name: "Edit orchestrator scope" }).click();
+  await expect(page.getByRole("textbox", { name: "Scope description" })).toHaveValue(
+    "Maintain [redacted]",
+  );
 });
