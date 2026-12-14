@@ -596,7 +596,7 @@ it("serves the queue, the scheduler, the wait and the workspace from its own con
 
   const { publicId, name, stub } = spawned();
 
-  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await adopt(stub, publicId);
   await stub.prompt(publicId, "Start the turn", crypto.randomUUID());
   await expect.poll(() => model.mock.calls.length, { timeout: 8000 }).toBeGreaterThan(0);
 

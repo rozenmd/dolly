@@ -1194,10 +1194,13 @@ it.each([false, true])(
     await prompt(id, "Parent generation on public repository");
     await finished(id, "Answer 1");
 
-    const spawned = await owner.spawnChild(id, {
+    const claimedExclusion = {
       content: "Direct child generation",
       requestId: crypto.randomUUID(),
-    });
+      inheritedInstructionExclusion: "github-review",
+    };
+
+    const spawned = await owner.spawnChild(id, claimedExclusion);
 
     if (spawned === undefined || "error" in spawned) throw new Error(JSON.stringify(spawned));
     expect(isObjectSessionId(spawned.id)).toBe(remoteWorker);
@@ -1235,9 +1238,13 @@ it.each([false, true])(
   },
 );
 
-it.each([false, true])(
-  "keeps a GitHub descendant outside the policy epoch (own object=%s)",
-  async (remote) => {
+it.each([
+  { remote: false, legacy: false },
+  { remote: true, legacy: false },
+  { remote: true, legacy: true },
+])(
+  "keeps a GitHub descendant outside the policy epoch (own object=$remote, legacy=$legacy)",
+  async ({ remote, legacy }) => {
     const owner = env.AGENT.getByName("owner");
     const root = await claudeSession();
     const policy = "SENTINEL_POLICY_NOT_FOR_GITHUB_DESCENDANTS";
@@ -1258,14 +1265,30 @@ it.each([false, true])(
 
     if (remote) await owner.setSessionObjects(true);
 
-    const child = await owner.spawnChild(root, {
+    if (legacy) {
+      const adopt = Agent.prototype.adopt;
+
+      vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (this: Agent, input) {
+        const { inheritedInstructionExclusion: _unknownToOldParent, ...legacyInput } = input;
+
+        return adopt.call(this, legacyInput);
+      });
+    }
+
+    const provenance = vi.spyOn(Agent.prototype, "instructionProvenance");
+
+    const claimedOrigin = {
       content: "Excluded GitHub child",
       requestId: crypto.randomUUID(),
-    });
+      inheritedInstructionExclusion: "web",
+    };
+
+    const child = await owner.spawnChild(root, claimedOrigin);
 
     if (child === undefined || "error" in child) throw new Error(JSON.stringify(child));
     expect(isObjectSessionId(child.id)).toBe(remote);
     await finished(child.id, "Excluded descendant answer");
+    expect(provenance).toHaveBeenCalledTimes(legacy ? 1 : 0);
     expect(requests).toHaveLength(1);
     expect(occurrences(requests[0], policy)).toBe(0);
     expect(occurrences(requests[0], "policy-revision")).toBe(0);
@@ -1287,6 +1310,7 @@ it.each([false, true])(
         expect.objectContaining({ source: "global", status: "excluded" }),
       ]),
     });
+    expect(provenance).toHaveBeenCalledTimes(legacy ? 1 : 0);
   },
 );
 

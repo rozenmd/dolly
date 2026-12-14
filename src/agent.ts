@@ -8,6 +8,7 @@ import {
   INSTRUCTIONS_UNAVAILABLE,
   PRIVATE_INSTRUCTION_FILES,
   InstructionContext,
+  InstructionExclusions,
   contextStatus,
   holdInstructionNotes,
   instructionFiles,
@@ -18,6 +19,7 @@ import {
   type Audience,
   type ContextEpoch,
   type InstructionSection,
+  type InstructionExclusion,
 } from "./instruction-context";
 import { InstructionRequests } from "./instruction-models";
 import {
@@ -849,6 +851,7 @@ type AdoptedSession = {
 
   kind?: SessionObjectKind;
   parentPublicId?: string;
+  inheritedInstructionExclusion?: InstructionExclusion;
 
   begun?: boolean;
 
@@ -864,6 +867,7 @@ export type AdoptInput = {
 
   kind?: SessionObjectKind;
   parentPublicId?: string;
+  inheritedInstructionExclusion?: InstructionExclusion;
 
   parentDepth?: number;
 
@@ -1129,6 +1133,7 @@ export type SessionCreation = SessionCreationJob &
         kind: "worker";
 
         parent: string;
+        instructionExclusion?: () => Promise<InstructionExclusion | undefined>;
 
         depth: number;
 
@@ -1721,7 +1726,10 @@ type WorkerClaim = SessionClaim & {
   createdAt: number;
 };
 
-function workerCreation(input: CreateRemoteSession): SessionCreation {
+function workerCreation(
+  input: CreateRemoteSession,
+  instructionExclusion: () => Promise<InstructionExclusion | undefined>,
+): SessionCreation {
   return {
     kind: "worker",
     spawnKey: input.spawnKey,
@@ -1734,6 +1742,7 @@ function workerCreation(input: CreateRemoteSession): SessionCreation {
       createdAt: Date.now(),
     }),
     parent: input.parentPublicId,
+    instructionExclusion,
     prompt: input.prompt,
     model: input.model,
     ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
@@ -4529,13 +4538,23 @@ export class Agent extends DurableObject<Env> {
     //
     // Through the same permit `owner`'s own spawns take: the spawn key is read before it is
     // written, so two concurrent creates for one key mint one child, and the loser answers it.
-    return this.createRemoteSession({
-      ...decoded,
-      workspace: {
-        ...(decoded.workspace as RemoteChildConfig),
-        keepsAskOwner: isChiefSession(chief, parentPublicId),
+    return this.createRemoteSession(
+      {
+        ...decoded,
+        workspace: {
+          ...(decoded.workspace as RemoteChildConfig),
+          keepsAskOwner: isChiefSession(chief, parentPublicId),
+        },
       },
-    });
+      async () => {
+        if (Predicate.isString(recordedParent))
+          return (await this.instructionProvenance(parentPublicId)).exclusion;
+
+        const stored = Option.getOrUndefined(Schema.decodeUnknownOption(InstructionOrigin)(origin));
+
+        return this.excludedInstructions(originFromRecord(stored)).exclusion;
+      },
+    );
   }
 
   private async remoteParentStub(parent: string): Promise<DurableObjectStub<Agent> | undefined> {
@@ -5020,6 +5039,10 @@ export class Agent extends DurableObject<Env> {
 
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
+    const inheritedInstructionExclusion = await plan
+      .instructionExclusion?.()
+      .catch(() => undefined);
+
     const adopted = await stub.adopt({
       publicId,
       spawnKey: plan.spawnKey,
@@ -5029,6 +5052,7 @@ export class Agent extends DurableObject<Env> {
       }),
       kind: plan.kind,
       parentPublicId: plan.parent,
+      ...(inheritedInstructionExclusion !== undefined && { inheritedInstructionExclusion }),
       parentDepth: plan.depth,
 
       ...(searchShard !== undefined && { searchShard }),
@@ -6039,8 +6063,13 @@ export class Agent extends DurableObject<Env> {
 
   private async createRemoteSession(
     input: CreateRemoteSession,
+    instructionExclusion = async () => {
+      const parent = await this.conversationOf(input.parentPublicId);
+
+      return parent === undefined ? undefined : await this.instructionExclusionForSpawn(parent);
+    },
   ): Promise<{ publicId: string } | { error: string }> {
-    const answered = await this.createSessionObject(workerCreation(input));
+    const answered = await this.createSessionObject(workerCreation(input, instructionExclusion));
 
     return "error" in answered ? answered : { publicId: answered.publicId };
   }
@@ -7462,6 +7491,12 @@ export class Agent extends DurableObject<Env> {
             conversation: conversation.id,
             ...(input.kind !== undefined && { kind: input.kind }),
             ...(input.parentPublicId && { parentPublicId: input.parentPublicId }),
+            ...(input.kind === "worker" &&
+              input.parentPublicId &&
+              input.inheritedInstructionExclusion !== undefined &&
+              Object.hasOwn(InstructionExclusions, input.inheritedInstructionExclusion) && {
+                inheritedInstructionExclusion: input.inheritedInstructionExclusion,
+              }),
 
             ...(input.searchShard !== undefined &&
               isSearchObjectName(input.searchShard) && { shard: input.searchShard }),
@@ -9977,7 +10012,7 @@ export class Agent extends DurableObject<Env> {
 
   private async hostedFrom(
     publicId: string,
-    known?: { parent: string },
+    known?: { parent: string; instructions?: true },
   ): Promise<
     | { parent: ConversationId; origin?: SessionOrigin }
     | { origin: SessionOrigin; root?: PublicSessionId }
@@ -10001,7 +10036,12 @@ export class Agent extends DurableObject<Env> {
       const parent = Option.getOrUndefined(await Effect.runPromise(this.conversation(root)));
 
       if (parent !== undefined)
-        return { parent: parent.id, origin: await this.sessionOrigin(parent.id) };
+        return {
+          parent: parent.id,
+          origin: await (known?.instructions === true
+            ? this.instructionLocalOrigin(parent.id)
+            : this.sessionOrigin(parent.id)),
+        };
 
       if (hops >= REMOTE_ORIGIN_HOPS) return undefined;
 
@@ -20751,15 +20791,8 @@ export class Agent extends DurableObject<Env> {
     }
 
     const parent = source.parent;
-    const hosted = await this.hostedFrom(address, { parent });
-    const root = hosted && "parent" in hosted ? hosted.parent : undefined;
-
-    const automation =
-      root === undefined
-        ? undefined
-        : await this.harness.snapshot(AutomationRunDoc, root, BACKGROUND_CONTEXT);
-
-    const origin = automation?.run != null ? { kind: "automation" as const } : hosted?.origin;
+    const hosted = await this.hostedFrom(address, { parent, instructions: true });
+    const origin = hosted?.origin;
 
     if (origin?.kind !== "web") return this.excludedInstructions(origin);
     const target = parent;
@@ -20807,24 +20840,26 @@ export class Agent extends DurableObject<Env> {
   private excludedInstructions(origin: SessionOrigin | undefined): Audience {
     if (origin === undefined || origin.kind === "web") return this.unavailableInstructionOrigin();
 
-    return {
-      allowed: false,
-      reason: Match.value(origin).pipe(
-        Match.when(
-          { kind: "github" },
-          ({ review }) => `GitHub ${review ? "review" : "comment"} session`,
-        ),
-        Match.when({ kind: "automation" }, () => "automation run"),
-        Match.when({ kind: "slack" }, () => "Slack-originated session"),
-        Match.orElse(() => "owner-facing origin could not be verified"),
-      ),
-    };
+    const exclusion =
+      origin.kind === "github" ? (origin.review ? "github-review" : "github-comment") : origin.kind;
+
+    return { allowed: false, reason: InstructionExclusions[exclusion], exclusion };
+  }
+
+  private async instructionExclusionForSpawn(id: ConversationId) {
+    const known = this.instructionAudiences.get(id);
+
+    if (known !== undefined) return known.exclusion;
+    const origin = await this.instructionLocalOrigin(id);
+
+    return this.excludedInstructions(origin).exclusion;
   }
 
   private unscopedInstructionSession(id: ConversationId) {
     return this.role === "session"
       ? this.adopted?.kind === "automation" ||
           this.adopted?.kind === "github" ||
+          this.adopted?.inheritedInstructionExclusion !== undefined ||
           this.instructionAudiences.get(id)?.allowed === false
       : this.unscopedInstructionSessions.has(id);
   }
@@ -20858,6 +20893,11 @@ export class Agent extends DurableObject<Env> {
       if (this.adopted.kind === "github")
         return this.excludedInstructions(await this.sessionOrigin(id));
 
+      const inherited = this.adopted.inheritedInstructionExclusion;
+
+      if (inherited !== undefined)
+        return { allowed: false, reason: InstructionExclusions[inherited], exclusion: inherited };
+
       const lookup = async () => {
         try {
           return await bounded(
@@ -20874,16 +20914,13 @@ export class Agent extends DurableObject<Env> {
       return first.uncertain ? lookup() : first;
     }
 
-    const [parent, origin, automation] = await Promise.all([
+    const [parent, origin] = await Promise.all([
       this.harness.commit(
         async (tx) => (await tx.conversation(id))?.owner?.conversationId,
         BACKGROUND_CONTEXT,
       ),
-      this.sessionOrigin(id),
-      this.harness.snapshot(AutomationRunDoc, id, BACKGROUND_CONTEXT),
+      this.instructionLocalOrigin(id),
     ]);
-
-    if (automation?.run != null) return this.excludedInstructions({ kind: "automation" });
 
     if (origin?.kind !== "web") return this.excludedInstructions(origin);
     const target = parent ?? id;
@@ -21384,17 +21421,32 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
-  private async sessionOrigin(conversationId: ConversationId): Promise<SessionOrigin | undefined> {
-    const root = await this.harness.commit(async (tx) => {
+  private sessionRoot(conversationId: ConversationId) {
+    return this.harness.commit(async (tx) => {
       let record = await tx.conversation(conversationId);
 
       while (record?.owner) record = await tx.conversation(record.owner.conversationId);
 
       return record?.id;
     }, BACKGROUND_CONTEXT);
+  }
+
+  private async instructionLocalOrigin(id: ConversationId): Promise<SessionOrigin | undefined> {
+    const root = await this.sessionRoot(id);
 
     if (root === undefined) return undefined;
+    const automation = await this.harness.snapshot(AutomationRunDoc, root, BACKGROUND_CONTEXT);
 
+    return automation?.run != null ? { kind: "automation" } : await this.sessionOriginAtRoot(root);
+  }
+
+  private async sessionOrigin(conversationId: ConversationId): Promise<SessionOrigin | undefined> {
+    const root = await this.sessionRoot(conversationId);
+
+    return root === undefined ? undefined : await this.sessionOriginAtRoot(root);
+  }
+
+  private async sessionOriginAtRoot(root: ConversationId): Promise<SessionOrigin> {
     if (root === this.adopted?.conversation && this.adopted.kind === "github") {
       const readOnly = await this.harness.commit(
         async (tx) => (await tx.doc(ConversationWorkspace, root)).config?.readOnly === true,

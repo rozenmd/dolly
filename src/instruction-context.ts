@@ -32,10 +32,20 @@ export type InstructionSection = {
 
 type InstructionFileSection = InstructionSection & { writtenAt?: number };
 
+export const InstructionExclusions = {
+  automation: "automation run",
+  "github-comment": "GitHub comment session",
+  "github-review": "GitHub review session",
+  slack: "Slack-originated session",
+} as const;
+
+export type InstructionExclusion = keyof typeof InstructionExclusions;
+
 export type Audience = {
   reason: string;
   allowed: boolean;
   uncertain?: boolean;
+  exclusion?: InstructionExclusion;
   leader?: InstructionScopeKey;
   parentLeader?: InstructionScopeKey;
 };

@@ -1158,14 +1158,15 @@ it("answers a Slack message once when its work is routed twice to one session", 
 }, 40_000);
 
 it("posts nothing for work handed on while answering a routed report", async () => {
-  const { replies, chief, worker } = fake();
+  const { replies, chief, worker, workerBodies } = fake();
   const parent = await chiefSession();
   const direct = gate();
   const routed = gate();
   const unrelated = gate();
 
   const report = async (body: string) => {
-    if (body.includes("B: a private update")) return claude({ text: "Reported." });
+    if (body.includes("Delivery `tool:") || body.includes("B: a private update"))
+      return claude({ text: "Reported." });
 
     if (body.includes("Child B")) {
       await unrelated.opened;
@@ -1200,12 +1201,17 @@ it("posts nothing for work handed on while answering a routed report", async () 
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
   direct.open();
 
-  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
-  routed.open();
-  unrelated.open();
+  try {
+    await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+    expect(replies()[1]?.body.text).toBe("A found the cause.");
+  } finally {
+    routed.open();
+    unrelated.open();
+  }
 
   await chiefAnswered("B is done too.");
   expect(replies()).toHaveLength(2);
+  expect(workerBodies.filter((body) => body.includes("Delivery `tool:"))).toHaveLength(2);
 }, 40_000);
 
 it("posts one later answer when a Slack turn routes work to two sessions", async () => {
