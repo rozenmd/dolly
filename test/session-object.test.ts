@@ -2448,6 +2448,7 @@ it("starts a session object on the default transport when owner never answers at
   const bindings = env.AGENT;
   const original = bindings.getByName.bind(bindings);
 
+  // SAFETY: only this one lookup is replaced, and it only needs the method start-up calls.
   bindings.getByName = ((name: string) =>
     name === "owner"
       ? ({ ownerDefaults: () => new Promise(() => {}) } as never)
