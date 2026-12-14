@@ -107,6 +107,7 @@ export class InstructionRequests {
   wrap(
     models: Models,
     check: (session: string, purpose: "summary" | "deferred") => Promise<string | null>,
+    isExcludedHost: () => boolean = () => false,
   ): Models {
     const compatible = withClientIdentity(models, {});
 
@@ -169,7 +170,7 @@ export class InstructionRequests {
 
         if (session === undefined) return failure(model, changed);
 
-        if (this.unscopedSummaries.has(session))
+        if (isExcludedHost() || this.unscopedSummaries.has(session))
           return compatible.completeSimple(model, context, options);
         const refused = await check(session, "summary");
 

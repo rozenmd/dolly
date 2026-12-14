@@ -185,7 +185,7 @@ async function revalidate(env: InstructionStorage, key: string, held: StoredHead
   throw new Error("Instruction ETag changed without a body");
 }
 
-function cachedHead(env: InstructionStorage, key: string) {
+function cachedHead(env: InstructionStorage, key: string, fresh = false) {
   let cache = caches.get(env.INSTRUCTIONS);
 
   if (!cache) {
@@ -197,7 +197,7 @@ function cachedHead(env: InstructionStorage, key: string) {
   const now = Date.now();
   cache.delete(key);
 
-  if (held && held.expires > now) {
+  if (!fresh && held && held.expires > now) {
     cache.set(key, held);
 
     return held.pending;
@@ -232,14 +232,20 @@ function cachedHead(env: InstructionStorage, key: string) {
 export async function readHeads(
   env: InstructionStorage,
   scopeKeys: Iterable<InstructionScopeKey>,
+  options?: {
+    fresh: boolean;
+    files: ReadonlyMap<InstructionScopeKey, ReadonlySet<InstructionFile>>;
+  },
 ): Promise<Map<string, Revision | null> | InstructionUnavailable> {
   const heads = new Map<string, Revision | null>();
 
   try {
     for (const scopeKey of new Set(scopeKeys)) {
+      const files = options?.files.get(scopeKey) ?? filesForScopeKey(scopeKey);
+
       await Promise.all(
-        filesForScopeKey(scopeKey).map(async (file) => {
-          const head = await cachedHead(env, headKey(scopeKey, file));
+        [...files].map(async (file) => {
+          const head = await cachedHead(env, headKey(scopeKey, file), options?.fresh);
           heads.set(headMapKey(scopeKey, file), head?.revision ?? null);
         }),
       );

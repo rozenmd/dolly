@@ -7,7 +7,7 @@ import * as instructions from "../src/instructions";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
-import { ProviderDoc } from "@earendil-works/pi-durable";
+import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { InstructionContext } from "../src/instruction-context";
 import { InstructionRequests } from "../src/instruction-models";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -635,10 +635,9 @@ function capturePolicyPayloads(answer: (round: number) => Response | Promise<Res
 it.each([false, true])(
   "recomposes policy on host object=%s without replaying a superseded tool result",
   async (ownObject) => {
-    if (ownObject)
-      await env.AGENT.getByName("owner").setSessionObjects(false, undefined, {
-        orchestrator: true,
-      });
+    const owner = env.AGENT.getByName("owner");
+
+    await owner.setSessionObjects(false, undefined, { orchestrator: ownObject, web: !ownObject });
     const old = "SENTINEL_OBSOLETE_INSTRUCTION";
     const fresh = "SENTINEL_NEW_INSTRUCTION";
     const notes = "SENTINEL_AGENT_IMPERATIVE";
@@ -671,23 +670,40 @@ it.each([false, true])(
     expect(JSON.stringify(requests[1])).toMatch(/tool_result.*SENTINEL_OBSOLETE_INSTRUCTION/);
     const initial = await instructionStatus(id);
 
-    await editInstruction(id, scope, "NOTES", firstNote, `${old}\n${notes}`, "agent");
+    const heldNote = await editInstruction(
+      id,
+      scope,
+      "NOTES",
+      firstNote,
+      `${old}\n${notes}`,
+      "agent",
+    );
+
     await prompt(id, "Notes-only request");
     await finished(id, "Answer 3");
     expect(await instructionStatus(id)).toEqual(initial);
     expect(occurrences(requests[2], notes)).toBe(1);
     expect(JSON.stringify(requests[2])).toContain("Initial request");
 
-    const edited = await editInstruction(id, "global", "AGENTS", firstPolicy, fresh);
-    await abortAllDurableObjects();
+    const writer = ownObject ? await claudeSession() : await claudeSession(false);
+    expect(isObjectSessionId(writer)).toBe(!ownObject);
+    const edited = await editInstruction(writer, "global", "AGENTS", firstPolicy, fresh);
     await prompt(id, "Edited request");
     await finished(id, "Answer 4");
-    expect(occurrences(requests[3], old)).toBe(1);
+    expect(occurrences(requests[3], old)).toBe(0);
     expect(occurrences(requests[3], fresh)).toBe(1);
-    expect(occurrences(requests[3], notes)).toBe(1);
-    expect(JSON.stringify(requests[3])).toMatch(
-      /<notes>.*?SENTINEL_OBSOLETE_INSTRUCTION.*?<\/notes>/,
-    );
+    expect(occurrences(requests[3], notes)).toBe(0);
+    expect(await (await agentFor(env, id)).effectiveInstructionContext(id, 1)).toMatchObject({
+      status: "applied",
+      sections: expect.arrayContaining([
+        expect.objectContaining({
+          source: "notes",
+          status: "excluded",
+          revisionId: heldNote,
+          reason: "Held back: written before the latest policy change or reset.",
+        }),
+      ]),
+    });
     expect(JSON.stringify(requests[3])).not.toContain("Initial request");
     expect(JSON.stringify((await readSession(id)).entries)).toContain(old);
     expect((await instructionStatus(id)).epoch).toBe(initial.epoch + 1);
@@ -704,13 +720,13 @@ it.each([false, true])(
     if (restored.kind !== "ok") throw new Error(`R2 restore failed: ${restored.kind}`);
     await prompt(id, "Restored request");
     await finished(id, "Answer 5");
-    expect(occurrences(requests[4], old)).toBe(2);
+    expect(occurrences(requests[4], old)).toBe(1);
     expect(occurrences(requests[4], fresh)).toBe(0);
 
     const empty = await editInstruction(id, "global", "AGENTS", restored.head.revisionId, "");
     await prompt(id, "Empty policy request");
     await finished(id, "Answer 6");
-    expect(occurrences(requests[5], old)).toBe(1);
+    expect(occurrences(requests[5], old)).toBe(0);
     expect(occurrences(requests[5], fresh)).toBe(0);
     expect(requests).toHaveLength(6);
     expect(await instructionStatus(id)).toMatchObject({
@@ -726,44 +742,109 @@ it.each([false, true])(
     expect(await effective.json()).toMatchObject({
       sections: expect.arrayContaining([
         expect.objectContaining({ source: "global", status: "absent", revisionId: empty }),
-        expect.objectContaining({ source: "notes", status: "included" }),
+        expect.objectContaining({ source: "notes", status: "excluded", revisionId: heldNote }),
       ]),
     });
+
+    const kept = await SELF.fetch(`https://worker/api/instructions/orchestrator:${id}/NOTES`, {
+      headers,
+      method: "PUT",
+      body: JSON.stringify({ base: heldNote, reason: "Keep notes", text: `${old}\n${notes}` }),
+    });
+
+    expect(kept.status).toBe(200);
+    const keptHead = await kept.json<{ head: { revisionId: string; reason: string } }>();
+    expect(keptHead.head).toMatchObject({ reason: "Keep notes" });
+    expect(keptHead.head.revisionId).not.toBe(heldNote);
+    const emptyEpoch = await instructionStatus(id);
+    await prompt(id, "Owner kept these notes");
+    await finished(id, "Answer 7");
+    expect(occurrences(requests[6], notes)).toBe(1);
+    expect(await instructionStatus(id)).toEqual(emptyEpoch);
   },
 );
 
-it("fails closed when R2 is unavailable without advancing the epoch", async () => {
-  const policy = "SENTINEL_FAIL_CLOSED_POLICY";
+it.each([false, true])(
+  "fails closed when R2 is unavailable without advancing the epoch (own object=%s)",
+  async (remote) => {
+    if (remote)
+      await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
 
-  const requests = capturePolicyPayloads((round) =>
-    claude([{ type: "text", text: `Answer ${round}` }], "end_turn"),
+    const policy = "SENTINEL_FAIL_CLOSED_POLICY";
+
+    const requests = capturePolicyPayloads((round) =>
+      claude([{ type: "text", text: `Answer ${round}` }], "end_turn"),
+    );
+
+    const id = await claudeSession();
+    expect(isObjectSessionId(id)).toBe(remote);
+    await editInstruction(id, "global", "AGENTS", null, policy);
+    await prompt(id, "Keep this history");
+    await finished(id, "Answer 1");
+    const original = await instructionStatus(id);
+    const stub = await agentFor(env, id);
+
+    const fail = vi
+      .spyOn(instructions, "readHeads")
+      .mockResolvedValueOnce({ kind: "unavailable" })
+      .mockResolvedValueOnce({ kind: "unavailable" });
+
+    await prompt(id, "Fail closed");
+    await expect
+      .poll(async () => live(await readSession(id))?.runFailure?.detail)
+      .toContain("instruction files are unavailable");
+    expect(await instructionStatus(id)).toEqual(original);
+    expect(requests).toHaveLength(1);
+    fail.mockRestore();
+    expect(await stub.effectiveInstructionContext(id, 1)).toMatchObject({ status: "applied" });
+    await prompt(id, "Storage recovered");
+    await finished(id, "Answer 2");
+
+    for (const payload of requests) expect(occurrences(payload, policy)).toBe(1);
+    expect(JSON.stringify(requests[1])).toContain("Keep this history");
+  },
+);
+
+it("blocks generation when a new session host borrows provenance from an old owner", async () => {
+  const owner = env.AGENT.getByName("owner");
+
+  await owner.setSessionObjects(false, undefined, { web: true });
+  const id = await claudeSession();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Unexpected answer" }], "end_turn"),
   );
 
-  const id = await claudeSession();
-  await editInstruction(id, "global", "AGENTS", null, policy);
-  await prompt(id, "Keep this history");
-  await finished(id, "Answer 1");
+  expect(isObjectSessionId(id)).toBe(true);
+  await editInstruction(id, "global", "AGENTS", null, "SENTINEL_POLICY_DURING_OWNER_SKEW");
   const original = await instructionStatus(id);
+
+  const lookup = await runInDurableObject(owner, (agent) =>
+    vi
+      .spyOn(agent, "instructionProvenance")
+      .mockRejectedValue(
+        new TypeError('The RPC receiver does not implement "instructionProvenance".'),
+      ),
+  );
+
   const stub = await agentFor(env, id);
 
-  const fail = vi
-    .spyOn(instructions, "readHeads")
-    .mockResolvedValueOnce({ kind: "unavailable" })
-    .mockResolvedValueOnce({ kind: "unavailable" });
-
-  await prompt(id, "Fail closed");
+  await prompt(id, "Do not answer without policy");
   await expect
-    .poll(async () => live(await readSession(id))?.runFailure?.detail)
-    .toContain("instruction files are unavailable");
-  expect(await instructionStatus(id)).toEqual(original);
-  expect(requests).toHaveLength(1);
-  fail.mockRestore();
-  expect(await stub.effectiveInstructionContext(id, 1)).toMatchObject({ status: "applied" });
-  await prompt(id, "Storage recovered");
-  await finished(id, "Answer 2");
+    .poll(() =>
+      runInDurableObject(stub, async (agent) => {
+        const conversation = await agent["conversationOf"](id);
 
-  for (const payload of requests) expect(occurrences(payload, policy)).toBe(1);
-  expect(JSON.stringify(requests[1])).toContain("Keep this history");
+        if (conversation === undefined) throw new Error("Missing session conversation");
+        const state = await agent["harness"].snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT);
+
+        return state?.runFailure?.detail ?? "";
+      }),
+    )
+    .toContain("instruction files are unavailable");
+  expect(requests).toHaveLength(0);
+  lookup.mockRestore();
+  expect(await instructionStatus(id)).toEqual(original);
 });
 
 it("reports unsupported host and caller revisions without resetting", async () => {
@@ -1034,6 +1115,61 @@ it.each([false, true])(
           status: "excluded",
           reason: "Excluded: GitHub review session.",
         }),
+      ]),
+    });
+  },
+);
+
+it.each([false, true])(
+  "keeps a GitHub descendant outside the policy epoch (own object=%s)",
+  async (remote) => {
+    const owner = env.AGENT.getByName("owner");
+    const root = await claudeSession();
+    const policy = "SENTINEL_POLICY_NOT_FOR_GITHUB_DESCENDANTS";
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "Excluded descendant answer" }], "end_turn"),
+    );
+
+    await runInDurableObject(owner, async (agent) => {
+      const id = await agent["conversationOf"](root);
+
+      if (id === undefined) throw new Error("Missing GitHub root");
+      await agent["harness"].commit(async (tx) => {
+        (await tx.doc(GitHubThreads)).threads["octo/dolly#99"] = { id, events: {} };
+      }, BACKGROUND_CONTEXT);
+    });
+    await editInstruction(root, "global", "AGENTS", null, policy);
+
+    if (remote) await owner.setSessionObjects(true);
+
+    const child = await owner.spawnChild(root, {
+      content: "Excluded GitHub child",
+      requestId: crypto.randomUUID(),
+    });
+
+    if (child === undefined || "error" in child) throw new Error(JSON.stringify(child));
+    expect(isObjectSessionId(child.id)).toBe(remote);
+    await finished(child.id, "Excluded descendant answer");
+    expect(requests).toHaveLength(1);
+    expect(occurrences(requests[0], policy)).toBe(0);
+    expect(occurrences(requests[0], "policy-revision")).toBe(0);
+    const stub = await agentFor(env, child.id);
+
+    const epoch = await runInDurableObject(stub, async (agent) => {
+      const id = await agent["conversationOf"](child.id);
+
+      if (id === undefined) throw new Error("Missing GitHub descendant");
+
+      return agent["harness"].snapshot(InstructionContext, id, BACKGROUND_CONTEXT);
+    });
+
+    expect(epoch).toBeUndefined();
+    expect(await stub.effectiveInstructionContext(child.id, 1)).toMatchObject({
+      status: "not-applied",
+      reason: "GitHub comment session",
+      sections: expect.arrayContaining([
+        expect.objectContaining({ source: "global", status: "excluded" }),
       ]),
     });
   },

@@ -36,7 +36,7 @@ instructionContextRoutes.get("/api/instructions/effective", async (c) => {
 
     if (answer === undefined) return c.json({ error: "Session not found" }, 404);
 
-    return c.json(answer.status === "not-applied" ? notApplied : answer);
+    return c.json(answer.status === "not-applied" && !("sections" in answer) ? notApplied : answer);
   } catch (error) {
     if (error instanceof Error && instructionRpcMissing(error)) return c.json(notApplied);
 

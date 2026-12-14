@@ -5,6 +5,7 @@ import {
   GLOBAL_SCOPE_KEY,
   headMapKey,
   readHeads,
+  type InstructionFile,
   type InstructionScopeKey,
   type Revision,
 } from "./instructions";
@@ -28,6 +29,8 @@ export type InstructionSection = {
   status: "included" | "absent" | "unavailable" | "excluded";
   reason: string;
 };
+
+type InstructionFileSection = InstructionSection & { writtenAt?: number };
 
 export type Audience = {
   reason: string;
@@ -60,7 +63,7 @@ export const InstructionContext = defineDoc<ContextEpoch>({
 export async function instructionFiles(
   env: Env,
   audience: Audience,
-): Promise<InstructionSection[]> {
+): Promise<InstructionFileSection[]> {
   const candidates = [
     { source: "global", scope: GLOBAL_SCOPE_KEY, file: "AGENTS", label: "Global AGENTS" },
     { source: "scope", scope: audience.leader, file: "AGENTS", label: "Leader AGENTS" },
@@ -68,13 +71,24 @@ export async function instructionFiles(
     { source: "notes", scope: audience.leader, file: "NOTES", label: "Working notes" },
   ] as const;
 
-  const keys = audience.allowed
-    ? [...new Set(candidates.flatMap(({ scope }) => (scope === undefined ? [] : [scope])))]
-    : [];
+  const files = new Map<InstructionScopeKey, Set<InstructionFile>>();
 
-  let heads = keys.length ? await readHeads(env, keys) : new Map<string, Revision | null>();
+  if (audience.allowed) {
+    for (const { scope, file } of candidates) {
+      if (scope === undefined) continue;
+      const requested = files.get(scope) ?? new Set<InstructionFile>();
+      requested.add(file);
+      files.set(scope, requested);
+    }
+  }
 
-  if (!(heads instanceof Map)) heads = await readHeads(env, keys);
+  const options = { fresh: true, files };
+
+  let heads = files.size
+    ? await readHeads(env, files.keys(), options)
+    : new Map<string, Revision | null>();
+
+  if (!(heads instanceof Map)) heads = await readHeads(env, files.keys(), options);
 
   return candidates.map(({ source, label, file, scope }) => {
     const section: Pick<InstructionSection, "source" | "label" | "file" | "scope"> = {
@@ -113,12 +127,32 @@ export async function instructionFiles(
     return {
       ...section,
       text,
-      ...(head && { revisionId: head.revisionId }),
+      ...(head && { revisionId: head.revisionId, writtenAt: head.timestamp }),
       editable: true,
       status: present ? "included" : "absent",
       reason: `${present ? "Included" : "Absent"}: ${audience.reason}${present ? "" : "; file missing or empty"}.`,
     };
   });
+}
+
+export function holdInstructionNotes(
+  files: readonly InstructionFileSection[],
+  appliedAt: number | null,
+): InstructionSection[] {
+  return files.map(({ writtenAt, ...section }) =>
+    section.source === "notes" &&
+    section.status === "included" &&
+    appliedAt !== null &&
+    writtenAt !== undefined &&
+    writtenAt <= appliedAt
+      ? {
+          ...section,
+          status: "excluded",
+          text: "",
+          reason: "Held back: written before the latest policy change or reset.",
+        }
+      : section,
+  );
 }
 
 export function policyRevisions(sections: readonly InstructionSection[]): string[] {
