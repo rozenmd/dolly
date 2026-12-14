@@ -157,7 +157,7 @@ export type TaskState = {
   waits: { id: string; task: string; kind: string; deadline: number }[];
   schedules: { id: string; task: string; at: number }[];
   pulls: { repository: string; number: number }[];
-  issues: { key: string; status: string }[];
+  issues: { key: string; status: string }[] | undefined;
   late: readonly DeliveryPointer[];
   unavailable: string[];
 };
@@ -169,7 +169,7 @@ export function taskStateJson(state: TaskState) {
     waits: [],
     schedules: [],
     pulls: [],
-    issues: [],
+    issues: state.issues === undefined ? undefined : [],
     late: [],
     unavailable: state.unavailable,
   };
@@ -182,8 +182,8 @@ export function taskStateJson(state: TaskState) {
   let json = encode(output);
 
   const add = <K extends Exclude<keyof TaskState, "task" | "unavailable">>(key: K) => {
-    for (const row of state[key]) {
-      const next = { ...output, [key]: [...output[key], row] };
+    for (const row of state[key] ?? []) {
+      const next = { ...output, [key]: [...(output[key] ?? []), row] };
       const encoded = encode(next);
 
       if (utf8.encode(encoded).byteLength > MAX_TASK_STATE_BYTES) break;

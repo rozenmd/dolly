@@ -2532,6 +2532,140 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
   await finished(child.id, "Answer 3");
 });
 
+it("shares one task-state deadline across the restricted epoch, run, and parallel sections", async () => {
+  const gate = Promise.withResolvers<void>();
+
+  const requests = capturePolicyPayloads(async () => {
+    await gate.promise;
+
+    return claude([{ type: "text", text: "Slow projection checked" }], "end_turn");
+  });
+
+  const owner = env.AGENT.getByName("owner");
+  const id = await claudeSession(true);
+  const local = await runInDurableObject(owner, (agent) => agent["conversationOf"](id));
+
+  if (local === undefined) throw new Error("Missing conversation");
+
+  try {
+    await prompt(id, "Open run for slow projection", false, "new");
+    await expect.poll(() => requests.length).toBe(1);
+    await runInDurableObject(owner, async (agent) => {
+      const harness = agent["harness"];
+      const snapshot = harness.snapshot;
+
+      harness.snapshot = new Proxy(snapshot, {
+        async apply(read, receiver, args: Parameters<typeof snapshot>) {
+          const [token] = args;
+
+          if (
+            Object.is(token, InstructionContext) ||
+            Object.is(token, LiveDoc) ||
+            Object.is(token, Children)
+          ) {
+            const delay = Object.is(token, Children) ? 1_100 : 525;
+
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+          }
+
+          return read.bind(receiver)(...args);
+        },
+      });
+
+      try {
+        const start = performance.now();
+        const messages = await agent["prepareUnscopedTaskRequest"](local, [], BACKGROUND_CONTEXT);
+        const elapsed = performance.now() - start;
+
+        expect(elapsed).toBeGreaterThanOrEqual(1_450);
+        expect(elapsed).toBeLessThan(1_800);
+        expect(messages[0]).toMatchObject({
+          content: expect.stringContaining('"unavailable":["children"]'),
+        });
+        expect(messages[0]).toMatchObject({ content: expect.stringContaining('"waits":[]') });
+        expect(messages[0]).not.toMatchObject({ content: expect.stringContaining('"children":') });
+      } finally {
+        harness.snapshot = snapshot;
+      }
+    });
+  } finally {
+    gate.resolve();
+  }
+
+  await finished(id, "Slow projection checked");
+});
+
+it("distinguishes a rejected tracker origin lookup from an explicit denial in task state", async () => {
+  const owner = env.AGENT.getByName("owner");
+  const id = await claudeSession(true);
+  const local = await runInDurableObject(owner, (agent) => agent["conversationOf"](id));
+
+  if (local === undefined) throw new Error("Missing conversation");
+
+  await runInDurableObject(owner, async (agent) => {
+    const origin = agent["sessionOrigin"];
+
+    const project = () => agent["projectTaskState"](local, "test-task", BACKGROUND_CONTEXT, true);
+
+    try {
+      agent["sessionOrigin"] = async () => {
+        throw new Error("Origin unavailable in this fixture");
+      };
+
+      const unavailable = await project();
+
+      expect(unavailable).toContain('"unavailable":["issues"]');
+      expect(unavailable).not.toContain('"issues":');
+      expect((await agent["issuesActor"](local))?.canRead).toBe(false);
+      agent["sessionOrigin"] = async () => ({ kind: "github", review: true });
+
+      const denied = await project();
+
+      expect(denied).toContain('"unavailable":[]');
+      expect(denied).not.toContain('"issues":');
+    } finally {
+      agent["sessionOrigin"] = origin;
+    }
+  });
+});
+
+it("marks issues unavailable when the remote owner origin RPC rejects", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { orchestrator: true });
+
+  const id = await claudeSession(true);
+
+  expect(isObjectSessionId(id)).toBe(true);
+
+  const stub = await agentFor(env, id);
+
+  const origin = vi
+    .spyOn(Agent.prototype, "issuesOrigin")
+    .mockRejectedValueOnce(new Error("Owner origin RPC unavailable in this fixture"));
+
+  try {
+    await runInDurableObject(stub, async (agent) => {
+      const local = await agent["conversationOf"](id);
+
+      if (local === undefined) throw new Error("Missing conversation");
+
+      const projected = await agent["projectTaskState"](
+        local,
+        "test-task",
+        BACKGROUND_CONTEXT,
+        true,
+      );
+
+      expect(projected).toContain('"unavailable":["issues"]');
+      expect(projected).not.toContain('"issues":');
+    });
+
+    expect(origin).toHaveBeenCalledOnce();
+  } finally {
+    origin.mockRestore();
+  }
+});
+
 it("keeps pre-upgrade model history when no owner policy is configured", async () => {
   const requests = capturePolicyPayloads((round) =>
     claude([{ type: "text", text: `Answer ${round}` }], "end_turn"),
