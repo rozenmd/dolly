@@ -141,6 +141,8 @@ type StoredSession = {
 
   sentDigest: string;
 
+  policy: string;
+
   awaiting: boolean;
 
   anchor: Anchor | undefined;
@@ -445,7 +447,14 @@ export function createBridge(options: BridgeOptions) {
       if (process.env[name]) env[name] = process.env[name];
     Object.assign(env, cliPassthroughEnv(contextWindow, body.max_tokens ?? 0));
 
+    const system = systemText(body.system);
+
+    const policy =
+      /(?:^|\n)<policy-revision>([a-f0-9]{64})<\/policy-revision>/.exec(system)?.[1] ?? "";
+
     const fingerprint = JSON.stringify([
+      system,
+      policy,
       body.model,
       body.tools,
       body.thinking,
@@ -454,7 +463,7 @@ export function createBridge(options: BridgeOptions) {
       contextWindow,
     ]);
 
-    return { env, config: createHash("sha256").update(fingerprint).digest("hex") };
+    return { env, policy, config: createHash("sha256").update(fingerprint).digest("hex") };
   }
 
   function start(key: string, request: Request, body: MessagesRequest, resume?: Resume) {
@@ -836,10 +845,11 @@ export function createBridge(options: BridgeOptions) {
   async function run(request: Request, body: MessagesRequest, cancel: AbortController) {
     const key = sessionKey(request, body.messages);
     const stored = sessions.get(key);
-    const config = processOptions(request, body).config;
+    const { config, policy } = processOptions(request, body);
 
     const continuation =
       stored !== undefined &&
+      stored.policy === policy &&
       body.messages.length > stored.messageCount &&
       historyDigest(body.messages.slice(0, stored.messageCount - 1)) === stored.sentDigest;
 
@@ -916,6 +926,7 @@ export function createBridge(options: BridgeOptions) {
         sdkSessionId: live.sdkSessionId,
         messageCount: body.messages.length + 1,
         sentDigest: historyDigest(body.messages),
+        policy,
         awaiting: calls.length > 0,
         anchor,
         lastUsedAt: Date.now(),

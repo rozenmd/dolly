@@ -19,6 +19,7 @@ export default defineConfig({
           ACCESS_TEAM_DOMAIN: "example-team.cloudflareaccess.com",
           ACCESS_AUD: "test-audience",
         },
+        r2Buckets: ["INSTRUCTIONS"],
         assets: {
           directory: `${workerOutput}/assets`,
           binding: "ASSETS",

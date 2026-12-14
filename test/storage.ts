@@ -12,7 +12,12 @@ export async function resetStorage() {
   await reset();
   touchedObjects.clear();
 
-  for (const bucket of [env.SCREENSHOTS, env.PR_SCREENSHOTS, env.DEPENDENCY_CACHE])
+  for (const bucket of [
+    env.SCREENSHOTS,
+    env.PR_SCREENSHOTS,
+    env.DEPENDENCY_CACHE,
+    env.INSTRUCTIONS,
+  ])
     for (;;) {
       const listed = await bucket.list();
 

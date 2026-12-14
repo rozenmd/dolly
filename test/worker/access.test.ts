@@ -19,3 +19,13 @@ it("requires Cloudflare Access for the page, assets, and API even with a session
     expect(await response.json()).toEqual({ error: "Cloudflare Access authentication required" });
   }
 });
+
+it("refuses access to the instruction editor without Cloudflare Access", async () => {
+  const response = await SELF.fetch("https://worker/api/instructions", {
+    headers: { Cookie: "__Host-dolly-session=test-session-token" },
+  });
+
+  expect(response.status).toBe(403);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.json()).toEqual({ error: "Cloudflare Access authentication required" });
+});

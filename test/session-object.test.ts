@@ -596,7 +596,7 @@ it("serves the queue, the scheduler, the wait and the workspace from its own con
 
   const { publicId, name, stub } = spawned();
 
-  await stub.adopt({ publicId, spawnKey: crypto.randomUUID(), model: MODEL });
+  await adopt(stub, publicId);
   await stub.prompt(publicId, "Start the turn", crypto.randomUUID());
   await expect.poll(() => model.mock.calls.length, { timeout: 8000 }).toBeGreaterThan(0);
 
@@ -1754,12 +1754,7 @@ it("refuses MCP for a worker owner cannot place, and allows every server from a 
 
   const calls: { method: string; authorization: string | null }[] = [];
 
-  const { prompts, handler } = model([
-    () =>
-      toolCall("mcp", { code: 'return await callTool("linear", "create_issue", {})' }, "orphan"),
-    () => answer("Refused"),
-    () => answer("Allowed"),
-  ]);
+  const { prompts, handler } = model([() => answer("Allowed")]);
 
   network({
     ...mcpRoutes(calls),
@@ -1781,9 +1776,9 @@ it("refuses MCP for a worker owner cannot place, and allows every server from a 
 
   await expect
     .poll(() => transcriptOf(orphan.stub, orphan.publicId), { timeout: 8000 })
-    .toContain("Refused");
+    .toContain("Owner instruction files are unavailable. No model request was made.");
 
-  expect(prompts[0]).toContain("MCP servers are not available in this session");
+  expect(prompts).toEqual([]);
   expect(calls).toEqual([]);
 
   await owner().setSessionObjects(true);
