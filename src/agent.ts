@@ -147,8 +147,8 @@ import {
   type StatusFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
-import { Scheduler, SCHEDULE_TOOL_NAMES, ScheduledPrompts, scheduleTasks } from "./schedule";
-import { CI_WAIT_TOOL_NAMES, CiWaiter, CiWaits } from "./ci-wait";
+import { Scheduler, SCHEDULE_TOOL_NAMES, scheduleTasks } from "./schedule";
+import { CI_WAIT_TOOL_NAMES, CiWaiter } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
   AutomationDoc,
@@ -533,7 +533,6 @@ import {
   withWorkspaces,
   type SessionListCounts,
   type SessionRowContext,
-  recordedTaskPull,
 } from "./session-list";
 import {
   assembleServed,
@@ -21000,17 +20999,27 @@ export class Agent extends DurableObject<Env> {
       this.renderedInstructionSections(messages),
     );
 
-    const live = await this.harness.snapshot(LiveDoc, id, context);
-    const taskState = await this.taskStateForRequest(id, live?.run?.first, resolved.state, context);
+    const hasTask = resolved.state.taskId !== undefined;
 
-    sections.push({
-      source: "task",
-      label: "task-state",
-      text: taskState,
-      editable: false,
-      status: "included",
-      reason: "Included: current task state, data only.",
-    });
+    if (hasTask) {
+      const live = await this.harness.snapshot(LiveDoc, id, context);
+
+      const taskState = await this.taskStateForRequest(
+        id,
+        live?.run?.first,
+        resolved.state,
+        context,
+      );
+
+      sections.push({
+        source: "task",
+        label: "task-state",
+        text: taskState,
+        editable: false,
+        status: "included",
+        reason: "Included: current task state, data only.",
+      });
+    }
 
     return {
       messages: await requestMessages(
@@ -21019,32 +21028,8 @@ export class Agent extends DurableObject<Env> {
         revisions,
       ),
       fullPrompt:
-        resolved.state.taskId !== undefined ||
-        sections.some(({ editable, status }) => editable && status === "included"),
+        hasTask || sections.some(({ editable, status }) => editable && status === "included"),
     };
-  }
-
-  private async taskTrackerLinks(id: ConversationId) {
-    const actor = await this.issuesActor(id);
-
-    if (!actor?.canRead) return [];
-
-    const directory = this.env.PROJECTS.getByName(DIRECTORY);
-
-    const access = await directory.issuesAccess({
-      actor: actor.id,
-      ancestors: [...actor.ancestors],
-      write: false,
-    });
-
-    if (!access.enabled || !isProjectObjectName(access.objectName)) return [];
-
-    const page = await this.env.PROJECTS.getByName(access.objectName).listIssues({
-      limit: 20,
-      sessionId: actor.id,
-    });
-
-    return page.issues.map(({ key, status }) => ({ key, status }));
   }
 
   private readonly taskStateReads = new Map<
@@ -21083,47 +21068,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async projectTaskState(id: ConversationId, task: string, context: Context) {
-    const [children, waits, schedules, recent, pulls, issues] = await Promise.all([
-      this.harness.snapshot(Children, id, context),
-      this.harness.snapshot(CiWaits, id, context),
-      this.harness.snapshot(ScheduledPrompts, id, context),
-      this.harness.snapshot(RecentTaskDeliveries, id, context),
-      recordedTaskPull(this.ctx.storage, id),
-      this.taskTrackerLinks(id).catch(() => []),
-    ]);
+    const recent = await this.harness.snapshot(RecentTaskDeliveries, id, context);
 
-    const wait = waits?.current;
-
-    return taskStateJson({
-      task,
-      children: Object.values(children?.children ?? {})
-        .slice(-12)
-        .reverse()
-        .map((child) => ({
-          id: String(child.id),
-          task: child.task ?? INITIAL_TASK,
-          at: child.createdAt,
-          reportedAt: child.lastReportAt,
-        })),
-      waits: wait
-        ? [
-            {
-              id: String(wait.taskId),
-              task: wait.task ?? INITIAL_TASK,
-              kind: wait.target.kind,
-              deadline: wait.deadlineAt,
-            },
-          ]
-        : [],
-      schedules: Object.entries(schedules?.pending ?? {}).map(([id, schedule]) => ({
-        id,
-        task: schedule.task ?? INITIAL_TASK,
-        at: schedule.at,
-      })),
-      issues,
-      pulls,
-      late: recent?.late ?? [],
-    });
+    return taskStateJson({ task, late: recent?.late ?? [] });
   }
 
   private renderedInstructionSections(messages: readonly Message[]) {

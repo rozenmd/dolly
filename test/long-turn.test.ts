@@ -1,7 +1,4 @@
-import { CiWaits } from "../src/ci-wait";
-import { ScheduledPrompts } from "../src/schedule";
 import { RecentTaskDeliveries, TaskLedger } from "../src/task-state";
-import { Children } from "../src/coordination";
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -201,11 +198,16 @@ async function claudeSession(orchestrator = false) {
   return (await created.json<{ id: string }>()).id;
 }
 
-async function prompt(id: string, content = "Explore", steer = false) {
+async function prompt(id: string, content = "Explore", steer = false, taskMode?: "new") {
   const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ content, requestId: crypto.randomUUID(), ...(steer && { steer }) }),
+    body: JSON.stringify({
+      content,
+      requestId: crypto.randomUUID(),
+      taskMode,
+      ...(steer && { steer }),
+    }),
   });
 
   expect(sent.status).toBe(202);
@@ -1673,9 +1675,9 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
   const parentGate = Promise.withResolvers<void>();
 
   const requests = capturePolicyPayloads(async (round) => {
-    if (round === 2) await childGate.promise;
+    if (round === 3) await childGate.promise;
 
-    if (round === 3) {
+    if (round === 4) {
       await parentGate.promise;
 
       return claude(
@@ -1700,9 +1702,12 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
 
   if (local === undefined) throw new Error("Leader not found");
   const scope = instructions.scopeKeyForLocal(local);
+  await prompt(id, "Start an explicit task", false, "new");
+  await finished(id, "Answer 1");
+
   const note = await editInstruction(id, scope, "NOTES", null, old, "agent");
   await prompt(id, "Prompt before notes edit");
-  await finished(id, "Answer 1");
+  await finished(id, "Answer 2");
   const epoch = await instructionStatus(id);
 
   const child = await owner.spawnChild(id, {
@@ -1713,7 +1718,7 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
   if (child === undefined || "error" in child) throw new Error(JSON.stringify(child));
 
   try {
-    await expect.poll(() => requests.length).toBe(2);
+    await expect.poll(() => requests.length).toBe(3);
 
     const wait = await runInDurableObject(owner, (agent) =>
       agent["ciWaiter"].waitFor(local, { kind: "session_turn", session_id: child.id }),
@@ -1750,26 +1755,26 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
     });
 
     await prompt(id, "Prompt spanning the notes edit");
-    await expect.poll(() => requests.length).toBe(3);
+    await expect.poll(() => requests.length).toBe(4);
     await editInstruction(id, scope, "NOTES", note, fresh, "agent");
     parentGate.resolve();
-    await finished(id, "Answer 4");
+    await finished(id, "Answer 5");
     expect(await instructionStatus(id)).toEqual(epoch);
     expect(
       await runInDurableObject(owner, (agent) => agent["ciWaiter"].current(local)),
     ).toMatchObject({ id: wait.id });
     expect(live(await readSession(child.id))?.run).toBeDefined();
-    expect(requests).toHaveLength(4);
+    expect(requests).toHaveLength(5);
     expect(scopedReads).toEqual([1, 1]);
     expect(
       reads.mock.calls.filter(
         ([doc, id]) => Object.is(doc, RecentTaskDeliveries) && Object.is(id, local),
       ),
     ).toHaveLength(1);
-    expect(requests.map((payload) => occurrences(payload, old))).toEqual([1, 0, 1, 0]);
-    expect(requests.map((payload) => occurrences(payload, fresh))).toEqual([0, 0, 0, 1]);
-    expect(JSON.stringify(requests[3])).toContain("Prompt before notes edit");
-    expect(JSON.stringify(requests[3])).toContain("tool_result");
+    expect(requests.map((payload) => occurrences(payload, old))).toEqual([0, 1, 0, 1, 0]);
+    expect(requests.map((payload) => occurrences(payload, fresh))).toEqual([0, 0, 0, 0, 1]);
+    expect(JSON.stringify(requests[4])).toContain("Prompt before notes edit");
+    expect(JSON.stringify(requests[4])).toContain("tool_result");
     expect(JSON.stringify((await readSession(id)).entries)).not.toContain(fresh);
     expect((await instructionStatus(id, "reset")).status).toBe("applied");
     expect(
@@ -1781,7 +1786,7 @@ it("refreshes NOTES between tool rounds without resetting history, children or w
     parentGate.resolve();
   }
 
-  await finished(child.id, "Answer 2");
+  await finished(child.id, "Answer 3");
 });
 
 it("keeps pre-upgrade model history when no owner policy is configured", async () => {
@@ -1936,7 +1941,6 @@ it.each([false, true])(
     let stub = await agentFor(env, id);
     const stalePrompt = "SENTINEL_PREVIOUS_TASK_USER";
     const staleAnswer = "SENTINEL_PREVIOUS_TASK_ASSISTANT";
-    const childTitle = "SENTINEL_CHILD_TITLE";
     const scheduleBody = "SENTINEL_SCHEDULE_BODY";
     const first = Promise.withResolvers<void>();
 
@@ -1977,9 +1981,20 @@ it.each([false, true])(
         state.storage.get("attachments:staged"),
       );
 
+    const snapshots = await runInDurableObject(stub, (agent) =>
+      vi.spyOn(agent["harness"], "snapshot"),
+    );
+
     const requestId = crypto.randomUUID();
     await prompt(id, stalePrompt);
     await expect.poll(() => requests.length).toBe(1);
+    expect(JSON.stringify(requests[0])).not.toContain("<task-state>");
+    expect(
+      snapshots.mock.calls.filter(
+        ([doc, id]) => Object.is(doc, RecentTaskDeliveries) && Object.is(id, local),
+      ),
+    ).toHaveLength(0);
+    snapshots.mockRestore();
 
     try {
       const refused = await post("New task input", requestId, "new", "rejected.txt");
@@ -1991,28 +2006,6 @@ it.each([false, true])(
     }
 
     await finished(id, staleAnswer);
-    await runInDurableObject(stub, async (agent) => {
-      const local = await agent["conversationOf"](id);
-
-      if (local === undefined) throw new Error("Missing conversation");
-      await agent["harness"].commit(async (tx) => {
-        const state = await tx.doc(Children, local);
-
-        for (let index = 0; index < 11; index++)
-          state.children[`utf8-${index}`] = {
-            id: `${index}-${"🙂".repeat(100)}`,
-            remote: true,
-            model: "fixture",
-          };
-
-        state.children.fixture = {
-          id: "fixture-child",
-          remote: true,
-          model: "fixture",
-          title: childTitle,
-        };
-      }, BACKGROUND_CONTEXT);
-    });
     const now = Date.now.bind(Date);
     const at = now() + 120_000;
 
@@ -2049,7 +2042,7 @@ it.each([false, true])(
     expect(await staged()).toEqual(files);
     expect(detach).not.toHaveBeenCalled();
 
-    const block = (payload: ProviderPayload | undefined) => {
+    const block = (payload: ProviderPayload | undefined, nearLimit = false) => {
       const text = JSON.stringify(payload);
       const start = text.indexOf("<task-state>\\n");
       const end = text.indexOf("\\n</task-state>", start);
@@ -2065,20 +2058,19 @@ it.each([false, true])(
 
       const bytes = new TextEncoder().encode(decoded).byteLength;
       expect(bytes).toBeLessThanOrEqual(4096);
-      expect(bytes).toBeGreaterThan(3650);
+
+      if (nearLimit) expect(bytes).toBeGreaterThan(3650);
 
       return Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json))(decoded);
     };
 
     const second = JSON.stringify(requests[1]);
 
-    for (const sentinel of [stalePrompt, staleAnswer, childTitle, scheduleBody])
+    for (const sentinel of [stalePrompt, staleAnswer, scheduleBody])
       expect(second).not.toContain(sentinel);
     expect(second).toContain("New task input");
     expect(block(requests[1])).toMatchObject({
       task: requestId,
-      children: expect.arrayContaining([{ id: "fixture-child", task: "initial" }]),
-      schedules: [{ id: registration.id, task: "initial" }],
       late: [],
     });
 
@@ -2150,13 +2142,9 @@ it.each([false, true])(
         expect(history).not.toHaveBeenCalled();
         expect(
           reads.mock.calls.filter(
-            ([doc, id]) =>
-              Object.is(id, local) &&
-              [Children, CiWaits, ScheduledPrompts, RecentTaskDeliveries].some((token) =>
-                Object.is(doc, token),
-              ),
+            ([doc, id]) => Object.is(id, local) && Object.is(doc, RecentTaskDeliveries),
           ),
-        ).toHaveLength(4);
+        ).toHaveLength(1);
       } finally {
         commits.mockRestore();
         history.mockRestore();
@@ -2167,12 +2155,11 @@ it.each([false, true])(
     const third = JSON.stringify(requests[2]);
     expect(third).toContain("New task input");
 
-    for (const sentinel of [stalePrompt, staleAnswer, childTitle, scheduleBody])
+    for (const sentinel of [stalePrompt, staleAnswer, scheduleBody])
       expect(third).not.toContain(sentinel);
     const state = block(requests[2]);
     expect(state).toMatchObject({
       task: requestId,
-      schedules: [],
       late: [
         {
           kind: "schedule",
@@ -2213,6 +2200,38 @@ it.each([false, true])(
         117 + registration.id.length,
       );
     });
+
+    await runInDurableObject(stub, (agent) =>
+      agent["harness"].commit(async (tx) => {
+        const state = await tx.doc(RecentTaskDeliveries, local);
+        const original = state.late[0];
+
+        if (original === undefined) throw new Error("Missing late delivery");
+
+        for (let index = 0; index < 11; index++)
+          state.late.push({
+            ...original,
+            id: `utf8-${index}`,
+            sourceId: `${index}-${"🙂".repeat(100)}`,
+          });
+      }, BACKGROUND_CONTEXT),
+    );
+    expect(
+      (await post("Continue with bounded state", crypto.randomUUID(), "continue")).status,
+    ).toBe(202);
+    await finished(id, "Task answer 4");
+
+    const bounded = Schema.decodeUnknownSync(
+      Schema.Struct({
+        late: Schema.Array(Schema.Struct({ sourceId: Schema.String })),
+      }),
+    )(block(requests[3], true));
+
+    expect(bounded.late.length).toBeGreaterThan(1);
+    expect(bounded.late.length).toBeLessThan(12);
+    expect(bounded.late[0]?.sourceId).toBe(registration.id);
+    expect(bounded.late[1]?.sourceId).toBe(`0-${"🙂".repeat(100)}`);
+
     const history = JSON.stringify((await readSession(id)).entries);
     expect(history).toContain(stalePrompt);
     expect(history).toContain(staleAnswer);

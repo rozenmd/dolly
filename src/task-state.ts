@@ -141,46 +141,20 @@ export async function deliverTaskInput(
   return status;
 }
 
-export type TaskState = {
-  task: string;
-  children: { id: string; task: string; at?: number; reportedAt?: number }[];
-  waits: { id: string; task: string; kind: string; deadline: number }[];
-  schedules: { id: string; task: string; at: number }[];
-  pulls: { repository: string; number: number }[];
-  issues: { key: string; status: string }[];
-  late: readonly DeliveryPointer[];
-};
-
-export function taskStateJson(state: TaskState) {
-  const output: TaskState = {
-    task: state.task,
-    children: [],
-    waits: [],
-    schedules: [],
-    pulls: [],
-    issues: [],
-    late: [],
-  };
-
+export function taskStateJson(state: { task: string; late: readonly DeliveryPointer[] }) {
+  const late: DeliveryPointer[] = [];
+  const output = { task: state.task, late };
   let json = JSON.stringify(output);
 
-  const add = <K extends Exclude<keyof TaskState, "task">>(key: K) => {
-    for (const row of state[key]) {
-      const next = { ...output, [key]: [...output[key], row] };
-      const encoded = JSON.stringify(next).replaceAll("<", "\\u003c");
+  for (const row of state.late) {
+    const next = { ...output, late: [...output.late, row] };
+    const encoded = JSON.stringify(next).replaceAll("<", "\\u003c");
 
-      if (utf8.encode(encoded).byteLength > MAX_TASK_STATE_BYTES) break;
-      Object.assign(output, next);
-      json = encoded;
-    }
-  };
+    if (utf8.encode(encoded).byteLength > MAX_TASK_STATE_BYTES) break;
 
-  add("waits");
-  add("pulls");
-  add("issues");
-  add("late");
-  add("schedules");
-  add("children");
+    output.late.push(row);
+    json = encoded;
+  }
 
   return json;
 }
