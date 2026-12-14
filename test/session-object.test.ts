@@ -2444,6 +2444,29 @@ it("starts a session object on the default transport when owner cannot answer at
   }
 }, 20_000);
 
+it("starts a session object on the default transport when owner never answers at startup", async () => {
+  const bindings = env.AGENT;
+  const original = bindings.getByName.bind(bindings);
+
+  bindings.getByName = ((name: string) =>
+    name === "owner"
+      ? ({ ownerDefaults: () => new Promise(() => {}) } as never)
+      : original(name)) as typeof bindings.getByName;
+
+  try {
+    const { name } = spawned();
+
+    const transport = await Promise.race([
+      runInDurableObject(env.AGENT.getByName(name), (agent) => agent["claudeTransport"]),
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 5_000)),
+    ]);
+
+    expect(transport).toBe("direct");
+  } finally {
+    bindings.getByName = original;
+  }
+}, 20_000);
+
 it("caches, single-flights and bounds the owner transport read on the request path", async () => {
   mockFetch(async () => answer("unused"));
 

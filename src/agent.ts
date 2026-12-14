@@ -10392,7 +10392,7 @@ export class Agent extends DurableObject<Env> {
     const transport = yield* attempt("settings.claude-transport.read", () =>
       this.role === "owner"
         ? this.storedClaudeTransport()
-        : this.remoteDefaults()
+        : bounded(this.remoteDefaults(), BORROWED_TRANSPORT_TIMEOUT_MS)
             .then((borrowed) => borrowed.claudeTransport)
             .catch(() => DEFAULT_CLAUDE_TRANSPORT),
     );
