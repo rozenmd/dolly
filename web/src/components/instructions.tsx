@@ -570,7 +570,7 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
   const [resetError, setResetError] = useState("");
   const [readError, setReadError] = useState("");
   const [checking, setChecking] = useState(false);
-  const [withdrawn, setWithdrawn] = useState(false);
+  const [withdrawnAt, setWithdrawnAt] = useState<number>();
   const [check, setCheck] = useState(0);
   const refresh = useCallback(() => setCheck((value) => value + 1), []);
   useVisibleRefresh(refresh);
@@ -602,12 +602,13 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
           requestedEpoch.current = undefined;
 
           if (value.epoch < requested) {
-            setWithdrawn(true);
+            setWithdrawnAt(value.epoch);
 
             if (section.current?.contains(document.activeElement)) heading.current?.focus();
           }
         }
 
+        setWithdrawnAt((epoch) => (epoch === value.epoch ? epoch : undefined));
         const previous = previousRead.current;
         previousRead.current = value;
 
@@ -642,7 +643,7 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
     confirmed.current = true;
     setConfirm(false);
     setBusy(true);
-    setWithdrawn(false);
+    setWithdrawnAt(undefined);
     setResetError("");
     setReadError("");
 
@@ -667,7 +668,7 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
   if (busy) status = "Requesting reset…";
   else if (checking) status = "Checking context status…";
   else if (current?.status === "pending") status = "Reset pending · waits for the next turn";
-  else if (withdrawn)
+  else if (withdrawnAt !== undefined && current?.epoch === withdrawnAt)
     status = "The reset was withdrawn before it took effect. You can reset again.";
   else if (current?.cause === "policy") {
     status = `Context refreshed after an instruction change · epoch ${current.epoch}`;

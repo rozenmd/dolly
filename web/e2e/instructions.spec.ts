@@ -868,11 +868,24 @@ test("a withdrawn pending reset restores the Reset action", async ({ page }) => 
   );
   await expect(reset).not.toBeDisabled();
   await expect(page.getByRole("heading", { name: "Reset context", exact: true })).toBeFocused();
+  const check = button(page, "Check context status");
+  await check.click();
+  await expect(page.getByRole("main")).toContainText(/The reset was withdrawn/i);
+  await beginEdit(page);
+  await button(page, "Save revision").click();
+  await expect(saved(page)).toBeVisible();
+  fixture.applyPolicy(leaderScope);
+  await check.click();
+  await expect(page.getByRole("main")).toContainText(
+    /Context refreshed after an instruction change/i,
+  );
+  await expect(page.getByRole("main")).not.toContainText(/The reset was withdrawn/i);
   await reset.click();
   await button(dialog, "Reset context").click();
   await expect(page.getByRole("main")).toContainText(/Reset pending/i);
   expect(writes(calls)).toMatchObject([
     { method: "POST", path: resetPath },
+    { method: "PUT", path: headPath },
     { method: "POST", path: resetPath },
   ]);
 });
