@@ -15,6 +15,7 @@ import { homeKey } from "../src/session-home";
 import { sessionOriginKey } from "../src/session-origin";
 import { remoteParentKey } from "../src/session-facts";
 import { Agent } from "../src/agent";
+import { Children } from "../src/coordination";
 import { AgentDoc } from "@earendil-works/pi-durable";
 import { pullOwnerKey } from "../src/github";
 import { asPublicId, sessionObjectNameOf } from "./session-id";
@@ -757,6 +758,25 @@ it.each(["local", "remote worker", "remote chief"] as const)(
 
     for (const sentinel of [global, crew]) expect(bodies[0]?.includes(sentinel)).toBe(true);
     expect(provenance).not.toHaveBeenCalled();
+
+    if (hosting === "local") {
+      const parent = chief.conversation;
+
+      if (parent === undefined) throw new Error("Missing local chief conversation");
+      await runInDurableObject(owner(), (agent) =>
+        agent["harness"].commit(async (tx) => {
+          const children = await tx.doc(Children, parent);
+
+          const key = Object.keys(children.children).find(
+            (key) => String(children.children[key]?.id) === id,
+          );
+
+          if (key === undefined) throw new Error("Missing child before pruning");
+          delete children.children[key];
+        }, BACKGROUND_CONTEXT),
+      );
+      await abortAllDurableObjects();
+    }
 
     await send(id, "Owner follow-up");
     await expect.poll(() => bodies.some((body) => body.includes("Owner follow-up"))).toBe(true);

@@ -152,7 +152,7 @@ type ChildFields = {
   notifiedRun?: string;
 };
 
-type LocalChild = ChildFields & { id: ConversationId; remote?: false; ownerSpawn?: true };
+type LocalChild = ChildFields & { id: ConversationId; remote?: false };
 
 type RemoteChildEntry = ChildFields & { id: string; remote: true };
 
@@ -228,6 +228,7 @@ const DELIVERY = "app.child-delivery";
 
 export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback"> & {
   spawned?: boolean;
+  ownerChiefSpawn?: true;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
 
   startedOn?: { from: string; to: string; returnThinkingLevel: Effort };
@@ -1202,6 +1203,9 @@ export class Coordination {
         childTitle,
       });
 
+    const localStart: ChildStart =
+      keepsAskOwner && owner.explicit ? { ...start, ownerChiefSpawn: true } : start;
+
     let deferred: { key: string; oldest: string[] } | undefined;
 
     const created = yield* attempt("child.create", () =>
@@ -1271,7 +1275,7 @@ export class Coordination {
           this.delivery,
           {
             childId: child.id,
-            ...(Object.keys(start).length > 0 && { start }),
+            ...(Object.keys(localStart).length > 0 && { start: localStart }),
             content: buildChildSessionPrompt({
               prompt: input.prompt,
               parentSessionId: String(parent),
@@ -1288,7 +1292,6 @@ export class Coordination {
           digest,
           mode,
           createdAt: now,
-          ...(keepsAskOwner && owner.explicit && { ownerSpawn: true as const }),
         };
 
         const remotes = crowded ? oldestRemote(state.children) : [];
@@ -1316,7 +1319,9 @@ export class Coordination {
     if (child !== undefined && this.deps.spawned) {
       const record = this.deps.spawned;
 
-      yield* Effect.promise(() => record(child, created.createdAt, start).catch(() => undefined));
+      yield* Effect.promise(() =>
+        record(child, created.createdAt, localStart).catch(() => undefined),
+      );
     }
 
     if (child !== undefined) this.deps.titled?.(child, input.prompt);
