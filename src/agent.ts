@@ -785,6 +785,20 @@ const StoredCreatedSessionOrigin = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("github"), review: Schema.Boolean }),
 ]);
 
+const InstructionOrigin = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("web"),
+    orchestrator: Schema.optional(Schema.Literal(true)),
+    at: Schema.Number,
+  }),
+  Schema.Struct({ kind: Schema.Literal("github"), review: Schema.Boolean, at: Schema.Number }),
+  Schema.Struct({
+    kind: Schema.Literal("automation"),
+    automationId: Schema.String,
+    at: Schema.Number,
+  }),
+]);
+
 const RefusedAutomations = Schema.Struct({ refused: Schema.String });
 
 function originMayReadSessions(origin: SessionOrigin | undefined) {
@@ -9949,6 +9963,7 @@ export class Agent extends DurableObject<Env> {
 
   private async hostedFrom(
     publicId: string,
+    known?: { parent: string },
   ): Promise<
     | { parent: ConversationId; origin?: SessionOrigin }
     | { origin: SessionOrigin; root?: PublicSessionId }
@@ -9958,7 +9973,7 @@ export class Agent extends DurableObject<Env> {
 
     if (id === undefined) return undefined;
 
-    const recorded = await this.ctx.storage.get<string>(remoteParentKey(id));
+    const recorded = known?.parent ?? (await this.ctx.storage.get<string>(remoteParentKey(id)));
 
     if (recorded === undefined) {
       const origin = originFromRecord(await this.ownedOrigin(id));
@@ -11110,8 +11125,15 @@ export class Agent extends DurableObject<Env> {
                 messages: this.instructionRequests.allow(
                   await resolveAttachments(
                     this.env.SCREENSHOTS,
-                    repairToolDeclarations(await requestMessages(resolved, sections, revisions)),
+                    repairToolDeclarations(
+                      await requestMessages(
+                        await this.redactModelTitles(resolved),
+                        sections,
+                        revisions,
+                      ),
+                    ),
                   ),
+                  sections.some(({ editable, status }) => editable && status === "included"),
                 ),
               };
             } catch (error) {
@@ -11279,10 +11301,6 @@ export class Agent extends DurableObject<Env> {
           },
           conversationCreated: async (tx, conversation) => {
             await indexSession(tx, conversation.id);
-            (await tx.doc(ProviderDoc, conversation.id)).sessionId = instructionProviderSession(
-              conversation.id,
-              0,
-            );
             await this.recordCreation(conversation.id);
             await inheritAutomationRun(tx, conversation);
             const defaults = await readDefaults(this.ctx.storage);
@@ -20627,11 +20645,33 @@ export class Agent extends DurableObject<Env> {
   async instructionProvenance(address: string): Promise<Audience> {
     this.ownerOnly();
 
-    const [hosted, parent] = await Promise.all([
-      this.hostedFrom(address),
-      this.ctx.storage.get<string>(remoteParentKey(address)),
-    ]);
+    const id = parsePublicId(address);
 
+    if (id === undefined) return this.excludedInstructions(undefined);
+    const parentKey = remoteParentKey(id);
+    const originKey = sessionOriginKey(id);
+    const identities = await this.ctx.storage.get<unknown>([parentKey, originKey]);
+    const parent = identities.get(parentKey);
+
+    if (!Predicate.isString(parent)) {
+      const record = Option.getOrUndefined(
+        Schema.decodeUnknownOption(InstructionOrigin)(identities.get(originKey)),
+      );
+
+      const origin = originFromRecord(record);
+
+      if (origin?.kind !== "web") return this.excludedInstructions(origin);
+      const chief = isChiefSession(await this.chiefRecord(), address);
+
+      const leader =
+        chief || (record?.kind === "web" && record.orchestrator === true)
+          ? scopeKeyForAddress(address)
+          : undefined;
+
+      return this.ownerInstructions(false, chief, leader);
+    }
+
+    const hosted = await this.hostedFrom(address, { parent });
     const root = hosted && "parent" in hosted ? hosted.parent : undefined;
 
     const automation =
@@ -20639,12 +20679,17 @@ export class Agent extends DurableObject<Env> {
         ? undefined
         : await this.harness.snapshot(AutomationRunDoc, root, BACKGROUND_CONTEXT);
 
-    const origin = automation?.run !== undefined ? { kind: "automation" as const } : hosted?.origin;
+    const origin = automation?.run != null ? { kind: "automation" as const } : hosted?.origin;
 
     if (origin?.kind !== "web") return this.excludedInstructions(origin);
-    const target = parent ?? address;
+    const target = parent;
     const local = await this.conversationOf(target);
-    const chief = local === undefined ? await this.chiefFor(target) : await this.hostsChief(local);
+
+    const chief =
+      local === undefined
+        ? isChiefSession(await this.chiefRecord(), target)
+        : await this.hostsChief(local);
+
     const storedOrigin = local === undefined ? await this.ownedOrigin(target) : undefined;
 
     const orchestrator =
@@ -20658,7 +20703,7 @@ export class Agent extends DurableObject<Env> {
         ? scopeKeyForAddress(local === undefined ? target : String(local))
         : undefined;
 
-    return this.ownerInstructions(parent !== undefined, chief, leader);
+    return this.ownerInstructions(true, chief, leader);
   }
 
   private ownerInstructions(
@@ -20694,6 +20739,12 @@ export class Agent extends DurableObject<Env> {
     if (this.role === "session") {
       if (this.adopted === undefined) return this.excludedInstructions(undefined);
 
+      if (this.adopted.kind === "automation")
+        return this.excludedInstructions({ kind: "automation" });
+
+      if (this.adopted.kind === "github")
+        return this.excludedInstructions(await this.sessionOrigin(id));
+
       return this.env.AGENT.getByName("owner")
         .instructionProvenance(this.callerName())
         .catch((error) =>
@@ -20712,7 +20763,7 @@ export class Agent extends DurableObject<Env> {
       this.harness.snapshot(AutomationRunDoc, id, BACKGROUND_CONTEXT),
     ]);
 
-    if (automation?.run !== undefined) return this.excludedInstructions({ kind: "automation" });
+    if (automation?.run != null) return this.excludedInstructions({ kind: "automation" });
 
     if (origin?.kind !== "web") return this.excludedInstructions(origin);
     const target = parent ?? id;
@@ -20732,26 +20783,13 @@ export class Agent extends DurableObject<Env> {
   private async effectiveInstructionsFor(conversation: StreamConversation, context: Context) {
     const id = conversation.id;
 
-    const [audience, agent, workspace] = await Promise.all([
+    const [audience, agent] = await Promise.all([
       this.instructionAudience(id),
       conversation.agent(context),
-      this.harness.snapshot(ConversationWorkspace, id, context),
     ]);
 
-    const repository = activeWorkspace(workspace, this.workspaceNameOf(id))?.config.repository;
-
-    const visibility =
-      repository === undefined
-        ? undefined
-        : ((await this.repositoryVisibility(workspace))[repository] ?? "unknown");
-
-    const reason =
-      repository === undefined || !audience.allowed
-        ? audience.reason
-        : `${audience.reason}; repository ${repository} is ${visibility}, files are private input only`;
-
     const [files, renderer] = await Promise.all([
-      instructionFiles(this.env, { ...audience, reason }),
+      instructionFiles(this.env, audience),
       Promise.all(
         this.instructionPromptSections.map(async ({ key, render }) => ({
           key,
@@ -20826,7 +20864,14 @@ export class Agent extends DurableObject<Env> {
     const id = conversation.id;
     const applied = await this.settleInstructionReset(id, BACKGROUND_CONTEXT);
 
-    if (!reset || applied.pending !== undefined) return contextStatus(applied);
+    if (!reset)
+      return {
+        ...contextStatus(applied),
+        cause: applied.cause ?? null,
+        lastReset: applied.lastReset ?? null,
+      };
+
+    if (applied.pending !== undefined) return contextStatus(applied);
 
     return conversation.commit(async (tx) => {
       const epoch = await tx.doc(InstructionContext, id);
@@ -20858,7 +20903,12 @@ export class Agent extends DurableObject<Env> {
     return this.harness.commit(async (tx) => {
       const epoch = await tx.doc(InstructionContext, id);
 
-      if (epoch.pending === undefined) return { ...epoch, revisions: epoch.revisions?.slice() };
+      if (epoch.pending === undefined)
+        return {
+          ...epoch,
+          revisions: epoch.revisions?.slice(),
+          lastReset: epoch.lastReset && { ...epoch.lastReset },
+        };
       const pending = await tx.submission(epoch.pending);
 
       if (pending?.status === "done" && pending.entry !== undefined) {
@@ -20871,7 +20921,11 @@ export class Agent extends DurableObject<Env> {
         await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "owner reset");
       } else if (pending?.status === "unanswered") delete epoch.pending;
 
-      return { ...epoch, revisions: epoch.revisions?.slice() };
+      return {
+        ...epoch,
+        revisions: epoch.revisions?.slice(),
+        lastReset: epoch.lastReset && { ...epoch.lastReset },
+      };
     }, context);
   }
 
@@ -20940,19 +20994,57 @@ export class Agent extends DurableObject<Env> {
     id: ConversationId,
     epoch: ContextEpoch,
     boundary: EntryId,
-    reason: string,
+    reason: "owner reset" | "policy revisions changed",
   ) {
     epoch.epoch++;
     epoch.appliedAt = Date.now();
     epoch.boundary = boundary;
 
-    if (reason === "owner reset") delete epoch.pending;
+    epoch.cause = reason === "owner reset" ? "reset" : "policy";
+
+    if (epoch.cause === "reset") {
+      delete epoch.pending;
+      epoch.lastReset = { epoch: epoch.epoch, appliedAt: epoch.appliedAt };
+    }
+
     (await tx.doc(ProviderDoc, id)).sessionId = instructionProviderSession(id, epoch.epoch);
     console.info("instruction_context_epoch", {
       session: this.addressOf(id),
       epoch: epoch.epoch,
       reason,
     });
+  }
+
+  private async redactModelTitles(messages: readonly Message[]): Promise<readonly Message[]> {
+    if (
+      !messages.some(
+        (message) =>
+          message.role === "assistant" &&
+          message.content.some(
+            (part) => part.type === "toolCall" && part.name === "retitle_session",
+          ),
+      )
+    )
+      return messages;
+    const secrets = await this.titleSecrets();
+
+    return messages.map((message) =>
+      message.role === "assistant"
+        ? {
+            ...message,
+            content: message.content.map((part) =>
+              part.type === "toolCall" &&
+              part.name === "retitle_session" &&
+              Predicate.isString(part.arguments?.title)
+                ? {
+                    ...part,
+                    arguments: { ...part.arguments, title: redact(part.arguments.title, secrets) },
+                  }
+                : part,
+            ),
+          }
+        : message,
+    );
   }
 
   private async applyPolicyEpoch(
@@ -20967,14 +21059,13 @@ export class Agent extends DurableObject<Env> {
     if (current.revisions !== undefined && samePolicy(current.revisions, revisions))
       return messages;
     const view = await conversation.context(context);
-    const tail = view.messages.findLast((message) => message.role !== "system");
+    const active = view.messages.filter((message) => message.role !== "system");
+    const after = active.findLastIndex((message) => message.role !== "user");
 
-    const index =
-      tail?.role === "user"
-        ? view.contributions.findLastIndex((group) => group.includes(tail))
-        : -1;
-
-    const input = index < 0 ? undefined : view.entries[index];
+    const tail = active.slice(after + 1).map((message) => ({
+      message,
+      entry: view.entries[view.contributions.findLastIndex((group) => group.includes(message))]?.id,
+    }));
 
     const applied = await conversation.commit(async (tx) => {
       const epoch = await tx.doc(InstructionContext, id);
@@ -20984,7 +21075,7 @@ export class Agent extends DurableObject<Env> {
       const firstUse = epoch.revisions === undefined;
       epoch.revisions = revisions;
 
-      if (firstUse && view.messages.every((message) => message === tail || message.role === "system")) {
+      if (firstUse && (revisions.length === 0 || after === -1)) {
         const provider = await tx.doc(ProviderDoc, id);
 
         if (!provider.sessionId.startsWith("dolly:"))
@@ -20999,27 +21090,36 @@ export class Agent extends DurableObject<Env> {
         (live.run?.inputs ?? []).map((id) => tx.submission(id)),
       );
 
-      const retained =
-        input !== undefined && submissions.some((item) => item?.entry === input.id)
-          ? input.id
-          : undefined;
+      const inputs = new Set(
+        submissions.flatMap((submission) =>
+          submission?.entry === undefined ? [] : [submission.entry],
+        ),
+      );
+
+      const first =
+        tail.findLastIndex(({ entry }) => entry === undefined || !inputs.has(entry)) + 1;
+
+      const retained = tail[first]?.entry;
 
       const marker = await tx.appendEntry(ResetEntry, id, { head: retained ?? "self" });
       await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "policy revisions changed");
 
-      return { changed: true as const, retained };
+      return {
+        changed: true as const,
+        inputs: retained === undefined ? [] : tail.slice(first).map(({ message }) => message),
+      };
     }, context);
 
     if (!applied.changed) return messages;
 
-    if (applied.retained === undefined || tail?.role !== "user")
+    if (applied.inputs.length === 0)
       throw new Error(
         "Owner policy changed during this turn. Context was reset; send a new prompt to continue.",
       );
 
     return [
       { role: "system", content: "", toolsAdded: getCurrentTools(messages), timestamp: Date.now() },
-      tail,
+      ...applied.inputs,
     ];
   }
 

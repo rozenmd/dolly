@@ -1461,17 +1461,30 @@ test("refuses a body past Anthropic's request limit", async () => {
 
 test("does not resume an SDK anchor from a superseded policy revision", async () => {
   const history = [{ role: "user" as const, content: "Before the revision" }];
-  const revision = (letter: string) => `<policy-revision>${letter.repeat(64)}</policy-revision>`;
+
+  const revision = (letter: string) => `Provider prelude
+
+<policy-revision>${letter.repeat(64)}</policy-revision>`;
 
   replies.push({ content: [{ type: "text", text: "Previous answer" }], stop: "end_turn" });
-  await events(await send({ system: `${revision("a")}\nOLD_POLICY`, messages: history }, "policy-rotation"));
+  await events(
+    await send({ system: `${revision("a")}\nOLD_POLICY`, messages: history }, "policy-rotation"),
+  );
 
   replies.push({ content: [{ type: "text", text: "New answer" }], stop: "end_turn" });
-  await events(await send({ system: `${revision("b")}\nNEW_POLICY`, messages: [
-    ...history,
-    { role: "assistant", content: [{ type: "text", text: "Previous answer" }] },
-    { role: "user", content: "After the revision" },
-  ] }, "policy-rotation"));
+  await events(
+    await send(
+      {
+        system: `${revision("b")}\nNEW_POLICY`,
+        messages: [
+          ...history,
+          { role: "assistant", content: [{ type: "text", text: "Previous answer" }] },
+          { role: "user", content: "After the revision" },
+        ],
+      },
+      "policy-rotation",
+    ),
+  );
 
   assert.equal(requests.length, 2);
   assert.match(JSON.stringify(requests[0]?.body.system), /OLD_POLICY/);

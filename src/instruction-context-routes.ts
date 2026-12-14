@@ -45,13 +45,14 @@ instructionContextRoutes.get("/api/instructions/effective", async (c) => {
 });
 
 async function scopeAddress(c: RouteContext, scope: string) {
-  if (scope === "chief")
-    return (await c.env.AGENT.getByName("owner").instructionLeaders("chief"))[0]?.id;
-
   if (scope === "global") return undefined;
-  const id = scope.replace(/^(?:orchestrator:|local-|object-)/, "");
 
-  return valid(id) ? id : undefined;
+  const key =
+    scope === "chief" ? await c.env.AGENT.getByName("owner").instructionScopeKey(scope) : scope;
+
+  const id = key?.replace(/^(?:orchestrator:|local-|object-)/, "");
+
+  return id !== undefined && valid(id) ? id : undefined;
 }
 
 async function contextRoute(c: RouteContext, reset: boolean) {

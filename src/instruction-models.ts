@@ -68,10 +68,10 @@ function unpin(handle: DeferredHandle) {
 }
 
 export class InstructionRequests {
-  private readonly approvals = new WeakMap<Message, { error?: string }>();
+  private readonly approvals = new WeakMap<Message, { error?: string; fullPrompt?: boolean }>();
 
-  allow(messages: Message[]) {
-    if (messages[0] !== undefined) this.approvals.set(messages[0], {});
+  allow(messages: Message[], fullPrompt = false) {
+    if (messages[0] !== undefined) this.approvals.set(messages[0], { fullPrompt });
 
     return messages;
   }
@@ -111,7 +111,10 @@ export class InstructionRequests {
           return output;
         }
 
-        const stream = compatible.streamSimple(model, context, { ...options, disableContinuation: true });
+        const stream = compatible.streamSimple(model, context, {
+          ...options,
+          ...(approval.fullPrompt && { disableContinuation: true }),
+        });
 
         if (session === undefined) return stream;
         const output = createAssistantMessageEventStream();

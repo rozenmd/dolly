@@ -41,6 +41,8 @@ export type ContextEpoch = {
   epoch: number;
   revisions?: string[];
   appliedAt: number | null;
+  cause?: "reset" | "policy";
+  lastReset?: { epoch: number; appliedAt: number };
   pending?: SubmissionId;
   boundary?: EntryId;
 };

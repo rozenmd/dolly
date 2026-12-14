@@ -448,7 +448,9 @@ export function createBridge(options: BridgeOptions) {
     Object.assign(env, cliPassthroughEnv(contextWindow, body.max_tokens ?? 0));
 
     const system = systemText(body.system);
-    const policy = /(?:^|\n)<policy-revision>([a-f0-9]{64})<\/policy-revision>/.exec(system)?.[1] ?? "";
+
+    const policy =
+      /(?:^|\n)<policy-revision>([a-f0-9]{64})<\/policy-revision>/.exec(system)?.[1] ?? "";
 
     const fingerprint = JSON.stringify([
       system,
