@@ -8,7 +8,8 @@ import { createAssistantMessageEventStream, type AssistantMessage } from "@earen
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
-import { InstructionContext } from "../src/instruction-context";
+import { INSTRUCTIONS_UNAVAILABLE, InstructionContext } from "../src/instruction-context";
+import { TRANSIENT_RETRIES } from "../src/model-defaults";
 import { InstructionRequests } from "../src/instruction-models";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CHIEF_KEY } from "../src/chief";
@@ -1137,6 +1138,200 @@ it.each([true, false])(
     expect(heads).toHaveBeenCalledTimes(2);
   },
 );
+
+it.each([true, false])(
+  "waits for Pi to settle a retry-classified provenance error (recovers=%s)",
+  { timeout: 30_000 },
+  async (recovers) => {
+    const id = await claudeSession();
+    const stub = await agentFor(env, id);
+    const detail = "internal error: SENTINEL_LOCAL_PROVENANCE_ERROR";
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "Recovered provenance" }], "end_turn"),
+    );
+
+    const refusals = captureInstructionRefusals();
+
+    const lookup = await runInDurableObject(stub, (agent) => {
+      const read = vi.fn(agent["instructionLocalOrigin"].bind(agent));
+      agent["instructionLocalOrigin"] = read;
+
+      return recovers
+        ? read.mockRejectedValueOnce(new Error(detail))
+        : read.mockRejectedValue(new Error(detail));
+    });
+
+    await prompt(id, "Retry local provenance");
+    const retries = recovers ? 1 : TRANSIENT_RETRIES;
+
+    for (let attempt = 1; attempt <= retries; attempt += 1) {
+      const retry = async () => live(await readSession(id))?.generation;
+      await expect
+        .poll(retry, { timeout: 10_000 })
+        .toMatchObject({ attempt, retry: { error: detail } });
+      expect(refusals()).toEqual([]);
+      expect(requests).toHaveLength(0);
+    }
+
+    if (recovers) {
+      await expect.poll(() => requests.length, { timeout: 5_000 }).toBe(1);
+      await finished(id, "Recovered provenance");
+      expect(requests).toHaveLength(1);
+      expect(refusals()).toEqual([]);
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } else {
+      await expect
+        .poll(async () => live(await readSession(id))?.runFailure?.detail, { timeout: 10_000 })
+        .toBe(detail);
+      expect(requests).toHaveLength(0);
+      expect(lookup).toHaveBeenCalledTimes(retries + 1);
+      await expect
+        .poll(refusals)
+        .toEqual([['{"event":"instruction_request_refused","reason":"revision_or_rpc_failure"}']]);
+    }
+  },
+);
+
+it("counts a compaction decline without counting the degraded effective context", async () => {
+  const id = await claudeSession();
+  const stub = await agentFor(env, id);
+  const filler = "long fixture answer ".repeat(3000);
+
+  const requests = capturePolicyPayloads((round) =>
+    claude([{ type: "text", text: round === 1 ? "Initial answer" : filler }], "end_turn"),
+  );
+
+  await prompt(id, "First range entry");
+  await finished(id, "Initial answer");
+  await prompt(id, "Second range entry");
+  await finished(id, filler);
+  const refusals = captureInstructionRefusals();
+  const heads = vi.spyOn(instructions, "readHeads").mockResolvedValue({ kind: "unavailable" });
+  const effective = await stub.effectiveInstructionContext(id, 1);
+  expect(effective).toMatchObject({
+    status: "applied",
+    sections: expect.arrayContaining([expect.objectContaining({ status: "unavailable" })]),
+  });
+  expect(refusals()).toEqual([]);
+  heads.mockClear();
+
+  await runInDurableObject(stub, async (agent) => {
+    const local = await agent["conversationOf"](id);
+
+    if (local === undefined) throw new Error("Session missing");
+    const handle = await agent["harness"].conversation(local, BACKGROUND_CONTEXT);
+
+    if (handle === undefined) throw new Error("Conversation missing");
+    const task = await handle.compact(undefined, BACKGROUND_CONTEXT);
+    await agent["harness"].waitForTask(task, BACKGROUND_CONTEXT);
+  });
+  expect(requests).toHaveLength(2);
+  expect(heads).toHaveBeenCalledTimes(2);
+  expect(refusals()).toEqual([
+    ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+  ]);
+});
+
+it.each([
+  ["summary", "pre"],
+  ["summary", "post"],
+  ["deferred", "pre"],
+  ["deferred", "post"],
+] as const)("counts the %s %s-fence refusal exactly once", async (purpose, point) => {
+  const id = await claudeSession();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Fence setup answer" }], "end_turn"),
+  );
+
+  await prompt(id, "Create a provider session");
+  await finished(id, "Fence setup answer");
+  const refusals = captureInstructionRefusals();
+
+  await runInDurableObject(await agentFor(env, id), async (agent) => {
+    const local = await agent["conversationOf"](id);
+
+    if (local === undefined) throw new Error("Session missing");
+    const provider = await agent["harness"].snapshot(ProviderDoc, local, BACKGROUND_CONTEXT);
+    const model = anthropicProvider().getModels()[0];
+
+    if (provider === undefined || model === undefined) throw new Error("Provider fixture missing");
+    const registry = createModels();
+
+    const result: AssistantMessage = {
+      role: "assistant",
+      provider: model.provider,
+      api: model.api,
+      model: model.id,
+      stopReason: "stop",
+      timestamp: Date.now(),
+      content: [{ type: "text", text: "Discarded result" }],
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    };
+
+    const heads = vi.spyOn(instructions, "readHeads");
+
+    const failHeads = () =>
+      heads
+        .mockResolvedValueOnce({ kind: "unavailable" })
+        .mockResolvedValueOnce({ kind: "unavailable" });
+
+    const complete = async () => {
+      if (point === "post") failHeads();
+
+      return result;
+    };
+
+    const summary = vi.spyOn(registry, "completeSimple").mockImplementation(complete);
+    const poll = vi.spyOn(registry, "fetchDeferred").mockImplementation(complete);
+    const cancel = vi.spyOn(registry, "cancelDeferred").mockResolvedValue(undefined);
+
+    const wrapped = new InstructionRequests().wrap(registry, (session, use) =>
+      agent["checkInstructionEpoch"](session, use),
+    );
+
+    if (point === "pre") failHeads();
+
+    const answer =
+      purpose === "summary"
+        ? await wrapped.completeSimple(model, { messages: [] }, { sessionId: provider.sessionId })
+        : await wrapped.fetchDeferred(model, {
+            provider: model.provider,
+            api: model.api,
+            modelId: model.id,
+            id: "fence-fixture",
+            data: { instructionProviderSession: provider.sessionId },
+          });
+
+    expect(answer).toMatchObject({
+      stopReason: "error",
+      errorMessage: INSTRUCTIONS_UNAVAILABLE,
+      content: [],
+    });
+    expect(summary).toHaveBeenCalledTimes(point === "post" && purpose === "summary" ? 1 : 0);
+    expect(poll).toHaveBeenCalledTimes(point === "post" && purpose === "deferred" ? 1 : 0);
+    expect(cancel).toHaveBeenCalledTimes(point === "pre" && purpose === "deferred" ? 1 : 0);
+    expect(heads).toHaveBeenCalledTimes(point === "pre" ? 2 : 3);
+    expect(await agent["checkInstructionEpoch"]("missing-context", purpose)).toBe(
+      "The model request has no instruction context.",
+    );
+    expect(await agent["checkInstructionEpoch"](`${provider.sessionId}:stale`, purpose)).toBe(
+      "Context changed; the previous model result was discarded.",
+    );
+  });
+  expect(requests).toHaveLength(1);
+  expect(refusals()).toEqual([
+    ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+  ]);
+});
 
 it("reports unsupported host and caller revisions without resetting", async () => {
   const id = await claudeSession();

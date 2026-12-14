@@ -790,6 +790,8 @@ const StoredCreatedSessionOrigin = Schema.Union([
 
 type RequestEpochSlot = { state?: ContextEpoch };
 
+type InstructionRefusalSlot = { latest?: { code: InstructionRefusalReason; detail: string } };
+
 const InstructionOrigin = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("web"),
@@ -2604,6 +2606,7 @@ export class Agent extends DurableObject<Env> {
   private factsSending = false;
   private factsPending = false;
   private reviewDeliveryWatch: TaskId<null> | undefined;
+  private readonly instructionRefusals = new Map<TaskId, InstructionRefusalSlot>();
   private reviewOutcome: ReviewOutcome | undefined;
   private reviewOutcomeSent = false;
   private reviewOutcomeDeferred = false;
@@ -11166,6 +11169,15 @@ export class Agent extends DurableObject<Env> {
             return tasks.length ? { tasks } : undefined;
           },
           beforeRequest: async ({ messages }, api, context) => {
+            const pending = this.instructionRefusals.get(api.taskId);
+
+            if (pending !== undefined) delete pending.latest;
+            let refusal: InstructionRefusalReason | undefined;
+
+            const refuse = (code: InstructionRefusalReason | undefined) => {
+              refusal = code ?? "revision_or_rpc_failure";
+            };
+
             try {
               if (this.role === "session")
                 this.claudeTransport = await this.borrowClaudeTransport();
@@ -11174,13 +11186,16 @@ export class Agent extends DurableObject<Env> {
 
               const audience = this.unscopedInstructionSession(id)
                 ? undefined
-                : await this.requireInstructionAudience(this.requestInstructionAudience(id));
+                : await this.requireInstructionAudience(
+                    this.requestInstructionAudience(id),
+                    refuse,
+                  );
 
               const unscoped = audience === undefined || !audience.allowed;
 
               const request = unscoped
                 ? { messages, fullPrompt: false }
-                : await this.prepareInstructionRequest(id, messages, audience, context);
+                : await this.prepareInstructionRequest(id, messages, audience, context, refuse);
 
               const provider = await api.snapshot(ProviderDoc, id, context);
 
@@ -11206,11 +11221,12 @@ export class Agent extends DurableObject<Env> {
                   : this.instructionRequests.allow(resolved, request.fullPrompt),
               };
             } catch (error) {
-              return {
-                messages: this.instructionRequests.refuse(
-                  error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE,
-                ),
-              };
+              const detail = error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE;
+
+              if (refusal !== undefined)
+                this.observeInstructionRefusal(api.taskId, refusal, detail);
+
+              return { messages: this.instructionRequests.refuse(detail) };
             }
           },
           beforeProviderRequest: async ({ model, payload }, api) => {
@@ -11310,7 +11326,11 @@ export class Agent extends DurableObject<Env> {
               ? undefined
               : await this.instructionAudience(id);
 
-            if (audience?.uncertain) return { decline: true };
+            if (audience?.uncertain) {
+              this.instructionRefused(audience.refusalReason);
+
+              return { decline: true };
+            }
 
             if (audience === undefined || !audience.allowed) {
               if (this.role !== "session" && !this.instructionRequests.hasUnscopedSummary(id)) {
@@ -11325,10 +11345,13 @@ export class Agent extends DurableObject<Env> {
             const files = await instructionFiles(this.env, audience);
             const epoch = await api.snapshot(InstructionContext, api.conversationId, context);
 
-            if (
-              files.some(({ status }) => status === "unavailable") ||
-              !samePolicy(epoch?.revisions ?? [], policyRevisions(files))
-            )
+            if (files.some(({ status }) => status === "unavailable")) {
+              this.instructionRefused("storage_unavailable");
+
+              return { decline: true };
+            }
+
+            if (!samePolicy(epoch?.revisions ?? [], policyRevisions(files)))
               return { decline: true };
 
             return undefined;
@@ -20964,14 +20987,49 @@ export class Agent extends DurableObject<Env> {
     console.warn(JSON.stringify({ event: "instruction_request_refused", reason }));
   }
 
-  private async requireInstructionAudience(pending: Promise<Audience>) {
+  private observeInstructionRefusal(task: TaskId, code: InstructionRefusalReason, detail: string) {
+    const latest = { code, detail };
+    const pending = this.instructionRefusals.get(task);
+
+    if (pending !== undefined) {
+      pending.latest = latest;
+
+      return;
+    }
+
+    const slot: InstructionRefusalSlot = { latest };
+    this.instructionRefusals.set(task, slot);
+    this.ctx.waitUntil(
+      this.harness
+        .waitForTask(task, BACKGROUND_CONTEXT)
+        .then(({ state: { outcome } }) => {
+          const refusal = slot.latest;
+
+          if (
+            refusal !== undefined &&
+            outcome.status === "failed" &&
+            outcome.error.message === refusal.detail &&
+            Predicate.hasProperty(outcome.error.detail, "reason") &&
+            outcome.error.detail.reason === "model_error"
+          )
+            this.instructionRefused(refusal.code);
+        })
+        .catch(() => undefined)
+        .finally(() => this.instructionRefusals.delete(task)),
+    );
+  }
+
+  private async requireInstructionAudience(
+    pending: Promise<Audience>,
+    refuse = (code?: InstructionRefusalReason) => this.instructionRefused(code),
+  ) {
     const audience = await pending.catch((error) => {
-      this.instructionRefused("revision_or_rpc_failure");
+      refuse("revision_or_rpc_failure");
       throw error;
     });
 
     if (audience.uncertain) {
-      this.instructionRefused(audience.refusalReason);
+      refuse(audience.refusalReason);
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
     }
 
@@ -20983,11 +21041,12 @@ export class Agent extends DurableObject<Env> {
     messages: readonly Message[],
     audience: Audience,
     context: Context,
+    refuse: (code: InstructionRefusalReason) => void,
   ) {
     const files = await instructionFiles(this.env, audience);
 
     if (files.some(({ status }) => status === "unavailable")) {
-      this.instructionRefused("storage_unavailable");
+      refuse("storage_unavailable");
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
     }
 
@@ -21260,14 +21319,23 @@ export class Agent extends DurableObject<Env> {
     const stale = "Context changed; the previous model result was discarded.";
 
     try {
-      const [epoch, files] = await Promise.all([
+      const [epoch, { audience, files }] = await Promise.all([
         this.settleInstructionReset(id, BACKGROUND_CONTEXT),
-        this.instructionAudience(id).then((audience) => instructionFiles(this.env, audience)),
+        this.instructionAudience(id).then(async (audience) => ({
+          audience,
+          files: await instructionFiles(this.env, audience),
+        })),
       ]);
 
       const provider = await this.harness.snapshot(ProviderDoc, id, BACKGROUND_CONTEXT);
 
-      if (files.some(({ status }) => status === "unavailable")) return INSTRUCTIONS_UNAVAILABLE;
+      if (files.some(({ status }) => status === "unavailable")) {
+        this.instructionRefused(
+          audience.uncertain ? audience.refusalReason : "storage_unavailable",
+        );
+
+        return INSTRUCTIONS_UNAVAILABLE;
+      }
 
       if (
         provider?.sessionId !== session ||
@@ -21301,6 +21369,8 @@ export class Agent extends DurableObject<Env> {
 
       return null;
     } catch {
+      this.instructionRefused("revision_or_rpc_failure");
+
       return INSTRUCTIONS_UNAVAILABLE;
     }
   }
