@@ -742,6 +742,66 @@ test("effective files show server reasons, escape raw text, and differ by target
   expect(writes(calls)).toEqual([]);
 });
 
+test("held notes revision keyboard navigation focuses the snapshot without refocusing on retry", async ({
+  page,
+}) => {
+  const fixture = createInstructionsFixture();
+  const original = leaderHistory.NOTES[0]!;
+  fixture.append(leaderScope, "AGENTS", editedText, saveReason);
+  fixture.applyPolicy(leaderScope);
+
+  const pending = Promise.withResolvers<void>();
+  let attempts = 0;
+
+  await mount(page, fixture, async ({ method, path }) => {
+    if (method !== "GET" || path !== `${notesPath}/revisions/${original.revisionId}`) return;
+    attempts++;
+
+    if (attempts === 1) return { status: 503, json: { error: "Try again" } };
+    await pending.promise;
+
+    return undefined;
+  });
+
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${leaderPath}?panel=effective`);
+    await link(page, "View held notes revision").press("Enter");
+    const snapshot = page.getByRole("region", { name: "Held notes revision", exact: true });
+    const heading = snapshot.getByRole("heading", { name: "Held notes revision", exact: true });
+    await expect(heading).toBeFocused();
+    await expect
+      .poll(() =>
+        heading.evaluate((element) => {
+          const box = element.getBoundingClientRect();
+
+          return box.top >= 0 && box.bottom <= window.innerHeight;
+        }),
+      )
+      .toBe(true);
+
+    await button(snapshot, "Retry").press("Enter");
+    await expect.poll(() => attempts).toBe(2);
+    const notes = editor(page, "NOTES.md");
+    await notes.click();
+    pending.resolve();
+    await expect(snapshot.locator("pre")).toHaveText(original.text);
+    await expect(notes).toBeFocused();
+  } finally {
+    pending.resolve();
+  }
+});
+
+test("held notes revision link keeps NOTES as the only current panel", async ({ page }) => {
+  const fixture = createInstructionsFixture();
+  const original = leaderHistory.NOTES[0]!;
+  await mount(page, fixture);
+  await page.goto(`${leaderPath}?panel=notes&revision=${original.revisionId}`);
+  const nav = page.getByRole("navigation", { name: "Instruction panels" });
+  await expect(link(nav, "NOTES")).toHaveAttribute("aria-current", "page");
+  await expect(nav.locator('[aria-current="page"]')).toHaveCount(1);
+});
+
 test("keeping held notes refreshes Effective without cancelling a pending reset", async ({
   page,
 }) => {

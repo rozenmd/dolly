@@ -93,7 +93,8 @@ function ScopeLink({
   const props = {
     search: { panel: panel ?? "agents", revision },
     className: revision ? undefined : panel ? "instructions-panel-link" : "instructions-scope-link",
-    activeOptions: { exact: true, includeSearch: true },
+    activeOptions: { exact: !panel || !!revision, includeSearch: true },
+    resetScroll: !revision,
   };
 
   if (item.kind === "global")
@@ -501,6 +502,9 @@ function HeldNotesLink({ item, revision }: { item: InstructionScope; revision: s
 }
 
 function HeldNotesRevision({ scope, revision }: { scope: string; revision: string }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const initialRead = useRef(true);
+
   const read = useCallback(
     (signal: AbortSignal) => readInstructionRevision(scope, "NOTES", revision, signal),
     [scope, revision],
@@ -508,9 +512,29 @@ function HeldNotesRevision({ scope, revision }: { scope: string; revision: strin
 
   const { result, retry } = useInstructionRead(read);
 
+  useLayoutEffect(() => {
+    initialRead.current = true;
+    const element = heading.current;
+    element?.focus({ preventScroll: true });
+    element?.scrollIntoView({ block: "center", behavior: "instant" });
+  }, [scope, revision]);
+
+  useEffect(() => {
+    if (result.phase === "loading" || !initialRead.current) return;
+    initialRead.current = false;
+
+    const element = heading.current;
+
+    if (element && document.activeElement === element) {
+      element.scrollIntoView({ block: "center", behavior: "instant" });
+    }
+  }, [result.phase]);
+
   return (
     <section aria-label="Held notes revision" className="instructions-message">
-      <h3>Held notes revision</h3>
+      <h3 ref={heading} tabIndex={-1}>
+        Held notes revision
+      </h3>
       {result.phase === "loading" && <p role="status">Loading the revision…</p>}
       {result.phase === "error" && (
         <LoadFailure retry={retry}>Could not load the revision.</LoadFailure>
