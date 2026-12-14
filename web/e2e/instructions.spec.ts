@@ -35,6 +35,8 @@ type Call = { method: string; path: string; session: string | null; body: unknow
 type Override = (call: Call) => FixtureResponse | undefined | Promise<FixtureResponse | undefined>;
 
 const headPath = `${instructionsApi}/${leaderScope}/AGENTS`;
+const notesPath = `${instructionsApi}/${leaderScope}/NOTES`;
+const effectivePath = `${instructionsApi}/effective`;
 const restorePath = `${headPath}/restore`;
 const resetPath = `${instructionsApi}/${leaderScope}/reset`;
 const contextPath = `${instructionsApi}/${leaderScope}/context`;
@@ -611,7 +613,7 @@ test("NOTES identify the author and saving them does not ask for or request a co
   const main = page.getByRole("main");
   const notes = editor(page, "NOTES.md");
   await expect(notes).toHaveValue(leaderHistory.NOTES[0]!.text);
-  await expect(main).toContainText(/Working notes\. Not instructions\./i);
+  await expect(main).toContainText(/Working notes are not instructions/i);
   await expect(main).toContainText(`Edited by agent · ${instructionSessions.leader}`);
   const next = "# Handoff\n\nThe example app is ready for the demo.";
   await notes.fill(next);
@@ -620,9 +622,7 @@ test("NOTES identify the author and saving them does not ask for or request a co
   await expect(saved(page)).toBeVisible();
   await expect(main).toContainText("Edited by owner");
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  expect(writes(calls)).toMatchObject([
-    { method: "PUT", path: `${instructionsApi}/${leaderScope}/NOTES`, body: { text: next } },
-  ]);
+  expect(writes(calls)).toMatchObject([{ method: "PUT", path: notesPath, body: { text: next } }]);
 });
 
 for (const concurrent of [false, true]) {
@@ -722,9 +722,12 @@ test("effective files show server reasons, escape raw text, and differ by target
   await pick(page, "Effective target", "GitHub review session");
   await expect(text(section("Leader AGENTS"), "excluded")).toBeVisible();
   await expect(main).toContainText(effectiveReasons.excluded);
+  await expect(main).toContainText(
+    "Owner instruction files do not apply to this session: GitHub review session.",
+  );
   await expect(main).not.toContainText(addedLine);
   await expect(main).not.toContainText("Attach a screenshot of each confirmed layout.");
-  await expect(main).toContainText(effectivePrivacyRule);
+  await expect(main).not.toContainText(effectivePrivacyRule);
 
   const targets = calls
     .filter(({ path }) => path === `${instructionsApi}/effective`)
@@ -737,6 +740,102 @@ test("effective files show server reasons, escape raw text, and differ by target
   ])
     expect(targets).toContain(id);
   expect(writes(calls)).toEqual([]);
+});
+
+test("keeping held notes refreshes Effective without cancelling a pending reset", async ({
+  page,
+}) => {
+  const fixture = createInstructionsFixture();
+  const original = leaderHistory.NOTES[0]!;
+  const why = "Keep the reviewed handoff under the new policy";
+  fixture.append(leaderScope, "AGENTS", editedText, saveReason);
+  fixture.applyPolicy(leaderScope);
+
+  const commit = Promise.withResolvers<void>();
+
+  const calls = await mount(page, fixture, async ({ method, path }) => {
+    if (method === "PUT" && path === notesPath) await commit.promise;
+
+    return undefined;
+  });
+
+  try {
+    await page.goto(`${leaderPath}?panel=effective`);
+    const main = page.getByRole("main");
+    const section = main.getByRole("listitem").filter({ hasText: "Working notes" });
+    const heldLink = link(section, "View held notes revision");
+
+    const expectHeld = async (revisionId: string) => {
+      await expect(text(section, "Held back")).toBeVisible();
+      await expect(text(section, effectiveReasons.heldNotes)).toBeVisible();
+      await expect(section.locator("pre")).toHaveCount(0);
+      await expect(section).not.toContainText(original.text);
+      await expect(heldLink).toHaveAttribute(
+        "href",
+        `${leaderPath}?panel=notes&revision=${revisionId}`,
+      );
+    };
+
+    await expectHeld(original.revisionId);
+    await expect(main).toContainText(/Context refreshed after an instruction change/i);
+    const beforeReset = reads(calls, effectivePath);
+    await button(page, "Reset context").click();
+    await button(page.getByRole("dialog"), "Reset context").click();
+    await expect(main).toContainText(/Reset pending/i);
+    await expect.poll(() => reads(calls, effectivePath) > beforeReset).toBe(true);
+    await expectHeld(original.revisionId);
+
+    await heldLink.click();
+    await expect(page).toHaveURL(`${leaderPath}?panel=notes&revision=${original.revisionId}`);
+    const revision = main.getByRole("region", { name: "Held notes revision", exact: true });
+    await expect(revision).toBeVisible();
+    await expect(revision.locator("pre")).toHaveText(original.text);
+    await expect(revision.locator("pre")).toHaveJSProperty("isContentEditable", false);
+    expect(reads(calls, `${notesPath}/revisions/${original.revisionId}`)).toBeGreaterThan(0);
+    await expect(editor(page, "NOTES.md")).toHaveValue(original.text);
+    await expect(text(main, "Held back")).toBeVisible();
+    await expect(text(main, effectiveReasons.heldNotes)).toBeVisible();
+    const keep = button(page, "Keep notes");
+    await expect(keep).toBeDisabled();
+    await reason(page).fill(why);
+    const pending = fixture.context(leaderScope);
+    await keep.click();
+    await expect.poll(() => writes(calls).length).toBe(2);
+    expect(writes(calls)).toEqual([
+      { method: "POST", path: resetPath, session: null, body: null },
+      {
+        method: "PUT",
+        path: notesPath,
+        session: null,
+        body: { base: original.revisionId, reason: why, text: original.text },
+      },
+    ]);
+    await link(main, "Effective").click();
+    await expect(text(section, "Held back")).toBeVisible();
+    const beforeKeep = reads(calls, effectivePath);
+    commit.resolve();
+    await expect(text(section, "included")).toBeVisible();
+    await expect(section).toContainText(original.text);
+    await expect(heldLink).toHaveCount(0);
+    expect(reads(calls, effectivePath)).toBeGreaterThan(beforeKeep);
+    expect(fixture.context(leaderScope)).toEqual(pending);
+    const kept = fixture.head(leaderScope, "NOTES")!;
+    expect(kept).toMatchObject({
+      parentRevision: original.revisionId,
+      reason: why,
+      text: original.text,
+    });
+    expect(kept.revisionId).not.toBe(original.revisionId);
+
+    fixture.applyReset(leaderScope);
+    await button(page, "Check context status").click();
+    await expect(main).toContainText(/Reset applied/i);
+    await expectHeld(kept.revisionId);
+    expect(fixture.head(leaderScope, "NOTES")).toEqual(kept);
+    expect(writes(calls)).toHaveLength(2);
+  } finally {
+    commit.resolve();
+  }
 });
 
 for (const operation of ["save", "restore"] as const) {

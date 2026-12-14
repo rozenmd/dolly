@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { InstructionStore } from "../lib/instructions-state";
 
 type ReadResult<T> = { phase: "loading" } | { phase: "ready"; value: T } | { phase: "error" };
@@ -7,6 +7,7 @@ const loading = { phase: "loading" } as const;
 
 export function useInstructionRead<T>(read: (signal: AbortSignal) => Promise<T>) {
   const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((value) => value + 1), []);
 
   const [entry, setEntry] = useState<{
     read: typeof read;
@@ -31,7 +32,7 @@ export function useInstructionRead<T>(read: (signal: AbortSignal) => Promise<T>)
 
   return {
     result: entry?.read === read && entry.attempt === attempt ? entry.result : loading,
-    retry: () => setAttempt((value) => value + 1),
+    retry,
   };
 }
 

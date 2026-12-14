@@ -11,6 +11,7 @@ export type InstructionFile = (typeof instructionFiles)[number];
 export type InstructionPanel = "agents" | "crew" | "notes" | "effective" | "history";
 
 const panelSearch = Schema.Struct({
+  revision: Schema.optional(Schema.String),
   panel: Schema.Literals(["agents", "crew", "notes", "effective", "history"]),
 });
 
@@ -99,6 +100,12 @@ export type RevisionSummary = typeof revisionSummary.Type;
 export type RevisionPage = typeof revisionPage.Type;
 
 export type EffectiveSection = typeof effectiveSection.Type;
+
+export function heldNotesRevision(section: EffectiveSection) {
+  return section.source === "notes" && section.status === "excluded" && section.editable
+    ? (section.revisionId ?? undefined)
+    : undefined;
+}
 
 export type InstructionContext = typeof context.Type;
 

@@ -8,6 +8,7 @@ export const Route = createFileRoute("/settings/instructions/orchestrator/$id")(
     <InstructionsScopePage
       scope={orchestratorScope(Route.useParams().id)}
       panel={Route.useSearch().panel}
+      revision={Route.useSearch().revision}
     />
   ),
 });

@@ -17,11 +17,13 @@ import {
   availableFiles,
   filePanels,
   groupScopes,
+  heldNotesRevision,
   instructionLimits,
   instructionTargets,
   reasonLength,
   readEffectiveInstructions,
   readInstructionContext,
+  readInstructionRevision,
   readInstructionScopes,
   resetInstructionContext,
   revisionAuthor,
@@ -48,7 +50,7 @@ import { InstructionHistory } from "./instructions-history";
 const ScopesContext = createContext<readonly InstructionScope[]>([]);
 
 const notes =
-  "Working notes. Not instructions. They never override or add to AGENTS or CREW, and saving them doesn't reset context.";
+  "Working notes are not instructions and saving them doesn’t reset context. After a policy change or applied reset, older notes are held back until you save them again.";
 
 const fileDescription = {
   AGENTS: "Behaviour rules for this scope. Only the owner edits policy.",
@@ -80,15 +82,17 @@ export function InstructionsLayout() {
 function ScopeLink({
   item,
   panel,
+  revision,
   children,
 }: {
   item: InstructionScope;
   panel?: InstructionPanel;
+  revision?: string;
   children: ReactNode;
 }) {
   const props = {
-    search: { panel: panel ?? "agents" },
-    className: panel ? "instructions-panel-link" : "instructions-scope-link",
+    search: { panel: panel ?? "agents", revision },
+    className: revision ? undefined : panel ? "instructions-panel-link" : "instructions-scope-link",
     activeOptions: { exact: true, includeSearch: true },
   };
 
@@ -188,14 +192,16 @@ function ScopeGroup({
 export function InstructionsScopePage({
   scope,
   panel,
+  revision,
 }: {
   scope: string;
   panel: InstructionPanel;
+  revision?: string;
 }) {
   const item = use(ScopesContext).find((item) => item.scope === scope);
 
   return item ? (
-    <ScopePage key={scope} item={item} panel={panel} />
+    <ScopePage key={scope} item={item} panel={panel} revision={revision} />
   ) : (
     <div className="instructions">
       <Section title="Scope unavailable" description="This scope is not in the instruction index.">
@@ -214,7 +220,15 @@ function IndexLink() {
   );
 }
 
-function ScopePage({ item, panel }: { item: InstructionScope; panel: InstructionPanel }) {
+function ScopePage({
+  item,
+  panel,
+  revision,
+}: {
+  item: InstructionScope;
+  panel: InstructionPanel;
+  revision?: string;
+}) {
   const files = availableFiles(item);
   const file = files.find((file) => filePanels[file] === panel);
   const { login, sid } = useSettings();
@@ -222,9 +236,10 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
 
   const applies = {
     global: "Owner-facing sessions, including ordinary web sessions, leaders, and their workers",
-    chief: "This chief receives its AGENTS and NOTES; its direct workers receive CREW instead",
+    chief:
+      "This chief receives its AGENTS and eligible NOTES; its direct workers receive CREW instead",
     orchestrator:
-      "This orchestrator receives its AGENTS and NOTES; its direct workers receive CREW instead",
+      "This orchestrator receives its AGENTS and eligible NOTES; its direct workers receive CREW instead",
   }[item.kind];
 
   const kindLabel = { global: "Global", chief: "Chief", orchestrator: "Orchestrator" }[item.kind];
@@ -269,6 +284,9 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
             <InstructionEditor
               key={file}
               file={file}
+              item={item}
+              owner={owner}
+              revision={revision}
               store={instructionStore(owner, item.scope, file)}
             />
           ) : (
@@ -281,10 +299,36 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
   );
 }
 
-function InstructionEditor({ file, store }: { file: InstructionFile; store: InstructionStore }) {
+function InstructionEditor({
+  file,
+  store,
+  item,
+  owner,
+  revision,
+}: {
+  file: InstructionFile;
+  store: InstructionStore;
+  item: InstructionScope;
+  owner: string;
+  revision?: string;
+}) {
   const view = useInstructionFile(store);
   const text = view.draft?.text ?? view.head?.text ?? "";
   const reason = view.draft?.reason ?? "";
+  const target = file === "NOTES" ? scopeSessionId(item) : "";
+  const { result: effective } = useEffectiveInstructions(target, owner);
+
+  const held =
+    effective.phase === "ready"
+      ? effective.value.sections.find((section) => {
+          const heldId = heldNotesRevision(section);
+
+          return heldId && heldId === view.head?.revisionId;
+        })
+      : undefined;
+
+  const heldId = held && heldNotesRevision(held);
+  const keepingNotes = !!heldId && text === view.head?.text;
   const size = utf8Bytes(text);
   const reasonTooLong = reasonLength(reason) > 240;
   const tooLarge = size > instructionLimits[file];
@@ -336,6 +380,21 @@ function InstructionEditor({ file, store }: { file: InstructionFile; store: Inst
         </span>
       </div>
       <p className="muted">{fileDescription[file]}</p>
+      {heldId && (
+        <div className="instructions-conflict" role="status">
+          <span className="instructions-badge">Held back</span>
+          <p>{held?.reason}</p>
+          <p>
+            {keepingNotes
+              ? "Enter a reason and choose Keep notes to save the current text without editing it."
+              : "Save your edits to make the notes eligible again."}{" "}
+            A pending reset may hold them back again when it applies.
+          </p>
+          {revision !== heldId && <HeldNotesLink item={item} revision={heldId} />}
+        </div>
+      )}
+      {file === "NOTES" && revision && <HeldNotesRevision scope={item.scope} revision={revision} />}
+
       {view.readError && (
         <LoadFailure retry={() => void store.refresh()}>{view.readError}</LoadFailure>
       )}
@@ -397,7 +456,7 @@ function InstructionEditor({ file, store }: { file: InstructionFile; store: Inst
           )}
           <div className="instructions-actions">
             <button className="primary-button" type="submit" disabled={cannotSave}>
-              Save revision
+              {keepingNotes ? "Keep notes" : "Save revision"}
             </button>
             {view.busy && <p role="status">Saving and checking the revision…</p>}
           </div>
@@ -430,6 +489,41 @@ function InstructionEditor({ file, store }: { file: InstructionFile; store: Inst
         </Modal>
       )}
     </form>
+  );
+}
+
+function HeldNotesLink({ item, revision }: { item: InstructionScope; revision: string }) {
+  return (
+    <ScopeLink item={item} panel="notes" revision={revision}>
+      View held notes revision
+    </ScopeLink>
+  );
+}
+
+function HeldNotesRevision({ scope, revision }: { scope: string; revision: string }) {
+  const read = useCallback(
+    (signal: AbortSignal) => readInstructionRevision(scope, "NOTES", revision, signal),
+    [scope, revision],
+  );
+
+  const { result, retry } = useInstructionRead(read);
+
+  return (
+    <section aria-label="Held notes revision" className="instructions-message">
+      <h3>Held notes revision</h3>
+      {result.phase === "loading" && <p role="status">Loading the revision…</p>}
+      {result.phase === "error" && (
+        <LoadFailure retry={retry}>Could not load the revision.</LoadFailure>
+      )}
+      {result.phase === "ready" && (
+        <>
+          <p className="instructions-meta">
+            {result.value.revisionId} · {result.value.reason}
+          </p>
+          <pre>{result.value.text}</pre>
+        </>
+      )}
+    </section>
   );
 }
 
@@ -497,62 +591,84 @@ function Effective({ item, owner }: { item: InstructionScope; owner: string }) {
 }
 
 const zero = () => 0;
+const ignoreRefresh = () => {};
 
-function EffectiveSections({ id, owner }: { id: string; owner: string }) {
+function useEffectiveInstructions(id: string, owner: string) {
   const { subscribe, effective } = instructionUpdates(owner);
   const version = useSyncExternalStore(subscribe, effective, zero);
 
   const read = useCallback(
-    (signal: AbortSignal) => readEffectiveInstructions(id, signal),
+    (signal: AbortSignal) =>
+      id ? readEffectiveInstructions(id, signal) : Promise.resolve({ sections: [] }),
     [id, version],
   );
 
-  const { result, retry } = useInstructionRead(read);
+  const state = useInstructionRead(read);
+  useVisibleRefresh(id ? state.retry : ignoreRefresh);
+
+  return state;
+}
+
+function EffectiveSections({ id, owner }: { id: string; owner: string }) {
+  const item = use(ScopesContext).find((scope) => scopeSessionId(scope) === id);
+  const { result, retry } = useEffectiveInstructions(id, owner);
 
   if (result.phase === "loading") return <p role="status">Loading effective instructions…</p>;
 
   if (result.phase === "error")
     return <LoadFailure retry={retry}>Could not load effective instructions.</LoadFailure>;
 
-  if (result.value.status === "not-applied") {
-    return (
-      <p className="settings-card muted">
-        {result.value.reason ?? "Effective instructions are not available on this session’s host."}
-      </p>
-    );
+  const { sections, status, reason } = result.value;
+
+  if (!sections.length) {
+    const message =
+      status === "not-applied"
+        ? (reason ?? "Effective instructions are not available on this session’s host.")
+        : "No instruction sources were returned for this session.";
+
+    return <p className="settings-card muted">{message}</p>;
   }
 
-  if (!result.value.sections.length)
-    return (
-      <p className="settings-card muted">No instruction sources were returned for this session.</p>
-    );
-
   return (
-    <ol className="instructions-effective-list">
-      {result.value.sections.map((section, index) => (
-        <li key={`${section.source}:${index}`} className="settings-card">
-          <div className="instructions-file-header">
-            <h3>{section.label}</h3>
-            <span className="instructions-badge">{section.status}</span>
-          </div>
-          <p className="instructions-meta">
-            {[
-              section.scope,
-              section.file,
-              section.revisionId,
-              !section.editable || section.source === "mandatory" || section.source === "defaults"
-                ? "Read-only"
-                : null,
-              section.source === "notes" ? "Non-authoritative" : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-          {section.reason && <p className="muted">{section.reason}</p>}
-          {section.text && <pre>{section.text}</pre>}
-        </li>
-      ))}
-    </ol>
+    <>
+      {status === "not-applied" && (
+        <p className="settings-card muted">
+          Owner instruction files do not apply to this session{reason ? `: ${reason}` : ""}.
+        </p>
+      )}
+      <ol className="instructions-effective-list">
+        {sections.map((section, index) => {
+          const heldId = heldNotesRevision(section);
+
+          return (
+            <li key={`${section.source}:${index}`} className="settings-card">
+              <div className="instructions-file-header">
+                <h3>{section.label}</h3>
+                <span className="instructions-badge">{heldId ? "Held back" : section.status}</span>
+              </div>
+              <p className="instructions-meta">
+                {[
+                  section.scope,
+                  section.file,
+                  section.revisionId,
+                  !section.editable ||
+                  section.source === "mandatory" ||
+                  section.source === "defaults"
+                    ? "Read-only"
+                    : null,
+                  section.source === "notes" ? "Non-authoritative" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              {section.reason && <p className="muted">{section.reason}</p>}
+              {heldId && item && <HeldNotesLink item={item} revision={heldId} />}
+              {section.text && <pre>{section.text}</pre>}
+            </li>
+          );
+        })}
+      </ol>
+    </>
   );
 }
 

@@ -282,6 +282,7 @@ export const effectiveReasons = {
   unavailable:
     "Owner instruction files are unavailable. No model request was made. Try again once storage is available.",
   excluded: "Excluded: GitHub review session.",
+  heldNotes: "Held back: written before the latest policy change or reset.",
   slack: "Excluded: Slack-originated session.",
   noParent: "Excluded: no direct parent leader.",
   notLeader: "Excluded: only an owner-facing leader gets its own AGENTS and NOTES.",
@@ -297,7 +298,7 @@ type FixtureJson =
   | { automations: [] }
   | { scopes: (Scope & { files: Record<string, { revisionId: string | null }> })[] }
   | { status: "applied"; sections: EffectiveSection[] }
-  | { status: "not-applied"; sections: []; reason: string }
+  | { status: "not-applied"; sections: EffectiveSection[]; reason: string }
   | { status: "not-applied"; error: string }
   | FixtureContext
   | { epoch: number; status: ResetStatus }
@@ -511,6 +512,22 @@ export function createInstructionsFixture({
       const revision = head(scope, file);
       const text = revision?.text ?? "";
       const present = text.trim().length > 0;
+      const appliedAt = context(session.id).appliedAt;
+
+      if (
+        source === "notes" &&
+        present &&
+        revision &&
+        appliedAt !== null &&
+        revision.timestamp <= appliedAt
+      )
+        return {
+          ...base,
+          revisionId: revision.revisionId,
+          editable: true,
+          status: "excluded",
+          reason: effectiveReasons.heldNotes,
+        };
 
       return {
         ...base,
@@ -521,6 +538,15 @@ export function createInstructionsFixture({
         reason: `${present ? "Included" : "Absent"}: ${audience}${present ? "" : "; file missing or empty"}.`,
       };
     };
+
+    const files = [
+      fromFile("global", "Global AGENTS", undefined, "AGENTS"),
+      fromFile("scope", "Leader AGENTS", excluded ? undefined : leader, "AGENTS"),
+      fromFile("crew", "Direct parent CREW", excluded ? undefined : parent, "CREW"),
+      fromFile("notes", "Working notes", excluded ? undefined : leader, "NOTES"),
+    ];
+
+    if (session.id === instructionSessions.review) return files;
 
     return [
       {
@@ -543,10 +569,7 @@ export function createInstructionsFixture({
             },
           ]
         : []),
-      fromFile("global", "Global AGENTS", undefined, "AGENTS"),
-      fromFile("scope", "Leader AGENTS", excluded ? undefined : leader, "AGENTS"),
-      fromFile("crew", "Direct parent CREW", excluded ? undefined : parent, "CREW"),
-      fromFile("notes", "Working notes", excluded ? undefined : leader, "NOTES"),
+      ...files,
       {
         source: "repo",
         label: "repository-guidance",
@@ -603,7 +626,13 @@ export function createInstructionsFixture({
           reason: "The hosting build does not apply owner instruction files.",
         });
 
-      return reply({ status: "applied", sections: effective(session) });
+      const sections = effective(session);
+
+      return reply(
+        id === instructionSessions.review
+          ? { status: "not-applied", sections, reason: "GitHub review session" }
+          : { status: "applied", sections },
+      );
     }
 
     if (!pathname.startsWith(`${instructionsApi}/`)) return missing();
