@@ -2463,6 +2463,17 @@ it("starts a session object on the default transport when owner never answers at
     ]);
 
     expect(transport).toBe("direct");
+
+    bindings.getByName = original;
+
+    const defaults = await Promise.race([
+      runInDurableObject(env.AGENT.getByName(name), (agent) =>
+        Effect.runPromise(agent["storedDefaults"]()).then(() => "answered"),
+      ),
+      new Promise((resolve) => setTimeout(() => resolve("blocked"), 5_000)),
+    ]);
+
+    expect(defaults).toBe("answered");
   } finally {
     bindings.getByName = original;
   }

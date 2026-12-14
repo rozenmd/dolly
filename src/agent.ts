@@ -3300,21 +3300,29 @@ export class Agent extends DurableObject<Env> {
 
   private borrowingOwnerDefaults?: Promise<OwnerDefaults>;
 
-  private async remoteDefaults(): Promise<OwnerDefaults> {
+  private async remoteDefaults(timeoutMs?: number): Promise<OwnerDefaults> {
     const cached = this.borrowedOwnerDefaults;
 
     if (cached !== undefined && Date.now() - cached.at < BORROWED_DEFAULTS_MS) return cached.value;
 
-    this.borrowingOwnerDefaults ??= this.ownerServices.defaults().then((value) => {
-      this.borrowedOwnerDefaults = { at: Date.now(), value };
+    if (this.borrowingOwnerDefaults === undefined) {
+      const call = this.ownerServices.defaults();
 
-      return value;
-    });
+      this.borrowingOwnerDefaults = (
+        timeoutMs === undefined ? call : bounded(call, timeoutMs)
+      ).then((value) => {
+        this.borrowedOwnerDefaults = { at: Date.now(), value };
+
+        return value;
+      });
+    }
+
+    const pending = this.borrowingOwnerDefaults;
 
     try {
-      return await this.borrowingOwnerDefaults;
+      return await (timeoutMs === undefined ? pending : bounded(pending, timeoutMs));
     } finally {
-      this.borrowingOwnerDefaults = undefined;
+      if (this.borrowingOwnerDefaults === pending) this.borrowingOwnerDefaults = undefined;
     }
   }
 
@@ -10392,7 +10400,7 @@ export class Agent extends DurableObject<Env> {
     const transport = yield* attempt("settings.claude-transport.read", () =>
       this.role === "owner"
         ? this.storedClaudeTransport()
-        : bounded(this.remoteDefaults(), BORROWED_TRANSPORT_TIMEOUT_MS)
+        : this.remoteDefaults(BORROWED_TRANSPORT_TIMEOUT_MS)
             .then((borrowed) => borrowed.claudeTransport)
             .catch(() => DEFAULT_CLAUDE_TRANSPORT),
     );
