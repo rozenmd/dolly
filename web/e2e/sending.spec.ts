@@ -488,6 +488,23 @@ test("an acknowledged send keeps its sidebar row on remount without certifying i
   await expect.poll(async () => (await cached())?.proof?.version).toBe(40);
 });
 
+test("shows the full desktop model label when there is room", async ({ page }) => {
+  await mock(page, { entries: [], docs: {} });
+  await page.route("**/api/sessions?scope=active", (route) =>
+    route.fulfill({ json: [{ ...session, model: "gpt-6.3-astra", thinkingLevel: "medium" }] }),
+  );
+
+  const { composer } = await open(page, 1440);
+
+  const model = composer.getByRole("button", { name: "Model: GPT-6.3 Astra, effort: Medium" });
+  const label = model.locator(".model-control-model");
+  await expect(label).toHaveText("GPT-6.3 Astra");
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+  });
+  expect(await label.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+});
+
 for (const width of [1440, 440, 390, 360]) {
   test(`keeps New task after a 409 and returns to Continue after one accepted send at ${width}px`, async ({
     page,

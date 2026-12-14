@@ -3290,7 +3290,7 @@ code.summary-label {
 }
 
 @media (min-width: 481px) {
-  .composer .model-control-labels {
+  .composer [data-workers-model] .model-control-labels {
     flex-shrink: 0;
     max-width: 70%;
   }
