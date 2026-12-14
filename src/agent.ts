@@ -785,6 +785,8 @@ const StoredCreatedSessionOrigin = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("github"), review: Schema.Boolean }),
 ]);
 
+type RequestEpochSlot = { state?: ContextEpoch };
+
 const InstructionOrigin = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("web"),
@@ -2287,8 +2289,12 @@ export class Agent extends DurableObject<Env> {
 
   private readonly borrowedGitHub: BorrowedGitHubState | undefined;
   private harness!: Harness;
+  private readonly unscopedInstructionSessions = new Set<ConversationId>();
+  private readonly preparedInstructionChiefs = new Set<ConversationId>();
+  private readonly preparedInternalSessions = new Set<ConversationId>();
   private instructionPromptSections!: readonly PromptSection[];
   private readonly instructionRequests = new InstructionRequests();
+  private readonly requestEpochs = new Map<ConversationId, RequestEpochSlot>();
 
   private readonly rows: RowsMeter;
   private models!: ReturnType<typeof createModels>;
@@ -10982,7 +10988,13 @@ export class Agent extends DurableObject<Env> {
           : JSON.stringify({ repository: active.config.repository, ...skills });
       }),
       section("chief", async ({ conversationId }) => {
-        if (!(await this.hostsChief(conversationId))) return undefined;
+        if (!(await this.hostsChief(conversationId))) {
+          this.preparedInstructionChiefs.delete(conversationId);
+
+          return undefined;
+        }
+
+        this.preparedInstructionChiefs.add(conversationId);
 
         return chiefNote(await this.chiefName());
       }),
@@ -11004,6 +11016,8 @@ export class Agent extends DurableObject<Env> {
           return scope ? await this.mcp.promptSection(scope.allow) : MCP_UNAVAILABLE_PROMPT;
         }
 
+        this.preparedInternalSessions.delete(conversationId);
+
         const [workspace, github, slack, automation] = await Promise.all([
           read.snapshot(ConversationWorkspace, conversationId, context),
           read.snapshot(GitHubThreads, context),
@@ -11014,6 +11028,12 @@ export class Agent extends DurableObject<Env> {
         const external = [github, slack].some((state) =>
           Object.values(state?.threads ?? {}).some((thread) => thread.id === conversationId),
         );
+
+        if (external || automation?.run) this.unscopedInstructionSessions.add(conversationId);
+        else {
+          this.unscopedInstructionSessions.delete(conversationId);
+          this.preparedInternalSessions.add(conversationId);
+        }
 
         const allow = automation?.run?.mcpServers;
 
@@ -11026,6 +11046,7 @@ export class Agent extends DurableObject<Env> {
     const extension = defineExtension({
       name: "sandbox",
       tools: meteredTools,
+      sections: [...this.instructionPromptSections],
       tasks: [
         ...coordination.tasks,
         ...scheduleTasks,
@@ -11044,6 +11065,9 @@ export class Agent extends DurableObject<Env> {
       hooks: [
         hook(GenerationTask, {
           afterRun: async (run, api, context) => {
+            this.unscopedInstructionSessions.delete(api.conversationId);
+            this.preparedInstructionChiefs.delete(api.conversationId);
+            this.preparedInternalSessions.delete(api.conversationId);
             this.stopTurnKeepAlive(api.conversationId);
             this.ctx.waitUntil(this.returnFromFallback(api.conversationId));
             const state = await api.snapshot(ConversationWorkspace, api.conversationId, context);
@@ -11096,10 +11120,32 @@ export class Agent extends DurableObject<Env> {
               if (this.role === "session")
                 this.claudeTransport = await this.borrowClaudeTransport();
               this.keepTurnAlive(api.conversationId);
-              const conversation = await this.harness.conversation(api.conversationId, context);
+              const id = api.conversationId;
+
+              if (this.unscopedInstructionSession(id)) {
+                const provider = await api.snapshot(ProviderDoc, id, context);
+
+                if (provider)
+                  this.steerInterrupts.bind(
+                    provider.sessionId,
+                    String(id),
+                    steerInterrupts(await api.snapshot(InboxDoc, id, context)),
+                  );
+
+                return {
+                  messages: this.instructionRequests.allowUnscoped(
+                    await resolveAttachments(
+                      this.env.SCREENSHOTS,
+                      repairToolDeclarations(messages),
+                    ),
+                  ),
+                };
+              }
+
+              const conversation = await this.harness.conversation(id, context);
 
               if (conversation === undefined) throw new Error("Session no longer exists");
-              const sections = await this.effectiveInstructionsFor(conversation, context);
+              const sections = await this.effectiveInstructionsFor(conversation, context, messages);
 
               if (sections.some(({ status }) => status === "unavailable"))
                 throw new Error(INSTRUCTIONS_UNAVAILABLE);
@@ -11235,6 +11281,14 @@ export class Agent extends DurableObject<Env> {
         }),
         hook(CompactionTask, {
           beforeCompact: async (_, api, context) => {
+            if (this.unscopedInstructionSession(api.conversationId)) {
+              const provider = await api.snapshot(ProviderDoc, api.conversationId, context);
+
+              if (provider) this.instructionRequests.allowUnscopedSummary(provider.sessionId);
+
+              return undefined;
+            }
+
             const files = await instructionFiles(
               this.env,
               await this.instructionAudience(api.conversationId),
@@ -20735,6 +20789,12 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
+  private unscopedInstructionSession(id: ConversationId) {
+    return this.role === "session"
+      ? this.adopted?.kind === "automation" || this.adopted?.kind === "github"
+      : this.unscopedInstructionSessions.has(id);
+  }
+
   private async instructionAudience(id: ConversationId): Promise<Audience> {
     if (this.role === "session") {
       if (this.adopted === undefined) return this.excludedInstructions(undefined);
@@ -20780,25 +20840,60 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  private async effectiveInstructionsFor(conversation: StreamConversation, context: Context) {
+  private renderedInstructionSections(messages: readonly Message[]) {
+    const rendered = new Map<string, string>();
+
+    for (const message of messages) {
+      if (message.role !== "system" || message.sections === undefined) continue;
+
+      for (const [key, value] of Object.entries(message.sections)) {
+        if (value === null) rendered.delete(key);
+        else rendered.set(key, value);
+      }
+    }
+
+    return this.instructionPromptSections.map(({ key, tag }) => {
+      const value = rendered.get(key);
+
+      return {
+        key,
+        text:
+          tag === false || value === undefined
+            ? value
+            : value.slice(`<${key}>\n`.length, -`\n</${key}>`.length),
+      };
+    });
+  }
+
+  private async effectiveInstructionsFor(
+    conversation: StreamConversation,
+    context: Context,
+    messages?: readonly Message[],
+  ) {
     const id = conversation.id;
 
-    const [audience, agent] = await Promise.all([
-      this.instructionAudience(id),
-      conversation.agent(context),
-    ]);
+    const audience =
+      messages !== undefined &&
+      this.preparedInternalSessions.has(id) &&
+      this.preparedInstructionChiefs.has(id)
+        ? Promise.resolve(this.ownerInstructions(false, true, scopeKeyForAddress(String(id))))
+        : this.instructionAudience(id);
 
     const [files, renderer] = await Promise.all([
-      instructionFiles(this.env, audience),
-      Promise.all(
-        this.instructionPromptSections.map(async ({ key, render }) => ({
-          key,
-          text: await render(
-            { conversationId: id, read: this.harness, agent, env: undefined, shown: {} },
-            context,
-          ),
-        })),
-      ),
+      audience.then((value) => instructionFiles(this.env, value)),
+      messages === undefined
+        ? conversation.agent(context).then((agent) =>
+            Promise.all(
+              this.instructionPromptSections.map(async ({ key, render }) => ({
+                key,
+                text: await render(
+                  { conversationId: id, read: this.harness, agent, env: undefined, shown: {} },
+                  context,
+                ),
+              })),
+            ),
+          )
+        : this.renderedInstructionSections(messages),
     ]);
 
     const layers: InstructionSection[] = [
@@ -20862,6 +20957,15 @@ export class Agent extends DurableObject<Env> {
 
     if (conversation === undefined) return undefined;
     const id = conversation.id;
+
+    if (reset) {
+      const audience = await this.instructionAudience(id);
+
+      if (audience.uncertain) throw new Error(INSTRUCTIONS_UNAVAILABLE);
+
+      if (!audience.allowed) return { status: "not-applied" as const };
+    }
+
     const applied = await this.settleInstructionReset(id, BACKGROUND_CONTEXT);
 
     if (!reset)
@@ -20873,23 +20977,73 @@ export class Agent extends DurableObject<Env> {
 
     if (applied.pending !== undefined) return contextStatus(applied);
 
-    return conversation.commit(async (tx) => {
-      const epoch = await tx.doc(InstructionContext, id);
+    let writing: RequestEpochSlot | undefined;
 
-      if (epoch.pending !== undefined) return contextStatus(epoch);
+    return conversation
+      .commit(async (tx) => {
+        writing = this.reserveRequestEpoch(id);
 
-      if ((await tx.doc(LiveDoc, id)).run !== undefined) {
-        epoch.pending = await conversation.submit(tx, {
-          type: "write",
-          entry: { kind: ResetEntry.kind, head: "self" },
-        });
-      } else {
-        const marker = await tx.appendEntry(ResetEntry, id, { head: "self" });
-        await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "owner reset");
-      }
+        const epoch = await tx.doc(InstructionContext, id);
 
-      return contextStatus(epoch);
-    }, BACKGROUND_CONTEXT);
+        if (epoch.pending !== undefined) return contextStatus(epoch);
+
+        if ((await tx.doc(LiveDoc, id)).run !== undefined) {
+          epoch.pending = await conversation.submit(tx, {
+            type: "write",
+            entry: { kind: ResetEntry.kind, head: "self" },
+          });
+        } else {
+          const marker = await tx.appendEntry(ResetEntry, id, { head: "self" });
+          await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "owner reset");
+        }
+
+        return contextStatus(epoch);
+      }, BACKGROUND_CONTEXT)
+      .finally(() => this.releaseRequestEpoch(id, writing));
+  }
+
+  private copyInstructionEpoch(epoch: ContextEpoch): ContextEpoch {
+    return {
+      ...epoch,
+      revisions: epoch.revisions?.slice(),
+      lastReset: epoch.lastReset && { ...epoch.lastReset },
+    };
+  }
+
+  private reserveRequestEpoch(id: ConversationId) {
+    const slot: RequestEpochSlot = {};
+
+    this.requestEpochs.delete(id);
+    this.requestEpochs.set(id, slot);
+
+    if (this.requestEpochs.size > 128) {
+      const oldest = this.requestEpochs.keys().next().value;
+
+      if (oldest !== undefined) this.requestEpochs.delete(oldest);
+    }
+
+    return slot;
+  }
+
+  private releaseRequestEpoch(id: ConversationId, slot: RequestEpochSlot | undefined) {
+    if (slot !== undefined && this.requestEpochs.get(id) === slot) this.requestEpochs.delete(id);
+  }
+
+  private async readRequestEpoch(id: ConversationId, context: Context) {
+    const existing = this.requestEpochs.get(id);
+
+    if (existing !== undefined) return existing.state ?? this.settleInstructionReset(id, context);
+    const slot = this.reserveRequestEpoch(id);
+
+    try {
+      const state = await this.settleInstructionReset(id, context);
+
+      if (state.pending === undefined) slot.state = state;
+
+      return state;
+    } finally {
+      if (slot.state === undefined) this.releaseRequestEpoch(id, slot);
+    }
   }
 
   private async settleInstructionReset(
@@ -20900,33 +21054,30 @@ export class Agent extends DurableObject<Env> {
 
     if (current?.pending === undefined) return current ?? { epoch: 0, appliedAt: null };
 
-    return this.harness.commit(async (tx) => {
-      const epoch = await tx.doc(InstructionContext, id);
+    let writing: RequestEpochSlot | undefined;
 
-      if (epoch.pending === undefined)
-        return {
-          ...epoch,
-          revisions: epoch.revisions?.slice(),
-          lastReset: epoch.lastReset && { ...epoch.lastReset },
-        };
-      const pending = await tx.submission(epoch.pending);
+    return this.harness
+      .commit(async (tx) => {
+        writing = this.reserveRequestEpoch(id);
 
-      if (pending?.status === "done" && pending.entry !== undefined) {
-        await this.advanceInstructionEpoch(tx, id, epoch, pending.entry, "owner reset");
-      } else if (pending?.status === "queued" && (await tx.doc(LiveDoc, id)).run === undefined) {
-        const inbox = await tx.doc(InboxDoc, id);
-        inbox.items = inbox.items.filter((item) => item.id !== pending.id);
-        const marker = await tx.appendEntry(ResetEntry, id, { head: "self" });
-        tx.placeSubmission(pending.id, marker.id);
-        await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "owner reset");
-      } else if (pending?.status === "unanswered") delete epoch.pending;
+        const epoch = await tx.doc(InstructionContext, id);
 
-      return {
-        ...epoch,
-        revisions: epoch.revisions?.slice(),
-        lastReset: epoch.lastReset && { ...epoch.lastReset },
-      };
-    }, context);
+        if (epoch.pending === undefined) return this.copyInstructionEpoch(epoch);
+        const pending = await tx.submission(epoch.pending);
+
+        if (pending?.status === "done" && pending.entry !== undefined) {
+          await this.advanceInstructionEpoch(tx, id, epoch, pending.entry, "owner reset");
+        } else if (pending?.status === "queued" && (await tx.doc(LiveDoc, id)).run === undefined) {
+          const inbox = await tx.doc(InboxDoc, id);
+          inbox.items = inbox.items.filter((item) => item.id !== pending.id);
+          const marker = await tx.appendEntry(ResetEntry, id, { head: "self" });
+          tx.placeSubmission(pending.id, marker.id);
+          await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "owner reset");
+        } else if (pending?.status === "unanswered") delete epoch.pending;
+
+        return this.copyInstructionEpoch(epoch);
+      }, context)
+      .finally(() => this.releaseRequestEpoch(id, writing));
   }
 
   private async checkInstructionEpoch(session: string, purpose: "summary" | "deferred") {
@@ -21054,7 +21205,7 @@ export class Agent extends DurableObject<Env> {
     context: Context,
   ): Promise<readonly Message[]> {
     const id = conversation.id;
-    const current = await this.settleInstructionReset(id, context);
+    const current = await this.readRequestEpoch(id, context);
 
     if (current.revisions !== undefined && samePolicy(current.revisions, revisions))
       return messages;
@@ -21067,48 +21218,61 @@ export class Agent extends DurableObject<Env> {
       entry: view.entries[view.contributions.findLastIndex((group) => group.includes(message))]?.id,
     }));
 
-    const applied = await conversation.commit(async (tx) => {
-      const epoch = await tx.doc(InstructionContext, id);
+    let slot: RequestEpochSlot | undefined;
 
-      if (epoch.revisions !== undefined && samePolicy(epoch.revisions, revisions))
-        return { changed: false as const };
-      const firstUse = epoch.revisions === undefined;
-      epoch.revisions = revisions;
+    const applied = await conversation
+      .commit(async (tx) => {
+        slot = this.reserveRequestEpoch(id);
 
-      if (firstUse && (revisions.length === 0 || after === -1)) {
-        const provider = await tx.doc(ProviderDoc, id);
+        const epoch = await tx.doc(InstructionContext, id);
 
-        if (!provider.sessionId.startsWith("dolly:"))
-          provider.sessionId = instructionProviderSession(id, epoch.epoch);
+        if (epoch.revisions !== undefined && samePolicy(epoch.revisions, revisions))
+          return { changed: false as const, state: this.copyInstructionEpoch(epoch) };
+        const firstUse = epoch.revisions === undefined;
+        epoch.revisions = revisions;
 
-        return { changed: false as const };
-      }
+        if (firstUse && (revisions.length === 0 || after === -1)) {
+          const provider = await tx.doc(ProviderDoc, id);
 
-      const live = await tx.doc(LiveDoc, id);
+          if (!provider.sessionId.startsWith("dolly:"))
+            provider.sessionId = instructionProviderSession(id, epoch.epoch);
 
-      const submissions = await Promise.all(
-        (live.run?.inputs ?? []).map((id) => tx.submission(id)),
-      );
+          return { changed: false as const, state: this.copyInstructionEpoch(epoch) };
+        }
 
-      const inputs = new Set(
-        submissions.flatMap((submission) =>
-          submission?.entry === undefined ? [] : [submission.entry],
-        ),
-      );
+        const live = await tx.doc(LiveDoc, id);
 
-      const first =
-        tail.findLastIndex(({ entry }) => entry === undefined || !inputs.has(entry)) + 1;
+        const submissions = await Promise.all(
+          (live.run?.inputs ?? []).map((id) => tx.submission(id)),
+        );
 
-      const retained = tail[first]?.entry;
+        const inputs = new Set(
+          submissions.flatMap((submission) =>
+            submission?.entry === undefined ? [] : [submission.entry],
+          ),
+        );
 
-      const marker = await tx.appendEntry(ResetEntry, id, { head: retained ?? "self" });
-      await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "policy revisions changed");
+        const first =
+          tail.findLastIndex(({ entry }) => entry === undefined || !inputs.has(entry)) + 1;
 
-      return {
-        changed: true as const,
-        inputs: retained === undefined ? [] : tail.slice(first).map(({ message }) => message),
-      };
-    }, context);
+        const retained = tail[first]?.entry;
+
+        const marker = await tx.appendEntry(ResetEntry, id, { head: retained ?? "self" });
+        await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "policy revisions changed");
+
+        return {
+          changed: true as const,
+          state: this.copyInstructionEpoch(epoch),
+          inputs: retained === undefined ? [] : tail.slice(first).map(({ message }) => message),
+        };
+      }, context)
+      .catch((error) => {
+        this.releaseRequestEpoch(id, slot);
+        throw error;
+      });
+
+    if (slot !== undefined && applied.state.pending === undefined) slot.state = applied.state;
+    else this.releaseRequestEpoch(id, slot);
 
     if (!applied.changed) return messages;
 

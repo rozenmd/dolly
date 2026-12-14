@@ -848,6 +848,46 @@ it("applies a busy reset at its boundary and an idle reset immediately", async (
   expect(JSON.stringify((await readSession(id)).entries)).toContain("Before busy reset");
 });
 
+it("fences warm requests independently for two conversations sharing the owner host", async () => {
+  const original = "SENTINEL_WARM_OLD_POLICY";
+  const edited = "SENTINEL_WARM_EDITED_POLICY";
+
+  const requests = capturePolicyPayloads((round) =>
+    claude([{ type: "text", text: `Answer ${round}` }], "end_turn"),
+  );
+
+  const first = await claudeSession();
+  const other = await claudeSession();
+
+  expect(isObjectSessionId(first)).toBe(false);
+  expect(isObjectSessionId(other)).toBe(false);
+  const head = await editInstruction(first, "global", "AGENTS", null, original);
+  await prompt(first, "First conversation history");
+  await finished(first, "Answer 1");
+  await prompt(other, "Other conversation history");
+  await finished(other, "Answer 2");
+
+  expect(await instructionStatus(first, "reset")).toMatchObject({ epoch: 1, status: "applied" });
+  await prompt(first, "First conversation after reset");
+  await finished(first, "Answer 3");
+  await prompt(other, "Other conversation stays warm");
+  await finished(other, "Answer 4");
+  expect(occurrences(requests[2], original)).toBe(1);
+  expect(JSON.stringify(requests[2])).not.toContain("First conversation history");
+  expect(occurrences(requests[3], original)).toBe(1);
+  expect(JSON.stringify(requests[3])).toContain("Other conversation history");
+  expect((await instructionStatus(other)).epoch).toBe(0);
+
+  await editInstruction(first, "global", "AGENTS", head, edited);
+  await prompt(other, "Other conversation after edit");
+  await finished(other, "Answer 5");
+  expect(occurrences(requests[4], original)).toBe(0);
+  expect(occurrences(requests[4], edited)).toBe(1);
+  expect(JSON.stringify(requests[4])).not.toContain("Other conversation history");
+  expect((await instructionStatus(other)).epoch).toBe(1);
+  expect(await instructionStatus(first)).toMatchObject({ lastReset: { epoch: 1 } });
+});
+
 it("isolates a manual compaction request and discards its in-flight summary after reset", async () => {
   const old = "SENTINEL_MANUAL_COMPACTION_OLD";
   const ghost = "SENTINEL_STALE_COMPACTION_SUMMARY";

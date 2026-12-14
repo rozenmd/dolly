@@ -68,7 +68,28 @@ function unpin(handle: DeferredHandle) {
 }
 
 export class InstructionRequests {
-  private readonly approvals = new WeakMap<Message, { error?: string; fullPrompt?: boolean }>();
+  private readonly approvals = new WeakMap<
+    Message,
+    { error?: string; fullPrompt?: boolean; unscoped?: boolean }
+  >();
+  private readonly unscopedSummaries = new Set<string>();
+
+  allowUnscoped(messages: Message[]) {
+    if (messages[0] !== undefined) this.approvals.set(messages[0], { unscoped: true });
+
+    return messages;
+  }
+
+  allowUnscopedSummary(session: string) {
+    this.unscopedSummaries.delete(session);
+    this.unscopedSummaries.add(session);
+
+    if (this.unscopedSummaries.size > 256) {
+      const oldest = this.unscopedSummaries.values().next().value;
+
+      if (oldest !== undefined) this.unscopedSummaries.delete(oldest);
+    }
+  }
 
   allow(messages: Message[], fullPrompt = false) {
     if (messages[0] !== undefined) this.approvals.set(messages[0], { fullPrompt });
@@ -117,6 +138,7 @@ export class InstructionRequests {
         });
 
         if (session === undefined) return stream;
+        const fence = approval.unscoped ? "unscoped" : session;
         const output = createAssistantMessageEventStream();
         void (async () => {
           try {
@@ -125,7 +147,7 @@ export class InstructionRequests {
                 event.type === "done" && event.message.deferred !== undefined
                   ? {
                       ...event,
-                      message: { ...event.message, deferred: pin(event.message.deferred, session) },
+                      message: { ...event.message, deferred: pin(event.message.deferred, fence) },
                     }
                   : event,
               );
@@ -133,7 +155,7 @@ export class InstructionRequests {
             output.end(
               result.deferred === undefined
                 ? result
-                : { ...result, deferred: pin(result.deferred, session) },
+                : { ...result, deferred: pin(result.deferred, fence) },
             );
           } catch {
             output.end(failure(model, "The model stream could not be read."));
@@ -146,6 +168,9 @@ export class InstructionRequests {
         const session = options?.sessionId;
 
         if (session === undefined) return failure(model, changed);
+
+        if (this.unscopedSummaries.has(session))
+          return compatible.completeSimple(model, context, options);
         const refused = await check(session, "summary");
 
         if (refused !== null) return failure(model, refused);
@@ -163,6 +188,15 @@ export class InstructionRequests {
         const bound = unpin(handle);
 
         if (bound === undefined) return failure(model, changed);
+
+        if (bound.session === "unscoped") {
+          const result = await compatible.fetchDeferred(model, bound.handle, options);
+
+          return result.deferred === undefined
+            ? result
+            : { ...result, deferred: pin(result.deferred, bound.session) };
+        }
+
         const refused = await check(bound.session, "deferred");
 
         if (refused !== null) {
