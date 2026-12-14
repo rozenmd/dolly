@@ -1214,6 +1214,26 @@ function Answer({
   );
 }
 
+const NEW_TASK_PREFIX = /^\/new(?=\s|$)\s*/;
+const COMMAND_HINT = "New task suggestion available. Press Up or Down, then Enter to insert it.";
+
+type RetryPrompt = {
+  content: string;
+  requestId: string;
+  taskMode: TaskMode;
+  attachments: readonly Attachment[];
+};
+
+type ComposerDraft = {
+  content: string;
+  armed: boolean;
+  attachments: Attachment[];
+  retry?: RetryPrompt;
+  deferred: (RetryPrompt & { sending?: boolean })[];
+};
+
+const emptyDraft: ComposerDraft = { content: "", armed: false, attachments: [], deferred: [] };
+
 export function Composer({
   onSend,
   onStop,
@@ -1250,9 +1270,15 @@ export function Composer({
 
   activity: number;
 }) {
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [armedTasks, setArmedTasks] = useState<Record<string, boolean>>({});
-  const newTaskArmed = armedTasks[draftKey] === true;
+  const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
+
+  const {
+    content,
+    armed: newTaskArmed,
+    attachments,
+    retry,
+    deferred,
+  } = drafts[draftKey] ?? emptyDraft;
 
   const [suggestion, setSuggestion] = useState<{
     draftKey: string;
@@ -1264,18 +1290,8 @@ export function Composer({
   const [sendingTasks, setSendingTasks] = useState<Record<string, boolean>>({});
   const sendingTask = sendingTasks[draftKey] === true;
 
-  const [retry, setRetry] = useState<{
-    content: string;
-    requestId: string;
-    session: string;
-    taskMode: TaskMode;
-    attachments: readonly Attachment[];
-  } | null>(null);
-
-  const [images, setImages] = useState<Record<string, Attachment[]>>({});
   const [attachError, setAttachError] = useState("");
-  const content = drafts[draftKey] ?? "";
-  const command = /^\/new(?=\s|$)\s*/.exec(content);
+  const command = NEW_TASK_PREFIX.exec(content);
   const prompt = command ? content.slice(command[0].length) : content;
   const taskMode = command || newTaskArmed ? "new" : "continue";
 
@@ -1288,13 +1304,16 @@ export function Composer({
   const commandSelected =
     showSuggestion && suggestion?.draftKey === draftKey && suggestion.state === "selected";
 
-  const attachments = images[draftKey] ?? [];
   const field = useRef<HTMLTextAreaElement>(null);
   const area = useRef<HTMLDivElement>(null);
   const preview = useImagePreview();
 
+  function updateDraft(update: (draft: ComposerDraft) => ComposerDraft) {
+    setDrafts((values) => ({ ...values, [draftKey]: update(values[draftKey] ?? emptyDraft) }));
+  }
+
   const setAttachments = (next: Attachment[]) =>
-    setImages((values) => ({ ...values, [draftKey]: next }));
+    updateDraft((draft) => ({ ...draft, attachments: next }));
 
   useEffect(() => {
     closeImagePreview();
@@ -1336,10 +1355,10 @@ export function Composer({
 
     if (!item) return;
 
-    const before = drafts[draftKey] ?? "";
+    const before = content;
     const after = before.trim() ? `${before}\n\n${item.text}` : item.text;
 
-    setDrafts((values) => ({ ...values, [draftKey]: after }));
+    updateDraft((draft) => ({ ...draft, content: after }));
     field.current?.focus();
 
     const result = await onEditQueued(id);
@@ -1353,19 +1372,17 @@ export function Composer({
           ? `${before}\n\n${result.content}`
           : result.content;
 
-    setDrafts((values) =>
-      values[draftKey] === after ? { ...values, [draftKey]: restored } : values,
-    );
+    updateDraft((draft) => (draft.content === after ? { ...draft, content: restored } : draft));
   }
 
   function insertCommand() {
-    setDrafts((values) => ({ ...values, [draftKey]: "/new " }));
+    updateDraft((draft) => ({ ...draft, content: "/new " }));
     setSuggestion(undefined);
     field.current?.focus();
   }
 
   function cancelNewTask() {
-    setArmedTasks((values) => ({ ...values, [draftKey]: false }));
+    updateDraft((draft) => ({ ...draft, armed: false }));
     field.current?.focus();
   }
 
@@ -1373,8 +1390,7 @@ export function Composer({
     if (pending || sendingTask || input.reading) return;
 
     if (command && !prompt) {
-      setArmedTasks((values) => ({ ...values, [draftKey]: true }));
-      setDrafts((values) => ({ ...values, [draftKey]: "" }));
+      updateDraft((draft) => ({ ...draft, armed: true, content: "" }));
       field.current?.focus();
 
       return;
@@ -1384,18 +1400,14 @@ export function Composer({
 
     const requestId =
       retry?.content === prompt &&
-      retry.session === draftKey &&
       retry.taskMode === taskMode &&
       retry.attachments.length === attachments.length &&
       retry.attachments.every((image, index) => image.id === attachments[index]?.id)
         ? retry.requestId
         : crypto.randomUUID();
 
-    setRetry(null);
     setSuggestion(undefined);
-
-    setDrafts((values) => ({ ...values, [draftKey]: "" }));
-    setImages((values) => ({ ...values, [draftKey]: [] }));
+    updateDraft((draft) => ({ ...draft, content: "", attachments: [], retry: undefined }));
     setAttachError("");
 
     closeImagePreview();
@@ -1407,31 +1419,62 @@ export function Composer({
     });
 
     if (accepted) {
-      if (newTaskArmed) setArmedTasks((values) => ({ ...values, [draftKey]: false }));
+      if (newTaskArmed) updateDraft((draft) => ({ ...draft, armed: false }));
 
       return;
     }
 
-    setRetry({ content: prompt, requestId, session: draftKey, taskMode, attachments });
-    setDrafts((values) => {
-      const typed = values[draftKey] ?? "";
+    const failed: RetryPrompt = { content: prompt, requestId, taskMode, attachments };
+
+    updateDraft((draft) => {
+      if (taskMode === "continue" && (draft.armed || NEW_TASK_PREFIX.test(draft.content))) {
+        return { ...draft, deferred: [...draft.deferred, failed] };
+      }
+
+      const typed = draft.content;
+
+      const added = attachments.filter(
+        (item) => !draft.attachments.some((keep) => keep.id === item.id),
+      );
 
       return {
-        ...values,
-        [draftKey]: !typed.trim()
+        ...draft,
+        retry: failed,
+        content: !typed.trim()
           ? content
           : command
             ? `${content}\n\n${typed}`
             : `${typed}\n\n${content}`,
+        attachments: [...added, ...draft.attachments],
       };
     });
-    setImages((values) => {
-      const kept = values[draftKey] ?? [];
-      const added = attachments.filter((item) => !kept.some((current) => current.id === item.id));
-
-      return { ...values, [draftKey]: [...added, ...kept] };
-    });
     field.current?.focus();
+  }
+
+  function dismissRetry(requestId: string) {
+    updateDraft((draft) => ({
+      ...draft,
+      deferred: draft.deferred.filter((item) => item.requestId !== requestId),
+    }));
+    field.current?.focus();
+  }
+
+  async function retryDeferred(message: RetryPrompt) {
+    const { content, requestId, attachments, taskMode } = message;
+
+    const setSending = (sending: boolean) =>
+      updateDraft((draft) => ({
+        ...draft,
+        deferred: draft.deferred.map((item) =>
+          item.requestId === requestId ? { ...item, sending } : item,
+        ),
+      }));
+
+    setSending(true);
+    const accepted = await onSend(content, requestId, attachments, taskMode);
+
+    if (accepted) dismissRetry(requestId);
+    else setSending(false);
   }
 
   const hasDraft = Boolean(content.trim() || attachments.length);
@@ -1455,6 +1498,27 @@ export function Composer({
             void submit();
           }}
         >
+          {deferred.map((message) => (
+            <div className="composer-retry" key={message.requestId}>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={pending || sendingTask || message.sending}
+                onClick={() => void retryDeferred(message)}
+              >
+                Retry failed message
+              </button>
+              <span>{oneLine(message.content) || "Attachments"}</span>
+              <IconButton
+                type="button"
+                label="Dismiss failed message"
+                disabled={message.sending}
+                onClick={() => dismissRetry(message.requestId)}
+              >
+                <XMarkIcon />
+              </IconButton>
+            </div>
+          ))}
           <AttachmentTray
             attachments={attachments}
             disabled={pending || input.reading}
@@ -1496,13 +1560,15 @@ export function Composer({
               ref={field}
               rows={1}
               placeholder={running ? "Steer the running turn…" : "Ask dolly…"}
+              aria-describedby={showSuggestion ? `${commandListId}-hint` : undefined}
               aria-controls={showSuggestion ? commandListId : undefined}
               aria-activedescendant={commandSelected ? commandOptionId : undefined}
               value={content}
               maxLength={32768}
               disabled={pending}
               onChange={(event) => {
-                setDrafts({ ...drafts, [draftKey]: event.target.value });
+                const content = event.target.value;
+                updateDraft((draft) => ({ ...draft, content }));
                 setSuggestion(undefined);
               }}
               onPaste={input.onPaste}
@@ -1558,6 +1624,9 @@ export function Composer({
               }}
             />
           </div>
+          <span className="sr-only" role="status" id={`${commandListId}-hint`}>
+            {showSuggestion ? COMMAND_HINT : ""}
+          </span>
           {showSuggestion && (
             <div
               className="composer-commands"
@@ -1596,7 +1665,7 @@ export function Composer({
                     ? "Attachments can't be sent later; remove them first"
                     : undefined
               }
-              onScheduled={() => setDrafts((values) => ({ ...values, [draftKey]: "" }))}
+              onScheduled={() => updateDraft((draft) => ({ ...draft, content: "" }))}
             />
             {modelControl}
             <div className="composer-actions">

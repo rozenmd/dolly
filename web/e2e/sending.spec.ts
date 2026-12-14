@@ -274,6 +274,55 @@ test("keeps what the owner typed while a failed send goes back below it", async 
   await expect(prompt).toHaveValue("And then\n\nDeploy it");
 });
 
+test("does not turn a failed Continue into a new task when /new was typed meanwhile", async ({
+  page,
+}) => {
+  let attempts = 0;
+  const error = "Request failed; check Worker logs";
+
+  const fixture = await mock(page, { entries: [], docs: {} }, () =>
+    ++attempts === 1 ? { status: 502, error } : undefined,
+  );
+
+  const { composer, prompt, send, pending } = await open(page, 360);
+  const retry = composer.getByRole("button", { name: "Retry failed message" });
+  const sendNew = composer.getByRole("button", { name: "Send new task" });
+  const armed = composer.getByRole("button", { name: "New task armed, press to cancel" });
+  const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
+
+  await prompt.fill("Deploy it");
+  await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+  await expect(remove).toBeVisible();
+  await send.click();
+  await expect(pending).toHaveCount(1);
+  await expect.poll(() => fixture.sent.length).toBe(1);
+  await prompt.fill("/new");
+  fixture.gates[0].release();
+  await expect(page.getByText(error)).toBeVisible();
+  await expect(retry).toBeVisible();
+  await expect(prompt).toHaveValue("/new");
+  await expect(remove).toHaveCount(0);
+
+  await prompt.press("Enter");
+  await expect(armed).toBeVisible();
+  expect(fixture.sent).toHaveLength(1);
+
+  await retry.click();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  expect(fixture.sent[1]).toEqual(fixture.sent[0]);
+  expect(fixture.sent[1]?.taskMode).toBeUndefined();
+  fixture.gates[1].release();
+  await expect(retry).toHaveCount(0);
+  await expect(armed).toBeVisible();
+
+  await prompt.fill("Start fresh");
+  await sendNew.click();
+  await expect.poll(() => fixture.sent.length).toBe(3);
+  expect(fixture.sent[2]).toMatchObject({ content: "Start fresh", taskMode: "new" });
+  expect(fixture.sent[2]?.files).toBeUndefined();
+  fixture.gates[2].release();
+});
+
 test("keeps the order of a second send while the first is pending", async ({ page }) => {
   const fixture = await mock(page, { entries: [], docs: {} });
   const { prompt, send, pending } = await open(page, 390);
@@ -666,6 +715,7 @@ test("offers /new via a keyboard-selectable or tappable suggestion", async ({ pa
 
   await prompt.fill("/");
   await expect(option).toBeVisible();
+  await expect(composer.getByRole("status")).toContainText("Press Up or Down, then Enter");
   await prompt.press("ArrowDown");
   await expect(option).toHaveAttribute("aria-selected", "true");
   await expect(prompt).toHaveAttribute(
@@ -675,6 +725,7 @@ test("offers /new via a keyboard-selectable or tappable suggestion", async ({ pa
   await prompt.press("Escape");
   await expect(list).toHaveCount(0);
   await expect(prompt).toHaveValue("/");
+  await expect(composer.getByRole("status")).toHaveText("");
 
   await prompt.fill("/n");
   await prompt.press("ArrowUp");
