@@ -78,28 +78,93 @@ function FileHistory({
   store: InstructionStore;
 }) {
   const view = useInstructionFile(store);
-  const key = view.notice?.kind === "saved" ? view.head?.revisionId : "";
+  const [restore, setRestore] = useState<RestoreRequest>();
+
+  function startRestore(revision: Revision) {
+    setRestore({ revision, base: view.head?.revisionId ?? null });
+  }
 
   return (
     <>
       {view.readError && (
         <LoadFailure retry={() => void store.refresh()}>{view.readError}</LoadFailure>
       )}
-      <InstructionNotice view={view} store={store} reloadLabel="Reload current revision" />
-      <HistoryList key={key} scope={scope} file={file} store={store} view={view} />
+      <InstructionNotice view={view} store={store} inHistory />
+      <HistoryList
+        key={view.head?.revisionId ?? ""}
+        scope={scope}
+        file={file}
+        view={view}
+        startRestore={startRestore}
+      />
+      {restore && (
+        <RestoreDialog restore={restore} close={() => setRestore(undefined)} store={store} />
+      )}
     </>
+  );
+}
+
+type RestoreRequest = { revision: Revision; base: string | null };
+
+function RestoreDialog({
+  restore,
+  close,
+  store,
+}: {
+  restore: RestoreRequest;
+  close: () => void;
+  store: InstructionStore;
+}) {
+  const [reason, setReason] = useState("");
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (!validReason(reason)) return;
+    close();
+    void store.restore(restore.revision, restore.base, reason);
+  }
+
+  return (
+    <Modal
+      title={`Create a new revision from ${restore.revision.revisionId}?`}
+      onClose={close}
+      className="instructions-dialog"
+    >
+      <p>It replaces the current text; existing revisions stay in history.</p>
+      <form onSubmit={submit}>
+        <label htmlFor="instructions-restore-reason">
+          Reason <span className="muted">· required</span>
+        </label>
+        <Input
+          id="instructions-restore-reason"
+          required
+          maxLength={240}
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+        />
+        <div className="instructions-actions">
+          <button className="secondary-button" type="button" data-dialog-focus onClick={close}>
+            Cancel
+          </button>
+          <button className="primary-button" type="submit" disabled={!validReason(reason)}>
+            Restore revision
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
 function HistoryList({
   scope,
   file,
-  store,
+  startRestore,
   view,
 }: {
   scope: string;
   file: InstructionFile;
-  store: InstructionStore;
+  startRestore: (revision: Revision) => void;
   view: InstructionView;
 }) {
   const read = useCallback(
@@ -151,7 +216,13 @@ function HistoryList({
   return (
     <>
       {choices.length ? (
-        <HistoryComparison scope={scope} file={file} choices={choices} store={store} view={view} />
+        <HistoryComparison
+          scope={scope}
+          file={file}
+          choices={choices}
+          startRestore={startRestore}
+          view={view}
+        />
       ) : (
         <p className="muted">No revisions yet. Save a revision to start a history.</p>
       )}
@@ -178,13 +249,13 @@ function HistoryComparison({
   scope,
   file,
   choices,
-  store,
+  startRestore,
   view,
 }: {
   scope: string;
   file: InstructionFile;
   choices: RevisionSummary[];
-  store: InstructionStore;
+  startRestore: (revision: Revision) => void;
   view: InstructionView;
 }) {
   const [from, setFrom] = useState("");
@@ -216,7 +287,7 @@ function HistoryComparison({
         file={file}
         from={older.revisionId}
         to={newer.revisionId}
-        store={store}
+        startRestore={startRestore}
         view={view}
         layout={{ unified, toggle: () => setUnified((value) => !value) }}
       />
@@ -269,7 +340,7 @@ function RevisionComparison({
   file,
   from,
   to,
-  store,
+  startRestore,
   view,
   layout,
 }: {
@@ -277,7 +348,7 @@ function RevisionComparison({
   file: InstructionFile;
   from: string;
   to: string;
-  store: InstructionStore;
+  startRestore: (revision: Revision) => void;
   view: InstructionView;
   layout: DiffLayout;
 }) {
@@ -296,16 +367,6 @@ function RevisionComparison({
   );
 
   const { result, retry } = useInstructionRead(read);
-  const [restore, setRestore] = useState<{ revision: Revision; base: string | null }>();
-  const [reason, setReason] = useState("");
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-
-    if (!restore || !validReason(reason)) return;
-    setRestore(undefined);
-    void store.restore(restore.revision, restore.base, reason);
-  }
 
   if (result.phase === "loading") return <p role="status">Loading comparison…</p>;
 
@@ -337,50 +398,13 @@ function RevisionComparison({
               type="button"
               aria-label={revision === before ? "Restore from revision" : "Restore to revision"}
               disabled={!canRestore}
-              onClick={() => {
-                setReason("");
-                setRestore({ revision, base: current ?? null });
-              }}
+              onClick={() => startRestore(revision)}
             >
               Restore {revision.revisionId}
             </button>
           ))}
         {view.busy && <p role="status">Saving and checking the revision…</p>}
       </div>
-      {restore && (
-        <Modal
-          title={`Create a new revision from ${restore.revision.revisionId}?`}
-          onClose={() => setRestore(undefined)}
-          className="instructions-dialog"
-        >
-          <p>It replaces the current text; existing revisions stay in history.</p>
-          <form onSubmit={submit}>
-            <label htmlFor="instructions-restore-reason">
-              Reason <span className="muted">· required</span>
-            </label>
-            <Input
-              id="instructions-restore-reason"
-              required
-              maxLength={240}
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-            />
-            <div className="instructions-actions">
-              <button
-                className="secondary-button"
-                type="button"
-                data-dialog-focus
-                onClick={() => setRestore(undefined)}
-              >
-                Cancel
-              </button>
-              <button className="primary-button" type="submit" disabled={!validReason(reason)}>
-                Restore revision
-              </button>
-            </div>
-          </form>
-        </Modal>
-      )}
     </>
   );
 }

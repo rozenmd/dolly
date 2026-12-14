@@ -167,6 +167,7 @@ test("shows empty orchestrator, file and history states without creating a revis
   await expect(link(main, /archived/i)).toHaveCount(0);
   await link(main, /global/i).click();
   await expect(editor(page)).toHaveValue("");
+  await expect(main).toContainText(/ordinary web sessions/i);
   await expect(link(main, /^CREW(?:\.md)?$/)).toHaveCount(0);
   await expect(link(main, /^NOTES(?:\.md)?$/)).toHaveCount(0);
   await expect(button(main, "Reset context")).toHaveCount(0);
@@ -339,6 +340,65 @@ test("the save and verified readback survive moving to another scope while the w
   } finally {
     commit.resolve();
   }
+});
+
+test("History cannot discard an editor draft after a pending save conflicts", async ({ page }) => {
+  const commit = Promise.withResolvers<void>();
+  const fixture = createInstructionsFixture({ conflictOnWrite: true });
+
+  const calls = await mount(page, fixture, async (call) => {
+    if (call.path === headPath && call.method === "PUT") await commit.promise;
+
+    return undefined;
+  });
+
+  try {
+    await page.goto(leaderPath);
+    await expect(editor(page)).toHaveValue(source.text);
+    await beginEdit(page, conflictDraft);
+    await button(page, "Save revision").click();
+    await expect.poll(() => writes(calls).length).toBe(1);
+    await link(page, "History").click();
+    await expect(page).toHaveURL(`${leaderPath}?panel=history`);
+    commit.resolve();
+    await expect(text(page, conflictMessage)).toBeVisible();
+    await expect(button(page, /reload|discard/i)).toHaveCount(0);
+    await link(page, "AGENTS").click();
+    await expect(editor(page)).toHaveValue(conflictDraft);
+    await expect(reason(page)).toHaveValue(saveReason);
+    await expect(button(page, "Reload and discard draft")).toBeVisible();
+  } finally {
+    commit.resolve();
+  }
+});
+
+test("a superseded saved revision no longer shows the verified notice", async ({ page }) => {
+  const fixture = createInstructionsFixture();
+  await mount(page, fixture);
+  await page.goto(leaderPath);
+  await expect(editor(page)).toHaveValue(source.text);
+  await beginEdit(page);
+  await button(page, "Save revision").click();
+  await expect(saved(page)).toBeVisible();
+  const next = fixture.append(leaderScope, "AGENTS", concurrentText, "Another tab saved");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(editor(page)).toHaveValue(next.text);
+  await expect(saved(page)).toHaveCount(0);
+});
+
+test("History reloads its page when focus discovers a new revision chain", async ({ page }) => {
+  const fixture = createInstructionsFixture();
+  await mount(page, fixture);
+  await page.goto(`${leaderPath}?panel=history`);
+  const from = page.getByRole("combobox", { name: "From", exact: true });
+  const to = page.getByRole("combobox", { name: "To", exact: true });
+  await expect(from).toHaveValue(previous.revisionId);
+  const parent = fixture.append(leaderScope, "AGENTS", "# Earlier edit", "Another tab saved");
+  const head = fixture.append(leaderScope, "AGENTS", "# Latest edit", "A third tab saved");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(to).toHaveValue(head.revisionId);
+  await expect(from).toHaveValue(parent.revisionId);
+  await expect(page.getByRole("region", { name: "Line diff" })).toContainText(parent.text);
 });
 
 test("dirty navigation offers keyboard keep/discard choices and warns before unloading", async ({
@@ -540,10 +600,22 @@ for (const concurrent of [false, true]) {
 
     await trigger.click();
 
-    if (concurrent)
-      fixture.append(leaderScope, "AGENTS", concurrentText, "Update from a separate tab");
     const why = "Restore the previous release handoff";
     await reason(dialog).fill(why);
+
+    if (concurrent) {
+      const newer = fixture.append(
+        leaderScope,
+        "AGENTS",
+        concurrentText,
+        "Update from a separate tab",
+      );
+
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await expect(page.locator("#instructions-history-to")).toHaveValue(newer.revisionId);
+      await expect(reason(dialog)).toHaveValue(why);
+    }
+
     await button(dialog, "Restore revision").click();
 
     if (concurrent) {

@@ -17,11 +17,11 @@ export function LoadFailure({ children, retry }: { children: ReactNode; retry: (
 export function InstructionNotice({
   view,
   store,
-  reloadLabel = "Reload and discard draft",
+  inHistory = false,
 }: {
   view: InstructionView;
   store: InstructionStore;
-  reloadLabel?: string;
+  inHistory?: boolean;
 }) {
   const notice = view.notice;
 
@@ -83,17 +83,21 @@ export function InstructionNotice({
             Retry check
           </button>
         )}
-        <button
-          className="secondary-button"
-          type="button"
-          disabled={view.busy}
-          onClick={() => {
-            store.discard();
-            void store.refresh();
-          }}
-        >
-          {reloadLabel}
-        </button>
+        {inHistory && view.draft ? (
+          <p className="muted">Return to the file editor to keep editing or discard the draft.</p>
+        ) : (
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={view.busy}
+            onClick={() => {
+              store.discard();
+              void store.refresh();
+            }}
+          >
+            {inHistory ? "Reload current revision" : "Reload and discard draft"}
+          </button>
+        )}
       </div>
     </div>
   );

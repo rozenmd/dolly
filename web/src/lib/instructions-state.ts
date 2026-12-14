@@ -58,7 +58,13 @@ function createFileStore(scope: string, file: InstructionFile) {
     try {
       const head = await readInstructionHead(scope, file, controller.signal);
 
-      if (current === generation) publish({ head, reading: false });
+      if (current !== generation) return;
+
+      const sameRevision =
+        view.head?.revisionId === head?.revisionId && view.head?.text === head?.text;
+
+      const notice = view.notice?.kind === "saved" && !sameRevision ? undefined : view.notice;
+      publish({ head, reading: false, notice });
     } catch {
       if (current === generation) {
         publish({ readError: "Could not load the current revision.", reading: false });

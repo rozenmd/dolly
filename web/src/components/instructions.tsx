@@ -214,7 +214,7 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
   const owner = JSON.stringify([login, sid]);
 
   const applies = {
-    global: "Owner-facing leaders and their workers",
+    global: "Owner-facing sessions, including ordinary web sessions, leaders, and their workers",
     chief: "This chief and the workers it starts",
     orchestrator: "This orchestrator and the workers it starts",
   }[item.kind];
