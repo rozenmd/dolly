@@ -3800,6 +3800,21 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  private rememberTrustedSession(
+    id: string,
+    source: { parent: string } | { origin: SessionOriginRecord },
+    claim = this.trustedFacts.get(id)?.claim,
+  ) {
+    this.trustedFacts.delete(id);
+    this.trustedFacts.set(id, { source, ...(claim !== undefined && { claim }) });
+
+    if (this.trustedFacts.size > 512) {
+      const oldest = this.trustedFacts.keys().next();
+
+      if (!oldest.done) this.trustedFacts.delete(oldest.value);
+    }
+  }
+
   async sessionFacts(input: SessionFacts): Promise<SessionFactsAnswer> {
     this.ownerOnly();
 
@@ -3891,17 +3906,7 @@ export class Agent extends DurableObject<Env> {
           ? { key: claimKey, revision }
           : currentClaim;
 
-      this.trustedFacts.delete(publicId);
-      this.trustedFacts.set(publicId, {
-        source: provenance,
-        ...(claim !== undefined && { claim }),
-      });
-
-      if (this.trustedFacts.size > 512) {
-        const oldest = this.trustedFacts.keys().next();
-
-        if (!oldest.done) this.trustedFacts.delete(oldest.value);
-      }
+      this.rememberTrustedSession(publicId, provenance, claim);
     }
 
     this.remoteFacts.checkParent(publicId, parent);
@@ -20696,21 +20701,48 @@ export class Agent extends DurableObject<Env> {
       : { kind: "conversation", id: conversation };
   }
 
+  private async trustedInstructionSource(id: PublicSessionId) {
+    const trusted = this.trustedFacts.get(id);
+
+    if (trusted !== undefined) return trusted.source;
+    const revision = this.factsHomeRevision;
+    const parentKey = remoteParentKey(id);
+    const originKey = sessionOriginKey(id);
+    const home = homeKey(id);
+    const identities = await this.ctx.storage.get<unknown>([parentKey, originKey, home]);
+
+    if (revision !== this.factsHomeRevision) throw new Error(INSTRUCTIONS_UNAVAILABLE);
+
+    if (identities.get(home) !== sessionObjectName(id)) return undefined;
+    const parent = identities.get(parentKey);
+
+    const origin = Option.getOrUndefined(
+      Schema.decodeUnknownOption(InstructionOrigin)(identities.get(originKey)),
+    );
+
+    const source = Predicate.isString(parent)
+      ? { parent }
+      : origin === undefined
+        ? undefined
+        : { origin };
+
+    if (source !== undefined) this.rememberTrustedSession(id, source);
+
+    return source;
+  }
+
   async instructionProvenance(address: string): Promise<Audience> {
     this.ownerOnly();
 
     const id = parsePublicId(address);
 
     if (id === undefined) return this.excludedInstructions(undefined);
-    const parentKey = remoteParentKey(id);
-    const originKey = sessionOriginKey(id);
-    const identities = await this.ctx.storage.get<unknown>([parentKey, originKey]);
-    const parent = identities.get(parentKey);
+    const source = await this.trustedInstructionSource(id);
 
-    if (!Predicate.isString(parent)) {
-      const record = Option.getOrUndefined(
-        Schema.decodeUnknownOption(InstructionOrigin)(identities.get(originKey)),
-      );
+    if (source === undefined) return this.excludedInstructions(undefined);
+
+    if ("origin" in source) {
+      const record = source.origin;
 
       const origin = originFromRecord(record);
 
@@ -20725,6 +20757,7 @@ export class Agent extends DurableObject<Env> {
       return this.ownerInstructions(false, chief, leader);
     }
 
+    const parent = source.parent;
     const hosted = await this.hostedFrom(address, { parent });
     const root = hosted && "parent" in hosted ? hosted.parent : undefined;
 
