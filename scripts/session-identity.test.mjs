@@ -31,6 +31,7 @@ const CALLER_FIRST_ARGUMENT = {
   githubHandoff: "the session handing a posted review back to owner",
   githubReviewEnded: "the departing review's session, telling owner its turn ended",
   issuesOrigin: "the session in its own object asking about the tracker",
+  instructionProvenance: "the session in its own object resolving its instruction scope",
 };
 
 const NOT_A_CALLER_ARGUMENT = {

@@ -12,6 +12,7 @@ import { githubRoutes, githubSetupRoutes } from "./github-routes";
 import { slackRoutes } from "./slack-routes";
 import { mcpRoutes } from "./mcp-routes";
 import { automationRoutes } from "./automation-routes";
+import { instructionContextRoutes } from "./instruction-context-routes";
 import { instructionRoutes, isInstructionPath } from "./instruction-routes";
 import { projectsRoutes } from "./projects-routes";
 import { accessFailure, authorizeAccess } from "./access";
@@ -1482,6 +1483,8 @@ app.route("/", mcpRoutes);
 app.route("/", automationRoutes);
 
 app.route("/", projectsRoutes);
+
+app.route("/", instructionContextRoutes);
 
 app.route("/", instructionRoutes);
 
