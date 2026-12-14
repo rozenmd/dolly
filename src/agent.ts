@@ -19176,7 +19176,7 @@ export class Agent extends DurableObject<Env> {
 
     return this.rows.scopeOuter("route:sessions", async () => {
       const chief = await this.chiefRecord();
-      const { sessions } = await this.readSessions("all", undefined, false, false);
+      const { sessions } = await this.readSessions("all", undefined, false, "editor");
       const leaders: InstructionLeader[] = [];
 
       for (const row of sessions) {
@@ -19351,11 +19351,11 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     authoritative: boolean,
-    createChief = true,
+    mode: "normal" | "editor" = "normal",
   ) {
     const started = performance.now();
 
-    const globals = await this.listGlobals(createChief);
+    const globals = await this.listGlobals(mode === "normal");
     const verify = this.env.DOLLY_TEST === "1";
 
     const now = Date.now();
@@ -19378,7 +19378,7 @@ export class Agent extends DurableObject<Env> {
       built = await this.storedSessions(scope, only, globals, now);
     }
 
-    this.scheduleSessionListMaintenance(globals);
+    if (mode === "normal") this.scheduleSessionListMaintenance(globals);
 
     console.info("session_list_serve", {
       event: "session_list_serve",

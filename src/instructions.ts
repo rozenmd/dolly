@@ -96,7 +96,7 @@ export const InstructionDirectory = Schema.Struct({
 });
 
 export const WriteInstruction = Schema.Struct({
-  base: Schema.NullOr(Schema.String),
+  base: Schema.NullOr(InstructionRevisionId),
   reason: InstructionReason,
   text: Schema.String,
 });
@@ -281,7 +281,11 @@ async function commitFile(
 ) {
   if (!filesForScopeKey(scopeKey).includes(file)) return notFound;
 
-  if (!Schema.is(InstructionReason)(input.reason) || !Schema.is(InstructionActor)(input.actor))
+  if (
+    !Schema.is(WriteInstruction.fields.base)(input.base) ||
+    !Schema.is(InstructionReason)(input.reason) ||
+    !Schema.is(InstructionActor)(input.actor)
+  )
     return { kind: "invalid" } as const;
 
   if ("text" in input && new TextEncoder().encode(input.text).byteLength > textLimit(file))
