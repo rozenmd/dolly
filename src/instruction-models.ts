@@ -111,7 +111,7 @@ export class InstructionRequests {
           return output;
         }
 
-        const stream = compatible.streamSimple(model, context, options);
+        const stream = compatible.streamSimple(model, context, { ...options, disableContinuation: true });
 
         if (session === undefined) return stream;
         const output = createAssistantMessageEventStream();

@@ -20816,7 +20816,7 @@ export class Agent extends DurableObject<Env> {
     return this.harness.commit(async (tx) => {
       const epoch = await tx.doc(InstructionContext, id);
 
-      if (epoch.pending === undefined) return epoch;
+      if (epoch.pending === undefined) return { ...epoch, revisions: epoch.revisions?.slice() };
       const pending = await tx.submission(epoch.pending);
 
       if (pending?.status === "done" && pending.entry !== undefined) {
@@ -20829,7 +20829,7 @@ export class Agent extends DurableObject<Env> {
         await this.advanceInstructionEpoch(tx, id, epoch, marker.id, "owner reset");
       } else if (pending?.status === "unanswered") delete epoch.pending;
 
-      return epoch;
+      return { ...epoch, revisions: epoch.revisions?.slice() };
     }, context);
   }
 
@@ -20942,7 +20942,7 @@ export class Agent extends DurableObject<Env> {
       const firstUse = epoch.revisions === undefined;
       epoch.revisions = revisions;
 
-      if (firstUse && revisions.length === 0) {
+      if (firstUse && view.messages.every((message) => message === tail || message.role === "system")) {
         const provider = await tx.doc(ProviderDoc, id);
 
         if (!provider.sessionId.startsWith("dolly:"))
