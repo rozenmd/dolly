@@ -1193,6 +1193,84 @@ it.each([true, false])(
   },
 );
 
+it.each([false, true])(
+  "settles the original overflow-classified refusal after compaction (recovers=%s)",
+  async (recovers) => {
+    const id = await claudeSession();
+    const stub = await agentFor(env, id);
+    const policy = "SENTINEL_OVERFLOW_PROVENANCE_POLICY";
+    const base = await editInstruction(id, "global", "AGENTS", null, policy);
+    const detail = "prompt is too long: SENTINEL_OVERFLOW_PROVENANCE_ERROR";
+    const priorAnswer = "Prior answer: " + "more test output ".repeat(2800);
+    const summary = "Compaction summary after the overflow";
+    const answer = "Continued after overflow compaction";
+
+    const requests = capturePolicyPayloads((round) =>
+      claude(
+        [
+          {
+            type: "text",
+            text: ["First answer", priorAnswer, summary, answer][round - 1] ?? "Unexpected request",
+          },
+        ],
+        "end_turn",
+      ),
+    );
+
+    await prompt(id, "Old prompt to compact");
+    await finished(id, "First answer");
+    await prompt(id, "Recent work: " + "test fixture ".repeat(2000));
+    await finished(id, priorAnswer);
+    const refusals = captureInstructionRefusals();
+
+    const lookup = await runInDurableObject(stub, (agent) => {
+      const read = agent["instructionAudience"].bind(agent);
+      const fixture = vi.fn(read).mockRejectedValueOnce(new Error(detail));
+
+      if (!recovers) {
+        fixture.mockImplementationOnce(async (target) => {
+          expect(refusals()).toEqual([]);
+
+          const edit = await instructions.writeFile(agent["env"], "global", "AGENTS", {
+            base,
+            reason: "Make the existing compaction policy stale",
+            text: "Updated fixture policy",
+            actor: { kind: "owner" },
+          });
+
+          expect(edit.kind).toBe("ok");
+
+          return read(target);
+        });
+      }
+
+      agent["instructionAudience"] = fixture;
+
+      return fixture;
+    });
+
+    await prompt(id, "Continue after provenance failure");
+
+    if (recovers) {
+      await finished(id, answer);
+      expect(requests).toHaveLength(4);
+      expect(occurrences(requests[2], policy)).toBe(0);
+      expect(occurrences(requests[3], policy)).toBe(1);
+      expect(
+        (await readSession(id)).entries.filter((entry) => entry.kind === "pi.compaction"),
+      ).toMatchObject([{ data: { reason: "overflow" } }]);
+      expect(refusals()).toEqual([]);
+    } else {
+      await expect.poll(async () => live(await readSession(id))?.runFailure?.detail).toBe(detail);
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(requests).toHaveLength(2);
+      expect(refusals()).toEqual([
+        ['{"event":"instruction_request_refused","reason":"revision_or_rpc_failure"}'],
+      ]);
+    }
+  },
+);
+
 it("counts a compaction decline without counting the degraded effective context", async () => {
   const id = await claudeSession();
   const stub = await agentFor(env, id);

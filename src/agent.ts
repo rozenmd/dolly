@@ -2624,7 +2624,10 @@ export class Agent extends DurableObject<Env> {
       )
         return BACKGROUND_CONTEXT.telemetry.startSpan(options, run);
 
-      this.instructionRefusals.delete(id);
+      const phase = options.attributes?.phase;
+
+      if (kind === CompactionTask.definition.name || phase === "request" || phase === "poll")
+        this.instructionRefusals.delete(id);
 
       return this.instructionPhase.run(id, () =>
         BACKGROUND_CONTEXT.telemetry.startSpan(options, run),
