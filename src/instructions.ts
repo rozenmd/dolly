@@ -96,7 +96,7 @@ export const InstructionDirectory = Schema.Struct({
 });
 
 export const WriteInstruction = Schema.Struct({
-  base: Schema.NullOr(Schema.String),
+  base: Schema.NullOr(InstructionRevisionId),
   reason: InstructionReason,
   text: Schema.String,
 });
@@ -167,13 +167,11 @@ async function getArchived(
   return object === null ? null : readObject(object, id);
 }
 
-type CacheEntry = { expires: number; pending: Promise<StoredHead> };
+type CacheEntry = { expires: number; pending: Promise<StoredHead>; settled?: StoredHead };
 
 const caches = new WeakMap<InstructionStorage["INSTRUCTIONS"], Map<string, CacheEntry>>();
 
-async function revalidate(env: InstructionStorage, key: string, previous: CacheEntry | undefined) {
-  const held = previous === undefined ? null : await previous.pending;
-
+async function revalidate(env: InstructionStorage, key: string, held: StoredHead | undefined) {
   if (!held) return getHead(env, key);
 
   const object = await env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } });
@@ -206,10 +204,10 @@ function cachedHead(env: InstructionStorage, key: string) {
   }
 
   const entry: CacheEntry = {
-    expires: Infinity,
-    pending: revalidate(env, key, held).then(
+    expires: now + INSTRUCTION_CACHE_TTL_MS,
+    pending: revalidate(env, key, held?.settled).then(
       (head) => {
-        entry.expires = now + INSTRUCTION_CACHE_TTL_MS;
+        entry.settled = head;
 
         return head;
       },
@@ -283,7 +281,11 @@ async function commitFile(
 ) {
   if (!filesForScopeKey(scopeKey).includes(file)) return notFound;
 
-  if (!Schema.is(InstructionReason)(input.reason) || !Schema.is(InstructionActor)(input.actor))
+  if (
+    !Schema.is(WriteInstruction.fields.base)(input.base) ||
+    !Schema.is(InstructionReason)(input.reason) ||
+    !Schema.is(InstructionActor)(input.actor)
+  )
     return { kind: "invalid" } as const;
 
   if ("text" in input && new TextEncoder().encode(input.text).byteLength > textLimit(file))

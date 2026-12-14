@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vite-plus/test";
 import { CHIEF_KEY } from "../src/chief";
+import { DIRTY_LIMIT } from "../src/session-list-store";
 import {
   GLOBAL_SCOPE_KEY,
   INSTRUCTION_CACHE_TTL_MS,
@@ -101,6 +102,61 @@ it("serves only global AGENTS and does not create the chief while opening the ed
     expect((await api(`/global/${file}`)).status).toBe(404);
     expect((await save(null, "No", `/global/${file}`)).status).toBe(404);
   }
+});
+
+it("cannot create a chief through the directory's production alarm path", async () => {
+  await signIn();
+
+  const restore = await runInDurableObject(owner(), async (agent, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access: "fixture-access",
+      refresh: "fixture-refresh",
+      expires: Date.now() + 86_400_000,
+    });
+
+    const setting = agent["env"].DOLLY_TEST;
+    agent["env"].DOLLY_TEST = "0";
+
+    const maintenance = agent["sessionListMaintenance"];
+
+    agent["sessionListMaintenance"] = async () => {
+      agent["sessionListMaintenance"] = maintenance;
+      agent["sessionList"].markDirty(
+        Array.from({ length: DIRTY_LIMIT + 1 }, (_, index) => String(index + 1)),
+      );
+    };
+
+    return { setting, maintenance };
+  });
+
+  try {
+    expect((await api()).status).toBe(200);
+
+    await runInDurableObject(owner(), async (agent, state) => {
+      await agent.alarm();
+      expect(await state.storage.get(CHIEF_KEY)).toBeUndefined();
+    });
+  } finally {
+    await runInDurableObject(owner(), (agent) => {
+      agent["env"].DOLLY_TEST = restore.setting;
+      agent["sessionListMaintenance"] = restore.maintenance;
+    });
+  }
+});
+
+it("rejects malformed bases and reports valid stale bases as conflicts", async () => {
+  await signIn();
+
+  const head = await saved(null, "Initial");
+
+  const restore = (base: string) =>
+    api(`${agents}/restore`, "POST", { base, reason: "Restore", revision: head.revisionId });
+
+  expect((await save("not-a-revision", "No")).status).toBe(400);
+  expect((await restore("not-a-revision")).status).toBe(400);
+  expect((await save(crypto.randomUUID(), "No")).status).toBe(409);
+  expect((await restore(crypto.randomUUID())).status).toBe(409);
 });
 
 it("compares bases, stores Markdown verbatim, enforces strict bodies and restores as an append", async () => {
@@ -278,6 +334,44 @@ it("coalesces misses, caches absence until the hard TTL, and never serves expire
   }
 });
 
+it("replaces a stalled cache miss at the hard deadline", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const held = Promise.withResolvers<null>();
+  const reads = vi.spyOn(binding, "get").mockReturnValueOnce(held.promise);
+  const clock = vi.spyOn(Date, "now");
+  const now = Date.now();
+  const read = () => readHeads({ INSTRUCTIONS: binding }, [global]);
+
+  try {
+    clock.mockReturnValue(now);
+
+    const stalled = read();
+
+    const saved = await writeFile(env, global, "AGENTS", {
+      base: null,
+      reason: "Edit",
+      text: "new",
+      actor,
+    });
+
+    if (saved.kind !== "ok") throw new Error("Expected a committed head");
+
+    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS);
+
+    const current = new Map([[headMapKey(global, "AGENTS"), saved.head]]);
+    expect(await read()).toEqual(current);
+    expect(reads).toHaveBeenCalledTimes(2);
+
+    held.resolve(null);
+    await stalled;
+    expect(await read()).toEqual(current);
+  } finally {
+    held.resolve(null);
+    clock.mockRestore();
+  }
+});
+
 it("resolves chief and orchestrators to typed backing addresses, including an archived object leader", async () => {
   await signIn();
   await runInDurableObject(owner(), (_, state) =>
@@ -326,6 +420,10 @@ it("resolves chief and orchestrators to typed backing addresses, including an ar
   expect(localConversation).toEqual(expect.any(Number));
   expect(chief?.conversation).toEqual(expect.any(Number));
 
+  const directoryReads = await runInDurableObject(owner(), (_, state) =>
+    vi.spyOn(state.storage, "list"),
+  );
+
   const localHead = await saved(null, "local", `/orchestrator:${local}/NOTES`);
   const chiefHead = await saved(null, "chief", "/chief/CREW");
   const remoteNotes = `/orchestrator:${remote}/NOTES`;
@@ -347,6 +445,9 @@ it("resolves chief and orchestrators to typed backing addresses, including an ar
   expect(await (await env.INSTRUCTIONS.get(`v1/object-${remote}/NOTES/head`))?.json()).toEqual(
     escapedHead,
   );
+
+  expect(directoryReads.mock.calls.some(([options]) => options?.prefix === "session:")).toBe(false);
+  directoryReads.mockRestore();
 
   const directory = await api();
   expect(directory.status).toBe(200);

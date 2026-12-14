@@ -19202,36 +19202,78 @@ export class Agent extends DurableObject<Env> {
     return this.rows.scopeOuter("route:sessions", () => this.pageSessions(scope, validators));
   }
 
-  async instructionLeaders(scope?: string): Promise<InstructionLeader[]> {
+  private async instructionAddress(
+    publicId: PublicSessionId,
+  ): Promise<{ object: PublicSessionId } | { local: ConversationId } | undefined> {
+    if ((await this.homeOf(publicId)) === sessionObjectName(publicId)) return { object: publicId };
+
+    const local = await this.conversationOf(publicId);
+
+    return local === undefined ? undefined : { local };
+  }
+
+  async instructionScopeKey(scope: string) {
+    this.ownerOnly();
+
+    const chief = await this.chiefRecord();
+    const chiefScope = scope === "chief";
+    const id = chiefScope ? chief?.session : scope.slice("orchestrator:".length);
+    const publicId = id === undefined ? undefined : parsePublicId(id);
+
+    if (publicId === undefined || (!chiefScope && publicId === chief?.session)) return undefined;
+
+    const address = await this.instructionAddress(publicId);
+
+    if (address === undefined) return undefined;
+
+    if ("object" in address) {
+      if (!chiefScope) {
+        const origin = await this.ctx.storage.get<SessionOriginRecord>(sessionOriginKey(publicId));
+
+        if (origin?.kind !== "web" || origin.orchestrator !== true) {
+          const facts = await this.ctx.storage.get<SessionFacts>(remoteFactsKey(publicId));
+
+          if (facts?.row.orchestrator !== true) return undefined;
+        }
+      }
+
+      return scopeKeyForAddress(this.addressOf(address.object));
+    }
+
+    if (!chiefScope) {
+      const meta = await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(address.local));
+
+      if (meta?.orchestrator !== true) return undefined;
+    }
+
+    return scopeKeyForAddress(this.addressOf(address.local));
+  }
+
+  async instructionLeaders(): Promise<InstructionLeader[]> {
     this.ownerOnly();
 
     return this.rows.scopeOuter("route:sessions", async () => {
       const chief = await this.chiefRecord();
-      const only = scope === "chief" ? chief?.session : scope?.slice("orchestrator:".length);
-
-      if (scope !== undefined && only === undefined) return [];
-
-      const { sessions } = await this.readSessions("all", only, only !== undefined, false);
+      const { sessions } = await this.readSessions("all", undefined, false, "editor");
       const leaders: InstructionLeader[] = [];
 
       for (const row of sessions) {
         const kind =
           row.id === chief?.session ? "chief" : row.orchestrator ? "orchestrator" : undefined;
 
-        if (kind === undefined || (scope !== undefined && row.id !== only)) continue;
+        if (kind === undefined) continue;
 
         const publicId = parsePublicId(row.id);
 
         if (publicId === undefined) continue;
 
-        const address =
-          isObjectSessionId(publicId) ||
-          (await this.homeOf(publicId)) === sessionObjectName(publicId)
-            ? publicId
-            : await this.conversationOf(publicId);
+        const address = await this.instructionAddress(publicId);
 
-        const scopeKey =
-          address === undefined ? undefined : scopeKeyForAddress(this.addressOf(address));
+        if (address === undefined) continue;
+
+        const scopeKey = scopeKeyForAddress(
+          this.addressOf("object" in address ? address.object : address.local),
+        );
 
         if (scopeKey === undefined) continue;
 
@@ -19387,11 +19429,11 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     authoritative: boolean,
-    createChief = true,
+    mode: "normal" | "editor" = "normal",
   ) {
     const started = performance.now();
 
-    const globals = await this.listGlobals(createChief);
+    const globals = await this.listGlobals(mode === "normal");
     const verify = this.env.DOLLY_TEST === "1";
 
     const now = Date.now();
@@ -19414,7 +19456,7 @@ export class Agent extends DurableObject<Env> {
       built = await this.storedSessions(scope, only, globals, now);
     }
 
-    this.scheduleSessionListMaintenance(globals);
+    if (mode === "normal") this.scheduleSessionListMaintenance(globals);
 
     console.info("session_list_serve", {
       event: "session_list_serve",
