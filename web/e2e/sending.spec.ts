@@ -505,17 +505,195 @@ test("shows the full desktop model label when there is room", async ({ page }) =
   expect(await label.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 });
 
+const armedName = "New task armed, press to cancel";
+const sendNewName = "Send new task";
+
+const releaseNotes = {
+  name: "release-notes.txt",
+  mimeType: "text/plain",
+  buffer: Buffer.from("Example release checklist"),
+};
+
+test("sends the prompt and attachment without showing or posting /new", async ({ page }) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const { composer, prompt, send, pending } = await open(page, 1280);
+  await expect(composer.getByRole("button", { name: "New task", exact: true })).toHaveCount(0);
+  await prompt.fill("/new hello");
+  await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+  await expect(composer.getByRole("button", { name: "Remove release-notes.txt" })).toBeVisible();
+  await composer.getByRole("button", { name: sendNewName }).click();
+  await expect.poll(() => fixture.sent.length).toBe(1);
+  expect(fixture.sent[0]).toMatchObject({
+    content: "hello",
+    taskMode: "new",
+    files: [{ name: releaseNotes.name, data: releaseNotes.buffer.toString("base64") }],
+  });
+  await expect(pending).toContainText("hello");
+  await expect(pending).not.toContainText("/new");
+  fixture.gates[0].release();
+  await expect(send).toBeDisabled();
+  fixture.push({ entries: [userEntry(1, fixture.sent[0].content)], docs: {} });
+  await expect(pending).toHaveCount(0);
+  await expect(page.getByRole("article", { name: "user message" })).toHaveText("hello");
+});
+
+test("bare /new keeps attachments, arms one send, and resets only after acceptance", async ({
+  page,
+}) => {
+  let attempts = 0;
+  const error = "Could not send this task.";
+
+  const fixture = await mock(page, { entries: [], docs: {} }, () =>
+    ++attempts === 1 ? { error } : undefined,
+  );
+
+  const { composer, prompt, send } = await open(page, 390);
+  const chip = composer.getByRole("button", { name: armedName });
+  const sendNew = composer.getByRole("button", { name: sendNewName });
+  await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+  const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
+  await expect(remove).toBeVisible();
+  await prompt.fill("/new   ");
+  await sendNew.click();
+  await expect(prompt).toHaveValue("");
+  await expect(chip).toBeVisible();
+  await expect(remove).toBeVisible();
+  expect(fixture.sent).toHaveLength(0);
+
+  await prompt.fill("Start fresh");
+  await sendNew.click();
+  await expect.poll(() => fixture.sent.length).toBe(1);
+  expect(fixture.sent[0]).toMatchObject({ content: "Start fresh", taskMode: "new" });
+  await expect(chip).toBeDisabled();
+  fixture.gates[0].release();
+  await expect(page.getByText(error)).toBeVisible();
+  await expect(chip).toBeVisible();
+  await expect(prompt).toHaveValue("Start fresh");
+  await expect(remove).toBeVisible();
+
+  await sendNew.click();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  expect(fixture.sent[1]).toEqual(fixture.sent[0]);
+  fixture.gates[1].release();
+  await expect(chip).toHaveCount(0);
+  await prompt.fill("Continue this task");
+  await send.click();
+  await expect.poll(() => fixture.sent.length).toBe(3);
+  expect(fixture.sent[2]?.taskMode).toBeUndefined();
+  fixture.gates[2].release();
+});
+
+test("cancels an armed new task by click, Escape or Backspace", async ({ page }) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const { composer, prompt, send } = await open(page, 360);
+  const chip = composer.getByRole("button", { name: armedName });
+
+  for (const action of ["click", "Escape", "Backspace"]) {
+    await prompt.fill("/new");
+    await prompt.press("Enter");
+    await expect(chip).toBeVisible();
+    await expect(prompt).toHaveValue("");
+
+    if (action === "click") await chip.locator("svg").click();
+    else await prompt.press(action);
+    await expect(chip).toHaveCount(0);
+    await expect(prompt).toBeFocused();
+    await expect(send).toBeDisabled();
+  }
+
+  expect(fixture.sent).toHaveLength(0);
+});
+
+test("sends other spellings and leading whitespace literally as Continue", async ({ page }) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const { prompt, send } = await open(page, 1280);
+
+  for (const [index, content] of ["/newfoo", " /new", "/New hello"].entries()) {
+    await prompt.fill(content);
+    await send.click();
+    await expect.poll(() => fixture.sent.length).toBe(index + 1);
+    expect(fixture.sent[index]?.content).toBe(content);
+    expect(fixture.sent[index]?.taskMode).toBeUndefined();
+    fixture.gates[index].release();
+  }
+});
+
+test("keeps a busy /new draft and its attachment for a same-payload retry", async ({ page }) => {
+  const reason = "Finish or stop the current run and clear queued messages to start a new task.";
+  let attempts = 0;
+
+  const fixture = await mock(page, { entries: [], docs: { "pi.live": { run: {} } } }, () =>
+    ++attempts === 1 ? { status: 409, error: reason } : undefined,
+  );
+
+  const { composer, prompt, pending } = await open(page, 360);
+  const draft = "/new\t  Separate task\nCheck the sample release notes.";
+  const sendNew = composer.getByRole("button", { name: sendNewName });
+  const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
+  const stop = composer.getByRole("button", { name: "Stop agent" });
+
+  await expect(stop).toBeVisible();
+  await prompt.fill(draft);
+  await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+  await expect(remove).toBeVisible();
+  await sendNew.click();
+  await expect(pending).toContainText("Separate task");
+  await expect(pending).not.toContainText("/new");
+  await expect.poll(() => fixture.sent.length).toBe(1);
+  expect(fixture.sent[0]).toMatchObject({
+    taskMode: "new",
+    content: "Separate task\nCheck the sample release notes.",
+    files: [{ name: releaseNotes.name, data: releaseNotes.buffer.toString("base64") }],
+  });
+  fixture.gates[0].release();
+  await expect(page.getByText(reason)).toBeVisible();
+  await expect(prompt).toHaveValue(draft);
+  await expect(remove).toBeVisible();
+  fixture.push({ entries: [], docs: {} });
+  await expect(stop).toHaveCount(0);
+  await sendNew.click();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  expect(fixture.sent[1]).toEqual(fixture.sent[0]);
+  fixture.gates[1].release();
+  await expect(composer.getByRole("button", { name: "Send message" })).toBeVisible();
+});
+
+test("offers /new via a keyboard-selectable or tappable suggestion", async ({ page }) => {
+  const fixture = await mock(page, { entries: [], docs: {} });
+  const { composer, prompt } = await open(page, 390);
+  const list = composer.getByRole("listbox", { name: "Slash commands" });
+  const option = list.getByRole("option", { name: "/new Start a new task" });
+
+  await prompt.fill("/");
+  await expect(option).toBeVisible();
+  await prompt.press("ArrowDown");
+  await expect(option).toHaveAttribute("aria-selected", "true");
+  await expect(prompt).toHaveAttribute(
+    "aria-activedescendant",
+    await option.evaluate((element) => element.id),
+  );
+  await prompt.press("Escape");
+  await expect(list).toHaveCount(0);
+  await expect(prompt).toHaveValue("/");
+
+  await prompt.fill("/n");
+  await prompt.press("ArrowUp");
+  await prompt.press("Enter");
+  await expect(prompt).toHaveValue("/new ");
+  await expect(prompt).toBeFocused();
+  await expect(list).toHaveCount(0);
+  await expect(composer.getByRole("button", { name: sendNewName })).not.toBeDisabled();
+
+  await prompt.fill("/");
+  await option.click();
+  await expect(prompt).toHaveValue("/new ");
+  await expect(prompt).toBeFocused();
+  expect(fixture.sent).toHaveLength(0);
+});
+
 for (const width of [1280, 440, 390, 360]) {
-  test(`keeps New task after a 409 and returns to Continue after one accepted send at ${width}px`, async ({
-    page,
-  }) => {
-    let attempts = 0;
-    const reason = "Finish or stop the current run and clear queued messages to start a new task.";
-
-    const fixture = await mock(page, { entries: [], docs: {} }, () =>
-      ++attempts === 1 ? { status: 409, error: reason } : undefined,
-    );
-
+  test(`fits crowded composer controls at ${width}px without clipping`, async ({ page }) => {
+    const fixture = await mock(page, { entries: [], docs: {} });
     await page.route("**/api/sessions?scope=active", (route) =>
       route.fulfill({
         json: [
@@ -544,27 +722,25 @@ for (const width of [1280, 440, 390, 360]) {
         },
       }),
     );
-
-    const { prompt, composer, send, pending } = await open(page, width);
-
-    const mode = composer.getByRole("button", { name: "New task", exact: true });
-    const newTask = composer.getByRole("button", { name: "Send new task", exact: true });
-    const draft = "Separate task\nCheck the sample release notes.";
-    await prompt.fill(draft);
-    await expect(
-      composer.getByRole("button", { name: "Send later (1 scheduled)", exact: true }),
-    ).toBeVisible();
+    const { prompt, composer } = await open(page, width);
+    const toolbar = composer.locator(".composer-toolbar");
 
     const model = composer.getByRole("button", {
       name: /Model: GPT-6.3 Astra, effort: Extra high, fast\. Workers:/,
     });
 
+    const draft = "Separate task\nCheck the sample release notes.";
+
+    await prompt.fill(draft);
+    await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+    await expect(composer.getByRole("button", { name: "Remove release-notes.txt" })).toBeVisible();
+    await expect(composer.getByRole("button", { name: "Send later (1 scheduled)" })).toBeVisible();
     await expect(model).toBeVisible();
     await page.evaluate(async () => {
       await document.fonts.ready;
     });
 
-    async function checkLabels() {
+    async function checkToolbar(count: number) {
       for (const selector of [
         ".model-control-model",
         ".model-control-effort",
@@ -578,114 +754,60 @@ for (const width of [1280, 440, 390, 360]) {
 
         expect({ selector, fits: overflow <= 0 }).toEqual({ selector, fits: true });
       }
-    }
 
-    await checkLabels();
-    await expect(mode).toHaveAttribute("aria-pressed", "false");
-    await expect(mode).toHaveAttribute("aria-description", "Current mode: Continue.");
-    await mode.press("Space");
-    await expect(mode).toHaveAttribute("aria-pressed", "true");
-    await expect(
-      mode.locator(width <= 410 ? ".composer-task-mode-short" : ".composer-task-mode-full"),
-    ).toBeVisible();
-    await checkLabels();
-    await expect(mode).toBeFocused();
-    await expect(mode).toHaveCSS("outline-style", "solid");
-    await mode.press("Enter");
-    await expect(mode).toHaveAttribute("aria-pressed", "false");
-    expect(fixture.sent).toHaveLength(0);
-
-    async function checkToolbar() {
-      const boxes = await composer.locator(".composer-toolbar").evaluate((element) => {
+      const buttons = await toolbar.evaluate((element) => {
         const row = element.getBoundingClientRect();
 
-        return Array.from(element.querySelectorAll("button")).map((button) => {
+        return Array.from(element.querySelectorAll("button"), (button) => {
           const box = button.getBoundingClientRect();
 
           return {
             width: box.width,
             height: box.height,
-            top: box.top,
+            center: box.top + box.height / 2,
             within: box.left >= row.left && box.right <= row.right,
           };
         });
       });
 
-      expect(boxes).toHaveLength(5);
-      expect(
-        boxes.every(
-          (box) => box.within && box.top === boxes[0]?.top && box.width >= 44 && box.height >= 44,
-        ),
-      ).toBe(true);
-    }
-
-    if (width < 500) await checkToolbar();
-    await mode.click();
-    await mode.locator("svg").click();
-    await expect(mode).toHaveAttribute("aria-pressed", "false");
-    await mode.click();
-    await expect(mode).toHaveAttribute("aria-pressed", "true");
-
-    if (width < 500) {
-      await checkToolbar();
-      await expect(composer.locator(".model-control-fast")).toBeVisible();
-      await expect(composer.locator(".model-control-workers-icon")).toBeVisible();
-    }
-
-    if (width === 360) {
-      await composer.locator('input[type="file"]').setInputFiles({
-        name: "release-notes.txt",
-        mimeType: "text/plain",
-        buffer: Buffer.from("Example release checklist"),
-      });
-      await expect(
-        composer.getByRole("button", { name: "Remove release-notes.txt" }),
-      ).toBeVisible();
-      await checkToolbar();
-      await checkLabels();
-      fixture.push({ entries: [], docs: { "pi.live": { run: {} } } });
-
-      const stop = composer.getByRole("button", { name: "Stop agent" });
-      await expect(stop).toBeVisible();
-      await checkLabels();
-      const stopTop = await stop.evaluate((element) => element.getBoundingClientRect().top);
-
-      expect(await newTask.evaluate((element) => element.getBoundingClientRect().top)).toBe(
-        stopTop,
+      expect(buttons).toHaveLength(count);
+      expect(buttons.every(({ center, within }) => within && center === buttons[0]?.center)).toBe(
+        true,
       );
-      expect(await mode.evaluate((element) => element.getBoundingClientRect().top)).toBe(stopTop);
-      expect(
-        await model.evaluate((element) => element.getBoundingClientRect().bottom),
-      ).toBeLessThanOrEqual(stopTop);
+
+      if (width < 500)
+        expect(buttons.every(({ width, height }) => width >= 44 && height >= 44)).toBe(true);
     }
 
-    await newTask.click();
-    await expect(pending).toHaveCount(1);
-    await expect.poll(() => fixture.sent.length).toBe(1);
-    await expect(mode).toBeDisabled();
-    fixture.gates[0].release();
-    await expect(page.getByText(reason)).toBeVisible();
-    await expect(prompt).toHaveValue(draft);
-    await expect(mode).toHaveAttribute("aria-pressed", "true");
+    async function checkTouchTarget(target: ReturnType<Page["locator"]>) {
+      const fits = await target.evaluate((element) => {
+        const box = element.getBoundingClientRect();
 
-    if (width === 360) {
-      fixture.push({ entries: [], docs: {} });
-      await expect(composer.getByRole("button", { name: "Stop agent" })).toHaveCount(0);
-      await expect(
-        composer.getByRole("button", { name: "Remove release-notes.txt" }),
-      ).toBeVisible();
+        return box.width >= 44 && box.height >= 44;
+      });
+
+      expect(fits).toBe(true);
     }
 
-    await newTask.click();
-    await expect.poll(() => fixture.sent.length).toBe(2);
-    expect(fixture.sent[1]).toEqual(fixture.sent[0]);
-    expect(fixture.sent[1]?.taskMode).toBe("new");
-    fixture.gates[1].release();
-    await expect(mode).toHaveAttribute("aria-pressed", "false");
-    await prompt.fill("Continue this task");
-    await send.click();
-    await expect.poll(() => fixture.sent.length).toBe(3);
-    expect(fixture.sent[2]?.taskMode).toBeUndefined();
-    fixture.gates[2].release();
+    await checkToolbar(4);
+    await prompt.fill("/");
+    const option = composer.getByRole("option", { name: "/new Start a new task" });
+    await expect(option).toBeVisible();
+    await checkToolbar(4);
+
+    if (width < 500) await checkTouchTarget(option);
+    await prompt.fill("/new");
+    await prompt.press("Enter");
+    const chip = composer.getByRole("button", { name: armedName });
+    await expect(chip).toBeVisible();
+    await expect(toolbar.getByRole("button", { name: armedName })).toHaveCount(0);
+
+    if (width < 500) await checkTouchTarget(chip);
+    await prompt.fill(draft);
+    await checkToolbar(4);
+    await chip.click();
+    fixture.push({ entries: [], docs: { "pi.live": { run: {} } } });
+    await expect(composer.getByRole("button", { name: "Stop agent" })).toBeVisible();
+    await checkToolbar(5);
   });
 }

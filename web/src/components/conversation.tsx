@@ -5,6 +5,7 @@ import {
   Fragment,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -33,7 +34,6 @@ import {
   EyeIcon,
   FolderIcon,
   PencilIcon,
-  PlusCircleIcon,
   UsersIcon,
   WrenchIcon,
   XCircleIcon,
@@ -1251,8 +1251,16 @@ export function Composer({
   activity: number;
 }) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [taskModes, setTaskModes] = useState<Record<string, TaskMode>>({});
-  const taskMode = taskModes[draftKey] ?? "continue";
+  const [armedTasks, setArmedTasks] = useState<Record<string, boolean>>({});
+  const newTaskArmed = armedTasks[draftKey] === true;
+
+  const [suggestion, setSuggestion] = useState<{
+    draftKey: string;
+    state: "selected" | "dismissed";
+  }>();
+
+  const commandListId = useId();
+  const commandOptionId = `${commandListId}-new`;
   const [sendingTasks, setSendingTasks] = useState<Record<string, boolean>>({});
   const sendingTask = sendingTasks[draftKey] === true;
 
@@ -1267,6 +1275,19 @@ export function Composer({
   const [images, setImages] = useState<Record<string, Attachment[]>>({});
   const [attachError, setAttachError] = useState("");
   const content = drafts[draftKey] ?? "";
+  const command = /^\/new(?=\s|$)\s*/.exec(content);
+  const prompt = command ? content.slice(command[0].length) : content;
+  const taskMode = command || newTaskArmed ? "new" : "continue";
+
+  const showSuggestion =
+    !pending &&
+    !sendingTask &&
+    (content === "/" || content === "/n" || content === "/ne") &&
+    !(suggestion?.draftKey === draftKey && suggestion.state === "dismissed");
+
+  const commandSelected =
+    showSuggestion && suggestion?.draftKey === draftKey && suggestion.state === "selected";
+
   const attachments = images[draftKey] ?? [];
   const field = useRef<HTMLTextAreaElement>(null);
   const area = useRef<HTMLDivElement>(null);
@@ -1337,11 +1358,32 @@ export function Composer({
     );
   }
 
+  function insertCommand() {
+    setDrafts((values) => ({ ...values, [draftKey]: "/new " }));
+    setSuggestion(undefined);
+    field.current?.focus();
+  }
+
+  function cancelNewTask() {
+    setArmedTasks((values) => ({ ...values, [draftKey]: false }));
+    field.current?.focus();
+  }
+
   async function submit() {
-    if ((!content.trim() && !attachments.length) || pending || sendingTask || input.reading) return;
+    if (pending || sendingTask || input.reading) return;
+
+    if (command && !prompt) {
+      setArmedTasks((values) => ({ ...values, [draftKey]: true }));
+      setDrafts((values) => ({ ...values, [draftKey]: "" }));
+      field.current?.focus();
+
+      return;
+    }
+
+    if (!prompt.trim() && !attachments.length) return;
 
     const requestId =
-      retry?.content === content &&
+      retry?.content === prompt &&
       retry.session === draftKey &&
       retry.taskMode === taskMode &&
       retry.attachments.length === attachments.length &&
@@ -1350,6 +1392,7 @@ export function Composer({
         : crypto.randomUUID();
 
     setRetry(null);
+    setSuggestion(undefined);
 
     setDrafts((values) => ({ ...values, [draftKey]: "" }));
     setImages((values) => ({ ...values, [draftKey]: [] }));
@@ -1359,23 +1402,27 @@ export function Composer({
 
     if (taskMode === "new") setSendingTasks((values) => ({ ...values, [draftKey]: true }));
 
-    const accepted = await onSend(content, requestId, attachments, taskMode).finally(() => {
+    const accepted = await onSend(prompt, requestId, attachments, taskMode).finally(() => {
       if (taskMode === "new") setSendingTasks((values) => ({ ...values, [draftKey]: false }));
     });
 
     if (accepted) {
-      if (taskMode === "new") setTaskModes((values) => ({ ...values, [draftKey]: "continue" }));
+      if (newTaskArmed) setArmedTasks((values) => ({ ...values, [draftKey]: false }));
 
       return;
     }
 
-    setRetry({ content, requestId, session: draftKey, taskMode, attachments });
+    setRetry({ content: prompt, requestId, session: draftKey, taskMode, attachments });
     setDrafts((values) => {
       const typed = values[draftKey] ?? "";
 
       return {
         ...values,
-        [draftKey]: typed.trim() ? `${typed}\n\n${content}` : content,
+        [draftKey]: !typed.trim()
+          ? content
+          : command
+            ? `${content}\n\n${typed}`
+            : `${typed}\n\n${content}`,
       };
     });
     setImages((values) => {
@@ -1388,7 +1435,6 @@ export function Composer({
   }
 
   const hasDraft = Boolean(content.trim() || attachments.length);
-  const newTaskArmed = taskMode === "new";
 
   return (
     <div ref={area} className={preview ? "composer-area preview-live" : "composer-area"}>
@@ -1430,33 +1476,108 @@ export function Composer({
           <label className="sr-only" htmlFor="prompt">
             Message your agent
           </label>
-          <Textarea
-            id="prompt"
-            name="prompt"
-            ref={field}
-            rows={1}
-            placeholder={running ? "Steer the running turn…" : "Ask dolly…"}
-            value={content}
-            maxLength={32768}
-            disabled={pending}
-            onChange={(event) => setDrafts({ ...drafts, [draftKey]: event.target.value })}
-            onPaste={input.onPaste}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
+          <div className="composer-prompt">
+            {newTaskArmed && (
+              <button
+                type="button"
+                className="composer-task-chip"
+                aria-label="New task armed, press to cancel"
+                disabled={pending || sendingTask}
+                onClick={cancelNewTask}
+              >
+                <span>
+                  New task <XMarkIcon aria-hidden="true" />
+                </span>
+              </button>
+            )}
+            <Textarea
+              id="prompt"
+              name="prompt"
+              ref={field}
+              rows={1}
+              placeholder={running ? "Steer the running turn…" : "Ask dolly…"}
+              aria-controls={showSuggestion ? commandListId : undefined}
+              aria-activedescendant={commandSelected ? commandOptionId : undefined}
+              value={content}
+              maxLength={32768}
+              disabled={pending}
+              onChange={(event) => {
+                setDrafts({ ...drafts, [draftKey]: event.target.value });
+                setSuggestion(undefined);
+              }}
+              onPaste={input.onPaste}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
 
-              if (event.key === "Escape" && running && !event.repeat) {
-                event.preventDefault();
-                escape();
+                if (showSuggestion) {
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setSuggestion({ draftKey, state: "selected" });
 
-                return;
-              }
+                    return;
+                  }
 
-              if (event.key === "Enter" && !event.shiftKey) {
-                event.preventDefault();
-                void submit();
-              }
-            }}
-          />
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setSuggestion({ draftKey, state: "dismissed" });
+
+                    return;
+                  }
+
+                  if (commandSelected && event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    insertCommand();
+
+                    return;
+                  }
+                }
+
+                if (
+                  newTaskArmed &&
+                  !content &&
+                  !sendingTask &&
+                  (event.key === "Escape" || event.key === "Backspace")
+                ) {
+                  event.preventDefault();
+                  cancelNewTask();
+
+                  return;
+                }
+
+                if (event.key === "Escape" && running && !event.repeat) {
+                  event.preventDefault();
+                  escape();
+
+                  return;
+                }
+
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void submit();
+                }
+              }}
+            />
+          </div>
+          {showSuggestion && (
+            <div
+              className="composer-commands"
+              id={commandListId}
+              role="listbox"
+              aria-label="Slash commands"
+            >
+              <button
+                type="button"
+                role="option"
+                tabIndex={-1}
+                id={commandOptionId}
+                aria-selected={commandSelected}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={insertCommand}
+              >
+                <code>/new</code> <span>Start a new task</span>
+              </button>
+            </div>
+          )}
           <div className="composer-toolbar">
             <AttachButton
               disabled={pending || input.reading}
@@ -1479,39 +1600,6 @@ export function Composer({
             />
             {modelControl}
             <div className="composer-actions">
-              <button
-                type="button"
-                className="composer-task-mode"
-                aria-label="New task"
-                aria-description={
-                  newTaskArmed
-                    ? "New task armed. Press to switch to Continue."
-                    : "Current mode: Continue."
-                }
-                aria-pressed={newTaskArmed}
-                title={newTaskArmed ? "Switch to Continue" : "Start a new task with the next send"}
-                disabled={pending || sendingTask}
-                onClick={() =>
-                  setTaskModes((values) => ({
-                    ...values,
-                    [draftKey]: newTaskArmed ? "continue" : "new",
-                  }))
-                }
-              >
-                {newTaskArmed ? (
-                  <>
-                    <span className="composer-task-mode-full">New task</span>
-                    <span className="composer-task-mode-short">New</span>
-                    <XMarkIcon aria-hidden="true" />
-                  </>
-                ) : (
-                  <>
-                    <PlusCircleIcon aria-hidden="true" />
-                    <span className="composer-task-mode-full">New task</span>
-                    <span className="composer-task-mode-short">Task</span>
-                  </>
-                )}
-              </button>
               {running && (
                 <button
                   type="button"
