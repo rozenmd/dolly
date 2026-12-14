@@ -5484,3 +5484,322 @@ label.connection-row {
     display: flex;
   }
 }
+
+.settings-page:has(.instructions) .settings-nav .nav-row,
+.settings-nav a[href="/settings/instructions"] {
+  min-height: 44px;
+}
+.instructions .settings-section {
+  max-width: 880px;
+  overflow-wrap: anywhere;
+}
+.instructions h2,
+.instructions-dialog h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.instructions h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.instructions h2,
+.instructions h3,
+.instructions p {
+  margin: 0;
+}
+.instructions .settings-description {
+  margin: 6px 0 18px;
+}
+.instructions-group > h2 {
+  margin: 0 0 8px;
+}
+.instructions .settings-card {
+  min-width: 0;
+}
+.instructions .instructions-scope-list {
+  padding: 0;
+  gap: 0;
+  list-style: none;
+}
+.instructions-scope-list li + li {
+  border-top: 1px solid var(--line);
+}
+.instructions-scope-link,
+.instructions-index-link,
+.instructions-panel-link {
+  color: inherit;
+  text-decoration: none;
+  min-height: 44px;
+  border-radius: 8px;
+}
+.instructions-scope-link {
+  padding: 12px 16px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+.instructions-scope-link small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+.instructions-scope-link:hover,
+.instructions-index-link:hover,
+.instructions-panel-link:hover {
+  background: rgb(255 255 255 / 5%);
+}
+.instructions-index-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  margin: -8px 0 8px -10px;
+  color: var(--muted);
+}
+.instructions-application {
+  border-inline-start: 3px solid #647b9e;
+}
+.instructions-application p {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.instructions-application strong {
+  color: #ddd;
+}
+.instructions-panels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #191919;
+}
+.instructions-panel-link {
+  display: grid;
+  place-items: center;
+  padding: 0 16px;
+}
+.instructions-panel-link[aria-current="page"] {
+  background: #303030;
+  font-weight: 600;
+  box-shadow: inset 0 -2px #94a9cc;
+}
+.instructions :is(a, button, input, textarea, select, summary):focus-visible,
+.instructions-dialog :is(button, input):focus-visible {
+  outline: 2px solid #a9c8ff;
+  outline-offset: 2px;
+}
+.instructions-file-header,
+.instructions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.instructions-file-header {
+  justify-content: space-between;
+}
+.instructions :is(button, input, select),
+.instructions-dialog :is(button, input),
+.instructions-conflict summary {
+  min-height: 44px;
+}
+.instructions-dialog {
+  overflow-wrap: anywhere;
+}
+.instructions input,
+.instructions select,
+.instructions-dialog input {
+  width: 100%;
+  min-width: 0;
+}
+.instructions-editor .instructions-actions,
+.instructions-dialog .instructions-actions {
+  margin-top: 8px;
+}
+.instructions-dialog p {
+  line-height: 1.5;
+}
+.instructions .instructions-badge {
+  display: inline-block;
+  border: 1px solid #464646;
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 12px;
+  color: #ddd;
+}
+.instructions-meta {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.instructions-meta.error-text {
+  color: var(--red);
+}
+.instructions textarea.instructions-markdown {
+  min-height: 230px;
+  width: 100%;
+  resize: vertical;
+  font-family: ui-monospace, monospace;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.instructions textarea[aria-invalid="true"] {
+  border-color: var(--red);
+}
+.instructions pre {
+  margin: 0;
+  min-width: 0;
+  max-height: 24rem;
+  overflow: auto;
+  padding: 12px;
+  background: #161616;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font:
+    13px/1.55 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.instructions-message,
+.instructions-conflict,
+.instructions-diff {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  min-width: 0;
+}
+.instructions-conflict {
+  background: #29221a;
+  border: 1px solid #695237;
+  border-radius: 8px;
+  padding: 12px;
+  margin: 4px 0;
+}
+.instructions-conflict details {
+  width: 100%;
+  min-width: 0;
+}
+.instructions-conflict summary {
+  padding: 12px 4px;
+  cursor: pointer;
+}
+.instructions-feedback {
+  color: #b5d4b9;
+}
+.instructions-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.instructions-revision-picker {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+}
+.instructions-diff {
+  justify-items: stretch;
+  margin-block: 8px;
+}
+.instructions-diff-table {
+  table-layout: fixed;
+  width: 100%;
+  border-collapse: collapse;
+  background: #161616;
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+}
+.instructions-diff-table :is(td, th) {
+  padding: 3px 5px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.instructions-diff-table td div {
+  display: flex;
+  gap: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.instructions-diff-table :is(.instructions-diff-sign, .instructions-diff-number) {
+  color: #acacac;
+  flex: none;
+}
+.instructions-diff-table .instructions-diff-number {
+  min-width: 3ch;
+}
+.instructions-diff-table :is(td, tr)[data-sign="+"] {
+  background: #1d3024;
+}
+.instructions-diff-table :is(td, tr)[data-sign="−"] {
+  background: #342223;
+}
+.instructions-diff-table .instructions-diff-fold {
+  text-align: center;
+  color: var(--muted);
+}
+.instructions-diff-table:not(.split) th:nth-child(-n + 2) {
+  width: 6ch;
+}
+.instructions-diff-table.phone {
+  display: none;
+}
+.instructions-more {
+  justify-self: start;
+}
+.instructions-effective-list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.instructions-reset {
+  margin-top: 24px;
+}
+@media (max-width: 760px) {
+  .settings-page:has(.instructions) .settings-nav {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: 3px;
+  }
+  .settings-page:has(.instructions) .settings-nav :is(.settings-nav-heading, a:first-child) {
+    grid-column: 1 / -1;
+    margin-block: 0;
+  }
+  .settings-page:has(.instructions) .settings-nav .nav-row {
+    font-size: 12px;
+    gap: 4px;
+    overflow-wrap: anywhere;
+  }
+  .settings-page:has(.instructions) .settings-main {
+    padding: 22px 14px;
+  }
+  .instructions-panels {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .instructions-panel-link {
+    padding: 0 4px;
+  }
+  .instructions-sources {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .instructions-diff-table.phone {
+    display: table;
+  }
+  .instructions-diff-table.split,
+  .instructions-diff-toggle {
+    display: none;
+  }
+}
+
+.instructions-dialog .icon-button {
+  min-width: 44px;
+  flex-shrink: 0;
+}

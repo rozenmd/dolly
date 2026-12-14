@@ -18,6 +18,7 @@ import { Route as SettingsAccountRouteImport } from './routes/settings/account'
 import { Route as SettingsAutomationsRouteImport } from './routes/settings/automations'
 import { Route as SettingsConnectionsRouteImport } from './routes/settings/connections'
 import { Route as SettingsGithubRouteImport } from './routes/settings/github'
+import { Route as SettingsInstructionsRouteImport } from './routes/settings/instructions'
 import { Route as SettingsModelsRouteImport } from './routes/settings/models'
 import { Route as SettingsRepositoriesRouteImport } from './routes/settings/repositories'
 import { Route as SettingsSessionObjectsRouteImport } from './routes/settings/session-objects'
@@ -25,7 +26,11 @@ import { Route as SettingsSlackRouteImport } from './routes/settings/slack'
 import { Route as AppIssuesIndexRouteImport } from './routes/_app/issues.index'
 import { Route as AppIssuesKeyRouteImport } from './routes/_app/issues.$key'
 import { Route as AppSessionSessionIdRouteImport } from './routes/_app/session.$sessionId'
+import { Route as SettingsInstructionsIndexRouteImport } from './routes/settings/instructions/index'
+import { Route as SettingsInstructionsChiefRouteImport } from './routes/settings/instructions/chief'
+import { Route as SettingsInstructionsGlobalRouteImport } from './routes/settings/instructions/global'
 import { Route as AppWorkspaceWorkspaceIdIndexRouteImport } from './routes/_app/workspace.$workspaceId.index'
+import { Route as SettingsInstructionsOrchestratorIdRouteImport } from './routes/settings/instructions/orchestrator/$id'
 import { Route as AppWorkspaceWorkspaceIdSessionSessionIdRouteImport } from './routes/_app/workspace.$workspaceId.session.$sessionId'
 
 const AppRoute = AppRouteImport.update({
@@ -72,6 +77,11 @@ const SettingsGithubRoute = SettingsGithubRouteImport.update({
   path: '/github',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsInstructionsRoute = SettingsInstructionsRouteImport.update({
+  id: '/instructions',
+  path: '/instructions',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsModelsRoute = SettingsModelsRouteImport.update({
   id: '/models',
   path: '/models',
@@ -107,11 +117,35 @@ const AppSessionSessionIdRoute = AppSessionSessionIdRouteImport.update({
   path: '/session/$sessionId',
   getParentRoute: () => AppRoute,
 } as any)
+const SettingsInstructionsIndexRoute =
+  SettingsInstructionsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => SettingsInstructionsRoute,
+  } as any)
+const SettingsInstructionsChiefRoute =
+  SettingsInstructionsChiefRouteImport.update({
+    id: '/chief',
+    path: '/chief',
+    getParentRoute: () => SettingsInstructionsRoute,
+  } as any)
+const SettingsInstructionsGlobalRoute =
+  SettingsInstructionsGlobalRouteImport.update({
+    id: '/global',
+    path: '/global',
+    getParentRoute: () => SettingsInstructionsRoute,
+  } as any)
 const AppWorkspaceWorkspaceIdIndexRoute =
   AppWorkspaceWorkspaceIdIndexRouteImport.update({
     id: '/workspace/$workspaceId/',
     path: '/workspace/$workspaceId/',
     getParentRoute: () => AppRoute,
+  } as any)
+const SettingsInstructionsOrchestratorIdRoute =
+  SettingsInstructionsOrchestratorIdRouteImport.update({
+    id: '/orchestrator/$id',
+    path: '/orchestrator/$id',
+    getParentRoute: () => SettingsInstructionsRoute,
   } as any)
 const AppWorkspaceWorkspaceIdSessionSessionIdRoute =
   AppWorkspaceWorkspaceIdSessionSessionIdRouteImport.update({
@@ -128,6 +162,7 @@ export interface FileRoutesByFullPath {
   '/settings/automations': typeof SettingsAutomationsRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/github': typeof SettingsGithubRoute
+  '/settings/instructions': typeof SettingsInstructionsRouteWithChildren
   '/settings/models': typeof SettingsModelsRoute
   '/settings/repositories': typeof SettingsRepositoriesRoute
   '/settings/session-objects': typeof SettingsSessionObjectsRoute
@@ -135,7 +170,11 @@ export interface FileRoutesByFullPath {
   '/settings/': typeof SettingsIndexRoute
   '/issues/$key': typeof AppIssuesKeyRoute
   '/session/$sessionId': typeof AppSessionSessionIdRoute
+  '/settings/instructions/chief': typeof SettingsInstructionsChiefRoute
+  '/settings/instructions/global': typeof SettingsInstructionsGlobalRoute
   '/issues/': typeof AppIssuesIndexRoute
+  '/settings/instructions/': typeof SettingsInstructionsIndexRoute
+  '/settings/instructions/orchestrator/$id': typeof SettingsInstructionsOrchestratorIdRoute
   '/workspace/$workspaceId/': typeof AppWorkspaceWorkspaceIdIndexRoute
   '/workspace/$workspaceId/session/$sessionId': typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -153,7 +192,11 @@ export interface FileRoutesByTo {
   '/settings': typeof SettingsIndexRoute
   '/issues/$key': typeof AppIssuesKeyRoute
   '/session/$sessionId': typeof AppSessionSessionIdRoute
+  '/settings/instructions/chief': typeof SettingsInstructionsChiefRoute
+  '/settings/instructions/global': typeof SettingsInstructionsGlobalRoute
   '/issues': typeof AppIssuesIndexRoute
+  '/settings/instructions': typeof SettingsInstructionsIndexRoute
+  '/settings/instructions/orchestrator/$id': typeof SettingsInstructionsOrchestratorIdRoute
   '/workspace/$workspaceId': typeof AppWorkspaceWorkspaceIdIndexRoute
   '/workspace/$workspaceId/session/$sessionId': typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -166,6 +209,7 @@ export interface FileRoutesById {
   '/settings/automations': typeof SettingsAutomationsRoute
   '/settings/connections': typeof SettingsConnectionsRoute
   '/settings/github': typeof SettingsGithubRoute
+  '/settings/instructions': typeof SettingsInstructionsRouteWithChildren
   '/settings/models': typeof SettingsModelsRoute
   '/settings/repositories': typeof SettingsRepositoriesRoute
   '/settings/session-objects': typeof SettingsSessionObjectsRoute
@@ -174,7 +218,11 @@ export interface FileRoutesById {
   '/settings/': typeof SettingsIndexRoute
   '/_app/issues/$key': typeof AppIssuesKeyRoute
   '/_app/session/$sessionId': typeof AppSessionSessionIdRoute
+  '/settings/instructions/chief': typeof SettingsInstructionsChiefRoute
+  '/settings/instructions/global': typeof SettingsInstructionsGlobalRoute
   '/_app/issues/': typeof AppIssuesIndexRoute
+  '/settings/instructions/': typeof SettingsInstructionsIndexRoute
+  '/settings/instructions/orchestrator/$id': typeof SettingsInstructionsOrchestratorIdRoute
   '/_app/workspace/$workspaceId/': typeof AppWorkspaceWorkspaceIdIndexRoute
   '/_app/workspace/$workspaceId/session/$sessionId': typeof AppWorkspaceWorkspaceIdSessionSessionIdRoute
 }
@@ -188,6 +236,7 @@ export interface FileRouteTypes {
     | '/settings/automations'
     | '/settings/connections'
     | '/settings/github'
+    | '/settings/instructions'
     | '/settings/models'
     | '/settings/repositories'
     | '/settings/session-objects'
@@ -195,7 +244,11 @@ export interface FileRouteTypes {
     | '/settings/'
     | '/issues/$key'
     | '/session/$sessionId'
+    | '/settings/instructions/chief'
+    | '/settings/instructions/global'
     | '/issues/'
+    | '/settings/instructions/'
+    | '/settings/instructions/orchestrator/$id'
     | '/workspace/$workspaceId/'
     | '/workspace/$workspaceId/session/$sessionId'
   fileRoutesByTo: FileRoutesByTo
@@ -213,7 +266,11 @@ export interface FileRouteTypes {
     | '/settings'
     | '/issues/$key'
     | '/session/$sessionId'
+    | '/settings/instructions/chief'
+    | '/settings/instructions/global'
     | '/issues'
+    | '/settings/instructions'
+    | '/settings/instructions/orchestrator/$id'
     | '/workspace/$workspaceId'
     | '/workspace/$workspaceId/session/$sessionId'
   id:
@@ -225,6 +282,7 @@ export interface FileRouteTypes {
     | '/settings/automations'
     | '/settings/connections'
     | '/settings/github'
+    | '/settings/instructions'
     | '/settings/models'
     | '/settings/repositories'
     | '/settings/session-objects'
@@ -233,7 +291,11 @@ export interface FileRouteTypes {
     | '/settings/'
     | '/_app/issues/$key'
     | '/_app/session/$sessionId'
+    | '/settings/instructions/chief'
+    | '/settings/instructions/global'
     | '/_app/issues/'
+    | '/settings/instructions/'
+    | '/settings/instructions/orchestrator/$id'
     | '/_app/workspace/$workspaceId/'
     | '/_app/workspace/$workspaceId/session/$sessionId'
   fileRoutesById: FileRoutesById
@@ -308,6 +370,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsGithubRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/instructions': {
+      id: '/settings/instructions'
+      path: '/instructions'
+      fullPath: '/settings/instructions'
+      preLoaderRoute: typeof SettingsInstructionsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/models': {
       id: '/settings/models'
       path: '/models'
@@ -357,12 +426,40 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSessionSessionIdRouteImport
       parentRoute: typeof AppRoute
     }
+    '/settings/instructions/': {
+      id: '/settings/instructions/'
+      path: '/'
+      fullPath: '/settings/instructions/'
+      preLoaderRoute: typeof SettingsInstructionsIndexRouteImport
+      parentRoute: typeof SettingsInstructionsRoute
+    }
+    '/settings/instructions/chief': {
+      id: '/settings/instructions/chief'
+      path: '/chief'
+      fullPath: '/settings/instructions/chief'
+      preLoaderRoute: typeof SettingsInstructionsChiefRouteImport
+      parentRoute: typeof SettingsInstructionsRoute
+    }
+    '/settings/instructions/global': {
+      id: '/settings/instructions/global'
+      path: '/global'
+      fullPath: '/settings/instructions/global'
+      preLoaderRoute: typeof SettingsInstructionsGlobalRouteImport
+      parentRoute: typeof SettingsInstructionsRoute
+    }
     '/_app/workspace/$workspaceId/': {
       id: '/_app/workspace/$workspaceId/'
       path: '/workspace/$workspaceId'
       fullPath: '/workspace/$workspaceId/'
       preLoaderRoute: typeof AppWorkspaceWorkspaceIdIndexRouteImport
       parentRoute: typeof AppRoute
+    }
+    '/settings/instructions/orchestrator/$id': {
+      id: '/settings/instructions/orchestrator/$id'
+      path: '/orchestrator/$id'
+      fullPath: '/settings/instructions/orchestrator/$id'
+      preLoaderRoute: typeof SettingsInstructionsOrchestratorIdRouteImport
+      parentRoute: typeof SettingsInstructionsRoute
     }
     '/_app/workspace/$workspaceId/session/$sessionId': {
       id: '/_app/workspace/$workspaceId/session/$sessionId'
@@ -397,11 +494,30 @@ const AppRouteChildren: AppRouteChildren = {
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
 
+interface SettingsInstructionsRouteChildren {
+  SettingsInstructionsChiefRoute: typeof SettingsInstructionsChiefRoute
+  SettingsInstructionsGlobalRoute: typeof SettingsInstructionsGlobalRoute
+  SettingsInstructionsIndexRoute: typeof SettingsInstructionsIndexRoute
+  SettingsInstructionsOrchestratorIdRoute: typeof SettingsInstructionsOrchestratorIdRoute
+}
+
+const SettingsInstructionsRouteChildren: SettingsInstructionsRouteChildren = {
+  SettingsInstructionsChiefRoute: SettingsInstructionsChiefRoute,
+  SettingsInstructionsGlobalRoute: SettingsInstructionsGlobalRoute,
+  SettingsInstructionsIndexRoute: SettingsInstructionsIndexRoute,
+  SettingsInstructionsOrchestratorIdRoute:
+    SettingsInstructionsOrchestratorIdRoute,
+}
+
+const SettingsInstructionsRouteWithChildren =
+  SettingsInstructionsRoute._addFileChildren(SettingsInstructionsRouteChildren)
+
 interface SettingsRouteChildren {
   SettingsAccountRoute: typeof SettingsAccountRoute
   SettingsAutomationsRoute: typeof SettingsAutomationsRoute
   SettingsConnectionsRoute: typeof SettingsConnectionsRoute
   SettingsGithubRoute: typeof SettingsGithubRoute
+  SettingsInstructionsRoute: typeof SettingsInstructionsRouteWithChildren
   SettingsModelsRoute: typeof SettingsModelsRoute
   SettingsRepositoriesRoute: typeof SettingsRepositoriesRoute
   SettingsSessionObjectsRoute: typeof SettingsSessionObjectsRoute
@@ -414,6 +530,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsAutomationsRoute: SettingsAutomationsRoute,
   SettingsConnectionsRoute: SettingsConnectionsRoute,
   SettingsGithubRoute: SettingsGithubRoute,
+  SettingsInstructionsRoute: SettingsInstructionsRouteWithChildren,
   SettingsModelsRoute: SettingsModelsRoute,
   SettingsRepositoriesRoute: SettingsRepositoriesRoute,
   SettingsSessionObjectsRoute: SettingsSessionObjectsRoute,
