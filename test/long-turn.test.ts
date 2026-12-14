@@ -14,6 +14,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CHIEF_KEY } from "../src/chief";
 import { Agent } from "../src/agent";
 import { GitHubThreads } from "../src/github-inbox";
+import { SlackThreads } from "../src/slack-inbox";
+import { AutomationRunDoc } from "../src/automations";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
 import { agentFor } from "../src/session-home";
 import { isObjectSessionId } from "../src/session-id";
@@ -602,13 +604,16 @@ async function instructionStatus(id: string, action: "context" | "reset" = "cont
   return response.json<{ status: string; epoch: number; appliedAt: number | null }>();
 }
 
-async function finished(id: string, text: string) {
+async function finished(id: string, text: string, timeout?: number) {
   await expect
-    .poll(async () => {
-      const snapshot = await readSession(id);
+    .poll(
+      async () => {
+        const snapshot = await readSession(id);
 
-      return live(snapshot)?.run === undefined && JSON.stringify(snapshot.entries).includes(text);
-    })
+        return live(snapshot)?.run === undefined && JSON.stringify(snapshot.entries).includes(text);
+      },
+      { timeout },
+    )
     .toBe(true);
 }
 
@@ -866,6 +871,293 @@ it.each([false, true])(
     expect(JSON.stringify(requests[1])).toContain("Keep this history");
   },
 );
+
+it.each([false, true])(
+  "starts a fresh own-object child when provenance stalls (own-object parent=%s)",
+  async (remoteParent) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(true, undefined, { orchestrator: remoteParent });
+    const root = await claudeSession(true);
+    expect(isObjectSessionId(root)).toBe(remoteParent);
+    const parent = await agentFor(env, root);
+    const policy = "SENTINEL_STALLED_OWNER_GLOBAL";
+    const crew = "SENTINEL_STALLED_OWNER_CREW";
+    await editInstruction(root, "global", "AGENTS", null, policy);
+
+    const scope = remoteParent
+      ? instructions.scopeKeyForObject(root)
+      : await runInDurableObject(owner, async (agent) => {
+          const local = await agent["conversationOf"](root);
+
+          if (local === undefined) throw new Error("No local parent");
+
+          return instructions.scopeKeyForLocal(local);
+        });
+
+    await editInstruction(root, scope, "CREW", null, crew);
+
+    let providerAt: number | undefined;
+
+    const requests = capturePolicyPayloads(() => {
+      providerAt = Date.now();
+
+      return claude([{ type: "text", text: "Child started during stall" }], "end_turn");
+    });
+
+    const stall = <T>(value: T) => new Promise<T>((resolve) => setTimeout(resolve, 52_000, value));
+
+    const provenance = vi
+      .spyOn(Agent.prototype, "instructionProvenance")
+      .mockImplementation(() =>
+        stall({ allowed: false, uncertain: true, reason: "simulated owner stall" }),
+      );
+
+    let transportAt: number | undefined;
+    const transportReceiver: { ownerClaudeTransport(): string | Promise<string> } = Agent.prototype;
+
+    const transport = vi.spyOn(transportReceiver, "ownerClaudeTransport").mockImplementation(() => {
+      transportAt = Date.now();
+
+      return stall("direct");
+    });
+
+    const child = await parent.spawnChild(root, {
+      content: "Start during the simulated owner stall",
+      requestId: crypto.randomUUID(),
+    });
+
+    if (!child || "error" in child) throw new Error(JSON.stringify(child));
+    expect(isObjectSessionId(child.id)).toBe(true);
+    await finished(child.id, "Child started during stall", 7_000);
+    expect(provenance).not.toHaveBeenCalled();
+    expect(transport).toHaveBeenCalledTimes(1);
+
+    if (transportAt === undefined || providerAt === undefined)
+      throw new Error("No request timings");
+    expect(providerAt - transportAt).toBeGreaterThanOrEqual(1_490);
+    expect(providerAt - transportAt).toBeLessThan(3_000);
+    expect(requests).toHaveLength(1);
+    expect(occurrences(requests[0], policy)).toBe(1);
+    expect(occurrences(requests[0], crew)).toBe(1);
+
+    transport.mockRestore();
+    provenance.mockRestore();
+    const lookup = vi.spyOn(Agent.prototype, "instructionProvenance");
+    const worker = await agentFor(env, child.id);
+
+    const grandchild = await worker.spawnChild(child.id, {
+      content: "This worker's child does not inherit the grandparent's CREW",
+      requestId: crypto.randomUUID(),
+    });
+
+    if (!grandchild || "error" in grandchild) throw new Error(JSON.stringify(grandchild));
+    await finished(grandchild.id, "Child started during stall");
+    expect(occurrences(requests[1], policy)).toBe(1);
+    expect(occurrences(requests[1], crew)).toBe(0);
+    expect(lookup).not.toHaveBeenCalled();
+    await prompt(child.id, "The grant cannot cover a follow-up");
+    await expect.poll(() => requests.length).toBe(3);
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(child.id);
+  },
+);
+
+it.each(["timeout", "rejection", "uncertain", "legacy root", "old positive"] as const)(
+  "uses the adoption fallback for %s",
+  async (failure) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(true);
+    const root = await claudeSession();
+
+    if (failure === "legacy root") {
+      await runInDurableObject(owner, async (agent, state) => {
+        const local = await agent["conversationOf"](root);
+
+        if (local === undefined) throw new Error("Missing legacy conversation");
+        await state.storage.delete(`session-alias:${local}`);
+      });
+    }
+
+    const refused = failure === "uncertain" || failure === "old positive";
+
+    if (refused)
+      vi.spyOn(Agent.prototype, "childRunFailed").mockResolvedValue({
+        ok: false,
+        retry: false,
+        error: "The parent is not listening in this fixture",
+      });
+    const policy = "SENTINEL_LEGACY_ADOPTION_POLICY";
+    await editInstruction(root, "global", "AGENTS", null, policy);
+
+    const adopt = Agent.prototype.adopt;
+
+    const oldHost = vi.spyOn(Agent.prototype, "adopt").mockImplementation(function (
+      this: Agent,
+      input,
+    ) {
+      const { spawnInstructionGrant: _unknownToOldHost, ...oldFormat } = input;
+
+      return adopt.call(this, oldFormat);
+    });
+
+    const real = Agent.prototype.instructionProvenance;
+    const attempts: number[] = [];
+    const unavailable = { allowed: false, uncertain: true, reason: "No known origin" };
+    const late = Promise.withResolvers<Awaited<ReturnType<Agent["instructionProvenance"]>>>();
+    vi.spyOn(Agent.prototype, "instructionProvenance").mockImplementation(function (
+      this: Agent,
+      id,
+    ) {
+      attempts.push(Date.now());
+
+      if (attempts.length > 1 || failure === "legacy root") return real.call(this, id);
+
+      if (failure === "timeout") return late.promise;
+
+      if (failure === "rejection")
+        return Promise.reject(new Error("Simulated transient RPC rejection"));
+
+      return Promise.resolve(
+        failure === "old positive"
+          ? { allowed: true, reason: "Old owner's unchecked worker lineage" }
+          : unavailable,
+      );
+    });
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "One model answer" }], "end_turn"),
+    );
+
+    const input = { content: "One original child submission", requestId: crypto.randomUUID() };
+
+    try {
+      const child = await owner.spawnChild(root, input);
+
+      if (!child || "error" in child) throw new Error(JSON.stringify(child));
+      const sentGrant = oldHost.mock.calls[0]?.[0].spawnInstructionGrant;
+
+      if (failure === "legacy root") expect(sentGrant).toBeUndefined();
+      else expect(sentGrant).toBeDefined();
+      const stub = await agentFor(env, child.id);
+
+      const persisted = await runInDurableObject(stub, (_, state) =>
+        state.storage.get("session-home:adopted"),
+      );
+
+      expect(persisted).not.toHaveProperty("spawnInstructionGrant");
+
+      if (refused) {
+        await expect
+          .poll(async () => live(await readSession(child.id))?.runFailure?.detail)
+          .toContain("instruction files are unavailable");
+        expect(attempts).toHaveLength(1);
+        expect(requests).toHaveLength(0);
+
+        return;
+      }
+
+      await finished(child.id, "One model answer", 6_000);
+      expect(attempts).toHaveLength(failure === "legacy root" ? 1 : 2);
+
+      if (failure !== "legacy root") {
+        const [first, second] = attempts;
+
+        if (first === undefined || second === undefined) throw new Error("Retry did not run");
+        expect(second - first).toBeGreaterThanOrEqual(failure === "timeout" ? 1_590 : 90);
+      }
+
+      expect(await owner.spawnChild(root, input)).toMatchObject({ id: child.id });
+      expect(requests).toHaveLength(1);
+      expect(occurrences(requests[0], input.content)).toBe(1);
+      expect(occurrences(requests[0], policy)).toBe(1);
+    } finally {
+      late.resolve(unavailable);
+    }
+  },
+);
+
+it("does not refresh an expired grant when the original claim repairs begin", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(true, undefined, { web: true });
+  const root = await claudeSession();
+  const policy = "SENTINEL_RESOLVED_AFTER_EXPIRY";
+  await editInstruction(root, "global", "AGENTS", null, policy);
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Started after checking provenance" }], "end_turn"),
+  );
+
+  const input = { content: "Retry original begin", requestId: crypto.randomUUID() };
+  const adopt = vi.spyOn(Agent.prototype, "adopt");
+  const provenance = vi.spyOn(Agent.prototype, "instructionProvenance");
+  vi.spyOn(Agent.prototype, "begin").mockResolvedValueOnce({
+    error: "Simulated interrupted begin",
+  });
+  const parent = await agentFor(env, root);
+  expect(await parent.spawnChild(root, input)).toMatchObject({
+    error: "Simulated interrupted begin",
+  });
+  const original = adopt.mock.calls[0]?.[0].spawnInstructionGrant;
+
+  if (original === undefined) throw new Error("Original grant missing");
+  const currentTime = Date.now;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => currentTime() + 31_000);
+
+  try {
+    const child = await parent.spawnChild(root, input);
+    expect(child).toMatchObject({ id: original.child });
+    await finished(original.child, "Started after checking provenance");
+    expect(adopt).toHaveBeenCalledTimes(2);
+    expect(adopt.mock.calls[1]?.[0].spawnInstructionGrant).toBeUndefined();
+    expect(provenance).toHaveBeenCalledExactlyOnceWith(original.child);
+    expect(requests).toHaveLength(1);
+    expect(occurrences(requests[0], policy)).toBe(1);
+
+    const persisted = await runInDurableObject(await agentFor(env, original.child), (_, state) =>
+      state.storage.get("session-home:adopted"),
+    );
+
+    expect(persisted).toMatchObject({ spawnInstructionGrant: original });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("does not use a grant for another prompt admitted under the begin request ID", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(true);
+  const root = await claudeSession();
+  const policy = "SENTINEL_NOT_FOR_REPLACED_BEGIN";
+  await editInstruction(root, "global", "AGENTS", null, policy);
+  const begin = Agent.prototype.begin;
+  vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async function (this: Agent, input) {
+    if (input.kind !== undefined && input.kind !== "worker")
+      throw new Error("Expected worker begin");
+    await this.deliver({ requestId: input.requestId, content: "Different content, same key" });
+
+    return begin.call(this, input);
+  });
+
+  const provenance = vi.spyOn(Agent.prototype, "instructionProvenance").mockResolvedValue({
+    allowed: false,
+    reason: "No owner policy for this fixture",
+  });
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Answered without the grant" }], "end_turn"),
+  );
+
+  const child = await owner.spawnChild(root, {
+    requestId: crypto.randomUUID(),
+    content: "The original begin",
+  });
+
+  if (!child || "error" in child) throw new Error(JSON.stringify(child));
+  await finished(child.id, "Answered without the grant");
+  expect(provenance).toHaveBeenCalledExactlyOnceWith(child.id);
+  expect(requests).toHaveLength(1);
+  expect(occurrences(requests[0], "Different content, same key")).toBe(1);
+  expect(occurrences(requests[0], policy)).toBe(0);
+});
 
 it("blocks generation when a new session host borrows provenance from an old owner", async () => {
   const owner = env.AGENT.getByName("owner");
@@ -1311,6 +1603,76 @@ it.each([
       ]),
     });
     expect(provenance).toHaveBeenCalledTimes(legacy ? 1 : 0);
+  },
+);
+
+it.each(["automation", "slack", "github-review"] as const)(
+  "drops spoofed facts from a %s root",
+  async (origin) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(true);
+    const root = await claudeSession(true);
+
+    const local = await runInDurableObject(owner, async (agent) => {
+      const id = await agent["conversationOf"](root);
+
+      if (id === undefined) throw new Error("Missing root");
+      await agent["harness"].commit(async (tx) => {
+        if (origin === "automation")
+          (await tx.doc(AutomationRunDoc, id)).run = {
+            automationId: "fixture",
+            name: "Fixture",
+            trigger: "manual",
+            mcpServers: [],
+          };
+
+        if (origin === "slack") (await tx.doc(SlackThreads)).threads["C1:1.0"] = { id, events: {} };
+
+        if (origin === "github-review")
+          (await tx.doc(GitHubThreads)).threads["review:octo/dolly#42"] = { id, events: {} };
+      }, BACKGROUND_CONTEXT);
+
+      return id;
+    });
+
+    const global = "SENTINEL_EXCLUDED_GLOBAL";
+    const crew = "SENTINEL_EXCLUDED_CREW";
+    const note = "SENTINEL_EXCLUDED_NOTE";
+    const scope = instructions.scopeKeyForLocal(local);
+    await editInstruction(root, "global", "AGENTS", null, global);
+    await editInstruction(root, scope, "CREW", null, crew);
+    await editInstruction(root, scope, "NOTES", null, note, "agent");
+    const adopt = vi.spyOn(Agent.prototype, "adopt");
+    const provenance = vi.spyOn(Agent.prototype, "instructionProvenance");
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "Responded unscoped" }], "end_turn"),
+    );
+
+    const requestId = crypto.randomUUID();
+
+    const claimed = {
+      requestId,
+      content: "A child from an excluded root",
+      spawnInstructionGrant: {
+        parent: String(local),
+        requestId,
+        expiresAt: Date.now() + 60_000,
+        parentLeader: scope,
+      },
+    };
+
+    const child = await owner.spawnChild(root, claimed);
+
+    if (!child || "error" in child) throw new Error(JSON.stringify(child));
+    expect(isObjectSessionId(child.id)).toBe(true);
+    await finished(child.id, "Responded unscoped");
+    expect(adopt.mock.calls[0]?.[0]).toMatchObject({ inheritedInstructionExclusion: origin });
+    expect(adopt.mock.calls[0]?.[0].spawnInstructionGrant).toBeUndefined();
+    expect(provenance).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(1);
+
+    for (const sentinel of [global, crew, note]) expect(occurrences(requests[0], sentinel)).toBe(0);
   },
 );
 

@@ -78,6 +78,7 @@ import {
 } from "./auth-contract";
 import { compactionSettings } from "./compaction";
 import {
+  childPromptDigest,
   Children,
   Coordination,
   indexSession,
@@ -732,6 +733,7 @@ import {
 } from "./session-waiters";
 import {
   canonicalSessionId,
+  isLegacyUuid,
   isLocalConversationId,
   isObjectSessionId,
   mintObjectSessionId,
@@ -843,6 +845,22 @@ function clampLines(lines: number) {
   return Number.isFinite(lines) ? Math.max(1, Math.min(Math.trunc(lines), 50)) : 12;
 }
 
+type InstructionProvenance = Audience & { workerLineageChecked?: true };
+
+type SpawnInstructionFacts = {
+  exclusion?: InstructionExclusion;
+  eligibility?: { observedAt: number; parentLeader?: InstructionScopeKey };
+};
+
+type SpawnInstructionGrant = Readonly<{
+  child: string;
+  parent: string;
+  requestId: string;
+  promptDigest: string;
+  expiresAt: number;
+  parentLeader?: InstructionScopeKey;
+}>;
+
 type AdoptedSession = {
   publicId: string;
 
@@ -852,6 +870,7 @@ type AdoptedSession = {
   kind?: SessionObjectKind;
   parentPublicId?: string;
   inheritedInstructionExclusion?: InstructionExclusion;
+  spawnInstructionGrant?: SpawnInstructionGrant;
 
   begun?: boolean;
 
@@ -868,6 +887,7 @@ export type AdoptInput = {
   kind?: SessionObjectKind;
   parentPublicId?: string;
   inheritedInstructionExclusion?: InstructionExclusion;
+  spawnInstructionGrant?: SpawnInstructionGrant;
 
   parentDepth?: number;
 
@@ -1133,7 +1153,7 @@ export type SessionCreation = SessionCreationJob &
         kind: "worker";
 
         parent: string;
-        instructionExclusion?: () => Promise<InstructionExclusion | undefined>;
+        instructionFacts: (fresh: boolean) => Promise<SpawnInstructionFacts>;
 
         depth: number;
 
@@ -1499,6 +1519,8 @@ const BORROWED_TRANSPORT_MS = 5_000;
 
 const BORROWED_TRANSPORT_TIMEOUT_MS = 1_500;
 const INSTRUCTION_ORIGIN_TIMEOUT_MS = 1_500;
+const INSTRUCTION_ORIGIN_BACKOFF_MS = 100;
+const SPAWN_INSTRUCTION_GRANT_MS = 30_000;
 
 function bounded<A>(call: Promise<A>, ms: number): Promise<A> {
   return new Promise((resolve, reject) => {
@@ -1728,7 +1750,7 @@ type WorkerClaim = SessionClaim & {
 
 function workerCreation(
   input: CreateRemoteSession,
-  instructionExclusion: () => Promise<InstructionExclusion | undefined>,
+  instructionFacts: (fresh: boolean) => Promise<SpawnInstructionFacts>,
 ): SessionCreation {
   return {
     kind: "worker",
@@ -1742,7 +1764,7 @@ function workerCreation(
       createdAt: Date.now(),
     }),
     parent: input.parentPublicId,
-    instructionExclusion,
+    instructionFacts,
     prompt: input.prompt,
     model: input.model,
     ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
@@ -4496,6 +4518,8 @@ export class Agent extends DurableObject<Env> {
             chief: CHIEF_KEY,
           };
 
+    const observedAt = Date.now();
+
     const records =
       keys === undefined
         ? undefined
@@ -4546,13 +4570,48 @@ export class Agent extends DurableObject<Env> {
           keepsAskOwner: isChiefSession(chief, parentPublicId),
         },
       },
-      async () => {
-        if (Predicate.isString(recordedParent))
-          return (await this.instructionProvenance(parentPublicId)).exclusion;
+      async (fresh) => {
+        if (Predicate.isString(recordedParent)) {
+          const hosted = await this.hostedFrom(parentPublicId, {
+            parent: recordedParent,
+            instructions: true,
+          });
 
+          const origin = hosted?.origin;
+
+          if (origin?.kind !== "web")
+            return { exclusion: this.excludedInstructions(origin).exclusion };
+
+          if (!fresh) return {};
+
+          if (hosted && "localRoot" in hosted && hosted.localRoot !== undefined)
+            return this.localSpawnInstructionFacts(hosted.localRoot, undefined, chief, observedAt);
+
+          if (
+            hosted &&
+            "root" in hosted &&
+            hosted.root !== undefined &&
+            !isChiefSession(chief, hosted.root)
+          )
+            return { eligibility: { observedAt } };
+
+          return {};
+        }
+
+        if (!parentless) return {};
         const stored = Option.getOrUndefined(Schema.decodeUnknownOption(InstructionOrigin)(origin));
 
-        return this.excludedInstructions(originFromRecord(stored)).exclusion;
+        if (stored?.kind !== "web")
+          return { exclusion: this.excludedInstructions(originFromRecord(stored)).exclusion };
+
+        if (!fresh || isChiefSession(chief, parentPublicId)) return {};
+
+        return {
+          eligibility: {
+            observedAt,
+            parentLeader: stored.orchestrator ? scopeKeyForAddress(parentPublicId) : undefined,
+          },
+        };
       },
     );
   }
@@ -5039,9 +5098,24 @@ export class Agent extends DurableObject<Env> {
 
     const stub = this.env.AGENT.getByName(sessionObjectName(publicId));
 
-    const inheritedInstructionExclusion = await plan
-      .instructionExclusion?.()
-      .catch(() => undefined);
+    const { exclusion: inheritedInstructionExclusion, eligibility } = await plan
+      .instructionFacts(recorded === undefined)
+      .catch((): SpawnInstructionFacts => ({}));
+
+    const spawnInstructionGrant: SpawnInstructionGrant | undefined =
+      recorded === undefined &&
+      eligibility !== undefined &&
+      eligibility.observedAt + SPAWN_INSTRUCTION_GRANT_MS > Date.now() &&
+      inheritedInstructionExclusion === undefined
+        ? {
+            child: publicId,
+            parent: plan.parent,
+            requestId: plan.requestId,
+            promptDigest: await childPromptDigest(prompt),
+            expiresAt: eligibility.observedAt + SPAWN_INSTRUCTION_GRANT_MS,
+            parentLeader: eligibility.parentLeader,
+          }
+        : undefined;
 
     const adopted = await stub.adopt({
       publicId,
@@ -5053,6 +5127,7 @@ export class Agent extends DurableObject<Env> {
       kind: plan.kind,
       parentPublicId: plan.parent,
       ...(inheritedInstructionExclusion !== undefined && { inheritedInstructionExclusion }),
+      ...(spawnInstructionGrant !== undefined && { spawnInstructionGrant }),
       parentDepth: plan.depth,
 
       ...(searchShard !== undefined && { searchShard }),
@@ -6063,13 +6138,27 @@ export class Agent extends DurableObject<Env> {
 
   private async createRemoteSession(
     input: CreateRemoteSession,
-    instructionExclusion = async () => {
+    instructionFacts = async (fresh: boolean): Promise<SpawnInstructionFacts> => {
+      const observedAt = Date.now();
       const parent = await this.conversationOf(input.parentPublicId);
 
-      return parent === undefined ? undefined : await this.instructionExclusionForSpawn(parent);
+      if (parent === undefined) return {};
+      const source = await this.instructionLocalSource(parent);
+
+      if (source?.origin.kind !== "web")
+        return { exclusion: this.excludedInstructions(source?.origin).exclusion };
+
+      if (!fresh) return {};
+
+      return this.localSpawnInstructionFacts(
+        source.root,
+        parent,
+        await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY),
+        observedAt,
+      );
     },
   ): Promise<{ publicId: string } | { error: string }> {
-    const answered = await this.createSessionObject(workerCreation(input, instructionExclusion));
+    const answered = await this.createSessionObject(workerCreation(input, instructionFacts));
 
     return "error" in answered ? answered : { publicId: answered.publicId };
   }
@@ -7496,6 +7585,12 @@ export class Agent extends DurableObject<Env> {
               input.inheritedInstructionExclusion !== undefined &&
               Object.hasOwn(InstructionExclusions, input.inheritedInstructionExclusion) && {
                 inheritedInstructionExclusion: input.inheritedInstructionExclusion,
+              }),
+            ...(input.kind === "worker" &&
+              input.spawnInstructionGrant !== undefined &&
+              input.spawnInstructionGrant.child === publicId &&
+              input.spawnInstructionGrant.parent === input.parentPublicId && {
+                spawnInstructionGrant: input.spawnInstructionGrant,
               }),
 
             ...(input.searchShard !== undefined &&
@@ -10014,7 +10109,7 @@ export class Agent extends DurableObject<Env> {
     publicId: string,
     known?: { parent: string; instructions?: true },
   ): Promise<
-    | { parent: ConversationId; origin?: SessionOrigin }
+    | { parent: ConversationId; origin?: SessionOrigin; localRoot?: ConversationId }
     | { origin: SessionOrigin; root?: PublicSessionId }
     | undefined
   > {
@@ -10035,20 +10130,29 @@ export class Agent extends DurableObject<Env> {
     for (let hops = 0; ; hops += 1) {
       const parent = Option.getOrUndefined(await Effect.runPromise(this.conversation(root)));
 
-      if (parent !== undefined)
-        return {
-          parent: parent.id,
-          origin: await (known?.instructions === true
-            ? this.instructionLocalOrigin(parent.id)
-            : this.sessionOrigin(parent.id)),
-        };
+      if (parent !== undefined) {
+        if (known?.instructions === true) {
+          const source = await this.instructionLocalSource(parent.id);
+
+          return { parent: parent.id, origin: source?.origin, localRoot: source?.root };
+        }
+
+        return { parent: parent.id, origin: await this.sessionOrigin(parent.id) };
+      }
 
       if (hops >= REMOTE_ORIGIN_HOPS) return undefined;
 
       const next: string | undefined = await this.ctx.storage.get<string>(remoteParentKey(root));
 
       if (next === undefined) {
-        const origin = originFromRecord(await this.ownedOrigin(root));
+        const stored = await this.ownedOrigin(root);
+
+        const origin = originFromRecord(
+          known?.instructions === true
+            ? Option.getOrUndefined(Schema.decodeUnknownOption(InstructionOrigin)(stored))
+            : stored,
+        );
+
         const rootId = parsePublicId(root);
 
         return origin === undefined
@@ -11173,7 +11277,7 @@ export class Agent extends DurableObject<Env> {
 
               const audience = this.unscopedInstructionSession(id)
                 ? undefined
-                : await this.requestInstructionAudience(id);
+                : await this.requestInstructionAudience(id, api.taskId, context);
 
               if (audience?.uncertain) throw new Error(INSTRUCTIONS_UNAVAILABLE);
               const unscoped = audience === undefined || !audience.allowed;
@@ -20765,7 +20869,7 @@ export class Agent extends DurableObject<Env> {
     return source;
   }
 
-  async instructionProvenance(address: string): Promise<Audience> {
+  async instructionProvenance(address: string): Promise<InstructionProvenance> {
     this.ownerOnly();
 
     const id = parsePublicId(address);
@@ -20796,15 +20900,16 @@ export class Agent extends DurableObject<Env> {
     const origin = hosted?.origin;
 
     if (origin?.kind !== "web") return this.excludedInstructions(origin);
-    const target = parent;
-    const local = await this.conversationOf(target);
+    const chief = await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY);
 
-    const chief =
-      local === undefined
-        ? isChiefSession(await this.chiefRecord(), target)
-        : await this.hostsChief(local);
+    if (
+      (hosted && "root" in hosted && isChiefSession(chief, hosted.root)) ||
+      (hosted && "localRoot" in hosted && isChiefConversation(chief, hosted.localRoot))
+    )
+      return this.ambiguousChiefInstructions();
 
-    const storedOrigin = local === undefined ? await this.ownedOrigin(target) : undefined;
+    const local = await this.conversationOf(parent);
+    const storedOrigin = local === undefined ? await this.ownedOrigin(parent) : undefined;
 
     const orchestrator =
       local === undefined
@@ -20812,12 +20917,51 @@ export class Agent extends DurableObject<Env> {
         : (await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(local)))?.orchestrator ===
           true;
 
-    const leader =
-      chief || orchestrator
-        ? scopeKeyForAddress(local === undefined ? target : String(local))
-        : undefined;
+    return {
+      ...this.ownerInstructions(
+        true,
+        false,
+        orchestrator ? scopeKeyForAddress(local === undefined ? parent : String(local)) : undefined,
+      ),
+      workerLineageChecked: true,
+    };
+  }
 
-    return this.ownerInstructions(true, chief, leader);
+  private ambiguousChiefInstructions(): Audience {
+    return { allowed: false, reason: "Excluded: chief delegation without web turn provenance." };
+  }
+
+  private async localSpawnInstructionFacts(
+    root: ConversationId,
+    parent: ConversationId | undefined,
+    chief: ChiefRecord | undefined,
+    observedAt: number,
+  ): Promise<SpawnInstructionFacts> {
+    if (isChiefConversation(chief, root)) return {};
+    const alias = await this.ctx.storage.get<string>(`session-alias:${root}`);
+    const id = alias === undefined ? undefined : parsePublicId(alias);
+
+    if (id === undefined || isLegacyUuid(id) || isObjectSessionId(id)) return {};
+    const forward = `session:${id}`;
+    const metadata = sessionMetadataKey(root);
+
+    const records = await this.ctx.storage.get<ConversationId | SessionMetadata>([
+      forward,
+      ...(root === parent ? [metadata] : []),
+    ]);
+
+    if (records.get(forward) !== root || isChiefSession(chief, id)) return {};
+
+    const orchestrator = Schema.is(Schema.Struct({ orchestrator: Schema.Literal(true) }))(
+      records.get(metadata),
+    );
+
+    return {
+      eligibility: {
+        observedAt,
+        parentLeader: orchestrator ? scopeKeyForAddress(String(root)) : undefined,
+      },
+    };
   }
 
   private ownerInstructions(
@@ -20845,15 +20989,6 @@ export class Agent extends DurableObject<Env> {
       origin.kind === "github" ? (origin.review ? "github-review" : "github-comment") : origin.kind;
 
     return { allowed: false, reason: InstructionExclusions[exclusion], exclusion };
-  }
-
-  private async instructionExclusionForSpawn(id: ConversationId) {
-    const known = this.instructionAudiences.get(id);
-
-    if (known !== undefined) return known.exclusion;
-    const origin = await this.instructionLocalOrigin(id);
-
-    return this.excludedInstructions(origin).exclusion;
   }
 
   private hasStoredInstructionExclusion() {
@@ -20905,37 +21040,57 @@ export class Agent extends DurableObject<Env> {
       if (inherited !== undefined)
         return { allowed: false, reason: InstructionExclusions[inherited], exclusion: inherited };
 
-      const lookup = async () => {
-        try {
-          return await bounded(
-            this.env.AGENT.getByName("owner").instructionProvenance(this.callerName()),
-            INSTRUCTION_ORIGIN_TIMEOUT_MS,
-          );
-        } catch {
-          return this.unavailableInstructionOrigin();
-        }
+      const worker = this.adopted.kind === "worker" || this.adopted.parentPublicId !== undefined;
+
+      const lookup = async (ms: number) => {
+        const answer = await bounded(
+          this.env.AGENT.getByName("owner").instructionProvenance(this.callerName()),
+          ms,
+        );
+
+        return worker && answer.allowed && answer.workerLineageChecked !== true
+          ? this.unavailableInstructionOrigin()
+          : answer;
       };
 
-      const first = await lookup();
+      const deadline = Date.now() + 2 * INSTRUCTION_ORIGIN_TIMEOUT_MS;
 
-      return first.uncertain ? lookup() : first;
+      try {
+        return await lookup(INSTRUCTION_ORIGIN_TIMEOUT_MS);
+      } catch {
+        await new Promise<void>((resolve) => setTimeout(resolve, INSTRUCTION_ORIGIN_BACKOFF_MS));
+      }
+
+      const remaining = Math.min(INSTRUCTION_ORIGIN_TIMEOUT_MS, deadline - Date.now());
+
+      if (remaining <= 0) return this.unavailableInstructionOrigin();
+
+      try {
+        return await lookup(remaining);
+      } catch {
+        return this.unavailableInstructionOrigin();
+      }
     }
 
-    const [parent, origin] = await Promise.all([
+    const [parent, source] = await Promise.all([
       this.harness.commit(
         async (tx) => (await tx.conversation(id))?.owner?.conversationId,
         BACKGROUND_CONTEXT,
       ),
-      this.instructionLocalOrigin(id),
+      this.instructionLocalSource(id),
     ]);
 
-    if (origin?.kind !== "web") return this.excludedInstructions(origin);
+    if (source?.origin.kind !== "web") return this.excludedInstructions(source?.origin);
     const target = parent ?? id;
 
-    const [chief, metadata] = await Promise.all([
-      this.hostsChief(target),
+    const [chiefRecord, metadata] = await Promise.all([
+      this.ctx.storage.get<ChiefRecord>(CHIEF_KEY),
       this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target)),
     ]);
+
+    if (parent !== undefined && isChiefConversation(chiefRecord, source.root))
+      return this.ambiguousChiefInstructions();
+    const chief = isChiefConversation(chiefRecord, target);
 
     return this.ownerInstructions(
       parent !== undefined,
@@ -20944,10 +21099,53 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  private requestInstructionAudience(id: ConversationId) {
-    return this.preparedInternalSessions.has(id) && this.preparedInstructionChiefs.has(id)
-      ? Promise.resolve(this.ownerInstructions(false, true, scopeKeyForAddress(String(id))))
-      : this.instructionAudience(id);
+  private async requestInstructionAudience(id: ConversationId, task: TaskId, context: Context) {
+    if (this.preparedInternalSessions.has(id) && this.preparedInstructionChiefs.has(id))
+      return this.ownerInstructions(false, true, scopeKeyForAddress(String(id)));
+    const cached = this.instructionAudiences.get(id);
+
+    if (cached !== undefined) return cached;
+    const adopted = this.adopted;
+    const grant = adopted?.spawnInstructionGrant;
+
+    if (
+      adopted?.kind === "worker" &&
+      adopted.conversation === id &&
+      grant !== undefined &&
+      grant.child === adopted.publicId &&
+      grant.parent === adopted.parentPublicId &&
+      grant.expiresAt > Date.now()
+    ) {
+      const content = await this.harness.commit(async (tx) => {
+        const run = (await tx.doc(LiveDoc, id)).run;
+
+        if (run?.taskId !== task || run.first === undefined || run.inputs.length !== 1)
+          return undefined;
+        const input = await tx.submissionByRequest(id, grant.requestId);
+
+        if (
+          input?.type !== "input" ||
+          input.status !== "placed" ||
+          input.entry !== run.first ||
+          run.inputs[0] !== input.id
+        )
+          return undefined;
+        const message = (await tx.entry(input.entry))?.model?.[0];
+
+        return message?.role === "user" && Predicate.isString(message.content)
+          ? message.content
+          : undefined;
+      }, context);
+
+      if (
+        content !== undefined &&
+        (await childPromptDigest(content)) === grant.promptDigest &&
+        grant.expiresAt > Date.now()
+      )
+        return this.ownerInstructions(true, false, grant.parentLeader);
+    }
+
+    return this.instructionAudience(id);
   }
 
   private async prepareInstructionRequest(
@@ -21438,13 +21636,16 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
   }
 
-  private async instructionLocalOrigin(id: ConversationId): Promise<SessionOrigin | undefined> {
+  private async instructionLocalSource(id: ConversationId) {
     const root = await this.sessionRoot(id);
 
     if (root === undefined) return undefined;
     const automation = await this.harness.snapshot(AutomationRunDoc, root, BACKGROUND_CONTEXT);
 
-    return automation?.run != null ? { kind: "automation" } : await this.sessionOriginAtRoot(root);
+    const origin: SessionOrigin =
+      automation?.run != null ? { kind: "automation" } : await this.sessionOriginAtRoot(root);
+
+    return { root, origin };
   }
 
   private async sessionOrigin(conversationId: ConversationId): Promise<SessionOrigin | undefined> {

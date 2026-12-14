@@ -1006,7 +1006,20 @@ it("replays a worker claim without identical writes, while repairing begin", asy
     .spyOn(Agent.prototype, "begin")
     .mockResolvedValueOnce({ error: "begin interrupted" });
 
+  const adopt = vi.spyOn(Agent.prototype, "adopt");
+  const initial = await countStorage();
   await expect(retry()).resolves.toEqual({ error: "begin interrupted" });
+  const first = adopt.mock.calls[0]?.[0];
+
+  if (first?.spawnInstructionGrant === undefined) throw new Error("No worker grant at creation");
+  expect(writesOf(initial)).toEqual([
+    [
+      `child-branch:${first.publicId}`,
+      remoteParentKey(first.publicId),
+      homeKey(first.publicId),
+      `spawn:${parentPublicId}:${requestId}`,
+    ],
+  ]);
   await abortAllDurableObjects();
   const spies = await countStorage();
   const answered = await retry();

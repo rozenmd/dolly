@@ -14,6 +14,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Agent } from "../src/agent";
+import { writeFile } from "../src/instructions";
 import { CHIEF_KEY, type ChiefRecord } from "../src/chief";
 import { ingress } from "../src/ingress";
 import { homeKey } from "../src/session-home";
@@ -481,6 +482,18 @@ it("keeps a worker spawned by the Slack-created chief out of another project", a
   await trackerOn();
   await newTrackerProject("ACME");
 
+  const policy = "SENTINEL_NOT_FOR_SLACK_DELEGATIONS";
+
+  const saved = await writeFile(env, "global", "AGENTS", {
+    base: null,
+    reason: "Slack worker policy fixture",
+    text: policy,
+    actor: { kind: "owner" },
+  });
+
+  expect(saved.kind).toBe("ok");
+  const adopt = vi.spyOn(Agent.prototype, "adopt");
+
   const answers: Reply[] = [];
 
   const worker: Reply[] = [
@@ -517,6 +530,10 @@ it("keeps a worker spawned by the Slack-created chief out of another project", a
   await chiefAnswered(id, home, "Worker started");
   await expect.poll(() => workerBodies.join("\n"), { timeout: 20_000 }).toContain("Only the chief");
 
+  const workerAdoption = adopt.mock.calls.find(([input]) => input.kind === "worker")?.[0];
+  expect(workerAdoption).toBeDefined();
+  expect(workerAdoption?.spawnInstructionGrant).toBeUndefined();
+  expect(workerBodies.join("\n")).not.toContain(policy);
   expect(creates).not.toHaveBeenCalled();
   expect((await projectObject("ACME").listIssues({})).issues).toEqual([]);
 }, 90_000);
