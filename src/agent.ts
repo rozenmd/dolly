@@ -9,6 +9,7 @@ import {
   PRIVATE_INSTRUCTION_FILES,
   InstructionContext,
   InstructionExclusions,
+  InstructionRefusalReason,
   contextStatus,
   holdInstructionNotes,
   instructionFiles,
@@ -11173,9 +11174,8 @@ export class Agent extends DurableObject<Env> {
 
               const audience = this.unscopedInstructionSession(id)
                 ? undefined
-                : await this.requestInstructionAudience(id);
+                : await this.requireInstructionAudience(this.requestInstructionAudience(id));
 
-              if (audience?.uncertain) throw new Error(INSTRUCTIONS_UNAVAILABLE);
               const unscoped = audience === undefined || !audience.allowed;
 
               const request = unscoped
@@ -20746,7 +20746,8 @@ export class Agent extends DurableObject<Env> {
 
     const registeredHome = identities.get(home);
 
-    if (registeredHome !== undefined && registeredHome !== sessionObjectName(id)) return undefined;
+    if (registeredHome !== undefined && registeredHome !== sessionObjectName(id))
+      return "home_mismatch" as const;
     const parent = identities.get(parentKey);
 
     const origin = Option.getOrUndefined(
@@ -20770,10 +20771,12 @@ export class Agent extends DurableObject<Env> {
 
     const id = parsePublicId(address);
 
-    if (id === undefined) return this.excludedInstructions(undefined);
+    if (id === undefined) return this.unavailableInstructionOrigin("source_missing");
     const source = await this.trustedInstructionSource(id);
 
-    if (source === undefined) return this.excludedInstructions(undefined);
+    if (source === undefined) return this.unavailableInstructionOrigin("source_missing");
+
+    if (source === "home_mismatch") return this.unavailableInstructionOrigin(source);
 
     if ("origin" in source) {
       const record = source.origin;
@@ -20834,12 +20837,18 @@ export class Agent extends DurableObject<Env> {
         };
   }
 
-  private unavailableInstructionOrigin(): Audience {
-    return { allowed: false, uncertain: true, reason: "Instruction origin lookup unavailable." };
+  private unavailableInstructionOrigin(refusalReason: InstructionRefusalReason): Audience {
+    return {
+      allowed: false,
+      uncertain: true,
+      reason: "Instruction origin lookup unavailable.",
+      refusalReason,
+    };
   }
 
   private excludedInstructions(origin: SessionOrigin | undefined): Audience {
-    if (origin === undefined || origin.kind === "web") return this.unavailableInstructionOrigin();
+    if (origin === undefined || origin.kind === "web")
+      return this.unavailableInstructionOrigin("ancestry_unavailable");
 
     const exclusion =
       origin.kind === "github" ? (origin.review ? "github-review" : "github-comment") : origin.kind;
@@ -20892,7 +20901,7 @@ export class Agent extends DurableObject<Env> {
 
   private async resolveInstructionAudience(id: ConversationId): Promise<Audience> {
     if (this.role === "session") {
-      if (this.adopted === undefined) return this.excludedInstructions(undefined);
+      if (this.adopted === undefined) return this.unavailableInstructionOrigin("source_missing");
 
       if (this.adopted.kind === "automation")
         return this.excludedInstructions({ kind: "automation" });
@@ -20912,7 +20921,7 @@ export class Agent extends DurableObject<Env> {
             INSTRUCTION_ORIGIN_TIMEOUT_MS,
           );
         } catch {
-          return this.unavailableInstructionOrigin();
+          return this.unavailableInstructionOrigin("revision_or_rpc_failure");
         }
       };
 
@@ -20950,6 +20959,25 @@ export class Agent extends DurableObject<Env> {
       : this.instructionAudience(id);
   }
 
+  private instructionRefused(code?: InstructionRefusalReason) {
+    const reason = Schema.is(InstructionRefusalReason)(code) ? code : "revision_or_rpc_failure";
+    console.warn(JSON.stringify({ event: "instruction_request_refused", reason }));
+  }
+
+  private async requireInstructionAudience(pending: Promise<Audience>) {
+    const audience = await pending.catch((error) => {
+      this.instructionRefused("revision_or_rpc_failure");
+      throw error;
+    });
+
+    if (audience.uncertain) {
+      this.instructionRefused(audience.refusalReason);
+      throw new Error(INSTRUCTIONS_UNAVAILABLE);
+    }
+
+    return audience;
+  }
+
   private async prepareInstructionRequest(
     id: ConversationId,
     messages: readonly Message[],
@@ -20958,8 +20986,10 @@ export class Agent extends DurableObject<Env> {
   ) {
     const files = await instructionFiles(this.env, audience);
 
-    if (files.some(({ status }) => status === "unavailable"))
+    if (files.some(({ status }) => status === "unavailable")) {
+      this.instructionRefused("storage_unavailable");
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
+    }
 
     const revisions = policyRevisions(files);
     const resolved = await this.applyPolicyEpoch(id, revisions, messages, context);
@@ -21057,9 +21087,10 @@ export class Agent extends DurableObject<Env> {
 
     if (conversation === undefined) return undefined;
 
-    const audience = await this.instructionAudience(conversation.id);
+    const audience = await this.requireInstructionAudience(
+      this.instructionAudience(conversation.id),
+    );
 
-    if (audience.uncertain) throw new Error(INSTRUCTIONS_UNAVAILABLE);
     const files = await instructionFiles(this.env, audience);
 
     if (!audience.allowed)
@@ -21095,9 +21126,7 @@ export class Agent extends DurableObject<Env> {
     const id = conversation.id;
 
     if (reset) {
-      const audience = await this.instructionAudience(id);
-
-      if (audience.uncertain) throw new Error(INSTRUCTIONS_UNAVAILABLE);
+      const audience = await this.requireInstructionAudience(this.instructionAudience(id));
 
       if (!audience.allowed) return { status: "not-applied" as const };
     }

@@ -15,8 +15,15 @@ import { CHIEF_KEY } from "../src/chief";
 import { Agent } from "../src/agent";
 import { GitHubThreads } from "../src/github-inbox";
 import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
-import { agentFor } from "../src/session-home";
-import { isObjectSessionId } from "../src/session-id";
+import { agentFor, homeKey } from "../src/session-home";
+import { sessionOriginKey } from "../src/session-origin";
+import { remoteParentKey } from "../src/session-facts";
+import {
+  isObjectSessionId,
+  mintObjectSessionId,
+  parsePublicId,
+  sessionObjectName,
+} from "../src/session-id";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { HistoryPage, Live, PromptIndex, Snapshot } from "../src/transcript";
@@ -632,6 +639,28 @@ function capturePolicyPayloads(answer: (round: number) => Response | Promise<Res
   return payloads;
 }
 
+function captureInstructionRefusals() {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  return () =>
+    warn.mock.calls.filter(([line]) => String(line).includes("instruction_request_refused"));
+}
+
+async function refusedGeneration(stub: ReturnType<typeof env.AGENT.getByName>, id: string) {
+  await expect
+    .poll(() =>
+      runInDurableObject(stub, async (agent) => {
+        const conversation = await agent["conversationOf"](id);
+
+        if (conversation === undefined) throw new Error("Missing session conversation");
+        const state = await agent["harness"].snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT);
+
+        return state?.runFailure?.detail ?? "";
+      }),
+    )
+    .toContain("instruction files are unavailable");
+}
+
 it.each([false, true])(
   "recomposes policy on host object=%s without replaying a superseded tool result",
   async (ownObject) => {
@@ -851,16 +880,22 @@ it.each([false, true])(
       .mockResolvedValueOnce({ kind: "unavailable" })
       .mockResolvedValueOnce({ kind: "unavailable" });
 
+    const refusals = captureInstructionRefusals();
     await prompt(id, "Fail closed");
     await expect
       .poll(async () => live(await readSession(id))?.runFailure?.detail)
       .toContain("instruction files are unavailable");
     expect(await instructionStatus(id)).toEqual(original);
     expect(requests).toHaveLength(1);
+    expect(fail).toHaveBeenCalledTimes(2);
+    expect(refusals()).toEqual([
+      ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+    ]);
     fail.mockRestore();
     expect(await stub.effectiveInstructionContext(id, 1)).toMatchObject({ status: "applied" });
     await prompt(id, "Storage recovered");
     await finished(id, "Answer 2");
+    expect(refusals()).toHaveLength(1);
 
     for (const payload of requests) expect(occurrences(payload, policy)).toBe(1);
     expect(JSON.stringify(requests[1])).toContain("Keep this history");
@@ -880,34 +915,228 @@ it("blocks generation when a new session host borrows provenance from an old own
   expect(isObjectSessionId(id)).toBe(true);
   await editInstruction(id, "global", "AGENTS", null, "SENTINEL_POLICY_DURING_OWNER_SKEW");
   const original = await instructionStatus(id);
+  const secret = "SENTINEL_RPC_ERROR_DO_NOT_EMIT";
 
-  const lookup = await runInDurableObject(owner, (agent) =>
-    vi
-      .spyOn(agent, "instructionProvenance")
-      .mockRejectedValue(
-        new TypeError('The RPC receiver does not implement "instructionProvenance".'),
-      ),
-  );
+  const lookup = vi
+    .spyOn(Agent.prototype, "instructionProvenance")
+    .mockRejectedValue(
+      new TypeError(`The RPC receiver does not implement "instructionProvenance". ${secret}`),
+    );
 
   const stub = await agentFor(env, id);
+  const refusals = captureInstructionRefusals();
 
   await prompt(id, "Do not answer without policy");
-  await expect
-    .poll(() =>
-      runInDurableObject(stub, async (agent) => {
-        const conversation = await agent["conversationOf"](id);
-
-        if (conversation === undefined) throw new Error("Missing session conversation");
-        const state = await agent["harness"].snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT);
-
-        return state?.runFailure?.detail ?? "";
-      }),
-    )
-    .toContain("instruction files are unavailable");
+  await refusedGeneration(stub, id);
   expect(requests).toHaveLength(0);
+  expect(lookup.mock.calls.slice(0, 2)).toEqual([[id], [id]]);
+  expect(refusals()).toEqual([
+    ['{"event":"instruction_request_refused","reason":"revision_or_rpc_failure"}'],
+  ]);
+
+  for (const privateText of [id, `session-${id}`, secret, "SENTINEL_POLICY_DURING_OWNER_SKEW"])
+    expect(JSON.stringify(refusals())).not.toContain(privateText);
   lookup.mockRestore();
   expect(await instructionStatus(id)).toEqual(original);
 });
+
+it.each([true, false])(
+  "checks durable legacy child provenance after cold start (parent origin present=%s)",
+  async (known) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { orchestrator: true });
+    const parent = await claudeSession(true);
+    const parentId = parsePublicId(parent);
+
+    if (parentId === undefined) throw new Error("Expected a public parent ID");
+    expect(isObjectSessionId(parent)).toBe(true);
+
+    const policy = "SENTINEL_COLD_LEGACY_OWNER_POLICY";
+    const crew = "SENTINEL_COLD_LEGACY_PARENT_CREW";
+    const scope = instructions.scopeKeyForAddress(parent);
+
+    if (scope === undefined) throw new Error("Expected a parent scope");
+    await editInstruction(parent, "global", "AGENTS", null, policy);
+    await editInstruction(parent, scope, "CREW", null, crew);
+
+    const requests = capturePolicyPayloads((round) =>
+      claude([{ type: "text", text: `Cold fixture answer ${round}` }], "end_turn"),
+    );
+
+    const child = mintObjectSessionId();
+    const childName = sessionObjectName(child);
+    const stub = env.AGENT.getByName(childName);
+    expect(
+      await stub.adopt({
+        publicId: child,
+        parentPublicId: parent,
+        parentDepth: 0,
+        kind: "worker",
+        spawnKey: crypto.randomUUID(),
+        model: "claude-haiku-5-5",
+      }),
+    ).toMatchObject({ publicId: child });
+    await runInDurableObject(owner, async (_, state) => {
+      await state.storage.put({
+        [remoteParentKey(child)]: parent,
+        [homeKey(child)]: childName,
+      });
+
+      if (!known) await state.storage.delete(sessionOriginKey(parentId));
+      state.storage.sql.exec("DELETE FROM session_list_meta WHERE key = 'filled'");
+    });
+    expect(requests).toHaveLength(0);
+    await abortAllDurableObjects();
+    const cold: Array<{ cached: boolean; filled: boolean }> = [];
+    const lookup = Agent.prototype.instructionProvenance;
+
+    const provenance = vi
+      .spyOn(Agent.prototype, "instructionProvenance")
+      .mockImplementation(function (this: Agent, id) {
+        cold.push({
+          cached: this["trustedFacts"].has(id),
+          filled: this["sessionList"]["meta"]("filled") !== undefined,
+        });
+
+        return lookup.call(this, id);
+      });
+
+    const refusals = captureInstructionRefusals();
+    await prompt(child, "First request with cold owner");
+
+    if (!known) {
+      await refusedGeneration(env.AGENT.getByName(childName), child);
+      await refusedGeneration(await agentFor(env, parent), parent);
+      expect(requests).toHaveLength(0);
+      expect(provenance.mock.calls).toEqual([[child], [child], [parent], [parent]]);
+      expect(cold.slice(0, 2)).toEqual([
+        { cached: false, filled: false },
+        { cached: true, filled: false },
+      ]);
+
+      for (const result of provenance.mock.results)
+        expect(await result.value).toMatchObject({ allowed: false, uncertain: true });
+
+      const warmOwner = env.AGENT.getByName("owner");
+      await runInDurableObject(warmOwner, (agent) => agent["sessionList"].setFilled());
+      expect(await warmOwner.instructionProvenance(child)).toMatchObject({
+        allowed: false,
+        uncertain: true,
+      });
+      expect(cold.at(-1)).toEqual({ cached: true, filled: true });
+      const line = ['{"event":"instruction_request_refused","reason":"ancestry_unavailable"}'];
+
+      const generation = [
+        line,
+        ['{"event":"instruction_request_refused","reason":"source_missing"}'],
+      ];
+
+      expect(refusals()).toEqual(generation);
+
+      await runInDurableObject(env.AGENT.getByName(childName), async (agent) => {
+        await expect(agent.effectiveInstructionContext(child, 1)).rejects.toThrow(
+          "instruction files are unavailable",
+        );
+        expect(refusals()).toEqual([...generation, line]);
+        await expect(agent.instructionContext(child, 1, true)).rejects.toThrow(
+          "instruction files are unavailable",
+        );
+        expect(refusals()).toEqual([...generation, line, line]);
+      });
+
+      return;
+    }
+
+    await finished(child, "Cold fixture answer 1");
+    expect(cold).toEqual([{ cached: false, filled: false }]);
+    expect(provenance).toHaveBeenCalledExactlyOnceWith(child);
+    expect(requests).toHaveLength(1);
+    expect(occurrences(requests[0], policy)).toBe(1);
+    expect(occurrences(requests[0], crew)).toBe(1);
+
+    await prompt(child, "Second request with warm owner");
+    await finished(child, "Cold fixture answer 2");
+    expect(requests).toHaveLength(2);
+    expect(occurrences(requests[1], policy)).toBe(1);
+    expect(refusals()).toEqual([]);
+  },
+);
+
+it.each(["source_missing", "home_mismatch"] as const)(
+  "logs %s only at the final generation refusal",
+  async (reason) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: true });
+    const id = await claudeSession();
+    const publicId = parsePublicId(id);
+
+    if (publicId === undefined) throw new Error("Expected a public session ID");
+    await runInDurableObject(owner, async (_, state) => {
+      if (reason === "source_missing") await state.storage.delete(sessionOriginKey(publicId));
+      else await state.storage.put(homeKey(id), sessionObjectName(mintObjectSessionId()));
+    });
+    await abortAllDurableObjects();
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "Unexpected answer" }], "end_turn"),
+    );
+
+    const refusals = captureInstructionRefusals();
+    const host = env.AGENT.getByName(sessionObjectName(publicId));
+
+    expect(
+      await host.deliver({ content: "Do not answer", requestId: crypto.randomUUID() }),
+    ).toMatchObject({ ok: true });
+    await refusedGeneration(host, id);
+    expect(requests).toHaveLength(0);
+    expect(refusals()).toEqual([[`{"event":"instruction_request_refused","reason":"${reason}"}`]]);
+  },
+);
+
+it.each([true, false])(
+  "logs only a final refusal after both retry paths (heads recover=%s)",
+  async (recover) => {
+    await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+    const id = await claudeSession();
+    const policy = "SENTINEL_POLICY_AFTER_RETRIES";
+    await editInstruction(id, "global", "AGENTS", null, policy);
+
+    const requests = capturePolicyPayloads(() =>
+      claude([{ type: "text", text: "Recovered answer" }], "end_turn"),
+    );
+
+    const provenance = vi.spyOn(Agent.prototype, "instructionProvenance").mockResolvedValueOnce({
+      allowed: false,
+      uncertain: true,
+      reason: "Unavailable fixture",
+      refusalReason: "source_missing",
+    });
+
+    const heads = vi
+      .spyOn(instructions, "readHeads")
+      .mockResolvedValueOnce({ kind: "unavailable" });
+
+    if (!recover) heads.mockResolvedValueOnce({ kind: "unavailable" });
+    const refusals = captureInstructionRefusals();
+    await prompt(id, "Exercise both retry paths");
+
+    if (recover) {
+      await finished(id, "Recovered answer");
+      expect(requests).toHaveLength(1);
+      expect(occurrences(requests[0], policy)).toBe(1);
+      expect(refusals()).toEqual([]);
+    } else {
+      await refusedGeneration(await agentFor(env, id), id);
+      expect(requests).toHaveLength(0);
+      expect(refusals()).toEqual([
+        ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+      ]);
+    }
+
+    expect(provenance.mock.calls).toEqual([[id], [id]]);
+    expect(heads).toHaveBeenCalledTimes(2);
+  },
+);
 
 it("reports unsupported host and caller revisions without resetting", async () => {
   const id = await claudeSession();
