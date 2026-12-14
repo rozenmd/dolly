@@ -137,14 +137,20 @@ export async function instructionFiles(
 
 export function holdInstructionNotes(
   files: readonly InstructionFileSection[],
-  appliedAt: number | null,
+  epoch: ContextEpoch | undefined,
 ): InstructionSection[] {
+  const cutoff = Math.max(
+    epoch?.lastReset?.appliedAt ?? -Infinity,
+    ...files.flatMap(({ source, writtenAt }) =>
+      source === "notes" || writtenAt === undefined ? [] : [writtenAt],
+    ),
+  );
+
   return files.map(({ writtenAt, ...section }) =>
     section.source === "notes" &&
     section.status === "included" &&
-    appliedAt !== null &&
     writtenAt !== undefined &&
-    writtenAt <= appliedAt
+    (epoch?.pending !== undefined || writtenAt <= cutoff)
       ? {
           ...section,
           status: "excluded",

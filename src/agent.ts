@@ -2295,7 +2295,7 @@ export class Agent extends DurableObject<Env> {
   private readonly preparedInternalSessions = new Set<ConversationId>();
   private instructionPromptSections!: readonly PromptSection[];
   private readonly instructionRequests = new InstructionRequests();
-  private inheritedInstructionExclusion?: Audience;
+  private readonly instructionAudiences = new Map<ConversationId, Audience>();
   private readonly requestEpochs = new Map<ConversationId, RequestEpochSlot>();
 
   private readonly rows: RowsMeter;
@@ -7498,6 +7498,7 @@ export class Agent extends DurableObject<Env> {
             }),
           );
 
+          this.instructionAudiences.clear();
           this.adopted = record;
 
           if (pendingStored)
@@ -11143,12 +11144,16 @@ export class Agent extends DurableObject<Env> {
 
               const provider = await api.snapshot(ProviderDoc, id, context);
 
-              if (provider)
+              if (provider) {
+                if (unscoped && this.role !== "session")
+                  this.instructionRequests.allowUnscopedSummary(id, provider.sessionId);
+
                 this.steerInterrupts.bind(
                   provider.sessionId,
                   String(id),
                   steerInterrupts(await api.snapshot(InboxDoc, id, context)),
                 );
+              }
 
               const resolved = await resolveAttachments(
                 this.env.SCREENSHOTS,
@@ -11268,10 +11273,10 @@ export class Agent extends DurableObject<Env> {
             if (audience?.uncertain) return { decline: true };
 
             if (audience === undefined || !audience.allowed) {
-              if (this.role !== "session") {
+              if (this.role !== "session" && !this.instructionRequests.hasUnscopedSummary(id)) {
                 const provider = await api.snapshot(ProviderDoc, id, context);
 
-                if (provider) this.instructionRequests.allowUnscopedSummary(provider.sessionId);
+                if (provider) this.instructionRequests.allowUnscopedSummary(id, provider.sessionId);
               }
 
               return undefined;
@@ -18973,6 +18978,7 @@ export class Agent extends DurableObject<Env> {
       const record: ChiefRecord = { session: created.id, conversation };
       await this.ctx.storage.put(CHIEF_KEY, record);
       this.chiefRecordCache = record;
+      this.instructionAudiences.clear();
 
       return record;
     })().finally(() => {
@@ -20697,7 +20703,9 @@ export class Agent extends DurableObject<Env> {
 
     if (revision !== this.factsHomeRevision) throw new Error(INSTRUCTIONS_UNAVAILABLE);
 
-    if (identities.get(home) !== sessionObjectName(id)) return undefined;
+    const registeredHome = identities.get(home);
+
+    if (registeredHome !== undefined && registeredHome !== sessionObjectName(id)) return undefined;
     const parent = identities.get(parentKey);
 
     const origin = Option.getOrUndefined(
@@ -20710,7 +20718,8 @@ export class Agent extends DurableObject<Env> {
         ? undefined
         : { origin };
 
-    if (source !== undefined) this.rememberTrustedSession(id, source);
+    if (source !== undefined && registeredHome === sessionObjectName(id))
+      this.rememberTrustedSession(id, source);
 
     return source;
   }
@@ -20816,11 +20825,30 @@ export class Agent extends DurableObject<Env> {
     return this.role === "session"
       ? this.adopted?.kind === "automation" ||
           this.adopted?.kind === "github" ||
-          this.inheritedInstructionExclusion !== undefined
+          this.instructionAudiences.get(id)?.allowed === false
       : this.unscopedInstructionSessions.has(id);
   }
 
   private async instructionAudience(id: ConversationId): Promise<Audience> {
+    const cached = this.instructionAudiences.get(id);
+
+    if (cached !== undefined) return cached;
+    const audience = await this.resolveInstructionAudience(id);
+
+    if (!audience.uncertain) {
+      this.instructionAudiences.set(id, audience);
+
+      if (this.instructionAudiences.size > 512) {
+        const oldest = this.instructionAudiences.keys().next();
+
+        if (!oldest.done) this.instructionAudiences.delete(oldest.value);
+      }
+    }
+
+    return audience;
+  }
+
+  private async resolveInstructionAudience(id: ConversationId): Promise<Audience> {
     if (this.role === "session") {
       if (this.adopted === undefined) return this.excludedInstructions(undefined);
 
@@ -20829,9 +20857,6 @@ export class Agent extends DurableObject<Env> {
 
       if (this.adopted.kind === "github")
         return this.excludedInstructions(await this.sessionOrigin(id));
-
-      if (this.inheritedInstructionExclusion !== undefined)
-        return this.inheritedInstructionExclusion;
 
       const lookup = async () => {
         try {
@@ -20845,11 +20870,8 @@ export class Agent extends DurableObject<Env> {
       };
 
       const first = await lookup();
-      const audience = first.uncertain ? await lookup() : first;
 
-      if (!audience.allowed && !audience.uncertain) this.inheritedInstructionExclusion = audience;
-
-      return audience;
+      return first.uncertain ? lookup() : first;
     }
 
     const [parent, origin, automation] = await Promise.all([
@@ -20890,19 +20912,16 @@ export class Agent extends DurableObject<Env> {
     audience: Audience,
     context: Context,
   ) {
-    const conversation = await this.harness.conversation(id, context);
-
-    if (conversation === undefined) throw new Error("Session no longer exists");
     const files = await instructionFiles(this.env, audience);
 
     if (files.some(({ status }) => status === "unavailable"))
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
 
     const revisions = policyRevisions(files);
-    const resolved = await this.applyPolicyEpoch(conversation, revisions, messages, context);
+    const resolved = await this.applyPolicyEpoch(id, revisions, messages, context);
 
     const sections = this.composeInstructionSections(
-      holdInstructionNotes(files, resolved.state.appliedAt),
+      holdInstructionNotes(files, resolved.state),
       this.renderedInstructionSections(messages),
     );
 
@@ -21020,10 +21039,7 @@ export class Agent extends DurableObject<Env> {
 
     return {
       status: "applied" as const,
-      sections: this.composeInstructionSections(
-        holdInstructionNotes(files, epoch.appliedAt),
-        renderer,
-      ),
+      sections: this.composeInstructionSections(holdInstructionNotes(files, epoch), renderer),
     };
   }
 
@@ -21270,16 +21286,18 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async applyPolicyEpoch(
-    conversation: StreamConversation,
+    id: ConversationId,
     revisions: string[],
     messages: readonly Message[],
     context: Context,
   ) {
-    const id = conversation.id;
     const current = await this.readRequestEpoch(id, context);
 
     if (current.revisions !== undefined && samePolicy(current.revisions, revisions))
       return { messages, state: current };
+    const conversation = await this.harness.conversation(id, context);
+
+    if (conversation === undefined) throw new Error("Session no longer exists");
     const view = await conversation.context(context);
     const active = view.messages.filter((message) => message.role !== "system");
     const after = active.findLastIndex((message) => message.role !== "user");

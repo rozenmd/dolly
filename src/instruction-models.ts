@@ -72,7 +72,7 @@ export class InstructionRequests {
     Message,
     { error?: string; fullPrompt?: boolean; unscoped?: boolean }
   >();
-  private readonly unscopedSummaries = new Set<string>();
+  private readonly unscopedSummaries = new Map<string, number>();
 
   allowUnscoped(messages: Message[]) {
     if (messages[0] !== undefined) this.approvals.set(messages[0], { unscoped: true });
@@ -80,12 +80,19 @@ export class InstructionRequests {
     return messages;
   }
 
-  allowUnscopedSummary(session: string) {
+  hasUnscopedSummary(conversation: number) {
+    for (const id of this.unscopedSummaries.values()) if (id === conversation) return true;
+
+    return false;
+  }
+
+  allowUnscopedSummary(conversation: number, session: string) {
+    if (session.startsWith("dolly:")) return;
     this.unscopedSummaries.delete(session);
-    this.unscopedSummaries.add(session);
+    this.unscopedSummaries.set(session, conversation);
 
     if (this.unscopedSummaries.size > 256) {
-      const oldest = this.unscopedSummaries.values().next().value;
+      const oldest = this.unscopedSummaries.keys().next().value;
 
       if (oldest !== undefined) this.unscopedSummaries.delete(oldest);
     }
