@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import type { Message } from "@earendil-works/pi-ai";
 import { defineDoc, type EntryId, type SubmissionId } from "@earendil-works/pi-durable";
 import type { Env } from "./env";
@@ -41,10 +42,21 @@ export const InstructionExclusions = {
 
 export type InstructionExclusion = keyof typeof InstructionExclusions;
 
+export const InstructionRefusalReason = Schema.Literals([
+  "source_missing",
+  "home_mismatch",
+  "ancestry_unavailable",
+  "revision_or_rpc_failure",
+  "storage_unavailable",
+]);
+
+export type InstructionRefusalReason = typeof InstructionRefusalReason.Type;
+
 export type Audience = {
   reason: string;
   allowed: boolean;
   uncertain?: boolean;
+  refusalReason?: InstructionRefusalReason;
   exclusion?: InstructionExclusion;
   leader?: InstructionScopeKey;
   parentLeader?: InstructionScopeKey;
