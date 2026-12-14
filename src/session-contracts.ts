@@ -5,6 +5,16 @@ export const SessionScope = Schema.Literals(["active", "archived", "reviews", "p
 
 export type SessionScope = typeof SessionScope.Type;
 
+export const SCOPE_DESCRIPTION_MAX = 240;
+
+export const ScopeDescription = Schema.Trim.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(SCOPE_DESCRIPTION_MAX),
+  Schema.makeFilter(
+    (text) => (!text.includes("\n") && !text.includes("\r")) || "Expected a single line",
+  ),
+);
+
 export const SavedSession = Schema.Struct({
   id: Schema.String,
   model: Schema.String,
@@ -32,6 +42,7 @@ export const SavedSession = Schema.Struct({
   orchestrator: Schema.optional(Schema.Boolean),
 
   area: Schema.optional(Schema.String),
+  scopeDescription: Schema.optional(Schema.String),
 
   updatedAt: Schema.Number,
 
@@ -108,6 +119,7 @@ export const SESSION_TEXT_FIELDS = [
   "title",
   "repository",
   "area",
+  "scopeDescription",
   "ref",
   "activity",
 ] as const satisfies readonly SavedSessionTextKey[];
@@ -140,11 +152,12 @@ export const SessionUpdate = Schema.Struct({
   pinned: Schema.optional(Schema.Boolean),
 
   seen: Schema.optional(Schema.Number),
+  scopeDescription: Schema.optional(ScopeDescription),
 }).check(
   Schema.makeFilter((update) =>
     Object.values(update).some((value) => value !== undefined)
       ? undefined
-      : "Expected archived, kept, pinned or seen",
+      : "Expected archived, kept, pinned, seen or scopeDescription",
   ),
 );
 
@@ -161,4 +174,5 @@ export const SessionUpdateResult = Schema.Struct({
   pinned: Schema.optional(Schema.Boolean),
   pinnedAt: Schema.optional(Schema.Number),
   seen: Schema.optional(Schema.Number),
+  scopeDescription: Schema.optional(Schema.String),
 });

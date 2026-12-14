@@ -6,6 +6,7 @@ import {
   BoltIcon,
   ChatBubbleLeftRightIcon,
   CpuChipIcon,
+  DocumentTextIcon,
   FolderIcon,
   LinkIcon,
   PuzzlePieceIcon,
@@ -62,7 +63,7 @@ type Settings = {
 
 const SettingsContext = createContext<Settings | null>(null);
 
-function useSettings() {
+export function useSettings() {
   const settings = use(SettingsContext);
 
   if (!settings) throw new Error("Settings sections render inside SettingsLayout.");
@@ -79,6 +80,7 @@ const sections = [
   { to: "/settings/connections", label: "Connections", Icon: PuzzlePieceIcon },
   { to: "/settings/automations", label: "Automations", Icon: BoltIcon },
   { to: "/settings/session-objects", label: "Session objects", Icon: Square3Stack3DIcon },
+  { to: "/settings/instructions", label: "Instructions", Icon: DocumentTextIcon },
 ] as const;
 
 export function SettingsLayout() {

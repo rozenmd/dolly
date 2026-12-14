@@ -270,6 +270,8 @@ export type SessionMetadata = {
   autoTitled?: boolean;
 
   orchestrator?: boolean;
+  scopeDescription?: string;
+  legacyScope?: true;
 
   chief?: boolean;
 
@@ -278,6 +280,7 @@ export type SessionMetadata = {
   workerModel?: string;
 
   spawned?: boolean;
+  openedPull?: true;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
 
   workerFallbackModel?: string;

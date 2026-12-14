@@ -9,9 +9,6 @@ const LABEL_KINDS = {
 const PREAMBLE =
   "A background wait you registered with wait_for has finished. This is system context, not a message from the user.";
 
-const CLOSING =
-  "If this leaves nothing you can act on (checks still running, or waiting on a person), don't restate earlier status: reply in one short line, call wait_for again only if you still need to, and end your turn.";
-
 export const CI_WAIT_OUTCOMES = ["passed", "failed", "closed", "timed_out", "finished"] as const;
 
 export type CiWaitOutcome = (typeof CI_WAIT_OUTCOMES)[number];
@@ -25,7 +22,6 @@ export function ciWaitMessage(
     PREAMBLE,
     `Trigger: ${wake.detail}`,
     `Continue with: ${wake.prompt}`,
-    CLOSING,
   ].join("\n\n");
 }
 
@@ -39,7 +35,6 @@ export function sessionWaitMessage(
     `Trigger: ${wake.headline.replaceAll("\n", " ")}`,
     wake.detail,
     `Continue with: ${wake.prompt}`,
-    CLOSING,
   ].join("\n\n");
 }
 

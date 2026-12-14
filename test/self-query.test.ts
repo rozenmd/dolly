@@ -337,7 +337,7 @@ it("lists and reads other web sessions, redacting credentials", async () => {
   expect(missing).toMatchObject({ ok: false, error: expect.stringContaining("no-such-session") });
 });
 
-it("lists orchestrators by their area, however many newer sessions there are", async () => {
+it("lists orchestrators with their explicit scope, however many newer sessions there are", async () => {
   expect((await SELF.fetch("https://worker/api/sessions", { headers })).status).toBe(200);
 
   model([
@@ -350,7 +350,7 @@ it("lists orchestrators by their area, however many newer sessions there are", a
   const started = await SELF.fetch("https://worker/api/sessions", {
     method: "POST",
     headers,
-    body: JSON.stringify({ orchestrator: true }),
+    body: JSON.stringify({ orchestrator: true, scopeDescription: "Own the public API in api/" }),
   });
 
   expect(started.status).toBe(201);
@@ -377,7 +377,14 @@ it("lists orchestrators by their area, however many newer sessions there are", a
   expect(orchestrators).toMatchObject({
     ok: true,
     total: 1,
-    sessions: [{ id: lead, title: "Ada", orchestrator: true, area: "Own the public API in api/" }],
+    sessions: [
+      {
+        id: lead,
+        title: "Ada",
+        orchestrator: true,
+        scopeDescription: "Own the public API in api/",
+      },
+    ],
   });
 
   const { sessions } = Schema.decodeUnknownSync(
