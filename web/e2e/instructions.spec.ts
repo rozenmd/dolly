@@ -8,6 +8,7 @@ import {
   conflictMessage,
   createInstructionsFixture,
   effectiveReasons,
+  effectivePrivacyRule,
   emptyPath,
   instructionsApi,
   instructionsPath,
@@ -149,6 +150,8 @@ test("lists global, chief, active and archived scopes with stable links at phone
   await expect(main).toContainText(/public repositor/i);
   await expect(main).toContainText(/GitHub comment and review sessions/i);
   await expect(main).toContainText(/automation runs/i);
+  await expect(main).toContainText(/Slack/i);
+  await expect(main).toContainText(/direct workers receive CREW/i);
   await link(main, /^CREW(?:\.md)?$/).click();
   await expect(page).toHaveURL(`${leaderPath}?panel=crew`);
   await expect(link(main, /^CREW(?:\.md)?$/)).toHaveAttribute("aria-current", /^(page|true)$/);
@@ -265,6 +268,49 @@ test("a 409 compares the latest revision with the unchanged draft and never over
   await expect(text(page, conflictMessage)).toHaveCount(0);
   expect(writes(calls)).toHaveLength(1);
 });
+
+test("keep my draft retries only after a new save against the reviewed head", async ({ page }) => {
+  const fixture = createInstructionsFixture({ conflictOnWrite: true });
+  const calls = await mount(page, fixture);
+  await page.goto(leaderPath);
+  await expect(editor(page)).toHaveValue(source.text);
+  await beginEdit(page, conflictDraft);
+  await button(page, "Save revision").click();
+  await expect(text(page, conflictMessage)).toBeVisible();
+  const base = fixture.head(leaderScope, "AGENTS")?.revisionId;
+  await button(page, "Keep my draft").click();
+  await expect(editor(page)).toHaveValue(conflictDraft);
+  await expect(reason(page)).toHaveValue(saveReason);
+  expect(writes(calls)).toHaveLength(1);
+  await button(page, "Save revision").click();
+  await expect(saved(page)).toBeVisible();
+  expect(writes(calls)[1]?.body).toEqual({ base, text: conflictDraft, reason: saveReason });
+});
+
+for (const status of [400, 503]) {
+  test(`a definitive HTTP ${status} preserves the reason and shows server detail`, async ({
+    page,
+  }) => {
+    const calls = await mount(page, createInstructionsFixture(), ({ method, path }) =>
+      method === "PUT" && path === headPath
+        ? { status, json: { error: "Revision storage is unavailable in this fixture" } }
+        : undefined,
+    );
+
+    await page.goto(leaderPath);
+    await expect(editor(page)).toHaveValue(source.text);
+    await beginEdit(page, editedText, "🧭".repeat(241));
+    await expect(reason(page)).toHaveValue("🧭".repeat(241));
+    await expect(button(page, "Save revision")).toBeDisabled();
+    await reason(page).fill("🧭".repeat(240));
+    await button(page, "Save revision").click();
+    await expect(page.getByRole("alert")).toContainText(
+      "Revision storage is unavailable in this fixture",
+    );
+    await expect(reason(page)).toHaveValue("🧭".repeat(240));
+    expect(writes(calls)).toHaveLength(1);
+  });
+}
 
 for (const failure of ["wrong text", "wrong revision", "failed GET"] as const) {
   test(`an unverified save (${failure}) can retry the check without repeating the write`, async ({
@@ -522,7 +568,7 @@ for (const viewport of [
     await expect(main).toContainText(previous.reason);
     await expect(main).toContainText(source.reason);
     await expect(main).toContainText("Edited by owner");
-    await expect(main).toContainText(/\bcurrent\b/i);
+    await expect(text(main, "Current")).toBeVisible();
     await expect
       .poll(() => reads(calls, `${headPath}/revisions/${previous.revisionId}`) > 0)
       .toBe(true);
@@ -540,7 +586,8 @@ for (const viewport of [
       await expect(unified).toContainText(addedLine);
       await button(main, "Load older revisions").click();
       await expect(button(main, /older revisions/i)).toHaveCount(0);
-      await pick(page, "From", "r1 · Start the launch checklist");
+      const oldest = leaderHistory.AGENTS[2]!;
+      await pick(page, "From", `${oldest.reason} · ${oldest.revisionId.slice(0, 8)}`);
       await expect(main.getByRole("region", { name: "Line diff" })).toContainText(
         "Publish after the weekly sync.",
       );
@@ -654,14 +701,14 @@ test("effective files show server reasons, escape raw text, and differ by target
   const calls = await mount(page);
   await page.goto(`${leaderPath}?panel=effective`);
   const main = page.getByRole("main");
-  await expect(main).toContainText("Keep credentials out of public output.");
+  await expect(main).toContainText(effectivePrivacyRule);
   await expect(main).toContainText("Prefer the smallest change that meets the request.");
   const section = (label: string) => main.getByRole("listitem").filter({ hasText: label });
-  await expect(text(section("Scope instructions"), "included")).toBeVisible();
-  await expect(text(section("Worker instructions"), "absent")).toBeVisible();
-  await expect(text(section("Repository instructions"), "unavailable")).toBeVisible();
-  await expect(main).toContainText(effectiveReasons.absent);
-  await expect(main).toContainText(effectiveReasons.unavailable);
+  await expect(text(section("Leader AGENTS"), "included")).toBeVisible();
+  await expect(text(section("Direct parent CREW"), "excluded")).toBeVisible();
+  await expect(text(section("repository-guidance"), "included")).toBeVisible();
+  await expect(main).toContainText(effectiveReasons.noParent);
+  await expect(main).toContainText(effectiveReasons.repo);
   await expect(main).toContainText("<strong>sample</strong>");
   await expect(main).toContainText(/non.authoritative/i);
   await expect(main).toContainText(addedLine);
@@ -669,12 +716,15 @@ test("effective files show server reasons, escape raw text, and differ by target
 
   await pick(page, "Effective target", `Worker · ${instructionTitles.worker}`);
   await expect(main).toContainText("Attach a screenshot of each confirmed layout.");
+  await expect(text(section("Leader AGENTS"), "excluded")).toBeVisible();
+  await expect(text(section("Working notes"), "excluded")).toBeVisible();
+  await expect(main).not.toContainText(addedLine);
   await pick(page, "Effective target", "GitHub review session");
-  await expect(text(section("Scope instructions"), "excluded")).toBeVisible();
+  await expect(text(section("Leader AGENTS"), "excluded")).toBeVisible();
   await expect(main).toContainText(effectiveReasons.excluded);
   await expect(main).not.toContainText(addedLine);
   await expect(main).not.toContainText("Attach a screenshot of each confirmed layout.");
-  await expect(main).toContainText("Keep credentials out of public output.");
+  await expect(main).toContainText(effectivePrivacyRule);
 
   const targets = calls
     .filter(({ path }) => path === `${instructionsApi}/effective`)
@@ -688,6 +738,53 @@ test("effective files show server reasons, escape raw text, and differ by target
     expect(targets).toContain(id);
   expect(writes(calls)).toEqual([]);
 });
+
+for (const operation of ["save", "restore"] as const) {
+  test(`Effective rereads when a pending ${operation} settles`, async ({ page }) => {
+    const commit = Promise.withResolvers<void>();
+
+    const fixture = createInstructionsFixture();
+
+    const calls = await mount(page, fixture, async ({ method, path }) => {
+      if ((method === "PUT" && path === headPath) || (method === "POST" && path === restorePath)) {
+        await commit.promise;
+      }
+
+      return undefined;
+    });
+
+    try {
+      await page.goto(operation === "save" ? leaderPath : `${leaderPath}?panel=history`);
+
+      if (operation === "save") {
+        await expect(editor(page)).toHaveValue(source.text);
+        await beginEdit(page);
+        await button(page, "Save revision").click();
+      } else {
+        await button(page, "Restore from revision").click();
+        const dialog = page.getByRole("dialog");
+        await reason(dialog).fill(saveReason);
+        await button(dialog, "Restore revision").click();
+      }
+
+      await expect.poll(() => writes(calls).length).toBe(1);
+      await link(page, "Effective").click();
+      const main = page.getByRole("main");
+      await expect(main).toContainText(addedLine);
+      commit.resolve();
+      await expect(main).toContainText(
+        operation === "save" ? "Check the examples on a phone." : removedLine,
+      );
+      fixture.applyPolicy(leaderScope);
+      await button(page, "Check context status").click();
+      await expect(main).toContainText(/Context refreshed after an instruction change/i);
+      await expect(main).not.toContainText(/Reset applied/i);
+      expect(reads(calls, `${instructionsApi}/effective`)).toBeGreaterThan(1);
+    } finally {
+      commit.resolve();
+    }
+  });
+}
 
 test("reset is keyboard cancellable and moves from pending to applied only on readback", async ({
   page,
@@ -705,8 +802,8 @@ test("reset is keyboard cancellable and moves from pending to applied only on re
   });
 
   try {
-    await page.goto(leaderPath);
-    await expect(editor(page)).toHaveValue(source.text);
+    await page.goto(`${leaderPath}?panel=effective`);
+    await expect(page.getByRole("main")).toContainText(addedLine);
     await expect(text(page, "No reset requested")).toBeVisible();
     const reset = button(page, "Reset context");
     await reset.press("Enter");
@@ -724,17 +821,29 @@ test("reset is keyboard cancellable and moves from pending to applied only on re
     await reset.press("Enter");
     await button(dialog, "Reset context").press("Enter");
     await expect.poll(() => reads(calls, contextPath) > initialReads).toBe(true);
+    await expect(page.getByRole("heading", { name: "Reset context", exact: true })).toBeFocused();
     const main = page.getByRole("main");
     await expect(main).not.toContainText(/reset (pending|applied)/i);
     readback.resolve();
     await expect(main).toContainText(/reset pending/i);
     const check = button(page, "Check context status");
     const previousReads = reads(calls, contextPath);
+    const previousEffectiveReads = reads(calls, `${instructionsApi}/effective`);
     fixture.applyReset(leaderScope);
     await check.click();
     await expect(main).toContainText(/reset applied/i);
     await expect.poll(() => reads(calls, contextPath) > previousReads).toBe(true);
-    await expect(editor(page)).toHaveValue(source.text);
+    await expect
+      .poll(() => reads(calls, `${instructionsApi}/effective`) > previousEffectiveReads)
+      .toBe(true);
+    await expect(main).toContainText(addedLine);
+    const lastReset = fixture.context(leaderScope).lastReset;
+    fixture.append(leaderScope, "AGENTS", "# Policy updated later", saveReason);
+    fixture.applyPolicy(leaderScope);
+    await check.click();
+    await expect(main).toContainText(/Context refreshed after an instruction change/i);
+    await expect(main).toContainText(/Last reset applied/i);
+    expect(fixture.context(leaderScope).lastReset).toEqual(lastReset);
     expect(writes(calls)).toMatchObject([{ method: "POST", path: resetPath }]);
   } finally {
     readback.resolve();

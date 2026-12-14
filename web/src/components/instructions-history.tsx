@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+} from "react";
 import {
   readInstructionHistory,
   readInstructionRevision,
+  reasonLength,
   revisionAuthor,
   revisionDate,
   validReason,
@@ -31,6 +40,7 @@ export function InstructionHistory({
   files: InstructionFile[];
 }) {
   const [selected, setSelected] = useState<InstructionFile>("AGENTS");
+  const filePicker = useRef<HTMLSelectElement>(null);
   const file = files.includes(selected) ? selected : files[0];
 
   return (
@@ -41,6 +51,7 @@ export function InstructionHistory({
           <label htmlFor="instructions-history-file">File</label>
           <Select
             id="instructions-history-file"
+            ref={filePicker}
             value={file}
             onChange={(event) => {
               const value = files.find((file) => file === event.target.value);
@@ -58,6 +69,7 @@ export function InstructionHistory({
             key={file}
             scope={item.scope}
             file={file}
+            filePicker={filePicker}
             store={instructionStore(owner, item.scope, file)}
           />
         </>
@@ -71,14 +83,20 @@ export function InstructionHistory({
 function FileHistory({
   scope,
   file,
+  filePicker,
   store,
 }: {
   scope: string;
   file: InstructionFile;
+  filePicker: RefObject<HTMLSelectElement | null>;
   store: InstructionStore;
 }) {
   const view = useInstructionFile(store);
-  const [restore, setRestore] = useState<RestoreRequest>();
+  const [restore, setRestore] = useState<RestoreRequest | "confirmed">();
+
+  useLayoutEffect(() => {
+    if (restore === "confirmed") filePicker.current?.focus();
+  }, [restore, filePicker]);
 
   function startRestore(revision: Revision) {
     setRestore({ revision, base: view.head?.revisionId ?? null });
@@ -97,8 +115,15 @@ function FileHistory({
         view={view}
         startRestore={startRestore}
       />
-      {restore && (
-        <RestoreDialog restore={restore} close={() => setRestore(undefined)} store={store} />
+      {restore && restore !== "confirmed" && (
+        <RestoreDialog
+          restore={restore}
+          close={() => setRestore(undefined)}
+          confirm={(reason) => {
+            setRestore("confirmed");
+            void store.restore(restore.revision, restore.base, reason);
+          }}
+        />
       )}
     </>
   );
@@ -109,20 +134,21 @@ type RestoreRequest = { revision: Revision; base: string | null };
 function RestoreDialog({
   restore,
   close,
-  store,
+  confirm,
 }: {
   restore: RestoreRequest;
   close: () => void;
-  store: InstructionStore;
+  confirm: (reason: string) => void;
 }) {
   const [reason, setReason] = useState("");
+  const length = reasonLength(reason);
+  const limit = 240;
+  const overLimit = length > limit;
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (!validReason(reason)) return;
-    close();
-    void store.restore(restore.revision, restore.base, reason);
+    if (validReason(reason)) confirm(reason);
   }
 
   return (
@@ -139,10 +165,20 @@ function RestoreDialog({
         <Input
           id="instructions-restore-reason"
           required
-          maxLength={240}
+          aria-invalid={overLimit}
+          aria-describedby={overLimit ? "instructions-restore-reason-limit" : undefined}
           value={reason}
           onChange={(event) => setReason(event.target.value)}
         />
+        {overLimit && (
+          <p
+            id="instructions-restore-reason-limit"
+            className="instructions-meta error-text"
+            role="alert"
+          >
+            {length} / {limit} characters — over the limit
+          </p>
+        )}
         <div className="instructions-actions">
           <button className="secondary-button" type="button" data-dialog-focus onClick={close}>
             Cancel
@@ -295,6 +331,20 @@ function HistoryComparison({
   );
 }
 
+function revisionLabel(choice: RevisionSummary, current?: string) {
+  const reason = choice.reason.trim().replace(/\s+/g, " ");
+  const letters = [...reason];
+  const limit = 28;
+  const prefix = letters.slice(0, limit).join("");
+
+  const summary =
+    letters.length > limit
+      ? `${letters[limit] === " " ? prefix : prefix.replace(/ \S*$/, "")}…`
+      : reason;
+
+  return `${choice.revisionId === current ? "Current · " : ""}${summary} · ${choice.revisionId.slice(0, 8)}`;
+}
+
 function RevisionPicker({
   label,
   item,
@@ -316,8 +366,7 @@ function RevisionPicker({
       <Select id={id} value={item.revisionId} onChange={(event) => select(event.target.value)}>
         {choices.map((choice) => (
           <option key={choice.revisionId} value={choice.revisionId}>
-            {choice.revisionId}
-            {choice.revisionId === current ? " · Current" : ""} · {choice.reason}
+            {revisionLabel(choice, current)}
           </option>
         ))}
       </Select>
@@ -326,7 +375,7 @@ function RevisionPicker({
         {item.revisionId === current && <span className="instructions-badge">Current</span>}
       </p>
       <p className="instructions-meta">
-        {revisionAuthor(item)} · {revisionDate(item.timestamp)}
+        {revisionAuthor(item)} · {revisionDate(item.timestamp)} · {item.revisionId}
         {item.restoredFrom ? ` · Restored from ${item.restoredFrom}` : ""}
       </p>
     </div>

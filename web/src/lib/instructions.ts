@@ -22,8 +22,10 @@ export const filePanels = { AGENTS: "agents", CREW: "crew", NOTES: "notes" } as 
 export const instructionLimits = { AGENTS: 8192, CREW: 8192, NOTES: 16384 };
 export const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 
+export const reasonLength = (reason: string) => [...reason.trim()].length;
+
 export const validReason = (reason: string) => {
-  const length = reason.trim().length;
+  const length = reasonLength(reason);
 
   return length >= 1 && length <= 240;
 };
@@ -83,7 +85,9 @@ const contextFields = {
 
 const context = Schema.Struct({
   ...contextFields,
-  appliedAt: Schema.optional(Schema.NullOr(dateValue)),
+  appliedAt: Schema.NullOr(Schema.Number),
+  cause: Schema.NullOr(Schema.Literals(["reset", "policy"])),
+  lastReset: Schema.NullOr(Schema.Struct({ epoch: Schema.Number, appliedAt: Schema.Number })),
 });
 
 export type InstructionScope = typeof scope.Type;

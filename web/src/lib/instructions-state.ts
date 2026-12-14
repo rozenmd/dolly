@@ -29,7 +29,7 @@ type View = {
 
 const initial: View = { busy: false, reading: false };
 
-function createFileStore(scope: string, file: InstructionFile) {
+function createFileStore(scope: string, file: InstructionFile, invalidate: () => void) {
   const listeners = new Set<() => void>();
   let view = initial;
   let reading: AbortController | undefined;
@@ -111,6 +111,17 @@ function createFileStore(scope: string, file: InstructionFile) {
     if (!view.busy) publish({ draft: undefined, notice: undefined });
   }
 
+  function keepDraft() {
+    const { draft, head, notice, busy, reading, readError } = view;
+
+    if (!draft || head === undefined || notice?.kind !== "conflict" || busy || reading || readError)
+      return;
+    publish({
+      draft: { ...draft, base: head?.revisionId ?? null, original: head?.text ?? "" },
+      notice: undefined,
+    });
+  }
+
   async function verify(attempt: Attempt, expected: string | null) {
     let live: Revision | null | undefined;
 
@@ -169,19 +180,15 @@ function createFileStore(scope: string, file: InstructionFile) {
       const returned = result.head?.revisionId;
       expected = returned && returned !== base ? returned : null;
     } catch (error) {
-      if (error instanceof RequestError && [400, 401, 403, 404, 413].includes(error.status)) {
-        const message =
-          error.status === 413
-            ? "The revision is too large."
-            : `Could not save the revision (HTTP ${error.status}).`;
-
-        publish({ notice: { kind: "error", message }, busy: false });
+      if (error instanceof RequestError && [400, 401, 403, 404, 413, 503].includes(error.status)) {
+        publish({ notice: { kind: "error", message: error.message }, busy: false });
 
         return;
       }
     }
 
     await verify(attempt, expected);
+    invalidate();
   }
 
   return {
@@ -191,6 +198,7 @@ function createFileStore(scope: string, file: InstructionFile) {
     refresh,
     edit,
     discard,
+    keepDraft,
     save: () => view.draft && change(view.draft),
     restore: (revision: Revision, base: string | null, reason: string) =>
       change({ base, reason, revision: revision.revisionId, text: revision.text }),
@@ -210,21 +218,57 @@ export type InstructionStore = ReturnType<typeof createFileStore>;
 
 export type InstructionView = ReturnType<InstructionStore["getSnapshot"]>;
 
+function createInstructionUpdates() {
+  const listeners = new Set<() => void>();
+  let writes = 0;
+  let effective = 0;
+
+  function invalidateEffective() {
+    effective++;
+
+    for (const listener of listeners) listener();
+  }
+
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    writes: () => writes,
+    effective: () => effective,
+    invalidateEffective,
+    writeSettled() {
+      writes++;
+      invalidateEffective();
+    },
+  };
+}
+
 const stores = new Map<string, InstructionStore>();
 let storeOwner: string | undefined;
+let updates = createInstructionUpdates();
 
-export function instructionStore(owner: string, scope: string, file: InstructionFile) {
+export function instructionUpdates(owner: string) {
   if (storeOwner !== owner) {
     stores.clear();
     storeOwner = owner;
+    updates = createInstructionUpdates();
   }
 
+  return updates;
+}
+
+export function instructionStore(owner: string, scope: string, file: InstructionFile) {
+  const { writeSettled } = instructionUpdates(owner);
   const key = JSON.stringify([scope, file]);
   const existing = stores.get(key);
 
   if (existing) return existing;
 
-  const entry = createFileStore(scope, file);
+  const entry = createFileStore(scope, file, writeSettled);
   stores.set(key, entry);
 
   return entry;

@@ -72,6 +72,12 @@ export function InstructionNotice({
           </div>
         </div>
       </details>
+      {!inHistory && view.draft && notice.kind === "conflict" && (
+        <p className="muted">
+          Keeping your draft uses the latest revision as its base. Nothing is saved until you save
+          again.
+        </p>
+      )}
       <div className="instructions-actions">
         {notice.kind === "unverified" && (
           <button
@@ -81,6 +87,16 @@ export function InstructionNotice({
             onClick={() => void store.check()}
           >
             Retry check
+          </button>
+        )}
+        {!inHistory && view.draft && notice.kind === "conflict" && (
+          <button
+            className="secondary-button"
+            type="button"
+            disabled={view.busy || view.reading || !!view.readError}
+            onClick={store.keepDraft}
+          >
+            Keep my draft
           </button>
         )}
         {inHistory && view.draft ? (

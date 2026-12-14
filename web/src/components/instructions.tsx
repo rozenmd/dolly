@@ -3,8 +3,10 @@ import {
   use,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -17,6 +19,7 @@ import {
   groupScopes,
   instructionLimits,
   instructionTargets,
+  reasonLength,
   readEffectiveInstructions,
   readInstructionContext,
   readInstructionScopes,
@@ -31,7 +34,11 @@ import {
   type InstructionPanel,
   type InstructionScope,
 } from "../lib/instructions";
-import { instructionStore, type InstructionStore } from "../lib/instructions-state";
+import {
+  instructionStore,
+  instructionUpdates,
+  type InstructionStore,
+} from "../lib/instructions-state";
 import { Section, useSettings } from "./settings";
 import { Input, Modal, Select, Textarea } from "./ui";
 import { useInstructionFile, useInstructionRead, useVisibleRefresh } from "./instructions-data";
@@ -215,8 +222,9 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
 
   const applies = {
     global: "Owner-facing sessions, including ordinary web sessions, leaders, and their workers",
-    chief: "This chief and the workers it starts",
-    orchestrator: "This orchestrator and the workers it starts",
+    chief: "This chief receives its AGENTS and NOTES; its direct workers receive CREW instead",
+    orchestrator:
+      "This orchestrator receives its AGENTS and NOTES; its direct workers receive CREW instead",
   }[item.kind];
 
   const kindLabel = { global: "Global", chief: "Chief", orchestrator: "Orchestrator" }[item.kind];
@@ -235,7 +243,8 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
             private input and are never copied into public writes.
           </p>
           <p>
-            <strong>Not applied to:</strong> GitHub comment and review sessions, or automation runs.
+            <strong>Not applied to:</strong> GitHub comment and review sessions, Slack sessions, or
+            automation runs.
           </p>
         </section>
         <nav className="instructions-panels" aria-label="Instruction panels">
@@ -253,7 +262,7 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
         </nav>
         <div className="instructions-work">
           {panel === "effective" ? (
-            <Effective item={item} />
+            <Effective item={item} owner={owner} />
           ) : panel === "history" ? (
             <InstructionHistory owner={owner} item={item} files={files} />
           ) : file ? (
@@ -266,7 +275,7 @@ function ScopePage({ item, panel }: { item: InstructionScope; panel: Instruction
             <p className="settings-card muted">This file is not available in this scope.</p>
           )}
         </div>
-        {item.kind !== "global" && <ResetContext item={item} />}
+        {item.kind !== "global" && <ResetContext item={item} owner={owner} />}
       </Section>
     </div>
   );
@@ -277,6 +286,7 @@ function InstructionEditor({ file, store }: { file: InstructionFile; store: Inst
   const text = view.draft?.text ?? view.head?.text ?? "";
   const reason = view.draft?.reason ?? "";
   const size = utf8Bytes(text);
+  const reasonTooLong = reasonLength(reason) > 240;
   const tooLarge = size > instructionLimits[file];
   const dirty = !!view.draft;
   const stale = !!view.draft && view.draft.base !== (view.head?.revisionId ?? null);
@@ -374,11 +384,17 @@ function InstructionEditor({ file, store }: { file: InstructionFile; store: Inst
             id="instructions-reason"
             value={reason}
             required
-            maxLength={240}
+            aria-invalid={reasonTooLong}
+            aria-describedby={reasonTooLong ? "instructions-reason-limit" : undefined}
             readOnly={locked}
             placeholder="Summarise why you’re making this change"
             onChange={(event) => store.edit("reason", event.target.value)}
           />
+          {reasonTooLong && (
+            <p id="instructions-reason-limit" className="error-text" role="alert">
+              Use at most 240 characters for the reason.
+            </p>
+          )}
           <div className="instructions-actions">
             <button className="primary-button" type="submit" disabled={cannotSave}>
               Save revision
@@ -429,7 +445,7 @@ async function readTargetSessions(signal: AbortSignal) {
   };
 }
 
-function Effective({ item }: { item: InstructionScope }) {
+function Effective({ item, owner }: { item: InstructionScope; owner: string }) {
   const { result, retry } = useInstructionRead(readTargetSessions);
   const [selected, setSelected] = useState("");
 
@@ -475,13 +491,22 @@ function Effective({ item }: { item: InstructionScope }) {
             <p className="muted">No GitHub review session is available as an example yet.</p>
           )}
       </div>
-      {target && <EffectiveSections id={target} />}
+      {target && <EffectiveSections id={target} owner={owner} />}
     </section>
   );
 }
 
-function EffectiveSections({ id }: { id: string }) {
-  const read = useCallback((signal: AbortSignal) => readEffectiveInstructions(id, signal), [id]);
+const zero = () => 0;
+
+function EffectiveSections({ id, owner }: { id: string; owner: string }) {
+  const { subscribe, effective } = instructionUpdates(owner);
+  const version = useSyncExternalStore(subscribe, effective, zero);
+
+  const read = useCallback(
+    (signal: AbortSignal) => readEffectiveInstructions(id, signal),
+    [id, version],
+  );
+
   const { result, retry } = useInstructionRead(read);
 
   if (result.phase === "loading") return <p role="status">Loading effective instructions…</p>;
@@ -531,7 +556,12 @@ function EffectiveSections({ id }: { id: string }) {
   );
 }
 
-function ResetContext({ item }: { item: InstructionScope }) {
+function ResetContext({ item, owner }: { item: InstructionScope; owner: string }) {
+  const { subscribe, writes, invalidateEffective } = instructionUpdates(owner);
+  const writeVersion = useSyncExternalStore(subscribe, writes, zero);
+  const previousRead = useRef<InstructionContext>(undefined);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const confirmed = useRef(false);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [current, setCurrent] = useState<InstructionContext>();
@@ -541,6 +571,12 @@ function ResetContext({ item }: { item: InstructionScope }) {
   const [check, setCheck] = useState(0);
   const refresh = useCallback(() => setCheck((value) => value + 1), []);
   useVisibleRefresh(refresh);
+
+  useLayoutEffect(() => {
+    if (confirm || !confirmed.current) return;
+    confirmed.current = false;
+    heading.current?.focus();
+  }, [confirm]);
 
   useEffect(() => {
     if (busy) return;
@@ -555,6 +591,16 @@ function ResetContext({ item }: { item: InstructionScope }) {
           return;
         }
 
+        const previous = previousRead.current;
+        previousRead.current = value;
+
+        if (
+          previous &&
+          (previous.epoch !== value.epoch ||
+            previous.status !== value.status ||
+            previous.lastReset?.epoch !== value.lastReset?.epoch)
+        )
+          invalidateEffective();
         setCurrent(value);
         setReadError("");
       },
@@ -564,7 +610,7 @@ function ResetContext({ item }: { item: InstructionScope }) {
     );
 
     return () => controller.abort();
-  }, [item.scope, check, busy, requiredEpoch]);
+  }, [item.scope, check, busy, requiredEpoch, writeVersion, invalidateEffective]);
 
   useEffect(() => {
     if (busy || current?.status !== "pending" || readError) return;
@@ -574,6 +620,7 @@ function ResetContext({ item }: { item: InstructionScope }) {
   }, [busy, current, readError, refresh]);
 
   async function reset() {
+    confirmed.current = true;
     setConfirm(false);
     setBusy(true);
     setResetError("");
@@ -600,13 +647,20 @@ function ResetContext({ item }: { item: InstructionScope }) {
   if (busy) status = "Requesting reset…";
   else if (checking) status = "Checking context status…";
   else if (current?.status === "pending") status = "Reset pending · waits for the next turn";
-  else if (current?.status === "applied" && current.epoch > 0) {
-    status = `Reset applied${current.appliedAt ? ` · ${revisionDate(current.appliedAt)}` : ""}`;
+  else if (current?.cause === "policy") {
+    status = `Context refreshed after an instruction change · epoch ${current.epoch}`;
+  } else if (current?.cause === "reset" || current?.lastReset) {
+    const time = current.lastReset?.appliedAt ?? current.appliedAt;
+    status = `Reset applied${time === null ? "" : ` · ${revisionDate(time)}`}`;
+  } else if (current && current.epoch > 0) {
+    status = `Context refreshed · epoch ${current.epoch}`;
   } else if (current) status = "No reset requested";
 
   return (
     <section className="settings-card instructions-reset">
-      <h2>Reset context</h2>
+      <h2 ref={heading} tabIndex={-1}>
+        Reset context
+      </h2>
       <p className="muted">
         Clear the model context carried into this leader’s next turn. Its transcript and instruction
         history stay in place.
@@ -614,6 +668,11 @@ function ResetContext({ item }: { item: InstructionScope }) {
       <p role="status" className="instructions-meta">
         {status}
       </p>
+      {current?.cause === "policy" && current.lastReset && (
+        <p className="instructions-meta">
+          Last reset applied · {revisionDate(current.lastReset.appliedAt)}
+        </p>
+      )}
       {error && (
         <p role="alert" className="error-text">
           {error}
