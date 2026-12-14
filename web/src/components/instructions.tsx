@@ -221,6 +221,8 @@ function IndexLink() {
   );
 }
 
+type ContextReadiness = "checking" | "confirmed" | "unavailable";
+
 function ScopePage({
   item,
   panel,
@@ -235,6 +237,7 @@ function ScopePage({
   const { login, sid } = useSettings();
   const owner = JSON.stringify([login, sid]);
   const [context, setContext] = useState<InstructionContext>();
+  const [readiness, setReadiness] = useState<ContextReadiness>("checking");
   const resetPending = context?.status === "pending";
 
   const applies = {
@@ -291,6 +294,7 @@ function ScopePage({
               owner={owner}
               revision={revision}
               context={context}
+              readiness={readiness}
               store={instructionStore(owner, item.scope, file)}
             />
           ) : (
@@ -298,7 +302,13 @@ function ScopePage({
           )}
         </div>
         {item.kind !== "global" && (
-          <ResetContext item={item} owner={owner} current={context} setCurrent={setContext} />
+          <ResetContext
+            item={item}
+            owner={owner}
+            current={context}
+            setCurrent={setContext}
+            setReadiness={setReadiness}
+          />
         )}
       </Section>
     </div>
@@ -312,6 +322,7 @@ function InstructionEditor({
   owner,
   revision,
   context,
+  readiness,
 }: {
   file: InstructionFile;
   store: InstructionStore;
@@ -319,6 +330,7 @@ function InstructionEditor({
   owner: string;
   revision?: string;
   context?: InstructionContext;
+  readiness: ContextReadiness;
 }) {
   const view = useInstructionFile(store);
   const text = view.draft?.text ?? view.head?.text ?? "";
@@ -338,7 +350,18 @@ function InstructionEditor({
   const heldId = held && heldNotesRevision(held);
   const keepingNotes = !!heldId && text === view.head?.text;
   const resetPending = file === "NOTES" && context?.status === "pending";
-  const unchangedNotes = file === "NOTES" && !!view.head?.text && text === view.head.text;
+  const unchangedNotes = file === "NOTES" && text === view.head?.text;
+
+  const keepBlocked =
+    unchangedNotes && (readiness !== "confirmed" || context?.status !== "applied");
+
+  const keepLabel =
+    readiness === "unavailable"
+      ? "Reset status unavailable"
+      : resetPending
+        ? "Reset pending"
+        : "Checking reset status…";
+
   const size = utf8Bytes(text);
   const reasonTooLong = reasonLength(reason) > 240;
   const tooLarge = size > instructionLimits[file];
@@ -379,7 +402,7 @@ function InstructionEditor({
     view.reading ||
     !!view.readError ||
     tooLarge ||
-    (unchangedNotes && (resetPending || (keepingNotes && !context))) ||
+    keepBlocked ||
     !dirty ||
     !validReason(reason);
 
@@ -400,14 +423,17 @@ function InstructionEditor({
           {resetPending ? (
             <>
               <p>{notesPendingMessage}</p>
-              <p>Edits are saved to history but stay held until you keep the notes again.</p>
+              <p>
+                Edits are saved to history. If the reset applies, keep the notes again to make them
+                eligible.
+              </p>
             </>
           ) : (
             <>
               <p>{held?.reason}</p>
               <p>
                 {keepingNotes
-                  ? "Enter a reason and choose Keep notes to save the current text without editing it."
+                  ? "Keep notes saves the current text without editing it once reset status is confirmed."
                   : "Save your edits to make the notes eligible again."}
               </p>
             </>
@@ -478,12 +504,13 @@ function InstructionEditor({
           )}
           <div className="instructions-actions">
             <button className="primary-button" type="submit" disabled={cannotSave}>
-              {unchangedNotes && resetPending
-                ? "Reset pending"
-                : keepingNotes
-                  ? "Keep notes"
-                  : "Save revision"}
+              {keepBlocked ? keepLabel : keepingNotes ? "Keep notes" : "Save revision"}
             </button>
+            {keepBlocked && readiness === "unavailable" && (
+              <p role="status">
+                Use Check context status below to retry. You can still save text edits.
+              </p>
+            )}
             {view.busy && <p role="status">Saving and checking the revision…</p>}
           </div>
         </>
@@ -755,11 +782,13 @@ function ResetContext({
   owner,
   current,
   setCurrent,
+  setReadiness,
 }: {
   item: InstructionScope;
   owner: string;
   current: InstructionContext | undefined;
   setCurrent: (value: InstructionContext) => void;
+  setReadiness: (value: ContextReadiness) => void;
 }) {
   const { subscribe, writes, invalidateEffective } = instructionUpdates(owner);
   const writeVersion = useSyncExternalStore(subscribe, writes, zero);
@@ -775,7 +804,12 @@ function ResetContext({
   const [checking, setChecking] = useState(false);
   const [withdrawnAt, setWithdrawnAt] = useState<number>();
   const [check, setCheck] = useState(0);
-  const refresh = useCallback(() => setCheck((value) => value + 1), []);
+
+  const refresh = useCallback(() => {
+    setReadiness("checking");
+    setCheck((value) => value + 1);
+  }, [setReadiness]);
+
   useVisibleRefresh(refresh);
 
   useLayoutEffect(() => {
@@ -786,6 +820,7 @@ function ResetContext({
 
   useEffect(() => {
     if (busy) return;
+    setReadiness("checking");
     const controller = new AbortController();
     void readInstructionContext(item.scope, controller.signal).then(
       (value) => {
@@ -794,6 +829,7 @@ function ResetContext({
         const requested = requestedEpoch.current;
 
         if (requested !== undefined && value.status === "pending" && value.epoch < requested) {
+          setReadiness("unavailable");
           setReadError("Could not confirm the reset yet. Check context status again.");
 
           return;
@@ -825,15 +861,18 @@ function ResetContext({
           invalidateEffective();
         setChecking(false);
         setCurrent(value);
+        setReadiness("confirmed");
         setReadError("");
       },
       () => {
-        if (!controller.signal.aborted) setReadError("Could not read context status.");
+        if (controller.signal.aborted) return;
+        setReadiness("unavailable");
+        setReadError("Could not read context status.");
       },
     );
 
     return () => controller.abort();
-  }, [item.scope, check, busy, writeVersion, invalidateEffective, setCurrent]);
+  }, [item.scope, check, busy, writeVersion, invalidateEffective, setCurrent, setReadiness]);
 
   useEffect(() => {
     if (busy || current?.status !== "pending" || readError) return;
@@ -846,6 +885,7 @@ function ResetContext({
     confirmed.current = true;
     setConfirm(false);
     setBusy(true);
+    setReadiness("checking");
     setWithdrawnAt(undefined);
     setResetError("");
     setReadError("");

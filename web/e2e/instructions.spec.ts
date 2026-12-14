@@ -804,6 +804,56 @@ test("held notes revision link keeps NOTES as the only current panel", async ({ 
 const notesPendingMessage =
   "Held while a context reset is pending. Keep notes after the reset applies.";
 
+for (const outcome of ["delayed", "failed"] as const) {
+  test(`unchanged NOTES cannot submit from a cold editor with ${outcome} context and Effective`, async ({
+    page,
+  }) => {
+    const fixture = createInstructionsFixture();
+    const pending = Promise.withResolvers<void>();
+    fixture.respond("POST", new URL(`http://local${resetPath}`));
+
+    const calls = await mount(page, fixture, async ({ method, path }) => {
+      if (method !== "GET" || (path !== contextPath && path !== `${instructionsApi}/effective`))
+        return;
+
+      if (outcome === "delayed") await pending.promise;
+      else return { status: 503, json: { error: "Try again" } };
+
+      return undefined;
+    });
+
+    try {
+      await page.goto(`${leaderPath}?panel=notes`);
+      const notes = editor(page, "NOTES.md");
+      await expect(notes).toHaveValue(leaderHistory.NOTES[0]!.text);
+      await reason(page).fill("Retain the handoff");
+      await reason(page).press("Enter");
+      await expect(
+        button(page, outcome === "delayed" ? "Checking reset status…" : "Reset status unavailable"),
+      ).toBeDisabled();
+      expect(writes(calls)).toEqual([]);
+
+      await notes.fill("Updated the handoff with new findings.");
+      await button(page, "Save revision").click();
+      await expect(saved(page)).toBeVisible();
+      expect(writes(calls)).toEqual([
+        {
+          method: "PUT",
+          path: notesPath,
+          session: null,
+          body: {
+            base: leaderHistory.NOTES[0]!.revisionId,
+            reason: "Retain the handoff",
+            text: "Updated the handoff with new findings.",
+          },
+        },
+      ]);
+    } finally {
+      pending.resolve();
+    }
+  });
+}
+
 test("held notes cannot be kept during a pending reset but can be kept after it applies", async ({
   page,
 }) => {
