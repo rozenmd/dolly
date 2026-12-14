@@ -1653,6 +1653,8 @@ export class Coordination {
 
         const delivery = await deliverTaskInput(tx, conversation, {
           kind: reached.parent ? "child" : "message",
+          sourceId: reached.parent ? String(caller) : undefined,
+          outcome: "reported",
           task,
           content,
           requestId: `session-message:${input.deliveryId}`,
@@ -1660,7 +1662,7 @@ export class Coordination {
           at: now,
         });
 
-        if (record) record.lastReportAt = now;
+        if (record && delivery !== "duplicate") record.lastReportAt = now;
 
         return delivery === "late"
           ? ("sent" as const)
@@ -2175,8 +2177,11 @@ export class Coordination {
 
       await conversation.commit(async (tx) => {
         const current = findChild(await tx.doc(Children, parent), child);
-        await deliverTaskInput(tx, conversation, {
+
+        const delivery = await deliverTaskInput(tx, conversation, {
           kind: "child",
+          sourceId: String(child),
+          outcome: "failed",
           task:
             current?.task ??
             (await assignedTask(tx, parent, "child", String(child))) ??
@@ -2191,7 +2196,7 @@ export class Coordination {
           whenBusy: "steer",
         });
 
-        if (current) current.notifiedAt = now;
+        if (current && delivery !== "duplicate") current.notifiedAt = now;
       }, BACKGROUND_CONTEXT);
 
       return "sent";
@@ -2236,8 +2241,11 @@ export class Coordination {
 
       await conversation.commit(async (tx) => {
         const current = findChild(await tx.doc(Children, input.parent), input.child);
-        await deliverTaskInput(tx, conversation, {
+
+        const delivery = await deliverTaskInput(tx, conversation, {
           kind: "child",
+          sourceId: input.child,
+          outcome: "failed",
           task:
             current?.task ??
             (await assignedTask(tx, input.parent, "child", input.child)) ??
@@ -2252,7 +2260,7 @@ export class Coordination {
           whenBusy: "steer",
         });
 
-        if (current) {
+        if (current && delivery !== "duplicate") {
           current.notifiedAt = now;
           current.notifiedRun = input.runKey;
         }

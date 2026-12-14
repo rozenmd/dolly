@@ -1681,7 +1681,7 @@ it.each([
 
       if (lastIsTool) return answer("Registered the CI wait");
 
-      if (lastUser.includes("[CI wait pointer]")) {
+      if (lastUser.includes("[CI wait ")) {
         wakes.push(lastUser);
 
         return answer(marker);
@@ -1750,14 +1750,9 @@ it.each([
 
     await expect.poll(() => occurrences(stub(), publicId, marker), { timeout: 2_500 }).toBe(1);
     expect(wakes).toHaveLength(1);
-    expect(wakes[0]).toContain("original in transcript entry");
-    expect(
-      await occurrences(
-        stub(),
-        publicId,
-        timeout ? "Timed out" : kind === "pr_checks" ? "checks passed" : "success",
-      ),
-    ).toBeGreaterThan(0);
+    expect(wakes[0]).toContain(
+      timeout ? "Timed out" : kind === "pr_checks" ? "checks passed" : "success",
+    );
     expect(await wait()).toBeUndefined();
 
     await abortAllDurableObjects();

@@ -1,4 +1,3 @@
-import { DELIVERY_ENTRY } from "../src/task-state";
 import { env } from "cloudflare:workers";
 import {
   SELF,
@@ -116,7 +115,7 @@ const userEntries = async (id: string) =>
     ).json<{
       entries: { kind: string }[];
     }>()
-  ).entries.filter((entry) => entry.kind === "pi.user" || entry.kind === DELIVERY_ENTRY).length;
+  ).entries.filter((entry) => entry.kind === "pi.user").length;
 
 const realNow = Date.now.bind(Date);
 
@@ -157,12 +156,7 @@ it("delivers a scheduled prompt into the same session after the delay, across ev
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt pointer]")) {
-      expect(serialized).toContain("original in transcript entry");
-      expect(serialized).not.toContain("set at");
-
-      return answer("Ran the scheduled work");
-    }
+    if (serialized.includes("[Scheduled prompt ")) return answer("Ran the scheduled work");
 
     if (toolOutput) return answer(`Scheduled: ${toolOutput}`);
 
@@ -193,7 +187,7 @@ it("cancels a scheduled prompt by id so it never arrives", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt pointer]")) {
+    if (serialized.includes("[Scheduled prompt ")) {
       delivered = true;
 
       return answer("Should not run");
@@ -259,7 +253,7 @@ it("stopping the session cancels its pending scheduled prompts", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt pointer]")) {
+    if (serialized.includes("[Scheduled prompt ")) {
       delivered = true;
 
       return answer("Should not run");
@@ -344,9 +338,7 @@ it("lets the owner send a message later from the web app, retry safely and cance
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized } = await modelRequest(init);
 
-    expect(serialized).not.toContain("Review the PR");
-
-    return answer(serialized.includes("[Scheduled prompt pointer]") ? "Reviewed" : "Unexpected");
+    return answer(serialized.includes("Review the PR") ? "Reviewed" : "Unexpected");
   });
 
   const id = await root();
@@ -414,7 +406,25 @@ it("lets the owner send a message later from the web app, retry safely and cance
   expect(await listScheduled(id)).toEqual([]);
 });
 
-it("lets the owner send later into a Slack-started session, where the agent may not schedule", async () => {
+it("delivers the owner's same-task schedule in a restricted session but never replays its late schedule", async () => {
+  const payloads: string[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    const { serialized } = await modelRequest(init);
+
+    const label = serialized.includes("Continue the restricted task")
+      ? "continued"
+      : serialized.includes("New restricted task")
+        ? "new task started"
+        : serialized.includes("Follow up")
+          ? "scheduled work ran"
+          : undefined;
+
+    payloads.push(serialized);
+
+    return answer(label ?? "Title");
+  });
+
   const id = await root();
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
@@ -426,6 +436,7 @@ it("lets the owner send later into a Slack-started session, where the agent may 
       const threads = await tx.doc(SlackThreads);
       threads.threads["C1:1.0"] = { id: conversationId, events: {} };
     }, BACKGROUND_CONTEXT);
+    expect(await agent["mayReadSessions"](conversationId)).toBe(false);
   });
 
   const response = await sendLater(id, {
@@ -435,14 +446,51 @@ it("lets the owner send later into a Slack-started session, where the agent may 
   });
 
   expect(response.status).toBe(201);
-  expect(await listScheduled(id)).toHaveLength(1);
+
+  const late = await sendLater(id, {
+    content: "SENTINEL_RESTRICTED_LATE",
+    at: new Date(realNow() + 120 * 60_000).toISOString(),
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(late.status).toBe(201);
+  await abortAllDurableObjects();
+  await advance(61 * 60_000);
+  await expect.poll(() => transcript(id)).toContain("scheduled work ran");
+  expect(payloads[0]).toContain("Follow up");
+  expect(payloads[0]).not.toContain("[Scheduled prompt pointer]");
+
+  const started = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      content: "New restricted task",
+      requestId: crypto.randomUUID(),
+      taskMode: "new",
+    }),
+  });
+
+  expect(started.status).toBe(202);
+  await expect.poll(() => transcript(id)).toContain("new task started");
+  await abortAllDurableObjects();
+  await advance(121 * 60_000);
+  await expect.poll(() => listScheduled(id)).toEqual([]);
+  expect(await userEntries(id)).toBe(2);
+  expect(payloads.some((payload) => payload.includes("SENTINEL_RESTRICTED_LATE"))).toBe(false);
+  await prompt(id, "Continue the restricted task");
+  await expect.poll(() => transcript(id)).toContain("continued");
+  const continued = payloads.find((payload) => payload.includes("Continue the restricted task"));
+  expect(continued).toBeDefined();
+  expect(continued).not.toContain("Follow up");
+  expect(continued).not.toContain("SENTINEL_RESTRICTED_LATE");
+  expect(continued).not.toContain("[Scheduled prompt pointer]");
 });
 
 it("lists a session as waiting on the owner once its scheduled follow-up fails", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const { serialized, toolOutput } = await modelRequest(init);
 
-    if (serialized.includes("[Scheduled prompt pointer]"))
+    if (serialized.includes("[Scheduled prompt "))
       return Response.json(
         {
           error: {

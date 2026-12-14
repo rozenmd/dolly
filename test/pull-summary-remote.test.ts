@@ -321,7 +321,7 @@ function model({ lastUser, lastIsTool }: Awaited<ReturnType<typeof modelRequest>
   if (
     lastUser.includes("[Draft pull request watch]") ||
     lastUser.includes("[Review handoff]") ||
-    lastUser.includes("[CI wait pointer]")
+    lastUser.includes("[CI wait")
   )
     return answer("Noted");
 

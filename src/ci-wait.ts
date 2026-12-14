@@ -281,6 +281,7 @@ type NudgePoll = {
 };
 
 type ReportedChecks = {
+  task?: string;
   key: string;
   signature?: string;
   at: number;
@@ -292,9 +293,9 @@ export const CiWaits = defineDoc<{
   current?: CurrentWait;
   reported?: ReportedChecks;
 
-  reviewsSeen?: { key: string; items: string[]; rounds: number; at: number };
+  reviewsSeen?: { task?: string; key: string; items: string[]; rounds: number; at: number };
 
-  conflictsSeen?: { key: string; heads: string[]; at: number };
+  conflictsSeen?: { task?: string; key: string; heads: string[]; at: number };
 }>({
   kind: "app.ci-waits",
   version: 1,
@@ -1091,19 +1092,23 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
         nudgePolls.delete(id);
         const before = await runtime.snapshot(CiWaits, runtime.conversationId, context);
         const key = targetKey(task.input.target);
+        const assigned = before?.current?.task ?? INITIAL_TASK;
 
         const reported =
-          before?.reported?.key === key && runtime.now() - before.reported.at <= REPORT_TTL_MS
+          before?.reported?.key === key &&
+          (before.reported.task ?? INITIAL_TASK) === assigned &&
+          runtime.now() - before.reported.at <= REPORT_TTL_MS
             ? before.reported
             : undefined;
 
         const seen =
-          before?.reviewsSeen?.key === key
+          before?.reviewsSeen?.key === key && (before.reviewsSeen.task ?? INITIAL_TASK) === assigned
             ? before.reviewsSeen
             : { key, items: [], rounds: 0, at: runtime.now() };
 
         const conflicts =
           before?.conflictsSeen?.key === key &&
+          (before.conflictsSeen.task ?? INITIAL_TASK) === assigned &&
           runtime.now() - before.conflictsSeen.at <= REPORT_TTL_MS
             ? before.conflictsSeen.heads
             : [];
@@ -1146,45 +1151,10 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
           delete waits.current;
           delete index.waits[String(task.id)];
 
-          if (decision.signature !== undefined || decision.emptyHead !== undefined) {
-            waits.reported = {
-              ...reported,
-              key,
-              at: runtime.now(),
-              ...(decision.signature !== undefined && { signature: decision.signature }),
-              ...(decision.emptyHead !== undefined && {
-                emptyHeads: [
-                  ...new Set([...(reported?.emptyHeads ?? []), decision.emptyHead]),
-                ].slice(-MAX_SEEN_HEADS),
-              }),
-            };
-          }
-
-          if (decision.reviewItems?.length) {
-            const prior = waits.reviewsSeen?.key === key ? waits.reviewsSeen : undefined;
-
-            waits.reviewsSeen = {
-              key,
-              items: [...new Set([...(prior?.items ?? []), ...decision.reviewItems])].slice(
-                -MAX_SEEN_REVIEW_ITEMS,
-              ),
-              rounds: (prior?.rounds ?? 0) + 1,
-              at: runtime.now(),
-            };
-          }
-
-          if (decision.conflictHead !== undefined) {
-            const prior = waits.conflictsSeen?.key === key ? waits.conflictsSeen.heads : [];
-
-            waits.conflictsSeen = {
-              key,
-              heads: [...new Set([...prior, decision.conflictHead])].slice(-MAX_SEEN_HEADS),
-              at: runtime.now(),
-            };
-          }
-
-          await deliverTaskInput(tx, conversation, {
+          const delivered = await deliverTaskInput(tx, conversation, {
             kind: "ci",
+            sourceId: String(task.id),
+            outcome: decision.outcome,
             task: current.task ?? INITIAL_TASK,
             at: runtime.now(),
             content: ciWaitMessage(String(task.id), {
@@ -1196,6 +1166,48 @@ function ciWaitTask(reads: () => CiReads, nudgePolls: Map<string, NudgePoll>) {
             requestId: `ci-wait:${task.id}`,
             whenBusy: "followUp",
           });
+
+          if (delivered === "delivered") {
+            if (decision.signature !== undefined || decision.emptyHead !== undefined) {
+              waits.reported = {
+                ...reported,
+                key,
+                task: assigned,
+                at: runtime.now(),
+                ...(decision.signature !== undefined && { signature: decision.signature }),
+                ...(decision.emptyHead !== undefined && {
+                  emptyHeads: [
+                    ...new Set([...(reported?.emptyHeads ?? []), decision.emptyHead]),
+                  ].slice(-MAX_SEEN_HEADS),
+                }),
+              };
+            }
+
+            if (decision.reviewItems?.length) {
+              const prior = seen;
+
+              waits.reviewsSeen = {
+                key,
+                task: assigned,
+                items: [...new Set([...(prior?.items ?? []), ...decision.reviewItems])].slice(
+                  -MAX_SEEN_REVIEW_ITEMS,
+                ),
+                rounds: (prior?.rounds ?? 0) + 1,
+                at: runtime.now(),
+              };
+            }
+
+            if (decision.conflictHead !== undefined) {
+              const prior = conflicts;
+
+              waits.conflictsSeen = {
+                key,
+                task: assigned,
+                heads: [...new Set([...prior, decision.conflictHead])].slice(-MAX_SEEN_HEADS),
+                at: runtime.now(),
+              };
+            }
+          }
 
           return {
             status: "terminal",
@@ -1813,6 +1825,8 @@ async function deliver(
 
     await deliverTaskInput(tx, conversation, {
       kind: "session",
+      sourceId: String(taskId),
+      outcome: wake.outcome,
       task: current.task ?? INITIAL_TASK,
       at: runtime.now(),
       content: sessionWaitMessage(String(taskId), { ...wake, prompt: input.prompt }),

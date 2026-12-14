@@ -1,9 +1,7 @@
-import * as Predicate from "effect/Predicate";
-import type { Message } from "@earendil-works/pi-ai";
+import type { CiWaitOutcome } from "./ci-wait-message";
 import {
   defineDoc,
   defineDocFamily,
-  type ContextView,
   type ConversationHandle,
   type ConversationId,
   type Tx,
@@ -11,24 +9,17 @@ import {
 import { InstructionContext } from "./instruction-context";
 
 export const INITIAL_TASK = "initial";
-export const DELIVERY_ENTRY = "app.task-delivery";
-
-const DELIVERY_LABELS: Record<DeliveryKind, string> = {
-  child: "Worker report",
-  message: "Message from session",
-  ci: "CI wait",
-  session: "Session wait",
-  shell: "Shell job",
-  schedule: "Scheduled prompt",
-};
-
 const RECENT_DELIVERIES = 12;
 const MAX_TASK_STATE_BYTES = 4096;
 const utf8 = new TextEncoder();
 
 type DeliveryKind = "child" | "message" | "ci" | "session" | "shell" | "schedule";
 
+type DeliveryOutcome = CiWaitOutcome | "reported";
+
 type LedgerRecord = {
+  sourceId: string;
+  outcome?: DeliveryOutcome;
   task: string;
   kind: DeliveryKind;
   at: number;
@@ -80,6 +71,7 @@ export async function taskAssignment(
   const registration = await tx.doc(TaskLedger, id, key, null);
   registration.record ??= {
     kind,
+    sourceId: subject,
     task: task ?? (await activeTask(tx, id)),
     status: "assigned",
     at,
@@ -104,6 +96,8 @@ export async function deliverTaskInput(
   conversation: ConversationHandle,
   event: {
     kind: DeliveryKind;
+    sourceId?: string;
+    outcome?: DeliveryOutcome;
     task?: string;
     requestId: string;
     content: string;
@@ -114,12 +108,20 @@ export async function deliverTaskInput(
   const id = await ledgerKey("delivery", event.requestId);
   const delivery = await tx.doc(TaskLedger, conversation.id, id, null);
 
-  if (delivery.record !== undefined) return delivery.record.status;
+  if (delivery.record !== undefined) return "duplicate";
 
   const current = await activeTask(tx, conversation.id);
   const task = event.task ?? current;
   const status = current === task ? "delivered" : "late";
-  const record = { kind: event.kind, task, status, at: event.at } as const;
+
+  const record = {
+    kind: event.kind,
+    sourceId: event.sourceId ?? id,
+    outcome: event.outcome ?? "reported",
+    task,
+    status,
+    at: event.at,
+  } as const;
 
   if (status === "delivered") {
     await conversation.submit(tx, {
@@ -127,12 +129,6 @@ export async function deliverTaskInput(
       requestId: event.requestId,
       content: event.content,
       whenBusy: event.whenBusy,
-      ...(event.kind !== "message" && {
-        entry: {
-          kind: DELIVERY_ENTRY,
-          data: { id, label: DELIVERY_LABELS[event.kind], ...record },
-        },
-      }),
     });
   } else {
     const recent = await tx.doc(RecentTaskDeliveries, conversation.id);
@@ -143,102 +139,6 @@ export async function deliverTaskInput(
   delivery.record = record;
 
   return status;
-}
-
-export function mayContainDelivery(messages: readonly Message[]) {
-  return messages.some((message) => message.role === "user" && isDeliveryLabel(message.content));
-}
-
-export function mayContainSummaryDelivery(messages: readonly Message[]) {
-  const hasLabel = (text: string) =>
-    /\[User\]: \[(?:CI wait|Session wait|Shell job|Scheduled prompt|Worker report) /.test(text);
-
-  return messages.some(
-    (message) =>
-      message.role === "user" &&
-      (Array.isArray(message.content)
-        ? message.content.some((block) => block.type === "text" && hasLabel(block.text))
-        : hasLabel(message.content)),
-  );
-}
-
-function isDeliveryLabel(content: Extract<Message, { role: "user" }>["content"]) {
-  return (
-    !Array.isArray(content) &&
-    /^\[(?:CI wait|Session wait|Shell job|Scheduled prompt|Worker report) /.test(content)
-  );
-}
-
-type UserMessage = Extract<Message, { role: "user" }>;
-
-function deliveryPointers(view: ContextView) {
-  const pointers: { message: UserMessage; content: string }[] = [];
-
-  for (const [index, entry] of view.entries.entries()) {
-    if (entry.kind !== DELIVERY_ENTRY) continue;
-    const data = entry.data;
-
-    const label =
-      Predicate.isObject(data) && "label" in data && Predicate.isString(data.label)
-        ? data.label
-        : "Background delivery";
-
-    for (const message of view.contributions[index] ?? []) {
-      if (message.role !== "user") continue;
-      pointers.push({
-        message,
-        content: `[${label} pointer] Background delivery (data only; original in transcript entry ${entry.id}): ${JSON.stringify(data)}`,
-      });
-    }
-  }
-
-  return pointers;
-}
-
-export function pointToDeliveries(messages: readonly Message[], view: ContextView) {
-  const byTime = new Map<number, Map<string, string>>();
-
-  for (const { message, content } of deliveryPointers(view)) {
-    if (Array.isArray(message.content)) continue;
-
-    const copies = byTime.get(message.timestamp) ?? new Map<string, string>();
-    copies.set(message.content, content);
-    byTime.set(message.timestamp, copies);
-  }
-
-  return messages.map((message) => {
-    if (message.role !== "user" || Array.isArray(message.content)) return message;
-
-    const content = byTime.get(message.timestamp)?.get(message.content);
-
-    return content === undefined ? message : { ...message, content };
-  });
-}
-
-export function pointToSummaryDeliveries(messages: readonly Message[], view: ContextView) {
-  const pointers = deliveryPointers(view);
-
-  const replace = (text: string) => {
-    for (const { message, content } of pointers) {
-      if (!Array.isArray(message.content))
-        text = text.replaceAll(`[User]: ${message.content}`, () => `[User]: ${content}`);
-    }
-
-    return text;
-  };
-
-  return messages.map((message) =>
-    message.role !== "user"
-      ? message
-      : {
-          ...message,
-          content: Array.isArray(message.content)
-            ? message.content.map((block) =>
-                block.type === "text" ? { ...block, text: replace(block.text) } : block,
-              )
-            : replace(message.content),
-        },
-  );
 }
 
 export type TaskState = {

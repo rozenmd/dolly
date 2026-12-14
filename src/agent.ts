@@ -2,10 +2,6 @@ import {
   assignedTask,
   deliverTaskInput,
   INITIAL_TASK,
-  mayContainDelivery,
-  mayContainSummaryDelivery,
-  pointToDeliveries,
-  pointToSummaryDeliveries,
   RecentTaskDeliveries,
   taskStateJson,
 } from "./task-state";
@@ -6861,7 +6857,7 @@ export class Agent extends DurableObject<Env> {
 
     const now = Date.now();
 
-    await parent.commit(async (tx) => {
+    const delivered = await parent.commit(async (tx) => {
       const state = await tx.doc(Children, parent.id);
 
       const record = Object.values(state.children).find(
@@ -6873,8 +6869,10 @@ export class Agent extends DurableObject<Env> {
         (await assignedTask(tx, parent.id, "child", input.childPublicId)) ??
         INITIAL_TASK;
 
-      await deliverTaskInput(tx, parent, {
+      const delivery = await deliverTaskInput(tx, parent, {
         kind: "child",
+        sourceId: input.childPublicId,
+        outcome: "reported",
         task,
         at: now,
         content: workerReportMessage({
@@ -6887,10 +6885,12 @@ export class Agent extends DurableObject<Env> {
         whenBusy: "steer",
       });
 
-      if (record) record.lastReportAt = now;
+      if (record && delivery !== "duplicate") record.lastReportAt = now;
+
+      return delivery;
     }, BACKGROUND_CONTEXT);
 
-    await Effect.runPromise(this.arm({ active: true }));
+    if (delivered !== "duplicate") await Effect.runPromise(this.arm({ active: true }));
 
     return {
       ok: true as const,
@@ -11210,18 +11210,8 @@ export class Agent extends DurableObject<Env> {
               const unscoped = audience === undefined || !audience.allowed;
 
               const request = unscoped
-                ? {
-                    messages: await this.renderTaskDeliveries(id, api.taskId, messages, context),
-                    fullPrompt: false,
-                  }
-                : await this.prepareInstructionRequest(
-                    id,
-                    api.taskId,
-                    (await api.snapshot(LiveDoc, id, context))?.run?.first,
-                    messages,
-                    audience,
-                    context,
-                  );
+                ? { messages, fullPrompt: false }
+                : await this.prepareInstructionRequest(id, messages, audience, context);
 
               const provider = await api.snapshot(ProviderDoc, id, context);
 
@@ -11418,7 +11408,6 @@ export class Agent extends DurableObject<Env> {
               this.adopted !== undefined &&
               this.unscopedInstructionSession(this.adopted.conversation),
             () => this.hasStoredInstructionExclusion(),
-            (session, messages, id) => this.renderTaskSummaryDeliveries(session, messages, id),
           ),
           registry,
           settings: {
@@ -20994,8 +20983,6 @@ export class Agent extends DurableObject<Env> {
 
   private async prepareInstructionRequest(
     id: ConversationId,
-    generation: TaskId,
-    run: EntryId | undefined,
     messages: readonly Message[],
     audience: Audience,
     context: Context,
@@ -21013,10 +21000,8 @@ export class Agent extends DurableObject<Env> {
       this.renderedInstructionSections(messages),
     );
 
-    const [taskState, pointed] = await Promise.all([
-      this.taskStateForRequest(id, run, resolved.state, context),
-      this.renderTaskDeliveries(id, generation, resolved.messages, context),
-    ]);
+    const live = await this.harness.snapshot(LiveDoc, id, context);
+    const taskState = await this.taskStateForRequest(id, live?.run?.first, resolved.state, context);
 
     sections.push({
       source: "task",
@@ -21028,82 +21013,15 @@ export class Agent extends DurableObject<Env> {
     });
 
     return {
-      messages: await requestMessages(await this.redactModelTitles(pointed), sections, revisions),
+      messages: await requestMessages(
+        await this.redactModelTitles(resolved.messages),
+        sections,
+        revisions,
+      ),
       fullPrompt:
         resolved.state.taskId !== undefined ||
         sections.some(({ editable, status }) => editable && status === "included"),
     };
-  }
-
-  private async taskRequestEntry(task: TaskId, field: "cutoff" | "tail", context: Context) {
-    const record = await this.harness.getTask(task, context);
-    const state = record?.state;
-
-    if (state === undefined || !("checkpoint" in state)) return undefined;
-
-    const entry = Schema.declare(
-      (id): id is EntryId => Predicate.isNumber(id) && Number.isSafeInteger(id) && id > 0,
-    );
-
-    const result = Schema.decodeUnknownOption(Schema.Struct({ [field]: entry }))(state.checkpoint);
-
-    return Option.getOrUndefined(result)?.[field];
-  }
-
-  private async renderTaskDeliveries(
-    id: ConversationId,
-    generation: TaskId,
-    messages: readonly Message[],
-    context: Context,
-  ) {
-    if (!mayContainDelivery(messages)) return messages;
-
-    const [conversation, at] = await Promise.all([
-      this.harness.conversation(id, context),
-      this.taskRequestEntry(generation, "cutoff", context),
-    ]);
-
-    const view = await conversation?.context(context, { at });
-
-    return view === undefined ? messages : pointToDeliveries(messages, view);
-  }
-
-  private async renderTaskSummaryDeliveries(
-    session: string,
-    messages: readonly Message[],
-    knownConversation?: number,
-  ) {
-    if (!mayContainSummaryDelivery(messages)) return messages;
-
-    const match = /^dolly:(\d+):/.exec(session);
-
-    const id =
-      this.role === "session"
-        ? this.adopted?.conversation
-        : await this.conversationOf(String(knownConversation ?? match?.[1] ?? ""));
-
-    if (id === undefined || (match !== null && match[1] !== String(id))) return messages;
-
-    const [conversation, live] = await Promise.all([
-      this.harness.conversation(id, BACKGROUND_CONTEXT),
-      this.harness.snapshot(LiveDoc, id, BACKGROUND_CONTEXT),
-    ]);
-
-    if (conversation === undefined) return messages;
-
-    const tails = await Promise.all(
-      (live?.compactions ?? []).map(({ taskId }) =>
-        this.taskRequestEntry(taskId, "tail", BACKGROUND_CONTEXT),
-      ),
-    );
-
-    const views = await Promise.all(
-      [...new Set(tails.length === 0 ? [undefined] : tails)].map((at) =>
-        conversation.context(BACKGROUND_CONTEXT, { at }),
-      ),
-    );
-
-    return views.reduce((current, view) => pointToSummaryDeliveries(current, view), messages);
   }
 
   private async taskTrackerLinks(id: ConversationId) {
@@ -21121,11 +21039,12 @@ export class Agent extends DurableObject<Env> {
 
     if (!access.enabled || !isProjectObjectName(access.objectName)) return [];
 
-    const page = await this.env.PROJECTS.getByName(access.objectName).listIssues({ limit: 20 });
+    const page = await this.env.PROJECTS.getByName(access.objectName).listIssues({
+      limit: 20,
+      sessionId: actor.id,
+    });
 
-    return page.issues
-      .filter((issue) => issue.sessionId === actor.id)
-      .map(({ key, status }) => ({ key, status }));
+    return page.issues.map(({ key, status }) => ({ key, status }));
   }
 
   private readonly taskStateReads = new Map<
@@ -22772,7 +22691,48 @@ export class Agent extends DurableObject<Env> {
 
         if (Option.isNone(conversation)) return undefined;
 
-        const start = yield* this.messageStart(conversation.value);
+        const target = conversation.value;
+
+        const admission = async (tx: Tx) => {
+          const previous = await tx.submissionByRequest(target.id, requestId);
+
+          if (previous !== undefined) return { duplicate: previous.id };
+
+          const live = await tx.doc(LiveDoc, target.id);
+          const inbox = await tx.doc(InboxDoc, target.id);
+
+          if (live.run !== undefined || inbox.items.length > 0)
+            return {
+              error:
+                "Finish or stop the current run and clear queued messages to start a new task.",
+            };
+
+          return undefined;
+        };
+
+        const priorPromptedAt = () =>
+          attempt("session.metadata.read", () =>
+            this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
+          );
+
+        if (taskMode === "new") {
+          const prior = yield* attempt("pi.task.admission", () =>
+            target.commit(admission, BACKGROUND_CONTEXT),
+          );
+
+          if (prior !== undefined) {
+            if ("error" in prior) return prior;
+
+            const promptedAt = (yield* priorPromptedAt())?.promptedAt;
+
+            return {
+              submissionId: prior.duplicate,
+              ...(promptedAt !== undefined && { promptedAt }),
+            };
+          }
+        }
+
+        const start = yield* this.messageStart(target);
 
         if ("error" in start) return { error: start.error };
 
@@ -22786,12 +22746,16 @@ export class Agent extends DurableObject<Env> {
           storeDocuments(this.env.SCREENSHOTS, documents),
         );
 
-        const target = conversation.value;
-
         const stored = yield* attempt("files.store", () => storeFiles(this.env.SCREENSHOTS, files));
 
-        if (stored.staged.length)
-          yield* attempt("files.stage", () => this.stageFiles(target.id, stored.staged));
+        if (taskMode !== "new" && stored.staged.length)
+          yield* attempt("files.stage", async () =>
+            this.stageFiles(
+              target.id,
+              stored.staged,
+              await this.harness.snapshot(ConversationWorkspace, target.id, BACKGROUND_CONTEXT),
+            ),
+          );
 
         const noteBlocks = stored.listed.length ? [filesNote(stored.listed)] : [];
 
@@ -22801,19 +22765,9 @@ export class Agent extends DurableObject<Env> {
           target
             .commit(async (tx) => {
               if (taskMode === "new") {
-                const previous = await tx.submissionByRequest(target.id, requestId);
+                const prior = await admission(tx);
 
-                if (previous !== undefined)
-                  return { id: previous.id, fresh: false, interrupts: false };
-
-                const live = await tx.doc(LiveDoc, target.id);
-                const inbox = await tx.doc(InboxDoc, target.id);
-
-                if (live.run !== undefined || inbox.items.length > 0)
-                  return {
-                    error:
-                      "Finish or stop the current run and clear queued messages to start a new task.",
-                  };
+                if (prior !== undefined) return prior;
 
                 writing = this.reserveRequestEpoch(target.id);
               }
@@ -22878,6 +22832,13 @@ export class Agent extends DurableObject<Env> {
                 if (item) inbox.items.splice(first, 0, copyInboxItem(item));
               }
 
+              if (taskMode === "new" && stored.staged.length)
+                await this.stageFiles(
+                  target.id,
+                  stored.staged,
+                  await tx.doc(ConversationWorkspace, target.id),
+                );
+
               return {
                 id,
                 fresh,
@@ -22889,15 +22850,22 @@ export class Agent extends DurableObject<Env> {
 
         if ("error" in submission) return submission;
 
+        if ("duplicate" in submission) {
+          const promptedAt = (yield* priorPromptedAt())?.promptedAt;
+
+          return {
+            submissionId: submission.duplicate,
+            ...(promptedAt !== undefined && { promptedAt }),
+          };
+        }
+
         if (submission.interrupts) this.steerInterrupts.interrupt(String(target.id));
 
         this.ctx.waitUntil(this.detachShells(target.id).catch(() => undefined));
 
         const promptedAt = submission.fresh
           ? yield* this.ownerPrompted(target.id)
-          : (yield* attempt("session.metadata.read", () =>
-              this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(target.id)),
-            ))?.promptedAt;
+          : (yield* priorPromptedAt())?.promptedAt;
 
         yield* attempt("session.restore", () => this.archiveSession(id, false));
 
@@ -22906,9 +22874,11 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  private async stageFiles(id: ConversationId, files: readonly StagedFile[]) {
-    const state = await this.harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
-
+  private async stageFiles(
+    id: ConversationId,
+    files: readonly StagedFile[],
+    state: Readonly<WorkspaceState> | undefined,
+  ) {
     const workspaceName = this.workspaceNameOf(id);
 
     const sandboxes = new Set([

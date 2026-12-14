@@ -326,6 +326,7 @@ const ListIssues = Schema.Struct({
   status: Schema.optional(IssueStatus),
   after: Schema.optional(IssueCursor),
   limit: Schema.optional(PageLimit),
+  sessionId: Schema.optional(SessionName),
 });
 
 const UpdateIssue = Schema.Struct({
@@ -2597,7 +2598,7 @@ export class Projects extends DurableObject<Env> {
     if (Option.isNone(decoded))
       throw new Error(`${LIST_ISSUES_RULE} (failed: ${failedFields(ListIssues.fields, value)})`);
 
-    const { status, after } = decoded.value;
+    const { status, after, sessionId } = decoded.value;
     const limit = pageLimit(decoded.value.limit);
 
     const clauses: string[] = [];
@@ -2606,6 +2607,11 @@ export class Projects extends DurableObject<Env> {
     if (status !== undefined) {
       clauses.push("status = ?");
       bindings.push(status);
+    }
+
+    if (sessionId !== undefined) {
+      clauses.push("session_id = ?");
+      bindings.push(sessionId);
     }
 
     if (after !== undefined) {

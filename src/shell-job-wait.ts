@@ -121,6 +121,8 @@ export function shellJobWaitTask(reads: () => ShellJobReads) {
         await runtime.commit(async (tx) => {
           await deliverTaskInput(tx, conversation, {
             kind: "shell",
+            sourceId: task.input.jobId,
+            outcome: notice.outcome,
             task: task.input.task ?? INITIAL_TASK,
             at: now,
             content: shellJobMessage(task.input.jobId, {

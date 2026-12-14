@@ -75,6 +75,24 @@ it("links a session to an issue once, and answers the link in every read", async
   });
 });
 
+it("filters linked issues before applying the page limit", async () => {
+  await newProject();
+  const project = projectObject("ACME");
+  const linked = await newIssue("Older linked issue");
+  const session = mintPublicId();
+
+  await project.linkSession(NOW + 1, { number: linked.number, session, requestId: uuid() });
+  await project.createIssue(NOW + 2, {
+    title: "New unrelated issue",
+    author: "owner",
+    requestId: uuid(),
+  });
+
+  expect((await project.listIssues({ limit: 1, sessionId: session })).issues).toMatchObject([
+    { number: linked.number, sessionId: session },
+  ]);
+});
+
 it("replays an answer recorded before sessionId as null", async () => {
   await newProject();
 

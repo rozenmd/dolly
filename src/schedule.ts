@@ -67,6 +67,8 @@ const ScheduledPrompt = defineTask<
         delete state.pending[String(task.id)];
         await deliverTaskInput(tx, conversation, {
           kind: "schedule",
+          sourceId: String(task.id),
+          outcome: "finished",
           task: assignment ?? INITIAL_TASK,
           at: runtime.now(),
           content: scheduledMessage(String(task.id), task.input),

@@ -15,6 +15,8 @@ import { Children, isWorking } from "../src/coordination";
 import { homeKey } from "../src/session-home";
 import { remoteParentKey } from "../src/session-facts";
 import { Agent } from "../src/agent";
+import { SlackThreads } from "../src/slack-inbox";
+import { RecentTaskDeliveries } from "../src/task-state";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -664,7 +666,13 @@ it("refuses a cross-repository spawn it cannot resolve, and registers nothing", 
 }, 60_000);
 
 it("accepts a report from a child whose edge it lost, and repairs the edge", async () => {
-  mockFetch(async () => answer("Noted"));
+  const bodies: string[] = [];
+
+  mockFetch(async (_, init) => {
+    bodies.push(await new Response(init?.body).text());
+
+    return answer("Noted");
+  });
 
   const worker = await remoteWorker();
   const grand = await grandchild(worker, "Report before the edge");
@@ -698,6 +706,28 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
     worker.publicId,
   );
 
+  await expect.poll(() => bodies.some((text) => text.includes("The edge was lost"))).toBe(true);
+  await expect.poll(() => working(sessionObjectNameOf(worker.publicId))).toBe(false);
+
+  const evidence = () =>
+    runInDurableObject(worker.stub, async (agent) => {
+      const local = await agent["conversationOf"](worker.publicId);
+
+      if (local === undefined) throw new Error("Parent conversation missing");
+
+      const doc = await agent["harness"].snapshot(Children, local, BACKGROUND_CONTEXT);
+
+      return Object.values(doc?.children ?? {}).find((child) => child.id === grand.id)
+        ?.lastReportAt;
+    });
+
+  const before = await evidence();
+  expect(before).toBeGreaterThan(0);
+
+  const commits = await runInDurableObject(worker.stub, (agent) =>
+    vi.spyOn(agent["piStorage"], "commit"),
+  );
+
   expect(
     await reportFrom(
       sessionObjectNameOf(grand.id),
@@ -714,6 +744,9 @@ it("accepts a report from a child whose edge it lost, and repairs the edge", asy
       `[Worker report ${grand.id}]`,
     ),
   ).toBe(1);
+  expect(await evidence()).toBe(before);
+  expect(commits).not.toHaveBeenCalled();
+  commits.mockRestore();
 }, 90_000);
 
 it("creates one child when two session-object creates race on one spawn key", async () => {
@@ -1119,8 +1152,14 @@ it("still wakes a remote parent's wait after every object is evicted mid-flow", 
   );
 }, 90_000);
 
-it("leaves a local parent's spawn, report and wait exactly as they were", async () => {
-  mockFetch(async () => answer("Noted"));
+it("delivers full same-task child reports but fences late reports from a restricted local parent", async () => {
+  const bodies: string[] = [];
+
+  mockFetch(async (_, init) => {
+    bodies.push(await new Response(init?.body).text());
+
+    return answer("Noted");
+  });
 
   const parent = await createSession();
   const child = await spawnFrom(owner(), parent, "A local child");
@@ -1129,6 +1168,16 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
   expect(await owner().sessionObjects()).toEqual({ enabled: false });
 
   const reported = await runInDurableObject(owner(), async (agent) => {
+    const local = await agent["conversationOf"](parent);
+
+    if (local === undefined) throw new Error("Missing parent");
+
+    await agent["harness"].commit(async (tx) => {
+      const slack = await tx.doc(SlackThreads);
+      slack.threads["C1:1.0"] = { id: local, events: {} };
+    }, BACKGROUND_CONTEXT);
+    expect(await agent["mayReadSessions"](local)).toBe(false);
+
     // SAFETY: a local child's id is its conversation id in this object, decimal-encoded.
     return Effect.runPromise(
       agent["coordination"].send(Number(child.id) as never, {
@@ -1140,6 +1189,11 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
   });
 
   expect(reported).toMatchObject({ ok: true });
+  await expect
+    .poll(() =>
+      bodies.some((body) => body.includes("[Worker report ") && body.includes("Local report")),
+    )
+    .toBe(true);
 
   const registry = await runInDurableObject(owner(), async (agent) => {
     const conversation = await agent["ctx"].storage.get<number>(`session:${parent}`);
@@ -1149,6 +1203,61 @@ it("leaves a local parent's spawn, report and wait exactly as they were", async 
   });
 
   expect(Object.values(registry?.children ?? {})[0]?.lastReportAt).toBeGreaterThan(0);
+
+  const idle = () =>
+    runInDurableObject(owner(), async (agent) => {
+      const local = await agent["conversationOf"](parent);
+
+      if (local === undefined) throw new Error("Missing parent");
+
+      return agent["harness"].commit((tx) => isWorking(tx, local), BACKGROUND_CONTEXT);
+    });
+
+  await expect.poll(idle).toBe(false);
+
+  const boundary = await owner().prompt(
+    parent,
+    "New parent task",
+    crypto.randomUUID(),
+    [],
+    [],
+    [],
+    false,
+    "new",
+  );
+
+  expect(boundary).toHaveProperty("submissionId");
+  await expect.poll(() => bodies.some((body) => body.includes("New parent task"))).toBe(true);
+  await expect.poll(idle).toBe(false);
+  const marker = "SENTINEL_LATE_CHILD_REPORT";
+
+  const late = await runInDurableObject(owner(), async (agent) => {
+    const local = await agent["conversationOf"](parent);
+    const from = await agent["conversationOf"](child.id);
+
+    if (local === undefined || from === undefined) throw new Error("Missing parent or child");
+
+    expect(
+      await Effect.runPromise(
+        agent["coordination"].send(from, {
+          id: parent,
+          message: marker,
+          deliveryId: "late-report-local",
+        }),
+      ),
+    ).toMatchObject({ ok: true });
+
+    return agent["harness"].snapshot(RecentTaskDeliveries, local, BACKGROUND_CONTEXT);
+  });
+
+  expect(late?.late).toMatchObject([
+    { kind: "child", outcome: "reported", sourceId: child.id, status: "late", task: "initial" },
+  ]);
+  expect(await idle()).toBe(false);
+  expect(await occurrences("owner", parent, marker)).toBe(0);
+  await owner().prompt(parent, "Continue parent task", crypto.randomUUID());
+  await expect.poll(() => bodies.some((body) => body.includes("Continue parent task"))).toBe(true);
+  expect(bodies.some((body) => body.includes(marker))).toBe(false);
 
   expect(await stored("owner", `home:${child.id}`)).toBeUndefined();
   expect(await stored("owner", `child-parent:${child.id}`)).toBeUndefined();
