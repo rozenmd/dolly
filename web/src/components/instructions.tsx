@@ -234,6 +234,8 @@ function ScopePage({
   const file = files.find((file) => filePanels[file] === panel);
   const { login, sid } = useSettings();
   const owner = JSON.stringify([login, sid]);
+  const [context, setContext] = useState<InstructionContext>();
+  const resetPending = context?.status === "pending";
 
   const applies = {
     global: "Owner-facing sessions, including ordinary web sessions, leaders, and their workers",
@@ -278,7 +280,7 @@ function ScopePage({
         </nav>
         <div className="instructions-work">
           {panel === "effective" ? (
-            <Effective item={item} owner={owner} />
+            <Effective item={item} owner={owner} resetPending={resetPending} />
           ) : panel === "history" ? (
             <InstructionHistory owner={owner} item={item} files={files} />
           ) : file ? (
@@ -288,13 +290,16 @@ function ScopePage({
               item={item}
               owner={owner}
               revision={revision}
+              context={context}
               store={instructionStore(owner, item.scope, file)}
             />
           ) : (
             <p className="settings-card muted">This file is not available in this scope.</p>
           )}
         </div>
-        {item.kind !== "global" && <ResetContext item={item} owner={owner} />}
+        {item.kind !== "global" && (
+          <ResetContext item={item} owner={owner} current={context} setCurrent={setContext} />
+        )}
       </Section>
     </div>
   );
@@ -306,12 +311,14 @@ function InstructionEditor({
   item,
   owner,
   revision,
+  context,
 }: {
   file: InstructionFile;
   store: InstructionStore;
   item: InstructionScope;
   owner: string;
   revision?: string;
+  context?: InstructionContext;
 }) {
   const view = useInstructionFile(store);
   const text = view.draft?.text ?? view.head?.text ?? "";
@@ -330,6 +337,8 @@ function InstructionEditor({
 
   const heldId = held && heldNotesRevision(held);
   const keepingNotes = !!heldId && text === view.head?.text;
+  const resetPending = file === "NOTES" && context?.status === "pending";
+  const unchangedNotes = file === "NOTES" && !!view.head?.text && text === view.head.text;
   const size = utf8Bytes(text);
   const reasonTooLong = reasonLength(reason) > 240;
   const tooLarge = size > instructionLimits[file];
@@ -355,6 +364,9 @@ function InstructionEditor({
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
+    if (cannotSave) return;
+
     initiated.current = true;
     void store.save();
   }
@@ -367,6 +379,7 @@ function InstructionEditor({
     view.reading ||
     !!view.readError ||
     tooLarge ||
+    (unchangedNotes && (resetPending || (keepingNotes && !context))) ||
     !dirty ||
     !validReason(reason);
 
@@ -384,13 +397,21 @@ function InstructionEditor({
       {heldId && (
         <div className="instructions-conflict" role="status">
           <span className="instructions-badge">Held back</span>
-          <p>{held?.reason}</p>
-          <p>
-            {keepingNotes
-              ? "Enter a reason and choose Keep notes to save the current text without editing it."
-              : "Save your edits to make the notes eligible again."}{" "}
-            A pending reset may hold them back again when it applies.
-          </p>
+          {resetPending ? (
+            <>
+              <p>{notesPendingMessage}</p>
+              <p>Edits are saved to history but stay held until you keep the notes again.</p>
+            </>
+          ) : (
+            <>
+              <p>{held?.reason}</p>
+              <p>
+                {keepingNotes
+                  ? "Enter a reason and choose Keep notes to save the current text without editing it."
+                  : "Save your edits to make the notes eligible again."}
+              </p>
+            </>
+          )}
           {revision !== heldId && <HeldNotesLink item={item} revision={heldId} />}
         </div>
       )}
@@ -457,7 +478,11 @@ function InstructionEditor({
           )}
           <div className="instructions-actions">
             <button className="primary-button" type="submit" disabled={cannotSave}>
-              {keepingNotes ? "Keep notes" : "Save revision"}
+              {unchangedNotes && resetPending
+                ? "Reset pending"
+                : keepingNotes
+                  ? "Keep notes"
+                  : "Save revision"}
             </button>
             {view.busy && <p role="status">Saving and checking the revision…</p>}
           </div>
@@ -563,7 +588,18 @@ async function readTargetSessions(signal: AbortSignal) {
   };
 }
 
-function Effective({ item, owner }: { item: InstructionScope; owner: string }) {
+const notesPendingMessage =
+  "Held while a context reset is pending. Keep notes after the reset applies.";
+
+function Effective({
+  item,
+  owner,
+  resetPending,
+}: {
+  item: InstructionScope;
+  owner: string;
+  resetPending: boolean;
+}) {
   const { result, retry } = useInstructionRead(readTargetSessions);
   const [selected, setSelected] = useState("");
 
@@ -609,7 +645,13 @@ function Effective({ item, owner }: { item: InstructionScope; owner: string }) {
             <p className="muted">No GitHub review session is available as an example yet.</p>
           )}
       </div>
-      {target && <EffectiveSections id={target} owner={owner} />}
+      {target && (
+        <EffectiveSections
+          id={target}
+          owner={owner}
+          resetPending={resetPending && target === scopeSessionId(item)}
+        />
+      )}
     </section>
   );
 }
@@ -633,7 +675,15 @@ function useEffectiveInstructions(id: string, owner: string) {
   return state;
 }
 
-function EffectiveSections({ id, owner }: { id: string; owner: string }) {
+function EffectiveSections({
+  id,
+  owner,
+  resetPending,
+}: {
+  id: string;
+  owner: string;
+  resetPending: boolean;
+}) {
   const item = use(ScopesContext).find((scope) => scopeSessionId(scope) === id);
   const { result, retry } = useEffectiveInstructions(id, owner);
 
@@ -685,7 +735,11 @@ function EffectiveSections({ id, owner }: { id: string; owner: string }) {
                   .filter(Boolean)
                   .join(" · ")}
               </p>
-              {section.reason && <p className="muted">{section.reason}</p>}
+              {heldId && resetPending ? (
+                <p className="muted">{notesPendingMessage}</p>
+              ) : (
+                section.reason && <p className="muted">{section.reason}</p>
+              )}
               {heldId && item && <HeldNotesLink item={item} revision={heldId} />}
               {section.text && <pre>{section.text}</pre>}
             </li>
@@ -696,7 +750,17 @@ function EffectiveSections({ id, owner }: { id: string; owner: string }) {
   );
 }
 
-function ResetContext({ item, owner }: { item: InstructionScope; owner: string }) {
+function ResetContext({
+  item,
+  owner,
+  current,
+  setCurrent,
+}: {
+  item: InstructionScope;
+  owner: string;
+  current: InstructionContext | undefined;
+  setCurrent: (value: InstructionContext) => void;
+}) {
   const { subscribe, writes, invalidateEffective } = instructionUpdates(owner);
   const writeVersion = useSyncExternalStore(subscribe, writes, zero);
   const previousRead = useRef<InstructionContext>(undefined);
@@ -706,7 +770,6 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
   const confirmed = useRef(false);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [current, setCurrent] = useState<InstructionContext>();
   const [resetError, setResetError] = useState("");
   const [readError, setReadError] = useState("");
   const [checking, setChecking] = useState(false);
@@ -770,7 +833,7 @@ function ResetContext({ item, owner }: { item: InstructionScope; owner: string }
     );
 
     return () => controller.abort();
-  }, [item.scope, check, busy, writeVersion, invalidateEffective]);
+  }, [item.scope, check, busy, writeVersion, invalidateEffective, setCurrent]);
 
   useEffect(() => {
     if (busy || current?.status !== "pending" || readError) return;

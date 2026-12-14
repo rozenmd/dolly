@@ -512,14 +512,19 @@ export function createInstructionsFixture({
       const revision = head(scope, file);
       const text = revision?.text ?? "";
       const present = text.trim().length > 0;
-      const appliedAt = context(session.id).appliedAt;
+      const current = context(session.id);
+
+      const cutoff = Math.max(
+        current.lastReset?.appliedAt ?? -Infinity,
+        head("global", "AGENTS")?.timestamp ?? -Infinity,
+        leader ? (head(leader.scope, "AGENTS")?.timestamp ?? -Infinity) : -Infinity,
+      );
 
       if (
         source === "notes" &&
         present &&
         revision &&
-        appliedAt !== null &&
-        revision.timestamp <= appliedAt
+        (current.status === "pending" || revision.timestamp <= cutoff)
       )
         return {
           ...base,

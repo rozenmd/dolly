@@ -36,7 +36,6 @@ type Override = (call: Call) => FixtureResponse | undefined | Promise<FixtureRes
 
 const headPath = `${instructionsApi}/${leaderScope}/AGENTS`;
 const notesPath = `${instructionsApi}/${leaderScope}/NOTES`;
-const effectivePath = `${instructionsApi}/effective`;
 const restorePath = `${headPath}/restore`;
 const resetPath = `${instructionsApi}/${leaderScope}/reset`;
 const contextPath = `${instructionsApi}/${leaderScope}/context`;
@@ -802,100 +801,80 @@ test("held notes revision link keeps NOTES as the only current panel", async ({ 
   await expect(nav.locator('[aria-current="page"]')).toHaveCount(1);
 });
 
-test("keeping held notes refreshes Effective without cancelling a pending reset", async ({
+const notesPendingMessage =
+  "Held while a context reset is pending. Keep notes after the reset applies.";
+
+test("held notes cannot be kept during a pending reset but can be kept after it applies", async ({
   page,
 }) => {
   const fixture = createInstructionsFixture();
-  const original = leaderHistory.NOTES[0]!;
-  const why = "Keep the reviewed handoff under the new policy";
-  fixture.append(leaderScope, "AGENTS", editedText, saveReason);
-  fixture.applyPolicy(leaderScope);
+  const why = "Keep the reviewed handoff after reset";
+  const initial = leaderHistory.NOTES[0]!;
+  const calls = await mount(page, fixture);
+  await page.goto(`${leaderPath}?panel=effective`);
+  const main = page.getByRole("main");
+  const section = main.getByRole("listitem").filter({ hasText: "Working notes" });
+  const heldLink = link(section, "View held notes revision");
+  await expect(heldLink).toBeVisible();
+  await button(page, "Reset context").click();
+  await button(page.getByRole("dialog"), "Reset context").click();
+  await expect(text(section, notesPendingMessage)).toBeVisible();
 
-  const commit = Promise.withResolvers<void>();
+  const beforeReset = fixture.append(leaderScope, "NOTES", initial.text, "Saved on another device");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(heldLink).toHaveAttribute(
+    "href",
+    `${leaderPath}?panel=notes&revision=${beforeReset.revisionId}`,
+  );
+  await expect(section.locator("pre")).toHaveCount(0);
+  await heldLink.click();
+  const revision = main.getByRole("region", { name: "Held notes revision", exact: true });
+  await expect(revision.locator("pre")).toHaveText(initial.text);
+  await expect(revision.locator("pre")).toHaveJSProperty("isContentEditable", false);
+  await expect(editor(page, "NOTES.md")).toHaveValue(initial.text);
+  await expect(text(main, notesPendingMessage)).toBeVisible();
+  await reason(page).fill(why);
+  await expect(button(page, "Reset pending")).toBeDisabled();
+  await expect(button(page, "Keep notes")).toHaveCount(0);
+  await reason(page).press("Enter");
+  expect(writes(calls)).toEqual([{ method: "POST", path: resetPath, session: null, body: null }]);
 
-  const calls = await mount(page, fixture, async ({ method, path }) => {
-    if (method === "PUT" && path === notesPath) await commit.promise;
+  fixture.applyReset(leaderScope);
+  await button(page, "Check context status").click();
+  await expect(main).toContainText(/Reset applied/i);
+  await expect(text(main, effectiveReasons.heldNotes)).toBeVisible();
+  await button(page, "Keep notes").click();
+  await expect(saved(page)).toBeVisible();
+  expect(writes(calls)).toEqual([
+    { method: "POST", path: resetPath, session: null, body: null },
+    {
+      method: "PUT",
+      path: notesPath,
+      session: null,
+      body: { base: beforeReset.revisionId, reason: why, text: initial.text },
+    },
+  ]);
+  await link(main, "Effective").click();
+  await expect(text(section, "included")).toBeVisible();
+  await expect(section.locator("pre")).toHaveText(initial.text);
+  await expect(heldLink).toHaveCount(0);
+});
 
-    return undefined;
-  });
-
-  try {
-    await page.goto(`${leaderPath}?panel=effective`);
-    const main = page.getByRole("main");
-    const section = main.getByRole("listitem").filter({ hasText: "Working notes" });
-    const heldLink = link(section, "View held notes revision");
-
-    const expectHeld = async (revisionId: string) => {
-      await expect(text(section, "Held back")).toBeVisible();
-      await expect(text(section, effectiveReasons.heldNotes)).toBeVisible();
-      await expect(section.locator("pre")).toHaveCount(0);
-      await expect(section).not.toContainText(original.text);
-      await expect(heldLink).toHaveAttribute(
-        "href",
-        `${leaderPath}?panel=notes&revision=${revisionId}`,
-      );
-    };
-
-    await expectHeld(original.revisionId);
-    await expect(main).toContainText(/Context refreshed after an instruction change/i);
-    const beforeReset = reads(calls, effectivePath);
-    await button(page, "Reset context").click();
-    await button(page.getByRole("dialog"), "Reset context").click();
-    await expect(main).toContainText(/Reset pending/i);
-    await expect.poll(() => reads(calls, effectivePath) > beforeReset).toBe(true);
-    await expectHeld(original.revisionId);
-
-    await heldLink.click();
-    await expect(page).toHaveURL(`${leaderPath}?panel=notes&revision=${original.revisionId}`);
-    const revision = main.getByRole("region", { name: "Held notes revision", exact: true });
-    await expect(revision).toBeVisible();
-    await expect(revision.locator("pre")).toHaveText(original.text);
-    await expect(revision.locator("pre")).toHaveJSProperty("isContentEditable", false);
-    expect(reads(calls, `${notesPath}/revisions/${original.revisionId}`)).toBeGreaterThan(0);
-    await expect(editor(page, "NOTES.md")).toHaveValue(original.text);
-    await expect(text(main, "Held back")).toBeVisible();
-    await expect(text(main, effectiveReasons.heldNotes)).toBeVisible();
-    const keep = button(page, "Keep notes");
-    await expect(keep).toBeDisabled();
-    await reason(page).fill(why);
-    const pending = fixture.context(leaderScope);
-    await keep.click();
-    await expect.poll(() => writes(calls).length).toBe(2);
-    expect(writes(calls)).toEqual([
-      { method: "POST", path: resetPath, session: null, body: null },
-      {
-        method: "PUT",
-        path: notesPath,
-        session: null,
-        body: { base: original.revisionId, reason: why, text: original.text },
-      },
-    ]);
-    await link(main, "Effective").click();
-    await expect(text(section, "Held back")).toBeVisible();
-    const beforeKeep = reads(calls, effectivePath);
-    commit.resolve();
-    await expect(text(section, "included")).toBeVisible();
-    await expect(section).toContainText(original.text);
-    await expect(heldLink).toHaveCount(0);
-    expect(reads(calls, effectivePath)).toBeGreaterThan(beforeKeep);
-    expect(fixture.context(leaderScope)).toEqual(pending);
-    const kept = fixture.head(leaderScope, "NOTES")!;
-    expect(kept).toMatchObject({
-      parentRevision: original.revisionId,
-      reason: why,
-      text: original.text,
-    });
-    expect(kept.revisionId).not.toBe(original.revisionId);
-
-    fixture.applyReset(leaderScope);
-    await button(page, "Check context status").click();
-    await expect(main).toContainText(/Reset applied/i);
-    await expectHeld(kept.revisionId);
-    expect(fixture.head(leaderScope, "NOTES")).toEqual(kept);
-    expect(writes(calls)).toHaveLength(2);
-  } finally {
-    commit.resolve();
-  }
+test("a withdrawn pending reset makes newer notes eligible without a write", async ({ page }) => {
+  const fixture = createInstructionsFixture();
+  const notes = fixture.append(leaderScope, "NOTES", "Ready for review", "Record handoff");
+  const calls = await mount(page, fixture);
+  await page.goto(`${leaderPath}?panel=effective`);
+  const section = page.getByRole("listitem").filter({ hasText: "Working notes" });
+  await expect(section.locator("pre")).toHaveText(notes.text);
+  await button(page, "Reset context").click();
+  await button(page.getByRole("dialog"), "Reset context").click();
+  await expect(text(section, notesPendingMessage)).toBeVisible();
+  await expect(section.locator("pre")).toHaveCount(0);
+  fixture.withdrawReset(leaderScope);
+  await button(page, "Check context status").click();
+  await expect(section.locator("pre")).toHaveText(notes.text);
+  expect(writes(calls)).toEqual([{ method: "POST", path: resetPath, session: null, body: null }]);
 });
 
 for (const operation of ["save", "restore"] as const) {
