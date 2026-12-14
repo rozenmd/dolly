@@ -969,6 +969,9 @@ it("does not publish a full live build ready with a writer backlog", async () =>
       dirty: agent["sessionList"].dirtyCount(),
     };
 
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    vi.spyOn(performance, "now").mockReturnValue(performance.now());
+
     let calls = 0;
 
     while (!agent["sessionList"].ready(globals.redaction) && calls < 10) {
