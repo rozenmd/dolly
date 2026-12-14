@@ -1227,12 +1227,19 @@ type RetryPrompt = {
 type ComposerDraft = {
   content: string;
   armed: boolean;
+  sendingTask: boolean;
   attachments: Attachment[];
   retry?: RetryPrompt;
   deferred: (RetryPrompt & { sending?: boolean })[];
 };
 
-const emptyDraft: ComposerDraft = { content: "", armed: false, attachments: [], deferred: [] };
+const emptyDraft: ComposerDraft = {
+  content: "",
+  armed: false,
+  sendingTask: false,
+  attachments: [],
+  deferred: [],
+};
 
 export function Composer({
   onSend,
@@ -1275,6 +1282,7 @@ export function Composer({
   const {
     content,
     armed: newTaskArmed,
+    sendingTask,
     attachments,
     retry,
     deferred,
@@ -1287,8 +1295,6 @@ export function Composer({
 
   const commandListId = useId();
   const commandOptionId = `${commandListId}-new`;
-  const [sendingTasks, setSendingTasks] = useState<Record<string, boolean>>({});
-  const sendingTask = sendingTasks[draftKey] === true;
 
   const [attachError, setAttachError] = useState("");
   const command = NEW_TASK_PREFIX.exec(content);
@@ -1407,15 +1413,19 @@ export function Composer({
         : crypto.randomUUID();
 
     setSuggestion(undefined);
-    updateDraft((draft) => ({ ...draft, content: "", attachments: [], retry: undefined }));
+    updateDraft((draft) => ({
+      ...draft,
+      content: "",
+      attachments: [],
+      retry: undefined,
+      sendingTask: taskMode === "new",
+    }));
     setAttachError("");
 
     closeImagePreview();
 
-    if (taskMode === "new") setSendingTasks((values) => ({ ...values, [draftKey]: true }));
-
     const accepted = await onSend(prompt, requestId, attachments, taskMode).finally(() => {
-      if (taskMode === "new") setSendingTasks((values) => ({ ...values, [draftKey]: false }));
+      if (taskMode === "new") updateDraft((draft) => ({ ...draft, sendingTask: false }));
     });
 
     if (accepted) {
@@ -1427,7 +1437,10 @@ export function Composer({
     const failed: RetryPrompt = { content: prompt, requestId, taskMode, attachments };
 
     updateDraft((draft) => {
-      if (taskMode === "continue" && (draft.armed || NEW_TASK_PREFIX.test(draft.content))) {
+      if (
+        taskMode === "continue" &&
+        (draft.sendingTask || draft.armed || NEW_TASK_PREFIX.test(draft.content))
+      ) {
         return { ...draft, deferred: [...draft.deferred, failed] };
       }
 

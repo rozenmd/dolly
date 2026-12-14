@@ -323,6 +323,51 @@ test("does not turn a failed Continue into a new task when /new was typed meanwh
   fixture.gates[2].release();
 });
 
+test("retries concurrent rejected Continue and inline /new sends separately", async ({ page }) => {
+  const error = "Request failed; check Worker logs";
+  let attempts = 0;
+
+  const fixture = await mock(page, { entries: [], docs: {} }, () =>
+    ++attempts <= 2 ? { status: 502, error } : undefined,
+  );
+
+  const { composer, prompt, send, pending } = await open(page, 360);
+  const sendNew = composer.getByRole("button", { name: "Send new task" });
+  const retry = composer.getByRole("button", { name: "Retry failed message" });
+  const remove = composer.getByRole("button", { name: "Remove release-notes.txt" });
+
+  await prompt.fill("Continue release review");
+  await composer.locator('input[type="file"]').setInputFiles(releaseNotes);
+  await expect(remove).toBeVisible();
+  await send.click();
+  await expect.poll(() => fixture.sent.length).toBe(1);
+  await prompt.fill("/new Review the queue");
+  await sendNew.click();
+  await expect(pending).toHaveCount(2);
+  await expect(prompt).toHaveValue("");
+
+  fixture.gates[0].release();
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeDisabled();
+  await expect.poll(() => fixture.sent.length).toBe(2);
+  expect(fixture.sent[1]).toMatchObject({ content: "Review the queue", taskMode: "new" });
+  expect(fixture.sent[1]?.files).toBeUndefined();
+
+  fixture.gates[1].release();
+  await expect(prompt).toHaveValue("/new Review the queue");
+  await expect(remove).toHaveCount(0);
+  await sendNew.click();
+  await expect.poll(() => fixture.sent.length).toBe(3);
+  expect(fixture.sent[2]).toEqual(fixture.sent[1]);
+  fixture.gates[2].release();
+
+  await retry.click();
+  await expect.poll(() => fixture.sent.length).toBe(4);
+  expect(fixture.sent[3]).toEqual(fixture.sent[0]);
+  fixture.gates[3].release();
+  await expect(retry).toHaveCount(0);
+});
+
 test("keeps the order of a second send while the first is pending", async ({ page }) => {
   const fixture = await mock(page, { entries: [], docs: {} });
   const { prompt, send, pending } = await open(page, 390);
