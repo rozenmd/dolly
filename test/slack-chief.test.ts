@@ -315,7 +315,7 @@ async function chiefEntries() {
   return (await chiefSnapshot()).entries;
 }
 
-async function chiefAnswered(answer: string) {
+async function chiefTurnAnswered(answer: string) {
   await expect
     .poll(
       async () => {
@@ -336,6 +336,10 @@ async function chiefAnswered(answer: string) {
       { timeout: 20_000 },
     )
     .toBe(true);
+}
+
+async function chiefAnswered(answer: string) {
+  await chiefTurnAnswered(answer);
 
   await expect
     .poll(
@@ -1048,9 +1052,14 @@ it("posts no web-chat answer to a thread that had a Slack message earlier", asyn
 it("posts a routed session's result once, and nothing from its later reports", async () => {
   const { replies, chief, worker, chiefBodies } = fake();
   const parent = await chiefSession();
+  const report = gate();
 
   worker.push(
-    () => claude({ tool: "send_to_session", input: { id: parent, message: "First finding" } }),
+    async () => {
+      await report.opened;
+
+      return claude({ tool: "send_to_session", input: { id: parent, message: "First finding" } });
+    },
     text("Reported."),
     () => claude({ tool: "send_to_session", input: { id: parent, message: "Second finding" } }),
     text("Reported."),
@@ -1063,7 +1072,12 @@ it("posts a routed session's result once, and nothing from its later reports", a
     text("It also found a second thing."),
   );
 
-  await dm("500.1", "why is the test flaky?");
+  try {
+    await dm("500.1", "why is the test flaky?");
+    await chiefTurnAnswered("A worker is on it.");
+  } finally {
+    report.open();
+  }
 
   await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
   expect(replies().map((call) => [call.body.thread_ts, call.body.text])).toEqual([
@@ -1624,9 +1638,7 @@ it("tells two messages with the same ts in different channels apart", async () =
   const secondDone = gate();
 
   const report = async (body: string) => {
-    if (body.includes("A: done")) return claude({ text: "Reported." });
-
-    if (body.includes("B: done")) return claude({ text: "Reported." });
+    if (body.includes('"type":"tool_result"')) return claude({ text: "Reported." });
 
     if (body.includes("Child B")) {
       await secondDone.opened;
@@ -1646,15 +1658,23 @@ it("tells two messages with the same ts in different channels apart", async () =
   chief.push(tool("spawn_task", { prompt: "Child B", mode: "scratch" }));
   chief.push(text("Another worker is on it."), text("A is done."), text("B is done."));
 
-  await mention("2100.1", "check the deploy");
-  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
-  await dm("2100.1", "also check CI");
-  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
+  try {
+    await mention("2100.1", "check the deploy");
+    await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(1);
+    await dm("2100.1", "also check CI");
+    await chiefTurnAnswered("Another worker is on it.");
+    await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(2);
 
-  firstDone.open();
-  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(3);
-  secondDone.open();
-  await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(4);
+    firstDone.open();
+    await chiefTurnAnswered("A is done.");
+    await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(3);
+    secondDone.open();
+    await expect.poll(() => replies(), { timeout: 20_000 }).toHaveLength(4);
+  } finally {
+    firstDone.open();
+    secondDone.open();
+  }
+
   expect(replies().map((call) => [call.body.channel, call.body.thread_ts])).toEqual([
     ["C0CHAN", "2100.1"],
     ["D0DM", "2100.1"],
