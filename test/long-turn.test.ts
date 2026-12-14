@@ -1477,6 +1477,79 @@ it.each(["recovered", "exhausted", "missing", "other"] as const)(
   },
 );
 
+it("stops during attachment backoff without retrying or calling the model", async () => {
+  const id = await claudeSession();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Unexpected answer" }], "end_turn"),
+  );
+
+  const refusals = captureInstructionRefusals();
+  const headKeys: string[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  let waitingForBackoff = false;
+  let heldTimer: ReturnType<typeof setTimeout> | undefined;
+
+  await runInDurableObject(await agentFor(env, id), (agent) => {
+    const bucket = agent["env"].SCREENSHOTS;
+    const head = bucket.head.bind(bucket);
+
+    vi.spyOn(bucket, "head").mockImplementation(async (key) => {
+      headKeys.push(key);
+
+      if (headKeys.length !== 1) return head(key);
+
+      waitingForBackoff = true;
+      throw new Error("head: Reduce your rate of simultaneous reads on the same object. (10058)");
+    });
+  });
+
+  vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, ms, ...args) => {
+    if (!waitingForBackoff || ms === undefined || ms < 50 || ms > 150)
+      return realSetTimeout(() => handler(...args), ms);
+
+    waitingForBackoff = false;
+    heldTimer = realSetTimeout(() => handler(...args), 15_000);
+
+    return heldTimer;
+  });
+
+  const cancelTimer = vi.spyOn(globalThis, "clearTimeout");
+
+  try {
+    const sent = await SELF.fetch(`https://worker/api/sessions/${id}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        content: "Review this screenshot",
+        images: [{ mimeType: "image/png", data: btoa("image") }],
+        requestId: crypto.randomUUID(),
+      }),
+    });
+
+    expect(sent.status).toBe(202);
+    await expect.poll(() => heldTimer).toBeDefined();
+    const timer = heldTimer;
+
+    expect(live(await readSession(id))?.run).toBeDefined();
+
+    const stopped = await SELF.fetch(`https://worker/api/sessions/${id}/abort`, {
+      method: "POST",
+      headers,
+    });
+
+    expect(stopped.status).toBe(200);
+    await expect.poll(() => cancelTimer.mock.calls.some(([id]) => id === timer)).toBe(true);
+    await expect.poll(async () => live(await readSession(id))?.run).toBeUndefined();
+    expect(live(await readSession(id))?.runFailure).toMatchObject({ reason: "aborted" });
+    expect(headKeys).toHaveLength(1);
+    expect(requests).toHaveLength(0);
+    expect(refusals()).toEqual([]);
+  } finally {
+    clearTimeout(heldTimer);
+  }
+});
+
 it.each([true, false])(
   "logs only a final refusal after both retry paths (heads recover=%s)",
   async (recover) => {
