@@ -827,8 +827,10 @@ export function ModelControl({
         {effectiveSpeed === "ultrafast" && (
           <RocketLaunchIcon className="model-control-fast" aria-hidden="true" />
         )}
-        <span className="model-control-model">{modelLabel}</span>
-        <span className="model-control-effort">{effortName(effort)}</span>
+        <span className="model-control-labels">
+          <span className="model-control-model">{modelLabel}</span>
+          <span className="model-control-effort">{effortName(effort)}</span>
+        </span>
         {worker && !worker.unset && (
           <>
             <span className="model-control-workers" aria-hidden="true">

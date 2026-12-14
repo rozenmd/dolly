@@ -28,6 +28,7 @@ import {
   CodeBracketIcon,
   CommandLineIcon,
   DocumentDuplicateIcon,
+  DocumentPlusIcon,
   DocumentTextIcon,
   ExclamationTriangleIcon,
   EyeIcon,
@@ -36,6 +37,7 @@ import {
   UsersIcon,
   WrenchIcon,
   XCircleIcon,
+  XMarkIcon,
 } from "@heroicons/react/24/outline";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -1386,6 +1388,7 @@ export function Composer({
   }
 
   const hasDraft = Boolean(content.trim() || attachments.length);
+  const newTaskArmed = taskMode === "new";
 
   return (
     <div ref={area} className={preview ? "composer-area preview-live" : "composer-area"}>
@@ -1454,20 +1457,6 @@ export function Composer({
               }
             }}
           />
-          <div className="composer-task-mode">
-            <select
-              aria-label="Task mode"
-              value={taskMode}
-              disabled={pending || sendingTask}
-              onChange={(event) => {
-                const mode = event.currentTarget.value === "new" ? "new" : "continue";
-                setTaskModes((values) => ({ ...values, [draftKey]: mode }));
-              }}
-            >
-              <option value="continue">Continue</option>
-              <option value="new">New task</option>
-            </select>
-          </div>
           <div className="composer-toolbar">
             <AttachButton
               disabled={pending || input.reading}
@@ -1489,41 +1478,70 @@ export function Composer({
               onScheduled={() => setDrafts((values) => ({ ...values, [draftKey]: "" }))}
             />
             {modelControl}
-            {running && (
+            <div className="composer-actions">
               <button
                 type="button"
-                className="round-button stop"
-                aria-label="Stop agent"
-                title="Stop. Interrupts the current turn (Esc twice)"
-                disabled={pending}
-                onClick={onStop}
-              >
-                <StopIcon />
-              </button>
-            )}
-            {(!running || hasDraft) && (
-              <button
-                type="submit"
-                className="round-button send"
-                disabled={!hasDraft || pending || sendingTask || input.reading}
-                aria-label={
-                  taskMode === "new"
-                    ? "Send new task"
-                    : running
-                      ? "Steer into the running turn"
-                      : "Send message"
+                className="composer-task-mode"
+                aria-label="New task"
+                aria-description={
+                  newTaskArmed
+                    ? "New task armed. Press to switch to Continue."
+                    : "Current mode: Continue."
                 }
-                title={
-                  taskMode === "new"
-                    ? "Send new task (↵)"
-                    : running
-                      ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
-                      : "Send (↵)"
+                aria-pressed={newTaskArmed}
+                title={newTaskArmed ? "Switch to Continue" : "Start a new task with the next send"}
+                disabled={pending || sendingTask}
+                onClick={() =>
+                  setTaskModes((values) => ({
+                    ...values,
+                    [draftKey]: newTaskArmed ? "continue" : "new",
+                  }))
                 }
               >
-                <ArrowUpIcon />
+                {newTaskArmed ? (
+                  <>
+                    New task <XMarkIcon aria-hidden="true" />
+                  </>
+                ) : (
+                  <DocumentPlusIcon aria-hidden="true" />
+                )}
               </button>
-            )}
+              {running && (
+                <button
+                  type="button"
+                  className="round-button stop"
+                  aria-label="Stop agent"
+                  title="Stop. Interrupts the current turn (Esc twice)"
+                  disabled={pending}
+                  onClick={onStop}
+                >
+                  <StopIcon />
+                </button>
+              )}
+              {(!running || hasDraft) && (
+                <button
+                  type="submit"
+                  className="round-button send"
+                  disabled={!hasDraft || pending || sendingTask || input.reading}
+                  aria-label={
+                    taskMode === "new"
+                      ? "Send new task"
+                      : running
+                        ? "Steer into the running turn"
+                        : "Send message"
+                  }
+                  title={
+                    taskMode === "new"
+                      ? "Send new task (↵)"
+                      : running
+                        ? "Steer (↵). Joins the running turn at its next step; running commands move to the background"
+                        : "Send (↵)"
+                  }
+                >
+                  <ArrowUpIcon />
+                </button>
+              )}
+            </div>
           </div>
         </form>
       </div>

@@ -3083,6 +3083,56 @@ code.summary-label {
   gap: 8px;
   padding-top: 6px;
 }
+.composer-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: inherit;
+  margin-inline-start: auto;
+}
+.composer .composer-toolbar > :is(.attach-button, .schedule) {
+  flex: none;
+}
+.composer .composer-toolbar > .model-control {
+  margin-inline-start: auto;
+}
+.composer .composer-toolbar > .model-control .picker-trigger {
+  background: color-mix(in srgb, var(--text) 5%, var(--surface));
+}
+.composer .composer-toolbar > .model-control .picker-trigger:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in srgb, var(--text) 9%, var(--surface));
+}
+.composer .composer-toolbar > .model-control + .composer-actions {
+  margin-inline-start: 0;
+}
+.composer-task-mode {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 34px;
+  min-height: 34px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.composer-task-mode:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.composer-task-mode[aria-pressed="true"] {
+  padding-inline: 8px;
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--surface));
+  background: color-mix(in srgb, var(--blue) 20%, var(--surface));
+  color: var(--text);
+}
+.composer-task-mode[aria-pressed="true"] svg {
+  width: 14px;
+  height: 14px;
+}
 .composer-tools {
   display: flex;
   align-items: center;
@@ -3189,8 +3239,14 @@ code.summary-label {
   border-radius: 999px;
   background: rgb(255 255 255 / 4%);
 }
-.model-control .model-control-model {
-  flex-shrink: 1;
+.model-control .model-control-labels {
+  display: flex;
+  gap: inherit;
+  min-width: 0;
+}
+.model-control-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .model-control .model-control-effort {
   flex-shrink: 0;
@@ -3230,6 +3286,86 @@ code.summary-label {
     right: 8px;
     min-width: 0;
     max-width: none;
+  }
+}
+
+@media (min-width: 481px) {
+  .composer .model-control-labels {
+    flex-shrink: 0;
+    max-width: 70%;
+  }
+}
+@media (max-width: 760px) {
+  .composer .composer-toolbar {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .composer .composer-toolbar > .model-control {
+    flex: 1 1 72px;
+  }
+  .composer .composer-toolbar > .model-control .picker-trigger {
+    width: 100%;
+  }
+  .composer
+    .composer-toolbar
+    :is(.attach-button, .round-button, .picker-trigger, .composer-task-mode) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .composer .composer-toolbar > .schedule .schedule-badge {
+    top: 0;
+    right: 0;
+  }
+}
+@media (max-width: 480px) {
+  .composer {
+    padding-inline: 10px;
+  }
+  .composer .composer-toolbar > .model-control .picker-trigger {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-content: center;
+    gap: 0 2px;
+    padding-inline: 6px;
+    text-align: start;
+  }
+  .composer .model-control-labels {
+    display: contents;
+  }
+  .composer .model-control-model {
+    grid-area: 1 / 1 / 2 / 3;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .composer .model-control-effort {
+    grid-area: 2 / 1 / 3 / 4;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+  }
+  .composer .model-control-fast {
+    grid-area: 2 / 1;
+    width: 10px;
+    height: 10px;
+  }
+  .composer .model-control-fast + .model-control-labels .model-control-effort {
+    grid-column-start: 2;
+  }
+  .composer .model-control-workers-icon {
+    grid-area: 2 / 3;
+    width: 10px;
+    height: 10px;
+  }
+  .composer .model-control-labels:has(~ .model-control-workers-icon) .model-control-effort {
+    grid-column-end: 3;
+  }
+  .composer .composer-toolbar .model-control .picker-chevron {
+    grid-area: 1 / 3;
+    justify-self: end;
+  }
+  .composer-task-mode[aria-pressed="true"] {
+    padding-inline: 6px;
   }
 }
 
@@ -5491,20 +5627,6 @@ label.connection-row {
   .session-objects-actions {
     display: flex;
   }
-}
-
-.composer-task-mode {
-  padding-inline: 12px;
-}
-
-.composer-task-mode select {
-  color: inherit;
-  background: transparent;
-  font: inherit;
-  font-size: 12px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 3px 5px;
 }
 
 .settings-page:has(.instructions) .settings-nav .nav-row,
