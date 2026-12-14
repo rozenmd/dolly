@@ -280,6 +280,7 @@ export type SessionMetadata = {
   workerModel?: string;
 
   spawned?: boolean;
+  openedPull?: true;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
 
   workerFallbackModel?: string;

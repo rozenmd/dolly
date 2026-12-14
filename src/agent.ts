@@ -118,6 +118,7 @@ import {
   evidenceFromTranscript,
   lastReply,
   lastReplyTail,
+  pullOwnerDefaults,
   workerDefaults,
 } from "./child-report";
 import { workerReportMessage } from "./child-report-message";
@@ -11068,6 +11069,17 @@ export class Agent extends DurableObject<Env> {
         ? this.adopted?.kind === "worker"
         : (await promptMetadata(input))?.spawned === true;
 
+    const promptPullOwner = async (input: PromptInput) => {
+      const metadata = await promptMetadata(input);
+
+      return (
+        metadata?.openedPull === true &&
+        !metadata.orchestrator &&
+        !(await promptWorker(input)) &&
+        !(await promptChief(input))
+      );
+    };
+
     this.instructionPromptSections = [
       section(
         "preamble",
@@ -11131,6 +11143,12 @@ export class Agent extends DurableObject<Env> {
       ),
       section("worker-defaults", async (input) =>
         (await promptWorker(input)) ? workerDefaults : undefined,
+      ),
+      section("pull-owner-review-rules", async (input) =>
+        (await promptPullOwner(input)) ? TRUSTED_REVIEW_RULE : undefined,
+      ),
+      section("pull-owner-defaults", async (input) =>
+        (await promptPullOwner(input)) ? pullOwnerDefaults : undefined,
       ),
       section("commit-attribution", async () =>
         commitAttributionPrompt(await this.commitCoauthor()),
@@ -13412,7 +13430,17 @@ export class Agent extends DurableObject<Env> {
         ...(this.role === "session" && { [pullOwnedKey(repository, number)]: claim }),
       };
 
-      await this.ctx.storage.put(records);
+      await this.ctx.storage.transaction(async (tx) => {
+        const key = sessionMetadataKey(id);
+        const metadata = await tx.get<SessionMetadata>(key);
+
+        await tx.put({
+          ...records,
+          ...(metadata?.openedPull !== true && {
+            [key]: { ...metadata, openedPull: true } satisfies SessionMetadata,
+          }),
+        });
+      });
 
       if (this.role === "owner") {
         this.factsClaimRevision += 1;
@@ -21147,7 +21175,10 @@ export class Agent extends DurableObject<Env> {
       if (text === undefined) continue;
 
       const source =
-        key === "chief-defaults" || key === "orchestrator-defaults" || key === "worker-defaults"
+        key === "chief-defaults" ||
+        key === "orchestrator-defaults" ||
+        key === "worker-defaults" ||
+        key === "pull-owner-defaults"
           ? "defaults"
           : key === "repository-guidance" || key === "repository-skills"
             ? "repo"
