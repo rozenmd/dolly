@@ -1000,6 +1000,26 @@ it("keeps setup state through eviction, consumes it once and never returns crede
   });
 });
 
+it("does not consume a setup code if CI auth cannot be invalidated", async () => {
+  const started = await start();
+  const query = `state=${started.state}&code=manifest-code`;
+  const fetch = mockFetch(async () => Response.json(app));
+
+  const write = await runInDurableObject(env.GITHUB_INBOX.getByName(CI_AUTH_NAME), (_, state) =>
+    vi.spyOn(state.storage, "put").mockRejectedValue(new Error("CI auth unavailable")),
+  );
+
+  try {
+    expect(await callback(query)).toContain("CI auth unavailable");
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    write.mockRestore();
+  }
+
+  expect(await callback(query)).toBe("/");
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it("rejects redirected manifest exchanges without connecting or following the redirect", async () => {
   const started = await start();
 
@@ -4527,8 +4547,24 @@ it("lets a private repository's writes name other private repositories", async (
   expect(posted).toEqual(["/repos/example/project/pulls"]);
 });
 
-it("keeps a revoked account's private names in the public-write guard", async () => {
+it.each([
+  ["keeps a revoked account's private names in the public-write guard", false],
+  [
+    "refreshes the public-write guard for a newly allowed account even if CI publication fails",
+    true,
+  ],
+] as const)("%s", async (_, grant) => {
   await connect();
+
+  const configure = (accounts: string[]) =>
+    SELF.fetch("https://worker/api/integrations/github/accounts", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ accounts }),
+    });
+
+  if (grant) expect((await configure(["example"])).status).toBe(200);
+
   const posted: string[] = [];
 
   mockFetch(async (input, init) => {
@@ -4574,11 +4610,18 @@ it("keeps a revoked account's private names in the public-write guard", async ()
   expect((await execute(openPull("Faster checkouts."))).status).toBe(200);
   expect(posted).toEqual(["/repos/example/project/pulls"]);
 
-  await SELF.fetch("https://worker/api/integrations/github/accounts", {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({ accounts: ["example"] }),
-  });
+  if (grant) {
+    const publish = await runInDurableObject(env.GITHUB_INBOX.getByName(CI_AUTH_NAME), (_, state) =>
+      vi.spyOn(state.storage, "transaction").mockRejectedValue(new Error("CI auth unavailable")),
+    );
+
+    try {
+      const result = await configure(["example", "another-owner"]);
+      expect(await result.json()).toMatchObject({ error: "CI auth unavailable" });
+    } finally {
+      publish.mockRestore();
+    }
+  } else expect((await configure(["example"])).status).toBe(200);
 
   const result = await (
     await execute(openPull("Copied from another-owner/handbook."))

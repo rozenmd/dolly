@@ -1451,13 +1451,15 @@ function makeGitHub(
           );
 
           yield* saveCiAuth(
-            attempt("github.accounts.save", () => storage.put("github:accounts", allowed)),
+            Effect.gen(function* () {
+              yield* attempt("github.accounts.save", () => storage.put("github:accounts", allowed));
+              tokens.clear();
+              commentSnapshots.clear();
+              lastComments.clear();
+              known = undefined;
+              mergedKnown = undefined;
+            }),
           );
-          tokens.clear();
-          commentSnapshots.clear();
-          lastComments.clear();
-          known = undefined;
-          mergedKnown = undefined;
 
           return { accounts: allowed };
         }),
@@ -2129,46 +2131,51 @@ function makeGitHub(
     setupPermit.withPermit(
       Effect.gen(function* () {
         const value = yield* pending(state);
-        yield* attempt("github.converting", () =>
-          storage.put("github:pending", { ...value, phase: "converting" }),
-        );
-
-        const app = yield* api(
-          `/app-manifests/${encodeURIComponent(code)}/conversions`,
-          "",
-          undefined,
-          "POST",
-        ).pipe(Effect.flatMap(decode(App)));
-
-        if (app.owner.login.toLowerCase() !== value.setup.owner.toLowerCase())
-          return yield* new OperationError({
-            operation: "github.setup",
-            message: "GitHub App owner does not match the selected account",
-            details: null,
-          });
-        yield* jwt(app);
-        const previous = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
-
-        const senders = Option.match(Schema.decodeUnknownOption(WebhookProfile)(previous), {
-          onNone: () => [],
-          onSome: (profile) => profile.senders,
-        });
-
         yield* saveCiAuth(
-          attempt("github.save", () =>
-            storage.put({
-              "github:connected": { app },
-              "github:ingress": value.setup.ingress,
-              ...(app.webhook_secret && {
-                "github:webhook": { secret: app.webhook_secret, senders },
+          Effect.gen(function* () {
+            yield* attempt("github.converting", () =>
+              storage.put("github:pending", { ...value, phase: "converting" }),
+            );
+
+            const app = yield* api(
+              `/app-manifests/${encodeURIComponent(code)}/conversions`,
+              "",
+              undefined,
+              "POST",
+            ).pipe(Effect.flatMap(decode(App)));
+
+            if (app.owner.login.toLowerCase() !== value.setup.owner.toLowerCase())
+              return yield* new OperationError({
+                operation: "github.setup",
+                message: "GitHub App owner does not match the selected account",
+                details: null,
+              });
+            yield* jwt(app);
+
+            const previous = yield* attempt("github.webhook.read", () =>
+              storage.get("github:webhook"),
+            );
+
+            const senders = Option.match(Schema.decodeUnknownOption(WebhookProfile)(previous), {
+              onNone: () => [],
+              onSome: (profile) => profile.senders,
+            });
+
+            yield* attempt("github.save", () =>
+              storage.put({
+                "github:connected": { app },
+                "github:ingress": value.setup.ingress,
+                ...(app.webhook_secret && {
+                  "github:webhook": { secret: app.webhook_secret, senders },
+                }),
               }),
-            }),
-          ),
+            );
+            publicToken = undefined;
+            publicTokenRetry = 0;
+            commentSnapshots.clear();
+            yield* attempt("github.pending.delete", () => storage.delete("github:pending"));
+          }),
         );
-        publicToken = undefined;
-        publicTokenRetry = 0;
-        commentSnapshots.clear();
-        yield* attempt("github.pending.delete", () => storage.delete("github:pending"));
 
         return yield* status;
       }),
