@@ -15,6 +15,7 @@ import {
   CI_AUTH_KEY,
   CI_AUTH_NAME,
   CI_AUTH_TTL_MS,
+  CI_AUTH_REFRESH_AHEAD_MS,
   CI_SUBSCRIPTIONS_KEY,
   MAX_CI_SUBSCRIPTIONS,
   ciRepositoryName,
@@ -431,8 +432,7 @@ it.each(["undated", "expired"])(
       hook(failedJob, "workflow_job", signed),
     ]);
 
-    expect(results.some((response) => response.status === 202)).toBe(true);
-    expect(results.every((response) => [202, 503].includes(response.status))).toBe(true);
+    expect(results.map((response) => response.status)).toEqual([202, 202, 202]);
     expect(sync).toHaveBeenCalledTimes(1);
     expect((await hook(failedJob, "workflow_job")).status).toBe(401);
     expect((await hook(failedJob, "workflow_job", signed)).status).toBe(202);
@@ -446,12 +446,110 @@ it("hands out one refresh lease without auth calling the owner", async () => {
   const signed = await signature(body);
   const bytes = new Uint8Array(new TextEncoder().encode(body)).buffer;
   const request = () => ciAuth().receiveCiWebhook(bytes, signed, "workflow_job");
-  const results = await Promise.all([request(), request(), request()]);
-  expect(results.every(({ status }) => status === 503)).toBe(true);
-  expect(results.filter((result) => "refresh" in result)).toHaveLength(1);
+  const first = await request();
+  expect(first).toMatchObject({ status: 503, refresh: { fence: null } });
+
+  if (!first.refresh) throw new Error("Missing refresh lease");
+  const follower = request();
+  await ciAuth().failCiAuthRefresh(first.refresh.id);
+  expect(await follower).toEqual({ status: 503 });
   expect(legacy).not.toHaveBeenCalled();
   expect(read).not.toHaveBeenCalled();
 });
+
+it("fails closed when the lease holder returns without publishing", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const body = JSON.stringify(failedJob);
+  const signed = await signature(body);
+  const bytes = new Uint8Array(new TextEncoder().encode(body)).buffer;
+  const first = await ciAuth().receiveCiWebhook(bytes, signed, "workflow_job");
+  expect(first).toMatchObject({ status: 503, refresh: { fence: null } });
+
+  const ownerRead = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+  clock.mockReturnValue(now + 4_990);
+
+  const followers = await Promise.all(
+    Array.from({ length: 4 }, () => hook(failedJob, "workflow_job")),
+  );
+
+  expect(followers.map(({ status }) => status)).toEqual([503, 503, 503, 503]);
+  expect(ownerRead).not.toHaveBeenCalled();
+  expect(route).not.toHaveBeenCalled();
+
+  clock.mockReturnValue(now + 5_000);
+  expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+  expect(ownerRead).toHaveBeenCalledTimes(1);
+});
+
+it.each(["ahead", "expired", "failed", "lost"] as const)(
+  "handles concurrent signed deliveries with a %s refresh lease",
+  async (kind) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    await owner().syncGithubCiAuth();
+    clock.mockReturnValue(now + CI_AUTH_TTL_MS - (kind === "ahead" ? CI_AUTH_REFRESH_AHEAD_MS : 0));
+    const original = Agent.prototype.readGithubCiAuth;
+    let released = false;
+
+    const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth").mockImplementation(async function (
+      this: Agent,
+    ) {
+      for (let i = 0; !released && i < 150; i++) await scheduler.wait(10);
+
+      if (!released) throw new Error("Refresh test did not release owner");
+
+      if (kind === "failed") throw brokenStubError();
+
+      return original.call(this);
+    });
+
+    const publish = vi.spyOn(GitHubInbox.prototype, "publishCiAuth");
+    const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+    const auth = vi.spyOn(GitHubInbox.prototype, "receiveCiWebhook");
+    const context = createExecutionContext();
+    const entry = new GitHubIngress(context, env);
+    const send = () => hook(failedJob, "workflow_job", undefined, entry);
+    const lead = send();
+    await expect.poll(() => sync.mock.calls.length).toBe(1);
+    const followers = Promise.all(Array.from({ length: 7 }, send));
+
+    try {
+      if (kind === "ahead") {
+        expect([await lead, ...(await followers)].map(({ status }) => status)).toEqual(
+          Array(8).fill(202),
+        );
+        expect(route).toHaveBeenCalledTimes(8);
+        expect(publish).not.toHaveBeenCalled();
+      } else {
+        await expect.poll(() => auth.mock.calls.length).toBe(8);
+        expect(route).not.toHaveBeenCalled();
+
+        if (kind === "lost") clock.mockReturnValue(now + CI_AUTH_TTL_MS + 5_001);
+      }
+    } finally {
+      released = true;
+    }
+
+    const statuses = [await lead, ...(await followers)].map(({ status }) => status);
+    await expect.poll(() => publish.mock.calls.length).toBe(kind === "failed" ? 0 : 1);
+    expect(statuses).toEqual(Array(8).fill(kind === "failed" || kind === "lost" ? 503 : 202));
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledTimes(kind === "failed" ? 0 : 1);
+    expect(route).toHaveBeenCalledTimes(kind === "failed" || kind === "lost" ? 0 : 8);
+
+    if (kind === "ahead")
+      await expect
+        .poll(() =>
+          runInDurableObject(
+            ciAuth(),
+            async (_, state) => (await state.storage.get<CiAuthRecord>(CI_AUTH_KEY))?.publishedAt,
+          ),
+        )
+        .toBe(now + CI_AUTH_TTL_MS - CI_AUTH_REFRESH_AHEAD_MS);
+  },
+);
 
 it("does not admit a delivery whose authentication snapshot expires during verification", async () => {
   const now = Date.now();
@@ -567,6 +665,7 @@ it("pins warm CI owner, auth and routing I/O across a concurrent burst against t
   ]);
 
   const meter = (storage: DurableObjectStorage) => ({
+    ...watchTransactionCost(storage),
     read: vi.spyOn(storage, "get"),
     put: vi.spyOn(storage, "put"),
     remove: vi.spyOn(storage, "delete"),
@@ -575,9 +674,13 @@ it("pins warm CI owner, auth and routing I/O across a concurrent burst against t
 
   const [ownerIo, authIo, routingIo] = stores.map(meter);
 
-  const count = ({ read, put, remove, alarm }: ReturnType<typeof meter>) => ({
-    reads: read.mock.calls.length,
-    writes: put.mock.calls.length + remove.mock.calls.length + alarm.mock.calls.length,
+  const count = ({ read, put, remove, alarm, reads, writes }: ReturnType<typeof meter>) => ({
+    reads: read.mock.calls.length + reads.mock.calls.length,
+    writes:
+      put.mock.calls.length +
+      remove.mock.calls.length +
+      alarm.mock.calls.length +
+      writes.mock.calls.length,
   });
 
   const body = JSON.stringify(failedJob);
