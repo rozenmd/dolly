@@ -1722,7 +1722,15 @@ it.each([
     checksPending = timeout;
 
     if (kind === "pr_checks" && !timeout) {
-      await owner().syncGithubCiAuth();
+      expect(
+        await githubHook("check_suite", {
+          action: "requested",
+          installation: { id: 7 },
+          repository: { full_name: repository },
+          check_suite: { head_sha: HEAD, pull_requests: [] },
+        }),
+      ).toBe(204);
+
       const ownerIntake = vi.spyOn(Agent.prototype, "githubWebhook");
       const nudges = vi.spyOn(Agent.prototype, "nudgeCi");
 

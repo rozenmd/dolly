@@ -1390,19 +1390,6 @@ function makeGitHub(
       return saved;
     });
 
-  const syncCiAuth = () =>
-    setupPermit.withPermit(
-      Effect.gen(function* () {
-        if (!ciInbox) return;
-
-        const fence = yield* attempt("github.ci.auth.fence", () =>
-          ciInbox.getByName(CI_AUTH_NAME).ciAuthFence(),
-        );
-
-        yield* publishCiAuth(fence);
-      }),
-    );
-
   const commentSnapshots = new Map<string, CommentSnapshot>();
 
   const lastComments = new Map<string, CommentSnapshot>();
@@ -4542,7 +4529,6 @@ function makeGitHub(
     configureWebhook,
     receiveWebhook,
     readCiAuth: () => setupPermit.withPermit(ciAuthSnapshot),
-    syncCiAuth,
     reply,
     react,
     pullRequestEventsProblem,

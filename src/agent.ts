@@ -14182,18 +14182,6 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  private githubCiSync?: Promise<void>;
-
-  syncGithubCiAuth() {
-    this.ownerOnly();
-
-    return (this.githubCiSync ??= Effect.runPromise(
-      Effect.flatMap(GitHub, (github) => github.syncCiAuth()).pipe(Effect.provide(this.services)),
-    ).finally(() => {
-      this.githubCiSync = undefined;
-    }));
-  }
-
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {
     return this.rows.scope("webhook:github", () =>
       this.verifyGithubWebhook(body, signature, event),

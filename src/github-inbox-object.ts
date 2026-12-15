@@ -161,12 +161,6 @@ export class GitHubInbox extends DurableObject<Env> {
     if (this.ctx.id.name !== CI_AUTH_NAME) throw new Error("Not the CI authentication object");
   }
 
-  async ciAuthFence() {
-    this.requireCiAuthObject();
-
-    return (await this.ctx.storage.get<CiAuthRecord>(CI_AUTH_KEY))?.fence ?? null;
-  }
-
   async invalidateCiAuth() {
     this.requireCiAuthObject();
     const fence = crypto.randomUUID();

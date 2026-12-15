@@ -2680,7 +2680,7 @@ it.each(["overload", "reset"])(
   async (failure) => {
     const owner = env.AGENT.getByName("owner");
     await owner.setSessionObjects(false, undefined, { web: true });
-    await owner.syncGithubCiAuth();
+    expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
     waiter({ ...releaseWait, ref: "another-ref" });
     const other = await root();
     await prompt(other, "Wait for another release");
@@ -2705,7 +2705,7 @@ it.each(["overload", "reset"])(
           key === "getByName"
             ? (name: string) =>
                 name === "owner"
-                  ? { syncGithubCiAuth: fail, githubWebhook: fail }
+                  ? { readGithubCiAuth: fail, githubWebhook: fail }
                   : env.AGENT.getByName(name)
             : undefined,
       }),
@@ -2730,7 +2730,7 @@ it.each(["run ID", "SHA"] as const)(
   async (match) => {
     const owner = env.AGENT.getByName("owner");
     await owner.setSessionObjects(false, undefined, { web: true });
-    await owner.syncGithubCiAuth();
+    expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
     github.checks = [pending("lint"), pending("test")];
     github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
 
@@ -2827,7 +2827,7 @@ it.each(["run ID", "SHA"] as const)(
 it("does not settle a PR wait while the live automatic-review read fails", async () => {
   const owner = env.AGENT.getByName("owner");
   await owner.setSessionObjects(false, undefined, { web: true });
-  await owner.syncGithubCiAuth();
+  expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
   github.checks = [pending("lint")];
   const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
   const id = await root();
@@ -2865,7 +2865,7 @@ it("does not settle a PR wait while the live automatic-review read fails", async
 it("keeps a cold hosted wait polling if owner GitHub config is unavailable", async () => {
   const owner = env.AGENT.getByName("owner");
   await owner.setSessionObjects(false, undefined, { web: true });
-  await owner.syncGithubCiAuth();
+  expect(await webhook("workflow_run", { ...completedWorkflow, action: "requested" })).toBe(204);
   github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
   const { wakes } = waiter({ kind: "workflow_run", repository, run_id: 77 });
   const id = await root();
