@@ -12,9 +12,7 @@ export const GITHUB_APP_KEYS = [
 
 export type GitHubAppKey = (typeof GITHUB_APP_KEYS)[number];
 
-export type GitHubAppState = Readonly<
-  Partial<Record<GitHubAppKey, Schema.Json>> & { automaticReview?: boolean }
->;
+export type GitHubAppState = Readonly<Partial<Record<GitHubAppKey, Schema.Json>>>;
 
 export const GITHUB_APP_READ_ONLY = "The GitHub App is read-only in a session object";
 

@@ -2929,13 +2929,10 @@ export class Agent extends DurableObject<Env> {
             Effect.provide(this.services),
           ),
         ),
-      automaticReview: async () => {
-        if (!this.borrowedGitHub) return (await this.reviewAutomation()) !== undefined;
-
-        const state = await this.borrowedGitHub.read();
-
-        return state.automaticReview ?? this.env.AGENT.getByName("owner").githubAutomaticReview();
-      },
+      automaticReview: () =>
+        this.role === "session"
+          ? this.env.AGENT.getByName("owner").githubAutomaticReview()
+          : this.reviewAutomation().then((reviewer) => reviewer !== undefined),
       workflowRun: (repository, target) =>
         Effect.runPromise(
           Effect.flatMap(GitHub, (github) => github.workflowRun(repository, target)).pipe(
@@ -10102,16 +10099,11 @@ export class Agent extends DurableObject<Env> {
     return this.automationAction(Schema.decodeUnknownSync(AutomationToolInput)(input));
   }
 
-  async ownerGitHub() {
+  ownerGitHub() {
     this.ownerOnly();
     this.rows.count("ownerServices.github");
 
-    const [state, automaticReview] = await Promise.all([
-      this.localOwnerServices().github(),
-      this.githubAutomaticReview(),
-    ]);
-
-    return { ...state, automaticReview };
+    return this.localOwnerServices().github();
   }
 
   ownerMcp(publicId: string) {
@@ -14180,6 +14172,14 @@ export class Agent extends DurableObject<Env> {
     if (pending) return true;
 
     return await this.remoteDeliveryLive(publicId, delivery);
+  }
+
+  readGithubCiAuth() {
+    this.ownerOnly();
+
+    return Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.readCiAuth()).pipe(Effect.provide(this.services)),
+    );
   }
 
   private githubCiSync?: Promise<void>;

@@ -19,6 +19,8 @@ import { AutomationRunDoc } from "../src/automations";
 import { Agent } from "../src/agent";
 import { CiWaits, CiWaiter } from "../src/ci-wait";
 import { CI_AUTH_NAME, CI_SUBSCRIPTIONS_KEY, ciRepositoryName } from "../src/github-ci";
+import { watchTransactionCost } from "./durable-transaction-cost";
+import { GitHubInbox } from "../src/github-inbox-object";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import { pullOwnerKey } from "../src/github";
@@ -2724,7 +2726,7 @@ it.each(["overload", "reset"])(
 );
 
 it.each(["run ID", "SHA"] as const)(
-  "dispatches a no-PR workflow_job by %s and wakes with warm GitHub state during owner outage",
+  "dispatches a no-PR workflow_job by %s with the expected owner and index costs",
   async (match) => {
     const owner = env.AGENT.getByName("owner");
     await owner.setSessionObjects(false, undefined, { web: true });
@@ -2754,12 +2756,12 @@ it.each(["run ID", "SHA"] as const)(
       .spyOn(Agent.prototype, "ownerGitHub")
       .mockRejectedValue(new Error("Owner unavailable"));
 
-    const reviews = vi
-      .spyOn(Agent.prototype, "githubAutomaticReview")
-      .mockRejectedValue(new Error("Owner unavailable"));
+    const reviews = vi.spyOn(Agent.prototype, "githubAutomaticReview");
+
+    if (match === "run ID") reviews.mockRejectedValue(new Error("Owner unavailable"));
 
     const sync = vi
-      .spyOn(Agent.prototype, "syncGithubCiAuth")
+      .spyOn(Agent.prototype, "readGithubCiAuth")
       .mockRejectedValue(new Error("Owner unavailable"));
 
     const intake = vi
@@ -2771,12 +2773,18 @@ it.each(["run ID", "SHA"] as const)(
       (_, state) => state.storage,
     );
 
-    const repoStorage = await runInDurableObject(routing(), (_, state) => state.storage);
-    const reads = [vi.spyOn(authStorage, "get"), vi.spyOn(repoStorage, "get")];
-    const writes = [vi.spyOn(authStorage, "put"), vi.spyOn(repoStorage, "put")];
+    const repoIo = await runInDurableObject(routing(), (_, state) => ({
+      get: vi.spyOn(state.storage, "get"),
+      put: vi.spyOn(state.storage, "put"),
+      ...watchTransactionCost(state.storage),
+    }));
+
+    const authRead = vi.spyOn(authStorage, "get");
+    const authWrite = vi.spyOn(authStorage, "put");
+    const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+    const change = vi.spyOn(GitHubInbox.prototype, "setCiSubscription");
     const activity = await watchNudgeCost();
     const nudge = vi.spyOn(Agent.prototype, "nudgeCi");
-    const reset = reads.map((read) => read.mock.calls.length);
 
     if (match === "SHA") github.pull = { ...github.pull, state: "closed" };
     github.run.jobs = [done("publish", "failure")];
@@ -2798,17 +2806,61 @@ it.each(["run ID", "SHA"] as const)(
     expect(
       activity.map(({ lookups, commits, replacements }) => [lookups, commits, replacements]),
     ).toEqual([[1, 1, 1]]);
-    expect(reads.map((read, index) => read.mock.calls.length - (reset[index] ?? 0))).toEqual([
-      1, 1,
-    ]);
-    expect(writes.map((write) => write.mock.calls.length)).toEqual([0, 0]);
+    expect(authRead).toHaveBeenCalledTimes(1);
+    expect(authWrite).not.toHaveBeenCalled();
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(repoIo.get.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+    expect(repoIo.put).not.toHaveBeenCalled();
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(change.mock.calls[0]?.[2]).toBe(false);
+    expect(repoIo.reads.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+    expect(repoIo.writes.mock.calls).toEqual([[CI_SUBSCRIPTIONS_KEY]]);
+    expect(reviews).toHaveBeenCalledTimes(match === "SHA" ? 1 : 0);
 
-    for (const call of [config, reviews, sync, intake]) expect(call).not.toHaveBeenCalled();
+    for (const call of [config, sync, intake]) expect(call).not.toHaveBeenCalled();
     expect(await wait(id)).toBeNull();
     expect(await webhook("workflow_job", event)).toBe(202);
     expect(wakes).toHaveLength(1);
   },
 );
+
+it("does not settle a PR wait while the live automatic-review read fails", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { web: true });
+  await owner.syncGithubCiAuth();
+  github.checks = [pending("lint")];
+  const { wakes } = waiter({ kind: "pr_checks", repository, number: 8 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  const object = sessionObjectNameOf(id);
+  await at(20_000, object);
+
+  const review = vi
+    .spyOn(Agent.prototype, "githubAutomaticReview")
+    .mockRejectedValue(new Error("Owner unavailable"));
+
+  github.pull = { ...github.pull, state: "closed" };
+  vi.spyOn(Date, "now").mockReturnValue(started.at + 21_000);
+
+  const event = {
+    ...failedJob,
+    workflow_job: { ...failedJob.workflow_job, head_sha: "a".repeat(40) },
+  };
+
+  expect(await webhook("workflow_job", event)).toBe(202);
+  await expect.poll(() => review.mock.calls.length).toBeGreaterThan(0);
+  await expect
+    .poll(async () => Date.parse((await wait(id))?.next_poll ?? ""))
+    .toBeGreaterThan(started.at + 21_000);
+  expect(wakes).toHaveLength(0);
+  expect(await wait(id)).not.toBeNull();
+  review.mockRestore();
+  const scheduled = await wait(id);
+  await at(Date.parse(scheduled?.next_poll ?? "") - started.at + 1, object);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("closed · PR #8");
+});
 
 it("keeps a cold hosted wait polling if owner GitHub config is unavailable", async () => {
   const owner = env.AGENT.getByName("owner");

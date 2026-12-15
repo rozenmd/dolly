@@ -34,7 +34,25 @@ export class GitHubIngress extends WorkerEntrypoint<Env> {
     const verify = async () =>
       await this.env.GITHUB_INBOX.getByName(CI_AUTH_NAME).receiveCiWebhook(body, signature, event);
 
-    const verified = await retryReset(verify);
+    let verified = await retryReset(verify);
+
+    if ("refresh" in verified && verified.refresh) {
+      const { fence, id } = verified.refresh;
+
+      try {
+        const snapshot = await this.env.AGENT.getByName("owner").readGithubCiAuth();
+
+        const published = await retryReset(() =>
+          this.env.GITHUB_INBOX.getByName(CI_AUTH_NAME).publishCiAuth(fence, snapshot, id),
+        );
+
+        if (!published) return { status: 503 };
+      } catch {
+        return { status: 503 };
+      }
+
+      verified = await retryReset(verify);
+    }
 
     if (verified.status !== 202 || verified.kind !== "ci") return verified;
 

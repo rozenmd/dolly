@@ -20,7 +20,8 @@ import {
   ciRepositoryName,
 } from "../src/github-ci";
 import { Agent } from "../src/agent";
-import { githubInboxName } from "../src/github-inbox-object";
+import { watchTransactionCost } from "./durable-transaction-cost";
+import { GitHubInbox, githubInboxName } from "../src/github-inbox-object";
 import { REVIEW_INSTRUCTIONS } from "../src/review-instructions";
 import { ReviewHandoffs } from "../src/review-handoff";
 import { GitHubIngress } from "../src/github-ingress";
@@ -272,9 +273,35 @@ const ciAuth = () => env.GITHUB_INBOX.getByName(CI_AUTH_NAME);
 const owner = () => env.AGENT.getByName("owner");
 
 it("authenticates through the unchanged public ingress with an empty CI index and bootstraps from owner once", async () => {
-  const sync = vi.spyOn(Agent.prototype, "syncGithubCiAuth");
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  const receive = vi.spyOn(GitHubInbox.prototype, "receiveCiWebhook");
+  const publish = vi.spyOn(GitHubInbox.prototype, "publishCiAuth");
+
+  const ownerIo = await runInDurableObject(owner(), (_, state) => ({
+    get: vi.spyOn(state.storage, "get"),
+    put: vi.spyOn(state.storage, "put"),
+  }));
+
+  const authIo = await runInDurableObject(ciAuth(), (_, state) => ({
+    get: vi.spyOn(state.storage, "get"),
+    put: vi.spyOn(state.storage, "put"),
+    ...watchTransactionCost(state.storage),
+  }));
 
   expect((await hook(failedJob, "workflow_job")).status).toBe(202);
+  expect(sync).toHaveBeenCalledTimes(1);
+  expect(ownerIo.get.mock.calls.map(([key]) => key).sort()).toEqual([
+    "github:accounts",
+    "github:connected",
+    "github:webhook",
+  ]);
+  expect(ownerIo.put).not.toHaveBeenCalled();
+  expect(receive).toHaveBeenCalledTimes(2);
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(authIo.get.mock.calls).toEqual([[CI_AUTH_KEY], [CI_AUTH_KEY]]);
+  expect(authIo.put).not.toHaveBeenCalled();
+  expect(authIo.reads.mock.calls).toEqual([[CI_AUTH_KEY]]);
+  expect(authIo.writes.mock.calls).toEqual([[CI_AUTH_KEY]]);
   expect((await hook(failedJob, "workflow_job")).status).toBe(202);
   expect(sync).toHaveBeenCalledTimes(1);
   expect((await hook({ ...failedJob, action: "queued" }, "workflow_job")).status).toBe(204);
@@ -284,7 +311,7 @@ it("authenticates through the unchanged public ingress with an empty CI index an
 });
 
 it("fails closed when missing or stale CI authentication cannot sync with owner", async () => {
-  const sync = vi.spyOn(Agent.prototype, "syncGithubCiAuth").mockRejectedValue(brokenStubError());
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth").mockRejectedValue(brokenStubError());
   expect((await hook(failedJob, "workflow_job")).status).toBe(503);
   await runInDurableObject(ciAuth(), (_, state) =>
     state.storage.put(CI_AUTH_KEY, { version: 0, secret }),
@@ -395,25 +422,63 @@ it.each(["undated", "expired"])(
       });
     } else vi.spyOn(Date, "now").mockReturnValue(now + CI_AUTH_TTL_MS);
 
-    const sync = vi.spyOn(Agent.prototype, "syncGithubCiAuth");
+    const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth");
     const signed = await signature(JSON.stringify(failedJob), replacement);
 
     const results = await Promise.all([
-      hook(failedJob, "workflow_job"),
       hook(failedJob, "workflow_job", signed),
-      hook(failedJob, "workflow_job"),
+      hook(failedJob, "workflow_job", signed),
+      hook(failedJob, "workflow_job", signed),
     ]);
 
-    expect(results.map((response) => response.status)).toEqual([401, 202, 401]);
+    expect(results.some((response) => response.status === 202)).toBe(true);
+    expect(results.every((response) => [202, 503].includes(response.status))).toBe(true);
     expect(sync).toHaveBeenCalledTimes(1);
+    expect((await hook(failedJob, "workflow_job")).status).toBe(401);
+    expect((await hook(failedJob, "workflow_job", signed)).status).toBe(202);
   },
 );
+
+it("hands out one refresh lease without auth calling the owner", async () => {
+  const legacy = vi.spyOn(Agent.prototype, "syncGithubCiAuth");
+  const read = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  const body = JSON.stringify(failedJob);
+  const signed = await signature(body);
+  const bytes = new Uint8Array(new TextEncoder().encode(body)).buffer;
+  const request = () => ciAuth().receiveCiWebhook(bytes, signed, "workflow_job");
+  const results = await Promise.all([request(), request(), request()]);
+  expect(results.every(({ status }) => status === 503)).toBe(true);
+  expect(results.filter((result) => "refresh" in result)).toHaveLength(1);
+  expect(legacy).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("does not admit a delivery whose authentication snapshot expires during verification", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  await owner().syncGithubCiAuth();
+  const route = vi.spyOn(GitHubInbox.prototype, "ciSubscribers");
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth");
+  clock.mockReturnValue(now + CI_AUTH_TTL_MS - 1);
+
+  const installation = mockFetch(async (url) => {
+    expect(new URL(String(url)).pathname).toBe("/repos/example/project/installation");
+    clock.mockReturnValue(now + CI_AUTH_TTL_MS);
+
+    return Response.json({ id: 7 });
+  });
+
+  expect((await hook(failedJob, "workflow_job")).status).toBe(503);
+  expect(installation).toHaveBeenCalledTimes(1);
+  expect(route).not.toHaveBeenCalled();
+  expect(sync).not.toHaveBeenCalled();
+});
 
 it("expires CI authentication even while the owner is unavailable", async () => {
   await owner().syncGithubCiAuth();
   const now = Date.now();
   vi.spyOn(Date, "now").mockReturnValue(now + CI_AUTH_TTL_MS);
-  const sync = vi.spyOn(Agent.prototype, "syncGithubCiAuth").mockRejectedValue(brokenStubError());
+  const sync = vi.spyOn(Agent.prototype, "readGithubCiAuth").mockRejectedValue(brokenStubError());
   expect((await hook(failedJob, "workflow_job")).status).toBe(503);
   expect((await hook(failedJob, "workflow_job")).status).toBe(503);
   expect(sync).toHaveBeenCalledTimes(1);

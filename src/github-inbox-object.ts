@@ -148,8 +148,7 @@ export class GitHubInbox extends DurableObject<Env> {
   private checkedThrough: string | undefined;
 
   private ciAuthGeneration = 0;
-  private ciAuthRefresh?: Promise<void>;
-  private ciAuthRetryAt = 0;
+  private ciAuthLease?: { id: string; until: number };
 
   private requireCiAuthObject() {
     if (this.ctx.id.name !== CI_AUTH_NAME) throw new Error("Not the CI authentication object");
@@ -170,7 +169,7 @@ export class GitHubInbox extends DurableObject<Env> {
     return fence;
   }
 
-  async publishCiAuth(fence: string | null, snapshot: CiAuthSnapshot) {
+  async publishCiAuth(fence: string | null, snapshot: CiAuthSnapshot, lease?: string) {
     this.requireCiAuthObject();
 
     const record = Schema.decodeUnknownSync(CiAuthRecord)({
@@ -184,6 +183,12 @@ export class GitHubInbox extends DurableObject<Env> {
 
       if ((current?.fence ?? null) !== fence) return false;
 
+      if (
+        lease !== undefined &&
+        (this.ciAuthLease?.id !== lease || this.ciAuthLease.until <= Date.now())
+      )
+        return false;
+
       this.ciAuthGeneration += 1;
       await tx.put(CI_AUTH_KEY, record);
 
@@ -191,53 +196,42 @@ export class GitHubInbox extends DurableObject<Env> {
     });
   }
 
-  private async freshCiAuth() {
-    const record = Option.getOrUndefined(
-      Schema.decodeUnknownOption(CiAuthRecord)(await this.ctx.storage.get(CI_AUTH_KEY)),
-    );
-
-    const now = Date.now();
-
-    if (
-      record?.publishedAt !== undefined &&
-      record.publishedAt <= now &&
-      now - record.publishedAt < CI_AUTH_TTL_MS
-    )
-      return record.snapshot;
-
-    return undefined;
-  }
-
-  private refreshCiAuth() {
-    return (this.ciAuthRefresh ??= this.env.AGENT.getByName(OWNER)
-      .syncGithubCiAuth()
-      .catch(() => {
-        this.ciAuthRetryAt = Date.now() + 5_000;
-      })
-      .finally(() => {
-        this.ciAuthRefresh = undefined;
-      }));
-  }
-
   async receiveCiWebhook(body: ArrayBuffer, signature: string, event: string) {
     this.requireCiAuthObject();
-    let generation = this.ciAuthGeneration;
-    let snapshot = await this.freshCiAuth();
+    const generation = this.ciAuthGeneration;
+    const raw = await this.ctx.storage.get(CI_AUTH_KEY);
+    const record = Option.getOrUndefined(Schema.decodeUnknownOption(CiAuthRecord)(raw));
     const unavailable = { status: 503 as const };
+    const now = Date.now();
 
-    if (snapshot === undefined) {
-      if (Date.now() < this.ciAuthRetryAt) return unavailable;
+    if (generation !== this.ciAuthGeneration) return unavailable;
 
-      if (generation === this.ciAuthGeneration) await this.refreshCiAuth();
-      generation = this.ciAuthGeneration;
-      snapshot = await this.freshCiAuth();
+    const expires = (record?.publishedAt ?? 0) + CI_AUTH_TTL_MS;
+
+    if (
+      !record?.snapshot ||
+      record.publishedAt === undefined ||
+      record.publishedAt > now ||
+      now >= expires
+    ) {
+      if (this.ciAuthLease && now < this.ciAuthLease.until) return unavailable;
+
+      const id = crypto.randomUUID();
+      this.ciAuthLease = { id, until: now + 5_000 };
+
+      const fence =
+        Option.getOrUndefined(
+          Schema.decodeUnknownOption(Schema.Struct({ fence: CiAuthRecord.fields.fence }))(raw),
+        )?.fence ?? null;
+
+      return { ...unavailable, refresh: { id, fence } };
     }
 
-    if (snapshot === undefined || this.ciAuthGeneration !== generation) return unavailable;
+    const result = await Effect.runPromise(
+      verifyCiWebhook(record.snapshot, body, signature, event),
+    );
 
-    const result = await Effect.runPromise(verifyCiWebhook(snapshot, body, signature, event));
-
-    return this.ciAuthGeneration === generation ? result : unavailable;
+    return this.ciAuthGeneration === generation && Date.now() < expires ? result : unavailable;
   }
 
   async setCiSubscription(subscription: CiSubscription, session: string, active: boolean) {

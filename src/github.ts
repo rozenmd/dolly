@@ -1344,22 +1344,28 @@ function makeGitHub(
   const setupPermit = Semaphore.makeUnsafe(1);
   const tokens = new Map<string, { value: string; expires: number }>();
 
-  const publishCiAuth = Effect.fn("GitHub.publishCiAuth")(function* (fence: string | null) {
-    if (!ciInbox) return;
-
+  const ciAuthSnapshot = Effect.gen(function* () {
     const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
     const profile = raw === undefined ? undefined : yield* decode(WebhookProfile)(raw);
     const connected = yield* attempt("github.read", () => storage.get("github:connected"));
     const app = connected === undefined ? undefined : (yield* decode(Connected)(connected)).app;
     const allowed = yield* accounts;
 
+    return {
+      version: 1,
+      ...(profile && { secret: profile.secret }),
+      ...(app && { app: { id: app.id, pem: app.pem } }),
+      accounts: allowed,
+    } satisfies CiAuthSnapshot;
+  });
+
+  const publishCiAuth = Effect.fn("GitHub.publishCiAuth")(function* (fence: string | null) {
+    if (!ciInbox) return;
+
+    const snapshot = yield* ciAuthSnapshot;
+
     const published = yield* attempt("github.ci.auth.publish", () =>
-      ciInbox.getByName(CI_AUTH_NAME).publishCiAuth(fence, {
-        version: 1,
-        ...(profile && { secret: profile.secret }),
-        ...(app && { app: { id: app.id, pem: app.pem } }),
-        accounts: allowed,
-      }),
+      ciInbox.getByName(CI_AUTH_NAME).publishCiAuth(fence, snapshot),
     );
 
     if (!published)
@@ -4535,6 +4541,7 @@ function makeGitHub(
     execute,
     configureWebhook,
     receiveWebhook,
+    readCiAuth: () => setupPermit.withPermit(ciAuthSnapshot),
     syncCiAuth,
     reply,
     react,

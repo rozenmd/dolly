@@ -1016,11 +1016,10 @@ async function readReviews(
 ): Promise<ReviewInput | undefined> {
   if (!reads.pullReviews) return undefined;
 
+  const automatic = await (reads.automaticReview?.() ?? Promise.resolve(false));
+
   try {
-    const [read, automatic] = await Promise.all([
-      reads.pullReviews(target.repository, target.number),
-      reads.automaticReview?.() ?? Promise.resolve(false),
-    ]);
+    const read = await reads.pullReviews(target.repository, target.number);
 
     return { read, automatic, seen: seen.items, rounds: seen.rounds };
   } catch (error) {
