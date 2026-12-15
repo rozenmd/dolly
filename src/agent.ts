@@ -2906,6 +2906,8 @@ export class Agent extends DurableObject<Env> {
     () => (sandboxId, jobId) => this.env.SANDBOX.getByName(sandboxId).shellJobStatus(jobId),
   );
 
+  private confirmedCiSubscription?: string;
+
   private readonly ciWaiter = new CiWaiter(
     () => this.harness,
     () => ({
@@ -2927,10 +2929,13 @@ export class Agent extends DurableObject<Env> {
             Effect.provide(this.services),
           ),
         ),
-      automaticReview: () =>
-        this.role === "session"
-          ? this.env.AGENT.getByName("owner").githubAutomaticReview()
-          : this.reviewAutomation().then((reviewer) => reviewer !== undefined),
+      automaticReview: async () => {
+        if (!this.borrowedGitHub) return (await this.reviewAutomation()) !== undefined;
+
+        const state = await this.borrowedGitHub.read();
+
+        return state.automaticReview ?? this.env.AGENT.getByName("owner").githubAutomaticReview();
+      },
       workflowRun: (repository, target) =>
         Effect.runPromise(
           Effect.flatMap(GitHub, (github) => github.workflowRun(repository, target)).pipe(
@@ -2965,11 +2970,21 @@ export class Agent extends DurableObject<Env> {
       ? async (subscription, active) => {
           const name = this.ctx.id.name;
 
-          if (name === undefined) return;
+          if (name === undefined || (active && this.confirmedCiSubscription === subscription.id))
+            return false;
 
-          await this.env.GITHUB_INBOX.getByName(ciRepositoryName(subscription.repository))
+          if (!active && this.confirmedCiSubscription === subscription.id)
+            this.confirmedCiSubscription = undefined;
+
+          const accepted = await this.env.GITHUB_INBOX.getByName(
+            ciRepositoryName(subscription.repository),
+          )
             .setCiSubscription(subscription, name, active)
-            .catch(() => undefined);
+            .catch(() => false);
+
+          if (active && accepted) this.confirmedCiSubscription = subscription.id;
+
+          return accepted;
         }
       : undefined,
   );
@@ -10087,11 +10102,16 @@ export class Agent extends DurableObject<Env> {
     return this.automationAction(Schema.decodeUnknownSync(AutomationToolInput)(input));
   }
 
-  ownerGitHub() {
+  async ownerGitHub() {
     this.ownerOnly();
     this.rows.count("ownerServices.github");
 
-    return this.localOwnerServices().github();
+    const [state, automaticReview] = await Promise.all([
+      this.localOwnerServices().github(),
+      this.githubAutomaticReview(),
+    ]);
+
+    return { ...state, automaticReview };
   }
 
   ownerMcp(publicId: string) {

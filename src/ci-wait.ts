@@ -273,7 +273,7 @@ type CiCurrentWait = {
   poll?: PollState;
 };
 
-type CiSubscriptionChange = (subscription: CiSubscription, active: boolean) => Promise<void>;
+type CiSubscriptionChange = (subscription: CiSubscription, active: boolean) => Promise<boolean>;
 
 function subscriptionOf(wait: CurrentWait | undefined): CiSubscription | undefined {
   if (!wait || !isCiWait(wait) || wait.subscriptionId === undefined) return undefined;
@@ -1158,8 +1158,8 @@ function ciWaitTask(
             current.nextPollAt = decision.at;
             current.poll = decision.state;
 
-            if (subscription && current.subscriptionId === undefined) {
-              current.subscriptionId = id;
+            if (subscription) {
+              current.subscriptionId ??= id;
               added = subscriptionOf(current);
             }
 
@@ -1238,9 +1238,7 @@ function ciWaitTask(
 
         if (removed) await subscription?.(removed, false);
 
-        if (added && subscription) {
-          await subscription(added, true);
-
+        if (added && subscription && (await subscription(added, true))) {
           const latest = await runtime.snapshot(CiWaits, runtime.conversationId, context);
 
           if (subscriptionOf(latest?.current)?.id !== added.id) await subscription(added, false);
@@ -2674,9 +2672,7 @@ export class CiWaiter {
     if (replaced.previousSubscription)
       await this.subscription?.(replaced.previousSubscription, false);
 
-    if (replaced.added && this.subscription) {
-      await this.subscription(replaced.added, true);
-
+    if (replaced.added && this.subscription && (await this.subscription(replaced.added, true))) {
       const latest = await this.harness.snapshot(CiWaits, conversationId, context);
 
       if (subscriptionOf(latest?.current)?.id !== replaced.added.id)

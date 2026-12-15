@@ -5,6 +5,8 @@ import { WebhookProfile } from "./github-webhook";
 
 export const CI_AUTH_NAME = "github-ci-auth";
 export const CI_AUTH_KEY = "ci:auth";
+export const CI_AUTH_TTL_MS = 5 * 60_000;
+export const MAX_CI_SUBSCRIPTIONS = 64;
 export const CI_SUBSCRIPTIONS_KEY = "ci:subscriptions";
 
 export const ciRepositoryName = (repository: string) =>
@@ -24,6 +26,7 @@ export type CiAuthSnapshot = typeof CiAuthSnapshot.Type;
 export const CiAuthRecord = Schema.Struct({
   fence: Schema.NullOr(Schema.String),
   snapshot: Schema.optional(CiAuthSnapshot),
+  publishedAt: Schema.optional(Schema.Finite),
 });
 
 export type CiAuthRecord = typeof CiAuthRecord.Type;

@@ -9,6 +9,8 @@ import { verifyCiWebhook } from "./github";
 import {
   CI_AUTH_KEY,
   CI_AUTH_NAME,
+  CI_AUTH_TTL_MS,
+  MAX_CI_SUBSCRIPTIONS,
   CI_SUBSCRIPTIONS_KEY,
   CiAuthRecord,
   type CiAuthSnapshot,
@@ -146,6 +148,8 @@ export class GitHubInbox extends DurableObject<Env> {
   private checkedThrough: string | undefined;
 
   private ciAuthGeneration = 0;
+  private ciAuthRefresh?: Promise<void>;
+  private ciAuthRetryAt = 0;
 
   private requireCiAuthObject() {
     if (this.ctx.id.name !== CI_AUTH_NAME) throw new Error("Not the CI authentication object");
@@ -168,7 +172,12 @@ export class GitHubInbox extends DurableObject<Env> {
 
   async publishCiAuth(fence: string | null, snapshot: CiAuthSnapshot) {
     this.requireCiAuthObject();
-    const record = Schema.decodeUnknownSync(CiAuthRecord)({ fence, snapshot });
+
+    const record = Schema.decodeUnknownSync(CiAuthRecord)({
+      fence,
+      snapshot,
+      publishedAt: Date.now(),
+    });
 
     return this.ctx.storage.transaction(async (tx) => {
       const current = await tx.get<CiAuthRecord>(CI_AUTH_KEY);
@@ -182,17 +191,49 @@ export class GitHubInbox extends DurableObject<Env> {
     });
   }
 
+  private async freshCiAuth() {
+    const record = Option.getOrUndefined(
+      Schema.decodeUnknownOption(CiAuthRecord)(await this.ctx.storage.get(CI_AUTH_KEY)),
+    );
+
+    const now = Date.now();
+
+    if (
+      record?.publishedAt !== undefined &&
+      record.publishedAt <= now &&
+      now - record.publishedAt < CI_AUTH_TTL_MS
+    )
+      return record.snapshot;
+
+    return undefined;
+  }
+
+  private refreshCiAuth() {
+    return (this.ciAuthRefresh ??= this.env.AGENT.getByName(OWNER)
+      .syncGithubCiAuth()
+      .catch(() => {
+        this.ciAuthRetryAt = Date.now() + 5_000;
+      })
+      .finally(() => {
+        this.ciAuthRefresh = undefined;
+      }));
+  }
+
   async receiveCiWebhook(body: ArrayBuffer, signature: string, event: string) {
     this.requireCiAuthObject();
-    const generation = this.ciAuthGeneration;
+    let generation = this.ciAuthGeneration;
+    let snapshot = await this.freshCiAuth();
+    const unavailable = { status: 503 as const };
 
-    const snapshot = Option.getOrUndefined(
-      Schema.decodeUnknownOption(CiAuthRecord)(await this.ctx.storage.get(CI_AUTH_KEY)),
-    )?.snapshot;
+    if (snapshot === undefined) {
+      if (Date.now() < this.ciAuthRetryAt) return unavailable;
 
-    const unavailable = { status: 503 as const, sync: true as const };
+      if (generation === this.ciAuthGeneration) await this.refreshCiAuth();
+      generation = this.ciAuthGeneration;
+      snapshot = await this.freshCiAuth();
+    }
 
-    if (snapshot === undefined) return unavailable;
+    if (snapshot === undefined || this.ciAuthGeneration !== generation) return unavailable;
 
     const result = await Effect.runPromise(verifyCiWebhook(snapshot, body, signature, event));
 
@@ -206,27 +247,38 @@ export class GitHubInbox extends DurableObject<Env> {
     const key = `${session}:${subscription.id}`;
     const now = Date.now();
 
-    await this.ctx.storage.transaction(async (tx) => {
+    return this.ctx.storage.transaction(async (tx) => {
       const index =
         (await tx.get<Record<string, { session: string; expires: number }>>(
           CI_SUBSCRIPTIONS_KEY,
         )) ?? {};
 
-      const current = index[key];
+      let changed = false;
 
-      if (active && subscription.deadlineAt > now) {
-        if (current?.expires === subscription.deadlineAt) return;
-
-        index[key] = { session, expires: subscription.deadlineAt };
-      } else {
-        if (!current) return;
-
-        delete index[key];
+      for (const [id, value] of Object.entries(index)) {
+        if (value.expires <= now) {
+          delete index[id];
+          changed = true;
+        }
       }
 
-      for (const [id, value] of Object.entries(index)) if (value.expires <= now) delete index[id];
+      const current = index[key];
+      const adding = active && subscription.deadlineAt > now;
 
-      await tx.put(CI_SUBSCRIPTIONS_KEY, index);
+      const accepted =
+        !adding || current !== undefined || Object.keys(index).length < MAX_CI_SUBSCRIPTIONS;
+
+      if (adding && accepted && current?.expires !== subscription.deadlineAt) {
+        index[key] = { session, expires: subscription.deadlineAt };
+        changed = true;
+      } else if (!adding && current !== undefined) {
+        delete index[key];
+        changed = true;
+      }
+
+      if (changed) await tx.put(CI_SUBSCRIPTIONS_KEY, index);
+
+      return accepted && (!active || adding);
     });
   }
 
@@ -247,7 +299,7 @@ export class GitHubInbox extends DurableObject<Env> {
           expires > now ? [session] : [],
         ),
       ),
-    ];
+    ].slice(0, MAX_CI_SUBSCRIPTIONS);
   }
 
   async accept(threadKey: string, event: GitHubDelivery): Promise<GitHubAcceptAnswer> {

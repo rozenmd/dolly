@@ -16,8 +16,9 @@ import { headers, signIn } from "./session";
 import { waitForTurnToSettle } from "./wait-for-turn";
 import type { SavedSession } from "../src/session-contracts";
 import { AutomationRunDoc } from "../src/automations";
-import { CiWaiter } from "../src/ci-wait";
-import { CI_SUBSCRIPTIONS_KEY, ciRepositoryName } from "../src/github-ci";
+import { Agent } from "../src/agent";
+import { CiWaits, CiWaiter } from "../src/ci-wait";
+import { CI_AUTH_NAME, CI_SUBSCRIPTIONS_KEY, ciRepositoryName } from "../src/github-ci";
 import { GitHubThreads } from "../src/github-inbox";
 import { SlackThreads } from "../src/slack-inbox";
 import { pullOwnerKey } from "../src/github";
@@ -2721,6 +2722,194 @@ it.each(["overload", "reset"])(
     expect(fail).toHaveBeenCalledTimes(failure === "overload" ? 1 : 2);
   },
 );
+
+it.each(["run ID", "SHA"] as const)(
+  "dispatches a no-PR workflow_job by %s and wakes with warm GitHub state during owner outage",
+  async (match) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: true });
+    await owner.syncGithubCiAuth();
+    github.checks = [pending("lint"), pending("test")];
+    github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+
+    const { wakes } = waiter(
+      match === "SHA"
+        ? { kind: "pr_checks", repository, number: 8 }
+        : {
+            kind: "workflow_run",
+            repository,
+            run_id: 77,
+          },
+    );
+
+    const id = await root();
+    await prompt(id, "Wait for CI");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    const object = sessionObjectNameOf(id);
+    await at(20_000, object);
+    const before = await wait(id);
+    expect(before?.last_seen).toBeDefined();
+
+    const config = vi
+      .spyOn(Agent.prototype, "ownerGitHub")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const reviews = vi
+      .spyOn(Agent.prototype, "githubAutomaticReview")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const sync = vi
+      .spyOn(Agent.prototype, "syncGithubCiAuth")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const intake = vi
+      .spyOn(Agent.prototype, "githubWebhook")
+      .mockRejectedValue(new Error("Owner unavailable"));
+
+    const authStorage = await runInDurableObject(
+      env.GITHUB_INBOX.getByName(CI_AUTH_NAME),
+      (_, state) => state.storage,
+    );
+
+    const repoStorage = await runInDurableObject(routing(), (_, state) => state.storage);
+    const reads = [vi.spyOn(authStorage, "get"), vi.spyOn(repoStorage, "get")];
+    const writes = [vi.spyOn(authStorage, "put"), vi.spyOn(repoStorage, "put")];
+    const activity = await watchNudgeCost();
+    const nudge = vi.spyOn(Agent.prototype, "nudgeCi");
+    const reset = reads.map((read) => read.mock.calls.length);
+
+    if (match === "SHA") github.pull = { ...github.pull, state: "closed" };
+    github.run.jobs = [done("publish", "failure")];
+
+    const event = {
+      ...failedJob,
+      workflow_job: {
+        ...failedJob.workflow_job,
+        ...(match === "SHA" && { run_id: 42, head_sha: "a".repeat(40) }),
+      },
+    };
+
+    expect(await webhook("workflow_job", event)).toBe(202);
+    await expect.poll(() => wakes).toHaveLength(1);
+    expect(wakes[0]).toContain(
+      match === "SHA" ? "closed · PR #8" : "failed · Release: 1 job(s) failed",
+    );
+    expect(nudge).toHaveBeenCalledTimes(1);
+    expect(
+      activity.map(({ lookups, commits, replacements }) => [lookups, commits, replacements]),
+    ).toEqual([[1, 1, 1]]);
+    expect(reads.map((read, index) => read.mock.calls.length - (reset[index] ?? 0))).toEqual([
+      1, 1,
+    ]);
+    expect(writes.map((write) => write.mock.calls.length)).toEqual([0, 0]);
+
+    for (const call of [config, reviews, sync, intake]) expect(call).not.toHaveBeenCalled();
+    expect(await wait(id)).toBeNull();
+    expect(await webhook("workflow_job", event)).toBe(202);
+    expect(wakes).toHaveLength(1);
+  },
+);
+
+it("keeps a cold hosted wait polling if owner GitHub config is unavailable", async () => {
+  const owner = env.AGENT.getByName("owner");
+  await owner.setSessionObjects(false, undefined, { web: true });
+  await owner.syncGithubCiAuth();
+  github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+  const { wakes } = waiter({ kind: "workflow_run", repository, run_id: 77 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  const object = sessionObjectNameOf(id);
+  await at(20_000, object);
+  const before = await wait(id);
+  await abortAllDurableObjects();
+
+  vi.spyOn(Date, "now").mockReturnValue(started.at + 21_000);
+
+  const config = vi
+    .spyOn(Agent.prototype, "ownerGitHub")
+    .mockRejectedValue(new Error("Owner unavailable"));
+
+  github.run.jobs = [done("publish", "failure")];
+  expect(await webhook("workflow_job", failedJob)).toBe(202);
+  await expect.poll(() => config.mock.calls.length).toBeGreaterThan(0);
+  await expect
+    .poll(async () => Date.parse((await wait(id))?.next_poll ?? ""))
+    .toBeGreaterThan(Date.parse(before?.next_poll ?? ""));
+  expect(await wait(id)).toMatchObject({ waiting_on: before?.waiting_on });
+  expect(wakes).toHaveLength(0);
+  config.mockRestore();
+  const scheduled = await wait(id);
+  await at(Date.parse(scheduled?.next_poll ?? "") - started.at + 1, object);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("failed · Release: 1 job(s) failed");
+  expect(await wait(id)).toBeNull();
+});
+
+it.each(["failed add", "old wait"])(
+  "reconciles a still-pending hosted subscription after %s",
+  async (kind) => {
+    await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+    const repoStorage = await runInDurableObject(routing(), (_, state) => state.storage);
+
+    const add =
+      kind === "failed add"
+        ? vi.spyOn(repoStorage, "transaction").mockRejectedValue(new Error("Routing unavailable"))
+        : undefined;
+
+    const { wakes } = waiter(releaseWait);
+    const id = await root();
+    const object = sessionObjectNameOf(id);
+    await prompt(id, "Wait for CI");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    expect(add?.mock.calls.length ?? 1).toBe(1);
+    add?.mockRestore();
+
+    if (kind === "old wait") {
+      await runInDurableObject(routing(), (_, state) => state.storage.delete(CI_SUBSCRIPTIONS_KEY));
+      await runInDurableObject(env.AGENT.getByName(object), (agent) => {
+        const conversation = agent["adopted"]?.conversation;
+
+        if (conversation === undefined) throw new Error("Missing hosted conversation");
+
+        return agent["harness"].commit(async (tx) => {
+          const { current } = await tx.doc(CiWaits, conversation);
+
+          if (!current || !("subscriptionId" in current))
+            throw new Error("Missing hosted subscription");
+          delete current.subscriptionId;
+        }, BACKGROUND_CONTEXT);
+      });
+    }
+
+    expect(await routing().ciSubscribers(repository)).toEqual([]);
+    await at(20_000, object);
+    expect(await wait(id)).not.toBeNull();
+    expect(await routing().ciSubscribers(repository)).toEqual([object]);
+    completeWorkflow();
+    expect(await webhook("workflow_run", completedWorkflow)).toBe(202);
+    await expect.poll(() => wakes).toHaveLength(1);
+  },
+);
+
+it("does not route a workflow_job to an expired hosted wait", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: true });
+  github.run = { id: 77, status: "in_progress", conclusion: null, jobs: [] };
+  const { wakes } = waiter({ kind: "workflow_run", repository, run_id: 77, timeout_minutes: 1 });
+  const id = await root();
+  await prompt(id, "Wait for CI");
+  await expect.poll(() => transcript(id)).toContain("Registered: ");
+  const object = sessionObjectNameOf(id);
+  expect(await routing().ciSubscribers(repository)).toEqual([object]);
+  const nudge = vi.spyOn(Agent.prototype, "nudgeCi");
+  vi.spyOn(Date, "now").mockReturnValue(started.at + 61_000);
+  expect(await webhook("workflow_job", failedJob)).toBe(202);
+  expect(nudge).not.toHaveBeenCalled();
+  expect(wakes).toHaveLength(0);
+  await at(61_000, object);
+  await expect.poll(() => wakes).toHaveLength(1);
+  expect(wakes[0]).toContain("timed out");
+});
 
 it.each(["legacy owner", "hosted without an index"])(
   "settles through polling for a %s wait",
