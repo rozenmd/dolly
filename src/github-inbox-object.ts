@@ -1,9 +1,21 @@
 import { DurableObject } from "cloudflare:workers";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { Env } from "./env";
 import { GitHubDeliverAnswerSchema, GitHubDeliverySchema, githubThreadKey } from "./github-inbox";
 import { deliveryKey, type GitHubDelivery } from "./github-webhook";
+import { verifyCiWebhook } from "./github";
+import {
+  CI_AUTH_KEY,
+  CI_AUTH_NAME,
+  CI_SUBSCRIPTIONS_KEY,
+  CiAuthRecord,
+  type CiAuthSnapshot,
+  ciRepositoryName,
+  type CiSubscription,
+} from "./github-ci";
+import { publicIdOf } from "./session-id";
 
 const OWNER = "owner";
 
@@ -132,6 +144,111 @@ export class GitHubInbox extends DurableObject<Env> {
   private thread: string | undefined;
   private arrivalVersion = 0;
   private checkedThrough: string | undefined;
+
+  private ciAuthGeneration = 0;
+
+  private requireCiAuthObject() {
+    if (this.ctx.id.name !== CI_AUTH_NAME) throw new Error("Not the CI authentication object");
+  }
+
+  async ciAuthFence() {
+    this.requireCiAuthObject();
+
+    return (await this.ctx.storage.get<CiAuthRecord>(CI_AUTH_KEY))?.fence ?? null;
+  }
+
+  async invalidateCiAuth() {
+    this.requireCiAuthObject();
+    const fence = crypto.randomUUID();
+    this.ciAuthGeneration += 1;
+    await this.ctx.storage.put(CI_AUTH_KEY, { fence } satisfies CiAuthRecord);
+
+    return fence;
+  }
+
+  async publishCiAuth(fence: string | null, snapshot: CiAuthSnapshot) {
+    this.requireCiAuthObject();
+    const record = Schema.decodeUnknownSync(CiAuthRecord)({ fence, snapshot });
+
+    return this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.get<CiAuthRecord>(CI_AUTH_KEY);
+
+      if ((current?.fence ?? null) !== fence) return false;
+
+      this.ciAuthGeneration += 1;
+      await tx.put(CI_AUTH_KEY, record);
+
+      return true;
+    });
+  }
+
+  async receiveCiWebhook(body: ArrayBuffer, signature: string, event: string) {
+    this.requireCiAuthObject();
+    const generation = this.ciAuthGeneration;
+
+    const snapshot = Option.getOrUndefined(
+      Schema.decodeUnknownOption(CiAuthRecord)(await this.ctx.storage.get(CI_AUTH_KEY)),
+    )?.snapshot;
+
+    const unavailable = { status: 503 as const, sync: true as const };
+
+    if (snapshot === undefined) return unavailable;
+
+    const result = await Effect.runPromise(verifyCiWebhook(snapshot, body, signature, event));
+
+    return this.ciAuthGeneration === generation ? result : unavailable;
+  }
+
+  async setCiSubscription(subscription: CiSubscription, session: string, active: boolean) {
+    if (this.ctx.id.name !== ciRepositoryName(subscription.repository) || !publicIdOf(session))
+      throw new Error("Not a CI subscription for this repository");
+
+    const key = `${session}:${subscription.id}`;
+    const now = Date.now();
+
+    await this.ctx.storage.transaction(async (tx) => {
+      const index =
+        (await tx.get<Record<string, { session: string; expires: number }>>(
+          CI_SUBSCRIPTIONS_KEY,
+        )) ?? {};
+
+      const current = index[key];
+
+      if (active && subscription.deadlineAt > now) {
+        if (current?.expires === subscription.deadlineAt) return;
+
+        index[key] = { session, expires: subscription.deadlineAt };
+      } else {
+        if (!current) return;
+
+        delete index[key];
+      }
+
+      for (const [id, value] of Object.entries(index)) if (value.expires <= now) delete index[id];
+
+      await tx.put(CI_SUBSCRIPTIONS_KEY, index);
+    });
+  }
+
+  async ciSubscribers(repository: string) {
+    if (this.ctx.id.name !== ciRepositoryName(repository))
+      throw new Error("Not the CI routing object for this repository");
+
+    const index =
+      await this.ctx.storage.get<Record<string, { session: string; expires: number }>>(
+        CI_SUBSCRIPTIONS_KEY,
+      );
+
+    const now = Date.now();
+
+    return [
+      ...new Set(
+        Object.values(index ?? {}).flatMap(({ session, expires }) =>
+          expires > now ? [session] : [],
+        ),
+      ),
+    ];
+  }
 
   async accept(threadKey: string, event: GitHubDelivery): Promise<GitHubAcceptAnswer> {
     const delivery = Option.getOrUndefined(Schema.decodeUnknownOption(GitHubDeliverySchema)(event));

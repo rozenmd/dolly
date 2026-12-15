@@ -107,6 +107,13 @@ const CiEvents = {
   }),
 };
 
+export const isCiWebhook = (event: string) =>
+  event === "check_run" ||
+  event === "check_suite" ||
+  event === "status" ||
+  event === "workflow_run" ||
+  event === "workflow_job";
+
 export type CiEvent = {
   installationId: number;
   repository: string;

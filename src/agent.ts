@@ -337,6 +337,7 @@ import {
   SlackDelivery,
   verifySlackSignature,
 } from "./slack-events";
+import { ciRepositoryName } from "./github-ci";
 import { GitHub, PullOwner, pullOwnerKey, type ExecuteOptions } from "./github";
 import {
   GitHubRequest,
@@ -2960,6 +2961,17 @@ export class Agent extends DurableObject<Env> {
       },
     }),
     (conversationId) => this.rowsChanged("writer:ci_wait", [String(conversationId)]),
+    this.role === "session"
+      ? async (subscription, active) => {
+          const name = this.ctx.id.name;
+
+          if (name === undefined) return;
+
+          await this.env.GITHUB_INBOX.getByName(ciRepositoryName(subscription.repository))
+            .setCiSubscription(subscription, name, active)
+            .catch(() => undefined);
+        }
+      : undefined,
   );
 
   private readonly coordination = new Coordination(() => this.harness, {
@@ -3132,7 +3144,12 @@ export class Agent extends DurableObject<Env> {
     this.services = Layer.mergeAll(
       Layer.succeed(Account, this.credentials),
       ChatGPTProtocol.layer,
-      GitHub.layer(ctx.storage, env, this.borrowedGitHub),
+      GitHub.layer(
+        ctx.storage,
+        env,
+        this.borrowedGitHub,
+        this.role === "owner" ? env.GITHUB_INBOX : undefined,
+      ),
       GitHubAuth.layer(ctx.storage),
     );
     this.slackServices = SlackHostService.layer({
@@ -14143,6 +14160,18 @@ export class Agent extends DurableObject<Env> {
     if (pending) return true;
 
     return await this.remoteDeliveryLive(publicId, delivery);
+  }
+
+  private githubCiSync?: Promise<void>;
+
+  syncGithubCiAuth() {
+    this.ownerOnly();
+
+    return (this.githubCiSync ??= Effect.runPromise(
+      Effect.flatMap(GitHub, (github) => github.syncCiAuth()).pipe(Effect.provide(this.services)),
+    ).finally(() => {
+      this.githubCiSync = undefined;
+    }));
   }
 
   githubWebhook(body: ArrayBuffer, signature: string, event: string) {

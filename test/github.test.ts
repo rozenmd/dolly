@@ -1,3 +1,4 @@
+import { CI_AUTH_KEY, CI_AUTH_NAME } from "../src/github-ci";
 import { createPrivateKey } from "node:crypto";
 import api from "../src/index";
 import { env, exports as entrypoints } from "cloudflare:workers";
@@ -1444,6 +1445,12 @@ it("enables ingress in the manifest and configures allowed senders without repla
     expect(await state.storage.get("github:webhook")).toEqual({
       secret: app.webhook_secret,
       senders: [],
+    });
+  });
+
+  await runInDurableObject(env.GITHUB_INBOX.getByName(CI_AUTH_NAME), async (_, state) => {
+    expect(await state.storage.get(CI_AUTH_KEY)).toMatchObject({
+      snapshot: { version: 1, app: { id: app.id, pem }, secret: app.webhook_secret },
     });
   });
 

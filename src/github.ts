@@ -20,6 +20,8 @@ import {
   WebhookSetup,
   WebhookProfile,
   verifyWebhook,
+  isCiWebhook,
+  type CiEvent,
   GitHubReview,
   WebhookUrl,
   type GitHubDelivery,
@@ -77,6 +79,7 @@ import type { PullReviewContext } from "./review-prompt";
 import { guidance } from "./guidance";
 import { githubStore, type BorrowedGitHubState, type GitHubStore } from "./github-borrowed";
 import { App } from "./github-app";
+import { CI_AUTH_NAME, type CiAuthSnapshot, type CiInstallationApp } from "./github-ci";
 import {
   GITHUB_APP_GRANT_PERMISSIONS,
   GITHUB_APP_READ_PERMISSIONS,
@@ -1064,7 +1067,7 @@ function base64url(bytes: Uint8Array) {
     .replace(/\//g, "_");
 }
 
-const jwt = Effect.fn("GitHub.jwt")(function* (app: typeof App.Type) {
+const jwt = Effect.fn("GitHub.jwt")(function* (app: typeof CiInstallationApp.Type) {
   const now = Math.floor(Date.now() / 1000);
 
   const part = (value: { alg: string; typ: string } | { iss: string; iat: number; exp: number }) =>
@@ -1247,12 +1250,152 @@ export type PullOwner = typeof PullOwner.Type;
 
 export type ParentOf = (session: PullOwner) => Promise<PullOwner | undefined>;
 
+const apiHeaders = (token: string, accept = "application/vnd.github+json") => {
+  const headers = new Headers({
+    Accept: accept,
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "dolly",
+    "Content-Type": "application/json",
+  });
+
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  return headers;
+};
+
+const api = Effect.fn("GitHub.api")(
+  (
+    path: string,
+    token: string,
+    body?: GitHubBody,
+    method = body ? "POST" : "GET",
+    accept?: string,
+  ) =>
+    integrationJson(`https://api.github.com${path}`, {
+      method,
+      headers: apiHeaders(token, accept),
+      body: body ? JSON.stringify(body) : undefined,
+    }),
+);
+
+const webhookInstallationMatches = Effect.fn("GitHub.webhookInstallationMatches")(function* (
+  subject: Pick<CiEvent, "repository" | "installationId">,
+  app: typeof CiInstallationApp.Type,
+) {
+  const installation = yield* api(
+    `/repos/${subject.repository}/installation`,
+    yield* jwt(app),
+  ).pipe(
+    Effect.flatMap(decode(Schema.Struct({ id: Schema.Number }))),
+    Effect.catchTag("OperationError", (error) => {
+      const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
+        error.details,
+      );
+
+      if (Option.isSome(status) && status.value.status === 404) return Effect.succeed(null);
+
+      return Effect.fail(error);
+    }),
+  );
+
+  return installation?.id === subject.installationId;
+});
+
+const allowedAccount = (allowed: readonly string[], owner: string) =>
+  allowed.some((account) => account.toLowerCase() === owner.toLowerCase());
+
+export const verifyCiWebhook = Effect.fn("GitHub.verifyCiWebhook")(function* (
+  snapshot: CiAuthSnapshot,
+  body: ArrayBuffer,
+  signature: string,
+  event: string,
+) {
+  if (!isCiWebhook(event)) return { status: 404 as const };
+
+  if (snapshot.secret === undefined) return { status: 503 as const };
+
+  const verified = yield* verifyWebhook(
+    { secret: snapshot.secret, senders: [] },
+    body,
+    signature,
+    event,
+  );
+
+  if (verified.status !== 202) return verified;
+
+  if (verified.kind !== "ci") return { status: 404 as const };
+
+  if (!allowedAccount(snapshot.accounts, verified.ci.repository.split("/")[0]))
+    return { status: 403 as const };
+
+  if (snapshot.app === undefined) return { status: 503 as const };
+
+  if (!(yield* webhookInstallationMatches(verified.ci, snapshot.app)))
+    return { status: 403 as const };
+
+  return verified;
+});
+
 function makeGitHub(
   storage: GitHubStore,
   images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
+  ciInbox?: Env["GITHUB_INBOX"],
 ) {
   const setupPermit = Semaphore.makeUnsafe(1);
   const tokens = new Map<string, { value: string; expires: number }>();
+
+  const publishCiAuth = Effect.fn("GitHub.publishCiAuth")(function* (fence: string | null) {
+    if (!ciInbox) return;
+
+    const raw = yield* attempt("github.webhook.read", () => storage.get("github:webhook"));
+    const profile = raw === undefined ? undefined : yield* decode(WebhookProfile)(raw);
+    const connected = yield* attempt("github.read", () => storage.get("github:connected"));
+    const app = connected === undefined ? undefined : (yield* decode(Connected)(connected)).app;
+    const allowed = yield* accounts;
+
+    const published = yield* attempt("github.ci.auth.publish", () =>
+      ciInbox.getByName(CI_AUTH_NAME).publishCiAuth(fence, {
+        version: 1,
+        ...(profile && { secret: profile.secret }),
+        ...(app && { app: { id: app.id, pem: app.pem } }),
+        accounts: allowed,
+      }),
+    );
+
+    if (!published)
+      return yield* new OperationError({
+        operation: "github.ci.auth.publish",
+        message: "GitHub CI authentication settings changed during sync",
+        details: null,
+      });
+  });
+
+  const saveCiAuth = <A>(save: Effect.Effect<A, OperationError>) =>
+    Effect.gen(function* () {
+      if (!ciInbox) return yield* save;
+
+      const fence = yield* attempt("github.ci.auth.invalidate", () =>
+        ciInbox.getByName(CI_AUTH_NAME).invalidateCiAuth(),
+      );
+
+      const saved = yield* save;
+      yield* publishCiAuth(fence);
+
+      return saved;
+    });
+
+  const syncCiAuth = () =>
+    setupPermit.withPermit(
+      Effect.gen(function* () {
+        if (!ciInbox) return;
+
+        const fence = yield* attempt("github.ci.auth.fence", () =>
+          ciInbox.getByName(CI_AUTH_NAME).ciAuthFence(),
+        );
+
+        yield* publishCiAuth(fence);
+      }),
+    );
 
   const commentSnapshots = new Map<string, CommentSnapshot>();
 
@@ -1295,9 +1438,6 @@ function makeGitHub(
     return next;
   });
 
-  const allowedAccount = (allowed: readonly string[], owner: string) =>
-    allowed.some((account) => account.toLowerCase() === owner.toLowerCase());
-
   const accountAllowed = Effect.fn("GitHub.accountAllowed")(function* (owner: string) {
     return allowedAccount(yield* accounts, owner);
   });
@@ -1310,7 +1450,9 @@ function makeGitHub(
             new Set(input.accounts.map((account) => account.toLowerCase())),
           );
 
-          yield* attempt("github.accounts.save", () => storage.put("github:accounts", allowed));
+          yield* saveCiAuth(
+            attempt("github.accounts.save", () => storage.put("github:accounts", allowed)),
+          );
           tokens.clear();
           commentSnapshots.clear();
           lastComments.clear();
@@ -1351,34 +1493,6 @@ function makeGitHub(
 
     return yield* decode(Connected)(raw);
   });
-
-  const apiHeaders = (token: string, accept = "application/vnd.github+json") => {
-    const headers = new Headers({
-      Accept: accept,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "dolly",
-      "Content-Type": "application/json",
-    });
-
-    if (token) headers.set("Authorization", `Bearer ${token}`);
-
-    return headers;
-  };
-
-  const api = Effect.fn("GitHub.api")(
-    (
-      path: string,
-      token: string,
-      body?: GitHubBody,
-      method = body ? "POST" : "GET",
-      accept?: string,
-    ) =>
-      integrationJson(`https://api.github.com${path}`, {
-        method,
-        headers: apiHeaders(token, accept),
-        body: body ? JSON.stringify(body) : undefined,
-      }),
-  );
 
   const rawWindow = (range: FileRange) => (path: string, token: string) =>
     integrationWindow(
@@ -1867,21 +1981,23 @@ function makeGitHub(
     };
   });
 
-  const clientId = Effect.gen(function* () {
-    const connected = yield* read();
+  const clientId = setupPermit.withPermit(
+    Effect.gen(function* () {
+      const connected = yield* read();
 
-    if (connected.app.client_id) return connected.app.client_id;
+      if (connected.app.client_id) return connected.app.client_id;
 
-    const app = yield* api("/app", yield* jwt(connected.app)).pipe(
-      Effect.flatMap(decode(Schema.Struct({ client_id: Schema.NonEmptyString }))),
-    );
+      const app = yield* api("/app", yield* jwt(connected.app)).pipe(
+        Effect.flatMap(decode(Schema.Struct({ client_id: Schema.NonEmptyString }))),
+      );
 
-    yield* attempt("github.client.save", () =>
-      storage.put("github:connected", { app: { ...connected.app, client_id: app.client_id } }),
-    );
+      yield* attempt("github.client.save", () =>
+        storage.put("github:connected", { app: { ...connected.app, client_id: app.client_id } }),
+      );
 
-    return app.client_id;
-  });
+      return app.client_id;
+    }),
+  );
 
   const configureIngress = Effect.fn("GitHub.configureIngress")((url: string) =>
     setupPermit.withPermit(
@@ -1911,8 +2027,10 @@ function makeGitHub(
         yield* attempt("github.ingress.save", () => storage.put("github:ingress", hook.value));
 
         if (!profile)
-          yield* attempt("github.webhook.save", () =>
-            storage.put("github:webhook", { secret, senders: [] }),
+          yield* saveCiAuth(
+            attempt("github.webhook.save", () =>
+              storage.put("github:webhook", { secret, senders: [] }),
+            ),
           );
 
         return { ingress: hook.value };
@@ -2036,14 +2154,16 @@ function makeGitHub(
           onSome: (profile) => profile.senders,
         });
 
-        yield* attempt("github.save", () =>
-          storage.put({
-            "github:connected": { app },
-            "github:ingress": value.setup.ingress,
-            ...(app.webhook_secret && {
-              "github:webhook": { secret: app.webhook_secret, senders },
+        yield* saveCiAuth(
+          attempt("github.save", () =>
+            storage.put({
+              "github:connected": { app },
+              "github:ingress": value.setup.ingress,
+              ...(app.webhook_secret && {
+                "github:webhook": { secret: app.webhook_secret, senders },
+              }),
             }),
-          }),
+          ),
         );
         publicToken = undefined;
         publicTokenRetry = 0;
@@ -3748,13 +3868,15 @@ function makeGitHub(
             details: null,
           });
 
-        yield* attempt("github.webhook.save", () =>
-          storage.put("github:webhook", {
-            secret,
-            senders: input.senders,
+        yield* saveCiAuth(
+          attempt("github.webhook.save", () =>
+            storage.put("github:webhook", {
+              secret,
+              senders: input.senders,
 
-            ...(saved?.reviews !== undefined && { reviews: saved.reviews }),
-          }),
+              ...(saved?.reviews !== undefined && { reviews: saved.reviews }),
+            }),
+          ),
         );
 
         return { configured: true, url: webhookUrl, senders: input.senders };
@@ -3803,23 +3925,7 @@ function makeGitHub(
 
     if (connected === undefined) return yield* unconfigured();
 
-    const installation = yield* api(
-      `/repos/${subject.repository}/installation`,
-      yield* jwt(connected.app),
-    ).pipe(
-      Effect.flatMap(decode(Schema.Struct({ id: Schema.Number }))),
-      Effect.catchTag("OperationError", (error) => {
-        const status = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Number }))(
-          error.details,
-        );
-
-        if (Option.isSome(status) && status.value.status === 404) return Effect.succeed(null);
-
-        return Effect.fail(error);
-      }),
-    );
-
-    if (!installation || installation.id !== subject.installationId)
+    if (!(yield* webhookInstallationMatches(subject, connected.app)))
       return { status: 403 as const };
 
     if (verified.kind === "ci") return verified;
@@ -4422,6 +4528,7 @@ function makeGitHub(
     execute,
     configureWebhook,
     receiveWebhook,
+    syncCiAuth,
     reply,
     react,
     pullRequestEventsProblem,
@@ -4465,5 +4572,6 @@ export class GitHub extends Context.Service<GitHub, ReturnType<typeof makeGitHub
     images: Pick<Env, "SCREENSHOTS" | "PR_SCREENSHOTS" | "PR_SCREENSHOTS_URL">,
 
     borrowed?: BorrowedGitHubState,
-  ) => Layer.succeed(GitHub, makeGitHub(githubStore(storage, borrowed), images));
+    ciInbox?: Env["GITHUB_INBOX"],
+  ) => Layer.succeed(GitHub, makeGitHub(githubStore(storage, borrowed), images, ciInbox));
 }
