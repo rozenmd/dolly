@@ -167,7 +167,7 @@ async function getArchived(
   return object === null ? null : readObject(object, id);
 }
 
-type CacheEntry = { expires: number; pending: Promise<StoredHead>; settled?: StoredHead };
+type CacheEntry = { expires: number; head?: StoredHead };
 
 const caches = new WeakMap<InstructionStorage["INSTRUCTIONS"], Map<string, CacheEntry>>();
 
@@ -185,7 +185,7 @@ async function revalidate(env: InstructionStorage, key: string, held: StoredHead
   throw new Error("Instruction ETag changed without a body");
 }
 
-function cachedHead(env: InstructionStorage, key: string, fresh = false) {
+async function cachedHead(env: InstructionStorage, key: string, fresh = false) {
   let cache = caches.get(env.INSTRUCTIONS);
 
   if (!cache) {
@@ -197,26 +197,13 @@ function cachedHead(env: InstructionStorage, key: string, fresh = false) {
   const now = Date.now();
   cache.delete(key);
 
-  if (!fresh && held && held.expires > now) {
+  if (!fresh && held && held.head !== undefined && held.expires > now) {
     cache.set(key, held);
 
-    return held.pending;
+    return held.head;
   }
 
-  const entry: CacheEntry = {
-    expires: now + INSTRUCTION_CACHE_TTL_MS,
-    pending: revalidate(env, key, held?.settled).then(
-      (head) => {
-        entry.settled = head;
-
-        return head;
-      },
-      (error) => {
-        if (cache.get(key) === entry) cache.delete(key);
-        throw error;
-      },
-    ),
-  };
+  const entry: CacheEntry = { expires: now + INSTRUCTION_CACHE_TTL_MS };
 
   cache.set(key, entry);
 
@@ -226,7 +213,16 @@ function cachedHead(env: InstructionStorage, key: string, fresh = false) {
     if (oldest !== undefined) cache.delete(oldest);
   }
 
-  return entry.pending;
+  try {
+    const head = await revalidate(env, key, held?.head);
+
+    entry.head = head;
+
+    return head;
+  } catch (error) {
+    if (cache.get(key) === entry) cache.delete(key);
+    throw error;
+  }
 }
 
 export async function readHeads(

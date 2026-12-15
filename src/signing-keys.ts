@@ -94,14 +94,15 @@ export function keyListCache<T, C>(
   let cached: CachedList<T> | undefined;
   let observedAt = Number.NEGATIVE_INFINITY;
   let generation = 0;
-  let attemptedAt = Number.NEGATIVE_INFINITY;
-  let loading: Promise<void> | undefined;
+  let lastStartedAt = Number.NEGATIVE_INFINITY;
+  let settledAttemptAt = Number.NEGATIVE_INFINITY;
 
   function usable(now: number) {
     if (now < observedAt) {
       cached = undefined;
       generation += 1;
-      attemptedAt = Math.min(attemptedAt, now);
+      lastStartedAt = Math.min(lastStartedAt, now);
+      settledAttemptAt = lastStartedAt;
     }
 
     observedAt = now;
@@ -115,33 +116,26 @@ export function keyListCache<T, C>(
     async read(context, now, refresh = false) {
       const current = usable(now);
 
-      if (current && !refresh && now - current.loadedAt < maxAgeMs) return current;
+      if ((current && !refresh) || now - settledAttemptAt < maxAgeMs) return current;
 
-      if (loading === undefined) {
-        if (now - attemptedAt < maxAgeMs) return current;
+      const startedIn = generation;
+      lastStartedAt = now;
 
-        attemptedAt = now;
-        const startedIn = generation;
+      const loaded = await load(context, now);
+      const at = Date.now();
+      const latest = usable(at);
 
-        const pending = load(context, now)
-          .then((loaded) => {
-            const at = Date.now();
+      if (generation !== startedIn || (latest && latest !== current) || at - now >= maxAgeMs)
+        return latest;
 
-            usable(at);
-
-            if (loaded !== undefined && generation === startedIn && at - now < maxAgeMs)
-              cached = { value: loaded, loadedAt: now };
-          })
-          .finally(() => {
-            if (loading === pending) loading = undefined;
-          });
-
-        loading = pending;
+      if (loaded !== undefined) {
+        cached = { value: loaded, loadedAt: now };
+        settledAttemptAt = now;
+      } else if (at - settledAttemptAt >= maxAgeMs) {
+        settledAttemptAt = now;
       }
 
-      await loading;
-
-      return usable(Date.now());
+      return cached;
     },
     isUsable(list, now) {
       return usable(now) === list;
@@ -150,8 +144,8 @@ export function keyListCache<T, C>(
       cached = undefined;
       observedAt = Number.NEGATIVE_INFINITY;
       generation += 1;
-      attemptedAt = Number.NEGATIVE_INFINITY;
-      loading = undefined;
+      lastStartedAt = Number.NEGATIVE_INFINITY;
+      settledAttemptAt = Number.NEGATIVE_INFINITY;
     },
   };
 }
