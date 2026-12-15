@@ -232,40 +232,88 @@ describe("the signed access cookie", () => {
 });
 
 describe("a warm isolate", () => {
-  it("serves a burst from one refresh a minute, and shares that one refresh", async () => {
-    await signIn();
-    await warm();
+  it.each([false, true])(
+    "loads independently on concurrent cold misses (creator fails: %s)",
+    async (creatorFails) => {
+      await signIn();
+      await warm();
 
-    const start = Date.now();
-    const exp = start + 5 * 60_000;
-    const valid = await mint({ exp });
+      const start = Date.now();
+      const exp = start + 5 * 60_000;
+      const valid = await mint({ exp });
 
-    const unknownKid = await mint({
-      exp,
-      kid: base64url(crypto.getRandomValues(new Uint8Array(12))),
-    });
+      const unknownKid = await mint({
+        exp,
+        kid: base64url(crypto.getRandomValues(new Uint8Array(12))),
+      });
 
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date(start));
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(start));
 
-    const keyList = vi.spyOn(Auth.prototype, "keyList");
+      const original = Auth.prototype.keyList;
+      const keyList = vi.spyOn(Auth.prototype, "keyList");
 
-    for (let index = 0; index < 10; index++)
-      expect((await request(accessCookie(valid))).status).toBe(404);
+      for (let index = 0; index < 10; index++)
+        expect((await request(accessCookie(valid))).status).toBe(404);
 
-    expect(keyList).not.toHaveBeenCalled();
+      expect(keyList).not.toHaveBeenCalled();
 
-    vi.setSystemTime(new Date(start + 61_000));
+      vi.setSystemTime(new Date(start + 61_000));
 
-    const answers = await Promise.all([
-      request(accessCookie(valid)),
-      request(accessCookie(unknownKid)),
-      request(accessCookie(valid)),
-    ]);
+      let releaseCreator = false;
+      let releaseFollowers = false;
+      let creatorEntered = false;
+      let followersEntered = 0;
 
-    expect(answers.map((answer) => answer.status)).toEqual([404, 401, 404]);
-    expect(keyList).toHaveBeenCalledTimes(1);
-  });
+      keyList.mockImplementationOnce(async function (this: Auth, now) {
+        creatorEntered = true;
+
+        while (!releaseCreator) await scheduler.wait(5);
+
+        if (creatorFails) throw new Error("auth object unavailable");
+
+        return original.call(this, now);
+      });
+      keyList.mockImplementation(async function (this: Auth, now) {
+        followersEntered += 1;
+
+        while (!releaseFollowers) await scheduler.wait(5);
+
+        return original.call(this, now);
+      });
+
+      const creator = request(accessCookie(valid));
+      const followers: Promise<Response>[] = [];
+
+      try {
+        await expect.poll(() => creatorEntered).toBe(true);
+        followers.push(request(accessCookie(valid)), request(accessCookie(valid)));
+        await expect.poll(() => followersEntered).toBe(2);
+        expect(keyList).toHaveBeenCalledTimes(3);
+
+        if (creatorFails) {
+          releaseCreator = true;
+          expect((await creator).status).toBe(502);
+        }
+
+        releaseFollowers = true;
+        expect((await Promise.all(followers)).map((answer) => answer.status)).toEqual([404, 404]);
+
+        if (!creatorFails) {
+          releaseCreator = true;
+          expect((await creator).status).toBe(404);
+        }
+
+        expect((await request(accessCookie(unknownKid))).status).toBe(401);
+        expect((await request(accessCookie(valid))).status).toBe(404);
+        expect(keyList).toHaveBeenCalledTimes(3);
+      } finally {
+        releaseCreator = true;
+        releaseFollowers = true;
+        await Promise.allSettled([creator, ...followers]);
+      }
+    },
+  );
 });
 
 describe("an unreadable key list", () => {

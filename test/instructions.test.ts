@@ -285,7 +285,7 @@ it("preserves the old revision when a conditional update loses a race", async ()
   ]);
 });
 
-it("coalesces misses, caches absence until the hard TTL, and never serves expired bytes on R2 failure", async () => {
+it("loads concurrent misses independently, caches absence until the hard TTL, and never serves expired bytes on R2 failure", async () => {
   const bucket = env.INSTRUCTIONS;
   const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
   const reads = vi.spyOn(binding, "get");
@@ -298,7 +298,7 @@ it("coalesces misses, caches absence until the hard TTL, and never serves expire
   try {
     clock.mockReturnValue(now);
     expect(await Promise.all([read(), read()])).toEqual([absent, absent]);
-    expect(reads).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
 
     const first = await writeFile(env, global, "AGENTS", {
       base: null,
@@ -311,13 +311,13 @@ it("coalesces misses, caches absence until the hard TTL, and never serves expire
 
     clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS - 1);
     expect(await read()).toEqual(absent);
-    expect(reads).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
 
     clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS);
 
     const present = new Map([[scopeFile, first.head]]);
     expect(await read()).toEqual(present);
-    expect(reads).toHaveBeenCalledTimes(2);
+    expect(reads).toHaveBeenCalledTimes(3);
 
     clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS * 2);
     expect(await read()).toEqual(present);
@@ -334,7 +334,7 @@ it("coalesces misses, caches absence until the hard TTL, and never serves expire
   }
 });
 
-it("replaces a stalled cache miss at the hard deadline", async () => {
+it("reads past a stalled cache miss before the hard deadline", async () => {
   const bucket = env.INSTRUCTIONS;
   const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
   const held = Promise.withResolvers<null>();
@@ -357,15 +357,15 @@ it("replaces a stalled cache miss at the hard deadline", async () => {
 
     if (saved.kind !== "ok") throw new Error("Expected a committed head");
 
-    clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS);
-
     const current = new Map([[headMapKey(global, "AGENTS"), saved.head]]);
-    expect(await read()).toEqual(current);
+    const following = read();
     expect(reads).toHaveBeenCalledTimes(2);
+    expect(await following).toEqual(current);
 
     held.resolve(null);
     await stalled;
     expect(await read()).toEqual(current);
+    expect(reads).toHaveBeenCalledTimes(2);
   } finally {
     held.resolve(null);
     clock.mockRestore();
