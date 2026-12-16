@@ -1690,6 +1690,7 @@ const PullOwnedClaim = Schema.Struct({
   branch: Schema.Trim.check(Schema.isMinLength(1)),
 
   attempts: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  opened: Schema.optional(Schema.Literal(true)),
 });
 
 type PullOwnedRecord = {
@@ -1700,6 +1701,7 @@ type PullOwnedRecord = {
   branch?: string;
   answeredAt?: number;
   attempts?: number;
+  opened?: true;
 };
 
 type PullOwnedAnswer = { ok: true } | { ok: false; retry: boolean; error: string };
@@ -7412,6 +7414,7 @@ export class Agent extends DurableObject<Env> {
     number: number;
     branch: string;
     attempts?: number;
+    opened?: true;
   }): Promise<PullOwnedAnswer> {
     this.ownerOnly();
 
@@ -7440,7 +7443,7 @@ export class Agent extends DurableObject<Env> {
 
     const recorded = await this.ctx.storage.get<string | string[]>([
       homeKey(publicId),
-      childBranchKey(publicId),
+      ...(claim.opened ? [] : [childBranchKey(publicId)]),
     ]);
 
     const home = recorded.get(homeKey(publicId));
@@ -7451,9 +7454,6 @@ export class Agent extends DurableObject<Env> {
         retry: false as const,
         error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
       };
-
-    const handed = recorded.get(childBranchKey(publicId));
-    const assigned = Array.isArray(handed) ? handed : [branchFor(publicId)];
 
     const key = pullOwnerKey(repository, number);
     const owner = await this.pullOwnerAt(key);
@@ -7467,39 +7467,44 @@ export class Agent extends DurableObject<Env> {
             branch,
           });
 
-    if (!assigned.includes(branch))
-      return this.refusePullOwned(
-        `${repository}#${number} is not on a branch this session was given, so it does not own it.`,
-        { session: publicId, pull: `${repository}#${number}`, branch },
-      );
+    if (!claim.opened) {
+      const handed = recorded.get(childBranchKey(publicId));
+      const assigned = Array.isArray(handed) ? handed : [branchFor(publicId)];
 
-    const verified = await this.pullHeadIs(repository, number, branch);
+      if (!assigned.includes(branch))
+        return this.refusePullOwned(
+          `${repository}#${number} is not on a branch this session was given, so it does not own it.`,
+          { session: publicId, pull: `${repository}#${number}`, branch },
+        );
 
-    if (verified === "unknown")
-      return {
-        ok: false as const,
-        retry: true as const,
-        error: `GitHub could not confirm ${repository}#${number} is on ${branch}; retry the claim.`,
-      };
+      const verified = await this.pullHeadIs(repository, number, branch);
 
-    if (verified === "missing" && (claim.attempts ?? 0) < PULL_OWNED_ATTEMPTS)
-      return {
-        ok: false as const,
-        retry: true as const,
-        error: `GitHub does not report ${repository}#${number} yet; retry the claim.`,
-      };
+      if (verified === "unknown")
+        return {
+          ok: false as const,
+          retry: true as const,
+          error: `GitHub could not confirm ${repository}#${number} is on ${branch}; retry the claim.`,
+        };
 
-    if (verified === "missing" || verified === "closed")
-      return this.refusePullOwned(
-        `${repository}#${number} is not an open pull request on ${branch}.`,
-        { session: publicId, pull: `${repository}#${number}`, branch },
-      );
+      if (verified === "missing" && (claim.attempts ?? 0) < PULL_OWNED_ATTEMPTS)
+        return {
+          ok: false as const,
+          retry: true as const,
+          error: `GitHub does not report ${repository}#${number} yet; retry the claim.`,
+        };
 
-    if (verified === "foreign")
-      return this.refusePullOwned(
-        `${repository}#${number} was not opened by this App, so it is not this session's.`,
-        { session: publicId, pull: `${repository}#${number}`, branch },
-      );
+      if (verified === "missing" || verified === "closed")
+        return this.refusePullOwned(
+          `${repository}#${number} is not an open pull request on ${branch}.`,
+          { session: publicId, pull: `${repository}#${number}`, branch },
+        );
+
+      if (verified === "foreign")
+        return this.refusePullOwned(
+          `${repository}#${number} was not opened by this App, so it is not this session's.`,
+          { session: publicId, pull: `${repository}#${number}`, branch },
+        );
+    }
 
     const raced = await this.pullOwnerAt(key);
 
@@ -9517,6 +9522,7 @@ export class Agent extends DurableObject<Env> {
         number: record.number,
         branch: record.branch ?? "",
         attempts: (record.attempts ?? 0) + 1,
+        ...(record.opened && { opened: record.opened }),
       });
 
       return {
@@ -9927,7 +9933,11 @@ export class Agent extends DurableObject<Env> {
     return await this.rowOrigin(canonicalSessionId(publicId));
   }
 
-  async ownerPullAuthority(publicId: string, repository: string, number: number): Promise<boolean> {
+  async ownerPullAuthority(
+    publicId: string,
+    repository: string,
+    number: number,
+  ): Promise<boolean | null | undefined> {
     this.ownerOnly();
 
     const id = parsePublicId(publicId);
@@ -9936,19 +9946,16 @@ export class Agent extends DurableObject<Env> {
 
     this.rows.count("ownerServices.pullAuthority");
 
-    const recorded = await this.ctx.storage.get<unknown>([
-      pullOwnerKey(repository, number),
-      homeKey(id),
-      CHIEF_KEY,
-    ]);
-
-    const opener = Option.getOrUndefined(
-      Schema.decodeUnknownOption(PullOwner)(recorded.get(pullOwnerKey(repository, number))),
-    );
-
-    if (opener === undefined) return false;
+    const key = pullOwnerKey(repository, number);
+    const recorded = await this.ctx.storage.get<unknown>([key, homeKey(id), CHIEF_KEY]);
 
     if (recorded.get(homeKey(id)) !== sessionObjectName(id)) return false;
+
+    if (!recorded.has(key)) return null;
+
+    const opener = Option.getOrUndefined(Schema.decodeUnknownOption(PullOwner)(recorded.get(key)));
+
+    if (opener === undefined) return undefined;
 
     // SAFETY: `CHIEF_KEY` holds `owner`'s `ChiefRecord` (chief.ts), and this read asked for it.
     if (isChiefSession(recorded.get(CHIEF_KEY) as ChiefRecord | undefined, id)) return true;
@@ -13675,7 +13682,7 @@ export class Agent extends DurableObject<Env> {
         authority: async (repository, number, caller) => {
           const own = this.adopted?.publicId;
 
-          if (own === undefined || caller !== id) return false;
+          if (own === undefined || caller !== id) return undefined;
 
           try {
             return await this.env.AGENT.getByName("owner").ownerPullAuthority(
@@ -13684,7 +13691,7 @@ export class Agent extends DurableObject<Env> {
               number,
             );
           } catch {
-            return false;
+            return undefined;
           }
         },
       }),
@@ -13704,6 +13711,7 @@ export class Agent extends DurableObject<Env> {
         number,
         branch: input.operation.branch,
         at: Date.now(),
+        opened: true,
       };
 
       const records = {

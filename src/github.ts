@@ -1186,7 +1186,7 @@ export type DraftAuthority = (
   repository: string,
   number: number,
   caller: number,
-) => Promise<boolean>;
+) => Promise<boolean | null | undefined>;
 
 type GitHubBody =
   | {
@@ -2860,13 +2860,23 @@ function makeGitHub(
 
     const elsewhere = () =>
       authority === undefined || caller === undefined
-        ? Effect.succeed(false)
+        ? Effect.succeed(stored === undefined ? null : undefined)
         : attempt("github.draft_authority", () => authority(repository, number, caller));
 
-    if (opener === undefined)
-      return (yield* elsewhere())
-        ? undefined
-        : `No Dolly session opened ${repository}#${number}, so no session may change whether it is a draft: it was opened on GitHub itself. Change it there.`;
+    const notAuthorized = `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
+
+    if (opener === undefined) {
+      const remote = yield* elsewhere();
+
+      if (remote === true) return undefined;
+
+      if (remote === false) return notAuthorized;
+
+      if (remote === undefined)
+        return `Dolly could not verify draft authority for ${repository}#${number}. No change was made.`;
+
+      return `Dolly has no ownership record for ${repository}#${number}. No change was made. If needed, change its draft state on GitHub.`;
+    }
 
     if (caller === undefined)
       return `${repository}#${number} was opened by a Dolly session, and only that session, its parent session or the chief of staff may change whether it is a draft. This request didn't come from a session.`;
@@ -2885,7 +2895,7 @@ function makeGitHub(
 
     if (yield* elsewhere()) return undefined;
 
-    return `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
+    return notAuthorized;
   });
 
   const trustedThreads = Effect.fn("GitHub.trustedThreads")(function* (

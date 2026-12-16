@@ -1569,7 +1569,15 @@ it("grants the chief in its own object the draft authority for either kind of op
   await claim();
 
   expect(await count(chief!.session)).toEqual({
-    granted: false,
+    granted: null,
+    counted: { get: 1, put: 0, list: 0, delete: 0 },
+  });
+
+  await runInDurableObject(owner(), (_, state) =>
+    state.storage.put(pullOwnerKey("octo/app", 7), { invalid: true }),
+  );
+  expect(await count(chief!.session)).toEqual({
+    granted: undefined,
     counted: { get: 1, put: 0, list: 0, delete: 0 },
   });
 }, 60_000);

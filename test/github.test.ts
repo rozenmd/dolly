@@ -3884,7 +3884,7 @@ it("lets only the session that opened a pull request, its parent and the chief c
   expect(outcome.noOpener).toMatchObject({
     ok: false,
     code: "not_pull_owner",
-    message: expect.stringContaining("No Dolly session opened example/project#8"),
+    message: expect.stringContaining("Dolly has no ownership record for example/project#8"),
   });
   expect(outcome.noSession).toMatchObject({
     ok: false,
