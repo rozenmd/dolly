@@ -2,15 +2,17 @@
 
 This guide takes you from a fresh clone to your first agent session.
 
-## 1. What you need
+## Required setup
 
-1. Node.js 24.
-2. pnpm 12.
-3. Docker. Docker must be running when you deploy.
-4. A Cloudflare account on the Workers Paid plan, with R2 turned on.
-5. A Cloudflare Zero Trust organization. The free plan is sufficient.
+### 1. What you need
 
-**Check:** these commands show a version and do not fail:
+- Node.js `>=24.22.2 <25` (`.node-version` pins `24.22.2`) and pnpm `12.18.0`.
+- Docker running on the machine that builds and pushes the first container images. Later deploys skip Docker if both image tags already exist in the target account's registry.
+- A Cloudflare account on Workers Paid, with R2 enabled and Containers and Browser Run available. The main Worker binds both container images (sandbox and Claude Code) and Browser Run even if you don't use Claude or take screenshots.
+- A `workers.dev` subdomain for that account (see **Workers & Pages**) and a Zero Trust team with a service token for Access. The free Zero Trust plan is sufficient.
+- A GitHub account that can create and install a GitHub App, and one supported model subscription.
+
+**Check:** confirm the versions and that Docker is running:
 
 ```sh
 node --version
@@ -18,97 +20,98 @@ pnpm --version
 docker info
 ```
 
-## 2. Install and log in to Cloudflare
+Slack, MCP connections, Workers Builds, and session objects are [optional](#optional-setup).
 
-1. Clone the repository and go into it.
+### 2. Install and log in to Cloudflare
+
+1. Start from a fresh clone for this account. Run the commands from the repository root in a shell that isn't carrying settings or credentials from another deployment.
 2. Install the dependencies:
 
    ```sh
    pnpm install --frozen-lockfile
    ```
 
-3. Log in to Cloudflare. A browser window opens. Approve the login there.
+3. Sign in with `cf` and set the deployment account explicitly. This account is used by both Worker deploys and the container registry lookup and push:
 
    ```sh
+   export CLOUDFLARE_ACCOUNT_ID='<your-account-id>'
    pnpm exec cf auth login
+   pnpm exec cf auth whoami
    ```
 
-**Check:** this command shows your account:
+   Approve the browser login. Check that `whoami` shows the expected login and lists the exact account ID you exported. It lists accessible accounts; `CLOUDFLARE_ACCOUNT_ID` selects the target.
 
-```sh
-pnpm exec cf auth whoami
-```
+Alchemy, which provisions Access and R2, selects its account independently of `cf`. Confirm its profile separately in the next step. A fresh clone doesn't clear auth profiles stored outside the repository.
 
-## 3. Set up Cloudflare Access
+### 3. Set up Cloudflare Access and R2
 
-1. In the Zero Trust dashboard, go to **Access > Service Auth**. Create a service token.
+**Warning:** the stack enables public `r2.dev` access on `dolly-pr-screenshots`. Anyone with a published screenshot URL can open it without Access, and there is no private-only switch for this bucket in the stack. Don't use this provisioning path if you can't allow a public bucket. Don't publish sensitive screenshots.
+
+1. In the target account's Zero Trust dashboard, go to **Access > Service Auth** and create a service token.
 2. Copy the example file:
 
    ```sh
    cp infra/.env.example infra/.env
    ```
 
-3. Open `infra/.env` and set these values:
-   - `DOLLY_ACCESS_HOSTNAME`: the address of the main Worker, `dolly.<your-subdomain>.workers.dev`. Your `workers.dev` subdomain is on the **Workers & Pages** page of the dashboard.
-   - `DOLLY_ACCESS_TEAM_DOMAIN`: your Zero Trust team domain, `<your-team>.cloudflareaccess.com`.
-   - `DOLLY_ACCESS_EMAILS`: the email addresses that can open Dolly, separated by commas.
-   - `DOLLY_ACCESS_SERVICE_TOKEN_ID`: the ID of the service token from step 1. Use the UUID, not the client ID.
-   - `DOLLY_ACCESS_APPLICATION_ID`: leave this commented out, unless you already have an Access application for this hostname. Then set it to that application's UUID.
-4. Show the changes before you make them:
+3. Set these inputs in `infra/.env`:
+   - `DOLLY_ACCESS_HOSTNAME`: the main Worker's hostname, for example `dolly.example.workers.dev`, without `https://`.
+   - `DOLLY_ACCESS_TEAM_DOMAIN`: the Zero Trust team domain for this account, for example `example.cloudflareaccess.com`, without `https://`.
+   - `DOLLY_ACCESS_EMAILS`: the email addresses allowed through the outer Access gate, separated by commas. Start with only the intended operator (for example `you@example.com`) until they have claimed Dolly through GitHub sign-in.
+   - `DOLLY_ACCESS_SERVICE_TOKEN_ID`: the new service token's UUID, not its client ID or secret.
+   - `DOLLY_ACCESS_APPLICATION_ID`: leave unset for a fresh install. Set it only to adopt an existing Access application for this hostname in the target account and preserve its audience (AUD).
+4. Create a named Alchemy profile for this account. Without an explicit profile, Alchemy can reuse its `default` profile. Use this profile-based setup without Cloudflare API token or global API key overrides in the shell or `infra/.env`; environment credentials can take precedence over a profile.
+
+   ```sh
+   export ALCHEMY_PROFILE='<your-alchemy-profile>'
+   pnpm --dir infra exec alchemy profile create "$ALCHEMY_PROFILE"
+   pnpm --dir infra exec alchemy profile edit --profile "$ALCHEMY_PROFILE" --add Cloudflare
+   pnpm --dir infra exec alchemy profile show --profile "$ALCHEMY_PROFILE"
+   ```
+
+   Choose the browser OAuth login and select the target account. Check that the profile's Cloudflare `accountId` matches `CLOUDFLARE_ACCOUNT_ID`. If reusing this account's profile on a later deploy, inspect it again rather than creating it. Keep `ALCHEMY_PROFILE` set for both Access scripts below.
+
+5. Review the plan before applying it. The stack provisions the Access application and email-PIN identity provider (reuses the provider if one exists), and four R2 buckets: `dolly-screenshots`, `dolly-instructions`, `dolly-dependency-cache` and `dolly-pr-screenshots`.
 
    ```sh
    pnpm access:plan
    ```
 
-   The first time, the command asks how to log in to Cloudflare. Choose the browser login, then choose your account.
-
-5. Make the changes:
+6. If the account and plan are correct, deploy the stack and export the settings for the main Worker:
 
    ```sh
    pnpm access:deploy
    ```
 
-**Check:** the last line of the output is `Exported Access settings for <your hostname>; redeploy the main Worker.` The file `infra/access.generated.json` exists.
+**Check:** the output includes `Exported Access settings for <your hostname>; redeploy the main Worker.` Check `infra/access.generated.json` for the new hostname, `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` and `PR_SCREENSHOTS_URL`. The screenshot URL must be the new account's public `dolly-pr-screenshots` URL, not one from another deployment. The generated file takes precedence over build environment values.
 
-## 4. Deploy the Workers
+### 4. Deploy the Workers
 
-1. Make sure that Docker is running. If your Cloudflare login has more than one account, set `CLOUDFLARE_ACCOUNT_ID` to the one to deploy to.
-2. Deploy the main Worker:
+1. Use the same source revision for both Workers. Confirm `CLOUDFLARE_ACCOUNT_ID` is still set to the target and Docker is running for the first push. Deploy the main Worker first:
 
    ```sh
    pnpm run deploy
    ```
 
-   The deploy tags each container image with a hash of its inputs (`Dockerfile` and `container/` for the sandbox, `claude-bridge/` for Claude Code, listed in `scripts/container-images.ts`). It builds and pushes an image to your account's registry only when that tag isn't there yet, then deploys the Worker referencing the digest each tag points to (Cloudflare prepares only digest-pinned images), so a deploy that changes neither image skips Docker. To rebuild both anyway, for example to pick up patched base images and apt packages, bump `revision` in that file and let Workers Builds deploy it: its runner starts without Docker's cache, so it pulls the base images afresh. To publish the bump from your own machine instead, first clear what Docker would reuse, with `docker builder prune --all` and a `docker pull` of each image in the Dockerfiles' `FROM` lines.
+   The deploy checks both image tags (hashed from their inputs), builds and pushes any missing images, and deploys against the registry digests. The deploy scripts ship the declarative bindings and Durable Object exports with `cf`; don't run manual Durable Object migrations or add Worker secrets. Enter model credentials in **Settings > Models** or during first-run setup. Never enable the production Access bypass: leave `ACCESS_LOCAL_DEV` set to `false`.
 
-3. Deploy the ingress Worker. It receives events from GitHub and Slack, and carries the WebSockets of pages that the `preview` tool screenshots. Deploy it again whenever you update Dolly, after the main Worker.
+2. Once the main deploy has succeeded, deploy ingress, which binds to exports of the main Worker:
 
    ```sh
    pnpm --dir ingress run deploy
    ```
 
-4. Write down the ingress Worker URL from the output. You need it in step 5.
+3. Save the ingress Worker's public HTTPS URL, for example `https://dolly-ingress.example.workers.dev`. Keep ingress **outside Cloudflare Access**: it handles `/hooks/github`, Slack events and actions, automation hooks and preview WebSockets. Only the main Worker is behind Access. For updates, deploy the main Worker first and ingress second from the same revision again.
 
-**Check:** open `https://<DOLLY_ACCESS_HOSTNAME>`. The Cloudflare Access login page opens. Enter one of the emails from `DOLLY_ACCESS_EMAILS`, then enter the code that you get by email. The **Set up dolly** page opens.
+**Check:** open your main Worker's HTTPS URL. Cloudflare Access asks for the allowed email and sends a PIN. After entering the PIN, the **Set up dolly** page opens.
 
-### Optional: deploy on push with Workers Builds
-
-To redeploy on every push to `main`, connect both Workers to the repository in Workers Builds, with root directory `/` and branch `main`:
-
-| Worker          | Build command | Deploy command                  |
-| --------------- | ------------- | ------------------------------- |
-| `dolly`         | (empty)       | `pnpm run deploy`               |
-| `dolly-ingress` | (empty)       | `pnpm --dir ingress run deploy` |
-
-The build's own API token already has the Containers access the deploy needs, so it needs no extra secret. The first build after an image's inputs change builds and pushes it (about a minute per image); later builds find the tag in the registry and skip both.
-
-`infra/access.generated.json` is never committed, so give the `dolly` build the values from that file as build variables: `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` and, if set, `PR_SCREENSHOTS_URL`. A Workers Builds deploy without them fails instead of deploying with Access unconfigured.
-
-## 5. First-run setup in the browser
+### 5. First-run setup in the browser
 
 Do these steps on your Dolly page.
 
-### Create the GitHub App
+#### Create the GitHub App
+
+Create a new GitHub App for each Dolly instance. Never share one: changing the ingress URL in **Settings > GitHub** writes the app-wide webhook URL and secret, which can redirect deliveries or break verification on the other instance.
 
 1. Choose **Personal account** or **Organization**.
 2. Enter your GitHub username or the organization name.
@@ -118,49 +121,74 @@ Do these steps on your Dolly page.
 
 **Check:** GitHub sends you back to Dolly. The **Sign in to dolly** page opens.
 
-### Turn on device flow
+#### Turn on device flow
 
 1. Choose the **its settings** link on the sign-in page. The GitHub App settings open.
 2. Select **Enable Device Flow**, then save.
 
-### Sign in
+#### Sign in
 
 1. Choose **Sign in with GitHub**. Dolly shows a code.
 2. Choose **Open GitHub**. Enter the code and authorize the app.
 3. Go back to Dolly.
 
-The first GitHub account that signs in owns this Dolly.
+Dolly has one owner: the first GitHub account to complete device-flow sign-in claims it. Being on the Access email list does not grant Dolly ownership.
 
 **Check:** the **Get dolly ready** checklist opens.
 
-### Connect ChatGPT or Claude
+#### Connect ChatGPT or Claude
 
 1. On **Connect a model**, choose **Connect**.
 2. Choose **Sign in with ChatGPT**, then **Open ChatGPT**.
 3. Approve Dolly in ChatGPT. ChatGPT then opens a page that does not load.
 4. Copy the full address of that page. Paste it into Dolly and choose **Connect**.
 
-To use Claude instead, see [step 7](#7-optional-use-claude-instead-of-chatgpt).
+To use a different model provider, see [Use Claude instead of ChatGPT](#use-claude-instead-of-chatgpt) or [Use OpenCode Go](#use-opencode-go).
 
 **Check:** **Connect a model** shows a check mark.
 
-### Install the GitHub App
+#### Install the GitHub App
 
 1. On **Install the GitHub App**, choose **Install**. GitHub opens.
-2. Choose the accounts and repositories that Dolly can use.
+2. Choose the target accounts and install on only the repositories this instance should use.
 3. Go back to Dolly.
 4. On **Allow accounts**, choose **Allow** for each account.
 
 **Check:** **Install the GitHub App** and **Allow accounts** show check marks.
 
-### Choose repositories
+#### Choose repositories
 
 1. On **Enroll repositories**, choose **Choose**.
 2. Choose **Enroll** next to each repository that you want to use.
 
-**Check:** go back to the main page. The checklist is gone, and you see **New session**. Choose it, pick a repository and send a prompt. This is your first agent session.
+**Check:** go back to the main page. The checklist is gone, and you see **New session**. Decide whether to [enable session objects](#session-objects) before starting real work. Then choose **New session**, pick a repository and send a prompt.
 
-### Optional: review new pull requests
+## Optional setup
+
+### Session objects
+
+All six session-object switches are off on a fresh install. To run eligible new sessions in their own Durable Objects, go to **Settings > Session objects**, choose **Enable all** and confirm. Decide before starting real work: changing the switches doesn't move existing sessions.
+
+### Workers Builds
+
+The deploy commands above also work as Workers Builds deploy commands. For a fork, first replace the hard-coded actor allowlists in `.github/workflows/check.yml` with the trusted users and bots for that fork. Apply the same restriction in repository Actions policies; a PR can edit the workflow file.
+
+In the target Cloudflare account, point the builds at that instance's own repository and ref, not a repository/ref pair an existing instance watches. Use root directory `/` for both Workers, leave the build command empty, and configure these deploy commands:
+
+| Worker          | Deploy command                  |
+| --------------- | ------------------------------- |
+| `dolly`         | `pnpm run deploy`               |
+| `dolly-ingress` | `pnpm --dir ingress run deploy` |
+
+For the main Worker build, set `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` and `PR_SCREENSHOTS_URL` as build variables from the target account's new `infra/access.generated.json`. That file is local and is not committed.
+
+Two separate push triggers don't enforce deploy order. Don't rely on them to bring up a new instance or to roll out a revision that needs coordinated deploys. Run the main deploy first, then the ingress deploy from the same revision.
+
+### MCP connections
+
+Add the HTTPS servers you need in **Settings > Connections** and authorize them on this instance. For OAuth, use this instance's main Worker origin: Dolly builds the callback URL from that origin. Don't transfer saved authorizations from another instance.
+
+### Review new pull requests
 
 Automatic reviews are an automation, after Open Session's `github-pr-review` recipe.
 
@@ -180,7 +208,9 @@ If creating or resuming the automation reports that pull request events are miss
 
 If you had **Review new pull requests** turned on in Settings > GitHub before reviews became an automation, Dolly created the **Review pull requests** automation for you, on the review model you had chosen under Models.
 
-## 6. Optional: connect Slack
+### Connect Slack
+
+Create a separate Slack app for this instance. Its event and action URLs use this instance's ingress. Install and authorize it separately rather than copying the other app's settings or credentials.
 
 1. In Dolly, go to **Settings > Slack**.
 2. Choose **Create Slack app**. Slack opens.
@@ -210,7 +240,7 @@ A thread gets your reply, and later answers only from work that one of its own m
 
 **Check:** Dolly shows **Connected to** your workspace. Send the bot a DM. The chief of staff answers in the thread.
 
-## 7. Optional: use Claude instead of ChatGPT
+### Use Claude instead of ChatGPT
 
 1. Install Claude Code on your computer.
 2. Make a setup token:
@@ -225,7 +255,7 @@ A thread gets your reply, and later answers only from work that one of its own m
 
 **Check:** **Settings > Models** shows Claude as **Connected**. Choose **Test**. The result shows that the request succeeded.
 
-### Optional: send Claude requests through the real Claude Code
+#### Send Claude requests through the real Claude Code
 
 By default the Worker calls Anthropic itself and presents your token the way Claude Code does. To have the real Claude Code send each request instead, go to **Settings > Models** and set **Claude requests** to **Claude Code**. Choose **Direct** to switch back. The setting applies to every session from its next request.
 
@@ -237,7 +267,7 @@ With **Claude Code** selected, requests go to a separate container, `dolly-claud
 
 **Check:** with **Claude Code** selected, choose **Test**. The result says the request went through Claude Code.
 
-## 8. Fallback models
+### Fallback models
 
 Dolly never picks a model for a session. You choose the fallback. **Settings > Models** has the **Fallback model** for sessions, with the effort and speed it runs at. The **Workers** rows of a session's model menu set the fallback for the workers that session spawns.
 
@@ -249,7 +279,7 @@ A session goes back to the model it chose at the first run after the provider's 
 
 Instances that had auto-fallback on before fallback models existed switch nothing until you choose one.
 
-## 9. Optional: use OpenCode Go
+### Use OpenCode Go
 
 [OpenCode Go](https://opencode.ai/docs/console/go) is a monthly subscription to open coding models. Dolly connects to it with a Console API key.
 
@@ -269,3 +299,12 @@ Session titles use the cheapest model on the list when Go is the default, by Pi'
 - Attached PDFs reach models Go serves on the Anthropic Messages or Responses APIs. Models on Chat Completions, which has no file input, see only the PDF's name. Choose a Go model that keeps PDFs and images as a fallback if you want attached PDFs to reach it.
 
 **Check:** **Settings > Models** shows OpenCode Go as **Connected** with your models listed. Choose **Test**. The result shows a live answer from the cheapest model on the list.
+
+## Running a second, separate instance
+
+- [ ] Start with a fresh clone and a separate shell for the second Cloudflare account. Do not copy any `.env`, `.alchemy`, `.cloudflare` or `dist` files or directories, or `infra/access.generated.json`. `infra/.alchemy` holds local `DollyAccess/prod` state; the export reads it. The generated JSON overrides build environment values, and `.cloudflare/prebuilt-images.json` validates tags and digests but doesn't check the account.
+- [ ] Verify both logins against the second account ID: `pnpm exec cf auth whoami` checks the login and accessible accounts, `CLOUDFLARE_ACCOUNT_ID` pins deployment and registry pushes, and Alchemy's `profile show` checks its separately selected profile. Use a distinct Alchemy profile; don't repoint the original one.
+- [ ] Use the new account's `workers.dev` subdomain, Zero Trust team and service token. Start with only the intended operator on the Access email list and leave the application ID unset. Review the public bucket warning, provision Access and R2, and verify that the new export points to the new bucket.
+- [ ] Deploy main, then public HTTPS ingress, from the same revision. If you use Workers Builds, use the second account's own repo/ref and the new Access and screenshot build variables. Keep the main Worker behind Access and leave the bypass off.
+- [ ] Create a new GitHub App from the new instance, use its ingress URL, enable Device Flow and claim ownership before broadening Access. Install only on the intended repositories, allow the right accounts and enroll the chosen repositories. Don't reuse the original app or change its webhook.
+- [ ] Connect a model from the new instance. If needed, create a new Slack app, re-authorize MCP connections using the new instance's callbacks and use its own automation webhook URLs. Decide whether to enable session objects before starting real work.
