@@ -31,15 +31,16 @@ Slack, MCP connections, Workers Builds, and session objects are [optional](#opti
    pnpm install --frozen-lockfile
    ```
 
-3. Sign in with `cf` and set the deployment account explicitly. This account is used by both Worker deploys and the container registry lookup and push:
+3. Create a dedicated `cf` auth profile with a name you haven't used for another deployment. The default profile is shared across clones, so don't use it for this setup. Set the deployment account explicitly for both Workers and the container registry lookup and push:
 
    ```sh
    export CLOUDFLARE_ACCOUNT_ID='<your-account-id>'
-   pnpm exec cf auth login
+   pnpm exec cf auth create '<your-cf-profile>'
+   pnpm exec cf auth activate '<your-cf-profile>'
    pnpm exec cf auth whoami
    ```
 
-   Approve the browser login. Check that `whoami` shows the expected login and lists the exact account ID you exported. It lists accessible accounts; `CLOUDFLARE_ACCOUNT_ID` selects the target.
+   Approve the browser login when creating the profile. Activation binds the profile to this clone, including its `ingress` directory. Check that `whoami` shows the expected profile and login and lists the exact account ID you exported. It lists accessible accounts; `CLOUDFLARE_ACCOUNT_ID` selects the target. If the profile or login is wrong, check for shell overrides (such as `CLOUDFLARE_AUTH_PROFILE` or an API token) before continuing.
 
 Alchemy, which provisions Access and R2, selects its account independently of `cf`. Confirm its profile separately in the next step. A fresh clone doesn't clear auth profiles stored outside the repository.
 
@@ -47,7 +48,14 @@ Alchemy, which provisions Access and R2, selects its account independently of `c
 
 **Warning:** the stack enables public `r2.dev` access on `dolly-pr-screenshots`. Anyone with a published screenshot URL can open it without Access, and there is no private-only switch for this bucket in the stack. Don't use this provisioning path if you can't allow a public bucket. Don't publish sensitive screenshots.
 
-1. In the target account's Zero Trust dashboard, go to **Access > Service Auth** and create a service token.
+1. In the target account's dashboard, go to **Zero Trust > Access controls > Service credentials > Service Tokens** and create a service token. To look up its UUID without changing it, keep the intended `CLOUDFLARE_ACCOUNT_ID` and `cf` profile from step 2 and run this read-only listing with a login that can read Access service tokens:
+
+   ```sh
+   pnpm exec cf zero-trust access service-tokens list --name '<your-service-token-name>'
+   ```
+
+   Use the matching token's `id`, not its `client_id`.
+
 2. Copy the example file:
 
    ```sh
@@ -58,7 +66,7 @@ Alchemy, which provisions Access and R2, selects its account independently of `c
    - `DOLLY_ACCESS_HOSTNAME`: the main Worker's hostname, for example `dolly.example.workers.dev`, without `https://`.
    - `DOLLY_ACCESS_TEAM_DOMAIN`: the Zero Trust team domain for this account, for example `example.cloudflareaccess.com`, without `https://`.
    - `DOLLY_ACCESS_EMAILS`: the email addresses allowed through the outer Access gate, separated by commas. Start with only the intended operator (for example `you@example.com`) until they have claimed Dolly through GitHub sign-in.
-   - `DOLLY_ACCESS_SERVICE_TOKEN_ID`: the new service token's UUID, not its client ID or secret.
+   - `DOLLY_ACCESS_SERVICE_TOKEN_ID`: the new service token's UUID (`id`), not its Client ID or Client Secret.
    - `DOLLY_ACCESS_APPLICATION_ID`: leave unset for a fresh install. Set it only to adopt an existing Access application for this hostname in the target account and preserve its audience (AUD).
 4. Create a named Alchemy profile for this account. Without an explicit profile, Alchemy can reuse its `default` profile. Use this profile-based setup without Cloudflare API token or global API key overrides in the shell or `infra/.env`; environment credentials can take precedence over a profile.
 
@@ -69,7 +77,7 @@ Alchemy, which provisions Access and R2, selects its account independently of `c
    pnpm --dir infra exec alchemy profile show --profile "$ALCHEMY_PROFILE"
    ```
 
-   Choose the browser OAuth login and select the target account. Check that the profile's Cloudflare `accountId` matches `CLOUDFLARE_ACCOUNT_ID`. If reusing this account's profile on a later deploy, inspect it again rather than creating it. Keep `ALCHEMY_PROFILE` set for both Access scripts below.
+   Choose the browser OAuth login, select **All Scopes** when prompted for scopes, then select the target account after authorizing. **Basic Scopes** does not include the Zero Trust permissions needed for Access. Check that the profile's Cloudflare `accountId` matches `CLOUDFLARE_ACCOUNT_ID`. If reusing this account's profile on a later deploy, inspect it again rather than creating it. Keep `ALCHEMY_PROFILE` set for both Access scripts below.
 
 5. Review the plan before applying it. The stack provisions the Access application and email-PIN identity provider (reuses the provider if one exists), and four R2 buckets: `dolly-screenshots`, `dolly-instructions`, `dolly-dependency-cache` and `dolly-pr-screenshots`.
 
@@ -173,7 +181,9 @@ All six session-object switches are off on a fresh install. To run eligible new 
 
 The deploy commands above also work as Workers Builds deploy commands. For a fork, first replace the hard-coded actor allowlists in `.github/workflows/check.yml` with the trusted users and bots for that fork. Apply the same restriction in repository Actions policies; a PR can edit the workflow file.
 
-In the target Cloudflare account, point the builds at that instance's own repository and ref, not a repository/ref pair an existing instance watches. Use root directory `/` for both Workers, leave the build command empty, and configure these deploy commands:
+For strict isolation, use a separate repository for each instance and point both Workers Builds connections at that instance's repository and production branch. A different branch in a shared repository is not enough: when preview builds are enabled, pushes to non-production branches also trigger builds. If sharing a repository, verify the production branch and preview triggers for both Workers of each instance under **Settings > Build > Branch control** before pushing anything. Leave preview builds off unless you've deliberately configured them and verified that your pushes won't trigger the other instance.
+
+Use root directory `/` for both Workers, leave the build command empty, and configure these deploy commands:
 
 | Worker          | Deploy command                  |
 | --------------- | ------------------------------- |
@@ -303,8 +313,8 @@ Session titles use the cheapest model on the list when Go is the default, by Pi'
 ## Running a second, separate instance
 
 - [ ] Start with a fresh clone and a separate shell for the second Cloudflare account. Do not copy any `.env`, `.alchemy`, `.cloudflare` or `dist` files or directories, or `infra/access.generated.json`. `infra/.alchemy` holds local `DollyAccess/prod` state; the export reads it. The generated JSON overrides build environment values, and `.cloudflare/prebuilt-images.json` validates tags and digests but doesn't check the account.
-- [ ] Verify both logins against the second account ID: `pnpm exec cf auth whoami` checks the login and accessible accounts, `CLOUDFLARE_ACCOUNT_ID` pins deployment and registry pushes, and Alchemy's `profile show` checks its separately selected profile. Use a distinct Alchemy profile; don't repoint the original one.
+- [ ] Create and activate a dedicated `cf` profile for the second clone, and create a separate Alchemy profile. Don't reuse or repoint the original profiles. Verify `pnpm exec cf auth whoami` shows the new profile and lists the account ID pinned by `CLOUDFLARE_ACCOUNT_ID`, and check that Alchemy's `profile show` reports the same account ID.
 - [ ] Use the new account's `workers.dev` subdomain, Zero Trust team and service token. Start with only the intended operator on the Access email list and leave the application ID unset. Review the public bucket warning, provision Access and R2, and verify that the new export points to the new bucket.
-- [ ] Deploy main, then public HTTPS ingress, from the same revision. If you use Workers Builds, use the second account's own repo/ref and the new Access and screenshot build variables. Keep the main Worker behind Access and leave the bypass off.
+- [ ] Deploy main, then public HTTPS ingress, from the same revision. If you use Workers Builds, prefer a separate repository, use the new Access and screenshot build variables, and check both Workers' production and preview trigger scopes before pushing to any shared repository. Keep the main Worker behind Access and leave the bypass off.
 - [ ] Create a new GitHub App from the new instance, use its ingress URL, enable Device Flow and claim ownership before broadening Access. Install only on the intended repositories, allow the right accounts and enroll the chosen repositories. Don't reuse the original app or change its webhook.
 - [ ] Connect a model from the new instance. If needed, create a new Slack app, re-authorize MCP connections using the new instance's callbacks and use its own automation webhook URLs. Decide whether to enable session objects before starting real work.
