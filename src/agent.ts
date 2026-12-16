@@ -7506,6 +7506,12 @@ export class Agent extends DurableObject<Env> {
         { session: publicId, pull: `${repository}#${number}`, branch },
       );
 
+    if (verified === "no_identity")
+      return this.refusePullOwned(
+        `GitHub did not return a PR node ID for ${repository}#${number}; ownership was not recorded.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
+
     if (verified === "different")
       return this.refusePullOwned(
         `GitHub reports a different pull request at ${repository}#${number}.`,
@@ -7558,7 +7564,7 @@ export class Agent extends DurableObject<Env> {
     number: number,
     branch: string,
     nodeId?: string,
-  ): Promise<"yes" | "missing" | "closed" | "foreign" | "different" | "unknown"> {
+  ): Promise<"yes" | "missing" | "closed" | "foreign" | "no_identity" | "different" | "unknown"> {
     const head = await Effect.runPromise(
       Effect.flatMap(GitHub, (github) => github.pullHead(repository, number)).pipe(
         Effect.provide(this.services),
@@ -7579,7 +7585,11 @@ export class Agent extends DurableObject<Env> {
 
     const pull = head.value;
 
-    if (nodeId !== undefined) return pull.nodeId === nodeId ? "yes" : "different";
+    if (nodeId !== undefined) {
+      if (pull.nodeId === undefined) return "no_identity";
+
+      return pull.nodeId === nodeId ? "yes" : "different";
+    }
 
     if (!pull.open || pull.ref !== branch || pull.repository !== repository.toLowerCase())
       return "closed";

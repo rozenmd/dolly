@@ -735,8 +735,23 @@ it("checks out, attaches and opens a pull request with the App state owner lends
     if (url.pathname.endsWith("/pulls") && init?.method === "POST") {
       creates.push(JSON.parse(String(init.body)));
 
-      return Response.json({ number: 428, html_url: "https://example.test/pull/428" });
+      return Response.json({
+        number: 428,
+        node_id: "PR_node_428",
+        html_url: "https://example.test/pull/428",
+      });
     }
+
+    if (url.pathname === `/repos/${repository}/pulls/428`)
+      return Response.json({
+        state: "open",
+        node_id: "PR_node_428",
+        head: {
+          sha: "a".repeat(40),
+          ref: creates.at(-1)?.head ?? "",
+          repo: { full_name: repository },
+        },
+      });
 
     if (url.pathname.startsWith("/repos/"))
       return Response.json({ default_branch: "main", private: true });
@@ -825,6 +840,11 @@ it("checks out, attaches and opens a pull request with the App state owner lends
 
   expect(recorded.owner).toBeDefined();
   expect(recorded.created).toMatchObject({ repository, number: 428 });
+  expect(
+    await runInDurableObject(owner(), (_, state) =>
+      state.storage.get(`pr-owner:${repository}#428`),
+    ),
+  ).toBe(publicId);
 
   await runInDurableObject(stub, (agent) =>
     agent["harness"].commit(async (tx) => {

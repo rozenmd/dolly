@@ -82,6 +82,7 @@ let opened = 0;
 
 const refs = new Map<number, string>();
 const replacement = new Set<number>();
+const missingNodeIds = new Set<number>();
 const pullNode = (number: number) => `PR_node_${number}`;
 
 const foreign = new Set<number>();
@@ -147,7 +148,9 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
 
     return Response.json({
       number,
-      node_id: replacement.has(number) ? `replacement_${number}` : pullNode(number),
+      ...(!missingNodeIds.has(number) && {
+        node_id: replacement.has(number) ? `replacement_${number}` : pullNode(number),
+      }),
       html_url: `https://github.com/${repository}/pull/${number}`,
       title: "Change",
       body: "Details",
@@ -465,6 +468,7 @@ beforeEach(async () => {
   openBranch = "dolly/session-local";
   refs.clear();
   replacement.clear();
+  missingNodeIds.clear();
   foreign.clear();
   conclusion = "success";
   checksPending = false;
@@ -684,6 +688,32 @@ it("does not register a pending stacked PR after another PR takes its number", a
 
   await expect.poll(() => stored(home, pending)).toMatchObject({ answeredAt: expect.any(Number) });
   expect(await ownerStored(key)).toBeUndefined();
+});
+
+it("refuses a node-backed claim clearly if GitHub omits the node ID", async () => {
+  const { publicId } = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey())).toBe(publicId);
+  const number = pull.number + 1;
+  const branch = `${branchFor(publicId)}-stack`;
+
+  refs.set(number, branch);
+  missingNodeIds.add(number);
+
+  expect(
+    await owner().pullOwned({
+      sessionPublicId: publicId,
+      repository,
+      number,
+      branch,
+      nodeId: pullNode(number),
+    }),
+  ).toEqual({
+    ok: false,
+    retry: false,
+    error: `GitHub did not return a PR node ID for ${repository}#${number}; ownership was not recorded.`,
+  });
+  expect(await ownerStored(`pr-owner:${repository}#${number}`)).toBeUndefined();
 });
 
 it("does not recover ownership from an answered legacy branch receipt", async () => {

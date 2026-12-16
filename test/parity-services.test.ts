@@ -47,7 +47,7 @@ const app = {
 
 const installation = "installation-token";
 
-let openedPull: { number: number; branch: string } | undefined;
+let openedPull: { number: number; branch: string; nodeId: string } | undefined;
 
 const PullOpenBody = Schema.fromJsonString(Schema.Struct({ head: Schema.String }));
 
@@ -90,11 +90,11 @@ async function github(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     });
 
   if (method === "POST" && path === `/repos/${repository}/pulls`) {
-    openedPull = { number: 8, branch: pullHead(init) };
+    openedPull = { number: 8, branch: pullHead(init), nodeId: "PR_node_8" };
 
     return Response.json({
       number: 8,
-      node_id: "PR_node_8",
+      node_id: openedPull.nodeId,
       html_url: `https://github.com/${repository}/pull/8`,
     });
   }
@@ -152,6 +152,7 @@ async function github(input: RequestInfo | URL, init?: RequestInit): Promise<Res
   if (method === "GET" && path === `/repos/${repository}/pulls/8` && openedPull !== undefined)
     return Response.json({
       state: "open",
+      node_id: openedPull.nodeId,
       head: { sha: "a".repeat(40), ref: openedPull.branch, repo: { full_name: repository } },
       user: { login: `${app.slug}[bot]` },
     });

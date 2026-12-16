@@ -107,7 +107,11 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
     refs.set(number, (JSON.parse(body) as { head: string }).head);
 
     return Response.json(
-      { number, html_url: `https://github.com/${repository}/pull/${number}` },
+      {
+        number,
+        node_id: `PR_node_${number}`,
+        html_url: `https://github.com/${repository}/pull/${number}`,
+      },
       { status: 201 },
     );
   }
@@ -122,7 +126,7 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
 
     return Response.json({
       number,
-      node_id: "PR_node",
+      node_id: `PR_node_${number}`,
       html_url: `https://github.com/${repository}/pull/${number}`,
       title: summary.title,
       body: "Details",
