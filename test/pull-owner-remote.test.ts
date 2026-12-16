@@ -81,6 +81,8 @@ let checksPending = false;
 let opened = 0;
 
 const refs = new Map<number, string>();
+const replacement = new Set<number>();
+const pullNode = (number: number) => `PR_node_${number}`;
 
 const foreign = new Set<number>();
 
@@ -126,7 +128,11 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
     refs.set(number, (JSON.parse(body) as { head: string }).head);
 
     return Response.json(
-      { number, html_url: `https://github.com/${repository}/pull/${number}` },
+      {
+        number,
+        node_id: pullNode(number),
+        html_url: `https://github.com/${repository}/pull/${number}`,
+      },
       { status: 201 },
     );
   }
@@ -141,7 +147,7 @@ function fakeGitHub(url: URL, init: RequestInit | undefined) {
 
     return Response.json({
       number,
-      node_id: "PR_node",
+      node_id: replacement.has(number) ? `replacement_${number}` : pullNode(number),
       html_url: `https://github.com/${repository}/pull/${number}`,
       title: "Change",
       body: "Details",
@@ -458,6 +464,7 @@ beforeEach(async () => {
   opened = 0;
   openBranch = "dolly/session-local";
   refs.clear();
+  replacement.clear();
   foreign.clear();
   conclusion = "success";
   checksPending = false;
@@ -638,6 +645,47 @@ it.each(["owner", "session"] as const)(
   },
 );
 
+it("does not register a pending stacked PR after another PR takes its number", async () => {
+  const { publicId, stub, home } = await remoteChild();
+
+  await expect.poll(() => ownerStored(prOwnerKey())).toBe(publicId);
+  await clearDraftWait(stub, publicId);
+
+  const conversation = await runInDurableObject(stub, (agent) => agent["adopted"]?.conversation);
+
+  if (conversation === undefined) throw new Error("No opener conversation");
+
+  const base = branchFor(publicId);
+  const open = openPull(`${base}-stack`);
+  const number = pull.number + 1;
+  const key = `pr-owner:${repository}#${number}`;
+  const pending = `session-pull-owned:${repository}#${number}`;
+
+  const register = vi.spyOn(Agent.prototype, "pullOwned").mockResolvedValue({
+    ok: false,
+    retry: true,
+    error: "Owner unavailable",
+  });
+
+  expect(
+    await runInDurableObject(stub, (agent) =>
+      agent["githubForSession"](conversation, { operation: { ...open.operation, base } }),
+    ),
+  ).toMatchObject({ ok: true, result: { number } });
+  expect(await ownerStored(key)).toBeUndefined();
+  expect(await stored(home, pending)).not.toHaveProperty("answeredAt");
+
+  replacement.add(number);
+  register.mockRestore();
+  await abortAllDurableObjects();
+  await env.AGENT.getByName(home)
+    .status(0, true)
+    .catch(() => undefined);
+
+  await expect.poll(() => stored(home, pending)).toMatchObject({ answeredAt: expect.any(Number) });
+  expect(await ownerStored(key)).toBeUndefined();
+});
+
 it("does not recover ownership from an answered legacy branch receipt", async () => {
   const { publicId, stub, home } = await remoteChild();
 
@@ -671,7 +719,7 @@ it("does not recover ownership from an answered legacy branch receipt", async ()
     )
     .toBe(true);
   expect(await ownerStored(key)).toBeUndefined();
-  expect(await stored(home, claim)).not.toHaveProperty("opened");
+  expect(await stored(home, claim)).not.toHaveProperty("nodeId");
   expect(opened).toBe(1);
 });
 

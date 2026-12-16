@@ -173,7 +173,12 @@ const DirectoryResponse = Schema.Array(Schema.Struct({ path: Schema.String, type
 const TREE_ENTRIES_PER_PAGE = 200;
 
 const CommitResponse = Schema.Struct({ commit: Schema.Struct({ sha: Sha }) });
-const PullResponse = Schema.Struct({ number: Schema.Number, html_url: Schema.String });
+
+const PullResponse = Schema.Struct({
+  number: Schema.Number,
+  html_url: Schema.String,
+  node_id: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+});
 
 const FILES_PER_PAGE = 30;
 
@@ -1178,6 +1183,7 @@ export type ExecuteOptions = {
   parentOf?: ParentOf;
 
   authority?: DraftAuthority;
+  onPullOpened?: (nodeId: string | undefined) => void;
   canViewImages?: boolean;
   secrets?: readonly string[];
 };
@@ -3820,6 +3826,8 @@ function makeGitHub(
           ),
         );
 
+        options.onPullOpened?.(opened.pull.node_id);
+
         const draftNote = opened.draft
           ? undefined
           : "GitHub doesn't offer draft pull requests in this repository, so this one is a normal pull request: it is ready for review and can be merged as soon as its checks pass.";
@@ -4111,6 +4119,7 @@ function makeGitHub(
         decode(
           Schema.Struct({
             state: Schema.String,
+            node_id: Schema.optional(Schema.String),
             head: Schema.Struct({
               sha: Schema.String,
               ref: Schema.String,
@@ -4125,6 +4134,7 @@ function makeGitHub(
 
     return {
       open: pull.state === "open",
+      nodeId: pull.node_id,
       sha: pull.head.sha,
       ref: pull.head.ref,
       repository: pull.head.repo?.full_name.toLowerCase() ?? null,

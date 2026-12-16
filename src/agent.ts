@@ -1690,7 +1690,7 @@ const PullOwnedClaim = Schema.Struct({
   branch: Schema.Trim.check(Schema.isMinLength(1)),
 
   attempts: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-  opened: Schema.optional(Schema.Literal(true)),
+  nodeId: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
 });
 
 type PullOwnedRecord = {
@@ -1701,7 +1701,7 @@ type PullOwnedRecord = {
   branch?: string;
   answeredAt?: number;
   attempts?: number;
-  opened?: true;
+  nodeId?: string;
 };
 
 type PullOwnedAnswer = { ok: true } | { ok: false; retry: boolean; error: string };
@@ -7414,7 +7414,7 @@ export class Agent extends DurableObject<Env> {
     number: number;
     branch: string;
     attempts?: number;
-    opened?: true;
+    nodeId?: string;
   }): Promise<PullOwnedAnswer> {
     this.ownerOnly();
 
@@ -7443,7 +7443,7 @@ export class Agent extends DurableObject<Env> {
 
     const recorded = await this.ctx.storage.get<string | string[]>([
       homeKey(publicId),
-      ...(claim.opened ? [] : [childBranchKey(publicId)]),
+      ...(claim.nodeId === undefined ? [childBranchKey(publicId)] : []),
     ]);
 
     const home = recorded.get(homeKey(publicId));
@@ -7467,7 +7467,7 @@ export class Agent extends DurableObject<Env> {
             branch,
           });
 
-    if (!claim.opened) {
+    if (claim.nodeId === undefined) {
       const handed = recorded.get(childBranchKey(publicId));
       const assigned = Array.isArray(handed) ? handed : [branchFor(publicId)];
 
@@ -7476,35 +7476,41 @@ export class Agent extends DurableObject<Env> {
           `${repository}#${number} is not on a branch this session was given, so it does not own it.`,
           { session: publicId, pull: `${repository}#${number}`, branch },
         );
-
-      const verified = await this.pullHeadIs(repository, number, branch);
-
-      if (verified === "unknown")
-        return {
-          ok: false as const,
-          retry: true as const,
-          error: `GitHub could not confirm ${repository}#${number} is on ${branch}; retry the claim.`,
-        };
-
-      if (verified === "missing" && (claim.attempts ?? 0) < PULL_OWNED_ATTEMPTS)
-        return {
-          ok: false as const,
-          retry: true as const,
-          error: `GitHub does not report ${repository}#${number} yet; retry the claim.`,
-        };
-
-      if (verified === "missing" || verified === "closed")
-        return this.refusePullOwned(
-          `${repository}#${number} is not an open pull request on ${branch}.`,
-          { session: publicId, pull: `${repository}#${number}`, branch },
-        );
-
-      if (verified === "foreign")
-        return this.refusePullOwned(
-          `${repository}#${number} was not opened by this App, so it is not this session's.`,
-          { session: publicId, pull: `${repository}#${number}`, branch },
-        );
     }
+
+    const verified = await this.pullHeadIs(repository, number, branch, claim.nodeId);
+
+    if (verified === "unknown")
+      return {
+        ok: false as const,
+        retry: true as const,
+        error: `GitHub could not verify ${repository}#${number}; retry the claim.`,
+      };
+
+    if (verified === "missing" && (claim.attempts ?? 0) < PULL_OWNED_ATTEMPTS)
+      return {
+        ok: false as const,
+        retry: true as const,
+        error: `GitHub does not report ${repository}#${number} yet; retry the claim.`,
+      };
+
+    if (verified === "missing" || verified === "closed")
+      return this.refusePullOwned(
+        `${repository}#${number} is not an open pull request on ${branch}.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
+
+    if (verified === "foreign")
+      return this.refusePullOwned(
+        `${repository}#${number} was not opened by this App, so it is not this session's.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
+
+    if (verified === "different")
+      return this.refusePullOwned(
+        `GitHub reports a different pull request at ${repository}#${number}.`,
+        { session: publicId, pull: `${repository}#${number}`, branch },
+      );
 
     const raced = await this.pullOwnerAt(key);
 
@@ -7551,7 +7557,8 @@ export class Agent extends DurableObject<Env> {
     repository: string,
     number: number,
     branch: string,
-  ): Promise<"yes" | "missing" | "closed" | "foreign" | "unknown"> {
+    nodeId?: string,
+  ): Promise<"yes" | "missing" | "closed" | "foreign" | "different" | "unknown"> {
     const head = await Effect.runPromise(
       Effect.flatMap(GitHub, (github) => github.pullHead(repository, number)).pipe(
         Effect.provide(this.services),
@@ -7571,6 +7578,8 @@ export class Agent extends DurableObject<Env> {
     if (head.kind === "failed") return head.status === 404 ? "missing" : "unknown";
 
     const pull = head.value;
+
+    if (nodeId !== undefined) return pull.nodeId === nodeId ? "yes" : "different";
 
     if (!pull.open || pull.ref !== branch || pull.repository !== repository.toLowerCase())
       return "closed";
@@ -9522,7 +9531,7 @@ export class Agent extends DurableObject<Env> {
         number: record.number,
         branch: record.branch ?? "",
         attempts: (record.attempts ?? 0) + 1,
-        ...(record.opened && { opened: record.opened }),
+        ...(record.nodeId !== undefined && { nodeId: record.nodeId }),
       });
 
       return {
@@ -13673,12 +13682,17 @@ export class Agent extends DurableObject<Env> {
       }
     }
 
+    let nodeId: string | undefined;
+
     const reply = await this.githubExecute(input, {
       ...options,
       caller: id,
       parentOf: (session) => this.sessionParent(session),
 
       ...(this.role === "session" && {
+        onPullOpened: (openedNodeId) => {
+          nodeId = openedNodeId;
+        },
         authority: async (repository, number, caller) => {
           const own = this.adopted?.publicId;
 
@@ -13711,7 +13725,7 @@ export class Agent extends DurableObject<Env> {
         number,
         branch: input.operation.branch,
         at: Date.now(),
-        opened: true,
+        ...(nodeId !== undefined && { nodeId }),
       };
 
       const records = {
