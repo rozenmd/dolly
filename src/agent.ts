@@ -15622,8 +15622,11 @@ export class Agent extends DurableObject<Env> {
     return this.gitAppAnswer("git_facts_failed", () =>
       Effect.gen({ self: this }, function* () {
         const github = yield* GitHub;
-        const { defaultBranch } = yield* github.authorize(input.repository, false);
-        const allowWorkflowPush = yield* github.workflowPushAllowed(input.repository);
+        const { defaultBranch, repositoryId } = yield* github.authorize(input.repository, false);
+
+        const allowWorkflowPush =
+          repositoryId !== undefined &&
+          repositoryId === (yield* github.workflowPushRepositoryId(input.repository));
 
         return {
           ok: true as const,
@@ -15659,7 +15662,7 @@ export class Agent extends DurableObject<Env> {
       else console.error(event, exceptionDetails(error));
 
       if (error instanceof OperationError && error.operation === "github.token.workflows")
-        return { ok: false, code: "workflows_permission", message: error.message };
+        return { ok: false, code: "workflows_refused", message: error.message };
 
       return {
         ok: false,

@@ -53,7 +53,7 @@ export type GitPolicy = { public: false } | { public: true; repositories: KnownR
 
 export type GitRefusal =
   | { ok: false; code: "not_connected" | "failed" }
-  | { ok: false; code: "workflows_permission"; message: string };
+  | { ok: false; code: "workflows_refused"; message: string };
 
 export type GitGrantResult = { ok: true; grant: GitGrant } | GitRefusal;
 
@@ -331,7 +331,7 @@ export async function gitTransport(
           });
 
           if (!elevated.ok)
-            return elevated.code === "workflows_permission"
+            return elevated.code === "workflows_refused"
               ? pushRefusal(elevated.message, checked.sideband)
               : failure();
 

@@ -79,7 +79,7 @@ export const EnrolledRepository = Schema.Struct({
   defaultBranch: Schema.String,
   private: Schema.Boolean,
   description: Schema.NullOr(Schema.String),
-  allowWorkflowPush: Schema.optional(Schema.Boolean),
+  workflowPushRepositoryId: Schema.optional(Schema.Int),
 });
 
 export const GitHubSetup = Schema.Struct({
