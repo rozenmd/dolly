@@ -15610,7 +15610,7 @@ export class Agent extends DurableObject<Env> {
     return this.gitAppAnswer("git_grant_failed", () =>
       Effect.gen({ self: this }, function* () {
         const authorized = yield* Effect.flatMap(GitHub, (github) =>
-          github.authorize(input.repository, input.write, input.workflows),
+          github.authorize(input.repository, input.write, input.workflowRepositoryId),
         );
 
         return { ok: true as const, grant: { token: authorized.token } };
@@ -15630,7 +15630,10 @@ export class Agent extends DurableObject<Env> {
 
         return {
           ok: true as const,
-          facts: { defaultBranch, ...(allowWorkflowPush && { allowWorkflowPush: true as const }) },
+          facts: {
+            defaultBranch,
+            ...(allowWorkflowPush && { workflowRepositoryId: repositoryId }),
+          },
         };
       }),
     );

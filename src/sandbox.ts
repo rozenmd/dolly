@@ -1540,7 +1540,7 @@ export class Sandbox extends DurableObject<Env> {
     if (pinned(checkout, input.repository) || (input.write && checkout.readOnly))
       return { ok: false, code: "failed" };
 
-    if (input.workflows) return this.mintGrant("owner", input);
+    if (input.workflowRepositoryId !== undefined) return this.mintGrant("owner", input);
 
     const scope = input.write ? "write" : "read";
     const now = Date.now();

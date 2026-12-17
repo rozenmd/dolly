@@ -41,13 +41,13 @@ function readOnlyDestination(method: string, url: URL) {
   );
 }
 
-export type GitGrantRequest = { repository: string; write: boolean; workflows?: true };
+export type GitGrantRequest = { repository: string; write: boolean; workflowRepositoryId?: number };
 
 export type GitFactsRequest = { repository: string };
 
 export type GitGrant = { token: string };
 
-export type GitFacts = { defaultBranch: string; allowWorkflowPush?: true };
+export type GitFacts = { defaultBranch: string; workflowRepositoryId?: number };
 
 export type GitPolicy = { public: false } | { public: true; repositories: KnownRepository[] };
 
@@ -323,11 +323,11 @@ export async function gitTransport(
           return pushRefusal(refusal, checked.sideband);
         }
 
-        if (read.facts.allowWorkflowPush) {
+        if (read.facts.workflowRepositoryId !== undefined) {
           const elevated = await deps.grant({
             repository: workspace.repository,
             write: true,
-            workflows: true,
+            workflowRepositoryId: read.facts.workflowRepositoryId,
           });
 
           if (!elevated.ok)

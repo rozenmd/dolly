@@ -5091,6 +5091,7 @@ it("isolates workflow push permissions from ordinary grants and keeps the existi
   let appHasGrant = false;
   let repoId = 101;
   let pauseElevatedLookup = false;
+  let toggleDuringMint = false;
 
   mockFetch(async (input, init) => {
     const url = new URL(String(input));
@@ -5120,6 +5121,12 @@ it("isolates workflow push permissions from ordinary grants and keeps the existi
 
       if (mode === "workflows" && !appHasGrant)
         return Response.json({ message: "Permissions are not granted" }, { status: 422 });
+
+      if (mode === "workflows" && toggleDuringMint) {
+        toggleDuringMint = false;
+        expect((await setWorkflowPush(repository, false)).status).toBe(200);
+        expect((await setWorkflowPush(repository, true)).status).toBe(200);
+      }
 
       return Response.json({
         token: `${body.repository_ids?.[0] ?? body.repositories?.[0]}:${mode}`,
@@ -5195,7 +5202,7 @@ it("isolates workflow push permissions from ordinary grants and keeps the existi
     status: 403,
     text: expect.stringContaining("no longer enabled"),
   });
-  expect(await sandbox.gitGrant({ repository, write: true, workflows: true })).toEqual({
+  expect(await sandbox.gitGrant({ repository, write: true, workflowRepositoryId: 101 })).toEqual({
     ok: false,
     code: "workflows_refused",
     message: expect.stringContaining("no longer enabled"),
@@ -5218,10 +5225,34 @@ it("isolates workflow push permissions from ordinary grants and keeps the existi
   ]);
 
   expect((await setWorkflowPush(repository, true)).status).toBe(200);
+  toggleDuringMint = true;
+  expect(await push()).toMatchObject({
+    status: 403,
+    text: expect.stringContaining("no longer enabled"),
+  });
   expect((await push()).status).toBe(200);
   expect(minted.slice(4)).toEqual([
     { repository_ids: [101], permissions: { ...codePermissions, workflows: "write" } },
+    { repository_ids: [101], permissions: { ...codePermissions, workflows: "write" } },
   ]);
+
+  await runInDurableObject(sandbox, (instance) => {
+    const mintPolicy = instance["mintPolicy"].bind(instance);
+
+    instance["mintPolicy"] = async (host: string, input: GitFactsRequest) => {
+      const policy = await mintPolicy(host, input);
+
+      repoId = 202;
+      expect((await setWorkflowPush(repository, true)).status).toBe(200);
+
+      return policy;
+    };
+  });
+  expect(await push()).toMatchObject({
+    status: 403,
+    text: expect.stringContaining("no longer enabled"),
+  });
+  expect(minted).toHaveLength(6);
   expect(
     await (
       await execute({

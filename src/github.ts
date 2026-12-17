@@ -1527,7 +1527,7 @@ function makeGitHub(
   const tokenFor = Effect.fn("GitHub.token")(function* (
     connected: typeof Connected.Type,
     repository: string,
-    scope: "read" | "write" | "code" | { workflowRepositoryId: number },
+    scope: "read" | "write" | "code" | { workflowRepositoryId: number; grantVersion: number },
     allowed?: readonly string[],
   ) {
     const owner = repository.split("/")[0];
@@ -1549,13 +1549,13 @@ function makeGitHub(
           }
         : {
             key: `${workflowTokenPrefix(repository)}${scope.workflowRepositoryId}`,
+            grantVersion: scope.grantVersion,
             body: {
               repository_ids: [scope.workflowRepositoryId],
               permissions: { ...GITHUB_APP_CODE_PERMISSIONS, workflows: "write" },
             },
           };
 
-    const grantVersion = workflowGrantVersion;
     const key = request.key;
     const cached = tokens.get(key);
 
@@ -1599,7 +1599,7 @@ function makeGitHub(
         details: null,
       });
 
-    if (!("repository_ids" in request.body) || grantVersion === workflowGrantVersion)
+    if (request.grantVersion === undefined || request.grantVersion === workflowGrantVersion)
       tokens.set(key, { value: result.token, expires });
 
     return result.token;
@@ -4350,15 +4350,11 @@ function makeGitHub(
   const authorize = Effect.fn("GitHub.authorize")(function* (
     repository: string,
     write: boolean,
-    workflows?: true,
+    workflowRepositoryId?: number,
   ) {
     const connected = yield* read();
 
     const grantVersion = workflowGrantVersion;
-
-    const workflowRepositoryId = workflows
-      ? yield* workflowPushRepositoryId(repository)
-      : undefined;
 
     const refused = () =>
       new OperationError({
@@ -4368,12 +4364,20 @@ function makeGitHub(
         details: null,
       });
 
-    if (workflows && (!write || workflowRepositoryId === undefined)) return yield* refused();
+    if (
+      workflowRepositoryId !== undefined &&
+      (!write || (yield* workflowPushRepositoryId(repository)) !== workflowRepositoryId)
+    )
+      return yield* refused();
 
     const token = yield* tokenFor(
       connected,
       repository,
-      workflowRepositoryId === undefined ? (write ? "code" : "read") : { workflowRepositoryId },
+      workflowRepositoryId === undefined
+        ? write
+          ? "code"
+          : "read"
+        : { workflowRepositoryId, grantVersion },
     );
 
     const info = yield* api(`/repos/${repository}`, token).pipe(
@@ -4381,7 +4385,7 @@ function makeGitHub(
     );
 
     if (
-      workflows &&
+      workflowRepositoryId !== undefined &&
       (info.id !== workflowRepositoryId ||
         (yield* workflowPushRepositoryId(repository)) !== workflowRepositoryId ||
         grantVersion !== workflowGrantVersion)
