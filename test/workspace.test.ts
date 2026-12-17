@@ -297,6 +297,16 @@ it("uses only the ordinary local checkout helper, with separately quoted argumen
   );
 });
 
+it("keeps read-only checkouts pinned to the configured ref", () => {
+  const config = workspaceConfig({ repository: "owner/repo", ref: "commit-id" }, "42", {
+    readOnly: true,
+  });
+
+  expect(checkoutScript(config)).toBe(
+    "DOLLY_CHECKOUT_BASE_ONLY=1 sh /usr/local/lib/dolly-checkout.sh 'http://github.workspace/owner/repo.git' 'commit-id' 'dolly/session-42'",
+  );
+});
+
 it("limits local workspace diagnostics to read-only metadata and no process arguments", () => {
   expect(checkoutDiagnosticsScript).toContain("ps -eo pid,ppid,stat,etime,comm");
   expect(checkoutDiagnosticsScript).toContain("stat /workspace/repo/.git/index.lock");

@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import * as Effect from "effect/Effect";
-import { CHECKPOINT_TIMEOUT_MS, checkoutDiagnosticsScript } from "../src/workspace";
+import { CHECKPOINT_TIMEOUT_MS, checkoutDiagnosticsScript, checkoutScript } from "../src/workspace";
 import type { Sandbox } from "../src/sandbox";
 
 const config = {
@@ -483,19 +483,39 @@ it("tells the next repository tool, once, that a restart discarded unsaved chang
   });
 });
 
-it("says the checkout was recreated when unsaved work is lost before any save exists", async () => {
-  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
-  await runInDurableObject(sandbox, async (instance, state) => {
-    const container = fakeContainer();
-    withContainer(instance, state, container);
-    await instance.prepare(config);
-    await instance.run("git commit --allow-empty -m unpushed");
-    container.running = false;
+it.each(["main", "origin/dolly/test"])(
+  "names the actual checkout source %s when a cold restart discards unsaved work",
+  async (source) => {
+    const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+    await runInDurableObject(sandbox, async (instance, state) => {
+      const container = fakeContainer();
+      withContainer(instance, state, container);
+      let checkouts = 0;
+      Object.assign(instance, {
+        execute: (command: string) =>
+          Effect.sync(() => {
+            const checkout = command === checkoutScript(config);
 
-    const { restored } = await instance.prepare(config);
+            if (checkout) checkouts++;
 
-    expect(container.starts).toEqual([expect.objectContaining({ image: "sandbox-image" })]);
-    expect(restored).toContain("WORKSPACE RESTARTED");
-    expect(restored).toContain("recreated from main");
-  });
-});
+            return {
+              stdout: checkout ? `checkout-source: ${checkouts === 1 ? config.ref : source}\n` : "",
+              stderr: "",
+              exitCode: 0,
+            };
+          }),
+      });
+      await instance.prepare(config);
+      await instance.run("git commit --allow-empty -m unpushed");
+      container.running = false;
+
+      const { restored } = await instance.prepare(config);
+
+      expect(checkouts).toBe(2);
+      expect(container.starts).toEqual([expect.objectContaining({ image: "sandbox-image" })]);
+      expect(restored).toContain("WORKSPACE RESTARTED");
+      expect(restored).toContain(`recreated from ${source}.`);
+      expect((await instance.prepare(config)).restored).toBeUndefined();
+    });
+  },
+);

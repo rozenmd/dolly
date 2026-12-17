@@ -337,7 +337,7 @@ function checkoutNote(checkout: ChildCheckout) {
     case "shared":
       return `You share your parent's checkout of ${checkout.repository} (the same sandbox, on branch ${checkout.branch}): you see its uncommitted changes and it sees yours, so don't reset or rewrite work you didn't make.`;
     case "isolated":
-      return `You work in your own checkout of ${checkout.repository} on branch ${checkout.branch}, cloned fresh from ${checkout.ref}: you can't see the parent's unpushed changes.`;
+      return `You work in your own checkout of ${checkout.repository} on branch ${checkout.branch}, starting from origin/${checkout.branch} if it exists, otherwise from ${checkout.ref}: you can't see the parent's unpushed changes.`;
     case "read-only":
       return `You have a read-only checkout of ${checkout.repository} at ${checkout.ref}: investigate and report, don't try to change files, commit or push.`;
     case "none":

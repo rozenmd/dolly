@@ -65,6 +65,45 @@ with tempfile.TemporaryDirectory() as temporary:
             run("sh", sys.argv[1], "invalid-remote", "invalid-ref", "other-branch", str(workspace))
             assert (repo / "tracked").read_text() == "dirty work"
             assert (repo / ".git/index").read_bytes() == before
+        branch = "feature/fixture"
+        git("checkout", "-b", branch)
+        git("commit", "--allow-empty", "-m", "pushed PR head")
+        pushed = git("rev-parse", "HEAD")
+        git("push", str(root / "remote.git"), branch)
+        initial = root / "initial"
+        initial.mkdir()
+        source = run("sh", sys.argv[1], remote, "main", branch, str(initial))
+        def local(workspace, *args):
+            return run("git", "-C", str(workspace / "repo"), *args)
+        def checkout_state(workspace, output):
+            return (
+                local(workspace, "rev-parse", "HEAD"),
+                local(workspace, "for-each-ref", "--format=%(upstream:short)", "refs/heads/" + branch),
+                local(workspace, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/" + branch),
+                local(workspace, "rev-parse", "origin/main"),
+                output.splitlines()[-1],
+            )
+        initial_state = checkout_state(initial, source)
+        local(initial, "commit", "--allow-empty", "-m", "local-only work")
+        local_head = local(initial, "rev-parse", "HEAD")
+        git("commit", "--allow-empty", "-m", "advanced PR head")
+        advanced = git("rev-parse", "HEAD")
+        git("push", str(root / "remote.git"), branch)
+        resumed = run("sh", sys.argv[1], remote, "main", branch, str(initial))
+        assert local(initial, "rev-parse", "HEAD") == local_head
+        cold = root / "cold"
+        cold.mkdir()
+        source = run("sh", sys.argv[1], remote, "main", branch, str(cold))
+        cold_state = checkout_state(cold, source)
+        def expected_checkout(head):
+            return (head, "origin/" + branch, head, latest, "checkout-source: origin/" + branch)
+        assert (initial_state, cold_state) == (expected_checkout(pushed), expected_checkout(advanced)), (initial_state, cold_state)
+        assert resumed == "checkout-source: origin/" + branch
+        pinned = root / "pinned"
+        pinned.mkdir()
+        run("sh", sys.argv[1], remote, first, branch, str(pinned), env={**os.environ, "DOLLY_CHECKOUT_BASE_ONLY": "1"})
+        assert local(pinned, "rev-parse", "HEAD") == first
+        assert local(pinned, "for-each-ref", "--format=%(upstream:short)", "refs/heads/" + branch) == ""
         # History that takes too long to fetch falls back to the latest commit only.
         fake = root / "fake-bin"
         fake.mkdir()

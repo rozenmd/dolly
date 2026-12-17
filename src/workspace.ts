@@ -372,7 +372,9 @@ exit 0`;
 export function checkoutScript(config: WorkspaceConfig) {
   const remote = shellQuote(`http://github.workspace/${config.repository}.git`);
 
-  return `sh /usr/local/lib/dolly-checkout.sh ${remote} ${shellQuote(config.ref)} ${shellQuote(config.branch)}`;
+  const baseOnly = config.readOnly ? "DOLLY_CHECKOUT_BASE_ONLY=1 " : "";
+
+  return `${baseOnly}sh /usr/local/lib/dolly-checkout.sh ${remote} ${shellQuote(config.ref)} ${shellQuote(config.branch)}`;
 }
 
 export const PUSH_SCAN_LIMIT = 24_000;

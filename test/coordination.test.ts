@@ -1253,7 +1253,7 @@ it("shares the parent's checkout by default and isolates it on request", async (
   await expect
     .poll(() => briefing(isolated.id))
     .toContain(
-      `You work in your own checkout of octocat/project on branch dolly/session-${isolated.id}, cloned fresh from main`,
+      `You work in your own checkout of octocat/project on branch dolly/session-${isolated.id}, starting from origin/dolly/session-${isolated.id} if it exists, otherwise from main`,
     );
   await expect
     .poll(() => briefing(asked.id))

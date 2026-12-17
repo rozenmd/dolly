@@ -917,6 +917,12 @@ export class Sandbox extends DurableObject<Env> {
         ...context,
         elapsedMs: Date.now() - started,
       });
+
+      const branchSource = `origin/${config.branch}`;
+
+      return result.stdout.trimEnd().split("\n").at(-1) === `checkout-source: ${branchSource}`
+        ? branchSource
+        : config.ref;
     }).pipe(
       Effect.onError((cause) =>
         Effect.gen({ self: this }, function* () {
@@ -1287,7 +1293,15 @@ export class Sandbox extends DurableObject<Env> {
     }
 
     yield* this.setupStatus("checkout");
-    yield* this.checkout(config);
+    const source = yield* this.checkout(config);
+    yield* attempt("workspace.restore.source", () =>
+      this.ctx.storage.transaction(async (tx) => {
+        const restore = await tx.get<WorkspaceRestore>("workspace:restored");
+
+        if (restore && !restore.snapshot && restore.ref !== source)
+          await tx.put("workspace:restored", { ...restore, ref: source });
+      }),
+    );
     yield* this.setupStatus("installing");
     this.prepared = true;
     this.startDependencySetup(container);
