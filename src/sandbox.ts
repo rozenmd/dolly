@@ -425,7 +425,7 @@ type CheckoutCacheProvenance = { generation: string; source: CheckoutCacheSource
 
 type StoredWorkspaceSetup = WorkspaceSetup & { cacheCheckout?: CheckoutCacheProvenance };
 
-const checkoutGenerationLabel = "dolly-checkout-generation";
+const checkoutGenerationLabel = "checkout-gen";
 
 function checkoutSource(config: WorkspaceConfig, output: string) {
   const lines = output.trimEnd().split("\n");
@@ -545,7 +545,7 @@ export class Sandbox extends DurableObject<Env> {
   private readonly detachable = new Map<string, Detachable>();
   private dependencySetup: Promise<void> | undefined;
   private dependencyIntercepting = false;
-  private cacheCheckout?: CheckoutCacheProvenance;
+  private cacheCheckout?: { provenance: CheckoutCacheProvenance; readOnly?: true };
   private dependencyAbort: AbortController | undefined;
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
@@ -847,14 +847,14 @@ export class Sandbox extends DurableObject<Env> {
               setup?.state === "installing" &&
               provenance
             ) {
-              if (this.cacheCheckout?.generation !== provenance.generation) {
+              if (this.cacheCheckout?.provenance.generation !== provenance.generation) {
                 const info = yield* attempt("workspace.cache.generation", () =>
                   container.inspect(),
                 ).pipe(Effect.orElseSucceed(() => null));
 
                 this.cacheCheckout =
                   info?.labels[checkoutGenerationLabel] === provenance.generation
-                    ? provenance
+                    ? { provenance, readOnly: true }
                     : undefined;
               }
             }
@@ -1090,7 +1090,7 @@ export class Sandbox extends DurableObject<Env> {
     return attempt("workspace.setup.status", () =>
       this.ctx.storage.put<StoredWorkspaceSetup>("workspace:setup", {
         ...status,
-        ...(this.cacheCheckout && { cacheCheckout: this.cacheCheckout }),
+        ...(this.cacheCheckout && { cacheCheckout: this.cacheCheckout.provenance }),
       }),
     ).pipe(
       Effect.tap(() =>
@@ -1275,7 +1275,7 @@ export class Sandbox extends DurableObject<Env> {
   private installDependencies = Effect.fn("Sandbox.installDependencies")(function* (
     this: Sandbox,
     container: Container,
-    source?: CheckoutCacheSource,
+    cache?: Sandbox["cacheCheckout"],
   ) {
     const started = Date.now();
 
@@ -1285,7 +1285,7 @@ export class Sandbox extends DurableObject<Env> {
 
     if (!workspace) return undefined;
 
-    const token = source ? crypto.randomUUID() : undefined;
+    const token = cache ? crypto.randomUUID() : undefined;
 
     const ordinaryOutbound = this.loopback.WorkspaceOutbound({
       props: { ...workspace, sandbox: String(this.ctx.id) },
@@ -1296,7 +1296,10 @@ export class Sandbox extends DurableObject<Env> {
           props: {
             ...workspace,
             dependencyCacheToken: token,
-            ...(source === "branch" && { dependencyCacheBranch: workspace.branch }),
+            ...(cache?.provenance.source === "branch" && {
+              dependencyCacheBranch: workspace.branch,
+            }),
+            ...(cache?.readOnly && { dependencyCacheReadOnly: true }),
             sandbox: String(this.ctx.id),
           },
         })
@@ -1359,12 +1362,12 @@ export class Sandbox extends DurableObject<Env> {
     if (this.dependencySetup) return;
 
     const controller = new AbortController();
-    const source = this.cacheCheckout?.source;
+    const cache = this.cacheCheckout;
     this.dependencyAbort = controller;
 
     this.dependencySetup = Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-        const warning = yield* this.installDependencies(container, source).pipe(
+        const warning = yield* this.installDependencies(container, cache).pipe(
           Effect.catchCause((cause) => Effect.succeed(setupFailure(cause))),
         );
 
@@ -1460,7 +1463,7 @@ export class Sandbox extends DurableObject<Env> {
     yield* this.recordRestore(config, null, source.notice);
 
     if (initialization !== previousInitialization && initialization?.freshCheckout && source.cache)
-      this.cacheCheckout = { generation: initialization.id, source: source.cache };
+      this.cacheCheckout = { provenance: { generation: initialization.id, source: source.cache } };
 
     yield* this.setupStatus("installing");
     this.prepared = true;

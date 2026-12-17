@@ -76,6 +76,10 @@ it("times real initialization steps, process launch and live-container reconnect
 
       if (!initialization) throw new Error("Missing initialization timings");
 
+      expect(await state.container?.inspect()).toMatchObject({
+        labels: { "checkout-gen": initialization.id },
+      });
+
       expect(initialization.steps.map((step) => step.operation)).toEqual([
         "workspace.read",
         "workspace.snapshot.read",

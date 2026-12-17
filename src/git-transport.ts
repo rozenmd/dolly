@@ -362,6 +362,7 @@ export class WorkspaceOutbound extends WorkerEntrypoint<
   WorkspaceConfig & {
     dependencyCacheToken?: string;
     dependencyCacheBranch?: string;
+    dependencyCacheReadOnly?: true;
     sandbox?: string;
   }
 > {

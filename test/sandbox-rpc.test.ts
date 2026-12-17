@@ -343,6 +343,22 @@ function fakeContainer() {
       };
     },
     start(options: Parameters<Container["start"]>[0]) {
+      const labels = Object.entries(options?.labels ?? {});
+      const utf8 = new TextEncoder();
+
+      if (
+        labels.length > 10 ||
+        labels.some(
+          ([name, value]) =>
+            !name ||
+            utf8.encode(name).length > 16 ||
+            utf8.encode(value).length > 64 ||
+            /\p{Cc}/u.test(name) ||
+            /\p{Cc}/u.test(value),
+        )
+      )
+        throw new Error("Invalid container labels");
+
       starts.push(options);
       container.running = true;
     },
@@ -923,7 +939,7 @@ it.each([
       if (source)
         container.start({
           image: "sandbox-image",
-          labels: { "dolly-checkout-generation": generation },
+          labels: { "checkout-gen": generation },
         });
 
       if (source === "restart") {
@@ -957,11 +973,12 @@ it.each([
 
     const authorizedSource = source === "resume" || source === "rebind" ? "base" : source;
 
-    expect(accesses).toEqual([
+    const expected =
       authorizedSource === "base" || authorizedSource === "branch"
         ? authorized[authorizedSource]
-        : denied,
-    ]);
+        : denied;
+
+    expect(accesses).toEqual([source === "resume" ? { ...expected, put: 405 } : expected]);
     expect(await (await env.DEPENDENCY_CACHE.get(baseKey))?.text()).toBe("base archive");
 
     const setup = await state.storage.get<{
@@ -970,7 +987,7 @@ it.each([
 
     if (authorizedSource === "base" || authorizedSource === "branch")
       expect(setup?.cacheCheckout).toEqual({
-        generation: (await container.inspect()).labels["dolly-checkout-generation"],
+        generation: (await container.inspect()).labels["checkout-gen"],
         source: authorizedSource,
       });
     else expect(setup?.cacheCheckout).toBeUndefined();
