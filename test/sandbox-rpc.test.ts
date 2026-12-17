@@ -5,7 +5,9 @@ import * as Effect from "effect/Effect";
 import {
   CHECKPOINT_TIMEOUT_MS,
   checkoutDiagnosticsScript,
+  restoreNotice,
   type WorkspaceSetup,
+  type WorkspaceSnapshot,
 } from "../src/workspace";
 import type { Sandbox } from "../src/sandbox";
 
@@ -513,7 +515,7 @@ const stopped = "exec() cannot be called on a container that is not running.";
 const notStarted = "The container has not been started";
 const restoreSnapshot = { id: "fixture-snapshot", turnId: "fixture-turn", savedAt: 1 };
 
-const pendingUnsaved = { since: 2, restoringSnapshotId: restoreSnapshot.id };
+const unsavedSince = 2;
 
 const restoreOptions = {
   containerSnapshot: { id: restoreSnapshot.id },
@@ -527,7 +529,7 @@ async function restoringContainer(instance: Sandbox, state: DurableObjectState) 
   withContainer(instance, state, container);
   await state.storage.put("workspace", config);
   await state.storage.put("snapshot:checkpoint", restoreSnapshot);
-  await state.storage.put("workspace:unsaved", 2);
+  await state.storage.put("workspace:unsaved", unsavedSince);
   await state.storage.put("workspace:setup", { state: "ready", updatedAt: 1 });
 
   return container;
@@ -554,7 +556,7 @@ it("retries a stopped restore with the same snapshot, announces it only after va
     const result = await instance.prepare(config);
     expect(result.restored).toContain("WORKSPACE RESTORED");
     expect(noticeDuringProbe).toEqual([undefined, undefined]);
-    expect(unsavedDuringProbe).toEqual([pendingUnsaved, pendingUnsaved]);
+    expect(unsavedDuringProbe).toEqual([unsavedSince, unsavedSince]);
     expect(await state.storage.get("workspace:unsaved")).toBeUndefined();
     expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
 
@@ -613,8 +615,8 @@ it.each([
           ),
         },
       });
-      expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
-      expect(await state.storage.get("workspace:unsaved")).toEqual(pendingUnsaved);
+      expect(await state.storage.get("snapshot:checkpoint")).toMatchObject(restoreSnapshot);
+      expect(await state.storage.get("workspace:unsaved")).toBe(unsavedSince);
       expect(await state.storage.get("workspace:restored")).toBeUndefined();
       expect(container.running).toBe(false);
       expect(container.starts).toEqual([restoreOptions, restoreOptions]);
@@ -660,7 +662,7 @@ it.each([
       expect(container.commands).toEqual([restoreProbe, restoreProbe]);
       expect(await state.storage.get("workspace:setup")).toEqual(priorSetup);
       expect(await state.storage.get("workspace:restored")).toBeUndefined();
-      expect(await state.storage.get("workspace:unsaved")).toEqual(pendingUnsaved);
+      expect(await state.storage.get("workspace:unsaved")).toBe(unsavedSince);
 
       const recovered = await instance.prepare(config);
 
@@ -677,6 +679,38 @@ it.each([
     });
   },
 );
+
+it("keeps the failed restore records readable by the previous Worker", async () => {
+  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+  await runInDurableObject(sandbox, async (instance, state) => {
+    const container = await restoringContainer(instance, state);
+    container.runCommand = async () => {
+      throw new Error(notStarted);
+    };
+
+    await expect(instance.prepare(config)).rejects.toMatchObject({
+      operation: "workspace.restore",
+    });
+    const since = await state.storage.get<number>("workspace:unsaved");
+    const snapshot = await state.storage.get<WorkspaceSnapshot>("snapshot:checkpoint");
+
+    expect(since).toBe(unsavedSince);
+    expect(snapshot).toEqual({ ...restoreSnapshot, pendingRestoreSince: unsavedSince });
+
+    if (!since || !snapshot) throw new Error("Missing restore records");
+
+    const notice = restoreNotice({
+      restoredAt: 3,
+      unsavedSince: since,
+      snapshot,
+      ref: config.ref,
+      branch: config.branch,
+    });
+
+    expect(notice).toContain(`snapshot ${restoreSnapshot.id}`);
+    expect(notice).toContain(new Date(unsavedSince).toISOString());
+  });
+});
 
 it("reports a validated restore exactly once after the Sandbox object is evicted", async () => {
   const name = crypto.randomUUID();

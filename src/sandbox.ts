@@ -4,7 +4,6 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Semaphore from "effect/Semaphore";
 import {
   GIT_GRANT_IDLE_MS,
@@ -146,7 +145,7 @@ type InitializationTiming = {
   elapsedMs?: number;
 };
 
-type UnsavedWorkspace = number | { since: number; restoringSnapshotId: string };
+type WorkspaceCheckpoint = WorkspaceSnapshot & { pendingRestoreSince?: number };
 
 type ContainerInitialization = InitializationTiming & {
   id: string;
@@ -641,7 +640,7 @@ export class Sandbox extends DurableObject<Env> {
           initialization,
           "workspace.snapshot.read",
           attempt("workspace.snapshot.read", () =>
-            this.ctx.storage.get<WorkspaceSnapshot>("snapshot:checkpoint"),
+            this.ctx.storage.get<WorkspaceCheckpoint>("snapshot:checkpoint"),
           ),
         );
 
@@ -649,23 +648,31 @@ export class Sandbox extends DurableObject<Env> {
         let prepared = false;
         restoreId = snapshot?.id;
 
-        const unsaved = snapshot
+        const unsavedSince = snapshot
           ? yield* attempt("workspace.unsaved", () =>
-              this.ctx.storage.get<UnsavedWorkspace>("workspace:unsaved"),
+              this.ctx.storage.get<number>("workspace:unsaved"),
             )
           : undefined;
 
-        let pendingRestore =
-          unsaved && !Predicate.isNumber(unsaved) ? unsaved.restoringSnapshotId : undefined;
-
         initialization.restoringSnapshot = Boolean(
-          snapshot && (!wasRunning || pendingRestore === snapshot.id),
+          snapshot &&
+          (!wasRunning ||
+            (unsavedSince !== undefined && snapshot.pendingRestoreSince === unsavedSince)),
         );
 
         const start = Effect.gen({ self: this }, function* () {
-          if (snapshot && unsaved && pendingRestore !== snapshot.id) {
-            yield* this.markUnsaved(snapshot.id);
-            pendingRestore = snapshot.id;
+          if (
+            snapshot &&
+            unsavedSince !== undefined &&
+            snapshot.pendingRestoreSince !== unsavedSince
+          ) {
+            yield* attempt("workspace.snapshot.pending", () =>
+              this.ctx.storage.put("snapshot:checkpoint", {
+                ...snapshot,
+                pendingRestoreSince: unsavedSince,
+              }),
+            );
+            snapshot.pendingRestoreSince = unsavedSince;
           }
 
           yield* attempt("workspace.start", () =>
@@ -1029,10 +1036,14 @@ export class Sandbox extends DurableObject<Env> {
       this.permit.withPermit(
         Effect.gen({ self: this }, function* () {
           const previous = yield* attempt("workspace.snapshot.read", () =>
-            this.ctx.storage.get<WorkspaceSnapshot>("snapshot:checkpoint"),
+            this.ctx.storage.get<WorkspaceCheckpoint>("snapshot:checkpoint"),
           );
 
-          if (previous?.turnId === turnId) return previous;
+          if (previous?.turnId === turnId) {
+            const { pendingRestoreSince: _, ...snapshot } = previous;
+
+            return snapshot;
+          }
 
           if (!this.ctx.container?.running) return null;
           const container = yield* this.container();
@@ -1134,36 +1145,34 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  private markUnsaved(restoringSnapshotId?: string) {
+  private markUnsaved() {
     return attempt("workspace.unsaved", () =>
       this.ctx.storage.transaction(async (tx) => {
-        const unsaved = await tx.get<UnsavedWorkspace>("workspace:unsaved");
-
-        if (!restoringSnapshotId) {
-          if (!unsaved) await tx.put("workspace:unsaved", Date.now());
-        } else if (
-          unsaved &&
-          (Predicate.isNumber(unsaved) || unsaved.restoringSnapshotId !== restoringSnapshotId)
-        ) {
-          await tx.put("workspace:unsaved", {
-            since: Predicate.isNumber(unsaved) ? unsaved : unsaved.since,
-            restoringSnapshotId,
-          });
-        }
+        if (!(await tx.get<number>("workspace:unsaved")))
+          await tx.put("workspace:unsaved", Date.now());
       }),
     );
   }
 
-  private recordRestore(workspace: WorkspaceConfig, snapshot: WorkspaceSnapshot | null) {
+  private recordRestore(workspace: WorkspaceConfig, checkpoint: WorkspaceCheckpoint | null) {
     return attempt("workspace.restore.record", () =>
       this.ctx.storage.transaction(async (tx) => {
-        const unsaved = await tx.get<UnsavedWorkspace>("workspace:unsaved");
+        const unsavedSince = await tx.get<number>("workspace:unsaved");
 
-        if (!unsaved) return false;
+        if (!unsavedSince) return false;
+
+        let snapshot: WorkspaceSnapshot | null = null;
+
+        if (checkpoint) {
+          const { pendingRestoreSince, ...rest } = checkpoint;
+          snapshot = rest;
+
+          if (pendingRestoreSince !== undefined) await tx.put("snapshot:checkpoint", snapshot);
+        }
 
         const restore: WorkspaceRestore = {
           restoredAt: Date.now(),
-          unsavedSince: Predicate.isNumber(unsaved) ? unsaved : unsaved.since,
+          unsavedSince,
           snapshot,
           ref: workspace.ref,
           branch: workspace.branch,
@@ -1180,7 +1189,7 @@ export class Sandbox extends DurableObject<Env> {
           ? Effect.logWarning({
               event: "workspace_restored_with_unsaved_changes",
               sandboxId: String(this.ctx.id),
-              snapshotId: snapshot?.id ?? null,
+              snapshotId: checkpoint?.id ?? null,
             })
           : Effect.void,
       ),
@@ -2720,9 +2729,12 @@ export class Sandbox extends DurableObject<Env> {
           this.ctx.storage.get<WorkspaceSetup>("workspace:setup"),
         );
 
-        const checkpoint = yield* attempt("workspace.snapshot.read", () =>
-          this.ctx.storage.get<WorkspaceSnapshot>("snapshot:checkpoint"),
+        const storedCheckpoint = yield* attempt("workspace.snapshot.read", () =>
+          this.ctx.storage.get<WorkspaceCheckpoint>("snapshot:checkpoint"),
         );
+
+        const { pendingRestoreSince: _, ...snapshot } = storedCheckpoint ?? {};
+        const checkpoint = storedCheckpoint ? snapshot : undefined;
 
         const checkpointError = yield* attempt("workspace.snapshot.error.read", () =>
           this.ctx.storage.get<{ turnId: string; error: string }>("snapshot:error"),
