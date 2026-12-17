@@ -346,6 +346,10 @@ function fakeContainer() {
       starts.push(options);
       container.running = true;
     },
+    inspect: async () => ({ labels: starts.at(-1)?.labels ?? {}, image: "sandbox-image" }),
+    destroy: async () => {
+      container.running = false;
+    },
     interceptAllOutboundHttp: async (_binding: Fetcher) => {},
     interceptOutboundHttps: async () => {},
     setInactivityTimeout: async () => {},
@@ -811,6 +815,19 @@ it.each([
   { scenario: "work branch with a colliding base ref", source: "branch", marker: null },
   { scenario: "resumed setup without a marker", source: null, marker: null },
   { scenario: "resumed setup with an unknown marker", source: null, marker: "unknown" },
+  { scenario: "resumed default-ref with a matching generation", source: "resume", marker: null },
+  {
+    scenario: "resumed after restart into a different generation",
+    source: "restart",
+    marker: null,
+  },
+  { scenario: "already-running checkout claims freshness", source: "forged", marker: null },
+  {
+    scenario: "checkout changes on a previously verified generation",
+    source: "replace",
+    marker: null,
+  },
+  { scenario: "verified setup during interceptor initialization", source: "rebind", marker: null },
   {
     scenario: "resumed setup with a forged marker",
     source: null,
@@ -826,7 +843,12 @@ it.each([
   await runInDurableObject(sandbox, async (instance, state) => {
     const container = fakeContainer();
     const files = withContainer(instance, state, container, false);
-    const workspace = { ...config, ref: `origin/${config.branch}` };
+
+    const resumed =
+      source === null || source === "resume" || source === "restart" || source === "replace";
+
+    const workspace = { ...config, ref: resumed ? "HEAD" : `origin/${config.branch}` };
+    container.running = source !== "base" && source !== "branch" && source !== "rebind";
     const fingerprint = "a".repeat(64);
     const url = `http://dependencies.workspace/v1/${fingerprint}`;
 
@@ -845,6 +867,8 @@ it.each([
     const baseKey = `v1/${prefix}/${fingerprint}.tar.zst`;
     await env.DEPENDENCY_CACHE.put(baseKey, "base archive");
     let outbound: Fetcher | undefined;
+    const installStarted = Promise.withResolvers<void>();
+    const releaseInstall = Promise.withResolvers<void>();
     const accesses: { token: boolean; get: number; put: number }[] = [];
     container.interceptAllOutboundHttp = async (binding) => {
       outbound = binding;
@@ -856,6 +880,11 @@ it.each([
           const token = /^DOLLY_DEPENDENCY_CACHE_TOKEN=([^ ]+)/.exec(command)?.[1];
 
           if (command.endsWith("python3 /usr/local/lib/dolly-setup.py --once") && outbound) {
+            if (source === "rebind") {
+              installStarted.resolve();
+              await releaseInstall.promise;
+            }
+
             const headers = { "X-Dolly-Dependency-Cache": token ?? "fixture" };
             const get = await outbound.fetch(url, { headers });
             await get.body?.cancel();
@@ -874,22 +903,49 @@ it.each([
               command === checkoutScript(workspace)
                 ? source === "reused"
                   ? `checkout: reused\n${marker}\n`
-                  : `checkout: fresh\ncheckout-source: ${source}\n`
+                  : `checkout: fresh\ncheckout-source: ${source === "branch" ? "branch" : "base"}\n`
                 : "",
             stderr: "",
-            exitCode: 0,
+            exitCode: source === "replace" && command === restoreProbe ? 1 : 0,
           };
         }),
     });
 
-    if (source === null) {
+    if (resumed) {
+      const generation = "fixture-generation";
+
       await state.storage.put("workspace", workspace);
-      await state.storage.put("workspace:setup", { state: "installing" });
+      await state.storage.put("workspace:setup", {
+        state: "installing",
+        ...(source && { cacheCheckout: { generation, source: "base" } }),
+      });
+
+      if (source)
+        container.start({
+          image: "sandbox-image",
+          labels: { "dolly-checkout-generation": generation },
+        });
+
+      if (source === "restart") {
+        await instance.restart();
+        container.start({ image: "sandbox-image" });
+      }
 
       if (marker) await files.writeFile("/workspace/checkout-source", marker);
     }
 
     await instance.prepare(workspace);
+
+    if (source === "rebind") {
+      try {
+        await installStarted.promise;
+        Object.assign(instance, { initialized: false });
+        await instance.prepare(workspace);
+      } finally {
+        releaseInstall.resolve();
+      }
+    }
+
     expect(await instance.waitForDependencies()).toMatchObject({ state: "ready" });
 
     const authorized = {
@@ -899,9 +955,24 @@ it.each([
 
     const denied = { token: false, get: 403, put: 403 };
 
+    const authorizedSource = source === "resume" || source === "rebind" ? "base" : source;
+
     expect(accesses).toEqual([
-      source === "base" || source === "branch" ? authorized[source] : denied,
+      authorizedSource === "base" || authorizedSource === "branch"
+        ? authorized[authorizedSource]
+        : denied,
     ]);
     expect(await (await env.DEPENDENCY_CACHE.get(baseKey))?.text()).toBe("base archive");
+
+    const setup = await state.storage.get<{
+      cacheCheckout?: { generation: string; source: string };
+    }>("workspace:setup");
+
+    if (authorizedSource === "base" || authorizedSource === "branch")
+      expect(setup?.cacheCheckout).toEqual({
+        generation: (await container.inspect()).labels["dolly-checkout-generation"],
+        source: authorizedSource,
+      });
+    else expect(setup?.cacheCheckout).toBeUndefined();
   });
 });
