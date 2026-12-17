@@ -209,7 +209,13 @@ import {
   privacyRefusal,
   privateMentions,
 } from "./repository-privacy";
-import type { GitFactsResult, GitGrantResult, GitPolicyResult, GitRefusal } from "./git-transport";
+import type {
+  GitFactsResult,
+  GitGrantRequest,
+  GitGrantResult,
+  GitPolicyResult,
+  GitRefusal,
+} from "./git-transport";
 import { BROWSER_SESSION_MS, MAX_BROWSER_SESSIONS } from "./browser-workspace";
 import {
   deliveryKey,
@@ -13369,7 +13375,7 @@ export class Agent extends DurableObject<Env> {
     return this.githubRun(Effect.flatMap(GitHub, (github) => github.onboarding));
   }
 
-  githubEnrollRepository(repository: string, remove: boolean) {
+  githubEnrollRepository(repository: string, remove: boolean, allowWorkflowPush?: boolean) {
     this.ownerOnly();
 
     if (remove)
@@ -13377,7 +13383,9 @@ export class Agent extends DurableObject<Env> {
         Effect.flatMap(GitHub, (github) => github.removeRepository(repository)),
       );
 
-    return this.githubRun(Effect.flatMap(GitHub, (github) => github.enrollRepository(repository)));
+    return this.githubRun(
+      Effect.flatMap(GitHub, (github) => github.enrollRepository(repository, allowWorkflowPush)),
+    );
   }
 
   authState() {
@@ -15598,11 +15606,11 @@ export class Agent extends DurableObject<Env> {
     return this.ctx.id.name ?? "owner";
   }
 
-  gitGrant(input: { repository: string; write: boolean }): Promise<GitGrantResult> {
+  gitGrant(input: GitGrantRequest): Promise<GitGrantResult> {
     return this.gitAppAnswer("git_grant_failed", () =>
       Effect.gen({ self: this }, function* () {
         const authorized = yield* Effect.flatMap(GitHub, (github) =>
-          github.authorize(input.repository, input.write),
+          github.authorize(input.repository, input.write, input.workflows),
         );
 
         return { ok: true as const, grant: { token: authorized.token } };
@@ -15613,11 +15621,14 @@ export class Agent extends DurableObject<Env> {
   gitFacts(input: { repository: string }): Promise<GitFactsResult> {
     return this.gitAppAnswer("git_facts_failed", () =>
       Effect.gen({ self: this }, function* () {
-        const authorized = yield* Effect.flatMap(GitHub, (github) =>
-          github.authorize(input.repository, false),
-        );
+        const github = yield* GitHub;
+        const { defaultBranch } = yield* github.authorize(input.repository, false);
+        const allowWorkflowPush = yield* github.workflowPushAllowed(input.repository);
 
-        return { ok: true as const, facts: { defaultBranch: authorized.defaultBranch } };
+        return {
+          ok: true as const,
+          facts: { defaultBranch, ...(allowWorkflowPush && { allowWorkflowPush: true as const }) },
+        };
       }),
     );
   }
@@ -15646,6 +15657,9 @@ export class Agent extends DurableObject<Env> {
       if (error instanceof OperationError)
         console.error(event, { operation: error.operation, ...exceptionDetails(error) });
       else console.error(event, exceptionDetails(error));
+
+      if (error instanceof OperationError && error.operation === "github.token.workflows")
+        return { ok: false, code: "workflows_permission", message: error.message };
 
       return {
         ok: false,

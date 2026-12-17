@@ -69,11 +69,17 @@ export const GitHubAccounts = Schema.Struct({ accounts: Schema.Array(Name) });
 
 export const EnrollRepository = Schema.Struct({ repository: Repository });
 
+export const WorkflowPushSetting = Schema.Struct({
+  ...EnrollRepository.fields,
+  allowWorkflowPush: Schema.Boolean,
+});
+
 export const EnrolledRepository = Schema.Struct({
   fullName: Repository,
   defaultBranch: Schema.String,
   private: Schema.Boolean,
   description: Schema.NullOr(Schema.String),
+  allowWorkflowPush: Schema.optional(Schema.Boolean),
 });
 
 export const GitHubSetup = Schema.Struct({

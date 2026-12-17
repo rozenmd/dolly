@@ -175,6 +175,15 @@ To use a different model provider, see [Use Claude instead of ChatGPT](#use-clau
 
 ## Optional setup
 
+### Allow workflow pushes for selected repositories
+
+Workflow pushes are off by default. To let Dolly change `.github/workflows/**` on non-default branches for pull requests:
+
+1. Open **Edit App** for your existing GitHub App. Under **Permissions**, set the repository permission **Workflows** to **Read and write**, save, and accept the permission change on each installation. Do not re-run the manifest: it creates a new App.
+2. In Dolly, go to **Settings > Repositories** and check **Workflow pushes** next to the enrolled repository. Uncheck it to turn off workflow pushes again. Dolly requests the permission for all branch updates in an opted-in repository, even when a push does not edit workflows. The GitHub file-write tool still cannot edit workflow files.
+
+Same-repository `pull_request` workflows can run with repository secrets before merge. Enable this only for selected repositories, keep sensitive secrets behind protected environments with required reviewers, and enforce policy outside workflow YAML that the pull request can change.
+
 ### Use a custom domain
 
 1. Make sure `example.com` is an [active Cloudflare zone](https://developers.cloudflare.com/dns/zone-setups/) in the same account as the Workers. Pick an unused hostname, such as `dolly.example.com`.

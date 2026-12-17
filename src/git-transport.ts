@@ -41,17 +41,19 @@ function readOnlyDestination(method: string, url: URL) {
   );
 }
 
-export type GitGrantRequest = { repository: string; write: boolean };
+export type GitGrantRequest = { repository: string; write: boolean; workflows?: true };
 
 export type GitFactsRequest = { repository: string };
 
 export type GitGrant = { token: string };
 
-export type GitFacts = { defaultBranch: string };
+export type GitFacts = { defaultBranch: string; allowWorkflowPush?: true };
 
 export type GitPolicy = { public: false } | { public: true; repositories: KnownRepository[] };
 
-export type GitRefusal = { ok: false; code: "not_connected" | "failed" };
+export type GitRefusal =
+  | { ok: false; code: "not_connected" | "failed" }
+  | { ok: false; code: "workflows_permission"; message: string };
 
 export type GitGrantResult = { ok: true; grant: GitGrant } | GitRefusal;
 
@@ -286,6 +288,7 @@ export async function gitTransport(
       });
 
     if (!granted.ok) return failure();
+    let token = granted.grant.token;
 
     if (request.method === "POST" && route.write) {
       const read = await deps.facts({ repository: workspace.repository });
@@ -319,6 +322,21 @@ export async function gitTransport(
 
           return pushRefusal(refusal, checked.sideband);
         }
+
+        if (read.facts.allowWorkflowPush) {
+          const elevated = await deps.grant({
+            repository: workspace.repository,
+            write: true,
+            workflows: true,
+          });
+
+          if (!elevated.ok)
+            return elevated.code === "workflows_permission"
+              ? pushRefusal(elevated.message, checked.sideband)
+              : failure();
+
+          token = elevated.grant.token;
+        }
       }
     } else body = request.body;
 
@@ -330,10 +348,10 @@ export async function gitTransport(
       if (value) headers.set(name, value);
     }
 
-    const authorization = `Basic ${btoa(`x-access-token:${granted.grant.token}`)}`;
+    const authorization = `Basic ${btoa(`x-access-token:${token}`)}`;
 
     headers.set("Authorization", authorization);
-    secrets = [granted.grant.token, authorization];
+    secrets = [token, authorization];
 
     const response = await fetch(`https://github.com${route.path}`, {
       method: request.method,

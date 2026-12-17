@@ -741,6 +741,7 @@ export type ApiBody = {
 
   workspace?: { repository: string; ref?: string; networkHosts?: readonly string[] } | null;
   repository?: string;
+  allowWorkflowPush?: boolean;
   owner?: string;
   ownerType?: "personal" | "organization";
   ingress?: string;

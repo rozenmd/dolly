@@ -4,7 +4,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { accessFailure, authorizeAccess } from "./access";
 import { WebhookSetup } from "./github-webhook";
-import { GitHubRequest, GitHubSetup, GitHubAccounts, EnrollRepository } from "./github-contracts";
+import {
+  GitHubRequest,
+  GitHubSetup,
+  GitHubAccounts,
+  EnrollRepository,
+  WorkflowPushSetting,
+} from "./github-contracts";
 import { rpc } from "./operations";
 import type { Env } from "./env";
 
@@ -94,6 +100,28 @@ githubRoutes.on(["POST", "DELETE"], "/api/integrations/github/repositories", asy
           parsed.value.repository,
           c.req.method === "DELETE",
         ),
+    ),
+  );
+
+  return c.json(result, "error" in result ? 409 : 200);
+});
+
+githubRoutes.put("/api/integrations/github/repositories", async (c) => {
+  const parsed = await Effect.runPromise(
+    Effect.tryPromise(() => c.req.json<unknown>()).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(WorkflowPushSetting)),
+      Effect.option,
+    ),
+  );
+
+  if (Option.isNone(parsed))
+    return c.json({ error: "Expected repository: owner/name and allowWorkflowPush: boolean" }, 400);
+
+  const { repository, allowWorkflowPush } = parsed.value;
+
+  const result = await Effect.runPromise(
+    rpc("github.repositories.workflowPush", async () =>
+      c.env.AGENT.getByName("owner").githubEnrollRepository(repository, false, allowWorkflowPush),
     ),
   );
 

@@ -15,6 +15,7 @@ const Catalog = Schema.Struct({
       private: Schema.Boolean,
       description: Schema.NullOr(Schema.String),
       registered: Schema.optional(Schema.Boolean),
+      allowWorkflowPush: Schema.optional(Schema.Boolean),
     }),
   ),
 });
@@ -65,11 +66,30 @@ export function RepositoryPicker({
     return () => controller.abort();
   }, [enrolling, revision]);
 
-  async function update(repo: (typeof Catalog.Type.repositories)[number]) {
+  async function update(
+    repo: (typeof Catalog.Type.repositories)[number],
+    allowWorkflowPush?: boolean,
+  ) {
     setPending(true);
     setError("");
 
     try {
+      if (allowWorkflowPush !== undefined) {
+        await request(
+          "/integrations/github/repositories",
+          { repository: repo.fullName, allowWorkflowPush },
+          undefined,
+          "PUT",
+        );
+        setRepositories((current) =>
+          current.map((item) =>
+            item.fullName === repo.fullName ? { ...item, allowWorkflowPush } : item,
+          ),
+        );
+
+        return;
+      }
+
       await request(
         "/integrations/github/repositories",
         { repository: repo.fullName },
@@ -83,7 +103,7 @@ export function RepositoryPicker({
         setEnrolling(false);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not update repository enrolment.");
+      setError(cause instanceof Error ? cause.message : "Could not update repository settings.");
     } finally {
       setPending(false);
     }
@@ -231,6 +251,18 @@ export function RepositoryPicker({
                         {repo.private ? "Private" : "Public"} · {repo.defaultBranch}
                         {repo.description ? ` · ${repo.description}` : ""}
                       </span>
+                      {manage && repo.registered && (
+                        <label className="repository-workflows">
+                          <input
+                            type="checkbox"
+                            aria-label={`Allow workflow pushes for ${repo.fullName}`}
+                            checked={repo.allowWorkflowPush === true}
+                            disabled={pending || loading}
+                            onChange={(event) => void update(repo, event.target.checked)}
+                          />
+                          Workflow pushes
+                        </label>
+                      )}
                     </div>
                     {repo.registered && <span className="repository-tag">Enrolled</span>}
                     <button
