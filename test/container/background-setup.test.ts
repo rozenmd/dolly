@@ -3,7 +3,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import { shellQuote, workspaceConfig } from "../../src/workspace";
 
-it("reads and runs commands during setup, joins once, and saves only the settled filesystem", async () => {
+it("resumes setup without cache access, joins once, and saves only the settled filesystem", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   const config = workspaceConfig({ repository: "fixture/background" }, "background");
 
@@ -35,12 +35,15 @@ touch /workspace/ready`);
       stdout: "attempt\n",
     });
     expect(
+      await sandbox.run("test -f /workspace/cache-token && test ! -s /workspace/cache-token"),
+    ).toMatchObject({ exitCode: 0 });
+    expect(
       await sandbox.run(
-        `curl -s -o /dev/null -w '%{http_code}' -H "X-Dolly-Dependency-Cache: $(cat /workspace/cache-token)" http://dependencies.workspace/v1/${"0".repeat(64)}`,
+        `curl -s -o /dev/null -w '%{http_code}' -H 'X-Dolly-Dependency-Cache: fixture' http://dependencies.workspace/v1/${"0".repeat(64)}`,
       ),
     ).toMatchObject({
       exitCode: 0,
-      stdout: "404",
+      stdout: "403",
     });
 
     const joined = runInDurableObject(sandbox, async (_, state) => {
