@@ -36,7 +36,7 @@ Ask in Slack, check the screenshot on your phone and merge from GitHub. Dolly op
 
 ## Get started
 
-Follow the [setup guide](docs/setup.md) to check prerequisites, deploy to Cloudflare and run your first session. For another Cloudflare account, start with the [second-instance checklist](docs/setup.md#running-a-second-separate-instance).
+Follow the [setup guide](docs/setup.md) to check prerequisites, deploy to Cloudflare and run your first session. To use your own hostname, see [Use a custom domain](docs/setup.md#use-a-custom-domain). For another Cloudflare account, start with the [second-instance checklist](docs/setup.md#running-a-second-separate-instance).
 
 Sandboxes install the toolchains a repository declares (Node, Go, Terraform; from `go.mod`, `.terraform-version`, `.tool-versions`, `mise.toml` and the like) and reach only official package hosts plus those you enable. See [Toolchains in sandboxes](docs/toolchains.md) for what is detected, which hosts are contacted and how a repository adds its own setup.
 

@@ -20,7 +20,7 @@ pnpm --version
 docker info
 ```
 
-Slack, MCP connections, Workers Builds, and session objects are [optional](#optional-setup).
+For your own hostname, see [Use a custom domain](#use-a-custom-domain) before setting up Access. Slack, MCP connections, Workers Builds, and session objects are [optional](#optional-setup).
 
 ### 2. Install and log in to Cloudflare
 
@@ -63,7 +63,7 @@ Alchemy, which provisions Access and R2, selects its account independently of `c
    ```
 
 3. Set these inputs in `infra/.env`:
-   - `DOLLY_ACCESS_HOSTNAME`: the main Worker's hostname, for example `dolly.example.workers.dev`, without `https://`.
+   - `DOLLY_ACCESS_HOSTNAME`: the main Worker's hostname, for example `dolly.your-subdomain.workers.dev` or `dolly.example.com`, without `https://`. This configures the Access application, not Worker routing.
    - `DOLLY_ACCESS_TEAM_DOMAIN`: the Zero Trust team domain for this account, for example `example.cloudflareaccess.com`, without `https://`.
    - `DOLLY_ACCESS_EMAILS`: the email addresses allowed through the outer Access gate, separated by commas. Start with only the intended operator (for example `you@example.com`) until they have claimed Dolly through GitHub sign-in.
    - `DOLLY_ACCESS_SERVICE_TOKEN_ID`: the new service token's UUID (`id`), not its Client ID or Client Secret.
@@ -111,6 +111,8 @@ Alchemy, which provisions Access and R2, selects its account independently of `c
 
 3. Save the ingress Worker's public HTTPS URL, for example `https://dolly-ingress.example.workers.dev`. Keep ingress **outside Cloudflare Access**: it handles `/hooks/github`, Slack events and actions, automation hooks and preview WebSockets. Only the main Worker is behind Access. For updates, deploy the main Worker first and ingress second from the same revision again.
 
+If you're using a custom hostname, [attach it](#use-a-custom-domain) before continuing.
+
 **Check:** open your main Worker's HTTPS URL. Cloudflare Access asks for the allowed email and sends a PIN. After entering the PIN, the **Set up dolly** page opens.
 
 ### 5. First-run setup in the browser
@@ -123,7 +125,7 @@ Create a new GitHub App for each Dolly instance. Never share one: changing the i
 
 1. Choose **Personal account** or **Organization**.
 2. Enter your GitHub username or the organization name.
-3. Make sure that **Ingress URL** is the ingress Worker URL from step 4.
+3. Make sure that **Ingress URL** is the ingress Worker URL from step 4. Enter it manually on a custom domain: Dolly only guesses it from `dolly.<your-subdomain>.workers.dev`.
 4. Choose **Create GitHub App**. GitHub opens.
 5. On GitHub, create the app.
 
@@ -172,6 +174,34 @@ To use a different model provider, see [Use Claude instead of ChatGPT](#use-clau
 **Check:** go back to the main page. The checklist is gone, and you see **New session**. Decide whether to [enable session objects](#session-objects) before starting real work. Then choose **New session**, pick a repository and send a prompt.
 
 ## Optional setup
+
+### Use a custom domain
+
+1. Make sure `example.com` is an [active Cloudflare zone](https://developers.cloudflare.com/dns/zone-setups/) in the same account as the Workers. Pick an unused hostname, such as `dolly.example.com`.
+2. For a fresh install, set `DOLLY_ACCESS_HOSTNAME=dolly.example.com` when you [set up Access](#3-set-up-cloudflare-access-and-r2) to provision the [self-hosted Access application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/), then [deploy the Workers](#4-deploy-the-workers). For an existing install, see [Move an existing deployment](#move-an-existing-deployment).
+3. In **Workers & Pages > dolly > Settings > Domains & Routes**, choose **Add > Custom Domain** and enter `dolly.example.com`. Cloudflare creates the DNS record and TLS certificate; don't add a CNAME to `workers.dev`. A [Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) makes Dolly the origin for the whole hostname. A [Route](https://developers.cloudflare.com/workers/configuration/routing/routes/) matches a URL pattern on an existing proxied DNS record, typically in front of another origin.
+
+   To manage this in your own deploy config instead, set `domains: ["dolly.example.com"]` in the `worker` block of `cloudflare.config.ts`. Dolly deploys with `cf`, not Alchemy or a Wrangler config file. With `domains` set, explicitly set `workersDev: true` if you still need the old URL; otherwise the deploy defaults it to off.
+
+4. Leave ingress at `https://dolly-ingress.your-subdomain.workers.dev`, or attach a separate Custom Domain such as `dolly-ingress.example.com` to `dolly-ingress` (its config is `ingress/cloudflare.config.ts`). Keep the ingress URL public and outside Access: GitHub must be able to POST to `/hooks/github`. Enter the ingress HTTPS URL during [first-run setup](#5-first-run-setup-in-the-browser), not the main Worker's URL. Create the GitHub App from the custom Dolly URL so its homepage and manifest return URL use that origin.
+
+**Check:** in a private window, open `https://dolly.example.com`, complete the Access prompt, and confirm Dolly loads. Finish GitHub device sign-in and check that a delivery in the GitHub App's **Advanced > Recent Deliveries** succeeds (HTTP `2xx`). Then [protect alternate URLs](#protect-alternate-urls).
+
+#### Move an existing deployment
+
+1. Keep the old hostname and Access policy working. In **Zero Trust > Access controls > Applications**, add `dolly.example.com` as a public hostname on the existing Dolly Access application, keeping its Allow and service token policies. Use the same application so both hostnames issue tokens with the audience Dolly already accepts. Don't change `DOLLY_ACCESS_HOSTNAME` in Alchemy yet: changing the primary hostname can remove the old hostname from the app. Attach the Custom Domain as above.
+2. In a private window, check the Access prompt, make sure Dolly loads, and complete GitHub device sign-in at the new URL. Check that the old URL still works too. GitHub sign-in uses device flow, so it has no OAuth redirect to change.
+3. If ingress moved, save its new HTTPS URL under **Settings > GitHub** in Dolly. This updates the app-wide GitHub webhook to `/hooks/github` on that host. If ingress stayed put, leave the webhook alone. Check **Advanced > Recent Deliveries** in GitHub's app settings for a successful delivery to the expected URL.
+4. In GitHub's [app settings](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration), change **Homepage URL** to `https://dolly.example.com`. If **Callback URL** or **Setup URL** is set and points to the old Dolly host, update its origin too. The one-time manifest return URL is not a sign-in or post-install callback for the existing app. In **Settings > Connections**, check your MCP OAuth connections and reconnect any that need authorization from the new origin; Dolly builds OAuth callbacks from the origin you connect on.
+5. Only after those checks pass, disable or protect the old URL. If retiring it, you can then update `DOLLY_ACCESS_HOSTNAME` to `dolly.example.com` in the existing Alchemy stack. Review `pnpm access:plan` before applying; keep the existing application and check that `ACCESS_AUD` still matches the Worker's setting.
+
+**Rollback:** keep the old Access application and host working until the new one is verified. If you've already disabled the old URL, restore its hostname and policies on the Access application with the deployed audience before using **Enable** next to `workers.dev` under **dolly > Settings > Domains & Routes**. If you manage this in config, set `workersDev: true` and redeploy instead. Confirm Access and GitHub sign-in on the old URL before switching GitHub App URLs back. If you moved ingress too, restore its old public URL in **Settings > GitHub** and check delivery again.
+
+#### Protect alternate URLs
+
+Access on `dolly.example.com` alone does not protect other hostnames. The shipped config leaves [`workers.dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) on by default and already sets `previewUrls: false` on both Workers. For `dolly`, use **Settings > Domains & Routes** to disable `workers.dev` and confirm **Version URLs** ([formerly preview URLs](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/)) are off. To keep `workers.dev` off across deploys, use `workersDev: false` in the `worker` block (`workers_dev = false` in Wrangler). Don't apply account-wide protection that would also put ingress behind Access.
+
+If you keep an alternate Dolly URL, [protect it with Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/) and verify sign-in there too. Dolly rejects requests without a valid Access JWT signed by the configured team, with issuer `https://<ACCESS_TEAM_DOMAIN>` and the single configured `ACCESS_AUD`. A separate Access app with a different audience can prompt for login but won't get you into Dolly. Don't turn on `ACCESS_LOCAL_DEV` to get around that.
 
 ### Session objects
 
