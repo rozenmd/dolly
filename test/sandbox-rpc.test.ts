@@ -308,11 +308,23 @@ it("can inspect an unstarted sandbox without invoking preparation or starting a 
 
 function fakeContainer() {
   const starts: Parameters<Container["start"]>[0][] = [];
+  const commands: string[] = [];
 
   const container = {
     running: true,
     images: { sandbox: "sandbox-image" },
     starts,
+    commands,
+    runCommand: async () => 0,
+    async exec(_cmd: string[], options?: ContainerExecOptions) {
+      commands.push(options?.env?.DOLLY_COMMAND ?? "");
+
+      return {
+        stdout: null,
+        stderr: null,
+        exitCode: Promise.resolve(await container.runCommand()),
+      };
+    },
     start(options: Parameters<Container["start"]>[0]) {
       starts.push(options);
       container.running = true;
@@ -353,7 +365,6 @@ function withContainer(
   Object.defineProperty(instance, "ctx", { value: ctx });
   Object.assign(instance, {
     installDependencies: () => Effect.succeed(undefined),
-    execute: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
     files: () => Effect.succeed(fileSystem),
   });
 }
@@ -483,6 +494,120 @@ it("tells the next repository tool, once, that a restart discarded unsaved chang
   });
 });
 
+const restoreProbe = "test -f /workspace/ready && test -d /workspace/repo/.git";
+const stopped = "exec() cannot be called on a container that is not running.";
+const notStarted = "The container has not been started";
+const restoreSnapshot = { id: "fixture-snapshot", turnId: "fixture-turn", savedAt: 1 };
+
+const restoreOptions = {
+  containerSnapshot: { id: restoreSnapshot.id },
+  instance: "standard-3",
+  enableInternet: false,
+};
+
+async function restoringContainer(instance: Sandbox, state: DurableObjectState) {
+  const container = fakeContainer();
+  container.running = false;
+  withContainer(instance, state, container);
+  await state.storage.put("workspace", config);
+  await state.storage.put("snapshot:checkpoint", restoreSnapshot);
+  await state.storage.put("workspace:unsaved", 2);
+  await state.storage.put("workspace:setup", { state: "ready", updatedAt: 1 });
+
+  return container;
+}
+
+it("retries a stopped restore with the same snapshot, announces it only after validation, and leaves healthy containers alone", async () => {
+  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+  await runInDurableObject(sandbox, async (instance, state) => {
+    const container = await restoringContainer(instance, state);
+    const noticeDuringProbe: unknown[] = [];
+    const unsavedDuringProbe: unknown[] = [];
+    container.runCommand = async () => {
+      noticeDuringProbe.push(await state.storage.get("workspace:restored"));
+      unsavedDuringProbe.push(await state.storage.get("workspace:unsaved"));
+
+      if (container.commands.length === 1) {
+        container.running = false;
+        throw new Error(stopped);
+      }
+
+      return 0;
+    };
+
+    const result = await instance.prepare(config);
+    expect(result.restored).toContain("WORKSPACE RESTORED");
+    expect(noticeDuringProbe).toEqual([undefined, undefined]);
+    expect(unsavedDuringProbe).toEqual([2, 2]);
+    expect(await state.storage.get("workspace:unsaved")).toBeUndefined();
+    expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
+
+    expect((await instance.prepare(config)).restored).toBeUndefined();
+    expect((await instance.prepare(config)).restored).toBeUndefined();
+    expect(container.starts).toEqual([restoreOptions, restoreOptions]);
+    expect(container.commands).toEqual([restoreProbe, restoreProbe]);
+  });
+});
+
+it("keeps the snapshot and unsaved marker when a restore stays stopped after one retry", async () => {
+  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+  await runInDurableObject(sandbox, async (instance, state) => {
+    const container = await restoringContainer(instance, state);
+    container.runCommand = async () => {
+      container.running = false;
+      throw new Error(container.commands.length === 1 ? notStarted : stopped);
+    };
+
+    const result = await instance.prepareSettled(config);
+    expect(result).toMatchObject({
+      failure: {
+        operation: "workspace.restore",
+        message: expect.stringMatching(
+          /fixture-snapshot.*The container has not been started.*exec\(\) cannot be called on a container that is not running.*saved snapshot is retained/is,
+        ),
+      },
+    });
+    expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
+    expect(await state.storage.get("workspace:unsaved")).toBe(2);
+    expect(await state.storage.get("workspace:restored")).toBeUndefined();
+    expect(container.starts).toEqual([restoreOptions, restoreOptions]);
+    expect(container.commands).toEqual([restoreProbe, restoreProbe]);
+  });
+});
+
+it("refuses checkout on a later call while an unvalidated restore reports running, then clears the failed setup on recovery", async () => {
+  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+  await runInDurableObject(sandbox, async (instance, state) => {
+    const container = await restoringContainer(instance, state);
+    container.runCommand = async () => {
+      if (container.commands.length === 1) throw new Error(notStarted);
+
+      return container.commands.length === 2 ? 1 : 0;
+    };
+
+    await expect(instance.prepare(config)).rejects.toMatchObject({
+      operation: "workspace.restore",
+    });
+    expect(container.running).toBe(true);
+    expect(container.starts).toEqual([restoreOptions]);
+    await expect(instance.prepare(config)).rejects.toMatchObject({
+      operation: "workspace.restore",
+      message: expect.stringContaining("refusing a fresh clone"),
+    });
+    expect(container.commands).toEqual([restoreProbe, restoreProbe]);
+    expect(await state.storage.get("workspace:setup")).toMatchObject({ state: "failed" });
+    expect(await state.storage.get("workspace:restored")).toBeUndefined();
+    expect(await state.storage.get("workspace:unsaved")).toBe(2);
+
+    const recovered = await instance.prepare(config);
+    expect(recovered.setup).toEqual({ state: "ready", updatedAt: expect.any(Number) });
+    expect(recovered.restored).toContain("WORKSPACE RESTORED");
+    expect((await instance.prepare(config)).restored).toBeUndefined();
+    expect(container.starts).toEqual([restoreOptions]);
+    expect(container.commands).toEqual([restoreProbe, restoreProbe, restoreProbe]);
+  });
+});
+
 it("says the checkout was recreated when unsaved work is lost before any save exists", async () => {
   const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
   await runInDurableObject(sandbox, async (instance, state) => {
@@ -491,9 +616,16 @@ it("says the checkout was recreated when unsaved work is lost before any save ex
     await instance.prepare(config);
     await instance.run("git commit --allow-empty -m unpushed");
     container.running = false;
+    const noticeDuringCheckout: unknown[] = [];
+    container.runCommand = async () => {
+      noticeDuringCheckout.push(await state.storage.get("workspace:restored"));
+
+      return 0;
+    };
 
     const { restored } = await instance.prepare(config);
 
+    expect(noticeDuringCheckout).toEqual([undefined]);
     expect(container.starts).toEqual([expect.objectContaining({ image: "sandbox-image" })]);
     expect(restored).toContain("WORKSPACE RESTARTED");
     expect(restored).toContain("recreated from main");

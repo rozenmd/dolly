@@ -515,6 +515,7 @@ export class Sandbox extends DurableObject<Env> {
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
   private initialization?: ContainerInitialization;
+  private pendingRestore?: string;
 
   private jobSupervisorInstalled = false;
 
@@ -619,6 +620,10 @@ export class Sandbox extends DurableObject<Env> {
     };
 
     this.initialization = initialization;
+    this.initialized = false;
+    this.prepared = false;
+    let restoreId: string | undefined;
+    let firstProbeError: string | undefined;
 
     return yield* this.timeInitialization(
       initialization,
@@ -630,8 +635,6 @@ export class Sandbox extends DurableObject<Env> {
           attempt("workspace.read", () => this.ctx.storage.get<WorkspaceConfig>("workspace")),
         );
 
-        const wasRunning = container.running;
-
         const snapshot = yield* this.timeInitialization(
           initialization,
           "workspace.snapshot.read",
@@ -640,7 +643,24 @@ export class Sandbox extends DurableObject<Env> {
           ),
         );
 
-        initialization.restoringSnapshot = !wasRunning && Boolean(snapshot);
+        const wasRunning = container.running;
+        let prepared = false;
+        restoreId = snapshot?.id;
+
+        if (!wasRunning) this.pendingRestore = restoreId;
+        initialization.restoringSnapshot = Boolean(snapshot && snapshot.id === this.pendingRestore);
+
+        const start = attempt("workspace.start", () =>
+          Promise.resolve(
+            container.start({
+              ...(snapshot
+                ? { containerSnapshot: { id: snapshot.id } }
+                : { image: container.images.sandbox }),
+              instance: "standard-3",
+              enableInternet: false,
+            }),
+          ),
+        );
 
         if (!wasRunning) {
           this.dependencyAbort?.abort();
@@ -654,33 +674,10 @@ export class Sandbox extends DurableObject<Env> {
           );
           this.dependencySetup = undefined;
           this.dependencyAbort = undefined;
-          yield* this.timeInitialization(
-            initialization,
-            "workspace.start",
-            attempt("workspace.start", () =>
-              Promise.resolve(
-                container.start({
-                  ...(snapshot
-                    ? { containerSnapshot: { id: snapshot.id } }
-                    : { image: container.images.sandbox }),
-                  instance: "standard-3",
-                  enableInternet: false,
-                }),
-              ),
-            ),
-          );
-          this.initialized = false;
-          this.prepared = false;
           this.attachmentsSynced = false;
           this.jobSupervisorInstalled = false;
           this.jobProcesses.clear();
-
-          if (workspace)
-            yield* this.timeInitialization(
-              initialization,
-              "workspace.restore.record",
-              this.recordRestore(workspace, snapshot ?? null),
-            );
+          yield* this.timeInitialization(initialization, "workspace.start", start);
         }
 
         if (workspace) {
@@ -688,22 +685,24 @@ export class Sandbox extends DurableObject<Env> {
             props: { ...workspace, sandbox: String(this.ctx.id) },
           });
 
-          yield* this.timeInitialization(
-            initialization,
-            "workspace.network.http",
-            attempt("workspace.network.http", () => container.interceptAllOutboundHttp(outbound)),
-          );
-          yield* this.timeInitialization(
-            initialization,
-            "workspace.network.https",
-            attempt("workspace.network.https", () =>
-              container.interceptOutboundHttps("*", outbound),
-            ),
-          );
+          const installInterceptors = Effect.gen({ self: this }, function* () {
+            yield* this.timeInitialization(
+              initialization,
+              "workspace.network.http",
+              attempt("workspace.network.http", () => container.interceptAllOutboundHttp(outbound)),
+            );
+            yield* this.timeInitialization(
+              initialization,
+              "workspace.network.https",
+              attempt("workspace.network.https", () =>
+                container.interceptOutboundHttps("*", outbound),
+              ),
+            );
+          });
+
+          yield* installInterceptors;
 
           if (wasRunning || snapshot) {
-            this.initialized = true;
-
             const setup = yield* this.timeInitialization(
               initialization,
               "workspace.setup.read",
@@ -712,54 +711,63 @@ export class Sandbox extends DurableObject<Env> {
               ),
             );
 
+            const probeTimeout = 120;
+
+            const probe = this.execute(
+              "test -f /workspace/ready && test -d /workspace/repo/.git",
+              "/workspace",
+              probeTimeout,
+              container,
+            );
+
             const ready = yield* this.timeInitialization(
               initialization,
               "workspace.restore.probe",
-              this.execute(
-                "test -f /workspace/ready && test -d /workspace/repo/.git",
-                "/workspace",
-                120,
-                container,
-              ).pipe(
-                Effect.mapError((error) =>
-                  snapshot && !wasRunning
-                    ? new OperationError({
-                        operation: "workspace.restore",
-                        message: `Unable to restore snapshot ${snapshot.id}: ${exceptionDetails(error).message}`,
-                        details: null,
-                      })
-                    : error,
-                ),
-                Effect.tap((result) =>
-                  snapshot && !wasRunning && result.exitCode !== 0
-                    ? Effect.fail(
+              snapshot
+                ? probe.pipe(
+                    Effect.catch((error) => {
+                      if (
+                        !(error instanceof OperationError) ||
+                        error.operation !== "sandbox.exec" ||
+                        !/exec\(\) cannot be called on a container that is not running|The container has not been started/i.test(
+                          error.message,
+                        ) ||
+                        container.running
+                      )
+                        return Effect.fail(error);
+
+                      firstProbeError = error.message;
+                      this.pendingRestore = snapshot.id;
+                      initialization.restoringSnapshot = true;
+
+                      return start.pipe(Effect.andThen(probe));
+                    }),
+                    Effect.filterOrFail(
+                      (result) => result.exitCode === 0,
+                      () =>
                         new OperationError({
                           operation: "workspace.restore",
                           message:
                             "Snapshot is missing its prepared checkout; refusing a fresh clone",
-                          details: { snapshotId: snapshot.id },
+                          details: null,
                         }),
-                      )
-                    : Effect.void,
-                ),
-                Effect.onError(() =>
-                  Effect.sync(() => {
-                    this.initialized = false;
-                  }),
-                ),
-              ),
+                    ),
+                    Effect.tap(() => (firstProbeError ? installInterceptors : Effect.void)),
+                    Effect.timeout(`${probeTimeout} seconds`),
+                  )
+                : probe,
             );
 
-            this.prepared =
+            if (snapshot && setup?.state === "failed") yield* this.setupStatus("ready");
+
+            prepared =
               ready.exitCode === 0 &&
-              ((!wasRunning && Boolean(snapshot)) ||
+              (Boolean(snapshot) ||
                 setup?.state === "installing" ||
                 setup?.state === "ready" ||
                 setup?.state === "warning");
           }
         }
-
-        this.initialized = true;
 
         yield* this.timeInitialization(
           initialization,
@@ -769,8 +777,36 @@ export class Sandbox extends DurableObject<Env> {
           ),
         );
 
+        if (workspace && snapshot && initialization.restoringSnapshot) {
+          yield* this.timeInitialization(
+            initialization,
+            "workspace.restore.record",
+            this.recordRestore(workspace, snapshot),
+          );
+          this.pendingRestore = undefined;
+        }
+
+        this.prepared = prepared;
+        this.initialized = true;
+
         return container;
-      }),
+      }).pipe(
+        Effect.mapError((error) => {
+          if (!restoreId) return error;
+
+          const lastError = exceptionDetails(error).message;
+
+          const outcome = firstProbeError
+            ? `First probe: ${firstProbeError} Last error: ${lastError}`
+            : lastError;
+
+          return new OperationError({
+            operation: "workspace.restore",
+            message: `Unable to restore snapshot ${restoreId}: ${outcome}. The saved snapshot is retained; stop and report this error.`,
+            details: { snapshotId: restoreId, firstError: firstProbeError ?? lastError, lastError },
+          });
+        }),
+      ),
     );
   });
 
@@ -1224,11 +1260,7 @@ export class Sandbox extends DurableObject<Env> {
     }
 
     await this.ctx.storage.setAlarm(Date.now() + 1000);
-    this.ctx.waitUntil(
-      this.prepareSerialized(config).catch(async (error) => {
-        await Effect.runPromise(this.setupStatus("failed", exceptionDetails(error).message));
-      }),
-    );
+    this.ctx.waitUntil(this.prepareSerialized(config).catch(() => {}));
 
     return { queued: true };
   }
@@ -1236,13 +1268,7 @@ export class Sandbox extends DurableObject<Env> {
   async alarm() {
     const config = await this.ctx.storage.get<WorkspaceConfig>("workspace");
 
-    if (config) {
-      try {
-        await this.prepareSerialized(config);
-      } catch (error) {
-        await Effect.runPromise(this.setupStatus("failed", exceptionDetails(error).message));
-      }
-    }
+    if (config) await this.prepareSerialized(config).catch(() => {});
   }
 
   private prepareWorkspace = Effect.fn("Sandbox.prepareWorkspace")(function* (
@@ -1289,6 +1315,7 @@ export class Sandbox extends DurableObject<Env> {
     yield* this.setupStatus("checkout");
     yield* this.checkout(config);
     yield* this.setupStatus("installing");
+    yield* this.recordRestore(config, null);
     this.prepared = true;
     this.startDependencySetup(container);
 
@@ -1315,13 +1342,15 @@ export class Sandbox extends DurableObject<Env> {
 
   private prepareSerialized(config: WorkspaceConfig) {
     return this.runWorkspaceOperation(
-      this.permit
-        .withPermit(this.prepareWorkspace(config))
-        .pipe(
+      this.permit.withPermit(
+        this.prepareWorkspace(config).pipe(
           Effect.onError((cause) =>
-            this.setupStatus("failed", redact(Cause.pretty(cause))).pipe(Effect.ignore),
+            this.setupStatus("failed", exceptionDetails(Cause.squash(cause)).message).pipe(
+              Effect.ignore,
+            ),
           ),
         ),
+      ),
     );
   }
 
