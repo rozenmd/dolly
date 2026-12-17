@@ -2,6 +2,7 @@
 set -eu
 remote=$1 ref=$2 branch=$3 root=${4:-/workspace}
 if test -f "$root/ready"; then
+  printf '%s\n' 'checkout: reused'
   if test -f "$root/checkout-source"; then cat "$root/checkout-source"; fi
   exit 0
 fi
@@ -14,6 +15,7 @@ phase() { printf '%s\n' "$1" > "$root/checkout-phase"; }
 setup=$(mktemp -d "$root/setup.XXXXXX")
 trap 'rm -rf "$setup"' EXIT
 phase partial_fetch
+printf '%s\n' 'checkout: fresh'
 git init "$setup/repo"
 git -C "$setup/repo" remote add origin "$remote"
 # The default branch is fetched too, as origin/<default> and origin/HEAD, so `origin/main..HEAD`
@@ -24,11 +26,11 @@ advertised=$(git -C "$setup/repo" ls-remote --symref -- origin HEAD ${workref:+"
 default=$(printf '%s\n' "$advertised" | sed -n 's|^ref: refs/heads/\(.*\)	HEAD$|\1|p')
 # Git handles HEAD, branches, tags and exact revisions without a separate lookup. FETCH_HEAD's
 # first line, which checkout uses, is the first refspec: $ref.
-source=$ref upstream=
+source=$ref kind=base upstream=
 set -- "$ref"
 if test -n "$workref" && printf '%s\n' "$advertised" | awk -F '\t' -v ref="$workref" '$2 == ref { found = 1 } END { exit !found }'; then
   upstream="refs/remotes/origin/$branch"
-  source="origin/$branch"
+  source="origin/$branch" kind=branch
   set -- "$workref:$upstream"
 fi
 if test -n "$default" && test "$upstream" != "refs/remotes/origin/$default"; then
@@ -58,4 +60,4 @@ printf 'checkout-source: %s\n' "$source" > "$root/checkout-source"
 mv "$setup/repo" "$root/repo"
 phase ready
 touch "$root/ready"
-cat "$root/checkout-source"
+printf 'checkout-source: %s\n' "$kind"

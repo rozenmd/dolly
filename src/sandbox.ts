@@ -418,13 +418,28 @@ const readText = Effect.fn("Sandbox.readText")(function* (files: FileSystem, pat
   ).pipe(Effect.mapError(() => refuse(`${path} is not UTF-8 text; change it with shell instead`)));
 });
 
-function checkoutSource(config: WorkspaceConfig, output: string | null) {
+type CheckoutCacheSource = "base" | "branch";
+
+function checkoutSource(config: WorkspaceConfig, output: string) {
+  const lines = output.trimEnd().split("\n");
+  const last = lines.at(-1);
   const branchSource = `origin/${config.branch}`;
 
-  return !config.readOnly &&
-    output?.trimEnd().split("\n").at(-1) === `checkout-source: ${branchSource}`
-    ? branchSource
-    : config.ref;
+  if (lines[0] === "checkout: fresh") {
+    if (last === "checkout-source: base") return { notice: config.ref, cache: "base" as const };
+
+    if (!config.readOnly && last === "checkout-source: branch")
+      return { notice: branchSource, cache: "branch" as const };
+  }
+
+  return {
+    notice:
+      !config.readOnly &&
+      lines[0] === "checkout: reused" &&
+      last === `checkout-source: ${branchSource}`
+        ? branchSource
+        : config.ref,
+  };
 }
 
 const writeText = Effect.fn("Sandbox.writeText")(function* (
@@ -1214,7 +1229,7 @@ export class Sandbox extends DurableObject<Env> {
   private installDependencies = Effect.fn("Sandbox.installDependencies")(function* (
     this: Sandbox,
     container: Container,
-    source?: string,
+    source?: CheckoutCacheSource,
   ) {
     const started = Date.now();
 
@@ -1224,26 +1239,31 @@ export class Sandbox extends DurableObject<Env> {
 
     if (!workspace) return undefined;
 
-    const ref =
-      source ??
-      checkoutSource(workspace, yield* readText(yield* this.files(), "/workspace/checkout-source"));
-
-    const token = crypto.randomUUID();
-
-    const setupOutbound = this.loopback.WorkspaceOutbound({
-      props: { ...workspace, ref, dependencyCacheToken: token, sandbox: String(this.ctx.id) },
-    });
+    const token = source ? crypto.randomUUID() : undefined;
 
     const ordinaryOutbound = this.loopback.WorkspaceOutbound({
       props: { ...workspace, sandbox: String(this.ctx.id) },
     });
+
+    const setupOutbound = token
+      ? this.loopback.WorkspaceOutbound({
+          props: {
+            ...workspace,
+            dependencyCacheToken: token,
+            ...(source === "branch" && { dependencyCacheBranch: workspace.branch }),
+            sandbox: String(this.ctx.id),
+          },
+        })
+      : ordinaryOutbound;
+
+    const cacheEnv = token ? `DOLLY_DEPENDENCY_CACHE_TOKEN=${token} ` : "";
 
     return yield* Effect.acquireUseRelease(
       attempt("workspace.cache.enable", () => container.interceptAllOutboundHttp(setupOutbound)),
       () =>
         Effect.gen({ self: this }, function* () {
           const result = yield* this.execute(
-            `DOLLY_DEPENDENCY_CACHE_TOKEN=${token} python3 /usr/local/lib/dolly-setup.py --once`,
+            `${cacheEnv}python3 /usr/local/lib/dolly-setup.py --once`,
             "/workspace/repo",
             900,
             container,
@@ -1273,7 +1293,7 @@ export class Sandbox extends DurableObject<Env> {
     ).pipe(Effect.catchCause((cause) => Effect.succeed(setupFailure(cause))));
   });
 
-  private startDependencySetup(container: Container, source?: string) {
+  private startDependencySetup(container: Container, source?: CheckoutCacheSource) {
     if (this.dependencySetup) return;
 
     const controller = new AbortController();
@@ -1371,10 +1391,10 @@ export class Sandbox extends DurableObject<Env> {
 
     yield* this.setupStatus("checkout");
     const source = yield* this.checkout(config);
-    yield* this.recordRestore(config, null, source);
+    yield* this.recordRestore(config, null, source.notice);
     yield* this.setupStatus("installing");
     this.prepared = true;
-    this.startDependencySetup(container, source);
+    this.startDependencySetup(container, source.cache);
 
     return {
       ...info,

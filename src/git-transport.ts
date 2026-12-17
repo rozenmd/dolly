@@ -359,7 +359,11 @@ export async function gitTransport(
 
 export class WorkspaceOutbound extends WorkerEntrypoint<
   Env,
-  WorkspaceConfig & { dependencyCacheToken?: string; sandbox?: string }
+  WorkspaceConfig & {
+    dependencyCacheToken?: string;
+    dependencyCacheBranch?: string;
+    sandbox?: string;
+  }
 > {
   private checkout() {
     const id = this.ctx.props.sandbox;

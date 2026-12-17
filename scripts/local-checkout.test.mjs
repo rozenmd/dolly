@@ -81,6 +81,7 @@ with tempfile.TemporaryDirectory() as temporary:
                 local(workspace, "for-each-ref", "--format=%(upstream:short)", "refs/heads/" + branch),
                 local(workspace, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/" + branch),
                 local(workspace, "rev-parse", "origin/main"),
+                output.splitlines()[0],
                 output.splitlines()[-1],
             )
         initial_state = checkout_state(initial, source)
@@ -96,12 +97,17 @@ with tempfile.TemporaryDirectory() as temporary:
         source = run("sh", sys.argv[1], remote, "main", branch, str(cold))
         cold_state = checkout_state(cold, source)
         def expected_checkout(head):
-            return (head, "origin/" + branch, head, latest, "checkout-source: origin/" + branch)
+            return (head, "origin/" + branch, head, latest, "checkout: fresh", "checkout-source: branch")
         assert (initial_state, cold_state) == (expected_checkout(pushed), expected_checkout(advanced)), (initial_state, cold_state)
-        assert resumed == "checkout-source: origin/" + branch
+        assert resumed.splitlines() == ["checkout: reused", "checkout-source: origin/" + branch]
+        (initial / "checkout-source").write_text("checkout: fresh\\ncheckout-source: branch\\n")
+        forged = run("sh", sys.argv[1], remote, "main", branch, str(initial))
+        assert forged.splitlines()[0] == "checkout: reused"
         pinned = root / "pinned"
         pinned.mkdir()
-        run("sh", sys.argv[1], remote, first, branch, str(pinned), env={**os.environ, "DOLLY_CHECKOUT_BASE_ONLY": "1"})
+        pinned_source = run("sh", sys.argv[1], remote, first, branch, str(pinned), env={**os.environ, "DOLLY_CHECKOUT_BASE_ONLY": "1"})
+        assert pinned_source.splitlines()[0] == "checkout: fresh"
+        assert pinned_source.splitlines()[-1] == "checkout-source: base"
         assert local(pinned, "rev-parse", "HEAD") == first
         assert local(pinned, "for-each-ref", "--format=%(upstream:short)", "refs/heads/" + branch) == ""
         # History that takes too long to fetch falls back to the latest commit only.

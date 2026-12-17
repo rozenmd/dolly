@@ -6,7 +6,7 @@ const maxArchiveBytes = 512 * 1024 * 1024;
 export async function dependencyCache(
   request: Request,
   bucket: R2Bucket,
-  workspace: WorkspaceConfig,
+  workspace: WorkspaceConfig & { dependencyCacheBranch?: string },
   token?: string,
 ) {
   if (!token || request.headers.get("X-Dolly-Dependency-Cache") !== token)
@@ -31,7 +31,9 @@ export async function dependencyCache(
 
   const scope = JSON.stringify({
     repository: workspace.repository.toLowerCase(),
-    ref: workspace.ref ?? "HEAD",
+    ...(workspace.dependencyCacheBranch === undefined
+      ? { ref: workspace.ref ?? "HEAD" }
+      : { workBranch: workspace.dependencyCacheBranch }),
     networkHosts: [...(workspace.networkHosts ?? [])].map((host) => host.toLowerCase()).sort(),
   });
 

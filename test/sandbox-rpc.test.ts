@@ -11,7 +11,6 @@ import {
   type WorkspaceSnapshot,
 } from "../src/workspace";
 import type { Sandbox } from "../src/sandbox";
-import { dependencyCache } from "../src/dependency-cache";
 
 const config = {
   repository: "owner/project",
@@ -781,7 +780,9 @@ it.each(["main", "origin/dolly/test"])(
             }
 
             return {
-              stdout: checkout ? `checkout-source: ${checkouts === 1 ? config.ref : source}\n` : "",
+              stdout: checkout
+                ? `checkout: fresh\ncheckout-source: ${checkouts === 1 || source === config.ref ? "base" : "branch"}\n`
+                : "",
               stderr: "",
               exitCode: 0,
             };
@@ -805,70 +806,102 @@ it.each(["main", "origin/dolly/test"])(
   },
 );
 
-it.each(["base", "new branch checkout", "resumed branch setup"])(
-  "uses the dependency cache for the checked-out source during %s",
-  async (scenario) => {
-    const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
-    await runInDurableObject(sandbox, async (instance, state) => {
-      const container = fakeContainer();
-      const files = withContainer(instance, state, container, false);
-      const source = scenario === "base" ? config.ref : `origin/${config.branch}`;
-      const url = `http://dependencies.workspace/v1/${"a".repeat(64)}`;
-      let outbound: Fetcher | undefined;
-      const writes: number[] = [];
-      container.interceptAllOutboundHttp = async (binding) => {
-        outbound = binding;
-      };
-
-      Object.assign(instance, {
-        execute: (command: string) =>
-          Effect.promise(async () => {
-            const token = /^DOLLY_DEPENDENCY_CACHE_TOKEN=([^ ]+)/.exec(command)?.[1];
-
-            if (token && outbound) {
-              const result = await outbound.fetch(url, {
-                method: "PUT",
-                headers: { "X-Dolly-Dependency-Cache": token, "Content-Length": "7" },
-                body: "archive",
-              });
-
-              writes.push(result.status);
-            }
-
-            return {
-              stdout: command === checkoutScript(config) ? `checkout-source: ${source}\n` : "",
-              stderr: "",
-              exitCode: 0,
-            };
-          }),
-      });
-
-      if (scenario === "resumed branch setup") {
-        await state.storage.put("workspace", config);
-        await state.storage.put("workspace:setup", { state: "installing" });
-        await files.writeFile("/workspace/checkout-source", `checkout-source: ${source}\n`);
-      }
-
-      await instance.prepare(config);
-      expect(await instance.waitForDependencies()).toMatchObject({ state: "ready" });
-      expect(writes).toEqual([201]);
-
-      const request = () =>
-        new Request(url, { headers: { "X-Dolly-Dependency-Cache": "fixture" } });
-
-      const cache = env.DEPENDENCY_CACHE;
-
-      const restored = await dependencyCache(
-        request(),
-        cache,
-        { ...config, ref: source },
-        "fixture",
-      );
-
-      expect(await restored.text()).toBe("archive");
-
-      if (source !== config.ref)
-        expect((await dependencyCache(request(), cache, config, "fixture")).status).toBe(404);
-    });
+it.each([
+  { scenario: "legacy base ref", source: "base", marker: null },
+  { scenario: "work branch with a colliding base ref", source: "branch", marker: null },
+  { scenario: "resumed setup without a marker", source: null, marker: null },
+  { scenario: "resumed setup with an unknown marker", source: null, marker: "unknown" },
+  {
+    scenario: "resumed setup with a forged marker",
+    source: null,
+    marker: "checkout-source: branch",
   },
-);
+  {
+    scenario: "reused checkout with a forged marker",
+    source: "reused",
+    marker: "checkout-source: branch",
+  },
+])("isolates dependency-cache access for $scenario", async ({ source, marker }) => {
+  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+  await runInDurableObject(sandbox, async (instance, state) => {
+    const container = fakeContainer();
+    const files = withContainer(instance, state, container, false);
+    const workspace = { ...config, ref: `origin/${config.branch}` };
+    const fingerprint = "a".repeat(64);
+    const url = `http://dependencies.workspace/v1/${fingerprint}`;
+
+    const legacyScope = JSON.stringify({
+      repository: workspace.repository,
+      ref: workspace.ref,
+      networkHosts: workspace.networkHosts,
+    });
+
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(legacyScope));
+
+    const prefix = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+
+    const baseKey = `v1/${prefix}/${fingerprint}.tar.zst`;
+    await env.DEPENDENCY_CACHE.put(baseKey, "base archive");
+    let outbound: Fetcher | undefined;
+    const accesses: { token: boolean; get: number; put: number }[] = [];
+    container.interceptAllOutboundHttp = async (binding) => {
+      outbound = binding;
+    };
+
+    Object.assign(instance, {
+      execute: (command: string) =>
+        Effect.promise(async () => {
+          const token = /^DOLLY_DEPENDENCY_CACHE_TOKEN=([^ ]+)/.exec(command)?.[1];
+
+          if (command.endsWith("python3 /usr/local/lib/dolly-setup.py --once") && outbound) {
+            const headers = { "X-Dolly-Dependency-Cache": token ?? "fixture" };
+            const get = await outbound.fetch(url, { headers });
+            await get.body?.cancel();
+
+            const put = await outbound.fetch(url, {
+              method: "PUT",
+              headers: { ...headers, "Content-Length": "7" },
+              body: "archive",
+            });
+
+            accesses.push({ token: Boolean(token), get: get.status, put: put.status });
+          }
+
+          return {
+            stdout:
+              command === checkoutScript(workspace)
+                ? source === "reused"
+                  ? `checkout: reused\n${marker}\n`
+                  : `checkout: fresh\ncheckout-source: ${source}\n`
+                : "",
+            stderr: "",
+            exitCode: 0,
+          };
+        }),
+    });
+
+    if (source === null) {
+      await state.storage.put("workspace", workspace);
+      await state.storage.put("workspace:setup", { state: "installing" });
+
+      if (marker) await files.writeFile("/workspace/checkout-source", marker);
+    }
+
+    await instance.prepare(workspace);
+    expect(await instance.waitForDependencies()).toMatchObject({ state: "ready" });
+
+    const authorized = {
+      base: { token: true, get: 200, put: 412 },
+      branch: { token: true, get: 404, put: 201 },
+    };
+
+    const denied = { token: false, get: 403, put: 403 };
+
+    expect(accesses).toEqual([
+      source === "base" || source === "branch" ? authorized[source] : denied,
+    ]);
+    expect(await (await env.DEPENDENCY_CACHE.get(baseKey))?.text()).toBe("base archive");
+  });
+});
