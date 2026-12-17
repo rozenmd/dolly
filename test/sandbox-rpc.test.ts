@@ -1,8 +1,12 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vite-plus/test";
 import * as Effect from "effect/Effect";
-import { CHECKPOINT_TIMEOUT_MS, checkoutDiagnosticsScript } from "../src/workspace";
+import {
+  CHECKPOINT_TIMEOUT_MS,
+  checkoutDiagnosticsScript,
+  type WorkspaceSetup,
+} from "../src/workspace";
 import type { Sandbox } from "../src/sandbox";
 
 const config = {
@@ -310,8 +314,18 @@ function fakeContainer() {
   const starts: Parameters<Container["start"]>[0][] = [];
   const commands: string[] = [];
 
+  let running = true;
+
   const container = {
-    running: true,
+    runningReads: 0,
+    get running() {
+      container.runningReads++;
+
+      return running;
+    },
+    set running(value: boolean) {
+      running = value;
+    },
     images: { sandbox: "sandbox-image" },
     starts,
     commands,
@@ -499,6 +513,8 @@ const stopped = "exec() cannot be called on a container that is not running.";
 const notStarted = "The container has not been started";
 const restoreSnapshot = { id: "fixture-snapshot", turnId: "fixture-turn", savedAt: 1 };
 
+const pendingUnsaved = { since: 2, restoringSnapshotId: restoreSnapshot.id };
+
 const restoreOptions = {
   containerSnapshot: { id: restoreSnapshot.id },
   instance: "standard-3",
@@ -538,73 +554,169 @@ it("retries a stopped restore with the same snapshot, announces it only after va
     const result = await instance.prepare(config);
     expect(result.restored).toContain("WORKSPACE RESTORED");
     expect(noticeDuringProbe).toEqual([undefined, undefined]);
-    expect(unsavedDuringProbe).toEqual([2, 2]);
+    expect(unsavedDuringProbe).toEqual([pendingUnsaved, pendingUnsaved]);
     expect(await state.storage.get("workspace:unsaved")).toBeUndefined();
     expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
 
+    const priorReads = container.runningReads;
+
     expect((await instance.prepare(config)).restored).toBeUndefined();
     expect((await instance.prepare(config)).restored).toBeUndefined();
+    expect(container.runningReads - priorReads).toBe(2);
     expect(container.starts).toEqual([restoreOptions, restoreOptions]);
     expect(container.commands).toEqual([restoreProbe, restoreProbe]);
   });
 });
 
-it("keeps the snapshot and unsaved marker when a restore stays stopped after one retry", async () => {
-  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
-  await runInDurableObject(sandbox, async (instance, state) => {
-    const container = await restoringContainer(instance, state);
-    container.runCommand = async () => {
-      container.running = false;
-      throw new Error(container.commands.length === 1 ? notStarted : stopped);
-    };
+it.each([
+  { scenario: "the VM stops again", noOp: false, retryError: stopped },
+  { scenario: "start has no effect", noOp: true, retryError: stopped },
+  {
+    scenario: "the retry exec service fails",
+    noOp: true,
+    retryError: "Fixture service unavailable",
+  },
+])(
+  "keeps the snapshot and fails closed after one retry when $scenario",
+  async ({ noOp, retryError }) => {
+    const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+    await runInDurableObject(sandbox, async (instance, state) => {
+      const container = await restoringContainer(instance, state);
 
-    const result = await instance.prepareSettled(config);
-    expect(result).toMatchObject({
-      failure: {
+      if (noOp)
+        container.start = (options) => {
+          container.starts.push(options);
+        };
+
+      container.runCommand = async () => {
+        if (!noOp) container.running = false;
+
+        throw new Error(container.commands.length === 1 ? notStarted : retryError);
+      };
+
+      const result = await instance.prepareSettled(config);
+      expect(result).toEqual({
+        failure: {
+          operation: "workspace.restore",
+          message: expect.stringContaining(`First probe: ${notStarted} Last error: ${retryError}`),
+          details: {
+            snapshotId: restoreSnapshot.id,
+            firstError: notStarted,
+            lastError: retryError,
+          },
+        },
+      });
+      expect(result).toMatchObject({
+        failure: {
+          message: expect.stringContaining(
+            "The saved snapshot is retained; stop and report this error.",
+          ),
+        },
+      });
+      expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
+      expect(await state.storage.get("workspace:unsaved")).toEqual(pendingUnsaved);
+      expect(await state.storage.get("workspace:restored")).toBeUndefined();
+      expect(container.running).toBe(false);
+      expect(container.starts).toEqual([restoreOptions, restoreOptions]);
+      expect(container.commands).toEqual([restoreProbe, restoreProbe]);
+    });
+  },
+);
+
+it.each([
+  { scenario: "a dependency warning", state: "warning", dependencies: "failed" },
+  { scenario: "a legacy failed setup", state: "failed", dependencies: undefined },
+])(
+  "refuses checkout on a later call while running and safely recovers from $scenario",
+  async ({ state: setupState, dependencies }) => {
+    const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+    await runInDurableObject(sandbox, async (instance, state) => {
+      const container = await restoringContainer(instance, state);
+
+      const priorSetup: WorkspaceSetup = {
+        state: setupState === "warning" ? "warning" : "failed",
+        error: "Fixture dependency status",
+        updatedAt: 1,
+      };
+
+      if (dependencies === "failed") priorSetup.dependencies = dependencies;
+
+      await state.storage.put("workspace:setup", priorSetup);
+      container.runCommand = async () => {
+        if (container.commands.length === 1) throw new Error(notStarted);
+
+        return container.commands.length === 2 ? 1 : 0;
+      };
+
+      await expect(instance.prepare(config)).rejects.toMatchObject({
         operation: "workspace.restore",
-        message: expect.stringMatching(
-          /fixture-snapshot.*The container has not been started.*exec\(\) cannot be called on a container that is not running.*saved snapshot is retained/is,
-        ),
-      },
+      });
+      expect(container.running).toBe(true);
+      expect(container.starts).toEqual([restoreOptions]);
+      await expect(instance.prepare(config)).rejects.toMatchObject({
+        operation: "workspace.restore",
+        message: expect.stringContaining("refusing a fresh clone"),
+      });
+      expect(container.commands).toEqual([restoreProbe, restoreProbe]);
+      expect(await state.storage.get("workspace:setup")).toEqual(priorSetup);
+      expect(await state.storage.get("workspace:restored")).toBeUndefined();
+      expect(await state.storage.get("workspace:unsaved")).toEqual(pendingUnsaved);
+
+      const recovered = await instance.prepare(config);
+
+      if (setupState === "failed") expect(recovered.setup).toMatchObject({ state: "installing" });
+      else expect(recovered.setup).toEqual(priorSetup);
+
+      expect(await instance.waitForDependencies()).toMatchObject(
+        setupState === "failed" ? { state: "ready" } : priorSetup,
+      );
+      expect(recovered.restored).toContain("WORKSPACE RESTORED");
+      expect((await instance.prepare(config)).restored).toBeUndefined();
+      expect(container.starts).toEqual([restoreOptions]);
+      expect(container.commands).toEqual([restoreProbe, restoreProbe, restoreProbe]);
     });
-    expect(await state.storage.get("snapshot:checkpoint")).toEqual(restoreSnapshot);
-    expect(await state.storage.get("workspace:unsaved")).toBe(2);
-    expect(await state.storage.get("workspace:restored")).toBeUndefined();
-    expect(container.starts).toEqual([restoreOptions, restoreOptions]);
-    expect(container.commands).toEqual([restoreProbe, restoreProbe]);
-  });
-});
+  },
+);
 
-it("refuses checkout on a later call while an unvalidated restore reports running, then clears the failed setup on recovery", async () => {
-  const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
-  await runInDurableObject(sandbox, async (instance, state) => {
-    const container = await restoringContainer(instance, state);
-    container.runCommand = async () => {
-      if (container.commands.length === 1) throw new Error(notStarted);
+it("reports a validated restore exactly once after the Sandbox object is evicted", async () => {
+  const name = crypto.randomUUID();
 
-      return container.commands.length === 2 ? 1 : 0;
-    };
+  const container = await runInDurableObject(
+    env.SANDBOX.getByName(name),
+    async (instance, state) => {
+      const vm = await restoringContainer(instance, state);
+      vm.runCommand = async () => {
+        throw new Error(notStarted);
+      };
 
-    await expect(instance.prepare(config)).rejects.toMatchObject({
-      operation: "workspace.restore",
-    });
-    expect(container.running).toBe(true);
-    expect(container.starts).toEqual([restoreOptions]);
-    await expect(instance.prepare(config)).rejects.toMatchObject({
-      operation: "workspace.restore",
-      message: expect.stringContaining("refusing a fresh clone"),
-    });
-    expect(container.commands).toEqual([restoreProbe, restoreProbe]);
-    expect(await state.storage.get("workspace:setup")).toMatchObject({ state: "failed" });
-    expect(await state.storage.get("workspace:restored")).toBeUndefined();
-    expect(await state.storage.get("workspace:unsaved")).toBe(2);
+      await expect(instance.prepare(config)).rejects.toMatchObject({
+        operation: "workspace.restore",
+      });
+      expect(vm.running).toBe(true);
+      expect(await state.storage.get("workspace:restored")).toBeUndefined();
 
-    const recovered = await instance.prepare(config);
-    expect(recovered.setup).toEqual({ state: "ready", updatedAt: expect.any(Number) });
-    expect(recovered.restored).toContain("WORKSPACE RESTORED");
+      return vm;
+    },
+  );
+
+  await abortAllDurableObjects();
+  await runInDurableObject(env.SANDBOX.getByName(name), async (instance, state) => {
+    withContainer(instance, state, container);
+    container.runCommand = async () => 0;
+    expect((await instance.prepare(config)).restored).toContain("WORKSPACE RESTORED");
+    expect(await state.storage.get("workspace:unsaved")).toBeUndefined();
     expect((await instance.prepare(config)).restored).toBeUndefined();
     expect(container.starts).toEqual([restoreOptions]);
-    expect(container.commands).toEqual([restoreProbe, restoreProbe, restoreProbe]);
+    expect(container.commands).toEqual([restoreProbe, restoreProbe]);
+    await instance.run("printf work > unsaved.txt");
+  });
+
+  await abortAllDurableObjects();
+  await runInDurableObject(env.SANDBOX.getByName(name), async (instance, state) => {
+    withContainer(instance, state, container);
+    expect((await instance.prepare(config)).restored).toBeUndefined();
+    expect(await state.storage.get("workspace:unsaved")).toEqual(expect.any(Number));
+    expect(container.starts).toEqual([restoreOptions]);
   });
 });
 

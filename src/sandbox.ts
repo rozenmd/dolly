@@ -4,6 +4,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Semaphore from "effect/Semaphore";
 import {
   GIT_GRANT_IDLE_MS,
@@ -144,6 +145,8 @@ type InitializationTiming = {
   state: "running" | "succeeded" | "failed" | "interrupted";
   elapsedMs?: number;
 };
+
+type UnsavedWorkspace = number | { since: number; restoringSnapshotId: string };
 
 type ContainerInitialization = InitializationTiming & {
   id: string;
@@ -515,7 +518,6 @@ export class Sandbox extends DurableObject<Env> {
   private readonly loopback: SandboxState["exports"];
   private preview?: RunningPreview;
   private initialization?: ContainerInitialization;
-  private pendingRestore?: string;
 
   private jobSupervisorInstalled = false;
 
@@ -647,20 +649,37 @@ export class Sandbox extends DurableObject<Env> {
         let prepared = false;
         restoreId = snapshot?.id;
 
-        if (!wasRunning) this.pendingRestore = restoreId;
-        initialization.restoringSnapshot = Boolean(snapshot && snapshot.id === this.pendingRestore);
+        const unsaved = snapshot
+          ? yield* attempt("workspace.unsaved", () =>
+              this.ctx.storage.get<UnsavedWorkspace>("workspace:unsaved"),
+            )
+          : undefined;
 
-        const start = attempt("workspace.start", () =>
-          Promise.resolve(
-            container.start({
-              ...(snapshot
-                ? { containerSnapshot: { id: snapshot.id } }
-                : { image: container.images.sandbox }),
-              instance: "standard-3",
-              enableInternet: false,
-            }),
-          ),
+        let pendingRestore =
+          unsaved && !Predicate.isNumber(unsaved) ? unsaved.restoringSnapshotId : undefined;
+
+        initialization.restoringSnapshot = Boolean(
+          snapshot && (!wasRunning || pendingRestore === snapshot.id),
         );
+
+        const start = Effect.gen({ self: this }, function* () {
+          if (snapshot && unsaved && pendingRestore !== snapshot.id) {
+            yield* this.markUnsaved(snapshot.id);
+            pendingRestore = snapshot.id;
+          }
+
+          yield* attempt("workspace.start", () =>
+            Promise.resolve(
+              container.start({
+                ...(snapshot
+                  ? { containerSnapshot: { id: snapshot.id } }
+                  : { image: container.images.sandbox }),
+                instance: "standard-3",
+                enableInternet: false,
+              }),
+            ),
+          );
+        });
 
         if (!wasRunning) {
           this.dependencyAbort?.abort();
@@ -737,7 +756,6 @@ export class Sandbox extends DurableObject<Env> {
                         return Effect.fail(error);
 
                       firstProbeError = error.message;
-                      this.pendingRestore = snapshot.id;
                       initialization.restoringSnapshot = true;
 
                       return start.pipe(Effect.andThen(probe));
@@ -758,7 +776,7 @@ export class Sandbox extends DurableObject<Env> {
                 : probe,
             );
 
-            if (snapshot && setup?.state === "failed") yield* this.setupStatus("ready");
+            if (snapshot && setup?.state === "failed") yield* this.setupStatus("installing");
 
             prepared =
               ready.exitCode === 0 &&
@@ -783,7 +801,6 @@ export class Sandbox extends DurableObject<Env> {
             "workspace.restore.record",
             this.recordRestore(workspace, snapshot),
           );
-          this.pendingRestore = undefined;
         }
 
         this.prepared = prepared;
@@ -1117,11 +1134,22 @@ export class Sandbox extends DurableObject<Env> {
     );
   }
 
-  private markUnsaved() {
+  private markUnsaved(restoringSnapshotId?: string) {
     return attempt("workspace.unsaved", () =>
       this.ctx.storage.transaction(async (tx) => {
-        if (!(await tx.get<number>("workspace:unsaved")))
-          await tx.put("workspace:unsaved", Date.now());
+        const unsaved = await tx.get<UnsavedWorkspace>("workspace:unsaved");
+
+        if (!restoringSnapshotId) {
+          if (!unsaved) await tx.put("workspace:unsaved", Date.now());
+        } else if (
+          unsaved &&
+          (Predicate.isNumber(unsaved) || unsaved.restoringSnapshotId !== restoringSnapshotId)
+        ) {
+          await tx.put("workspace:unsaved", {
+            since: Predicate.isNumber(unsaved) ? unsaved : unsaved.since,
+            restoringSnapshotId,
+          });
+        }
       }),
     );
   }
@@ -1129,13 +1157,13 @@ export class Sandbox extends DurableObject<Env> {
   private recordRestore(workspace: WorkspaceConfig, snapshot: WorkspaceSnapshot | null) {
     return attempt("workspace.restore.record", () =>
       this.ctx.storage.transaction(async (tx) => {
-        const unsavedSince = await tx.get<number>("workspace:unsaved");
+        const unsaved = await tx.get<UnsavedWorkspace>("workspace:unsaved");
 
-        if (!unsavedSince) return false;
+        if (!unsaved) return false;
 
         const restore: WorkspaceRestore = {
           restoredAt: Date.now(),
-          unsavedSince,
+          unsavedSince: Predicate.isNumber(unsaved) ? unsaved : unsaved.since,
           snapshot,
           ref: workspace.ref,
           branch: workspace.branch,
@@ -1344,11 +1372,14 @@ export class Sandbox extends DurableObject<Env> {
     return this.runWorkspaceOperation(
       this.permit.withPermit(
         this.prepareWorkspace(config).pipe(
-          Effect.onError((cause) =>
-            this.setupStatus("failed", exceptionDetails(Cause.squash(cause)).message).pipe(
-              Effect.ignore,
-            ),
-          ),
+          Effect.onError((cause) => {
+            const error = Cause.squash(cause);
+
+            if (error instanceof OperationError && error.operation === "workspace.restore")
+              return Effect.void;
+
+            return this.setupStatus("failed", exceptionDetails(error).message).pipe(Effect.ignore);
+          }),
         ),
       ),
     );
