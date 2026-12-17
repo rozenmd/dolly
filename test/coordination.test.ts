@@ -1687,6 +1687,9 @@ it("builds spawn_task from the real schema, which offers no worker setting", () 
   }).tools();
 
   expect(tools.map((tool) => tool.name)).toContain("spawn_task");
+  expect(tools.find((tool) => tool.name === "spawn_task")?.description).toContain(
+    "starts from the pushed branch if it exists on origin, otherwise from your base ref",
+  );
 });
 
 it("spawns on the owner's model, effort and speed, not what a replayed spawn_task call still carries", async () => {

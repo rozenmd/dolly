@@ -4,6 +4,7 @@ import { expect, it } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { CHECKPOINT_TIMEOUT_MS, checkoutDiagnosticsScript, checkoutScript } from "../src/workspace";
 import type { Sandbox } from "../src/sandbox";
+import { dependencyCache } from "../src/dependency-cache";
 
 const config = {
   repository: "owner/project",
@@ -317,7 +318,7 @@ function fakeContainer() {
       starts.push(options);
       container.running = true;
     },
-    interceptAllOutboundHttp: async () => {},
+    interceptAllOutboundHttp: async (_binding: Fetcher) => {},
     interceptOutboundHttps: async () => {},
     setInactivityTimeout: async () => {},
     snapshotContainer: async () => ({ id: `snapshot-${starts.length}`, size: 1 }),
@@ -330,6 +331,7 @@ function withContainer(
   instance: Sandbox,
   state: DurableObjectState,
   container: ReturnType<typeof fakeContainer>,
+  stubDependencies = true,
 ) {
   const ctx = {
     id: state.id,
@@ -352,10 +354,12 @@ function withContainer(
 
   Object.defineProperty(instance, "ctx", { value: ctx });
   Object.assign(instance, {
-    installDependencies: () => Effect.succeed(undefined),
+    ...(stubDependencies && { installDependencies: () => Effect.succeed(undefined) }),
     execute: () => Effect.succeed({ stdout: "", stderr: "", exitCode: 0 }),
     files: () => Effect.succeed(fileSystem),
   });
+
+  return fileSystem;
 }
 
 it("waits for an in-progress container snapshot before checkpointing", async () => {
@@ -516,6 +520,74 @@ it.each(["main", "origin/dolly/test"])(
       expect(restored).toContain("WORKSPACE RESTARTED");
       expect(restored).toContain(`recreated from ${source}.`);
       expect((await instance.prepare(config)).restored).toBeUndefined();
+    });
+  },
+);
+
+it.each(["base", "new branch checkout", "resumed branch setup"])(
+  "uses the dependency cache for the checked-out source during %s",
+  async (scenario) => {
+    const sandbox = env.SANDBOX.getByName(crypto.randomUUID());
+    await runInDurableObject(sandbox, async (instance, state) => {
+      const container = fakeContainer();
+      const files = withContainer(instance, state, container, false);
+      const source = scenario === "base" ? config.ref : `origin/${config.branch}`;
+      const url = `http://dependencies.workspace/v1/${"a".repeat(64)}`;
+      let outbound: Fetcher | undefined;
+      const writes: number[] = [];
+      container.interceptAllOutboundHttp = async (binding) => {
+        outbound = binding;
+      };
+
+      Object.assign(instance, {
+        execute: (command: string) =>
+          Effect.promise(async () => {
+            const token = /^DOLLY_DEPENDENCY_CACHE_TOKEN=([^ ]+)/.exec(command)?.[1];
+
+            if (token && outbound) {
+              const result = await outbound.fetch(url, {
+                method: "PUT",
+                headers: { "X-Dolly-Dependency-Cache": token, "Content-Length": "7" },
+                body: "archive",
+              });
+
+              writes.push(result.status);
+            }
+
+            return {
+              stdout: command === checkoutScript(config) ? `checkout-source: ${source}\n` : "",
+              stderr: "",
+              exitCode: 0,
+            };
+          }),
+      });
+
+      if (scenario === "resumed branch setup") {
+        await state.storage.put("workspace", config);
+        await state.storage.put("workspace:setup", { state: "installing" });
+        await files.writeFile("/workspace/checkout-source", `checkout-source: ${source}\n`);
+      }
+
+      await instance.prepare(config);
+      expect(await instance.waitForDependencies()).toMatchObject({ state: "ready" });
+      expect(writes).toEqual([201]);
+
+      const request = () =>
+        new Request(url, { headers: { "X-Dolly-Dependency-Cache": "fixture" } });
+
+      const cache = env.DEPENDENCY_CACHE;
+
+      const restored = await dependencyCache(
+        request(),
+        cache,
+        { ...config, ref: source },
+        "fixture",
+      );
+
+      expect(await restored.text()).toBe("archive");
+
+      if (source !== config.ref)
+        expect((await dependencyCache(request(), cache, config, "fixture")).status).toBe(404);
     });
   },
 );

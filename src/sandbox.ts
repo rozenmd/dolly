@@ -416,6 +416,15 @@ const readText = Effect.fn("Sandbox.readText")(function* (files: FileSystem, pat
   ).pipe(Effect.mapError(() => refuse(`${path} is not UTF-8 text; change it with shell instead`)));
 });
 
+function checkoutSource(config: WorkspaceConfig, output: string | null) {
+  const branchSource = `origin/${config.branch}`;
+
+  return !config.readOnly &&
+    output?.trimEnd().split("\n").at(-1) === `checkout-source: ${branchSource}`
+    ? branchSource
+    : config.ref;
+}
+
 const writeText = Effect.fn("Sandbox.writeText")(function* (
   files: FileSystem,
   path: string,
@@ -918,11 +927,7 @@ export class Sandbox extends DurableObject<Env> {
         elapsedMs: Date.now() - started,
       });
 
-      const branchSource = `origin/${config.branch}`;
-
-      return result.stdout.trimEnd().split("\n").at(-1) === `checkout-source: ${branchSource}`
-        ? branchSource
-        : config.ref;
+      return checkoutSource(config, result.stdout);
     }).pipe(
       Effect.onError((cause) =>
         Effect.gen({ self: this }, function* () {
@@ -1132,6 +1137,7 @@ export class Sandbox extends DurableObject<Env> {
   private installDependencies = Effect.fn("Sandbox.installDependencies")(function* (
     this: Sandbox,
     container: Container,
+    source?: string,
   ) {
     const started = Date.now();
 
@@ -1141,10 +1147,14 @@ export class Sandbox extends DurableObject<Env> {
 
     if (!workspace) return undefined;
 
+    const ref =
+      source ??
+      checkoutSource(workspace, yield* readText(yield* this.files(), "/workspace/checkout-source"));
+
     const token = crypto.randomUUID();
 
     const setupOutbound = this.loopback.WorkspaceOutbound({
-      props: { ...workspace, dependencyCacheToken: token, sandbox: String(this.ctx.id) },
+      props: { ...workspace, ref, dependencyCacheToken: token, sandbox: String(this.ctx.id) },
     });
 
     const ordinaryOutbound = this.loopback.WorkspaceOutbound({
@@ -1186,7 +1196,7 @@ export class Sandbox extends DurableObject<Env> {
     ).pipe(Effect.catchCause((cause) => Effect.succeed(setupFailure(cause))));
   });
 
-  private startDependencySetup(container: Container) {
+  private startDependencySetup(container: Container, source?: string) {
     if (this.dependencySetup) return;
 
     const controller = new AbortController();
@@ -1194,7 +1204,7 @@ export class Sandbox extends DurableObject<Env> {
 
     this.dependencySetup = Effect.runPromise(
       Effect.gen({ self: this }, function* () {
-        const warning = yield* this.installDependencies(container).pipe(
+        const warning = yield* this.installDependencies(container, source).pipe(
           Effect.catchCause((cause) => Effect.succeed(setupFailure(cause))),
         );
 
@@ -1304,7 +1314,7 @@ export class Sandbox extends DurableObject<Env> {
     );
     yield* this.setupStatus("installing");
     this.prepared = true;
-    this.startDependencySetup(container);
+    this.startDependencySetup(container, source);
 
     return {
       ...info,
