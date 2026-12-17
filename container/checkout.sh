@@ -29,7 +29,7 @@ set -- "$ref"
 if test -n "$workref" && printf '%s\n' "$advertised" | awk -F '\t' -v ref="$workref" '$2 == ref { found = 1 } END { exit !found }'; then
   upstream="refs/remotes/origin/$branch"
   source="origin/$branch"
-  set -- "+$workref:$upstream"
+  set -- "$workref:$upstream"
 fi
 if test -n "$default" && test "$upstream" != "refs/remotes/origin/$default"; then
   set -- "$@" "+refs/heads/$default:refs/remotes/origin/$default"
