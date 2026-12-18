@@ -9,12 +9,13 @@ import { sessionObjectNameOf } from "./session-id";
 import { childPromptDigest, Children } from "../src/coordination";
 import { GitHubThreads } from "../src/github-inbox";
 import { selfQuery } from "../src/self-query";
-import { activeWorkspace, ConversationWorkspace } from "../src/workspace";
+import { activeWorkspace, ConversationWorkspace, isReadOnly } from "../src/workspace";
 import type { SessionMetadata } from "../src/model-defaults";
 import { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
 import { SESSION_OBJECT_PARENTS_MAX } from "../src/session-remote";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -356,6 +357,168 @@ it("with the setting on, a spawn adopts the worker in its own session object", a
     id: spawned.id,
   });
 }, 30_000);
+
+it.each(["local", "remote"] as const)(
+  "keeps a repo-less ask worker read-only (%s)",
+  async (placement) => {
+    const repository = "octocat/fixture";
+    const url = "https://example.com/worker-fixture";
+    const page = "Synthetic worker page";
+    const report = "Read-only worker report";
+    const prompt = "Read the fixture and report back";
+    const parent = await createSession();
+    const parentId = await conversationOf(parent);
+    const githubRequests: string[] = [];
+
+    mockFetch(async (input, init) => {
+      const address = input instanceof Request ? input.url : String(input);
+
+      if (address === url) return new Response(page, { headers: { "content-type": "text/plain" } });
+
+      if (address.startsWith("https://api.github.com/")) {
+        githubRequests.push(address);
+
+        if (address !== `https://api.github.com/repos/${repository}/contents/README.md?ref=main`)
+          return Response.json({ message: "Unexpected fixture request" }, { status: 404 });
+
+        return Response.json({
+          type: "file",
+          path: "README.md",
+          sha: "a".repeat(40),
+          encoding: "base64",
+          content: btoa(page),
+          size: page.length,
+        });
+      }
+
+      const sent = await sentBody(input, init);
+
+      if (sent.includes(prompt)) {
+        if (!sent.includes("call_fixture_page"))
+          return toolCall("web_fetch", { url }, "fixture_page");
+
+        if (sent.includes(page) && !sent.includes("call_fixture_report"))
+          return toolCall("send_to_session", { id: parentId, message: report }, "fixture_report");
+      }
+
+      return answer("Finished");
+    });
+
+    await owner().setSessionObjects(placement === "remote");
+
+    const child = await owner().spawnChild(parent, {
+      content: prompt,
+      requestId: crypto.randomUUID(),
+      mode: "ask",
+    });
+
+    if (!child || "error" in child) throw new Error(`spawn refused: ${JSON.stringify(child)}`);
+
+    const home = placement === "remote" ? sessionObjectNameOf(child.id) : "owner";
+    const stub = env.AGENT.getByName(home);
+
+    await runInDurableObject(stub, async (agent) => {
+      const conversation = Option.getOrThrow(
+        await Effect.runPromise(agent["conversation"](child.id)),
+      );
+
+      const id = conversation.id;
+      const refused = { ok: false, code: "read_only" };
+      const pull = { repository, number: 1 };
+      const branch = { repository, branch: "fixture" };
+
+      for (const operation of [
+        { action: "open_pull_request", ...branch, base: "main", title: "Fixture", body: "Fixture" },
+        { action: "update_pull_request", ...pull, title: "Fixture" },
+        { action: "mark_pull_request_ready", ...pull },
+        { action: "convert_pull_request_to_draft", ...pull },
+        { action: "create_branch", ...branch, base: "main" },
+        {
+          action: "write_file",
+          ...branch,
+          path: "README.md",
+          content: "Fixture",
+          message: "Fixture",
+        },
+        {
+          action: "upload_screenshot",
+          ...pull,
+          image: `r2://screenshots/png/${"a".repeat(64)}`,
+          caption: "Fixture",
+        },
+        {
+          action: "create_review",
+          ...pull,
+          commit_id: "a".repeat(40),
+          body: "Fixture",
+          event: "COMMENT",
+          comments: [],
+        },
+        { action: "reply_to_review_comment", ...pull, comment_id: 1, body: "Fixture" },
+        { action: "resolve_review_thread", ...pull, comment_id: 1 },
+      ] as const)
+        expect
+          .soft(await agent["githubForSession"](id, { operation }), operation.action)
+          .toMatchObject(refused);
+
+      for (const input of [
+        { action: "commit", message: "Fixture" },
+        { action: "push" },
+        { action: "open_pull_request", title: "Fixture", body: "Fixture" },
+      ] as const)
+        expect.soft(await agent["runWorkspace"](id, input), input.action).toMatchObject(refused);
+
+      await expect
+        .soft(agent["refuseReadOnly"](id))
+        .rejects.toMatchObject({ operation: "session.read_only" });
+      expect.soft(await agent["mcpScope"](id)).toBe(false);
+      expect(
+        await agent["harness"].snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT),
+      ).toMatchObject({ config: null });
+      expect(githubRequests).toEqual([]);
+
+      expect(
+        await agent["githubForSession"](id, {
+          operation: { action: "read_file", repository, path: "README.md", ref: "main" },
+        }),
+      ).toMatchObject({ ok: true, result: { kind: "file", content: page } });
+    });
+
+    await expect.poll(() => transcriptOf(stub, child.id)).toContain(page);
+    await expect.poll(async () => (await parentUserTurns(parent)).join("\n")).toContain(report);
+
+    const repoParent = await owner().createSession({ workspace: { repository, ref: "main" } });
+
+    if (!("id" in repoParent)) throw new Error("owner could not create a session");
+
+    for (const [mode, from, host, readOnly, hasRepo] of [
+      ["ask", repoParent.id, owner(), true, true],
+      ["scratch", parent, owner(), false, false],
+      ["code", parent, owner(), false, false],
+      ["code", child.id, stub, true, false],
+    ] as const) {
+      const worker = await host.spawnChild(from, {
+        content: mode,
+        requestId: crypto.randomUUID(),
+        mode,
+      });
+
+      if (!worker || "error" in worker) throw new Error(`spawn refused: ${JSON.stringify(worker)}`);
+
+      const name = placement === "remote" ? sessionObjectNameOf(worker.id) : "owner";
+
+      const conversation =
+        placement === "remote"
+          ? await adoptedConversationOf(name)
+          : Number(await conversationOf(worker.id));
+
+      const state = await workspaceOf(name, conversation);
+
+      expect(isReadOnly(state), mode).toBe(readOnly);
+      expect(state?.config?.repository, mode).toBe(hasRepo ? repository : undefined);
+    }
+  },
+);
 
 it("names a worker in its own object by its 16-character id: object, row, status and delivery", async () => {
   mockFetch(async () => answer("Working in my own object"));

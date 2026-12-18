@@ -50,6 +50,7 @@ export function workspaceConfig(
 
 export type WorkspaceState = {
   config: WorkspaceConfig | null;
+  readOnly?: true;
   attached?: WorkspaceConfig[];
   activeRepository?: string;
 
@@ -148,7 +149,7 @@ export function selectRepository(
 }
 
 export function isReadOnly(state: WorkspaceState | null | undefined) {
-  return state?.config?.readOnly === true;
+  return state?.readOnly === true || state?.config?.readOnly === true;
 }
 
 export const READ_ONLY_WORKSPACE_ACTIONS: ReadonlySet<string> = new Set([

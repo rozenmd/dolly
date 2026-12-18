@@ -1273,7 +1273,7 @@ export class Coordination {
 
         if (workspace) Object.assign(await tx.doc(ConversationWorkspace, child.id), workspace);
 
-        if (parentWorkspace?.config?.readOnly)
+        if (isReadOnly(parentWorkspace))
           (await tx.doc(AgentDoc, child.id)).tools = [...READ_ONLY_TOOLS, "send_to_session"];
 
         if (!keepsAskOwner)
@@ -1432,7 +1432,7 @@ export class Coordination {
     const config: RemoteChildConfig = {
       ...(workspace && { workspace }),
       checkout,
-      ...(parentWorkspace?.config?.readOnly && {
+      ...(isReadOnly(parentWorkspace) && {
         tools: [...READ_ONLY_TOOLS, "send_to_session"],
       }),
       keepsAskOwner,
@@ -2447,15 +2447,19 @@ function childWorkspace(input: {
 }): ChildPlacement {
   const parentConfig = input.parent?.config;
 
-  const inherited = parentConfig?.readOnly === true;
-  const repository = input.repository ?? (inherited ? parentConfig.repository : undefined);
+  const inherited = isReadOnly(input.parent);
+  const readOnly = input.mode === "ask" || inherited;
+  const repository = input.repository ?? (inherited ? parentConfig?.repository : undefined);
 
   if ((input.mode === "scratch" && !inherited) || !repository)
-    return { checkout: { kind: "none" } };
+    return {
+      checkout: { kind: "none" },
+      ...(readOnly && { workspace: { config: null, readOnly: true } }),
+    };
 
   const ref = input.sameRepository && parentConfig ? parentConfig.ref : "HEAD";
 
-  if (input.mode === "ask" || inherited) {
+  if (readOnly) {
     const config = workspaceConfig({ repository, ref }, input.childId, {
       readOnly: true,
     });
