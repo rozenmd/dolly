@@ -3630,7 +3630,12 @@ function makeGitHub(
       if (refusal) return { ok: false, code: "not_pull_owner", message: refusal };
     }
 
-    const outgoing = outgoingText(op);
+    const closeComment =
+      op.action === "close_pull_request" && op.comment !== undefined
+        ? redact(op.comment, options.secrets)
+        : undefined;
+
+    const outgoing = outgoingText(op, closeComment);
 
     if (outgoing) {
       const refusal = yield* publicWriteRefusal(
@@ -3779,13 +3784,13 @@ function makeGitHub(
           details: error.details,
         });
 
-      if (op.comment !== undefined)
+      if (closeComment !== undefined)
         yield* api(`/repos/${op.repository}/issues/${op.number}/comments`, token, {
-          body: redact(op.comment, options.secrets),
+          body: closeComment,
         }).pipe(
           Effect.mapError(
             failure(
-              "Could not confirm the comment; Dolly did not attempt to close the pull request",
+              "Could not confirm the comment; Dolly did not attempt to close the pull request. Check the pull request's comments before retrying and omit the comment if it is already there",
             ),
           ),
         );
@@ -3794,7 +3799,7 @@ function makeGitHub(
         Effect.flatMap(decode(ClosedPullResponse)),
         Effect.mapError(
           failure(
-            op.comment === undefined
+            closeComment === undefined
               ? "Could not confirm that the pull request was closed"
               : "The comment was posted, but Dolly could not confirm that the pull request was closed. Check GitHub before retrying and omit the comment if it is already there",
           ),
@@ -4779,7 +4784,7 @@ function makeGitHub(
   };
 }
 
-function outgoingText(op: typeof GitHubRequest.Type.operation) {
+function outgoingText(op: typeof GitHubRequest.Type.operation, closeComment: string | undefined) {
   const text = (where: string, texts: readonly (string | undefined)[]) =>
     "repository" in op ? { repository: op.repository, where, texts } : undefined;
 
@@ -4793,7 +4798,7 @@ function outgoingText(op: typeof GitHubRequest.Type.operation) {
     case "close_pull_request":
       return op.comment === undefined
         ? undefined
-        : text("pull request closing comment", [op.comment]);
+        : text("pull request closing comment", [op.comment, closeComment]);
     case "open_pull_request":
       return text("pull request title or body", [op.branch, op.title, op.body]);
     case "write_file":

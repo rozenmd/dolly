@@ -3386,6 +3386,7 @@ it.each([
   { state: "closed", comment: closeComment, result: "closed already", methods: ["GET"] },
   { state: "merged", comment: closeComment, result: "merged already", methods: ["GET"] },
   { state: "open", comment: closeComment, result: "POST failed", methods: ["GET", "POST"] },
+  { state: "open", comment: closeComment, result: "POST reply lost", methods: ["GET", "POST"] },
   {
     state: "open",
     comment: closeComment,
@@ -3431,6 +3432,8 @@ it.each([
         expect(JSON.parse(String(init?.body))).toEqual({
           body: comment?.replace("test-credential", "[redacted]"),
         });
+
+        if (result === "POST reply lost") throw new Error("Connection dropped");
 
         return result === "POST failed"
           ? Response.json({ message: "Comment rejected" }, { status: 403 })
@@ -3494,6 +3497,15 @@ it.each([
           ok: false,
           code: "provider_error",
           message: expect.stringMatching(/did not attempt to close.*HTTP 403.*Comment rejected/i),
+        });
+        break;
+      case "POST reply lost":
+        expect(closed).toMatchObject({
+          ok: false,
+          code: "provider_error",
+          message: expect.stringMatching(
+            /did not attempt to close.*check the pull request.s comments before retrying.*Connection dropped/i,
+          ),
         });
         break;
       case "PATCH failed":
@@ -3601,6 +3613,41 @@ it("refuses a closing comment that names a private repository before writing pub
       await agent["githubForSession"](session.id, {
         operation: { ...closePull, number: 49, comment: "Superseded in example/secret-app." },
       }),
+    ).toMatchObject({ ok: false, code: "names_private_repository" });
+  });
+
+  expect(posted).toEqual([]);
+});
+
+it("refuses a public closing comment when redaction exposes a private repository name", async () => {
+  await connect();
+  const posted: string[] = [];
+  const secret = "synthetic-credential";
+  privacyGitHub({ private: false }, posted);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const session = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect(await agent["githubForSession"](session.id, { operation: openDraft })).toMatchObject({
+      ok: true,
+      result: { number: 49 },
+    });
+    posted.length = 0;
+
+    expect(
+      await agent.githubExecute(
+        {
+          operation: {
+            ...closePull,
+            number: 49,
+            comment: `Superseded in example/secret-app${secret}.`,
+          },
+        },
+        { caller: session.id, secrets: [secret] },
+      ),
     ).toMatchObject({ ok: false, code: "names_private_repository" });
   });
 
@@ -4700,6 +4747,9 @@ function privacyGitHub(target: { private: boolean }, posted: string[]) {
 
     if (path === "/repos/example/project")
       return Response.json({ default_branch: "main", ...target });
+
+    if (path === "/repos/example/project/pulls/49" && init?.method === "GET")
+      return Response.json({ state: "open", head: { sha } });
 
     if (init?.method === "POST" || init?.method === "PATCH" || init?.method === "PUT") {
       posted.push(path);
