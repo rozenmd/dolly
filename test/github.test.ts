@@ -17,7 +17,12 @@ import { mockFetch } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import type { SavedSession } from "../src/session-contracts";
-import { ConversationWorkspace, workspaceConfig, type WorkspaceConfig } from "../src/workspace";
+import {
+  ConversationWorkspace,
+  pinReviewWorkspace,
+  workspaceConfig,
+  type WorkspaceConfig,
+} from "../src/workspace";
 import type { WorkspaceOutbound, GitFactsRequest, GitGrantRequest } from "../src/git-transport";
 import type { Sandbox } from "../src/sandbox";
 import { Anchor } from "../src/coordination";
@@ -1983,6 +1988,12 @@ it("keeps a read-only session from changing repositories", async () => {
         title: "Renamed",
       },
       {
+        action: "close_pull_request" as const,
+        repository: "another-owner/project",
+        number: 8,
+        comment: "Superseded by #9",
+      },
+      {
         action: "write_file" as const,
         repository: "another-owner/project",
         branch: config.branch,
@@ -2001,6 +2012,22 @@ it("keeps a read-only session from changing repositories", async () => {
       { action: "open_pull_request" as const, title: "Change", body: "Details" },
     ])
       expect(await instance["runWorkspace"](conversation.id, input)).toMatchObject(refused);
+
+    await harness.commit(async (tx) => {
+      pinReviewWorkspace(
+        await tx.doc(ConversationWorkspace, conversation.id),
+        "another-owner/project",
+        8,
+        sha,
+        "43",
+      );
+    }, BACKGROUND_CONTEXT);
+
+    expect(
+      await instance["githubForSession"](conversation.id, {
+        operation: { ...closePull, repository: "another-owner/project", comment: closeComment },
+      }),
+    ).toMatchObject(refused);
 
     expect(api).toEqual([]);
 
@@ -3344,6 +3371,241 @@ const openDraft = {
 
 const markReady = { action: "mark_pull_request_ready" as const, repository, number: 8 };
 const backToDraft = { action: "convert_pull_request_to_draft" as const, repository, number: 8 };
+
+const closePull = { action: "close_pull_request" as const, repository, number: 8 };
+const closeComment = "Superseded by #9";
+
+it.each([
+  { state: "open", comment: undefined, result: "closed", methods: ["GET", "PATCH"] },
+  {
+    state: "open",
+    comment: `${closeComment}; TOKEN=test-credential`,
+    result: "closed",
+    methods: ["GET", "POST", "PATCH"],
+  },
+  { state: "closed", comment: closeComment, result: "closed already", methods: ["GET"] },
+  { state: "merged", comment: closeComment, result: "merged already", methods: ["GET"] },
+  { state: "open", comment: closeComment, result: "POST failed", methods: ["GET", "POST"] },
+  {
+    state: "open",
+    comment: closeComment,
+    result: "PATCH failed",
+    methods: ["GET", "POST", "PATCH"],
+  },
+])(
+  "closes a Dolly pull request: $result ($state, comment=$comment)",
+  async ({ state, comment, result, methods }) => {
+    await connect();
+    const requests: string[] = [];
+    const pull = { number: 8, html_url: `https://github.com/${repository}/pull/8` };
+
+    mockFetch(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+
+      if (path.endsWith("/installation")) return Response.json({ id: 7 });
+
+      if (path.endsWith("/access_tokens")) {
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          repositories: ["project"],
+          permissions: { pull_requests: "write", issues: "write" },
+        });
+
+        return Response.json({
+          token: "installation-token",
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+
+      if (path === `/repos/${repository}`)
+        return Response.json({ default_branch: "main", private: true });
+
+      if (path === `/repos/${repository}/pulls` && init?.method === "POST")
+        return Response.json(pull);
+
+      const method = init?.method ?? "GET";
+      requests.push(method);
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer installation-token");
+
+      if (method === "POST") {
+        expect(path).toBe(`/repos/${repository}/issues/8/comments`);
+        expect(JSON.parse(String(init?.body))).toEqual({
+          body: comment?.replace("test-credential", "[redacted]"),
+        });
+
+        return result === "POST failed"
+          ? Response.json({ message: "Comment rejected" }, { status: 403 })
+          : Response.json({ id: 99 }, { status: 201 });
+      }
+
+      expect(path).toBe(`/repos/${repository}/pulls/8`);
+
+      if (method === "PATCH") {
+        expect(JSON.parse(String(init?.body))).toEqual({ state: "closed" });
+
+        return result === "PATCH failed"
+          ? Response.json({ message: "Close rejected" }, { status: 422 })
+          : Response.json({ ...pull, state: "closed" });
+      }
+
+      return Response.json({
+        ...pull,
+        state: state === "merged" ? "closed" : state,
+        merged: state === "merged",
+        head: { sha },
+      });
+    });
+
+    const closed = await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      const harness = agent["harness"];
+
+      const parent = await harness.createConversation(
+        { ownership: { kind: "ownerless" } },
+        BACKGROUND_CONTEXT,
+      );
+
+      const opener = await harness.commit(async (tx) => {
+        const taskId = await tx.createTask(Anchor, null, {
+          ownership: { kind: "conversation" },
+          conversationId: parent.id,
+          background: true,
+        });
+
+        return tx.createConversation({ ownership: { kind: "task", taskId } });
+      }, BACKGROUND_CONTEXT);
+
+      expect(await agent["githubForSession"](opener.id, { operation: openDraft })).toMatchObject({
+        ok: true,
+      });
+
+      return agent["githubForSession"](comment === undefined ? parent.id : opener.id, {
+        operation: { ...closePull, comment },
+      });
+    });
+
+    switch (result) {
+      case "closed":
+        expect(closed).toMatchObject({
+          ok: true,
+          result: { kind: "pull_request", number: pull.number, url: pull.html_url },
+        });
+        break;
+      case "POST failed":
+        expect(closed).toMatchObject({
+          ok: false,
+          code: "provider_error",
+          message: expect.stringMatching(/did not attempt to close.*HTTP 403.*Comment rejected/i),
+        });
+        break;
+      case "PATCH failed":
+        expect(closed).toMatchObject({
+          ok: false,
+          code: "provider_error",
+          message: expect.stringMatching(/comment was posted.*HTTP 422.*Close rejected/i),
+        });
+        break;
+      default:
+        expect(closed).toMatchObject({
+          ok: false,
+          code: "pull_request_not_open",
+          message: expect.stringContaining(`is ${state}`),
+        });
+    }
+
+    expect(requests).toEqual(methods);
+  },
+);
+
+it("rejects empty and oversized closing comments at the GitHub execute boundary", async () => {
+  for (const comment of ["", "x".repeat(32_769)]) {
+    const response = await execute({ ...closePull, comment });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Invalid GitHub operation" });
+  }
+});
+
+it("refuses to close a pull request or comment without session ownership authority", async () => {
+  await connect();
+  const fake = draftGitHub();
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const harness = agent["harness"];
+
+    const parent = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    const child = () =>
+      harness.commit(async (tx) => {
+        const taskId = await tx.createTask(Anchor, null, {
+          ownership: { kind: "conversation" },
+          conversationId: parent.id,
+          background: true,
+        });
+
+        return tx.createConversation({ ownership: { kind: "task", taskId } });
+      }, BACKGROUND_CONTEXT);
+
+    const opener = await child();
+    const sibling = await child();
+
+    const unrelated = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect(await agent["githubForSession"](opener.id, { operation: openDraft })).toMatchObject({
+      ok: true,
+    });
+
+    fake.fetch.mockClear();
+    const operation = { ...closePull, comment: closeComment };
+
+    for (const session of [sibling, unrelated])
+      expect(await agent["githubForSession"](session.id, { operation })).toMatchObject({
+        ok: false,
+        code: "not_pull_owner",
+        message: expect.stringContaining("may close it"),
+      });
+
+    expect(
+      await agent["githubForSession"](opener.id, { operation: { ...operation, number: 9 } }),
+    ).toMatchObject({
+      ok: false,
+      code: "not_pull_owner",
+      message: expect.stringContaining("no ownership record"),
+    });
+
+    expect(fake.fetch).not.toHaveBeenCalled();
+  });
+});
+
+it("refuses a closing comment that names a private repository before writing publicly", async () => {
+  await connect();
+  const posted: string[] = [];
+  privacyGitHub({ private: false }, posted);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const session = await agent["harness"].createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    expect(await agent["githubForSession"](session.id, { operation: openDraft })).toMatchObject({
+      ok: true,
+      result: { number: 49 },
+    });
+    posted.length = 0;
+
+    expect(
+      await agent["githubForSession"](session.id, {
+        operation: { ...closePull, number: 49, comment: "Superseded in example/secret-app." },
+      }),
+    ).toMatchObject({ ok: false, code: "names_private_repository" });
+  });
+
+  expect(posted).toEqual([]);
+});
 
 it("opens pull requests as drafts from both the github and workspace tools", async () => {
   await connect();

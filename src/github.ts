@@ -26,7 +26,7 @@ import {
   WebhookUrl,
   type GitHubDelivery,
 } from "./github-webhook";
-import { exceptionDetails } from "./diagnostics";
+import { exceptionDetails, redact } from "./diagnostics";
 import { RESPONSE_TOO_LARGE, integrationJson, integrationWindow } from "./integration-http";
 import { describeWindow, windowText, type FileRange, type FileWindow } from "./file-window";
 import { JobLogWindow, type JobLogRange } from "./job-log";
@@ -182,6 +182,11 @@ const PullResponse = Schema.Struct({
   number: Schema.Number,
   html_url: Schema.String,
   node_id: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+});
+
+const ClosedPullResponse = Schema.Struct({
+  ...PullResponse.fields,
+  state: Schema.Literal("closed"),
 });
 
 const FILES_PER_PAGE = 30;
@@ -1210,6 +1215,7 @@ type GitHubBody =
   | { ref: string; sha: string }
   | { head: string; base: string; title: string; body: string; draft?: boolean }
   | PullRequestEdit
+  | { state: "closed" }
   | { message: string; branch: string; content: string; sha?: string }
   | { url: string; content_type: "json"; secret: string; insecure_ssl: "0" }
   | {
@@ -2969,6 +2975,7 @@ function makeGitHub(
     caller: number | undefined,
     parentOf: ParentOf | undefined,
     authority: DraftAuthority | undefined,
+    change = "change whether it is a draft",
   ) {
     const stored = yield* attempt("github.pull_owner.read", () =>
       storage.get<unknown>(pullOwnerKey(repository, number)),
@@ -2981,7 +2988,7 @@ function makeGitHub(
         ? Effect.succeed(stored === undefined ? null : undefined)
         : attempt("github.draft_authority", () => authority(repository, number, caller));
 
-    const notAuthorized = `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may change whether it is a draft; this session is none of those. Ask the session that opened it.`;
+    const notAuthorized = `Only the session that opened ${repository}#${number}, its parent session or the chief of staff may ${change}; this session is none of those. Ask the session that opened it.`;
 
     if (opener === undefined) {
       const remote = yield* elsewhere();
@@ -2991,13 +2998,13 @@ function makeGitHub(
       if (remote === false) return notAuthorized;
 
       if (remote === undefined)
-        return `Dolly could not verify draft authority for ${repository}#${number}. No change was made.`;
+        return `Dolly could not verify ${change === "close it" ? "close" : "draft"} authority for ${repository}#${number}. No change was made.`;
 
-      return `Dolly has no ownership record for ${repository}#${number}. No change was made. If needed, change its draft state on GitHub.`;
+      return `Dolly has no ownership record for ${repository}#${number}. No change was made. If needed, ${change === "close it" ? "close it" : "change its draft state"} on GitHub.`;
     }
 
     if (caller === undefined)
-      return `${repository}#${number} was opened by a Dolly session, and only that session, its parent session or the chief of staff may change whether it is a draft. This request didn't come from a session.`;
+      return `${repository}#${number} was opened by a Dolly session, and only that session, its parent session or the chief of staff may ${change}. This request didn't come from a session.`;
 
     if (caller === opener) return undefined;
 
@@ -3606,6 +3613,23 @@ function makeGitHub(
 
     const connected = yield* read();
 
+    if (
+      op.action === "close_pull_request" ||
+      op.action === "mark_pull_request_ready" ||
+      op.action === "convert_pull_request_to_draft"
+    ) {
+      const refusal = yield* draftAuthorityRefusal(
+        op.repository,
+        op.number,
+        options.caller,
+        options.parentOf,
+        options.authority,
+        op.action === "close_pull_request" ? "close it" : undefined,
+      );
+
+      if (refusal) return { ok: false, code: "not_pull_owner", message: refusal };
+    }
+
     const outgoing = outgoingText(op);
 
     if (outgoing) {
@@ -3735,17 +3759,60 @@ function makeGitHub(
       };
     }
 
-    if (op.action === "mark_pull_request_ready" || op.action === "convert_pull_request_to_draft") {
-      const refusal = yield* draftAuthorityRefusal(
-        op.repository,
-        op.number,
-        options.caller,
-        options.parentOf,
-        options.authority,
+    if (op.action === "close_pull_request") {
+      const token = yield* tokenFor(connected, op.repository, "write");
+      const root = `/repos/${op.repository}/pulls/${op.number}`;
+      const pull = yield* api(root, token).pipe(Effect.flatMap(decode(PullHead)));
+      const merged = pull.merged === true || pull.merged_at != null;
+
+      if (pull.state !== "open" || merged)
+        return {
+          ok: false,
+          code: "pull_request_not_open",
+          message: `${op.repository}#${op.number} is ${merged ? "merged" : "closed"}: no comment was posted and no change was made.`,
+        };
+
+      const failure = (prefix: string) => (error: OperationError) =>
+        new OperationError({
+          operation: error.operation,
+          message: `${prefix}: ${redact(error.message, options.secrets)}`,
+          details: error.details,
+        });
+
+      if (op.comment !== undefined)
+        yield* api(`/repos/${op.repository}/issues/${op.number}/comments`, token, {
+          body: redact(op.comment, options.secrets),
+        }).pipe(
+          Effect.mapError(
+            failure(
+              "Could not confirm the comment; Dolly did not attempt to close the pull request",
+            ),
+          ),
+        );
+
+      const closed = yield* api(root, token, { state: "closed" }, "PATCH").pipe(
+        Effect.flatMap(decode(ClosedPullResponse)),
+        Effect.mapError(
+          failure(
+            op.comment === undefined
+              ? "Could not confirm that the pull request was closed"
+              : "The comment was posted, but Dolly could not confirm that the pull request was closed. Check GitHub before retrying and omit the comment if it is already there",
+          ),
+        ),
       );
 
-      if (refusal) return { ok: false, code: "not_pull_owner", message: refusal };
+      return {
+        ok: true,
+        result: {
+          kind: "pull_request",
+          number: closed.number,
+          url: closed.html_url,
+          note: "The pull request was closed.",
+        },
+      };
+    }
 
+    if (op.action === "mark_pull_request_ready" || op.action === "convert_pull_request_to_draft") {
       const token = yield* tokenFor(connected, op.repository, "write");
 
       const pull = yield* api(`/repos/${op.repository}/pulls/${op.number}`, token).pipe(
@@ -4723,6 +4790,10 @@ function outgoingText(op: typeof GitHubRequest.Type.operation) {
       return text("review comment reply", [op.body]);
     case "update_pull_request":
       return text("pull request title or body", [op.title, op.body]);
+    case "close_pull_request":
+      return op.comment === undefined
+        ? undefined
+        : text("pull request closing comment", [op.comment]);
     case "open_pull_request":
       return text("pull request title or body", [op.branch, op.title, op.body]);
     case "write_file":

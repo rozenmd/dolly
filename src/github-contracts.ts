@@ -146,6 +146,12 @@ export const GitHubRequest = Schema.Struct({
       body: Schema.optional(PullBody),
     }),
     Schema.Struct({
+      action: Schema.Literal("close_pull_request"),
+      repository: Repository,
+      number: PullNumber,
+      comment: Schema.optional(PullBody.check(Schema.isMinLength(1))),
+    }),
+    Schema.Struct({
       action: Schema.Literal("upload_screenshot"),
       repository: Repository,
       number: PullNumber,

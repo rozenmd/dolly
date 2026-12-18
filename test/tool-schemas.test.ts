@@ -131,6 +131,7 @@ it("sends Claude every tool's arguments as root properties", async () => {
     "no review thread from a trusted author is unresolved",
   );
   expect(byName.github?.description).toContain("convert_pull_request_to_draft");
+  expect(byName.github?.description).toContain("close_pull_request");
 
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
