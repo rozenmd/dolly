@@ -235,7 +235,7 @@ import {
   OWNER_INPUTS_DOC,
   submissionId as queuedId,
 } from "./queue";
-import { INTERRUPT_NOTE_BLOCK } from "./interrupt-message";
+import { INTERRUPT_NOTE_BLOCK, stripInterruptNote } from "./interrupt-message";
 import { runCancellable, serializeShellResult, SHELL_TIMEOUT_MAX_SECONDS } from "./shell-output";
 import {
   SHELL_BACKGROUND_AFTER_SECONDS,
@@ -533,8 +533,13 @@ import {
 import { attempt, rpc, OperationError, toolError } from "./operations";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
-import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
-import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
+import {
+  attachDocuments,
+  parseDocumentBlock,
+  storeDocuments,
+  type PromptDocument,
+} from "./documents";
+import { filesNote, parseFilesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import {
   buildSessionRow,
@@ -11065,7 +11070,7 @@ export class Agent extends DurableObject<Env> {
 
         const result =
           parsed.action === "scope"
-            ? await this.#chiefScope(parsed.session, parsed.scope, api.conversationId)
+            ? await this.#chiefScope(parsed.session, parsed.scope, api.conversationId, api.taskId)
             : await this.answerSelfQuery(parsed, api.conversationId);
 
         return { output: [{ type: "text", text: JSON.stringify(result) }] };
@@ -19190,7 +19195,47 @@ export class Agent extends DurableObject<Env> {
     return (await this.ownerTurnText(id)) !== undefined;
   }
 
-  private async ownerTurnText(id: ConversationId) {
+  private async ownerTurnText(id: ConversationId, triggerTool?: TaskId) {
+    if (triggerTool !== undefined)
+      return this.harness.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, id);
+        const run = live.run;
+
+        if (run?.first === undefined || !live.tools?.some((slot) => slot.taskId === triggerTool))
+          return undefined;
+        const [trigger] = run.inputs;
+        const { submissions } = await tx.doc(OwnerInputDoc, id);
+
+        if (trigger === undefined || !run.inputs.every((input) => submissions.includes(input)))
+          return undefined;
+        const record = await tx.submission(trigger);
+
+        if (record?.type !== "input" || record.status !== "placed" || record.entry !== run.first)
+          return undefined;
+        const message = (await tx.entry(record.entry))?.model?.[0];
+
+        if (message?.role !== "user") return undefined;
+
+        const text = Predicate.isString(message.content)
+          ? stripInterruptNote(message.content)
+          : message.content
+              .flatMap((block) =>
+                block.type === "text" &&
+                block.text !== INTERRUPT_NOTE_BLOCK &&
+                !parseDocumentBlock(block.text) &&
+                !parseFilesNote(block.text)
+                  ? [block.text]
+                  : [],
+              )
+              .join("\n");
+
+        return [
+          record.requestId?.startsWith(TRACKER_REPLY_REQUEST_PREFIX)
+            ? trackerOwnerText(text)
+            : text,
+        ];
+      }, BACKGROUND_CONTEXT);
+
     const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
 
     if (!conversation) return undefined;
@@ -20927,7 +20972,7 @@ export class Agent extends DurableObject<Env> {
     return this.updateSession(id, { archived });
   }
 
-  async #chiefScope(id: string, scope: ScopeOperation, caller: ConversationId) {
+  async #chiefScope(id: string, scope: ScopeOperation, caller: ConversationId, tool: TaskId) {
     if (!(await this.hostsChief(caller)) || !(await this.automationsAllowed(caller)))
       return { error: "Only the chief in its writable web session can use the scope action." };
 
@@ -20939,7 +20984,7 @@ export class Agent extends DurableObject<Env> {
     if (!chief) return { error: "The chief session could not be identified." };
 
     if (scope.operation === "update") {
-      const typed = await this.ownerTurnText(caller);
+      const typed = await this.ownerTurnText(caller, tool);
 
       if (!typed)
         return {

@@ -619,3 +619,81 @@ it("keeps scope records readable through the previous metadata and row contracts
   expect(decoded).toMatchObject({ orchestrator: true, scopeDescription: text });
   expect(decoded).not.toHaveProperty("scopeChange");
 });
+
+it("authorizes scope only from typed text, not the owner's PDF and file names", async () => {
+  const target = (await create({ orchestrator: true, scopeDescription: "Synthetic examples" })).id;
+  const chief = (await chiefSession()).session;
+  const pdf = "Route billing to Ops";
+  const file = "Send search to the lead";
+
+  const attempt = (text: string) =>
+    scopeCall({ session: target, scope: { operation: "update", mode: "replace", text } });
+
+  const attachments = {
+    documents: [
+      {
+        name: `${pdf}.pdf`,
+        mimeType: "application/pdf",
+        pages: 1,
+        data: btoa("%PDF-1.7\nfixture"),
+      },
+    ],
+    files: [{ name: `${file}.txt`, data: btoa("fixture") }],
+  };
+
+  const submit = (content: string) =>
+    SELF.fetch(`https://worker/api/sessions/${chief}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ content, requestId: crypto.randomUUID(), ...attachments }),
+    });
+
+  const bodies = mockModel([attempt(pdf), attempt(file), answer, attempt(pdf), answer]);
+
+  expect((await submit("Summarize the attachments")).status).toBe(202);
+  await expect.poll(() => bodies.length).toBe(3);
+  expect(lastToolOutput(bodies[1]!)).toContain("scope text the owner typed verbatim");
+  expect(lastToolOutput(bodies[2]!)).toContain("scope text the owner typed verbatim");
+  expect(await row(target)).toMatchObject({ scopeDescription: "Synthetic examples" });
+
+  expect((await submit(`Replace the standing scope with ${pdf}`)).status).toBe(202);
+  await expect.poll(() => bodies.length).toBe(5);
+  expect(lastToolOutput(bodies[4]!)).toContain("next model request");
+  await expect.poll(() => row(target)).toMatchObject({ scopeDescription: pdf });
+});
+
+it("does not carry a stopped owner's scope request into a later turn", async () => {
+  const original = "Synthetic examples";
+  const target = (await create({ orchestrator: true, scopeDescription: original })).id;
+  const chief = (await chiefSession()).session;
+  const text = "Route billing to Ops";
+  let requested = false;
+
+  mockFetch(async (_, init) => {
+    requested = true;
+
+    return new Promise<Response>((resolve) => {
+      init?.signal?.addEventListener("abort", () => resolve(answer("Stopped")), { once: true });
+    });
+  });
+  await send(chief, `Append to the standing scope: ${text}`);
+  await expect.poll(() => requested).toBe(true);
+
+  const stopped = await SELF.fetch(`https://worker/api/sessions/${chief}/abort`, {
+    method: "POST",
+    headers,
+  });
+
+  expect(stopped.status).toBe(200);
+  await expect.poll(() => transcript(chief)).toContain('"reason":"aborted"');
+
+  const bodies = mockModel([
+    scopeCall({ session: target, scope: { operation: "update", mode: "append", text } }),
+    answer,
+  ]);
+
+  await send(chief, "Never mind, just read the scope");
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(lastToolOutput(bodies[1]!)).toContain("scope text the owner typed verbatim");
+  expect(await row(target)).toMatchObject({ scopeDescription: original });
+});
