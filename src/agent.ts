@@ -235,7 +235,7 @@ import {
   OWNER_INPUTS_DOC,
   submissionId as queuedId,
 } from "./queue";
-import { INTERRUPT_NOTE_BLOCK, stripInterruptNote } from "./interrupt-message";
+import { INTERRUPT_NOTE_BLOCK } from "./interrupt-message";
 import { runCancellable, serializeShellResult, SHELL_TIMEOUT_MAX_SECONDS } from "./shell-output";
 import {
   SHELL_BACKGROUND_AFTER_SECONDS,
@@ -533,13 +533,8 @@ import {
 import { attempt, rpc, OperationError, toolError } from "./operations";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
-import {
-  attachDocuments,
-  parseDocumentBlock,
-  storeDocuments,
-  type PromptDocument,
-} from "./documents";
-import { filesNote, parseFilesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
+import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
+import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
 import { resolveAttachments, storeImages, type PromptImage } from "./images";
 import {
   buildSessionRow,
@@ -668,10 +663,10 @@ import {
   SavedSession,
   SESSION_TEXT_FIELDS,
   SCOPE_DESCRIPTION_MAX,
-  ScopeDescription,
   type SessionScope,
   type SessionUpdate,
 } from "./session-contracts";
+import { standingProposal, scopeSaveResult } from "./standing-proposals";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
@@ -11070,7 +11065,7 @@ export class Agent extends DurableObject<Env> {
 
         const result =
           parsed.action === "scope"
-            ? await this.#chiefScope(parsed.session, parsed.scope, api.conversationId, api.taskId)
+            ? await this.#chiefScope(parsed.session, parsed.scope, api.conversationId)
             : await this.answerSelfQuery(parsed, api.conversationId);
 
         return { output: [{ type: "text", text: JSON.stringify(result) }] };
@@ -19195,47 +19190,7 @@ export class Agent extends DurableObject<Env> {
     return (await this.ownerTurnText(id)) !== undefined;
   }
 
-  private async ownerTurnText(id: ConversationId, triggerTool?: TaskId) {
-    if (triggerTool !== undefined)
-      return this.harness.commit(async (tx) => {
-        const live = await tx.doc(LiveDoc, id);
-        const run = live.run;
-
-        if (run?.first === undefined || !live.tools?.some((slot) => slot.taskId === triggerTool))
-          return undefined;
-        const [trigger] = run.inputs;
-        const { submissions } = await tx.doc(OwnerInputDoc, id);
-
-        if (trigger === undefined || !run.inputs.every((input) => submissions.includes(input)))
-          return undefined;
-        const record = await tx.submission(trigger);
-
-        if (record?.type !== "input" || record.status !== "placed" || record.entry !== run.first)
-          return undefined;
-        const message = (await tx.entry(record.entry))?.model?.[0];
-
-        if (message?.role !== "user") return undefined;
-
-        const text = Predicate.isString(message.content)
-          ? stripInterruptNote(message.content)
-          : message.content
-              .flatMap((block) =>
-                block.type === "text" &&
-                block.text !== INTERRUPT_NOTE_BLOCK &&
-                !parseDocumentBlock(block.text) &&
-                !parseFilesNote(block.text)
-                  ? [block.text]
-                  : [],
-              )
-              .join("\n");
-
-        return [
-          record.requestId?.startsWith(TRACKER_REPLY_REQUEST_PREFIX)
-            ? trackerOwnerText(text)
-            : text,
-        ];
-      }, BACKGROUND_CONTEXT);
-
+  private async ownerTurnText(id: ConversationId) {
     const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
 
     if (!conversation) return undefined;
@@ -20972,7 +20927,7 @@ export class Agent extends DurableObject<Env> {
     return this.updateSession(id, { archived });
   }
 
-  async #chiefScope(id: string, scope: ScopeOperation, caller: ConversationId, tool: TaskId) {
+  async #chiefScope(id: string, scope: ScopeOperation, caller: ConversationId) {
     if (!(await this.hostsChief(caller)) || !(await this.automationsAllowed(caller)))
       return { error: "Only the chief in its writable web session can use the scope action." };
 
@@ -20983,19 +20938,6 @@ export class Agent extends DurableObject<Env> {
 
     if (!chief) return { error: "The chief session could not be identified." };
 
-    if (scope.operation === "update") {
-      const typed = await this.ownerTurnText(caller, tool);
-
-      if (!typed)
-        return {
-          error:
-            "Scope updates require a message the owner typed in the web app to start this turn.",
-        };
-
-      if (!typed.some((text) => text.includes(scope.text.trim())))
-        return { error: "Use only the scope text the owner typed verbatim in this turn." };
-    }
-
     const target = id.trim();
 
     const result =
@@ -21005,48 +20947,73 @@ export class Agent extends DurableObject<Env> {
             agent.updateSession(target, {}, { scope, chief }),
           );
 
-    if (!result) return { error: "Session not found." };
-
-    if ("error" in result || scope.operation === "read" || "unchanged" in result) return result;
-
-    return {
-      ...result,
-      takesEffect:
-        "On the target’s next model request assembled after the save, even within an active turn. Requests already assembled are unchanged.",
-    };
+    return result ?? { error: "Session not found." };
   }
+
+  private readonly proposalPermit = Semaphore.makeUnsafe(1);
 
   async updateSession(
     id: string,
     patch: typeof SessionUpdate.Type,
     delegated?: { scope: ScopeOperation; chief: string },
   ) {
-    return this.rows.scopeOuter("route:other", () => this.changeSession(id, patch, delegated));
+    return this.rows.scopeOuter("route:other", async () => {
+      const conversation = await Effect.runPromise(this.conversation(id));
+
+      if (Option.isNone(conversation)) return undefined;
+      const local = conversation.value.id;
+      const key = sessionMetadataKey(local);
+
+      if (!delegated && !patch.proposal) return this.changeSession(local, key, patch);
+
+      return Effect.runPromise(
+        this.proposalPermit.withPermit(
+          Effect.promise(async () => {
+            const metadata = await this.ctx.storage.get<SessionMetadata>(key);
+
+            if (!metadata?.orchestrator && !(await this.hostsChief(local)))
+              return {
+                error: "Only orchestrators and the chief can have standing proposals.",
+              } as const;
+
+            const result = await standingProposal({
+              env: this.env,
+              storage: this.ctx.storage,
+              key,
+              metadata,
+              target: this.addressOf(local),
+              operation: delegated?.scope,
+              proposedBy: delegated?.chief,
+              decision: patch.proposal,
+              secrets: await this.titleSecrets(),
+            });
+
+            if (
+              patch.proposal?.action === "apply" &&
+              "scopeDescription" in result &&
+              result.scopeDescription !== undefined
+            )
+              await this.rowsChanged("writer:metadata", [String(local)]);
+
+            return result;
+          }),
+        ),
+      );
+    });
   }
 
   private async changeSession(
-    id: string,
+    local: ConversationId,
+    key: string,
     patch: typeof SessionUpdate.Type,
-    delegated: { scope: ScopeOperation; chief: string } | undefined,
   ) {
-    const conversation = await Effect.runPromise(this.conversation(id));
-
-    if (Option.isNone(conversation)) return undefined;
-    const key = sessionMetadataKey(conversation.value.id);
     const { pinned, seen, scopeDescription, restoreScopeAt, ...choices } = patch;
-    const operation = delegated?.scope;
 
-    const scopeRequested =
-      scopeDescription !== undefined || restoreScopeAt !== undefined || operation !== undefined;
+    const scopeRequested = scopeDescription !== undefined || restoreScopeAt !== undefined;
 
     const secrets = scopeRequested ? await this.titleSecrets() : [];
 
-    const chief =
-      (patch.archived || scopeRequested) && (await this.hostsChief(conversation.value.id));
-
-    const invalidScope = {
-      error: `Scope must be a non-empty single line of at most ${SCOPE_DESCRIPTION_MAX} characters.`,
-    } as const;
+    const chief = (patch.archived || scopeRequested) && (await this.hostsChief(local));
 
     if (patch.archived && chief) return { error: "The chief of staff can't be archived" };
 
@@ -21056,9 +21023,6 @@ export class Agent extends DurableObject<Env> {
 
       if (scopeRequested && !chief && metadata?.orchestrator !== true)
         return { error: "Only orchestrators and the chief have a scope description." } as const;
-
-      if (operation?.operation === "read")
-        return { read: { scopeDescription: previous ? redact(previous, secrets) : null } } as const;
 
       const next: SessionMetadata = { archived: false, ...metadata, ...choices };
 
@@ -21080,46 +21044,12 @@ export class Agent extends DurableObject<Env> {
           delete next.legacyScope;
         } else next.scopeDescription = redact(restored, secrets).slice(0, SCOPE_DESCRIPTION_MAX);
         delete next.scopeChange;
-      } else if (scopeDescription !== undefined || operation?.operation === "update") {
-        const raw =
-          operation?.operation === "update"
-            ? [operation.mode === "append" ? previous : undefined, operation.text.trim()]
-                .filter(Boolean)
-                .join(" ")
-            : scopeDescription;
-
-        const scope = Option.getOrUndefined(Schema.decodeUnknownOption(ScopeDescription)(raw));
-
-        if (scope === undefined || (operation?.operation === "update" && !operation.text.trim()))
-          return invalidScope;
-        const masked = redact(scope, secrets);
-
-        if (delegated && masked.length > SCOPE_DESCRIPTION_MAX) return invalidScope;
-        next.scopeDescription = masked.slice(0, SCOPE_DESCRIPTION_MAX);
-
-        if (delegated && next.scopeDescription === previous)
-          return {
-            read: {
-              scopeDescription: next.scopeDescription,
-              unchanged: true,
-              message: "Scope is unchanged; nothing was written.",
-            },
-          } as const;
+      } else if (scopeDescription !== undefined) {
+        next.scopeDescription = redact(scopeDescription, secrets).slice(0, SCOPE_DESCRIPTION_MAX);
 
         if (next.scopeDescription !== previous) {
           if (previous === undefined) next.legacyScope = true;
-
-          if (delegated) {
-            next.scopeChange = {
-              previous:
-                previous === undefined
-                  ? null
-                  : redact(previous, secrets).slice(0, SCOPE_DESCRIPTION_MAX),
-              current: next.scopeDescription,
-              updatedBy: delegated.chief,
-              updatedAt: Math.max(Date.now(), (metadata?.scopeChange?.updatedAt ?? 0) + 1),
-            };
-          } else delete next.scopeChange;
+          delete next.scopeChange;
         }
       }
 
@@ -21156,31 +21086,16 @@ export class Agent extends DurableObject<Env> {
 
           ...(pinned && next.pinnedAt && { pinnedAt: next.pinnedAt }),
           ...(seen !== undefined && { seen: next.attentionSeenAt ?? 0 }),
-          ...(scopeRequested && { scopeDescription: next.scopeDescription ?? "" }),
-          ...(scopeRequested &&
-            !delegated && {
-              scopeChange:
-                next.scopeChange && next.scopeChange.current === next.scopeDescription
-                  ? {
-                      previous:
-                        next.scopeChange.previous === null
-                          ? null
-                          : redact(next.scopeChange.previous, secrets),
-                      updatedBy: next.scopeChange.updatedBy,
-                      updatedAt: next.scopeChange.updatedAt,
-                    }
-                  : null,
-            }),
+          ...(scopeRequested && scopeSaveResult(next, secrets)),
         },
       };
     });
 
     if ("error" in change) return change;
 
-    if ("read" in change) return change.read;
     const { result, archivedChanged, changed, pinChanged, scopeChanged } = change;
 
-    if (archivedChanged) this.sessionsChanged("writer:archive", [String(conversation.value.id)]);
+    if (archivedChanged) this.sessionsChanged("writer:archive", [String(local)]);
     else if (changed)
       await this.rowsChanged(
         pinChanged
@@ -21190,7 +21105,7 @@ export class Agent extends DurableObject<Env> {
             : seen !== undefined
               ? "writer:seen"
               : "writer:kept",
-        [String(conversation.value.id)],
+        [String(local)],
         pinChanged,
       );
 

@@ -1,0 +1,333 @@
+import * as Schema from "effect/Schema";
+import { redact } from "./diagnostics";
+import { readFile, readRevision, scopeKeyForAddress, textLimit, writeFile } from "./instructions";
+import type { SessionMetadata } from "./model-defaults";
+import type { ScopeOperation } from "./self-query";
+import {
+  SCOPE_DESCRIPTION_MAX,
+  ScopeDescription,
+  type ProposalDecision,
+} from "./session-contracts";
+
+type Proposal = NonNullable<SessionMetadata["standingProposal"]>;
+
+type Input = {
+  env: Parameters<typeof readFile>[0];
+  storage: DurableObjectStorage;
+  key: string;
+  metadata: SessionMetadata | undefined;
+  target: string;
+  operation: ScopeOperation | undefined;
+  proposedBy: string | undefined;
+  decision: typeof ProposalDecision.Type | undefined;
+  secrets: readonly string[];
+};
+
+const stale = {
+  error: "This proposal is no longer current. Reopen the review and try again.",
+} as const;
+
+const unchanged = { unchanged: true, message: "Nothing changed or was written." } as const;
+
+function status(metadata: SessionMetadata | undefined, kind: Proposal["kind"]) {
+  const pending = metadata?.standingProposal;
+
+  return pending?.kind === kind
+    ? { status: "pending", at: pending.proposedAt }
+    : (metadata?.proposalOutcomes?.[kind] ?? null);
+}
+
+function preview(proposal: Proposal, text: string, current: string | null) {
+  const { id, kind, mode, proposedBy, proposedAt } = proposal;
+
+  return { proposal: { id, kind, mode, proposedBy, proposedAt, text, current } };
+}
+
+function pending(proposal: Proposal) {
+  return {
+    message:
+      "Pending the owner's Apply in Settings or on the session banner. Changes take effect on the target's next model request assembled after Apply.",
+    proposalStatus: { status: "pending", at: proposal.proposedAt },
+  };
+}
+
+function outcome(
+  metadata: SessionMetadata,
+  proposal: Proposal,
+  status: "dismissed" | "applied",
+  at = Date.now(),
+) {
+  const { standingProposal: _proposal, ...rest } = metadata;
+
+  return {
+    ...rest,
+    proposalOutcomes: { ...metadata.proposalOutcomes, [proposal.kind]: { status, at } },
+  };
+}
+
+export function scopeSaveResult(metadata: SessionMetadata, secrets: readonly string[]) {
+  const { scopeDescription, scopeChange } = metadata;
+
+  return {
+    scopeDescription: scopeDescription ?? "",
+    scopeChange:
+      scopeChange && scopeChange.current === scopeDescription
+        ? {
+            previous: scopeChange.previous === null ? null : redact(scopeChange.previous, secrets),
+            updatedBy: scopeChange.updatedBy,
+            updatedAt: scopeChange.updatedAt,
+          }
+        : null,
+  };
+}
+
+export function standingProposal(input: Input) {
+  return (input.operation?.kind ?? input.decision?.kind) === "instructions"
+    ? instructionProposal(input)
+    : scopeProposal(input);
+}
+
+function currentProposal(
+  metadata: SessionMetadata | undefined,
+  kind: Proposal["kind"],
+  target: string,
+) {
+  const proposed = metadata?.standingProposal;
+
+  return proposed?.kind === kind && proposed.target === target ? proposed : undefined;
+}
+
+function makeProposal(
+  target: string,
+  kind: Proposal["kind"],
+  mode: Proposal["mode"],
+  base: string | null,
+  text: string,
+  proposedBy: string,
+): Proposal {
+  return {
+    id: crypto.randomUUID(),
+    kind,
+    mode,
+    target,
+    base,
+    text,
+    proposedBy,
+    proposedAt: Date.now(),
+  };
+}
+
+async function scopeProposal({
+  storage,
+  key,
+  target,
+  operation,
+  proposedBy,
+  decision,
+  secrets,
+}: Input) {
+  return storage.transaction(async (tx) => {
+    const metadata = await tx.get<SessionMetadata>(key);
+    const base = metadata?.scopeDescription ?? null;
+    const current = base === null ? null : redact(base, secrets);
+    const proposal = currentProposal(metadata, "scope", target);
+
+    if (operation?.operation === "read")
+      return { scopeDescription: current, proposalStatus: status(metadata, "scope") };
+
+    if (operation?.operation === "update" && proposedBy) {
+      const text = operation.text.trim();
+      const candidate = operation.mode === "append" && current ? `${current} ${text}` : text;
+      const masked = redact(candidate, secrets);
+
+      if (!text || !Schema.is(ScopeDescription)(candidate) || !Schema.is(ScopeDescription)(masked))
+        return {
+          error: `Scope must be a non-empty single line of at most ${SCOPE_DESCRIPTION_MAX} characters.`,
+        } as const;
+
+      if (masked === current || (proposal?.base === base && proposal.text === masked))
+        return unchanged;
+
+      const standingProposal = makeProposal(
+        target,
+        "scope",
+        operation.mode,
+        base,
+        masked,
+        proposedBy,
+      );
+
+      await tx.put(key, { archived: false, ...metadata, standingProposal });
+
+      return pending(standingProposal);
+    }
+
+    if (decision?.action === "read")
+      return proposal
+        ? preview(proposal, redact(proposal.text, secrets), current)
+        : { proposal: null };
+
+    if (
+      !decision ||
+      !metadata ||
+      !proposal ||
+      proposal.id !== decision.id ||
+      decision.text !== redact(proposal.text, secrets)
+    )
+      return stale;
+
+    if (decision.action === "dismiss") {
+      await tx.put(key, outcome(metadata, proposal, "dismissed"));
+
+      return { proposal: null };
+    }
+
+    if (base !== proposal.base || decision.text !== proposal.text) return stale;
+    const at = Math.max(Date.now(), (metadata.scopeChange?.updatedAt ?? 0) + 1);
+
+    const next: SessionMetadata = {
+      ...outcome(metadata, proposal, "applied", at),
+      scopeDescription: proposal.text,
+      ...(!base && { legacyScope: true }),
+      scopeChange: {
+        previous: current,
+        current: proposal.text,
+        updatedAt: at,
+        updatedBy: proposal.proposedBy,
+      },
+    };
+
+    await tx.put(key, next);
+
+    return { proposal: null, ...scopeSaveResult(next, secrets) };
+  });
+}
+
+async function instructionProposal({
+  env,
+  storage,
+  key,
+  metadata,
+  target,
+  operation,
+  proposedBy,
+  decision,
+  secrets,
+}: Input) {
+  const scope = scopeKeyForAddress(target);
+  const proposal = currentProposal(metadata, "instructions", target);
+
+  if (scope === undefined)
+    return { error: "The target does not have AGENTS instructions." } as const;
+
+  if (decision?.action === "read" && !proposal) return { proposal: null };
+
+  if (decision && decision.action !== "read" && proposal?.id !== decision.id) return stale;
+  const result = await readFile(env, scope, "AGENTS");
+
+  if (result.kind !== "ok") return { error: "AGENTS could not be read. Try again." } as const;
+  const base = result.head?.revisionId ?? null;
+  const current = result.head?.text ?? null;
+  const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+
+  const tooLarge = {
+    error: `The resulting AGENTS file exceeds ${textLimit("AGENTS")} UTF-8 bytes.`,
+  } as const;
+
+  const append = (before: string | null, section: string) =>
+    before ? `${before}\n\n${section}` : section;
+
+  if (operation?.operation === "read")
+    return {
+      revisionId: base,
+      exists: base !== null,
+      bytes: bytes(current ?? ""),
+      proposalStatus: status(metadata, "instructions"),
+    };
+
+  if (operation?.operation === "update" && proposedBy) {
+    if (operation.mode !== "append")
+      return {
+        error:
+          "The chief can only propose appending to AGENTS. Edit or remove existing instructions in Settings.",
+      } as const;
+    const section = redact(operation.text.trim(), secrets);
+
+    if (!section || (proposal?.base === base && proposal.text === section)) return unchanged;
+
+    if (bytes(append(current, section)) > textLimit("AGENTS")) return tooLarge;
+
+    const standingProposal = makeProposal(
+      target,
+      "instructions",
+      "append",
+      base,
+      section,
+      proposedBy,
+    );
+
+    await storage.transaction(async (tx) => {
+      const latest = await tx.get<SessionMetadata>(key);
+
+      await tx.put(key, { archived: false, ...latest, standingProposal });
+    });
+
+    return pending(standingProposal);
+  }
+
+  if (!proposal || !decision) return stale;
+
+  const finish = (state: "dismissed" | "applied") =>
+    storage.transaction(async (tx) => {
+      const latest = await tx.get<SessionMetadata>(key);
+
+      if (latest?.standingProposal?.id === proposal.id)
+        await tx.put(key, outcome(latest, proposal, state));
+    });
+
+  const section = redact(proposal.text, secrets);
+
+  const former =
+    base !== proposal.base && proposal.base !== null
+      ? await readRevision(env, scope, "AGENTS", proposal.base)
+      : undefined;
+
+  if (former && former.kind !== "ok")
+    return { error: "The base AGENTS revision could not be read. Try again." } as const;
+  const before = former?.revision.text ?? (base === proposal.base ? current : null);
+  const after = append(before, section);
+
+  if (decision.action === "read") return preview(proposal, after, current);
+
+  if (decision.text !== after) return stale;
+
+  if (decision.action === "dismiss") {
+    await finish(base === proposal.id ? "applied" : "dismissed");
+
+    return { proposal: null };
+  }
+
+  if (section !== proposal.text) return stale;
+
+  if (base !== proposal.id) {
+    if (base !== proposal.base) return stale;
+
+    if (bytes(after) > textLimit("AGENTS")) return tooLarge;
+
+    const saved = await writeFile(env, scope, "AGENTS", {
+      base,
+      text: after,
+      revisionId: proposal.id,
+      actor: { kind: "agent", session: proposal.proposedBy },
+      reason: "Owner applied chief's AGENTS append proposal",
+    });
+
+    if (saved.kind === "conflict") return stale;
+
+    if (saved.kind !== "ok") return { error: "AGENTS could not be saved. Try again." } as const;
+  }
+
+  await finish("applied");
+
+  return { proposal: null };
+}
