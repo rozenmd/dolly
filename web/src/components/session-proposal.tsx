@@ -44,10 +44,12 @@ export function SessionProposal({
   const mounted = useRef(false);
   const proposal = review?.proposal;
   const open = review?.open ?? false;
+
   const diff = useInstructionDiff(
     open ? (proposal?.current ?? "") : "",
     open ? proposal?.text : undefined,
   );
+
   const canApply = open && diff.phase !== "loading" && !hasDraft;
   const path = `/sessions/${encodeURIComponent(sessionId)}`;
   const name = kind === "scope" ? "Scope proposal" : "AGENTS.md proposal";
