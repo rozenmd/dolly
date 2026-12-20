@@ -272,7 +272,7 @@ export type SessionMetadata = {
 
   orchestrator?: boolean;
   scopeDescription?: string;
-  scopeChange?: ScopeChange;
+  scopeChange?: ScopeChange & { current?: string };
   legacyScope?: true;
 
   chief?: boolean;

@@ -2102,11 +2102,17 @@ export function WorkspaceApp() {
               key={session.id}
               session={session}
               onClose={() => setScopeEditor(undefined)}
-              onSaved={(scopeDescription) => {
+              onSaved={({ scopeDescription, scopeChange }) => {
                 updateSessions((current) =>
                   current.map((item) =>
                     item.id === session.id
-                      ? { ...item, scopeDescription, scopeChange: undefined }
+                      ? {
+                          ...item,
+                          scopeDescription: scopeDescription || undefined,
+                          ...(scopeChange !== undefined && {
+                            scopeChange: scopeChange ?? undefined,
+                          }),
+                        }
                       : item,
                   ),
                 );

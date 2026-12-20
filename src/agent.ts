@@ -21007,7 +21007,7 @@ export class Agent extends DurableObject<Env> {
 
     if (!result) return { error: "Session not found." };
 
-    if ("error" in result || scope.operation === "read") return result;
+    if ("error" in result || scope.operation === "read" || "unchanged" in result) return result;
 
     return {
       ...result,
@@ -21063,7 +21063,12 @@ export class Agent extends DurableObject<Env> {
       const next: SessionMetadata = { archived: false, ...metadata, ...choices };
 
       if (restoreScopeAt !== undefined) {
-        if (!metadata?.scopeChange || metadata.scopeChange.updatedAt !== restoreScopeAt)
+        if (
+          !metadata?.scopeChange ||
+          metadata.scopeChange.updatedAt !== restoreScopeAt ||
+          previous === undefined ||
+          metadata.scopeChange.current !== previous
+        )
           return {
             error:
               "The previous scope is no longer available. Reopen the scope editor and try again.",
@@ -21092,6 +21097,15 @@ export class Agent extends DurableObject<Env> {
         if (delegated && masked.length > SCOPE_DESCRIPTION_MAX) return invalidScope;
         next.scopeDescription = masked.slice(0, SCOPE_DESCRIPTION_MAX);
 
+        if (delegated && next.scopeDescription === previous)
+          return {
+            read: {
+              scopeDescription: next.scopeDescription,
+              unchanged: true,
+              message: "Scope is unchanged; nothing was written.",
+            },
+          } as const;
+
         if (next.scopeDescription !== previous) {
           if (previous === undefined) next.legacyScope = true;
 
@@ -21101,6 +21115,7 @@ export class Agent extends DurableObject<Env> {
                 previous === undefined
                   ? null
                   : redact(previous, secrets).slice(0, SCOPE_DESCRIPTION_MAX),
+              current: next.scopeDescription,
               updatedBy: delegated.chief,
               updatedAt: Math.max(Date.now(), (metadata?.scopeChange?.updatedAt ?? 0) + 1),
             };
@@ -21142,6 +21157,20 @@ export class Agent extends DurableObject<Env> {
           ...(pinned && next.pinnedAt && { pinnedAt: next.pinnedAt }),
           ...(seen !== undefined && { seen: next.attentionSeenAt ?? 0 }),
           ...(scopeRequested && { scopeDescription: next.scopeDescription ?? "" }),
+          ...(scopeRequested &&
+            !delegated && {
+              scopeChange:
+                next.scopeChange && next.scopeChange.current === next.scopeDescription
+                  ? {
+                      previous:
+                        next.scopeChange.previous === null
+                          ? null
+                          : redact(next.scopeChange.previous, secrets),
+                      updatedBy: next.scopeChange.updatedBy,
+                      updatedAt: next.scopeChange.updatedAt,
+                    }
+                  : null,
+            }),
         },
       };
     });
@@ -21231,6 +21260,7 @@ export class Agent extends DurableObject<Env> {
       },
 
       canReadSessions: () => this.mayReadSessions(caller).catch(() => false),
+      isChief: () => this.hostsChief(caller).catch(() => false),
     };
   }
 
@@ -21247,6 +21277,7 @@ export class Agent extends DurableObject<Env> {
         ((await this.remoteFacts.one(publicId, this.homesRecorded === true))?.row.repository ||
           undefined),
       canReadSessions: () => mayRead().catch(() => false),
+      isChief: () => this.chiefFor(publicId).catch(() => false),
     };
   }
 

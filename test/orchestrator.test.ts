@@ -269,7 +269,7 @@ it("keeps the first message as compatibility routing data only until the owner s
 
   const saved = await update(id, ` ${scope} `);
   expect(saved.status).toBe(200);
-  expect(await saved.json()).toEqual({ scopeDescription: scope });
+  expect(await saved.json()).toEqual({ scopeDescription: scope, scopeChange: null });
   await expect.poll(() => row(id)).toMatchObject({ scopeDescription: scope, area: legacy });
   expect((await env.INSTRUCTIONS.list()).objects).toHaveLength(0);
 
@@ -696,4 +696,47 @@ it("does not carry a stopped owner's scope request into a later turn", async () 
   await expect.poll(() => bodies.length).toBe(2);
   expect(lastToolOutput(bodies[1]!)).toContain("scope text the owner typed verbatim");
   expect(await row(target)).toMatchObject({ scopeDescription: original });
+});
+
+it("refuses to restore an audit entry left stale by an older Worker's owner edit", async () => {
+  const id = (await create({ orchestrator: true, scopeDescription: "Before" })).id;
+  const chief = await chiefSession();
+  const text = "After";
+  const attempt = scopeCall({ session: id, scope: { operation: "update", mode: "replace", text } });
+  const bodies = mockModel([attempt, answer, attempt, answer]);
+
+  await send(chief.session, `Replace the scope with ${text}`);
+  await expect.poll(() => bodies.length).toBe(2);
+
+  const audit = (await row(id))?.scopeChange;
+
+  expect(audit).toMatchObject({ previous: "Before", updatedBy: chief.session });
+  await send(chief.session, `Replace the scope with ${text}`);
+  await expect.poll(() => bodies.length).toBe(4);
+  expect(lastToolOutput(bodies[3]!)).toContain("Scope is unchanged");
+  expect((await row(id))?.scopeChange).toEqual(audit);
+
+  await runInDurableObject(owner(), async (_, state) => {
+    const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
+    const key = sessionMetadataKey(conversation);
+    const metadata = await state.storage.get<SessionMetadata>(key);
+
+    await state.storage.put(key, { ...metadata, scopeDescription: "Newer owner edit" });
+  });
+
+  const restored = await SELF.fetch(`https://worker/api/sessions/${id}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ restoreScopeAt: audit!.updatedAt }),
+  });
+
+  expect(restored.status).toBe(409);
+
+  const saved = await SELF.fetch(`https://worker/api/sessions/${id}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ scopeDescription: "Newer owner edit" }),
+  });
+
+  expect(await saved.json()).toEqual({ scopeDescription: "Newer owner edit", scopeChange: null });
 });

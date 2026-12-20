@@ -187,4 +187,5 @@ export const SessionUpdateResult = Schema.Struct({
   pinnedAt: Schema.optional(Schema.Number),
   seen: Schema.optional(Schema.Number),
   scopeDescription: Schema.optional(Schema.String),
+  scopeChange: Schema.optional(Schema.NullOr(ScopeChange)),
 });

@@ -274,6 +274,7 @@ export interface SelfQueryDeps {
   callerRepository: () => Promise<string | undefined>;
 
   canReadSessions: () => Promise<boolean>;
+  isChief?: () => Promise<boolean>;
   lastUsageRefresh: () => Promise<number | undefined>;
   markUsageRefresh: (at: number) => Promise<void>;
   now: () => number;
@@ -350,7 +351,7 @@ async function listSessions(
   const kind = request.kind ?? "work";
   const limit = request.limit ?? DEFAULT_SESSIONS;
 
-  const sessions = await deps.sessions();
+  const [sessions, chief] = await Promise.all([deps.sessions(), deps.isChief?.()]);
   const kinds = sessionKinds(sessions);
   const sessionKind = (session: SavedSession) => kinds.get(session.id) ?? "work";
 
@@ -404,7 +405,7 @@ async function listSessions(
       pinned: session.pinnedAt === undefined ? undefined : true,
       chief: session.chief || undefined,
       orchestrator: session.orchestrator || undefined,
-      scopeDescription: session.scopeDescription,
+      scopeDescription: !session.chief || chief ? session.scopeDescription : undefined,
       area: session.area,
       parentId: session.parentId,
       automation: session.automationRun?.name,

@@ -10,7 +10,7 @@ export function OrchestratorScope({
 }: {
   session: SavedSession;
   onClose: () => void;
-  onSaved: (scope: string | undefined) => void;
+  onSaved: (result: typeof SessionUpdateResult.Type) => void;
 }) {
   const [scope, setScope] = useState(session.scopeDescription ?? "");
   const [pending, setPending] = useState(false);
@@ -42,7 +42,7 @@ export function OrchestratorScope({
       if (result.scopeDescription === undefined)
         throw new Error("The session did not save a scope description.");
 
-      onSaved(result.scopeDescription || undefined);
+      onSaved(result);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save the scope description.");
     } finally {

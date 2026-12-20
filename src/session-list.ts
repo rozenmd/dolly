@@ -569,15 +569,17 @@ export async function buildSessionRow(
       ...(metadata?.scopeDescription && {
         scopeDescription: redact(metadata.scopeDescription, secrets),
       }),
-      ...(metadata?.scopeChange && {
-        scopeChange: {
-          ...metadata.scopeChange,
-          previous:
-            metadata.scopeChange.previous === null
-              ? null
-              : redact(metadata.scopeChange.previous, secrets),
-        },
-      }),
+      ...(metadata?.scopeChange &&
+        metadata.scopeChange.current === metadata.scopeDescription && {
+          scopeChange: {
+            updatedBy: metadata.scopeChange.updatedBy,
+            updatedAt: metadata.scopeChange.updatedAt,
+            previous:
+              metadata.scopeChange.previous === null
+                ? null
+                : redact(metadata.scopeChange.previous, secrets),
+          },
+        }),
     }),
     ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),
 
