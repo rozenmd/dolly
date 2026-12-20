@@ -136,7 +136,9 @@ test.beforeEach(async ({ page }) => {
         scopes.push(body);
         const changed = sessions.find((item) => item.id === id)?.scopeChange;
 
-        return route.fulfill({ json: { scopeDescription: changed?.previous ?? "" } });
+        return route.fulfill({
+          json: { scopeDescription: changed?.previous ?? "", scopeChange: null },
+        });
       }
 
       if ("seen" in body) {
