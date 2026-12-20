@@ -458,6 +458,15 @@ function RevisionComparison({
   );
 }
 
+export function useInstructionDiff(before: string, after: string | undefined) {
+  const read = useCallback(
+    () => (after === undefined ? Promise.resolve(null) : instructionDiff(before, after)),
+    [before, after],
+  );
+
+  return useInstructionRead(read).result;
+}
+
 function InstructionDiff({
   before,
   after,
@@ -467,8 +476,22 @@ function InstructionDiff({
   after: string;
   layout: DiffLayout;
 }) {
-  const read = useCallback(() => instructionDiff(before, after), [before, after]);
-  const { result } = useInstructionRead(read);
+  const result = useInstructionDiff(before, after);
+
+  return <InstructionDiffView before={before} after={after} layout={layout} result={result} />;
+}
+
+export function InstructionDiffView({
+  before,
+  after,
+  layout,
+  result,
+}: {
+  before: string;
+  after: string;
+  layout: DiffLayout;
+  result: ReturnType<typeof useInstructionDiff>;
+}) {
   const { unified, toggle } = layout;
 
   if (result.phase === "loading") return <p role="status">Calculating line diff…</p>;

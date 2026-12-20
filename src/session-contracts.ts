@@ -15,6 +15,14 @@ export const ScopeDescription = Schema.Trim.check(
   ),
 );
 
+export const ScopeChange = Schema.Struct({
+  previous: Schema.NullOr(Schema.String),
+  updatedBy: Schema.String,
+  updatedAt: Schema.Number,
+});
+
+export type ScopeChange = typeof ScopeChange.Type;
+
 export const SavedSession = Schema.Struct({
   id: Schema.String,
   model: Schema.String,
@@ -43,6 +51,7 @@ export const SavedSession = Schema.Struct({
 
   area: Schema.optional(Schema.String),
   scopeDescription: Schema.optional(Schema.String),
+  scopeChange: Schema.optional(ScopeChange),
 
   updatedAt: Schema.Number,
 
@@ -146,6 +155,28 @@ export const SESSION_TEXT_FIELDS_CLASSIFIED: UnclassifiedSessionTextField extend
   ? true
   : false = true;
 
+export const ProposalKind = Schema.Literals(["scope", "instructions"]);
+
+export const ProposalDecision = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("read"), kind: ProposalKind }),
+  Schema.Struct({
+    action: Schema.Literals(["apply", "dismiss"]),
+    kind: ProposalKind,
+    id: Schema.String.check(Schema.isUUID()),
+    text: Schema.String,
+  }),
+]);
+
+export const ProposalPreview = Schema.Struct({
+  id: Schema.String,
+  kind: ProposalKind,
+  mode: Schema.Literals(["replace", "append"]),
+  text: Schema.String,
+  current: Schema.NullOr(Schema.String),
+  proposedBy: Schema.String,
+  proposedAt: Schema.Number,
+});
+
 export const SessionUpdate = Schema.Struct({
   archived: Schema.optional(Schema.Boolean),
   kept: Schema.optional(Schema.Boolean),
@@ -153,11 +184,18 @@ export const SessionUpdate = Schema.Struct({
 
   seen: Schema.optional(Schema.Number),
   scopeDescription: Schema.optional(ScopeDescription),
+  restoreScopeAt: Schema.optional(Schema.Number),
+  proposal: Schema.optional(ProposalDecision),
 }).check(
   Schema.makeFilter((update) =>
-    Object.values(update).some((value) => value !== undefined)
-      ? undefined
-      : "Expected archived, kept, pinned, seen or scopeDescription",
+    update.proposal !== undefined
+      ? Object.values(update).filter((value) => value !== undefined).length === 1 ||
+        "A proposal decision must be submitted on its own"
+      : update.restoreScopeAt !== undefined && update.scopeDescription !== undefined
+        ? "Cannot save and restore a scope at once"
+        : Object.values(update).some((value) => value !== undefined)
+          ? undefined
+          : "Expected archived, kept, pinned, seen, scopeDescription or restoreScopeAt",
   ),
 );
 
@@ -175,4 +213,6 @@ export const SessionUpdateResult = Schema.Struct({
   pinnedAt: Schema.optional(Schema.Number),
   seen: Schema.optional(Schema.Number),
   scopeDescription: Schema.optional(Schema.String),
+  scopeChange: Schema.optional(Schema.NullOr(ScopeChange)),
+  proposal: Schema.optional(Schema.NullOr(ProposalPreview)),
 });

@@ -270,6 +270,7 @@ export async function readFile(
 }
 
 export type InstructionWrite = typeof WriteInstruction.Type & {
+  revisionId?: string;
   actor: typeof InstructionActor.Type;
 };
 
@@ -304,7 +305,7 @@ async function commitFile(
 
     const common = {
       schemaVersion: 1,
-      revisionId: crypto.randomUUID(),
+      revisionId: ("text" in input && input.revisionId) || crypto.randomUUID(),
       parentRevision,
       actor: input.actor,
       reason: input.reason,

@@ -47,6 +47,10 @@ async function mount(
   override?: Override,
 ) {
   const calls: Call[] = [];
+
+  await page.route(/\/api\/sessions\/[^/]+$/, (route) =>
+    route.fulfill({ json: { proposal: null } }),
+  );
   await page.route(routePattern, async (route) => {
     const request = route.request();
     const url = new URL(request.url());

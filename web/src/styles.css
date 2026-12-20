@@ -6030,3 +6030,41 @@ label.connection-row {
   min-width: 44px;
   flex-shrink: 0;
 }
+
+.session-proposals:not(:empty) {
+  display: grid;
+  gap: 6px;
+  padding: 8px 16px 0;
+}
+.session-proposal {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.modal > .session-proposal {
+  margin-bottom: 12px;
+}
+.session-proposal summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.session-proposal p {
+  margin-block: 8px;
+}
+.session-proposal-diff {
+  max-height: min(36vh, 24rem);
+  overflow: auto;
+}
+.session-proposal-diff pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.session-proposal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}

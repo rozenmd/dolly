@@ -93,3 +93,12 @@ client: the rows, their fields, order, counts and versions are what a live build
   repairs a row publishes once as `sweep_heal`, even if it also recorded a first sighting; a sweep
   migration without a repair uses `sweep_migration`. A mutation during dirty-row rebuilding uses
   `drain`. Presence checks do not publish. None of these events include row content.
+
+## `dolly` tool actions
+
+- `usage` reports provider subscription limits.
+- `list_sessions` lists sessions and their routing metadata. For orchestrators, `scopeDescription` is the saved scope, and `area` is a legacy first-message fallback, not a standing instruction.
+- `read_session` reads transcript entries; `search_sessions` searches transcripts.
+- `scope` is available only to the writable web chief. Pass a `session` ID (an orchestrator or the chief) and `scope: {operation: "read"}` to read its saved scope and proposal status. To propose a new scope or append to the current one, use `scope: {operation: "update", mode: "replace" | "append", text: "…"}`. Scope remains a single routing line of at most 240 characters.
+- Add `kind: "instructions"` inside `scope` for the target's AGENTS. Read returns only whether the file exists, the revision ID, its UTF-8 byte count, and proposal status. The chief can propose appending a section (up to 8,192 bytes for the resulting file), but cannot read, replace, or remove existing AGENTS text. Owners can edit existing text in Settings → Instructions.
+- Proposals do not change prompts or routing. The owner reviews and applies or dismisses them in Settings or on the session banner. A new proposal replaces the pending one of the same kind; an Apply made against a replaced proposal or a changed base is refused. Changes apply to the target's next assembled model request, not one already in flight. The owner can restore an applied scope in its scope editor or restore AGENTS through its existing revision history.

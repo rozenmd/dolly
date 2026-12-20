@@ -24,6 +24,7 @@ import { TitleEditor, useTitleEdit } from "./components/title-editor";
 import { ChatGPTLogin } from "./components/chatgpt-login";
 import { GitHubSetup, GitHubSignIn } from "./components/github";
 import { GetStarted } from "./components/get-started";
+import { SessionProposal, type ProposalActionResult } from "./components/session-proposal";
 import { OrchestratorScope } from "./components/orchestrator-scope";
 import { NewSessionComposer } from "./components/new-session";
 import { SessionImagePreview } from "./components/image-preview";
@@ -897,6 +898,24 @@ export function WorkspaceApp() {
           current.some((item) => item.id === row.id) ? current : [...current, row],
         );
     } catch {}
+  }
+
+  function onProposalApplied(id: string, { scopeDescription, scopeChange }: ProposalActionResult) {
+    if (scopeDescription !== undefined) {
+      updateSessions((current) =>
+        current.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                scopeDescription: scopeDescription || undefined,
+                ...(scopeChange !== undefined && { scopeChange: scopeChange ?? undefined }),
+              }
+            : item,
+        ),
+      );
+    }
+
+    listWatcher.current?.changed();
   }
 
   function onScope(scope: "active" | "archived" | "search") {
@@ -1822,9 +1841,9 @@ export function WorkspaceApp() {
                         <PencilSquareIcon />
                       </IconButton>
                     )}
-                    {session?.orchestrator && !session.chief && !feed && (
+                    {(session?.orchestrator || session?.chief) && !feed && (
                       <IconButton
-                        label="Edit orchestrator scope"
+                        label={session.chief ? "Edit chief scope" : "Edit orchestrator scope"}
                         onClick={() => setScopeEditor(session.id)}
                       >
                         <MapIcon />
@@ -1965,6 +1984,28 @@ export function WorkspaceApp() {
                   <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
                 ) : session ? (
                   <>
+                    {!session.archived && (session.chief || session.orchestrator) && (
+                      <div className="session-proposals">
+                        {scopeEditor !== session.id && (
+                          <SessionProposal
+                            key={`${session.id}:scope`}
+                            sessionId={session.id}
+                            kind="scope"
+                            compact
+                            refreshKey={`${running}:${session.updatedAt}`}
+                            onApplied={(result) => onProposalApplied(session.id, result)}
+                          />
+                        )}
+                        <SessionProposal
+                          key={`${session.id}:instructions`}
+                          sessionId={session.id}
+                          kind="instructions"
+                          compact
+                          refreshKey={`${running}:${session.updatedAt}`}
+                          onApplied={(result) => onProposalApplied(session.id, result)}
+                        />
+                      </div>
+                    )}
                     <Conversation
                       turns={turns}
                       steering={steering}
@@ -2097,15 +2138,24 @@ export function WorkspaceApp() {
               )}
             </Modal>
           )}
-          {session?.orchestrator && !session.chief && !feed && scopeEditor === session.id && (
+          {(session?.orchestrator || session?.chief) && !feed && scopeEditor === session.id && (
             <OrchestratorScope
+              onProposalApplied={(result) => onProposalApplied(session.id, result)}
               key={session.id}
               session={session}
               onClose={() => setScopeEditor(undefined)}
-              onSaved={(scopeDescription) => {
+              onSaved={({ scopeDescription, scopeChange }) => {
                 updateSessions((current) =>
                   current.map((item) =>
-                    item.id === session.id ? { ...item, scopeDescription } : item,
+                    item.id === session.id
+                      ? {
+                          ...item,
+                          scopeDescription: scopeDescription || undefined,
+                          ...(scopeChange !== undefined && {
+                            scopeChange: scopeChange ?? undefined,
+                          }),
+                        }
+                      : item,
                   ),
                 );
                 setScopeEditor(undefined);

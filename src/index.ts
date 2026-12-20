@@ -909,7 +909,7 @@ app.put("/api/sessions/:id", (c) =>
           () =>
             new InvalidInput({
               message:
-                "Expected archived, kept or pinned as a boolean, seen as a number, or a non-empty single-line scopeDescription up to 240 characters",
+                "Expected archived, kept or pinned as a boolean, seen as a number, a non-empty single-line scopeDescription up to 240 characters, restoreScopeAt as a number, or a proposal action",
             }),
         ),
       );

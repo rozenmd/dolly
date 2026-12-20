@@ -177,7 +177,31 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.dolly?.input_schema).toMatchObject({
     required: ["action"],
     properties: {
-      action: { enum: ["usage", "list_sessions", "read_session", "search_sessions"] },
+      action: { enum: ["usage", "list_sessions", "read_session", "search_sessions", "scope"] },
+      scope: {
+        anyOf: expect.arrayContaining([
+          expect.objectContaining({
+            properties: {
+              operation: { enum: ["read"], type: "string" },
+              kind: {
+                anyOf: [{ enum: ["scope", "instructions"], type: "string" }, { type: "null" }],
+              },
+            },
+            required: ["operation"],
+          }),
+          expect.objectContaining({
+            properties: {
+              operation: { enum: ["update"], type: "string" },
+              kind: {
+                anyOf: [{ enum: ["scope", "instructions"], type: "string" }, { type: "null" }],
+              },
+              mode: { enum: ["replace", "append"], type: "string" },
+              text: { type: "string" },
+            },
+            required: ["operation", "mode", "text"],
+          }),
+        ]),
+      },
       refresh: expect.anything(),
       query: expect.anything(),
       session: expect.anything(),

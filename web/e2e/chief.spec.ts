@@ -3,7 +3,11 @@ import { expect, test } from "./browser";
 import type { SavedSession } from "../src/lib/api";
 
 const Rename = Schema.Struct({ name: Schema.String });
-const Update = Schema.Struct({ archived: Schema.optional(Schema.Boolean) });
+
+const Update = Schema.Struct({
+  archived: Schema.optional(Schema.Boolean),
+  proposal: Schema.optional(Schema.Struct({ action: Schema.Literal("read") })),
+});
 
 const now = Date.now();
 
@@ -85,7 +89,9 @@ test.beforeEach(async ({ page }) => {
     if (path.startsWith("/api/sessions/") && request.method() === "PUT") {
       const id = path.split("/").at(-1) ?? "";
       const body = request.postDataJSON();
-      const { archived } = Schema.decodeUnknownSync(Update)(body);
+      const { archived, proposal } = Schema.decodeUnknownSync(Update)(body);
+
+      if (proposal) return route.fulfill({ json: { proposal: null } });
       updates.push({ id, body });
 
       if (archived !== undefined && holdArchive) await holdArchive;
