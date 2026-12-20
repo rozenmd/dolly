@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import { ProposalPreview } from "../../../src/session-contracts";
 import { request, RequestError, SessionUpdateResult, type ProposalKind } from "../lib/api";
 import { useVisibleRefresh } from "./instructions-data";
-import { InstructionDiff } from "./instructions-history";
+import { InstructionDiffView, useInstructionDiff } from "./instructions-history";
 
 const ReadResult = Schema.fromJsonString(
   Schema.Struct({ proposal: Schema.NullOr(ProposalPreview) }),
@@ -34,7 +34,7 @@ export function SessionProposal({
   onApplied?: (result: ProposalActionResult) => void;
   onPendingChange?: (pending: boolean) => void;
 }) {
-  const [proposal, setProposal] = useState<Schema.Schema.Type<typeof ProposalPreview> | null>(null);
+  const [review, setReview] = useState<{ proposal: typeof ProposalPreview.Type; open: boolean }>();
   const [error, setError] = useState("");
   const [stale, setStale] = useState(false);
   const [pending, setPending] = useState<Action>();
@@ -42,6 +42,13 @@ export function SessionProposal({
   const reading = useRef<AbortController>(undefined);
   const acting = useRef(false);
   const mounted = useRef(false);
+  const proposal = review?.proposal;
+  const open = review?.open ?? false;
+  const diff = useInstructionDiff(
+    open ? (proposal?.current ?? "") : "",
+    open ? proposal?.text : undefined,
+  );
+  const canApply = open && diff.phase !== "loading" && !hasDraft;
   const path = `/sessions/${encodeURIComponent(sessionId)}`;
   const name = kind === "scope" ? "Scope proposal" : "AGENTS.md proposal";
 
@@ -62,14 +69,27 @@ export function SessionProposal({
       const result = Schema.decodeUnknownSync(ReadResult)(raw);
 
       if (controller.signal.aborted) return;
-      setProposal(result.proposal?.kind === kind ? result.proposal : null);
+      const next = result.proposal;
+
+      setReview((previous) => {
+        if (next?.kind !== kind) return undefined;
+
+        if (!previous) return { proposal: next, open: !compact };
+
+        const same =
+          previous.proposal.id === next.id &&
+          previous.proposal.text === next.text &&
+          previous.proposal.current === next.current;
+
+        return { proposal: next, open: same && previous.open };
+      });
       setError("");
       setStale(false);
     } catch (cause) {
       if (!controller.signal.aborted)
         setError(cause instanceof RequestError ? cause.message : "Could not load the proposal.");
     }
-  }, [kind, path]);
+  }, [compact, kind, path]);
 
   useEffect(() => {
     mounted.current = true;
@@ -83,7 +103,14 @@ export function SessionProposal({
   useVisibleRefresh(refresh);
 
   async function submit(action: Action) {
-    if (!proposal || acting.current || stale || disabled || (action === "apply" && hasDraft))
+    if (
+      !proposal ||
+      !open ||
+      acting.current ||
+      stale ||
+      disabled ||
+      (action === "apply" && !canApply)
+    )
       return;
     acting.current = true;
     reading.current?.abort();
@@ -97,7 +124,7 @@ export function SessionProposal({
       const result = Schema.decodeUnknownSync(ActionResult)(raw);
 
       if (result.proposal !== null) throw new Error("The proposal decision was not confirmed.");
-      setProposal(null);
+      setReview(undefined);
 
       if (action === "apply") onApplied?.(result);
     } catch (cause) {
@@ -115,38 +142,52 @@ export function SessionProposal({
   return (
     <section className="session-proposal" aria-label={name}>
       {proposal && (
-        <details key={proposal.id} open={!compact || undefined}>
-          <summary>{name} awaiting review</summary>
-          <p className="muted">
-            {proposal.mode === "append" ? "Append proposed" : "Replacement proposed"} by chief
-            session {proposal.proposedBy}
-          </p>
-          <div className="session-proposal-diff">
-            <InstructionDiff
-              before={proposal.current ?? ""}
-              after={proposal.text}
-              layout={{ unified, toggle: () => setUnified((value) => !value) }}
-            />
-          </div>
-          {hasDraft && <p className="muted">Finish editing before applying this proposal.</p>}
-          <div className="session-proposal-actions">
-            <button
-              type="button"
-              className="primary-button"
-              disabled={disabled || hasDraft || stale || !!pending}
-              onClick={() => void submit("apply")}
-            >
-              {pending === "apply" ? "Applying…" : "Apply proposal"}
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={disabled || stale || !!pending}
-              onClick={() => void submit("dismiss")}
-            >
-              {pending === "dismiss" ? "Dismissing…" : "Dismiss proposal"}
-            </button>
-          </div>
+        <details open={open}>
+          <summary
+            onClick={(event) => {
+              event.preventDefault();
+              setReview((current) =>
+                current?.proposal === proposal ? { ...current, open: !current.open } : current,
+              );
+            }}
+          >
+            {name} awaiting review
+          </summary>
+          {open && (
+            <>
+              <p className="muted">
+                {proposal.mode === "append" ? "Append proposed" : "Replacement proposed"} by chief
+                session {proposal.proposedBy}
+              </p>
+              <div className="session-proposal-diff">
+                <InstructionDiffView
+                  result={diff}
+                  before={proposal.current ?? ""}
+                  after={proposal.text}
+                  layout={{ unified, toggle: () => setUnified((value) => !value) }}
+                />
+              </div>
+              {hasDraft && <p className="muted">Finish editing before applying this proposal.</p>}
+              <div className="session-proposal-actions">
+                <button
+                  type="button"
+                  className="primary-button"
+                  disabled={disabled || !canApply || stale || !!pending}
+                  onClick={() => void submit("apply")}
+                >
+                  {pending === "apply" ? "Applying…" : "Apply proposal"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={disabled || stale || !!pending}
+                  onClick={() => void submit("dismiss")}
+                >
+                  {pending === "dismiss" ? "Dismissing…" : "Dismiss proposal"}
+                </button>
+              </div>
+            </>
+          )}
         </details>
       )}
       {error && (

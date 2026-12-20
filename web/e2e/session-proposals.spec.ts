@@ -145,6 +145,8 @@ test("the scope editor applies only the proposal the owner reviewed", async ({ p
   await expect(apply).toBeDisabled();
   await expect(editor).toHaveValue(scopeBefore);
   await dialog.getByRole("button", { name: "Refresh proposal", exact: true }).click();
+  await expect(page.locator("[aria-label='Scope proposal'] details:not([open])")).toHaveCount(1);
+  await dialog.getByText("Scope proposal awaiting review", { exact: true }).click();
   await expect(diff).toContainText(next.text);
   await apply.click();
   await expect(editor).toHaveValue(next.text);
@@ -205,4 +207,48 @@ test("dismissing from the session banner leaves the scope unchanged", async ({ p
   });
   await page.getByRole("button", { name: "Edit orchestrator scope", exact: true }).click();
   await expect(page.getByRole("textbox", { name: "Scope description" })).toHaveValue(scopeBefore);
+});
+
+test("a refreshed replacement stays closed and cannot be applied while its diff loads", async ({
+  page,
+}) => {
+  const { calls, held } = await mount(page);
+  const diffAsset = Promise.withResolvers<void>();
+
+  await page.route(/\/assets\/libesm-[\w-]+\.js$/, async () => {
+    await diffAsset.promise;
+  });
+
+  try {
+    await page.goto(sessionPath);
+    await page.getByRole("button", { name: "Edit orchestrator scope", exact: true }).click();
+
+    const dialog = page.getByRole("dialog", { name: "Orchestrator scope" });
+    const details = page.locator("[aria-label='Scope proposal'] details");
+    const apply = dialog.getByRole("button", { name: "Apply proposal", exact: true });
+    const next = { ...scope, id: "refreshed-scope", text: "Coordinate the training examples" };
+
+    await expect(dialog.getByRole("status")).toHaveText("Calculating line diff…");
+    held.scope = next;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.locator("[aria-label='Scope proposal'] details:not([open])")).toHaveCount(1);
+    expect(calls.filter((request) => request.action === "apply")).toEqual([]);
+    await dialog.getByText("Scope proposal awaiting review", { exact: true }).click();
+    await expect(dialog.getByRole("status")).toHaveText("Calculating line diff…");
+    await expect(apply).toBeDisabled();
+    await page.locator("[aria-label='Scope proposal'] .primary-button").evaluate((button) => {
+      if (button instanceof HTMLButtonElement) button.click();
+    });
+    expect(calls.filter((request) => request.action === "apply")).toEqual([]);
+    await shot(page, "chief-proposals-replacement-loading");
+    diffAsset.resolve();
+    await expect(dialog.getByRole("region", { name: "Line diff" })).toContainText(next.text);
+    await apply.click();
+    await expect(details).toHaveCount(0);
+    expect(calls.filter((request) => request.action === "apply")).toEqual([
+      { action: "apply", kind: "scope", id: next.id, text: next.text },
+    ]);
+  } finally {
+    diffAsset.resolve();
+  }
 });
