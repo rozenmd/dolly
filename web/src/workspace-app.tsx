@@ -1822,9 +1822,9 @@ export function WorkspaceApp() {
                         <PencilSquareIcon />
                       </IconButton>
                     )}
-                    {session?.orchestrator && !session.chief && !feed && (
+                    {(session?.orchestrator || session?.chief) && !feed && (
                       <IconButton
-                        label="Edit orchestrator scope"
+                        label={session.chief ? "Edit chief scope" : "Edit orchestrator scope"}
                         onClick={() => setScopeEditor(session.id)}
                       >
                         <MapIcon />
@@ -2097,7 +2097,7 @@ export function WorkspaceApp() {
               )}
             </Modal>
           )}
-          {session?.orchestrator && !session.chief && !feed && scopeEditor === session.id && (
+          {(session?.orchestrator || session?.chief) && !feed && scopeEditor === session.id && (
             <OrchestratorScope
               key={session.id}
               session={session}
@@ -2105,7 +2105,9 @@ export function WorkspaceApp() {
               onSaved={(scopeDescription) => {
                 updateSessions((current) =>
                   current.map((item) =>
-                    item.id === session.id ? { ...item, scopeDescription } : item,
+                    item.id === session.id
+                      ? { ...item, scopeDescription, scopeChange: undefined }
+                      : item,
                   ),
                 );
                 setScopeEditor(undefined);

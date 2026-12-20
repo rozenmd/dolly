@@ -112,7 +112,7 @@ export {
   SCOPE_DESCRIPTION_MAX,
 } from "../../../src/session-contracts";
 
-import { SavedSession } from "../../../src/session-contracts";
+import { SavedSession, ScopeChange } from "../../../src/session-contracts";
 import { parseDocumentBlock, type DocumentSummary } from "./documents";
 import { parseFilesNote, type AttachedFile } from "../../../src/attachment-files";
 
@@ -687,6 +687,7 @@ export type ApiBody = {
 
   title?: string;
   scopeDescription?: string;
+  restoreScopeAt?: number;
   content?: string;
 
   status?: string;
@@ -1238,6 +1239,7 @@ const sessionFields = [
   "orchestrator",
   "area",
   "scopeDescription",
+  "scopeChange",
   "updatedAt",
   "promptedAt",
   "archived",
@@ -1371,6 +1373,7 @@ function decodeCachedRows(parsed: JsonValue): readonly SavedSession[] | undefine
       !optionalBoolean(source.orchestrator) ||
       !optionalString(source.area) ||
       !optionalString(source.scopeDescription) ||
+      (source.scopeChange !== undefined && !Schema.is(ScopeChange)(source.scopeChange)) ||
       !optionalNumber(source.promptedAt) ||
       !optionalBoolean(source.archived) ||
       !optionalNumber(source.pinnedAt) ||
@@ -1393,6 +1396,7 @@ function decodeCachedRows(parsed: JsonValue): readonly SavedSession[] | undefine
     // SAFETY: source passed the object and required-string/number checks immediately above.
     const row = pickFields(source, sessionFields) as JsonObject;
 
+    row.scopeChange = pickFields(row.scopeChange, ["previous", "updatedBy", "updatedAt"]);
     row.automationRun = pickFields(row.automationRun, ["id", "name"]);
     row.status = pickFields(row.status, ["text", "waitingOn", "at"]);
     row.attention = pickFields(row.attention, ["reason", "at", "detail"]);

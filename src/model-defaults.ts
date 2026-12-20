@@ -21,6 +21,7 @@ import {
   type Connected,
   type ModelProvider,
 } from "./models";
+import type { ScopeChange } from "./session-contracts";
 import { goModelInfo, serviceTier, type Effort } from "./model-capabilities";
 
 const KEYS = {
@@ -271,6 +272,7 @@ export type SessionMetadata = {
 
   orchestrator?: boolean;
   scopeDescription?: string;
+  scopeChange?: ScopeChange;
   legacyScope?: true;
 
   chief?: boolean;

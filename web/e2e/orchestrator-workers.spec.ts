@@ -132,6 +132,13 @@ test.beforeEach(async ({ page }) => {
 
       if ("scopeDescription" in body) scopes.push(body);
 
+      if ("restoreScopeAt" in body) {
+        scopes.push(body);
+        const changed = sessions.find((item) => item.id === id)?.scopeChange;
+
+        return route.fulfill({ json: { scopeDescription: changed?.previous ?? "" } });
+      }
+
       if ("seen" in body) {
         sessions = sessions.map((item) => {
           if (item.id !== id) return item;
@@ -476,6 +483,31 @@ test("replaces the read-only legacy routing area on a phone without renaming the
   await expect(
     page.getByRole("heading", { name: "Own the public API", exact: true }),
   ).toBeVisible();
+});
+
+test("shows chief scope audit and restores the previous value", async ({ page }) => {
+  const updatedAt = Date.UTC(2026, 0, 2, 10, 30);
+  sessions.push(
+    session({
+      id: "chief",
+      title: "Dolly",
+      chief: true,
+      scopeDescription: "Route public API work",
+      scopeChange: { previous: null, updatedBy: "chief", updatedAt },
+    }),
+  );
+  await page.goto("/session/chief");
+  const edit = page.getByRole("button", { name: "Edit chief scope" });
+  await edit.click();
+  const dialog = page.getByRole("dialog", { name: "Chief scope" });
+  await expect(dialog.getByText("Previous scope: No saved scope")).toBeVisible();
+  await expect(dialog.getByText(/Updated by chief session chief/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Restore previous scope" }).click();
+  await expect.poll(() => scopes).toEqual([{ restoreScopeAt: updatedAt }]);
+  await expect(dialog).toHaveCount(0);
+  await edit.click();
+  await expect(dialog.getByRole("textbox", { name: "Scope description" })).toHaveValue("");
+  await expect(dialog.getByRole("button", { name: "Restore previous scope" })).toHaveCount(0);
 });
 
 test("sends a new orchestrator's scope separately from its first task", async ({ page }) => {

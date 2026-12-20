@@ -15,6 +15,14 @@ export const ScopeDescription = Schema.Trim.check(
   ),
 );
 
+export const ScopeChange = Schema.Struct({
+  previous: Schema.NullOr(Schema.String),
+  updatedBy: Schema.String,
+  updatedAt: Schema.Number,
+});
+
+export type ScopeChange = typeof ScopeChange.Type;
+
 export const SavedSession = Schema.Struct({
   id: Schema.String,
   model: Schema.String,
@@ -43,6 +51,7 @@ export const SavedSession = Schema.Struct({
 
   area: Schema.optional(Schema.String),
   scopeDescription: Schema.optional(Schema.String),
+  scopeChange: Schema.optional(ScopeChange),
 
   updatedAt: Schema.Number,
 
@@ -153,11 +162,14 @@ export const SessionUpdate = Schema.Struct({
 
   seen: Schema.optional(Schema.Number),
   scopeDescription: Schema.optional(ScopeDescription),
+  restoreScopeAt: Schema.optional(Schema.Number),
 }).check(
   Schema.makeFilter((update) =>
-    Object.values(update).some((value) => value !== undefined)
-      ? undefined
-      : "Expected archived, kept, pinned, seen or scopeDescription",
+    update.restoreScopeAt !== undefined && update.scopeDescription !== undefined
+      ? "Cannot save and restore a scope at once"
+      : Object.values(update).some((value) => value !== undefined)
+        ? undefined
+        : "Expected archived, kept, pinned, seen, scopeDescription or restoreScopeAt",
   ),
 );
 

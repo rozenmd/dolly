@@ -10,24 +10,29 @@ export function OrchestratorScope({
 }: {
   session: SavedSession;
   onClose: () => void;
-  onSaved: (scope: string) => void;
+  onSaved: (scope: string | undefined) => void;
 }) {
   const [scope, setScope] = useState(session.scopeDescription ?? "");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    const description = scope.trim();
+  const change = session.scopeChange;
 
-    if (pending || !description) return;
+  function submit(event: FormEvent) {
+    event.preventDefault();
+
+    if (scope.trim()) void save({ scopeDescription: scope.trim() });
+  }
+
+  async function save(patch: { scopeDescription: string } | { restoreScopeAt: number }) {
+    if (pending) return;
     setPending(true);
     setError("");
 
     try {
       const text = await request(
         `/sessions/${encodeURIComponent(session.id)}`,
-        { scopeDescription: description },
+        patch,
         undefined,
         "PUT",
       );
@@ -37,7 +42,7 @@ export function OrchestratorScope({
       if (result.scopeDescription === undefined)
         throw new Error("The session did not save a scope description.");
 
-      onSaved(result.scopeDescription);
+      onSaved(result.scopeDescription || undefined);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save the scope description.");
     } finally {
@@ -46,8 +51,8 @@ export function OrchestratorScope({
   }
 
   return (
-    <Modal title="Orchestrator scope" onClose={onClose}>
-      <form onSubmit={(event) => void submit(event)}>
+    <Modal title={session.chief ? "Chief scope" : "Orchestrator scope"} onClose={onClose}>
+      <form onSubmit={submit}>
         {session.scopeDescription === undefined && session.area && (
           <div className="orchestrator-legacy-scope">
             <p>From the first message (legacy). Set a scope to replace it.</p>
@@ -64,12 +69,34 @@ export function OrchestratorScope({
           disabled={pending}
           required
         />
+        {change && (
+          <div className="orchestrator-legacy-scope">
+            <p>
+              Updated by chief session {change.updatedBy} on{" "}
+              <time dateTime={new Date(change.updatedAt).toISOString()}>
+                {new Date(change.updatedAt).toLocaleString()}
+              </time>
+              .
+            </p>
+            <p>Previous scope: {change.previous || "No saved scope"}</p>
+          </div>
+        )}
         {error && (
           <p role="alert" className="error-text">
             {error}
           </p>
         )}
         <div className="modal-actions">
+          {change && (
+            <button
+              type="button"
+              className="ghost-button"
+              disabled={pending}
+              onClick={() => void save({ restoreScopeAt: change.updatedAt })}
+            >
+              Restore previous scope
+            </button>
+          )}
           <button
             type="submit"
             className="primary-button"

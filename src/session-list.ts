@@ -524,8 +524,10 @@ export async function buildSessionRow(
 
   const deadline = pullFields.expiresAt;
 
+  const id = (await aliasOf(conversationId)) ?? String(conversationId);
+
   const row: SavedSession = {
-    id: (await aliasOf(conversationId)) ?? String(conversationId),
+    id,
     ...(metadata?.workspaceId && { workspaceId: metadata.workspaceId }),
     ...(metadata?.createdAt && { createdAt: metadata.createdAt }),
     model: agent.model?.modelId ?? "Existing session",
@@ -560,11 +562,21 @@ export async function buildSessionRow(
     ...(parentId && { parentId }),
     ...((parent || preload.spawned) && metadata?.kept && { kept: true }),
     ...(metadata?.orchestrator && { orchestrator: true }),
-    ...(metadata?.orchestrator && {
-      ...((metadata.scopeDescription === undefined || metadata.legacyScope) &&
-        transcript?.title && { area: transcript.title }),
-      ...(metadata.scopeDescription && {
+    ...(metadata?.orchestrator &&
+      (metadata.scopeDescription === undefined || metadata.legacyScope) &&
+      transcript?.title && { area: transcript.title }),
+    ...((metadata?.orchestrator || metadata?.chief || id === ctx.chief) && {
+      ...(metadata?.scopeDescription && {
         scopeDescription: redact(metadata.scopeDescription, secrets),
+      }),
+      ...(metadata?.scopeChange && {
+        scopeChange: {
+          ...metadata.scopeChange,
+          previous:
+            metadata.scopeChange.previous === null
+              ? null
+              : redact(metadata.scopeChange.previous, secrets),
+        },
       }),
     }),
     ...(run && !parent && { automationRun: { id: run.automationId, name: run.name } }),

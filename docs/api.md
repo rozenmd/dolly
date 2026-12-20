@@ -93,3 +93,10 @@ client: the rows, their fields, order, counts and versions are what a live build
   repairs a row publishes once as `sweep_heal`, even if it also recorded a first sighting; a sweep
   migration without a repair uses `sweep_migration`. A mutation during dirty-row rebuilding uses
   `drain`. Presence checks do not publish. None of these events include row content.
+
+## `dolly` tool actions
+
+- `usage` reports provider subscription limits.
+- `list_sessions` lists sessions and their routing metadata. For orchestrators, `scopeDescription` is the saved scope, and `area` is a legacy first-message fallback, not a standing instruction.
+- `read_session` reads transcript entries; `search_sessions` searches transcripts.
+- `scope` is chief-only. Pass a `session` ID (an orchestrator or the chief) and `scope: {operation: "read"}` to read the full saved scope. To change it, pass `scope: {operation: "update", mode: "replace" | "append", text: "…"}` only when the owner explicitly requests the change in their own typed web message this turn. Copy the text verbatim from that message. Changes are visible at the target's next model request, not in a request already in flight. The owner can restore the previous scope in the session's scope editor.
