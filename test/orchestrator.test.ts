@@ -405,7 +405,7 @@ it.each([false, true])(
     const propose = (text: string, mode: "replace" | "append" = "replace", id = target) =>
       scopeCall({ session: id, scope: { operation: "update", mode, text } });
 
-    const read = scopeCall({ session: target, scope: { operation: "read" } });
+    const read = scopeCall({ session: target, scope: { operation: "read", kind: null } });
 
     expect(await toolTurn(chief, propose("Maintain fixtures TOKEN=example"))).toContain(
       "Pending the owner's Apply",
@@ -573,7 +573,7 @@ it("keeps scope records readable through the previous metadata and row contracts
     const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
     const record = await state.storage.get(sessionMetadataKey(conversation));
 
-    expect(record).toMatchObject({ standingProposal: { text } });
+    expect(record).toMatchObject({ standingProposals: { scope: { text } } });
     expect(Schema.decodeUnknownSync(LegacyScopeMetadata)(record)).toEqual({
       orchestrator: true,
       scopeDescription: "Before",
@@ -674,11 +674,26 @@ it.each([false, true])(
     expect(await toolTurn(other, propose(section))).toContain("Only the chief");
     expect(await toolTurn(chief, propose(section, "replace"))).toContain("only propose appending");
     expect(await toolTurn(chief, propose("ü".repeat(4096)))).toContain("8192 UTF-8 bytes");
-    expect(await toolTurn(chief, propose("## A discarded proposal"))).toContain("Pending");
+
+    const scope = scopeCall({
+      session: id,
+      scope: { operation: "update", mode: "replace", text: "Pending scope change" },
+    });
+
+    expect(await toolTurn(chief, scope)).toContain("Pending");
+    expect(await preview(id)).toMatchObject({ text: "Pending scope change" });
+
+    const separate = await toolTurn(chief, propose("## A discarded proposal"));
+
+    expect(separate).toContain("Pending");
+    expect(separate).not.toContain("replacedProposal");
+    expect(await preview(id)).toMatchObject({ text: "Pending scope change" });
 
     const discarded = (await preview(id, "instructions"))!;
 
-    expect(await toolTurn(chief, propose(section))).toContain("Pending");
+    expect(JSON.parse(await toolTurn(chief, propose(section)))).toMatchObject({
+      replacedProposal: { kind: "instructions" },
+    });
     expect(await toolTurn(chief, propose(section))).toContain("Nothing changed");
 
     const pending = (await preview(id, "instructions"))!;
@@ -743,3 +758,58 @@ it.each([false, true])(
     expect(listed).not.toContain(marker);
   },
 );
+
+it("rejects an append that would redact the existing scope prefix", async () => {
+  const opening = "Synthetic example: -----BEGIN RSA PRIVATE";
+  const id = (await create({ orchestrator: true, scopeDescription: opening })).id;
+  const chief = (await chiefSession()).session;
+
+  const attempt = scopeCall({
+    session: id,
+    scope: {
+      kind: "scope",
+      operation: "update",
+      mode: "append",
+      text: "KEY----- illustrative marker",
+    },
+  });
+
+  expect(await toolTurn(chief, attempt)).toContain("Propose a replacement instead");
+  expect(await preview(id)).toBeNull();
+  expect(await row(id)).toMatchObject({ scopeDescription: opening });
+});
+
+it("invalidates a pending scope on owner save or restore, even if the value later matches", async () => {
+  const id = (await create({ orchestrator: true, scopeDescription: "Original" })).id;
+  const chief = (await chiefSession()).session;
+
+  const propose = (text: string) =>
+    scopeCall({ session: id, scope: { operation: "update", mode: "replace", text } });
+
+  expect(await toolTurn(chief, propose("Proposal"))).toContain("Pending");
+
+  const stale = (await preview(id))!;
+
+  expect((await update(id, "Owner edit")).status).toBe(200);
+  expect((await decide(id, stale)).status).toBe(409);
+  expect((await update(id, "Original")).status).toBe(200);
+  expect((await decide(id, stale)).status).toBe(409);
+  expect(await toolTurn(chief, propose("Applied"))).toContain("Pending");
+  expect((await decide(id, (await preview(id))!)).status).toBe(200);
+
+  const restored = (await row(id))!.scopeChange!;
+
+  expect(await toolTurn(chief, propose("Discard after restore"))).toContain("Pending");
+
+  const pending = (await preview(id))!;
+
+  const response = await SELF.fetch(`https://worker/api/sessions/${id}`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({ restoreScopeAt: restored.updatedAt }),
+  });
+
+  expect(response.status).toBe(200);
+  expect((await update(id, "Applied")).status).toBe(200);
+  expect((await decide(id, pending)).status).toBe(409);
+});

@@ -458,7 +458,7 @@ function RevisionComparison({
   );
 }
 
-function InstructionDiff({
+export function InstructionDiff({
   before,
   after,
   layout,

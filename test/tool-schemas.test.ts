@@ -181,12 +181,20 @@ it("sends Claude every tool's arguments as root properties", async () => {
       scope: {
         anyOf: expect.arrayContaining([
           expect.objectContaining({
-            properties: { operation: { enum: ["read"], type: "string" } },
+            properties: {
+              operation: { enum: ["read"], type: "string" },
+              kind: {
+                anyOf: [{ enum: ["scope", "instructions"], type: "string" }, { type: "null" }],
+              },
+            },
             required: ["operation"],
           }),
           expect.objectContaining({
             properties: {
               operation: { enum: ["update"], type: "string" },
+              kind: {
+                anyOf: [{ enum: ["scope", "instructions"], type: "string" }, { type: "null" }],
+              },
               mode: { enum: ["replace", "append"], type: "string" },
               text: { type: "string" },
             },

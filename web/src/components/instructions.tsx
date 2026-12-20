@@ -46,6 +46,7 @@ import { Input, Modal, Select, Textarea } from "./ui";
 import { useInstructionFile, useInstructionRead, useVisibleRefresh } from "./instructions-data";
 import { LoadFailure, InstructionNotice } from "./instructions-feedback";
 import { InstructionHistory } from "./instructions-history";
+import { SessionProposal } from "./session-proposal";
 
 const ScopesContext = createContext<readonly InstructionScope[]>([]);
 
@@ -368,6 +369,7 @@ function InstructionEditor({
   const dirty = !!view.draft;
   const stale = !!view.draft && view.draft.base !== (view.head?.revisionId ?? null);
   const blocked = dirty && !view.busy;
+  const [proposalPending, setProposalPending] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   const initiated = useRef(false);
 
@@ -394,7 +396,10 @@ function InstructionEditor({
     void store.save();
   }
 
-  const locked = view.busy || view.notice?.kind === "unverified";
+  const locked = proposalPending || view.busy || view.notice?.kind === "unverified";
+
+  const proposalTarget =
+    file === "AGENTS" && item.kind !== "global" && !item.archived ? scopeSessionId(item) : "";
 
   const cannotSave =
     locked ||
@@ -417,6 +422,19 @@ function InstructionEditor({
         </span>
       </div>
       <p className="muted">{fileDescription[file]}</p>
+      {proposalTarget && (
+        <SessionProposal
+          sessionId={proposalTarget}
+          kind="instructions"
+          disabled={view.busy || view.notice?.kind === "unverified"}
+          hasDraft={dirty}
+          onPendingChange={setProposalPending}
+          onApplied={() => {
+            instructionUpdates(owner).writeSettled();
+            void store.refresh();
+          }}
+        />
+      )}
       {heldId && (
         <div className="instructions-conflict" role="status">
           <span className="instructions-badge">Held back</span>

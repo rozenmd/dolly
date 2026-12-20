@@ -1,22 +1,28 @@
 import { useState, type FormEvent } from "react";
 import * as Schema from "effect/Schema";
 import { request, SessionUpdateResult, SCOPE_DESCRIPTION_MAX, type SavedSession } from "../lib/api";
+import { SessionProposal, type ProposalActionResult } from "./session-proposal";
 import { Input, Modal } from "./ui";
 
 export function OrchestratorScope({
   session,
   onClose,
   onSaved,
+  onProposalApplied,
 }: {
   session: SavedSession;
+  onProposalApplied: (result: ProposalActionResult) => void;
   onClose: () => void;
   onSaved: (result: typeof SessionUpdateResult.Type) => void;
 }) {
-  const [scope, setScope] = useState(session.scopeDescription ?? "");
+  const [draft, setDraft] = useState<string>();
+  const [proposalPending, setProposalPending] = useState(false);
+  const scope = draft ?? session.scopeDescription ?? "";
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
   const change = session.scopeChange;
+  const busy = pending || proposalPending;
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -25,7 +31,7 @@ export function OrchestratorScope({
   }
 
   async function save(patch: { scopeDescription: string } | { restoreScopeAt: number }) {
-    if (pending) return;
+    if (busy) return;
     setPending(true);
     setError("");
 
@@ -52,6 +58,19 @@ export function OrchestratorScope({
 
   return (
     <Modal title={session.chief ? "Chief scope" : "Orchestrator scope"} onClose={onClose}>
+      {!session.archived && (
+        <SessionProposal
+          sessionId={session.id}
+          kind="scope"
+          disabled={busy}
+          hasDraft={scope !== (session.scopeDescription ?? "")}
+          onPendingChange={setProposalPending}
+          onApplied={(result) => {
+            setDraft(undefined);
+            onProposalApplied(result);
+          }}
+        />
+      )}
       <form onSubmit={submit}>
         {session.scopeDescription === undefined && session.area && (
           <div className="orchestrator-legacy-scope">
@@ -63,10 +82,10 @@ export function OrchestratorScope({
         <Input
           id="orchestrator-scope"
           value={scope}
-          onChange={(event) => setScope(event.target.value)}
+          onChange={(event) => setDraft(event.target.value)}
           placeholder="e.g. Maintain the public API"
           maxLength={SCOPE_DESCRIPTION_MAX}
-          disabled={pending}
+          disabled={busy}
           required
         />
         {change && (
@@ -91,7 +110,7 @@ export function OrchestratorScope({
             <button
               type="button"
               className="ghost-button"
-              disabled={pending}
+              disabled={busy}
               onClick={() => void save({ restoreScopeAt: change.updatedAt })}
             >
               Restore previous scope
@@ -100,7 +119,7 @@ export function OrchestratorScope({
           <button
             type="submit"
             className="primary-button"
-            disabled={pending || !scope.trim() || scope.trim() === session.scopeDescription}
+            disabled={busy || !scope.trim() || scope.trim() === session.scopeDescription}
           >
             {pending ? "Saving…" : "Save scope"}
           </button>

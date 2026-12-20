@@ -9,7 +9,7 @@ import {
   type ProposalDecision,
 } from "./session-contracts";
 
-type Proposal = NonNullable<SessionMetadata["standingProposal"]>;
+type Proposal = NonNullable<NonNullable<SessionMetadata["standingProposals"]>["scope"]>;
 
 type Input = {
   env: Parameters<typeof readFile>[0];
@@ -30,7 +30,7 @@ const stale = {
 const unchanged = { unchanged: true, message: "Nothing changed or was written." } as const;
 
 function status(metadata: SessionMetadata | undefined, kind: Proposal["kind"]) {
-  const pending = metadata?.standingProposal;
+  const pending = metadata?.standingProposals?.[kind];
 
   return pending?.kind === kind
     ? { status: "pending", at: pending.proposedAt }
@@ -43,11 +43,18 @@ function preview(proposal: Proposal, text: string, current: string | null) {
   return { proposal: { id, kind, mode, proposedBy, proposedAt, text, current } };
 }
 
-function pending(proposal: Proposal) {
+function pending(proposal: Proposal, replaced: Proposal | undefined) {
   return {
-    message:
+    message: [
       "Pending the owner's Apply in Settings or on the session banner. Changes take effect on the target's next model request assembled after Apply.",
+      ...(replaced
+        ? [
+            `This replaced the pending ${replaced.kind === "scope" ? "scope" : "AGENTS"} proposal for this session.`,
+          ]
+        : []),
+    ].join(" "),
     proposalStatus: { status: "pending", at: proposal.proposedAt },
+    ...(replaced && { replacedProposal: { kind: replaced.kind, proposedAt: replaced.proposedAt } }),
   };
 }
 
@@ -57,10 +64,13 @@ function outcome(
   status: "dismissed" | "applied",
   at = Date.now(),
 ) {
-  const { standingProposal: _proposal, ...rest } = metadata;
+  const standingProposals = { ...metadata.standingProposals };
+
+  delete standingProposals[proposal.kind];
 
   return {
-    ...rest,
+    ...metadata,
+    standingProposals,
     proposalOutcomes: { ...metadata.proposalOutcomes, [proposal.kind]: { status, at } },
   };
 }
@@ -92,7 +102,7 @@ function currentProposal(
   kind: Proposal["kind"],
   target: string,
 ) {
-  const proposed = metadata?.standingProposal;
+  const proposed = metadata?.standingProposals?.[kind];
 
   return proposed?.kind === kind && proposed.target === target ? proposed : undefined;
 }
@@ -137,8 +147,14 @@ async function scopeProposal({
 
     if (operation?.operation === "update" && proposedBy) {
       const text = operation.text.trim();
-      const candidate = operation.mode === "append" && current ? `${current} ${text}` : text;
-      const masked = redact(candidate, secrets);
+      const prefix = operation.mode === "append" && base !== null ? `${base} ` : "";
+      const candidate = prefix + text;
+      const masked = redact(prefix + redact(text, secrets), secrets);
+
+      if (!masked.startsWith(prefix))
+        return {
+          error: "Appending would redact the existing scope. Propose a replacement instead.",
+        } as const;
 
       if (!text || !Schema.is(ScopeDescription)(candidate) || !Schema.is(ScopeDescription)(masked))
         return {
@@ -157,9 +173,13 @@ async function scopeProposal({
         proposedBy,
       );
 
-      await tx.put(key, { archived: false, ...metadata, standingProposal });
+      await tx.put(key, {
+        archived: false,
+        ...metadata,
+        standingProposals: { ...metadata?.standingProposals, scope: standingProposal },
+      });
 
-      return pending(standingProposal);
+      return pending(standingProposal, proposal);
     }
 
     if (decision?.action === "read")
@@ -266,13 +286,17 @@ async function instructionProposal({
       proposedBy,
     );
 
-    await storage.transaction(async (tx) => {
+    return storage.transaction(async (tx) => {
       const latest = await tx.get<SessionMetadata>(key);
 
-      await tx.put(key, { archived: false, ...latest, standingProposal });
-    });
+      await tx.put(key, {
+        archived: false,
+        ...latest,
+        standingProposals: { ...latest?.standingProposals, instructions: standingProposal },
+      });
 
-    return pending(standingProposal);
+      return pending(standingProposal, latest?.standingProposals?.instructions);
+    });
   }
 
   if (!proposal || !decision) return stale;
@@ -281,7 +305,7 @@ async function instructionProposal({
     storage.transaction(async (tx) => {
       const latest = await tx.get<SessionMetadata>(key);
 
-      if (latest?.standingProposal?.id === proposal.id)
+      if (latest?.standingProposals?.instructions?.id === proposal.id)
         await tx.put(key, outcome(latest, proposal, state));
     });
 

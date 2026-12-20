@@ -272,16 +272,21 @@ export type SessionMetadata = {
 
   orchestrator?: boolean;
   scopeDescription?: string;
-  standingProposal?: {
-    id: string;
-    target: string;
-    kind: "scope" | "instructions";
-    proposedBy: string;
-    proposedAt: number;
-    text: string;
-    mode: "append" | "replace";
-    base: string | null;
-  };
+  standingProposals?: Partial<
+    Record<
+      "scope" | "instructions",
+      {
+        id: string;
+        target: string;
+        kind: "scope" | "instructions";
+        proposedBy: string;
+        proposedAt: number;
+        text: string;
+        mode: "append" | "replace";
+        base: string | null;
+      }
+    >
+  >;
   proposalOutcomes?: Partial<
     Record<"scope" | "instructions", { status: "applied" | "dismissed"; at: number }>
   >;

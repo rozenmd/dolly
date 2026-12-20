@@ -117,10 +117,13 @@ export const SelfQueryRequest = Schema.Union([
 ]);
 
 export const ScopeOperation = Schema.Union([
-  Schema.Struct({ operation: Schema.Literal("read"), kind: Schema.optional(ProposalKind) }),
+  Schema.Struct({
+    operation: Schema.Literal("read"),
+    kind: Schema.optionalKey(Schema.NullOr(ProposalKind)),
+  }),
   Schema.Struct({
     operation: Schema.Literal("update"),
-    kind: Schema.optional(ProposalKind),
+    kind: Schema.optionalKey(Schema.NullOr(ProposalKind)),
     mode: Schema.Literals(["replace", "append"]),
     text: Schema.String,
   }),

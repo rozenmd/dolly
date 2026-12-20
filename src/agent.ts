@@ -21053,6 +21053,11 @@ export class Agent extends DurableObject<Env> {
         }
       }
 
+      if (next.scopeDescription !== previous && next.standingProposals?.scope) {
+        next.standingProposals = { ...next.standingProposals };
+        delete next.standingProposals.scope;
+      }
+
       if (pinned) next.pinnedAt ??= Date.now();
       else if (pinned === false) delete next.pinnedAt;
 

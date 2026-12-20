@@ -130,6 +130,8 @@ test.beforeEach(async ({ page }) => {
       const id = path.split("/").at(-1) ?? "";
       const body = request.postDataJSON() ?? {};
 
+      if ("proposal" in body) return route.fulfill({ json: { proposal: null } });
+
       if ("scopeDescription" in body) scopes.push(body);
 
       if ("restoreScopeAt" in body) {

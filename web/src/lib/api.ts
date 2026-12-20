@@ -112,7 +112,12 @@ export {
   SCOPE_DESCRIPTION_MAX,
 } from "../../../src/session-contracts";
 
-import { SavedSession, ScopeChange } from "../../../src/session-contracts";
+import {
+  SavedSession,
+  ScopeChange,
+  type ProposalDecision,
+  type ProposalKind as ProposalKindSchema,
+} from "../../../src/session-contracts";
 import { parseDocumentBlock, type DocumentSummary } from "./documents";
 import { parseFilesNote, type AttachedFile } from "../../../src/attachment-files";
 
@@ -676,7 +681,10 @@ export function turnsFromSnapshot(snapshot: typeof Snapshot.Type): Turn[] {
   return turns;
 }
 
+export type ProposalKind = Schema.Schema.Type<typeof ProposalKindSchema>;
+
 export type ApiBody = {
+  proposal?: Schema.Schema.Type<typeof ProposalDecision>;
   workspaceId?: string;
   sessions?: readonly SavedSession[];
   archived?: boolean;
