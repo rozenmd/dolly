@@ -558,6 +558,8 @@ export async function buildSessionRow(
     updatedAt,
     ...(promptedAt !== undefined && { promptedAt }),
     archived: metadata?.archived ?? false,
+    ...(!metadata?.archived &&
+      metadata?.standingProposals?.connection && { connectionProposal: true }),
     ...(metadata?.pinnedAt && { pinnedAt: metadata.pinnedAt }),
     ...(parentId && { parentId }),
     ...((parent || preload.spawned) && metadata?.kept && { kept: true }),

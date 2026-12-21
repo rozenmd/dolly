@@ -52,6 +52,7 @@ export const SavedSession = Schema.Struct({
   area: Schema.optional(Schema.String),
   scopeDescription: Schema.optional(Schema.String),
   scopeChange: Schema.optional(ScopeChange),
+  connectionProposal: Schema.optional(Schema.Literal(true)),
 
   updatedAt: Schema.Number,
 
@@ -155,7 +156,9 @@ export const SESSION_TEXT_FIELDS_CLASSIFIED: UnclassifiedSessionTextField extend
   ? true
   : false = true;
 
-export const ProposalKind = Schema.Literals(["scope", "instructions"]);
+export const StandingProposalKind = Schema.Literals(["scope", "instructions"]);
+
+export const ProposalKind = Schema.Literals(["scope", "instructions", "connection"]);
 
 export const ProposalDecision = Schema.Union([
   Schema.Struct({ action: Schema.Literal("read"), kind: ProposalKind }),
@@ -169,12 +172,31 @@ export const ProposalDecision = Schema.Union([
 
 export const ProposalPreview = Schema.Struct({
   id: Schema.String,
-  kind: ProposalKind,
+  kind: StandingProposalKind,
   mode: Schema.Literals(["replace", "append"]),
   text: Schema.String,
   current: Schema.NullOr(Schema.String),
   proposedBy: Schema.String,
   proposedAt: Schema.Number,
+});
+
+export const ConnectionProposalPreview = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literal("connection"),
+  name: Schema.String,
+  url: Schema.String,
+  host: Schema.String,
+  proposedBy: Schema.String,
+  proposedAt: Schema.Number,
+});
+
+export const SessionProposalPreview = Schema.Union([ProposalPreview, ConnectionProposalPreview]);
+
+const SavedConnection = Schema.Struct({
+  name: Schema.String,
+  alreadySaved: Schema.optional(Schema.Literal(true)),
+  status: Schema.optional(Schema.Literals(["connected", "needs-auth", "unreachable"])),
+  next: Schema.optional(Schema.String),
 });
 
 export const SessionUpdate = Schema.Struct({
@@ -214,5 +236,6 @@ export const SessionUpdateResult = Schema.Struct({
   seen: Schema.optional(Schema.Number),
   scopeDescription: Schema.optional(Schema.String),
   scopeChange: Schema.optional(Schema.NullOr(ScopeChange)),
-  proposal: Schema.optional(Schema.NullOr(ProposalPreview)),
+  proposal: Schema.optional(Schema.NullOr(SessionProposalPreview)),
+  connection: Schema.optional(SavedConnection),
 });

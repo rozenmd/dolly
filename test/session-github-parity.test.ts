@@ -242,7 +242,10 @@ function capabilities(other: string): Capability[] {
     },
     {
       name: "connections",
-      call: { name: "connections", arguments: () => ({ action: "list" }) },
+      call: {
+        name: "connections",
+        arguments: () => ({ action: "propose", name: "fixture", url: "https://mcp.example/tools" }),
+      },
     },
     {
       name: "spawn a worker",
@@ -847,6 +850,11 @@ for (const kind of ["review", "comment"] as const)
 
     expect(at).toBeGreaterThanOrEqual(0);
     expect(connections(on.results)).toBe(at);
+
+    for (const output of [off.results[at], on.results[at]]) {
+      expect(output?.isError).toBe(true);
+      expect([CONNECTIONS.owner, CONNECTIONS.object]).toContain(output?.text);
+    }
 
     const refusedDifferently = off.results[at]?.text !== on.results[at]?.text;
 

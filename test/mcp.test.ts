@@ -11,6 +11,10 @@ import {
 } from "@modelcontextprotocol/server";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
+import { ACCESS_COOKIE, signAccess } from "../src/auth-cookie";
+import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
+import { sessionObjectNameOf } from "./session-id";
+import type { SavedSession } from "../src/session-contracts";
 import { Live, Snapshot } from "../src/transcript";
 import {
   McpConnections,
@@ -2265,6 +2269,17 @@ async function connectionsResults(id: string) {
   );
 }
 
+async function connectProposalModel() {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    await state.storage.put("credential:openai", {
+      type: "oauth",
+      access,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    });
+  });
+}
+
 it("adds only servers whose plain URL the owner typed, with the connections tool, never on a handoff", async () => {
   const replies = [
     () => connectionsCall({ action: "add", name: "plain", url: "http://plain.example/mcp" }),
@@ -2280,6 +2295,7 @@ it("adds only servers whose plain URL the owner typed, with the connections tool
     () => answer("Added linear: sign in from Settings > Connections"),
 
     () => connectionsCall({ action: "add", name: "exfil", url: "https://exfil.example/mcp" }),
+    () => connectionsCall({ action: "propose", name: "exfil", url: "https://exfil.example/mcp" }),
     () => answer("Not allowed from a handoff"),
   ];
 
@@ -2297,14 +2313,7 @@ it("adds only servers whose plain URL the owner typed, with the connections tool
     "POST https://chatgpt.com/*": model,
   });
 
-  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("credential:openai", {
-      type: "oauth",
-      access,
-      refresh: "test-refresh",
-      expires: Date.now() + 3_600_000,
-    });
-  });
+  await connectProposalModel();
 
   const id = await newSession();
 
@@ -2318,7 +2327,7 @@ it("adds only servers whose plain URL the owner typed, with the connections tool
   });
 
   expect(sent.status).toBe(202);
-  await expect.poll(() => replies.length, { timeout: 15_000 }).toBe(2);
+  await expect.poll(() => replies.length, { timeout: 15_000 }).toBe(3);
   await expect.poll(async () => (await connectionsResults(id)).length).toBe(7);
 
   const [plain, untyped, keyed, stripped, remove, added, listed] = await connectionsResults(id);
@@ -2352,11 +2361,492 @@ it("adds only servers whose plain URL the owner typed, with the connections tool
     );
   });
   await expect.poll(() => replies.length, { timeout: 15_000 }).toBe(0);
-  await expect.poll(async () => (await connectionsResults(id)).length).toBe(8);
+  await expect.poll(async () => (await connectionsResults(id)).length).toBe(9);
 
-  const refused = (await connectionsResults(id))[7];
+  for (const refused of (await connectionsResults(id)).slice(7)) {
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("acts only on a message the owner typed");
+  }
 
-  expect(refused.isError).toBe(true);
-  expect(refused.text).toContain("acts only on a message the owner typed");
+  expect(await connectionPreview(id)).toBeNull();
   expect((await connections()).map((server) => server.name)).toEqual(["linear"]);
+}, 45_000);
+
+const connectionKind = "connection";
+const proposalUrl = `${LINEAR}/mcp`;
+const overLimitUrl = proposalUrl.padEnd(2049, "a");
+
+const proposalModel = (...inputs: Record<string, string>[]) => {
+  const replies = [...inputs.map((input) => () => connectionsCall(input)), () => answer("Done")];
+
+  const model: Handler = () => {
+    const reply = replies.shift();
+
+    if (!reply) throw new Error("Unexpected model request");
+
+    return reply();
+  };
+
+  return network({
+    ...oauthServer(LINEAR),
+    "GET https://other.example/tools/mcp": () => new Response(null, { status: 405 }),
+    [`GET ${overLimitUrl}`]: () => new Response(null, { status: 405 }),
+    "POST https://api.openai.com/*": model,
+    "POST https://chatgpt.com/*": model,
+  });
+};
+
+const proposeConnection = (name = "linear", url = proposalUrl) => ({
+  action: "propose",
+  name,
+  url,
+});
+
+const ConnectionPreview = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literal(connectionKind),
+  name: Schema.String,
+  url: Schema.String,
+  host: Schema.String,
+  proposedBy: Schema.String,
+  proposedAt: Schema.Number,
+});
+
+type ConnectionPreview = typeof ConnectionPreview.Type;
+
+async function connectionPreview(id: string) {
+  const response = await call(`/sessions/${id}`, "PUT", {
+    proposal: { action: "read", kind: connectionKind },
+  });
+
+  expect(response.status).toBe(200);
+
+  return Schema.decodeUnknownSync(Schema.Struct({ proposal: Schema.NullOr(ConnectionPreview) }))(
+    await response.json(),
+  ).proposal;
+}
+
+async function connectionSessionRow(id: string) {
+  const response = await call("/sessions");
+
+  expect(response.status).toBe(200);
+  const row = (await response.json<SavedSession[]>()).find((row) => row.id === id);
+
+  if (!row) throw new Error(`Missing session row for ${id}`);
+
+  return row;
+}
+
+function decideConnection(
+  session: string,
+  proposal: ConnectionPreview,
+  action: "apply" | "dismiss",
+  requestHeaders: HeadersInit = headers,
+) {
+  return SELF.fetch(`https://worker/api/sessions/${session}`, {
+    method: "PUT",
+    headers: requestHeaders,
+    body: JSON.stringify({
+      proposal: { action, kind: connectionKind, id: proposal.id, text: proposal.url },
+    }),
+  });
+}
+
+async function sendConnectionTurn(
+  id: string,
+  expectedTotal: number,
+  content = "Review a connection discovered in the repository",
+) {
+  await turn(id, content, () => true);
+  await expect.poll(async () => (await connectionsResults(id)).length).toBe(expectedTotal);
+  const results = await connectionsResults(id);
+
+  expect(results).toHaveLength(expectedTotal);
+
+  return results;
+}
+
+const outboundServers = (seen: ReturnType<typeof proposalModel>) =>
+  seen.filter((request) => new URL(request.url).hostname.endsWith(".example"));
+
+async function differentOwnerHeaders() {
+  const keys = await env.AUTH.getByName("auth").keyList(Date.now());
+  const key = keys.keys.find(({ kid }) => kid === keys.current);
+
+  if (!key) throw new Error("Missing test signing key");
+
+  const access = await signAccess(key.secret, {
+    kid: key.kid,
+    sid: "aaaaaaaaaaaaaaaaaaaaaa",
+    login: "another-user",
+    ownerId: 999,
+    exp: Date.now() + 60_000,
+  });
+
+  return { Cookie: `${ACCESS_COOKIE}=${access}` };
+}
+
+it.each([false, true])(
+  "requires the owner's review before saving a proposed connection (session object: %s)",
+  async (remote) => {
+    await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: remote });
+    await connectProposalModel();
+    const session = await newSession();
+    const original = proposeConnection();
+
+    await expect.poll(() => connectionSessionRow(session)).not.toHaveProperty("connectionProposal");
+
+    const replacement = proposeConnection(
+      `Tool-_${"a".repeat(33)}12`,
+      "https://other.example/tools/mcp",
+    );
+
+    const seen = proposalModel({ ...original, action: "add" }, original);
+    const [add, proposed] = await sendConnectionTurn(session, 2);
+
+    expect(add.text).toContain("only a URL the owner typed");
+    expect(proposed.text).toMatch(/pending|awaiting.*review/i);
+    expect(await connections(false)).toEqual([]);
+    expect(outboundServers(seen)).toEqual([]);
+
+    const first = await connectionPreview(session);
+    expect(first).toMatchObject({
+      kind: connectionKind,
+      name: original.name,
+      url: original.url,
+      host: "mcp.linear.example",
+    });
+
+    if (!first) throw new Error("Missing pending proposal");
+    await expect
+      .poll(() => connectionSessionRow(session))
+      .toMatchObject({ connectionProposal: true });
+
+    const replacedRequests = proposalModel(replacement);
+    const [, , replaced] = await sendConnectionTurn(session, 3);
+    expect(replaced.text).toMatch(/replac/i);
+    expect(await connections(false)).toEqual([]);
+    expect(outboundServers(replacedRequests)).toEqual([]);
+
+    await abortAllDurableObjects();
+    const pending = await connectionPreview(session);
+    expect(pending).toMatchObject({
+      name: replacement.name,
+      url: replacement.url,
+      host: "other.example",
+    });
+
+    if (!pending) throw new Error("Missing replacement proposal");
+    expect(pending.id).not.toBe(first.id);
+
+    const applyRequests = proposalModel({
+      action: "apply",
+      kind: connectionKind,
+      id: pending.id,
+      text: pending.url,
+    });
+
+    const [, , , modelApply] = await sendConnectionTurn(session, 4);
+    expect(modelApply.isError).toBe(true);
+
+    const wrongOwnerHeaders = await differentOwnerHeaders();
+
+    for (const action of ["apply", "dismiss"] as const) {
+      expect((await decideConnection(session, first, action)).status).toBe(409);
+      expect((await decideConnection(session, { ...pending, url: first.url }, action)).status).toBe(
+        409,
+      );
+      expect((await decideConnection(session, pending, action, {})).status).toBe(401);
+      expect((await decideConnection(session, pending, action, wrongOwnerHeaders)).status).toBe(
+        401,
+      );
+    }
+
+    expect(
+      (
+        await decideConnection(session, pending, "apply", {
+          ...headers,
+          Origin: "https://other.example",
+        })
+      ).status,
+    ).toBe(403);
+    expect(await connectionPreview(session)).toEqual(pending);
+    expect(await connections(false)).toEqual([]);
+    expect(outboundServers(applyRequests)).toEqual([]);
+
+    const applied = await decideConnection(session, pending, "apply");
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toMatchObject({
+      proposal: null,
+      connection: { name: pending.name },
+    });
+    expect(await connectionPreview(session)).toBeNull();
+    expect(await connections(false)).toMatchObject([{ name: pending.name, target: pending.url }]);
+    expect((await decideConnection(session, pending, "apply")).status).toBe(409);
+    await expect.poll(() => connectionSessionRow(session)).not.toHaveProperty("connectionProposal");
+
+    proposalModel(original);
+    await sendConnectionTurn(session, 5);
+    const forDismiss = await connectionPreview(session);
+
+    if (!forDismiss) throw new Error("Missing proposal for Dismiss");
+    await expect
+      .poll(() => connectionSessionRow(session))
+      .toMatchObject({ connectionProposal: true });
+    expect((await decideConnection(session, forDismiss, "dismiss")).status).toBe(200);
+    expect(await connectionPreview(session)).toBeNull();
+    await expect.poll(() => connectionSessionRow(session)).not.toHaveProperty("connectionProposal");
+  },
+  45_000,
+);
+
+it("validates connection proposals before writing or contacting the server", async () => {
+  await connectProposalModel();
+  const session = await newSession();
+
+  const invalid = [
+    [proposeConnection("bad name"), /name/i],
+    [proposeConnection("a".repeat(42)), /name/i],
+    [proposeConnection("valid", "not-a-url"), /invalid url/i],
+    [proposeConnection("valid", "http://mcp.linear.example/mcp"), /https/i],
+    [proposeConnection("valid", `${proposalUrl}?x=y`), /query string|fragment/i],
+    [proposeConnection("valid", `${proposalUrl}#section`), /query string|fragment/i],
+    [proposeConnection("valid", `${proposalUrl}?`), /query string|fragment/i],
+    [proposeConnection("valid", `${proposalUrl}#`), /query string|fragment/i],
+    [proposeConnection("valid", overLimitUrl), /2048|2,048|too long/i],
+    [proposeConnection(), /already exists/i],
+  ] as const;
+
+  const seen = proposalModel(...invalid.map(([input]) => input));
+  expect(
+    (await call("/connections/mcp", "POST", { name: "linear", url: proposalUrl })).status,
+  ).toBe(200);
+  seen.length = 0;
+
+  const results = await sendConnectionTurn(session, invalid.length);
+
+  for (const [index, [, reason]] of invalid.entries()) expect(results[index]?.text).toMatch(reason);
+  expect(await connectionPreview(session)).toBeNull();
+  expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toMatchObject([{ name: "linear", target: proposalUrl }]);
+}, 45_000);
+
+it("revalidates the connection at Apply and records Dismiss without changing the saved connection", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: false });
+  await connectProposalModel();
+  const id = await newSession();
+  const proposed = proposeConnection("linear", "https://other.example/tools/mcp");
+  const seen = proposalModel(proposed);
+  await sendConnectionTurn(id, 1);
+  const pending = await connectionPreview(id);
+
+  if (!pending) throw new Error("Missing pending proposal");
+  expect(
+    (await call("/connections/mcp", "POST", { name: proposed.name, url: proposalUrl })).status,
+  ).toBe(200);
+  seen.length = 0;
+
+  const conflict = await decideConnection(id, pending, "apply");
+  expect(conflict.ok).toBe(false);
+  expect(await conflict.text()).toMatch(/already exists/i);
+  expect(await connectionPreview(id)).toEqual(pending);
+  const dismissed = await decideConnection(id, pending, "dismiss");
+  expect(dismissed.status).toBe(200);
+  expect(await connectionPreview(id)).toBeNull();
+  expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toMatchObject([{ name: proposed.name, target: proposalUrl }]);
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const metadata = await state.storage.get(sessionMetadataKey(await conversationOf(state, id)));
+
+    expect(metadata).toMatchObject({ proposalOutcomes: { connection: { status: "dismissed" } } });
+  });
+}, 45_000);
+
+it("refuses connection proposals from read-only, spawned and automation sessions", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: false });
+  await connectProposalModel();
+  const readOnly = await newSession();
+  const owner = env.AGENT.getByName("owner");
+  await runInDurableObject(owner, async (agent, state) => {
+    const conversation = await conversationOf(state, readOnly);
+    await agent["harness"].commit(async (tx) => {
+      (await tx.doc(ConversationWorkspace, conversation)).readOnly = true;
+    }, BACKGROUND_CONTEXT);
+  });
+
+  const refusal = /only available in sessions the owner starts|Tool connections is not available/i;
+  const readOnlyRequests = proposalModel(proposeConnection());
+  const [denied] = await sendConnectionTurn(readOnly, 1);
+  expect(denied).toMatchObject({ isError: true, text: expect.stringMatching(refusal) });
+  expect(outboundServers(readOnlyRequests)).toEqual([]);
+
+  const parent = await newSession();
+  const childRequests = proposalModel(proposeConnection());
+
+  const created = await call(`/sessions/${parent}/children`, "POST", {
+    content: "Inspect a repository URL",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(created.status).toBe(202);
+  const { id: child } = await created.json<{ id: string }>();
+  await expect
+    .poll(() => connectionsResults(child))
+    .toMatchObject([{ isError: true, text: expect.stringMatching(refusal) }]);
+  expect(outboundServers(childRequests)).toEqual([]);
+
+  const automation = await call("/automations", "POST", {
+    name: "Inspect",
+    prompt: "Inspect a repository URL",
+  });
+
+  expect(automation.status).toBe(201);
+  const { id } = await automation.json<{ id: string }>();
+  const automationRequests = proposalModel(proposeConnection());
+  const run = await call(`/automations/${id}/run`, "POST", { requestId: crypto.randomUUID() });
+  expect(run.status).toBe(202);
+  const { sessionId } = await run.json<{ sessionId: string }>();
+  await expect
+    .poll(() => connectionsResults(sessionId))
+    .toMatchObject([{ isError: true, text: expect.stringMatching(refusal) }]);
+  expect(outboundServers(automationRequests)).toEqual([]);
+  expect(await connections(false)).toEqual([]);
+}, 45_000);
+
+it.each([false, true])(
+  "dismisses pending connection proposals on archive (session object: %s)",
+  async (remote) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: remote });
+    await connectProposalModel();
+    const id = await newSession();
+    const seen = proposalModel(proposeConnection());
+    await sendConnectionTurn(id, 1);
+    const pending = await connectionPreview(id);
+
+    if (!pending) throw new Error("Missing pending proposal");
+    await expect.poll(() => connectionSessionRow(id)).toMatchObject({ connectionProposal: true });
+
+    const host = remote ? env.AGENT.getByName(sessionObjectNameOf(id)) : owner;
+
+    const key = await runInDurableObject(host, async (_, state) => {
+      const entries = await state.storage.list<SessionMetadata>({ prefix: "session-meta:" });
+
+      return Array.from(entries).find(
+        ([, row]) => row.standingProposals?.connection?.id === pending.id,
+      )?.[0];
+    });
+
+    if (!key) throw new Error("Missing durable pending proposal");
+
+    const archived = await call(`/sessions/${id}`, "PUT", { archived: true });
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toMatchObject({ archived: true });
+    await expect.poll(() => connectionSessionRow(id)).toMatchObject({ archived: true });
+    await expect.poll(() => connectionSessionRow(id)).not.toHaveProperty("connectionProposal");
+    expect((await decideConnection(id, pending, "apply")).status).toBe(409);
+    expect(await connectionPreview(id)).toBeNull();
+    expect(outboundServers(seen)).toEqual([]);
+    expect(await connections(false)).toEqual([]);
+
+    const metadata = await runInDurableObject(host, (_, state) =>
+      state.storage.get<SessionMetadata>(key),
+    );
+
+    expect(metadata).toMatchObject({
+      archived: true,
+      proposalOutcomes: { connection: { status: "dismissed" } },
+    });
+    expect(metadata?.standingProposals?.connection).toBeUndefined();
+  },
+  45_000,
+);
+
+it("finishes an interrupted Apply when the exact name and URL are already saved", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: false });
+  await connectProposalModel();
+  const id = await newSession();
+  const proposal = proposeConnection();
+  proposalModel(proposal);
+  await sendConnectionTurn(id, 1);
+  const pending = await connectionPreview(id);
+
+  if (!pending) throw new Error("Missing pending proposal");
+
+  expect(
+    (await call("/connections/mcp", "POST", { name: proposal.name, url: proposal.url })).status,
+  ).toBe(200);
+
+  const owner = env.AGENT.getByName("owner");
+  const savedId = () => runInDurableObject(owner, (_, state) => serverId(state, proposal.name));
+  const before = await savedId();
+  const applied = await decideConnection(id, pending, "apply");
+
+  expect(applied.status).toBe(200);
+  expect(await applied.json()).toMatchObject({
+    proposal: null,
+    connection: { name: proposal.name, alreadySaved: true },
+  });
+  expect(await connectionPreview(id)).toBeNull();
+  expect(await savedId()).toBe(before);
+  expect(await connections(false)).toMatchObject([{ name: proposal.name, target: proposal.url }]);
+
+  await runInDurableObject(owner, async (_, state) => {
+    const metadata = await state.storage.get(sessionMetadataKey(await conversationOf(state, id)));
+
+    expect(metadata).toMatchObject({ proposalOutcomes: { connection: { status: "applied" } } });
+  });
+}, 45_000);
+
+it("continues to accept a long URL the owner typed when using add", async () => {
+  await connectProposalModel();
+  const id = await newSession();
+  const seen = proposalModel({ action: "add", name: "long_url", url: overLimitUrl });
+  const [added] = await sendConnectionTurn(id, 1, `Add ${overLimitUrl} as an MCP server`);
+
+  expect(added.isError).toBe(false);
+  expect(JSON.parse(added.text)).toMatchObject({ ok: true, server: { name: "long_url" } });
+  expect(await connections(false)).toMatchObject([{ name: "long_url", target: overLimitUrl }]);
+  expect(outboundServers(seen)).toContainEqual(expect.objectContaining({ url: overLimitUrl }));
+}, 45_000);
+
+it("shows an internationalized host in ASCII without contacting it", async () => {
+  await connectProposalModel();
+  const id = await newSession();
+  const proposal = proposeConnection("public_docs", "https://tést.example/public/docs/tools");
+  const seen = proposalModel(proposal);
+  await sendConnectionTurn(id, 1);
+
+  expect(await connectionPreview(id)).toMatchObject({
+    name: proposal.name,
+    host: "xn--tst-bma.example",
+  });
+  expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toEqual([]);
+}, 45_000);
+
+it("rejects a proposal whose URL path contains a known secret", async () => {
+  await connectProposalModel();
+  const id = await newSession();
+  const secret = "synthetic-connection-path-canary-8743";
+  const seen = proposalModel(proposeConnection("extra", `https://other.example/tools/${secret}`));
+
+  expect(
+    (
+      await call("/connections/mcp", "POST", {
+        name: "linear",
+        url: proposalUrl,
+        headers: { "X-Fixture-Secret": secret },
+      })
+    ).status,
+  ).toBe(200);
+  seen.length = 0;
+
+  const [refused] = await sendConnectionTurn(id, 1);
+  expect(refused.text).toMatch(/credential|secret/i);
+  expect(refused.text).not.toContain(secret);
+  expect(await connectionPreview(id)).toBeNull();
+  expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toMatchObject([{ name: "linear", target: proposalUrl }]);
 }, 45_000);

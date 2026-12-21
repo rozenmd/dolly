@@ -1481,7 +1481,7 @@ it("keeps the chief's session reads and MCP on a Slack turn, but not owner-only 
     tool("dolly", { action: "list_sessions" }),
     tool("mcp", { code: "return 1 + 1" }),
     tool("automations", { action: "list" }),
-    tool("connections", { action: "list" }),
+    tool("connections", { action: "propose", name: "fixture", url: "https://mcp.example/tools" }),
     text("Checked."),
   );
 

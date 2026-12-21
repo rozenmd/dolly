@@ -1,6 +1,6 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ProposalKind } from "./session-contracts";
+import { StandingProposalKind } from "./session-contracts";
 import { PUBLIC_WRITE_RULE, type Visibility } from "./repository-privacy";
 import { fuseByRank, MERGE_DEPTH } from "./search-merge";
 import type { SavedSession } from "./session-contracts";
@@ -119,11 +119,11 @@ export const SelfQueryRequest = Schema.Union([
 export const ScopeOperation = Schema.Union([
   Schema.Struct({
     operation: Schema.Literal("read"),
-    kind: Schema.optionalKey(Schema.NullOr(ProposalKind)),
+    kind: Schema.optionalKey(Schema.NullOr(StandingProposalKind)),
   }),
   Schema.Struct({
     operation: Schema.Literal("update"),
-    kind: Schema.optionalKey(Schema.NullOr(ProposalKind)),
+    kind: Schema.optionalKey(Schema.NullOr(StandingProposalKind)),
     mode: Schema.Literals(["replace", "append"]),
     text: Schema.String,
   }),

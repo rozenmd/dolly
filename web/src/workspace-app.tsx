@@ -24,7 +24,11 @@ import { TitleEditor, useTitleEdit } from "./components/title-editor";
 import { ChatGPTLogin } from "./components/chatgpt-login";
 import { GitHubSetup, GitHubSignIn } from "./components/github";
 import { GetStarted } from "./components/get-started";
-import { SessionProposal, type ProposalActionResult } from "./components/session-proposal";
+import {
+  ConnectionProposalNotice,
+  SessionProposal,
+  type ProposalActionResult,
+} from "./components/session-proposal";
 import { OrchestratorScope } from "./components/orchestrator-scope";
 import { NewSessionComposer } from "./components/new-session";
 import { SessionImagePreview } from "./components/image-preview";
@@ -246,6 +250,11 @@ export function WorkspaceApp() {
 
   const shownTitle = (item: { id: string; title: string }) =>
     pendingTitles[item.id]?.title ?? item.title;
+
+  const [connectionResult, setConnectionResult] = useState<{
+    id: string;
+    saved: NonNullable<ProposalActionResult["connection"]>;
+  }>();
 
   const session = connected ? sessions.find((item) => item.id === selected) : undefined;
   const summary = useSessionSummary();
@@ -900,7 +909,12 @@ export function WorkspaceApp() {
     } catch {}
   }
 
-  function onProposalApplied(id: string, { scopeDescription, scopeChange }: ProposalActionResult) {
+  function onProposalApplied(
+    id: string,
+    { scopeDescription, scopeChange, connection }: ProposalActionResult,
+  ) {
+    if (connection) setConnectionResult({ id, saved: connection });
+
     if (scopeDescription !== undefined) {
       updateSessions((current) =>
         current.map((item) =>
@@ -1984,26 +1998,48 @@ export function WorkspaceApp() {
                   <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
                 ) : session ? (
                   <>
-                    {!session.archived && (session.chief || session.orchestrator) && (
+                    {!session.archived && (
                       <div className="session-proposals">
-                        {scopeEditor !== session.id && (
+                        {session.connectionProposal && (
                           <SessionProposal
-                            key={`${session.id}:scope`}
+                            key={`${session.id}:connection`}
                             sessionId={session.id}
-                            kind="scope"
-                            compact
+                            kind="connection"
                             refreshKey={`${running}:${session.updatedAt}`}
                             onApplied={(result) => onProposalApplied(session.id, result)}
+                            onDismissed={() => {
+                              setConnectionResult((current) =>
+                                current?.id === session.id ? undefined : current,
+                              );
+                              listWatcher.current?.changed();
+                            }}
                           />
                         )}
-                        <SessionProposal
-                          key={`${session.id}:instructions`}
-                          sessionId={session.id}
-                          kind="instructions"
-                          compact
-                          refreshKey={`${running}:${session.updatedAt}`}
-                          onApplied={(result) => onProposalApplied(session.id, result)}
-                        />
+                        {connectionResult?.id === session.id && (
+                          <ConnectionProposalNotice saved={connectionResult.saved} />
+                        )}
+                        {(session.chief || session.orchestrator) && (
+                          <>
+                            {scopeEditor !== session.id && (
+                              <SessionProposal
+                                key={`${session.id}:scope`}
+                                sessionId={session.id}
+                                kind="scope"
+                                compact
+                                refreshKey={`${running}:${session.updatedAt}`}
+                                onApplied={(result) => onProposalApplied(session.id, result)}
+                              />
+                            )}
+                            <SessionProposal
+                              key={`${session.id}:instructions`}
+                              sessionId={session.id}
+                              kind="instructions"
+                              compact
+                              refreshKey={`${running}:${session.updatedAt}`}
+                              onApplied={(result) => onProposalApplied(session.id, result)}
+                            />
+                          </>
+                        )}
                       </div>
                     )}
                     <Conversation
