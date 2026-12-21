@@ -74,13 +74,13 @@ export function chatConnection(
   if (!MCP_NAME.test(name))
     return { error: "Name must be alphanumeric (dashes/underscores allowed)" };
 
-  if (url.length > 2048) return { error: "URL must be at most 2048 characters" };
   const error = chatUrlProblem(url);
 
   return error ? { error } : { name, url };
 }
 
 export function connectionProposalProblem(name: string, url: string, secrets: readonly string[]) {
+  if (url.length > 2048) return "Connection proposal URLs must be at most 2048 characters";
   const parsed = new URL(url);
 
   const decoded = parsed.href.replace(/(?:%[\da-f]{2})+/gi, (part) => {

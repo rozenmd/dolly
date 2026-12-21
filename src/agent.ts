@@ -14427,7 +14427,8 @@ export class Agent extends DurableObject<Env> {
           if (approval === "apply") {
             const saved = (await this.mcp.servers())[input.name];
 
-            if (saved?.url === new URL(input.url).href) return { ok: true as const };
+            if (saved?.url === new URL(input.url).href)
+              return { ok: true as const, alreadySaved: true as const };
           }
 
           return this.mcp.add(input);
@@ -19356,7 +19357,7 @@ export class Agent extends DurableObject<Env> {
     const connections = await this.mcp.connections(true).catch(() => undefined);
     const saved = connections?.find((item) => item.name === candidate.name);
 
-    return { ok: true as const, server: saved, next: nextStep(saved) };
+    return { ...added, server: saved, next: nextStep(saved) };
   }
 
   private async automationAction(input: AutomationToolInput) {

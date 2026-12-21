@@ -169,7 +169,15 @@ export function SessionProposal({
     return (
       <div className="session-proposal">
         <p role="status">
-          Saved <strong>{saved.name}</strong>.{" "}
+          {saved.alreadySaved ? (
+            <>
+              <strong>{saved.name}</strong> was already saved with this URL.
+            </>
+          ) : (
+            <>
+              Saved <strong>{saved.name}</strong>.
+            </>
+          )}{" "}
           {saved.status === "needs-auth" ? (
             <>
               Choose Connect in <Link to="/settings/connections">Settings → Connections</Link> to

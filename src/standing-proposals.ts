@@ -440,7 +440,11 @@ export async function decideConnection({
   save: (
     name: string,
     url: string,
-  ) => Promise<{ error: string } | { ok: true; server?: McpConnection; next?: string } | undefined>;
+  ) => Promise<
+    | { error: string }
+    | { ok: true; alreadySaved?: true; server?: McpConnection; next?: string }
+    | undefined
+  >;
 }) {
   const proposal = metadata?.standingProposals?.connection;
 
@@ -485,5 +489,13 @@ export async function decideConnection({
   if ("error" in saved) return saved;
   await finish("applied");
 
-  return { proposal: null, connection: { name, status: saved.server?.status, next: saved.next } };
+  return {
+    proposal: null,
+    connection: {
+      name,
+      alreadySaved: saved.alreadySaved,
+      status: saved.server?.status,
+      next: saved.next,
+    },
+  };
 }

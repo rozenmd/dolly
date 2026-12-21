@@ -193,6 +193,7 @@ export const SessionProposalPreview = Schema.Union([ProposalPreview, ConnectionP
 
 const SavedConnection = Schema.Struct({
   name: Schema.String,
+  alreadySaved: Schema.optional(Schema.Literal(true)),
   status: Schema.optional(Schema.Literals(["connected", "needs-auth", "unreachable"])),
   next: Schema.optional(Schema.String),
 });
