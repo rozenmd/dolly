@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { expect, test, type Page } from "./browser";
 
 const now = Date.now();
@@ -45,6 +46,14 @@ let sessions: typeof fixture = [];
 let created: { workspaceId?: string }[] = [];
 let updates: unknown[] = [];
 
+const SessionPatch = Schema.Record(Schema.String, Schema.Json);
+
+const isConnectionRead = Schema.is(
+  Schema.Struct({
+    proposal: Schema.Struct({ action: Schema.Literal("read"), kind: Schema.Literal("connection") }),
+  }),
+);
+
 const transcript = (text: string) => ({
   entries: [
     {
@@ -75,7 +84,9 @@ test.beforeEach(async ({ page }) => {
 
     if (path.startsWith("/api/sessions/") && method === "PUT") {
       const id = path.split("/").at(-1);
-      const body = route.request().postDataJSON();
+      const body = Schema.decodeUnknownSync(SessionPatch)(route.request().postDataJSON());
+
+      if (isConnectionRead(body)) return route.fulfill({ json: { proposal: null } });
       updates.push({ id, ...body });
       sessions = sessions.map((session) => (session.id === id ? { ...session, ...body } : session));
 

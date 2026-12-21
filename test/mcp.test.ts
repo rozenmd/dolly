@@ -2373,6 +2373,7 @@ it("adds only servers whose plain URL the owner typed, with the connections tool
 
 const connectionKind = "connection";
 const proposalUrl = `${LINEAR}/mcp`;
+const overLimitUrl = proposalUrl.padEnd(2049, "a");
 
 const proposalModel = (...inputs: Record<string, string>[]) => {
   const replies = [...inputs.map((input) => () => connectionsCall(input)), () => answer("Done")];
@@ -2388,6 +2389,7 @@ const proposalModel = (...inputs: Record<string, string>[]) => {
   return network({
     ...oauthServer(LINEAR),
     "GET https://other.example/tools/mcp": () => new Response(null, { status: 405 }),
+    [`GET ${overLimitUrl}`]: () => new Response(null, { status: 405 }),
     "POST https://api.openai.com/*": model,
     "POST https://chatgpt.com/*": model,
   });
@@ -2438,8 +2440,12 @@ function decideConnection(
   });
 }
 
-async function sendConnectionTurn(id: string, expectedTotal: number) {
-  await turn(id, "Review a connection discovered in the repository", () => true);
+async function sendConnectionTurn(
+  id: string,
+  expectedTotal: number,
+  content = "Review a connection discovered in the repository",
+) {
+  await turn(id, content, () => true);
   await expect.poll(async () => (await connectionsResults(id)).length).toBe(expectedTotal);
   const results = await connectionsResults(id);
 
@@ -2577,7 +2583,7 @@ it("validates connection proposals before writing or contacting the server", asy
     [proposeConnection("valid", `${proposalUrl}#section`), /query string|fragment/i],
     [proposeConnection("valid", `${proposalUrl}?`), /query string|fragment/i],
     [proposeConnection("valid", `${proposalUrl}#`), /query string|fragment/i],
-    [proposeConnection("valid", proposalUrl.padEnd(2049, "a")), /2048|2,048|too long/i],
+    [proposeConnection("valid", overLimitUrl), /2048|2,048|too long/i],
     [proposeConnection(), /already exists/i],
   ] as const;
 
@@ -2747,7 +2753,7 @@ it("finishes an interrupted Apply when the exact name and URL are already saved"
   expect(applied.status).toBe(200);
   expect(await applied.json()).toMatchObject({
     proposal: null,
-    connection: { name: proposal.name },
+    connection: { name: proposal.name, alreadySaved: true },
   });
   expect(await connectionPreview(id)).toBeNull();
   expect(await savedId()).toBe(before);
@@ -2758,6 +2764,18 @@ it("finishes an interrupted Apply when the exact name and URL are already saved"
 
     expect(metadata).toMatchObject({ proposalOutcomes: { connection: { status: "applied" } } });
   });
+}, 45_000);
+
+it("continues to accept a long URL the owner typed when using add", async () => {
+  await connectProposalModel();
+  const id = await newSession();
+  const seen = proposalModel({ action: "add", name: "long_url", url: overLimitUrl });
+  const [added] = await sendConnectionTurn(id, 1, `Add ${overLimitUrl} as an MCP server`);
+
+  expect(added.isError).toBe(false);
+  expect(JSON.parse(added.text)).toMatchObject({ ok: true, server: { name: "long_url" } });
+  expect(await connections(false)).toMatchObject([{ name: "long_url", target: overLimitUrl }]);
+  expect(outboundServers(seen)).toContainEqual(expect.objectContaining({ url: overLimitUrl }));
 }, 45_000);
 
 it("shows an internationalized host in ASCII without contacting it", async () => {

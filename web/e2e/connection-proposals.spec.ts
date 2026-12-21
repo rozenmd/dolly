@@ -39,10 +39,10 @@ const Request = Schema.Struct({
 
 type Decision = Exclude<(typeof Request.Type)["proposal"], { action: "read" }>;
 
-async function mount(page: Page) {
+async function mount(page: Page, alreadySaved = false) {
   const files = createInstructionsFixture();
   const decisions: Decision[] = [];
-  const saved: { name: string; url: string }[] = [];
+  const saved = alreadySaved ? [{ name: proposal.name, url: proposal.url }] : [];
   const outbound: string[] = [];
   let pending: typeof proposal | null = proposal;
 
@@ -68,10 +68,14 @@ async function mount(page: Page) {
       pending = null;
 
       if (proposal.action === "dismiss") return route.fulfill({ json: { proposal: null } });
-      saved.push({ name, url });
+
+      if (!alreadySaved) saved.push({ name, url });
 
       return route.fulfill({
-        json: { proposal: null, connection: { name, status: "needs-auth" } },
+        json: {
+          proposal: null,
+          connection: { name, status: "needs-auth", ...(alreadySaved && { alreadySaved }) },
+        },
       });
     }
 
@@ -118,3 +122,28 @@ for (const action of ["apply", "dismiss"] as const) {
     expect(outbound).toEqual([]);
   });
 }
+
+test("the banner confirms that a recovered Apply did not save a second connection", async ({
+  page,
+}) => {
+  const { decisions, saved, outbound } = await mount(page, true);
+  await page.goto(`/session/${id}`);
+
+  const banner = page.getByRole("region", { name: "Connection proposal", exact: true });
+  const disclosure = banner.getByText("Connection proposal awaiting review", { exact: true });
+
+  await expect(banner).toBeVisible();
+
+  if (await disclosure.count()) await disclosure.click();
+  await expect(banner.getByText(proposal.url, { exact: true })).toBeVisible();
+  await banner.getByRole("button", { name: "Apply proposal", exact: true }).click();
+
+  const confirmation = `${proposal.name} was already saved with this URL.`;
+  await expect(page.getByRole("status").filter({ hasText: confirmation })).toBeVisible();
+  await expect(banner).toHaveCount(0);
+  expect(decisions).toEqual([
+    { action: "apply", kind: "connection", id: proposal.id, text: proposal.url },
+  ]);
+  expect(saved).toEqual([{ name: proposal.name, url: proposal.url }]);
+  expect(outbound).toEqual([]);
+});
