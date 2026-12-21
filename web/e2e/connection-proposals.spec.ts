@@ -1,0 +1,112 @@
+import * as Schema from "effect/Schema";
+import { type SavedSession } from "../src/lib/api";
+import { expect, test, type Page } from "./browser";
+import { createInstructionsFixture } from "./instructions-fixtures";
+
+const id = "testconn0001";
+const proposedAt = Date.UTC(2026, 4, 18, 14, 30);
+
+const proposal = {
+  id: "9c8831f4-c29b-45c0-9f8c-2269bd28ad82",
+  kind: "connection",
+  name: "public_docs",
+  url: "https://mcp.example/public/docs/tools",
+  host: "mcp.example",
+  proposedBy: id,
+  proposedAt,
+} as const;
+
+const row: SavedSession = {
+  id,
+  model: "gpt-6-sol",
+  repository: "octocat/example-docs",
+  title: "Review the docs connection",
+  updatedAt: proposedAt,
+  archived: false,
+};
+
+const Request = Schema.Struct({
+  proposal: Schema.Union([
+    Schema.Struct({ action: Schema.Literal("read"), kind: Schema.Literal("connection") }),
+    Schema.Struct({
+      action: Schema.Literals(["apply", "dismiss"]),
+      kind: Schema.Literal("connection"),
+      id: Schema.String,
+      text: Schema.String,
+    }),
+  ]),
+});
+
+type Decision = Exclude<(typeof Request.Type)["proposal"], { action: "read" }>;
+
+async function mount(page: Page) {
+  const files = createInstructionsFixture();
+  const decisions: Decision[] = [];
+  const saved: { name: string; url: string }[] = [];
+  let pending: typeof proposal | null = proposal;
+
+  await page.route("**/api/**", (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+
+    if (url.pathname === `/api/sessions/${id}` && request.method() === "PUT") {
+      const { proposal } = Schema.decodeUnknownSync(Request)(request.postDataJSON());
+
+      if (proposal.action === "read") return route.fulfill({ json: { proposal: pending } });
+
+      decisions.push(proposal);
+
+      if (pending?.id !== proposal.id || pending.url !== proposal.text)
+        return route.fulfill({ status: 409, json: { error: "That proposal has changed." } });
+      const { name, url } = pending;
+      pending = null;
+
+      if (proposal.action === "dismiss") return route.fulfill({ json: { proposal: null } });
+      saved.push({ name, url });
+
+      return route.fulfill({
+        json: { proposal: null, connection: { name, status: "needs-auth" } },
+      });
+    }
+
+    if (url.pathname === "/api/sessions") return route.fulfill({ json: [row] });
+
+    if (url.pathname === "/api/auth")
+      return route.fulfill(files.respond(request.method(), url, request.postData()));
+
+    return route.fulfill({ json: { state: "connected" } });
+  });
+  await page.routeWebSocket("**/api/events", () => {});
+  await page.routeWebSocket("**/api/sessions/*/events", (socket) =>
+    socket.send(JSON.stringify({ entries: [], docs: {} })),
+  );
+
+  return { decisions, saved };
+}
+
+for (const action of ["apply", "dismiss"] as const) {
+  test(`the connection proposal banner lets the owner ${action} the reviewed URL`, async ({
+    page,
+  }) => {
+    const { decisions, saved } = await mount(page);
+    await page.goto(`/session/${id}`);
+
+    const banner = page.getByRole("region", { name: "Connection proposal", exact: true });
+    await expect(banner).toBeVisible();
+    const fullUrl = banner.getByText(proposal.url, { exact: true });
+    const disclosure = banner.getByText("Connection proposal awaiting review", { exact: true });
+
+    if (await disclosure.count()) await disclosure.click();
+    await expect(fullUrl).toBeVisible();
+    await expect(banner.getByText(/^(?:Host:?\s*)?mcp\.example$/i)).toBeVisible();
+    expect(decisions).toEqual([]);
+    expect(saved).toEqual([]);
+
+    await banner.getByRole("button", { name: new RegExp(`^${action}( proposal)?$`, "i") }).click();
+    await expect(banner).toHaveCount(0);
+    expect(decisions).toEqual([
+      { action, kind: "connection", id: proposal.id, text: proposal.url },
+    ]);
+    expect(saved).toEqual(action === "apply" ? [{ name: proposal.name, url: proposal.url }] : []);
+  });
+}

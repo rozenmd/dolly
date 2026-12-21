@@ -163,6 +163,25 @@ it("sends Claude every tool's arguments as root properties", async () => {
     },
   });
 
+  expect(byName.connections?.input_schema).toMatchObject({
+    required: ["action"],
+    properties: {
+      action: { enum: expect.arrayContaining(["list", "add", "propose"]) },
+      name: expect.anything(),
+      url: expect.anything(),
+    },
+  });
+  expect(byName.connections?.input_schema.properties).toHaveProperty(
+    "action.enum",
+    expect.not.arrayContaining(["apply"]),
+  );
+  expect(byName.connections?.input_schema.properties).toHaveProperty(
+    "action.enum",
+    expect.not.arrayContaining(["dismiss"]),
+  );
+  expect(byName.connections?.description).toMatch(/\bpropose\b/i);
+  expect(byName.connections?.description).toMatch(/\bApply\b/);
+
   const nonFinite = (requests[0]?.tools ?? []).filter((tool) =>
     JSON.stringify(tool.input_schema).includes('"NaN"'),
   );
