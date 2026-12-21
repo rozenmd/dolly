@@ -286,9 +286,18 @@ export type SessionMetadata = {
         base: string | null;
       }
     >
-  >;
+  > & {
+    connection?: {
+      id: string;
+      kind: "connection";
+      name: string;
+      url: string;
+      proposedBy: string;
+      proposedAt: number;
+    };
+  };
   proposalOutcomes?: Partial<
-    Record<"scope" | "instructions", { status: "applied" | "dismissed"; at: number }>
+    Record<"scope" | "instructions" | "connection", { status: "applied" | "dismissed"; at: number }>
   >;
   scopeChange?: ScopeChange & { current?: string };
   legacyScope?: true;

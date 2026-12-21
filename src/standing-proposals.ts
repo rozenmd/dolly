@@ -1,4 +1,10 @@
 import * as Schema from "effect/Schema";
+import {
+  chatConnection,
+  connectionProposalProblem,
+  type ConnectionsToolInput,
+} from "./connections-tool";
+import type { McpConnection } from "./mcp";
 import { redact } from "./diagnostics";
 import { readFile, readRevision, scopeKeyForAddress, textLimit, writeFile } from "./instructions";
 import type { SessionMetadata } from "./model-defaults";
@@ -60,7 +66,7 @@ function pending(proposal: Proposal, replaced: Proposal | undefined) {
 
 function outcome(
   metadata: SessionMetadata,
-  proposal: Proposal,
+  proposal: Pick<Proposal, "id"> & { kind: (typeof ProposalDecision.Type)["kind"] },
   status: "dismissed" | "applied",
   at = Date.now(),
 ) {
@@ -354,4 +360,116 @@ async function instructionProposal({
   await finish("applied");
 
   return { proposal: null };
+}
+
+export async function proposeConnection({
+  storage,
+  key,
+  input,
+  proposedBy,
+  secrets,
+  check,
+}: Pick<Input, "storage" | "key" | "secrets"> & {
+  input: ConnectionsToolInput;
+  proposedBy: string;
+  check: (name: string, url: string) => Promise<{ error: string } | undefined>;
+}) {
+  const candidate = chatConnection(input);
+
+  if ("error" in candidate) return candidate;
+  const { name, url } = candidate;
+  const error = connectionProposalProblem(name, url, secrets);
+
+  if (error) return { error };
+
+  const refused = await check(name, url);
+
+  if (refused) return refused;
+
+  return storage.transaction(async (tx) => {
+    const metadata = await tx.get<SessionMetadata>(key);
+    const replaced = metadata?.standingProposals?.connection;
+
+    const proposal = {
+      id: crypto.randomUUID(),
+      kind: "connection",
+      name,
+      url,
+      proposedBy,
+      proposedAt: Date.now(),
+    } as const;
+
+    await tx.put(key, {
+      archived: false,
+      ...metadata,
+      standingProposals: { ...metadata?.standingProposals, connection: proposal },
+    });
+
+    return {
+      message: `Pending the owner's Apply on this session's banner. No server was saved or contacted.${replaced ? " This replaced the pending connection proposal for this session." : ""}`,
+      proposalStatus: { status: "pending", at: proposal.proposedAt },
+      ...(replaced && {
+        replacedProposal: { kind: replaced.kind, proposedAt: replaced.proposedAt },
+      }),
+    };
+  });
+}
+
+export async function decideConnection({
+  storage,
+  key,
+  metadata,
+  decision,
+  secrets,
+  save,
+}: Pick<Input, "storage" | "key" | "metadata" | "secrets"> & {
+  decision: typeof ProposalDecision.Type;
+  save: (
+    name: string,
+    url: string,
+  ) => Promise<{ error: string } | { ok: true; server?: McpConnection; next?: string } | undefined>;
+}) {
+  const proposal = metadata?.standingProposals?.connection;
+
+  if (
+    !proposal ||
+    (decision.action !== "read" && (decision.id !== proposal.id || decision.text !== proposal.url))
+  )
+    return decision.action === "read" ? { proposal: null } : stale;
+
+  const finish = (state: "dismissed" | "applied") =>
+    storage.transaction(async (tx) => {
+      const latest = await tx.get<SessionMetadata>(key);
+
+      if (latest?.standingProposals?.connection?.id === proposal.id)
+        await tx.put(key, outcome(latest, proposal, state));
+    });
+
+  if (decision.action === "dismiss") {
+    await finish("dismissed");
+
+    return { proposal: null };
+  }
+
+  const { name, url } = proposal;
+  const candidate = chatConnection({ action: "add", name, url });
+
+  if (
+    "error" in candidate ||
+    candidate.name !== name ||
+    candidate.url !== url ||
+    connectionProposalProblem(name, url, secrets)
+  )
+    return stale;
+
+  if (decision.action === "read") return { proposal: { ...proposal, host: new URL(url).host } };
+
+  const saved = await save(name, url);
+
+  if (!saved) return { error: "The connection could not be saved." };
+
+  if ("error" in saved) return saved;
+  await finish("applied");
+
+  return { proposal: null, connection: { name, status: saved.server?.status, next: saved.next } };
 }

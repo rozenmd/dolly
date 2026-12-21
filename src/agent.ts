@@ -513,6 +513,8 @@ import {
   CONNECTIONS_TOOL_TURN_REFUSAL,
   ConnectionsToolInput,
   connectionsToolDescription,
+  chatConnection,
+  connectionProposalProblem,
   chatUrlProblem,
   nextStep,
 } from "./connections-tool";
@@ -666,7 +668,12 @@ import {
   type SessionScope,
   type SessionUpdate,
 } from "./session-contracts";
-import { standingProposal, scopeSaveResult } from "./standing-proposals";
+import {
+  decideConnection,
+  proposeConnection,
+  standingProposal,
+  scopeSaveResult,
+} from "./standing-proposals";
 import { PreviewOutbound, PreviewRequest, PreviewToolInput } from "./preview";
 import { capturePreview } from "./browser-preview";
 import { previewSocketOrigin } from "./preview-socket";
@@ -11191,9 +11198,11 @@ export class Agent extends DurableObject<Env> {
 
         const result = refused
           ? { error: refused }
-          : this.role === "session"
-            ? await this.env.AGENT.getByName("owner").ownerConnections(this.callerName(), parsed)
-            : await this.connectionsAction(parsed);
+          : parsed.action === "propose"
+            ? await this.#proposeConnection(api.conversationId, parsed)
+            : this.role === "session"
+              ? await this.env.AGENT.getByName("owner").ownerConnections(this.callerName(), parsed)
+              : await this.connectionsAction(parsed);
 
         return { output: [{ type: "text", text: JSON.stringify(result) }] };
       },
@@ -14402,10 +14411,16 @@ export class Agent extends DurableObject<Env> {
     return this.mcp.connections(force).then((mcpServers) => ({ mcpServers }));
   }
 
+  private readonly mcpMutationPermit = Semaphore.makeUnsafe(1);
+
   async mcpAdd(input: typeof AddMcpServer.Type) {
     this.ownerOnly();
 
-    const result = await this.mcp.add(Schema.decodeUnknownSync(AddMcpServer)(input));
+    const parsed = Schema.decodeUnknownSync(AddMcpServer)(input);
+
+    const result = await Effect.runPromise(
+      this.mcpMutationPermit.withPermit(Effect.promise(() => this.mcp.add(parsed))),
+    );
 
     if ("ok" in result) this.sessionsChanged("writer:credentials");
 
@@ -14415,7 +14430,9 @@ export class Agent extends DurableObject<Env> {
   async mcpRemove(name: string) {
     this.ownerOnly();
 
-    const result = await this.mcp.remove(name);
+    const result = await Effect.runPromise(
+      this.mcpMutationPermit.withPermit(Effect.promise(() => this.mcp.remove(name))),
+    );
 
     if ("ok" in result) this.sessionsChanged("writer:credentials");
 
@@ -19254,25 +19271,67 @@ export class Agent extends DurableObject<Env> {
     return this.connectionsAction(parsed);
   }
 
+  async #proposeConnection(id: ConversationId, input: ConnectionsToolInput) {
+    return Effect.runPromise(
+      this.proposalPermit.withPermit(
+        Effect.promise(async () =>
+          proposeConnection({
+            storage: this.ctx.storage,
+            key: sessionMetadataKey(id),
+            input,
+            proposedBy: this.addressOf(id),
+            secrets: await this.titleSecrets(),
+            check: async (name, url) => {
+              const candidate = { action: "propose", name, url } as const;
+
+              const result =
+                this.role === "session"
+                  ? await this.env.AGENT.getByName("owner").ownerConnections(
+                      this.callerName(),
+                      candidate,
+                    )
+                  : await this.connectionsAction(candidate);
+
+              return "error" in result ? result : undefined;
+            },
+          }),
+        ),
+      ),
+    );
+  }
+
   private async connectionsAction(input: ConnectionsToolInput) {
     switch (input.action) {
       case "list":
         return { mcpServers: await this.mcp.connections(true) };
-      case "add": {
-        if (!input.name || !input.url) return { error: "add needs a name and an https url" };
-        const url = input.url.trim();
-        const refused = chatUrlProblem(url, [url]);
+      case "add":
+        return this.saveChatConnection(input);
+      case "propose": {
+        const candidate = chatConnection(input);
 
-        if (refused) return { error: refused };
-        const name = input.name.trim();
-        const added = await this.mcp.add({ name, url });
+        if ("error" in candidate) return candidate;
+        const { name, url } = candidate;
+        const error = connectionProposalProblem(name, url, await this.titleSecrets());
 
-        if ("error" in added) return added;
-        const saved = (await this.mcp.connections(true)).find((item) => item.name === name);
+        if (error) return { error };
 
-        return { ok: true, server: saved, next: nextStep(saved) };
+        return (await this.mcp.servers())[name]
+          ? { error: `Server "${name}" already exists — remove it first` }
+          : { ok: true as const };
       }
     }
+  }
+
+  private async saveChatConnection(input: ConnectionsToolInput) {
+    const candidate = chatConnection(input);
+
+    if ("error" in candidate) return candidate;
+    const added = await this.mcpAdd(candidate);
+
+    if ("error" in added) return added;
+    const saved = (await this.mcp.connections(true)).find((item) => item.name === candidate.name);
+
+    return { ok: true as const, server: saved, next: nextStep(saved) };
   }
 
   private async automationAction(input: AutomationToolInput) {
@@ -20970,6 +21029,34 @@ export class Agent extends DurableObject<Env> {
         this.proposalPermit.withPermit(
           Effect.promise(async () => {
             const metadata = await this.ctx.storage.get<SessionMetadata>(key);
+
+            if (patch.proposal?.kind === "connection") {
+              if (!metadata?.standingProposals?.connection && patch.proposal.action === "read")
+                return { proposal: null };
+
+              if (!(await this.automationsAllowed(local)))
+                return { error: CONNECTIONS_TOOL_REFUSAL };
+
+              return decideConnection({
+                storage: this.ctx.storage,
+                key,
+                metadata,
+                decision: patch.proposal,
+                secrets: await this.titleSecrets(),
+                save: async (name, url) => {
+                  const input = { action: "add", name, url } as const;
+
+                  if (this.role !== "session") return this.saveChatConnection(input);
+
+                  const result = await this.env.AGENT.getByName("owner").ownerConnections(
+                    this.callerName(),
+                    input,
+                  );
+
+                  if (!("mcpServers" in result)) return result;
+                },
+              });
+            }
 
             if (!metadata?.orchestrator && !(await this.hostsChief(local)))
               return {
