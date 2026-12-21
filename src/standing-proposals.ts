@@ -98,9 +98,14 @@ export function scopeSaveResult(metadata: SessionMetadata, secrets: readonly str
 }
 
 export function standingProposal(input: Input) {
-  return (input.operation?.kind ?? input.decision?.kind) === "instructions"
-    ? instructionProposal(input)
-    : scopeProposal(input);
+  switch (input.operation?.kind ?? input.decision?.kind ?? "scope") {
+    case "scope":
+      return scopeProposal(input);
+    case "instructions":
+      return instructionProposal(input);
+    default:
+      return { error: "Unsupported standing proposal kind." } as const;
+  }
 }
 
 function currentProposal(
@@ -362,6 +367,12 @@ async function instructionProposal({
   return { proposal: null };
 }
 
+export function dismissConnectionProposal(metadata: SessionMetadata) {
+  const pending = metadata.standingProposals?.connection;
+
+  return pending ? outcome(metadata, pending, "dismissed") : metadata;
+}
+
 export async function proposeConnection({
   storage,
   key,
@@ -388,6 +399,8 @@ export async function proposeConnection({
 
   return storage.transaction(async (tx) => {
     const metadata = await tx.get<SessionMetadata>(key);
+
+    if (metadata?.archived) return { error: "Archived sessions cannot propose connections." };
     const replaced = metadata?.standingProposals?.connection;
 
     const proposal = {
@@ -451,6 +464,7 @@ export async function decideConnection({
     return { proposal: null };
   }
 
+  if (metadata?.archived) return decision.action === "read" ? { proposal: null } : stale;
   const { name, url } = proposal;
   const candidate = chatConnection({ action: "add", name, url });
 

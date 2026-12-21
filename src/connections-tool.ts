@@ -14,7 +14,7 @@ export type ConnectionsToolInput = typeof ConnectionsToolInput.Type;
 
 export const CONNECTIONS_PAGE = "/settings/connections";
 
-export const connectionsToolDescription = `List or set up remote MCP servers in Settings > Connections. Actions: list (each saved server with its sanitized URL and status: connected, needs-auth or unreachable); add {name, url} only for an https URL the owner typed whole and word for word in their own message this turn; propose {name, url} for an https URL you found elsewhere, such as in a repository. A proposal does not save or contact the server; the owner reviews the full URL and chooses Apply or Dismiss on the session banner. A new proposal replaces this session's pending connection proposal. Names must start with a letter or digit, use only letters, digits, dashes or underscores, and be at most 41 characters. URLs cannot include credentials, a query string or a fragment. If sign-in is needed after saving, the owner opens Settings > Connections (${CONNECTIONS_PAGE}) and chooses Connect. Never ask for API keys, tokens or tokenized URLs in chat. A new server's tools are usable through the mcp tool from the next turn after it is saved and connected. Only in writable sessions the owner starts from the web app, on a message the owner typed.`;
+export const connectionsToolDescription = `List or set up remote MCP servers in Settings > Connections. Actions: list (each saved server with its sanitized URL and status: connected, needs-auth or unreachable); add {name, url} only for an https URL the owner typed whole and word for word in their own message this turn; propose {name, url} for an https URL you found elsewhere, such as in a repository. A proposal does not save or contact the server; the owner reviews the full URL and chooses Apply or Dismiss on the session banner. A new proposal replaces this session's pending connection proposal. Names must start with a letter or digit, use only letters, digits, dashes or underscores, and be at most 41 characters. URLs cannot include a query string or a fragment. Don't propose a URL that embeds a token or other secret, even in its path; ask the owner to add it in Settings > Connections instead. If sign-in is needed after saving, the owner opens Settings > Connections (${CONNECTIONS_PAGE}) and chooses Connect. Never ask for API keys, tokens or tokenized URLs in chat. A new server's tools are usable through the mcp tool from the next turn after it is saved and connected. Only in writable sessions the owner starts from the web app, on a message the owner typed.`;
 
 export const CONNECTIONS_TOOL_REFUSAL =
   "The connections tool is only available in sessions the owner starts from the web app. Automation runs, sessions spawned by another session, read-only sessions, and Slack or GitHub threads can't change Settings > Connections.";
@@ -73,6 +73,8 @@ export function chatConnection(
 
   if (!MCP_NAME.test(name))
     return { error: "Name must be alphanumeric (dashes/underscores allowed)" };
+
+  if (url.length > 2048) return { error: "URL must be at most 2048 characters" };
   const error = chatUrlProblem(url);
 
   return error ? { error } : { name, url };
@@ -92,7 +94,7 @@ export function connectionProposalProblem(name: string, url: string, secrets: re
   });
 
   if ([name, url, parsed.href, decoded].some((value) => redact(value, secrets) !== value))
-    return "The name or URL may contain credentials. Do not send credentials in chat; add the server in Settings > Connections instead.";
+    return "The name or URL may contain credentials. Don't propose a URL that embeds a token or other secret, even in its path; ask the owner to add it in Settings > Connections instead.";
 
   if (!/^https:\/\//i.test(url) || /[\p{Cc}\p{Cf}\s\\]/u.test(url))
     return "Use a complete https:// URL without whitespace, control characters or backslashes";

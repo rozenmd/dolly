@@ -155,7 +155,7 @@ export const SESSION_TEXT_FIELDS_CLASSIFIED: UnclassifiedSessionTextField extend
   ? true
   : false = true;
 
-const StandingProposalKind = Schema.Literals(["scope", "instructions"]);
+export const StandingProposalKind = Schema.Literals(["scope", "instructions"]);
 
 export const ProposalKind = Schema.Literals(["scope", "instructions", "connection"]);
 

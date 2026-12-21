@@ -670,6 +670,7 @@ import {
 } from "./session-contracts";
 import {
   decideConnection,
+  dismissConnectionProposal,
   proposeConnection,
   standingProposal,
   scopeSaveResult,
@@ -14416,10 +14417,22 @@ export class Agent extends DurableObject<Env> {
   async mcpAdd(input: typeof AddMcpServer.Type) {
     this.ownerOnly();
 
-    const parsed = Schema.decodeUnknownSync(AddMcpServer)(input);
+    return this.storeMcpServer(Schema.decodeUnknownSync(AddMcpServer)(input));
+  }
 
+  private async storeMcpServer(input: typeof AddMcpServer.Type, approval?: "apply") {
     const result = await Effect.runPromise(
-      this.mcpMutationPermit.withPermit(Effect.promise(() => this.mcp.add(parsed))),
+      this.mcpMutationPermit.withPermit(
+        Effect.promise(async () => {
+          if (approval === "apply") {
+            const saved = (await this.mcp.servers())[input.name];
+
+            if (saved?.url === new URL(input.url).href) return { ok: true as const };
+          }
+
+          return this.mcp.add(input);
+        }),
+      ),
     );
 
     if ("ok" in result) this.sessionsChanged("writer:credentials");
@@ -19260,7 +19273,7 @@ export class Agent extends DurableObject<Env> {
     }, BACKGROUND_CONTEXT);
   }
 
-  async ownerConnections(caller: string, input: ConnectionsToolInput) {
+  async ownerConnections(caller: string, input: ConnectionsToolInput, approval?: "apply") {
     this.ownerOnly();
 
     if ((await this.ownedOrigin(caller))?.kind !== "web")
@@ -19268,7 +19281,7 @@ export class Agent extends DurableObject<Env> {
 
     const parsed = Schema.decodeUnknownSync(ConnectionsToolInput)(input);
 
-    return this.connectionsAction(parsed);
+    return this.connectionsAction(parsed, approval);
   }
 
   async #proposeConnection(id: ConversationId, input: ConnectionsToolInput) {
@@ -19300,12 +19313,12 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  private async connectionsAction(input: ConnectionsToolInput) {
+  private async connectionsAction(input: ConnectionsToolInput, approval?: "apply") {
     switch (input.action) {
       case "list":
         return { mcpServers: await this.mcp.connections(true) };
       case "add":
-        return this.saveChatConnection(input);
+        return this.saveChatConnection(input, approval);
       case "propose": {
         const candidate = chatConnection(input);
 
@@ -19322,14 +19335,26 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  private async saveChatConnection(input: ConnectionsToolInput) {
+  private async saveChatConnection(input: ConnectionsToolInput, approval?: "apply") {
     const candidate = chatConnection(input);
 
     if ("error" in candidate) return candidate;
-    const added = await this.mcpAdd(candidate);
+
+    if (approval === "apply") {
+      const error = connectionProposalProblem(
+        candidate.name,
+        candidate.url,
+        await this.titleSecrets(),
+      );
+
+      if (error) return { error };
+    }
+
+    const added = await this.storeMcpServer(candidate, approval);
 
     if ("error" in added) return added;
-    const saved = (await this.mcp.connections(true)).find((item) => item.name === candidate.name);
+    const connections = await this.mcp.connections(true).catch(() => undefined);
+    const saved = connections?.find((item) => item.name === candidate.name);
 
     return { ok: true as const, server: saved, next: nextStep(saved) };
   }
@@ -21023,7 +21048,15 @@ export class Agent extends DurableObject<Env> {
       const local = conversation.value.id;
       const key = sessionMetadataKey(local);
 
-      if (!delegated && !patch.proposal) return this.changeSession(local, key, patch);
+      if (!delegated && !patch.proposal) {
+        if (!patch.archived) return this.changeSession(local, key, patch);
+
+        return Effect.runPromise(
+          this.proposalPermit.withPermit(
+            Effect.promise(() => this.changeSession(local, key, patch)),
+          ),
+        );
+      }
 
       return Effect.runPromise(
         this.proposalPermit.withPermit(
@@ -21046,11 +21079,12 @@ export class Agent extends DurableObject<Env> {
                 save: async (name, url) => {
                   const input = { action: "add", name, url } as const;
 
-                  if (this.role !== "session") return this.saveChatConnection(input);
+                  if (this.role !== "session") return this.saveChatConnection(input, "apply");
 
                   const result = await this.env.AGENT.getByName("owner").ownerConnections(
                     this.callerName(),
                     input,
+                    "apply",
                   );
 
                   if (!("mcpServers" in result)) return result;
@@ -21111,7 +21145,8 @@ export class Agent extends DurableObject<Env> {
       if (scopeRequested && !chief && metadata?.orchestrator !== true)
         return { error: "Only orchestrators and the chief have a scope description." } as const;
 
-      const next: SessionMetadata = { archived: false, ...metadata, ...choices };
+      const draft: SessionMetadata = { archived: false, ...metadata, ...choices };
+      const next = patch.archived ? dismissConnectionProposal(draft) : draft;
 
       if (restoreScopeAt !== undefined) {
         if (
@@ -21160,6 +21195,7 @@ export class Agent extends DurableObject<Env> {
       const changed =
         scopeChanged ||
         archivedChanged ||
+        next !== draft ||
         pinChanged ||
         Boolean(metadata?.kept) !== Boolean(next.kept) ||
         metadata?.attentionSeenAt !== next.attentionSeenAt;
