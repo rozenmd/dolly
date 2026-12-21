@@ -4116,6 +4116,7 @@ export class Agent extends DurableObject<Env> {
       area: pushedArea,
       scopeDescription,
       scopeChange,
+      connectionProposal,
       ...plainRow
     } = decidedRow;
 
@@ -4134,6 +4135,7 @@ export class Agent extends DurableObject<Env> {
         ...(scopeDescription !== undefined && { scopeDescription }),
         ...(scopeChange !== undefined && { scopeChange }),
       }),
+      ...(recordedOrigin?.kind === "web" && connectionProposal && { connectionProposal }),
       ...(selfChief && { chief: true as const }),
     };
 
@@ -19288,8 +19290,8 @@ export class Agent extends DurableObject<Env> {
   async #proposeConnection(id: ConversationId, input: ConnectionsToolInput) {
     return Effect.runPromise(
       this.proposalPermit.withPermit(
-        Effect.promise(async () =>
-          proposeConnection({
+        Effect.promise(async () => {
+          const result = await proposeConnection({
             storage: this.ctx.storage,
             key: sessionMetadataKey(id),
             input,
@@ -19308,8 +19310,12 @@ export class Agent extends DurableObject<Env> {
 
               return "error" in result ? result : undefined;
             },
-          }),
-        ),
+          });
+
+          if (!("error" in result)) this.sessionsChanged("writer:metadata", [String(id)]);
+
+          return result;
+        }),
       ),
     );
   }
@@ -21071,7 +21077,7 @@ export class Agent extends DurableObject<Env> {
               if (!(await this.automationsAllowed(local)))
                 return { error: CONNECTIONS_TOOL_REFUSAL };
 
-              return decideConnection({
+              const result = await decideConnection({
                 storage: this.ctx.storage,
                 key,
                 metadata,
@@ -21091,6 +21097,11 @@ export class Agent extends DurableObject<Env> {
                   if (!("mcpServers" in result)) return result;
                 },
               });
+
+              if (patch.proposal.action !== "read" && !("error" in result))
+                this.sessionsChanged("writer:metadata", [String(local)]);
+
+              return result;
             }
 
             if (!metadata?.orchestrator && !(await this.hostsChief(local)))

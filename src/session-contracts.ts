@@ -52,6 +52,7 @@ export const SavedSession = Schema.Struct({
   area: Schema.optional(Schema.String),
   scopeDescription: Schema.optional(Schema.String),
   scopeChange: Schema.optional(ScopeChange),
+  connectionProposal: Schema.optional(Schema.Literal(true)),
 
   updatedAt: Schema.Number,
 

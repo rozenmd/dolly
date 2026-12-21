@@ -30,6 +30,7 @@ export function SessionProposal({
   disabled = false,
   hasDraft = false,
   onApplied,
+  onDismissed,
   onPendingChange,
 }: {
   sessionId: string;
@@ -39,10 +40,10 @@ export function SessionProposal({
   disabled?: boolean;
   hasDraft?: boolean;
   onApplied?: (result: ProposalActionResult) => void;
+  onDismissed?: () => void;
   onPendingChange?: (pending: boolean) => void;
 }) {
   const [review, setReview] = useState<{ proposal: Preview; open: boolean }>();
-  const [saved, setSaved] = useState<ProposalActionResult["connection"]>();
   const [error, setError] = useState("");
   const [stale, setStale] = useState(false);
   const [pending, setPending] = useState<Action>();
@@ -104,7 +105,6 @@ export function SessionProposal({
         return { proposal: next, open: same && previous.open };
       });
 
-      if (next?.kind === "connection") setSaved(undefined);
       setError("");
       setStale(false);
     } catch (cause) {
@@ -149,10 +149,8 @@ export function SessionProposal({
       if (result.proposal !== null) throw new Error("The proposal decision was not confirmed.");
       setReview(undefined);
 
-      if (action === "apply") {
-        setSaved(result.connection);
-        onApplied?.(result);
-      }
+      if (action === "apply") onApplied?.(result);
+      else onDismissed?.();
     } catch (cause) {
       setError(cause instanceof RequestError ? cause.message : `Could not ${action} the proposal.`);
       setStale(cause instanceof RequestError && cause.status === 409);
@@ -163,33 +161,7 @@ export function SessionProposal({
     }
   }
 
-  if (!proposal && !error) {
-    if (!saved) return null;
-
-    return (
-      <div className="session-proposal">
-        <p role="status">
-          {saved.alreadySaved ? (
-            <>
-              <strong>{saved.name}</strong> was already saved with this URL.
-            </>
-          ) : (
-            <>
-              Saved <strong>{saved.name}</strong>.
-            </>
-          )}{" "}
-          {saved.status === "needs-auth" ? (
-            <>
-              Choose Connect in <Link to="/settings/connections">Settings → Connections</Link> to
-              sign in.
-            </>
-          ) : (
-            (saved.next ?? <Link to="/settings/connections">View in Settings → Connections</Link>)
-          )}
-        </p>
-      </div>
-    );
-  }
+  if (!proposal && !error) return null;
 
   return (
     <section className="session-proposal" aria-label={name}>
@@ -280,5 +252,35 @@ export function SessionProposal({
         </div>
       )}
     </section>
+  );
+}
+
+export function ConnectionProposalNotice({
+  saved,
+}: {
+  saved: NonNullable<ProposalActionResult["connection"]>;
+}) {
+  return (
+    <div className="session-proposal">
+      <p role="status">
+        {saved.alreadySaved ? (
+          <>
+            <strong>{saved.name}</strong> was already saved with this URL.
+          </>
+        ) : (
+          <>
+            Saved <strong>{saved.name}</strong>.
+          </>
+        )}{" "}
+        {saved.status === "needs-auth" ? (
+          <>
+            Choose Connect in <Link to="/settings/connections">Settings → Connections</Link> to sign
+            in.
+          </>
+        ) : (
+          (saved.next ?? <Link to="/settings/connections">View in Settings → Connections</Link>)
+        )}
+      </p>
+    </div>
   );
 }

@@ -1248,6 +1248,7 @@ const sessionFields = [
   "area",
   "scopeDescription",
   "scopeChange",
+  "connectionProposal",
   "updatedAt",
   "promptedAt",
   "archived",
@@ -1382,6 +1383,7 @@ function decodeCachedRows(parsed: JsonValue): readonly SavedSession[] | undefine
       !optionalString(source.area) ||
       !optionalString(source.scopeDescription) ||
       (source.scopeChange !== undefined && !Schema.is(ScopeChange)(source.scopeChange)) ||
+      (source.connectionProposal !== undefined && source.connectionProposal !== true) ||
       !optionalNumber(source.promptedAt) ||
       !optionalBoolean(source.archived) ||
       !optionalNumber(source.pinnedAt) ||
