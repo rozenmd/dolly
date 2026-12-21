@@ -14,6 +14,7 @@ import { mockFetch } from "./titles";
 import { ACCESS_COOKIE, signAccess } from "../src/auth-cookie";
 import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
 import { sessionObjectNameOf } from "./session-id";
+import type { SavedSession } from "../src/session-contracts";
 import { Live, Snapshot } from "../src/transcript";
 import {
   McpConnections,
@@ -2425,6 +2426,17 @@ async function connectionPreview(id: string) {
   ).proposal;
 }
 
+async function connectionSessionRow(id: string) {
+  const response = await call("/sessions");
+
+  expect(response.status).toBe(200);
+  const row = (await response.json<SavedSession[]>()).find((row) => row.id === id);
+
+  if (!row) throw new Error(`Missing session row for ${id}`);
+
+  return row;
+}
+
 function decideConnection(
   session: string,
   proposal: ConnectionPreview,
@@ -2482,6 +2494,8 @@ it.each([false, true])(
     const session = await newSession();
     const original = proposeConnection();
 
+    await expect.poll(() => connectionSessionRow(session)).not.toHaveProperty("connectionProposal");
+
     const replacement = proposeConnection(
       `Tool-_${"a".repeat(33)}12`,
       "https://other.example/tools/mcp",
@@ -2504,6 +2518,9 @@ it.each([false, true])(
     });
 
     if (!first) throw new Error("Missing pending proposal");
+    await expect
+      .poll(() => connectionSessionRow(session))
+      .toMatchObject({ connectionProposal: true });
 
     const replacedRequests = proposalModel(replacement);
     const [, , replaced] = await sendConnectionTurn(session, 3);
@@ -2566,6 +2583,19 @@ it.each([false, true])(
     expect(await connectionPreview(session)).toBeNull();
     expect(await connections(false)).toMatchObject([{ name: pending.name, target: pending.url }]);
     expect((await decideConnection(session, pending, "apply")).status).toBe(409);
+    await expect.poll(() => connectionSessionRow(session)).not.toHaveProperty("connectionProposal");
+
+    proposalModel(original);
+    await sendConnectionTurn(session, 5);
+    const forDismiss = await connectionPreview(session);
+
+    if (!forDismiss) throw new Error("Missing proposal for Dismiss");
+    await expect
+      .poll(() => connectionSessionRow(session))
+      .toMatchObject({ connectionProposal: true });
+    expect((await decideConnection(session, forDismiss, "dismiss")).status).toBe(200);
+    expect(await connectionPreview(session)).toBeNull();
+    await expect.poll(() => connectionSessionRow(session)).not.toHaveProperty("connectionProposal");
   },
   45_000,
 );
@@ -2696,6 +2726,7 @@ it.each([false, true])(
     const pending = await connectionPreview(id);
 
     if (!pending) throw new Error("Missing pending proposal");
+    await expect.poll(() => connectionSessionRow(id)).toMatchObject({ connectionProposal: true });
 
     const host = remote ? env.AGENT.getByName(sessionObjectNameOf(id)) : owner;
 
@@ -2712,6 +2743,8 @@ it.each([false, true])(
     const archived = await call(`/sessions/${id}`, "PUT", { archived: true });
     expect(archived.status).toBe(200);
     expect(await archived.json()).toMatchObject({ archived: true });
+    await expect.poll(() => connectionSessionRow(id)).toMatchObject({ archived: true });
+    await expect.poll(() => connectionSessionRow(id)).not.toHaveProperty("connectionProposal");
     expect((await decideConnection(id, pending, "apply")).status).toBe(409);
     expect(await connectionPreview(id)).toBeNull();
     expect(outboundServers(seen)).toEqual([]);

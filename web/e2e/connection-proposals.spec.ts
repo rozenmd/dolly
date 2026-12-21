@@ -39,12 +39,13 @@ const Request = Schema.Struct({
 
 type Decision = Exclude<(typeof Request.Type)["proposal"], { action: "read" }>;
 
-async function mount(page: Page, alreadySaved = false) {
+async function mount(page: Page, { alreadySaved = false, pendingProposal = true } = {}) {
   const files = createInstructionsFixture();
   const decisions: Decision[] = [];
+  const reads: { action: "read"; kind: "connection" }[] = [];
   const saved = alreadySaved ? [{ name: proposal.name, url: proposal.url }] : [];
   const outbound: string[] = [];
-  let pending: typeof proposal | null = proposal;
+  let pending: typeof proposal | null = pendingProposal ? proposal : null;
 
   await page.route(/^https?:\/\/xn--tst-bma\.example(?:[:/]|$)/, async (route) => {
     outbound.push(route.request().url());
@@ -58,7 +59,11 @@ async function mount(page: Page, alreadySaved = false) {
     if (url.pathname === `/api/sessions/${id}` && request.method() === "PUT") {
       const { proposal } = Schema.decodeUnknownSync(Request)(request.postDataJSON());
 
-      if (proposal.action === "read") return route.fulfill({ json: { proposal: pending } });
+      if (proposal.action === "read") {
+        reads.push(proposal);
+
+        return route.fulfill({ json: { proposal: pending } });
+      }
 
       decisions.push(proposal);
 
@@ -79,7 +84,8 @@ async function mount(page: Page, alreadySaved = false) {
       });
     }
 
-    if (url.pathname === "/api/sessions") return route.fulfill({ json: [row] });
+    if (url.pathname === "/api/sessions")
+      return route.fulfill({ json: [{ ...row, ...(pending && { connectionProposal: true }) }] });
 
     if (url.pathname === "/api/auth")
       return route.fulfill(files.respond(request.method(), url, request.postData()));
@@ -91,7 +97,7 @@ async function mount(page: Page, alreadySaved = false) {
     socket.send(JSON.stringify({ entries: [], docs: {} })),
   );
 
-  return { decisions, saved, outbound };
+  return { decisions, saved, outbound, reads };
 }
 
 for (const action of ["apply", "dismiss"] as const) {
@@ -126,7 +132,7 @@ for (const action of ["apply", "dismiss"] as const) {
 test("the banner confirms that a recovered Apply did not save a second connection", async ({
   page,
 }) => {
-  const { decisions, saved, outbound } = await mount(page, true);
+  const { decisions, saved, outbound } = await mount(page, { alreadySaved: true });
   await page.goto(`/session/${id}`);
 
   const banner = page.getByRole("region", { name: "Connection proposal", exact: true });
@@ -146,4 +152,19 @@ test("the banner confirms that a recovered Apply did not save a second connectio
   ]);
   expect(saved).toEqual([{ name: proposal.name, url: proposal.url }]);
   expect(outbound).toEqual([]);
+});
+
+test("an ordinary session does not request a connection proposal without the pending flag", async ({
+  page,
+}) => {
+  const { reads } = await mount(page, { pendingProposal: false });
+  await page.goto(`/session/${id}`);
+  await expect(page.getByRole("heading", { name: row.title, exact: true })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.afterPaint();
+
+  expect(reads).toEqual([]);
+  await expect(page.getByRole("region", { name: "Connection proposal", exact: true })).toHaveCount(
+    0,
+  );
 });
