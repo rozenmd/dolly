@@ -1984,26 +1984,39 @@ export function WorkspaceApp() {
                   <FeedView rows={rows.filter((row) => !row.archived)} onSelect={select} />
                 ) : session ? (
                   <>
-                    {!session.archived && (session.chief || session.orchestrator) && (
+                    {!session.archived && (
                       <div className="session-proposals">
-                        {scopeEditor !== session.id && (
+                        {!session.parentId && !session.automation && !session.automationRun && (
                           <SessionProposal
-                            key={`${session.id}:scope`}
+                            key={`${session.id}:connection`}
                             sessionId={session.id}
-                            kind="scope"
-                            compact
+                            kind="connection"
                             refreshKey={`${running}:${session.updatedAt}`}
                             onApplied={(result) => onProposalApplied(session.id, result)}
                           />
                         )}
-                        <SessionProposal
-                          key={`${session.id}:instructions`}
-                          sessionId={session.id}
-                          kind="instructions"
-                          compact
-                          refreshKey={`${running}:${session.updatedAt}`}
-                          onApplied={(result) => onProposalApplied(session.id, result)}
-                        />
+                        {(session.chief || session.orchestrator) && (
+                          <>
+                            {scopeEditor !== session.id && (
+                              <SessionProposal
+                                key={`${session.id}:scope`}
+                                sessionId={session.id}
+                                kind="scope"
+                                compact
+                                refreshKey={`${running}:${session.updatedAt}`}
+                                onApplied={(result) => onProposalApplied(session.id, result)}
+                              />
+                            )}
+                            <SessionProposal
+                              key={`${session.id}:instructions`}
+                              sessionId={session.id}
+                              kind="instructions"
+                              compact
+                              refreshKey={`${running}:${session.updatedAt}`}
+                              onApplied={(result) => onProposalApplied(session.id, result)}
+                            />
+                          </>
+                        )}
                       </div>
                     )}
                     <Conversation

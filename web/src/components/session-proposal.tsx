@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as Schema from "effect/Schema";
-import { ProposalPreview } from "../../../src/session-contracts";
+import { Link } from "@tanstack/react-router";
+import { SessionProposalPreview } from "../../../src/session-contracts";
 import { request, RequestError, SessionUpdateResult, type ProposalKind } from "../lib/api";
 import { useVisibleRefresh } from "./instructions-data";
 import { InstructionDiffView, useInstructionDiff } from "./instructions-history";
 
 const ReadResult = Schema.fromJsonString(
-  Schema.Struct({ proposal: Schema.NullOr(ProposalPreview) }),
+  Schema.Struct({ proposal: Schema.NullOr(SessionProposalPreview) }),
 );
 
 const ActionResult = Schema.fromJsonString(SessionUpdateResult);
@@ -14,6 +15,12 @@ const ActionResult = Schema.fromJsonString(SessionUpdateResult);
 export type ProposalActionResult = Schema.Schema.Type<typeof ActionResult>;
 
 type Action = "apply" | "dismiss";
+
+type Preview = typeof SessionProposalPreview.Type;
+
+function reviewText(proposal: Preview) {
+  return proposal.kind === "connection" ? proposal.url : proposal.text;
+}
 
 export function SessionProposal({
   sessionId,
@@ -34,7 +41,8 @@ export function SessionProposal({
   onApplied?: (result: ProposalActionResult) => void;
   onPendingChange?: (pending: boolean) => void;
 }) {
-  const [review, setReview] = useState<{ proposal: typeof ProposalPreview.Type; open: boolean }>();
+  const [review, setReview] = useState<{ proposal: Preview; open: boolean }>();
+  const [saved, setSaved] = useState<ProposalActionResult["connection"]>();
   const [error, setError] = useState("");
   const [stale, setStale] = useState(false);
   const [pending, setPending] = useState<Action>();
@@ -45,14 +53,23 @@ export function SessionProposal({
   const proposal = review?.proposal;
   const open = review?.open ?? false;
 
+  const standing = proposal?.kind !== "connection" ? proposal : undefined;
+
   const diff = useInstructionDiff(
-    open ? (proposal?.current ?? "") : "",
-    open ? proposal?.text : undefined,
+    open ? (standing?.current ?? "") : "",
+    open ? standing?.text : undefined,
   );
 
-  const canApply = open && diff.phase !== "loading" && !hasDraft;
+  const canApply =
+    open && (proposal?.kind === "connection" || diff.phase !== "loading") && !hasDraft;
+
   const path = `/sessions/${encodeURIComponent(sessionId)}`;
-  const name = kind === "scope" ? "Scope proposal" : "AGENTS.md proposal";
+
+  const name = {
+    connection: "Connection proposal",
+    scope: "Scope proposal",
+    instructions: "AGENTS.md proposal",
+  }[kind];
 
   const refresh = useCallback(async () => {
     if (acting.current || !mounted.current) return;
@@ -80,11 +97,14 @@ export function SessionProposal({
 
         const same =
           previous.proposal.id === next.id &&
-          previous.proposal.text === next.text &&
-          previous.proposal.current === next.current;
+          reviewText(previous.proposal) === reviewText(next) &&
+          (previous.proposal.kind === "connection" ||
+            (next.kind !== "connection" && previous.proposal.current === next.current));
 
         return { proposal: next, open: same && previous.open };
       });
+
+      if (next?.kind === "connection") setSaved(undefined);
       setError("");
       setStale(false);
     } catch (cause) {
@@ -121,14 +141,18 @@ export function SessionProposal({
     onPendingChange?.(true);
 
     try {
-      const { id, text } = proposal;
+      const { id } = proposal;
+      const text = reviewText(proposal);
       const raw = await request(path, { proposal: { action, kind, id, text } }, undefined, "PUT");
       const result = Schema.decodeUnknownSync(ActionResult)(raw);
 
       if (result.proposal !== null) throw new Error("The proposal decision was not confirmed.");
       setReview(undefined);
 
-      if (action === "apply") onApplied?.(result);
+      if (action === "apply") {
+        setSaved(result.connection);
+        onApplied?.(result);
+      }
     } catch (cause) {
       setError(cause instanceof RequestError ? cause.message : `Could not ${action} the proposal.`);
       setStale(cause instanceof RequestError && cause.status === 409);
@@ -139,7 +163,25 @@ export function SessionProposal({
     }
   }
 
-  if (!proposal && !error) return null;
+  if (!proposal && !error) {
+    if (!saved) return null;
+
+    return (
+      <div className="session-proposal">
+        <p role="status">
+          Saved <strong>{saved.name}</strong>.{" "}
+          {saved.status === "needs-auth" ? (
+            <>
+              Choose Connect in <Link to="/settings/connections">Settings → Connections</Link> to
+              sign in.
+            </>
+          ) : (
+            (saved.next ?? <Link to="/settings/connections">View in Settings → Connections</Link>)
+          )}
+        </p>
+      </div>
+    );
+  }
 
   return (
     <section className="session-proposal" aria-label={name}>
@@ -153,22 +195,44 @@ export function SessionProposal({
               );
             }}
           >
-            {name} awaiting review
+            {kind === "connection" && open ? name : `${name} awaiting review`}
           </summary>
           {open && (
             <>
-              <p className="muted">
-                {proposal.mode === "append" ? "Append proposed" : "Replacement proposed"} by chief
-                session {proposal.proposedBy}
-              </p>
-              <div className="session-proposal-diff">
-                <InstructionDiffView
-                  result={diff}
-                  before={proposal.current ?? ""}
-                  after={proposal.text}
-                  layout={{ unified, toggle: () => setUnified((value) => !value) }}
-                />
-              </div>
+              {proposal.kind === "connection" ? (
+                <>
+                  <p>
+                    <strong>{proposal.name}</strong> · Host:{" "}
+                    <strong>
+                      <bdi>{proposal.host}</bdi>
+                    </strong>
+                  </p>
+                  <p>
+                    <code>
+                      <bdi>{proposal.url}</bdi>
+                    </code>
+                  </p>
+                  <p className="muted">
+                    Proposed by session {proposal.proposedBy}. Apply saves the server. Sign in
+                    separately in Settings → Connections.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="muted">
+                    {proposal.mode === "append" ? "Append proposed" : "Replacement proposed"} by
+                    chief session {proposal.proposedBy}
+                  </p>
+                  <div className="session-proposal-diff">
+                    <InstructionDiffView
+                      result={diff}
+                      before={proposal.current ?? ""}
+                      after={proposal.text}
+                      layout={{ unified, toggle: () => setUnified((value) => !value) }}
+                    />
+                  </div>
+                </>
+              )}
               {hasDraft && <p className="muted">Finish editing before applying this proposal.</p>}
               <div className="session-proposal-actions">
                 <button
