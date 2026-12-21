@@ -2581,8 +2581,8 @@ it("validates connection proposals before writing or contacting the server", asy
 
   for (const [index, [, reason]] of invalid.entries()) expect(results[index]?.text).toMatch(reason);
   expect(await connectionPreview(session)).toBeNull();
-  expect(await connections(false)).toMatchObject([{ name: "linear", target: proposalUrl }]);
   expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toMatchObject([{ name: "linear", target: proposalUrl }]);
 }, 45_000);
 
 it("revalidates the connection at Apply and records Dismiss without changing the saved connection", async () => {
@@ -2607,8 +2607,8 @@ it("revalidates the connection at Apply and records Dismiss without changing the
   const dismissed = await decideConnection(id, pending, "dismiss");
   expect(dismissed.status).toBe(200);
   expect(await connectionPreview(id)).toBeNull();
-  expect(await connections(false)).toMatchObject([{ name: proposed.name, target: proposalUrl }]);
   expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toMatchObject([{ name: proposed.name, target: proposalUrl }]);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
     const metadata = await state.storage.get(sessionMetadataKey(await conversationOf(state, id)));
