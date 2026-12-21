@@ -43,6 +43,7 @@ const Kind = Schema.Literals(["scope", "instructions"]);
 
 const Request = Schema.Struct({
   proposal: Schema.Union([
+    Schema.Struct({ action: Schema.Literal("read"), kind: Schema.Literal("connection") }),
     Schema.Struct({ action: Schema.Literal("read"), kind: Kind }),
     Schema.Struct({
       action: Schema.Literals(["apply", "dismiss"]),
@@ -72,6 +73,9 @@ async function mount(page: Page) {
 
     if (target && request.method() === "PUT") {
       const { proposal } = Schema.decodeUnknownSync(Request)(request.postDataJSON());
+
+      if (proposal.kind === "connection") return route.fulfill({ json: { proposal: null } });
+
       const existing = target === id ? held[proposal.kind] : null;
 
       calls.push(proposal);
