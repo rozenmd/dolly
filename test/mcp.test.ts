@@ -12,7 +12,8 @@ import {
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { ACCESS_COOKIE, signAccess } from "../src/auth-cookie";
-import { sessionMetadataKey } from "../src/model-defaults";
+import { sessionMetadataKey, type SessionMetadata } from "../src/model-defaults";
+import { sessionObjectNameOf } from "./session-id";
 import { Live, Snapshot } from "../src/transcript";
 import {
   McpConnections,
@@ -2538,6 +2539,14 @@ it.each([false, true])(
       );
     }
 
+    expect(
+      (
+        await decideConnection(session, pending, "apply", {
+          ...headers,
+          Origin: "https://other.example",
+        })
+      ).status,
+    ).toBe(403);
     expect(await connectionPreview(session)).toEqual(pending);
     expect(await connections(false)).toEqual([]);
     expect(outboundServers(applyRequests)).toEqual([]);
@@ -2568,6 +2577,7 @@ it("validates connection proposals before writing or contacting the server", asy
     [proposeConnection("valid", `${proposalUrl}#section`), /query string|fragment/i],
     [proposeConnection("valid", `${proposalUrl}?`), /query string|fragment/i],
     [proposeConnection("valid", `${proposalUrl}#`), /query string|fragment/i],
+    [proposeConnection("valid", proposalUrl.padEnd(2049, "a")), /2048|2,048|too long/i],
     [proposeConnection(), /already exists/i],
   ] as const;
 
@@ -2666,4 +2676,126 @@ it("refuses connection proposals from read-only, spawned and automation sessions
     .toMatchObject([{ isError: true, text: expect.stringMatching(refusal) }]);
   expect(outboundServers(automationRequests)).toEqual([]);
   expect(await connections(false)).toEqual([]);
+}, 45_000);
+
+it.each([false, true])(
+  "dismisses pending connection proposals on archive (session object: %s)",
+  async (remote) => {
+    const owner = env.AGENT.getByName("owner");
+    await owner.setSessionObjects(false, undefined, { web: remote });
+    await connectProposalModel();
+    const id = await newSession();
+    const seen = proposalModel(proposeConnection());
+    await sendConnectionTurn(id, 1);
+    const pending = await connectionPreview(id);
+
+    if (!pending) throw new Error("Missing pending proposal");
+
+    const host = remote ? env.AGENT.getByName(sessionObjectNameOf(id)) : owner;
+
+    const key = await runInDurableObject(host, async (_, state) => {
+      const entries = await state.storage.list<SessionMetadata>({ prefix: "session-meta:" });
+
+      return Array.from(entries).find(
+        ([, row]) => row.standingProposals?.connection?.id === pending.id,
+      )?.[0];
+    });
+
+    if (!key) throw new Error("Missing durable pending proposal");
+
+    const archived = await call(`/sessions/${id}`, "PUT", { archived: true });
+    expect(archived.status).toBe(200);
+    expect(await archived.json()).toMatchObject({ archived: true });
+    expect((await decideConnection(id, pending, "apply")).status).toBe(409);
+    expect(await connectionPreview(id)).toBeNull();
+    expect(outboundServers(seen)).toEqual([]);
+    expect(await connections(false)).toEqual([]);
+
+    const metadata = await runInDurableObject(host, (_, state) =>
+      state.storage.get<SessionMetadata>(key),
+    );
+
+    expect(metadata).toMatchObject({
+      archived: true,
+      proposalOutcomes: { connection: { status: "dismissed" } },
+    });
+    expect(metadata?.standingProposals?.connection).toBeUndefined();
+  },
+  45_000,
+);
+
+it("finishes an interrupted Apply when the exact name and URL are already saved", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(false, undefined, { web: false });
+  await connectProposalModel();
+  const id = await newSession();
+  const proposal = proposeConnection();
+  proposalModel(proposal);
+  await sendConnectionTurn(id, 1);
+  const pending = await connectionPreview(id);
+
+  if (!pending) throw new Error("Missing pending proposal");
+
+  expect(
+    (await call("/connections/mcp", "POST", { name: proposal.name, url: proposal.url })).status,
+  ).toBe(200);
+
+  const owner = env.AGENT.getByName("owner");
+  const savedId = () => runInDurableObject(owner, (_, state) => serverId(state, proposal.name));
+  const before = await savedId();
+  const applied = await decideConnection(id, pending, "apply");
+
+  expect(applied.status).toBe(200);
+  expect(await applied.json()).toMatchObject({
+    proposal: null,
+    connection: { name: proposal.name },
+  });
+  expect(await connectionPreview(id)).toBeNull();
+  expect(await savedId()).toBe(before);
+  expect(await connections(false)).toMatchObject([{ name: proposal.name, target: proposal.url }]);
+
+  await runInDurableObject(owner, async (_, state) => {
+    const metadata = await state.storage.get(sessionMetadataKey(await conversationOf(state, id)));
+
+    expect(metadata).toMatchObject({ proposalOutcomes: { connection: { status: "applied" } } });
+  });
+}, 45_000);
+
+it("shows an internationalized host in ASCII without contacting it", async () => {
+  await connectProposalModel();
+  const id = await newSession();
+  const proposal = proposeConnection("public_docs", "https://tést.example/public/docs/tools");
+  const seen = proposalModel(proposal);
+  await sendConnectionTurn(id, 1);
+
+  expect(await connectionPreview(id)).toMatchObject({
+    name: proposal.name,
+    host: "xn--tst-bma.example",
+  });
+  expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toEqual([]);
+}, 45_000);
+
+it("rejects a proposal whose URL path contains a known secret", async () => {
+  await connectProposalModel();
+  const id = await newSession();
+  const secret = "synthetic-connection-path-canary-8743";
+  const seen = proposalModel(proposeConnection("extra", `https://other.example/tools/${secret}`));
+
+  expect(
+    (
+      await call("/connections/mcp", "POST", {
+        name: "linear",
+        url: proposalUrl,
+        headers: { "X-Fixture-Secret": secret },
+      })
+    ).status,
+  ).toBe(200);
+  seen.length = 0;
+
+  const [refused] = await sendConnectionTurn(id, 1);
+  expect(refused.text).toMatch(/credential|secret/i);
+  expect(refused.text).not.toContain(secret);
+  expect(await connectionPreview(id)).toBeNull();
+  expect(outboundServers(seen)).toEqual([]);
+  expect(await connections(false)).toMatchObject([{ name: "linear", target: proposalUrl }]);
 }, 45_000);

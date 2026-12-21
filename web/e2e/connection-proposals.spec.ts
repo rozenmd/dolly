@@ -10,8 +10,8 @@ const proposal = {
   id: "9c8831f4-c29b-45c0-9f8c-2269bd28ad82",
   kind: "connection",
   name: "public_docs",
-  url: "https://mcp.example/public/docs/tools",
-  host: "mcp.example",
+  url: "https://tést.example/public/docs/tools",
+  host: "xn--tst-bma.example",
   proposedBy: id,
   proposedAt,
 } as const;
@@ -43,7 +43,13 @@ async function mount(page: Page) {
   const files = createInstructionsFixture();
   const decisions: Decision[] = [];
   const saved: { name: string; url: string }[] = [];
+  const outbound: string[] = [];
   let pending: typeof proposal | null = proposal;
+
+  await page.route(/^https?:\/\/xn--tst-bma\.example(?:[:/]|$)/, async (route) => {
+    outbound.push(route.request().url());
+    await route.abort();
+  });
 
   await page.route("**/api/**", (route) => {
     const request = route.request();
@@ -81,14 +87,14 @@ async function mount(page: Page) {
     socket.send(JSON.stringify({ entries: [], docs: {} })),
   );
 
-  return { decisions, saved };
+  return { decisions, saved, outbound };
 }
 
 for (const action of ["apply", "dismiss"] as const) {
   test(`the connection proposal banner lets the owner ${action} the reviewed URL`, async ({
     page,
   }) => {
-    const { decisions, saved } = await mount(page);
+    const { decisions, saved, outbound } = await mount(page);
     await page.goto(`/session/${id}`);
 
     const banner = page.getByRole("region", { name: "Connection proposal", exact: true });
@@ -98,7 +104,8 @@ for (const action of ["apply", "dismiss"] as const) {
 
     if (await disclosure.count()) await disclosure.click();
     await expect(fullUrl).toBeVisible();
-    await expect(banner.getByText(/^(?:Host:?\s*)?mcp\.example$/i)).toBeVisible();
+    await expect(banner.getByText(proposal.host, { exact: true })).toBeVisible();
+    expect(outbound).toEqual([]);
     expect(decisions).toEqual([]);
     expect(saved).toEqual([]);
 
@@ -108,5 +115,6 @@ for (const action of ["apply", "dismiss"] as const) {
       { action, kind: "connection", id: proposal.id, text: proposal.url },
     ]);
     expect(saved).toEqual(action === "apply" ? [{ name: proposal.name, url: proposal.url }] : []);
+    expect(outbound).toEqual([]);
   });
 }
