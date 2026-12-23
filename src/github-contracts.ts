@@ -24,7 +24,10 @@ const Branch = BranchName;
 const Path = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(512),
-  Schema.isPattern(/^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?($|\/))(?!.*\/$)[^\p{Cc}\\]+$/u),
+  Schema.isPattern(
+    // oxlint-disable-next-line no-control-regex -- Reject control characters in a portable pattern.
+    /^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?($|\/))(?!.*\/$)[^\x00-\x1f\x7f-\x9f\\]+$/u,
+  ),
 );
 
 const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
