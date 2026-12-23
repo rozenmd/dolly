@@ -35,10 +35,6 @@ export default defineConfig({
         files: ["src/agent.ts", "src/sandbox.ts", "src/coordination.ts"],
         rules: { "eslint/no-unused-private-class-members": "off" },
       },
-      {
-        files: ["src/agent.ts"],
-        rules: { "unicorn/no-await-in-promise-methods": "off" },
-      },
     ],
     rules: {
       "oxc/no-accumulating-spread": "error",
