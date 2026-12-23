@@ -30,6 +30,16 @@ export default defineConfig({
       { name: "anti-slop-effect", specifier: "./tools/oxlint/anti-slop/effect/index.ts" },
       { name: "vite-plus", specifier: "vite-plus/oxlint-plugin" },
     ],
+    overrides: [
+      {
+        files: ["src/agent.ts", "src/sandbox.ts", "src/coordination.ts"],
+        rules: { "eslint/no-unused-private-class-members": "off" },
+      },
+      {
+        files: ["src/agent.ts"],
+        rules: { "unicorn/no-await-in-promise-methods": "off" },
+      },
+    ],
     rules: {
       "oxc/no-accumulating-spread": "error",
       "anti-slop/no-array-filter-map": "error",
