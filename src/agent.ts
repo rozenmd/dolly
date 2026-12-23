@@ -18033,6 +18033,7 @@ export class Agent extends DurableObject<Env> {
     let adoptTimer: ReturnType<typeof setTimeout> | undefined;
 
     try {
+      const searchShard = await this.currentSearchShard();
       adopted = await Promise.race([
         stub.adopt({
           publicId,
@@ -18040,8 +18041,7 @@ export class Agent extends DurableObject<Env> {
           model: agent.model.modelId,
           thinkingLevel: agent.thinkingLevel,
           kind: "automation",
-
-          searchShard: await this.currentSearchShard(),
+          searchShard,
           ...(pendingBegin !== undefined && { pendingBegin }),
         }),
         new Promise<"timeout">((resolve) => {
