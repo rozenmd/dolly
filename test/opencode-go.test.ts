@@ -144,7 +144,17 @@ function messages(text: string) {
   );
 }
 
-const SentBody = Schema.Struct({ model: Schema.optional(Schema.String) });
+const SentBody = Schema.Struct({
+  model: Schema.optional(Schema.String),
+  tools: Schema.optional(Schema.Json),
+});
+
+const CompletionsTools = Schema.Array(
+  Schema.Struct({
+    type: Schema.Literal("function"),
+    function: Schema.Struct({ name: Schema.String, parameters: Schema.JsonObject }),
+  }),
+);
 
 type Sent = { url: string; headers: Headers; body: typeof SentBody.Type };
 
@@ -315,6 +325,12 @@ it("runs a turn on a Go model with Dolly's identity and session header, executes
 
     expect(request.body.model).toBe("kimi-k3.1-pro");
   }
+
+  const tools = Schema.decodeUnknownSync(CompletionsTools)(requests[0]!.body.tools);
+  const github = tools.find((tool) => tool.function.name === "github");
+
+  expect(github).toBeDefined();
+  expect(JSON.stringify(github?.function.parameters)).not.toContain("\\p{");
 
   const session0 = requests[0]!.headers.get("x-opencode-session");
   expect(session0).toBeTruthy();

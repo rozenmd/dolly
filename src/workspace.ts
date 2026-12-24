@@ -9,7 +9,8 @@ export const WorkspaceInput = Schema.Struct({
     Schema.String.check(
       Schema.isMinLength(1),
       Schema.isMaxLength(200),
-      Schema.isPattern(/^[^\p{Cc}]+$/u),
+      // oxlint-disable-next-line no-control-regex -- Reject control characters in a portable pattern.
+      Schema.isPattern(/^[^\x00-\x1f\x7f-\x9f]+$/u),
     ),
   ),
   networkHosts: Schema.optional(
