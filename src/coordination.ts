@@ -681,6 +681,7 @@ export type CoordinationDeps = {
 
     requestId: string;
     content: string;
+    resumeTask?: string;
     whenBusy?: "steer" | "followUp";
     automated?: true;
   }) => Promise<{ ok: true; status?: DeliveryStatus } | { ok: false; error: string }>;
@@ -991,6 +992,7 @@ export class Coordination {
     input: { id: string; message: string; deliveryId: string },
     target: string,
     relation: "Your parent session" | "Session",
+    resumeTask?: string,
   ): Promise<
     { ok: true; deliveryId: string; status: "sent"; message: string } | { ok: false; error: string }
   > {
@@ -1010,6 +1012,7 @@ export class Coordination {
           ? `session-message:${input.deliveryId}`
           : `session-message:from:${from}:${input.deliveryId}`,
       content: sessionNoticeMessage({ from, relation, message: input.message }),
+      ...(resumeTask !== undefined && { resumeTask }),
     });
 
     if (delivered.ok)
@@ -1604,12 +1607,28 @@ export class Coordination {
     if (!reached.ok) {
       const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
 
-      if (homed !== undefined)
+      if (homed !== undefined) {
+        const callerName = this.deps.address
+          ? yield* Effect.promise(() => Promise.resolve(this.deps.address!(caller)))
+          : String(caller);
+
+        const parent = yield* Effect.promise(
+          () => this.deps.remoteParentOf?.(homed) ?? Promise.resolve(undefined),
+        );
+
+        const task =
+          parent === callerName
+            ? yield* attempt("sender.task", () =>
+                this.harness.commit((tx) => activeTask(tx, caller), context),
+              )
+            : undefined;
+
         return yield* attempt("session.homed_deliver", () =>
-          this.deliverToObject(caller, input, homed, "Session"),
+          this.deliverToObject(caller, input, homed, "Session", task),
         ).pipe(
           Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
         );
+      }
 
       const deliverFrom = this.deps.deliverFrom;
 
@@ -1625,9 +1644,14 @@ export class Coordination {
         Promise.resolve(this.deps.address ? this.deps.address(caller) : String(caller)),
       );
 
+      const resumeTask = yield* attempt("sender.task", () =>
+        this.harness.commit((tx) => activeTask(tx, caller), context),
+      );
+
       const delivered = yield* attempt("session.deliver_from", () =>
         deliverFrom({
           to: input.id,
+          resumeTask,
 
           requestId: `session-message:from:${from}:${input.deliveryId}`,
           content: sessionNoticeMessage({ from, relation: "Session", message: input.message }),
@@ -1650,10 +1674,17 @@ export class Coordination {
       };
     }
 
-    if (reached.remote !== undefined)
+    if (reached.remote !== undefined) {
+      const task = reached.child
+        ? yield* attempt("sender.task", () =>
+            this.harness.commit((tx) => activeTask(tx, caller), context),
+          )
+        : undefined;
+
       return yield* attempt("target.remote_deliver", () =>
-        this.deliverToObject(caller, input, reached.remote, "Your parent session"),
+        this.deliverToObject(caller, input, reached.remote, "Your parent session", task),
       );
+    }
 
     const target = reached.target;
 
@@ -1711,7 +1742,10 @@ export class Coordination {
             INITIAL_TASK)
           : undefined;
 
+        const resumeTask = reached.child && !busy ? await activeTask(tx, caller) : undefined;
+
         const delivery = await deliverTaskInput(tx, conversation, {
+          resumeTask,
           kind: reached.parent ? "child" : "message",
           sourceId: reached.parent ? String(caller) : undefined,
           outcome: "reported",
@@ -2221,7 +2255,7 @@ export class Coordination {
     });
   }
 
-  notifyParentOfFailedRun = async (child: ConversationId, error: string) => {
+  notifyParentOfFailedRun = async (child: ConversationId, error: string, resumeTask?: string) => {
     try {
       const parent = await this.harness.commit((tx) => parentOf(tx, child), BACKGROUND_CONTEXT);
 
@@ -2256,6 +2290,7 @@ export class Coordination {
           sourceId: String(child),
           outcome: "failed",
           task:
+            resumeTask ??
             current?.task ??
             (await assignedTask(tx, parent, "child", String(child))) ??
             INITIAL_TASK,
@@ -2284,6 +2319,7 @@ export class Coordination {
 
     runKey: string;
     error: string;
+    resumeTask?: string;
 
     evidence?: string;
     now: number;
@@ -2322,6 +2358,7 @@ export class Coordination {
           sourceId: input.child,
           outcome: "failed",
           task:
+            input.resumeTask ??
             current?.task ??
             (await assignedTask(tx, input.parent, "child", input.child)) ??
             INITIAL_TASK,

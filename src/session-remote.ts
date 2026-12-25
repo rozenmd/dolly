@@ -209,6 +209,7 @@ export interface RemoteSessions {
     message: {
       requestId: string;
       content: string;
+      resumeTask?: string;
       whenBusy?: "steer" | "followUp";
 
       automated?: true;
