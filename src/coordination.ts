@@ -1644,7 +1644,7 @@ export class Coordination {
           parent === callerName
             ? yield* attempt("sender.task", () =>
                 this.harness.commit((tx) => activeTask(tx, caller), context),
-              )
+              ).pipe(Effect.catch(() => Effect.succeed(undefined)))
             : undefined;
 
         return yield* attempt("session.homed_deliver", () =>
@@ -1670,7 +1670,7 @@ export class Coordination {
 
       const resumeTask = yield* attempt("sender.task", () =>
         this.harness.commit((tx) => activeTask(tx, caller), context),
-      );
+      ).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
       const delivered = yield* attempt("session.deliver_from", () =>
         deliverFrom({
@@ -1702,7 +1702,7 @@ export class Coordination {
       const task = reached.child
         ? yield* attempt("sender.task", () =>
             this.harness.commit((tx) => activeTask(tx, caller), context),
-          )
+          ).pipe(Effect.catch(() => Effect.succeed(undefined)))
         : undefined;
 
       return yield* attempt("target.remote_deliver", () =>
@@ -1752,6 +1752,12 @@ export class Coordination {
       ? yield* attempt("target.subtree", () => subtreeOf(this.harness, target, context))
       : [target];
 
+    const resumeTask = reached.child
+      ? yield* attempt("sender.task", () =>
+          this.harness.commit((tx) => activeTask(tx, caller), context),
+        ).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      : undefined;
+
     const status = yield* attempt("target.deliver", () =>
       conversation.commit(async (tx) => {
         const busy = await workingIn(tx, subtree);
@@ -1765,8 +1771,6 @@ export class Coordination {
             (await assignedTask(tx, target, "child", String(caller))) ??
             INITIAL_TASK)
           : undefined;
-
-        const resumeTask = reached.child ? await activeTask(tx, caller) : undefined;
 
         const delivery = await deliverTaskInput(tx, conversation, {
           resumeTask,
