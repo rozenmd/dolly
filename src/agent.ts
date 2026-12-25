@@ -2913,7 +2913,7 @@ export class Agent extends DurableObject<Env> {
 
   private readonly unreadableStatus = new Map<string, number>();
 
-  private fallbackReturns = new Map<string, { id: ConversationId; at: number; because?: string }>();
+  private fallbackReturns = new Map<string, { id: ConversationId; at: number }>();
 
   private fallbackReturning = new Map<string, Promise<FallbackReturn>>();
 
@@ -13165,9 +13165,7 @@ export class Agent extends DurableObject<Env> {
             if (entry.at <= now) {
               this.fallbackReturns.delete(key);
               yield* Effect.promise(() =>
-                this.rows.scope("alarm:fallback", () =>
-                  this.returnFromFallback(entry.id, now, entry.because),
-                ),
+                this.rows.scope("alarm:fallback", () => this.returnFromFallback(entry.id, now)),
               );
             }
 
@@ -16144,27 +16142,25 @@ export class Agent extends DurableObject<Env> {
   }
 
   private async resumeFallbackReturns() {
-    const rebuilt = new Map<string, { id: ConversationId; at: number; because?: string }>();
+    const rebuilt = new Map<string, { id: ConversationId; at: number }>();
     let start: string | undefined;
     let current: string | undefined;
 
     try {
       do {
-        const page = await this.ctx.storage.list<number | { at: number; because: string }>({
+        const page = await this.ctx.storage.list<number>({
           prefix: FALLBACK_RETURN_PREFIX,
           startAfter: start,
           limit: 1000,
         });
 
-        for (const [key, value] of page) {
+        for (const [key, at] of page) {
           current = key;
-
-          const entry = Schema.is(Schema.Number)(value) ? { at: value } : value;
 
           // SAFETY: return keys are written by fallbackReturnKey from a ConversationId.
           const conversationId = Number(key.slice(FALLBACK_RETURN_PREFIX.length)) as ConversationId;
 
-          rebuilt.set(String(conversationId), { id: conversationId, ...entry });
+          rebuilt.set(String(conversationId), { id: conversationId, at });
         }
 
         start = page.size === 1000 ? [...page.keys()].at(-1) : undefined;
@@ -16360,7 +16356,6 @@ export class Agent extends DurableObject<Env> {
     because?: string,
   ): Promise<FallbackReturn> {
     const key = String(conversationId);
-    because ??= this.fallbackReturns.get(key)?.because;
 
     const program = Effect.gen({ self: this }, function* () {
       const metadata = yield* this.sessionMetadata(conversationId);
@@ -16404,14 +16399,14 @@ export class Agent extends DurableObject<Env> {
               const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
 
               if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
-              await tx.put(fallbackReturnKey(conversationId), because ? { at, because } : at);
+              await tx.put(fallbackReturnKey(conversationId), at);
 
               return true;
             }),
           );
 
           if (retained) {
-            this.fallbackReturns.set(key, { id: conversationId, at, ...(because && { because }) });
+            this.fallbackReturns.set(key, { id: conversationId, at });
             yield* this.arm({ active: true });
           }
         });
