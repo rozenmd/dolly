@@ -2377,6 +2377,19 @@ const TURN_KEEPALIVE_MAX_MS = 70 * 60_000;
 
 type RedactedView<T> = { value: T; redacted: Set<string> };
 
+function childStartedFallback(
+  start: NonNullable<ChildStart["startedOn"]>,
+  target?: ChildStart["fallbackTarget"],
+) {
+  return fallbackStart(
+    start.from,
+    start.to,
+    "unavailable",
+    start.returnThinkingLevel,
+    target?.speed,
+  );
+}
+
 export class Agent extends DurableObject<Env> {
   private readonly role: "owner" | "session" =
     this.ctx.id.name !== undefined && publicIdOf(this.ctx.id.name) !== undefined
@@ -16451,7 +16464,35 @@ export class Agent extends DurableObject<Env> {
     };
   }
 
-  private async prepareWorkerResume(id: ConversationId) {
+  private readonly workerSettingsPermits = new Map<
+    string,
+    { permit: ReturnType<typeof Semaphore.makeUnsafe>; users: number }
+  >();
+
+  private withWorkerSettingsPermit<T>(id: ConversationId, work: () => Promise<T>) {
+    const key = String(id);
+    let entry = this.workerSettingsPermits.get(key);
+
+    if (!entry) {
+      entry = { permit: Semaphore.makeUnsafe(1), users: 0 };
+      this.workerSettingsPermits.set(key, entry);
+    }
+
+    const held = entry;
+    held.users += 1;
+
+    return Effect.runPromise(held.permit.withPermit(Effect.promise(work))).finally(() => {
+      held.users -= 1;
+
+      if (!held.users) this.workerSettingsPermits.delete(key);
+    });
+  }
+
+  private prepareWorkerResume(id: ConversationId) {
+    return this.withWorkerSettingsPermit(id, () => this.prepareWorkerResumeLocked(id));
+  }
+
+  private async prepareWorkerResumeLocked(id: ConversationId) {
     try {
       const metadata = await Effect.runPromise(this.sessionMetadata(id));
 
@@ -16500,9 +16541,28 @@ export class Agent extends DurableObject<Env> {
       )
         return;
 
-      if (snapshot.worker.error && !snapshot.worker.model) return;
+      if (snapshot.worker.error) {
+        console.warn("worker_settings_unavailable", {
+          event: "worker_settings_unavailable",
+          error: snapshot.worker.error,
+        });
+
+        return;
+      }
 
       const resolved = resolveWorkerSettings(snapshot.worker, snapshot.agent, snapshot.own);
+
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+      const unavailable = modelUnavailable(resolved.model, connected, goModels);
+
+      if (unavailable) {
+        console.warn("worker_settings_unavailable", {
+          event: "worker_settings_unavailable",
+          error: unavailable,
+        });
+
+        return;
+      }
 
       const fallbackTarget = snapshot.worker.fallback
         ? {
@@ -16517,38 +16577,83 @@ export class Agent extends DurableObject<Env> {
           }
         : undefined;
 
-      const changedModel = current.model?.modelId !== resolved.model;
-      const thinkingLevel = resolved.thinkingLevel ?? current.thinkingLevel;
+      const startedOn = resolved.onFallback && snapshot.worker.startedOn;
+      const preferred = startedOn ? startedOn.from : resolved.model;
+
+      const keepFallback =
+        metadata.fallback?.from === preferred && metadata.fallback.to === current.model?.modelId;
+
+      const targetModel = keepFallback
+        ? (current.model?.modelId ?? resolved.model)
+        : resolved.model;
+
+      const changedModel = current.model?.modelId !== targetModel;
+
+      const thinkingLevel = normalizeEffort(
+        targetModel,
+        keepFallback ? current.thinkingLevel : (resolved.thinkingLevel ?? current.thinkingLevel),
+      );
+
+      const nextFallback =
+        startedOn && !keepFallback
+          ? childStartedFallback(
+              {
+                from: startedOn.from,
+                to: resolved.model,
+                returnThinkingLevel: normalizeEffort(startedOn.from, resolved.effort),
+              },
+              fallbackTarget,
+            )
+          : undefined;
+
+      const resetFallback =
+        !keepFallback && (changedModel || metadata.fallback !== undefined || !!startedOn);
 
       const configured = await conversation.commit(async (tx) => {
         if (await isWorking(tx, id)) return false;
-        const latest = await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(id));
 
-        if (latest?.followsParentSettings === false) return false;
+        const key = sessionMetadataKey(id);
+        const latest = await this.ctx.storage.get<SessionMetadata>(key);
+
+        if (!latest || latest.followsParentSettings === false) return false;
 
         if (changedModel || thinkingLevel !== current.thinkingLevel)
           await configure(tx, id, {
-            model: { provider: modelProvider(resolved.model), modelId: resolved.model },
+            model: { provider: modelProvider(targetModel), modelId: targetModel },
             thinkingLevel,
           });
+
+        await this.ctx.storage.transaction(async (storage) => {
+          await storage.put(key, {
+            ...latest,
+            speed: resolved.speed,
+            autoFallback: resolved.autoFallback,
+            fallbackTarget,
+            ...(latest.followsParentSettings === undefined && { followsParentSettings: true }),
+            ...(resetFallback && { fallback: nextFallback }),
+          } satisfies SessionMetadata);
+
+          if (resetFallback) {
+            if (nextFallback) await storage.put(fallbackReturnKey(id), nextFallback.returnAt);
+            else await storage.delete(fallbackReturnKey(id));
+          }
+        });
 
         return true;
       }, BACKGROUND_CONTEXT);
 
       if (!configured) return;
-      await Effect.runPromise(
-        this.patchSessionMetadata(
-          id,
-          {
-            speed: resolved.speed,
-            autoFallback: resolved.autoFallback,
-            fallbackTarget,
-            ...(changedModel && { fallback: undefined }),
-          },
-          undefined,
-          changedModel || thinkingLevel !== current.thinkingLevel,
-        ),
-      );
+      await this.rowsChanged("writer:metadata", [String(id)]);
+
+      if (resetFallback) {
+        if (nextFallback) {
+          this.fallbackReturns.set(String(id), { id, at: nextFallback.returnAt });
+          await Effect.runPromise(this.fallbackNote(id, nextFallback, thinkingLevel));
+          await Effect.runPromise(this.arm({ active: true }));
+        } else {
+          this.fallbackReturns.delete(String(id));
+        }
+      }
     } catch (error) {
       console.warn("worker_settings_resume_failed", {
         event: "worker_settings_resume_failed",
@@ -16807,13 +16912,7 @@ export class Agent extends DurableObject<Env> {
         }
 
         if (start.startedOn && metadata?.fallback === undefined) {
-          const state = fallbackStart(
-            start.startedOn.from,
-            start.startedOn.to,
-            "unavailable",
-            start.startedOn.returnThinkingLevel,
-            start.fallbackTarget?.speed,
-          );
+          const state = childStartedFallback(start.startedOn, start.fallbackTarget);
 
           patch.fallback = state;
           this.fallbackReturns.set(String(id), { id, at: state.returnAt });
@@ -16871,7 +16970,15 @@ export class Agent extends DurableObject<Env> {
   };
 
   configureSession(id: string, settings: typeof SessionSettings.Type) {
-    return this.rows.scopeOuter("route:other", () => this.applySessionSettings(id, settings));
+    return this.rows.scopeOuter("route:other", async () => {
+      const conversation = Option.getOrUndefined(await Effect.runPromise(this.conversation(id)));
+
+      if (!conversation) return undefined;
+
+      return this.withWorkerSettingsPermit(conversation.id, () =>
+        this.applySessionSettings(id, settings),
+      );
+    });
   }
 
   private applySessionSettings(id: string, settings: typeof SessionSettings.Type) {
@@ -16954,6 +17061,14 @@ export class Agent extends DurableObject<Env> {
                   : undefined;
               })
             : undefined;
+
+        if (
+          model !== undefined ||
+          thinkingLevel !== undefined ||
+          speed !== undefined ||
+          autoFallback !== undefined
+        )
+          yield* this.patchSessionMetadata(conversation.value.id, { followsParentSettings: false });
 
         if (level !== undefined)
           yield* attempt("pi.session.configure", () =>
