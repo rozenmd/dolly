@@ -16300,7 +16300,7 @@ export class Agent extends DurableObject<Env> {
         this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
       );
 
-      if (!conversation) return;
+      if (!conversation) return false;
 
       yield* attempt("session.model.notice", () =>
         conversation.submit(
@@ -16308,7 +16308,9 @@ export class Agent extends DurableObject<Env> {
           BACKGROUND_CONTEXT,
         ),
       );
-    }).pipe(Effect.ignore);
+
+      return true;
+    }).pipe(Effect.catch(() => Effect.succeed(false)));
   }
 
   private async returnFromFallback(
@@ -16368,11 +16370,36 @@ export class Agent extends DurableObject<Env> {
         return { returned: false } satisfies FallbackReturn;
       }
 
+      const retry = () =>
+        Effect.gen({ self: this }, function* () {
+          const at = Math.max(Date.now(), now) + 5_000;
+
+          const retained = yield* attempt("session.fallback.return.retry", () =>
+            this.ctx.storage.transaction(async (tx) => {
+              const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
+
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              await tx.put(fallbackReturnKey(conversationId), at);
+
+              return true;
+            }),
+          );
+
+          if (retained) {
+            this.fallbackReturns.set(key, { id: conversationId, at });
+            yield* this.arm({ active: true });
+          }
+        });
+
       const conversation = yield* attempt("pi.conversation.read", () =>
         this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
       );
 
-      if (!conversation) return { returned: false, state } satisfies FallbackReturn;
+      if (!conversation) {
+        yield* retry();
+
+        return { returned: false, state } satisfies FallbackReturn;
+      }
 
       const busy = yield* attempt("session.fallback.busy", () =>
         this.harness.commit((tx) => isWorking(tx, conversationId), BACKGROUND_CONTEXT),
@@ -16382,11 +16409,31 @@ export class Agent extends DurableObject<Env> {
         conversation.agent(BACKGROUND_CONTEXT),
       );
 
-      if (busy || agent.model?.modelId !== state.to)
+      if (agent.model?.modelId !== state.to) {
+        const cleared = yield* attempt("session.fallback.return.clear", () =>
+          this.ctx.storage.transaction(async (tx) => {
+            const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
+
+            if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+            await tx.delete(fallbackReturnKey(conversationId));
+
+            return true;
+          }),
+        );
+
+        if (cleared) this.fallbackReturns.delete(key);
+
         return { returned: false, state } satisfies FallbackReturn;
+      }
 
       if (state.returnAt > now && because === undefined) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
+
+        return { returned: false, state } satisfies FallbackReturn;
+      }
+
+      if (busy) {
+        yield* retry();
 
         return { returned: false, state } satisfies FallbackReturn;
       }
@@ -16425,7 +16472,12 @@ export class Agent extends DurableObject<Env> {
         }, BACKGROUND_CONTEXT),
       );
 
-      if (!configured) return { returned: false, state } satisfies FallbackReturn;
+      if (!configured) {
+        yield* retry();
+
+        return { returned: false, state } satisfies FallbackReturn;
+      }
+
       yield* this.patchSessionMetadata(conversationId, { fallback: undefined }, undefined, true);
       this.fallbackReturns.delete(key);
       yield* attempt("session.fallback.note", () =>
@@ -16694,16 +16746,18 @@ export class Agent extends DurableObject<Env> {
       await this.rowsChanged("writer:metadata", [String(id)]);
 
       if (noteUnavailable && unavailable) {
-        await Effect.runPromise(
+        const noted = await Effect.runPromise(
           this.noticeEntry(
             id,
             resolved.model,
             `Workers model ${resolved.model} isn't available (${unavailable}); staying on ${targetModel}.`,
           ),
         );
-        await Effect.runPromise(
-          this.patchSessionMetadata(id, { unavailableWorkerModel: resolved.model }),
-        );
+
+        if (noted)
+          await Effect.runPromise(
+            this.patchSessionMetadata(id, { unavailableWorkerModel: resolved.model }),
+          );
       }
 
       if (resetFallback) {
