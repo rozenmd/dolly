@@ -2211,6 +2211,8 @@ export class Coordination {
 
       if (!conversation) return "no-parent";
 
+      await this.deps.prepareResume?.(parent);
+
       await conversation.commit(async (tx) => {
         const current = findChild(await tx.doc(Children, parent), child);
 
@@ -2274,6 +2276,8 @@ export class Coordination {
       const conversation = await this.harness.conversation(input.parent, BACKGROUND_CONTEXT);
 
       if (!conversation) return "no-parent";
+
+      await this.deps.prepareResume?.(input.parent);
 
       await conversation.commit(async (tx) => {
         const current = findChild(await tx.doc(Children, input.parent), input.child);

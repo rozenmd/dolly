@@ -7130,6 +7130,8 @@ export class Agent extends DurableObject<Env> {
 
     const now = Date.now();
 
+    await this.prepareWorkerResume(parent.id);
+
     const delivered = await parent.commit(async (tx) => {
       const state = await tx.doc(Children, parent.id);
 
@@ -16336,7 +16338,17 @@ export class Agent extends DurableObject<Env> {
     return run;
   }
 
-  private async runFallbackReturn(
+  private runFallbackReturn(
+    conversationId: ConversationId,
+    now: number,
+    because?: string,
+  ): Promise<FallbackReturn> {
+    return this.withWorkerSettingsPermit(conversationId, () =>
+      this.runFallbackReturnLocked(conversationId, now, because),
+    );
+  }
+
+  private async runFallbackReturnLocked(
     conversationId: ConversationId,
     now: number,
     because?: string,
@@ -16356,6 +16368,23 @@ export class Agent extends DurableObject<Env> {
         return { returned: false } satisfies FallbackReturn;
       }
 
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) return { returned: false, state } satisfies FallbackReturn;
+
+      const busy = yield* attempt("session.fallback.busy", () =>
+        this.harness.commit((tx) => isWorking(tx, conversationId), BACKGROUND_CONTEXT),
+      );
+
+      const agent = yield* attempt("session.fallback.model", () =>
+        conversation.agent(BACKGROUND_CONTEXT),
+      );
+
+      if (busy || agent.model?.modelId !== state.to)
+        return { returned: false, state } satisfies FallbackReturn;
+
       if (state.returnAt > now && because === undefined) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
 
@@ -16374,25 +16403,29 @@ export class Agent extends DurableObject<Env> {
         return { returned: false, state: waiting } satisfies FallbackReturn;
       }
 
-      const conversation = yield* attempt("pi.conversation.read", () =>
-        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
-      );
+      const configured = yield* attempt("pi.session.configure", () =>
+        conversation.commit(async (tx) => {
+          const latest = await this.ctx.storage.get<SessionMetadata>(
+            sessionMetadataKey(conversationId),
+          );
 
-      if (!conversation) {
-        this.fallbackReturns.delete(key);
+          if (
+            JSON.stringify(latest?.fallback) !== JSON.stringify(state) ||
+            (await isWorking(tx, conversationId)) ||
+            (await tx.doc(AgentDoc, conversationId)).model?.modelId !== state.to
+          )
+            return false;
 
-        return { returned: false, state } satisfies FallbackReturn;
-      }
-
-      yield* attempt("pi.session.configure", () =>
-        conversation.configure(
-          {
+          await configure(tx, conversationId, {
             model: { provider: modelProvider(state.from), modelId: state.from },
             thinkingLevel: state.returnThinkingLevel,
-          },
-          BACKGROUND_CONTEXT,
-        ),
+          });
+
+          return true;
+        }, BACKGROUND_CONTEXT),
       );
+
+      if (!configured) return { returned: false, state } satisfies FallbackReturn;
       yield* this.patchSessionMetadata(conversationId, { fallback: undefined }, undefined, true);
       this.fallbackReturns.delete(key);
       yield* attempt("session.fallback.note", () =>
@@ -16541,28 +16574,14 @@ export class Agent extends DurableObject<Env> {
       )
         return;
 
-      if (snapshot.worker.error) {
-        console.warn("worker_settings_unavailable", {
-          event: "worker_settings_unavailable",
-          error: snapshot.worker.error,
-        });
-
-        return;
-      }
+      if (snapshot.worker.error && !snapshot.worker.model) throw new Error(snapshot.worker.error);
 
       const resolved = resolveWorkerSettings(snapshot.worker, snapshot.agent, snapshot.own);
 
       const { connected, goModels } = await Effect.runPromise(this.modelAccess);
-      const unavailable = modelUnavailable(resolved.model, connected, goModels);
 
-      if (unavailable) {
-        console.warn("worker_settings_unavailable", {
-          event: "worker_settings_unavailable",
-          error: unavailable,
-        });
-
-        return;
-      }
+      const unavailable =
+        snapshot.worker.error ?? modelUnavailable(resolved.model, connected, goModels);
 
       const fallbackTarget = snapshot.worker.fallback
         ? {
@@ -16581,54 +16600,73 @@ export class Agent extends DurableObject<Env> {
       const preferred = startedOn ? startedOn.from : resolved.model;
 
       const keepFallback =
-        metadata.fallback?.from === preferred && metadata.fallback.to === current.model?.modelId;
+        metadata.fallback !== undefined &&
+        (unavailable !== undefined || metadata.fallback.from === preferred) &&
+        metadata.fallback.to === current.model?.modelId;
 
-      const targetModel = keepFallback
-        ? (current.model?.modelId ?? resolved.model)
-        : resolved.model;
+      const targetModel =
+        unavailable !== undefined || keepFallback
+          ? (current.model?.modelId ?? resolved.model)
+          : resolved.model;
 
       const changedModel = current.model?.modelId !== targetModel;
 
-      const thinkingLevel = normalizeEffort(
-        targetModel,
-        keepFallback ? current.thinkingLevel : (resolved.thinkingLevel ?? current.thinkingLevel),
-      );
+      const defaults = await Effect.runPromise(this.storedDefaults());
+      const returnEffort = resolved.effort ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+
+      const thinkingLevel = keepFallback
+        ? fallbackEffort(targetModel, fallbackTarget?.thinkingLevel)
+        : normalizeEffort(
+            targetModel,
+            unavailable ? returnEffort : (resolved.thinkingLevel ?? returnEffort),
+          );
 
       const nextFallback =
-        startedOn && !keepFallback
-          ? childStartedFallback(
-              {
-                from: startedOn.from,
-                to: resolved.model,
-                returnThinkingLevel: normalizeEffort(startedOn.from, resolved.effort),
-              },
-              fallbackTarget,
-            )
-          : undefined;
+        keepFallback && metadata.fallback
+          ? {
+              ...metadata.fallback,
+              returnThinkingLevel: normalizeEffort(metadata.fallback.from, returnEffort),
+              speed: fallbackTarget?.speed ?? DEFAULT_SPEED,
+            }
+          : startedOn && unavailable === undefined
+            ? childStartedFallback(
+                {
+                  from: startedOn.from,
+                  to: resolved.model,
+                  returnThinkingLevel: normalizeEffort(startedOn.from, returnEffort),
+                },
+                fallbackTarget,
+              )
+            : undefined;
 
       const resetFallback =
-        !keepFallback && (changedModel || metadata.fallback !== undefined || !!startedOn);
+        keepFallback ||
+        (unavailable === undefined &&
+          (changedModel || metadata.fallback !== undefined || !!startedOn));
+
+      let noteUnavailable = false;
 
       const configured = await conversation.commit(async (tx) => {
         if (await isWorking(tx, id)) return false;
 
         const key = sessionMetadataKey(id);
-        const latest = await this.ctx.storage.get<SessionMetadata>(key);
 
-        if (!latest || latest.followsParentSettings === false) return false;
+        const accepted = await this.ctx.storage.transaction(async (storage) => {
+          const latest = await storage.get<SessionMetadata>(key);
 
-        if (changedModel || thinkingLevel !== current.thinkingLevel)
-          await configure(tx, id, {
-            model: { provider: modelProvider(targetModel), modelId: targetModel },
-            thinkingLevel,
-          });
+          if (!latest || latest.followsParentSettings === false) return false;
 
-        await this.ctx.storage.transaction(async (storage) => {
+          if (JSON.stringify(latest.fallback) !== JSON.stringify(metadata.fallback)) return false;
+
+          noteUnavailable =
+            unavailable !== undefined && latest.unavailableWorkerModel !== resolved.model;
+
           await storage.put(key, {
             ...latest,
             speed: resolved.speed,
             autoFallback: resolved.autoFallback,
             fallbackTarget,
+            ...(unavailable === undefined && { unavailableWorkerModel: undefined }),
             ...(latest.followsParentSettings === undefined && { followsParentSettings: true }),
             ...(resetFallback && { fallback: nextFallback }),
           } satisfies SessionMetadata);
@@ -16637,7 +16675,17 @@ export class Agent extends DurableObject<Env> {
             if (nextFallback) await storage.put(fallbackReturnKey(id), nextFallback.returnAt);
             else await storage.delete(fallbackReturnKey(id));
           }
+
+          return true;
         });
+
+        if (!accepted) return false;
+
+        if (changedModel || thinkingLevel !== current.thinkingLevel)
+          await configure(tx, id, {
+            model: { provider: modelProvider(targetModel), modelId: targetModel },
+            thinkingLevel,
+          });
 
         return true;
       }, BACKGROUND_CONTEXT);
@@ -16645,10 +16693,25 @@ export class Agent extends DurableObject<Env> {
       if (!configured) return;
       await this.rowsChanged("writer:metadata", [String(id)]);
 
+      if (noteUnavailable && unavailable) {
+        await Effect.runPromise(
+          this.noticeEntry(
+            id,
+            resolved.model,
+            `Workers model ${resolved.model} isn't available (${unavailable}); staying on ${targetModel}.`,
+          ),
+        );
+        await Effect.runPromise(
+          this.patchSessionMetadata(id, { unavailableWorkerModel: resolved.model }),
+        );
+      }
+
       if (resetFallback) {
         if (nextFallback) {
           this.fallbackReturns.set(String(id), { id, at: nextFallback.returnAt });
-          await Effect.runPromise(this.fallbackNote(id, nextFallback, thinkingLevel));
+
+          if (!keepFallback)
+            await Effect.runPromise(this.fallbackNote(id, nextFallback, thinkingLevel));
           await Effect.runPromise(this.arm({ active: true }));
         } else {
           this.fallbackReturns.delete(String(id));

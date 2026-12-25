@@ -310,6 +310,7 @@ export type SessionMetadata = {
 
   spawned?: boolean;
   followsParentSettings?: boolean;
+  unavailableWorkerModel?: string;
   ownerChiefSpawn?: true;
   openedPull?: true;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
