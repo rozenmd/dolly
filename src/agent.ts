@@ -6496,23 +6496,29 @@ export class Agent extends DurableObject<Env> {
       const readOnlyNow = await readOnly();
 
       const answer = readStatusFromAnswer(
-        await (options.stateOnly === true
+        await (options.includeModel !== undefined
           ? this.env.AGENT.getByName("owner").statusFrom(
               this.callerName(),
               id,
               lines,
               readOnlyNow,
-              true,
+              options.stateOnly,
               options.includeModel,
             )
-          : this.env.AGENT.getByName("owner").statusFrom(
-              this.callerName(),
-              id,
-              lines,
-              readOnlyNow,
-              undefined,
-              options.includeModel,
-            )),
+          : options.stateOnly === true
+            ? this.env.AGENT.getByName("owner").statusFrom(
+                this.callerName(),
+                id,
+                lines,
+                readOnlyNow,
+                true,
+              )
+            : this.env.AGENT.getByName("owner").statusFrom(
+                this.callerName(),
+                id,
+                lines,
+                readOnlyNow,
+              )),
       );
 
       if (answer === undefined) return undefined;

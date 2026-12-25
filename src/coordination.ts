@@ -83,6 +83,8 @@ const crowdedChildren = (children: Readonly<Record<string, Child>>) =>
 
 export const CHILDREN_LISTED = 50;
 
+type ParentLookup = { checked: boolean; value?: string };
+
 const REMOTE_STATUS_LOOKUPS = 10;
 
 async function currentModel(harness: Harness, id: ConversationId): Promise<string | undefined> {
@@ -905,11 +907,21 @@ export class Coordination {
     ),
   );
 
-  private async hostedChild(caller: ConversationId, id: string, context: Context) {
+  private async hostedChild(
+    caller: ConversationId,
+    id: string,
+    context: Context,
+    knownParent?: ParentLookup,
+  ) {
     const remoteParentOf = this.deps.remoteParentOf;
 
     if (remoteParentOf) {
       const parent = await remoteParentOf(id);
+
+      if (knownParent) {
+        knownParent.checked = true;
+        knownParent.value = parent;
+      }
 
       if (parent === undefined) return undefined;
 
@@ -925,7 +937,12 @@ export class Coordination {
     );
   }
 
-  private async reach(caller: ConversationId, id: string, context: Context): Promise<Reached> {
+  private async reach(
+    caller: ConversationId,
+    id: string,
+    context: Context,
+    knownParent?: ParentLookup,
+  ): Promise<Reached> {
     const index = await this.harness.snapshot(SessionIndex, context);
 
     const indexed = (key: string) =>
@@ -935,7 +952,7 @@ export class Coordination {
     const target = indexed(id) ?? (alias === undefined ? undefined : indexed(String(alias)));
 
     if (target === undefined) {
-      const hosted = await this.hostedChild(caller, id, context);
+      const hosted = await this.hostedChild(caller, id, context, knownParent);
 
       if (hosted) return { ok: true, remote: refOf(hosted), child: hosted, parent: false };
 
@@ -1602,7 +1619,11 @@ export class Coordination {
         : { ok: false as const, error: sent.error };
     }
 
-    const reached = yield* attempt("session.reach", () => this.reach(caller, input.id, context));
+    const knownParent: ParentLookup = { checked: false };
+
+    const reached = yield* attempt("session.reach", () =>
+      this.reach(caller, input.id, context, knownParent),
+    );
 
     if (!reached.ok) {
       const homed = yield* attempt("session.homed", () => this.homed(caller, input.id, context));
@@ -1612,9 +1633,12 @@ export class Coordination {
           ? yield* Effect.promise(() => Promise.resolve(this.deps.address!(caller)))
           : String(caller);
 
-        const parent = yield* Effect.promise(
-          () => this.deps.remoteParentOf?.(homed) ?? Promise.resolve(undefined),
-        );
+        const parent =
+          knownParent.checked && homed === input.id
+            ? knownParent.value
+            : yield* Effect.promise(
+                () => this.deps.remoteParentOf?.(homed) ?? Promise.resolve(undefined),
+              );
 
         const task =
           parent === callerName
