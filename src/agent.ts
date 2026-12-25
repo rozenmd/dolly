@@ -23953,6 +23953,29 @@ export class Agent extends DurableObject<Env> {
             return item ? [item] : [];
           });
 
+          if (window.full && entry.kind === FALLBACK_ENTRY) {
+            const data = Schema.decodeUnknownOption(
+              Schema.Struct({
+                from: Schema.String,
+                to: Schema.String,
+                reason: Schema.optional(Schema.String),
+                returned: Schema.Boolean,
+                text: Schema.optional(Schema.String),
+              }),
+            )(entry.data);
+
+            if (Option.isSome(data))
+              shown.push({
+                entry: entry.id,
+                role: "fallback",
+                from: redact(data.value.from, secrets),
+                to: redact(data.value.to, secrets),
+                reason: redact(data.value.reason ?? data.value.text ?? "", secrets),
+                returned: data.value.returned,
+                text: data.value.text === undefined ? undefined : redact(data.value.text, secrets),
+              });
+          }
+
           scanned += 1;
 
           if (!shown.length) continue;
@@ -25431,6 +25454,12 @@ function transcriptMessage(
     entry,
     role: message.role,
     at,
+    ...(full &&
+      message.role === "assistant" && {
+        provider: redact(message.provider, secrets),
+        model: redact(message.model, secrets),
+        api: redact(message.api, secrets),
+      }),
     text: text.trim() ? redact(text, secrets) : undefined,
     tools: calls.length ? calls.map((call) => call.name) : undefined,
     toolCalls:
