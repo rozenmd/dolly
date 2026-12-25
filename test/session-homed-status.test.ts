@@ -1538,3 +1538,52 @@ it("refuses cleanly against an owner and objects one deploy behind", async () =>
     cannotCancel(hostedTarget.publicId),
   );
 }, 180_000);
+
+it.each([3, 12, 15])(
+  "task_status evidence shows the most recent distinct command heads in order for %i commands",
+  async (count) => {
+    const target = await webSessionInOwner();
+    const caller = await webSessionInObject();
+    const conversation = await adoptedConversation(caller);
+    const commands = Array.from({ length: count }, (_, index) => `command-${index + 1}`);
+
+    await runInDurableObject(owner(), async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        for (const [index, command] of commands.entries()) {
+          for (const repeat of [0, 1]) {
+            const id = `command-${index}-${repeat}`;
+            const call: Message = {
+              role: "assistant",
+              content: [{ type: "toolCall", id, name: "shell", arguments: { command } }],
+              api: "openai-responses",
+              provider: "openai",
+              model: MODEL,
+              usage: ZERO_USAGE,
+              stopReason: "toolUse",
+              timestamp: 0,
+            };
+            const result: ToolResultMessage = {
+              role: "toolResult",
+              toolCallId: id,
+              toolName: "shell",
+              content: [{ type: "text", text: JSON.stringify({ exitCode: 0, stdout: "ok" }) }],
+              isError: false,
+              timestamp: 0,
+            };
+            await tx.appendEntry(target.conversation, { kind: "pi.assistant", model: [call] });
+            await tx.appendEntry(target.conversation, { kind: "pi.tool-result", model: [result] });
+          }
+        }
+      }, BACKGROUND_CONTEXT);
+    });
+
+    const read = await statusIn(sessionObjectNameOf(caller), conversation, target.publicId);
+    if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+    const line = read.text.split("\n").find((value) => value.startsWith("commands run: "));
+    const omitted = Math.max(0, count - 12);
+    expect(line).toBe(
+      `commands run: ${commands.slice(-12).join(", ")}${omitted ? ` (${omitted} more)` : ""}`,
+    );
+  },
+  180_000,
+);

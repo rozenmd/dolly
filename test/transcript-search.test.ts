@@ -629,3 +629,137 @@ it("withholds a snippet whose text holds a secret configured after it was indexe
   ]);
   expect(JSON.stringify(searched)).not.toContain("violet");
 });
+
+it("reads the producing provider and model per assistant message across a model switch only in full mode", async () => {
+  await runInDurableObject(agent(), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  const work = await session();
+  model([answer("First provider answer")]);
+  await run(work, "First question", "First provider answer");
+
+  expect(
+    (
+      await SELF.fetch(`https://worker/api/sessions/${work}/settings`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-5-5" }),
+      })
+    ).status,
+  ).toBe(200);
+
+  mockFetch(async () => {
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_claude",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Second provider answer" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+      { type: "message_stop" },
+    ];
+    return new Response(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }, "");
+  await run(work, "Second question", "Second provider answer");
+
+  model([
+    dolly(() => ({ action: "read_session", session: work, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    answer("Read both providers"),
+  ]);
+  const reader = await session();
+  await run(reader, "Read both turns", "Read both providers");
+  const [normal, full] = await results(reader);
+  const normalMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(normal?.messages);
+  const fullMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(full?.messages);
+
+  expect(
+    normalMessages.find((message) => message.text === "First provider answer"),
+  ).not.toHaveProperty("provider");
+  expect(
+    normalMessages.find((message) => message.text === "First provider answer"),
+  ).not.toHaveProperty("model");
+  expect(
+    normalMessages.find((message) => message.text === "Second provider answer"),
+  ).not.toHaveProperty("provider");
+  expect(
+    normalMessages.find((message) => message.text === "Second provider answer"),
+  ).not.toHaveProperty("model");
+  expect(fullMessages.find((message) => message.text === "First provider answer")).toMatchObject({
+    role: "assistant",
+    provider: "openai",
+    model: "gpt-6-luna",
+  });
+  expect(fullMessages.find((message) => message.text === "Second provider answer")).toMatchObject({
+    role: "assistant",
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+  });
+}, 40_000);
+
+it("includes ordered fallback and return events in full reads but leaves default reads unchanged", async () => {
+  const work = await session();
+  const conversation = await conversationOf(work);
+  await runInDurableObject(agent(), async (instance) => {
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversation, {
+        kind: "dolly.fallback",
+        data: { from: "gpt-6-luna", to: "claude-opus-5-5", reason: "unavailable", returned: false },
+      });
+      await tx.appendEntry(conversation, {
+        kind: "dolly.fallback",
+        data: { from: "claude-opus-5-5", to: "gpt-6-luna", reason: "available", returned: true },
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+  model([
+    dolly(() => ({ action: "read_session", session: work, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    answer("Read fallback events"),
+  ]);
+  const reader = await session();
+  await run(reader, "Read fallback history", "Read fallback events");
+  const [normal, full] = await results(reader);
+  expect(normal?.messages).toEqual([]);
+  const messages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(full?.messages);
+  expect(messages).toHaveLength(2);
+  expect(JSON.stringify(messages[0])).toContain("dolly.fallback");
+  expect(JSON.stringify(messages[0])).toContain("gpt-6-luna");
+  expect(JSON.stringify(messages[0])).toContain("claude-opus-5-5");
+  expect(JSON.stringify(messages[0])).toContain("unavailable");
+  expect(JSON.stringify(messages[0])).toContain('"returned":false');
+  expect(JSON.stringify(messages[1])).toContain("dolly.fallback");
+  expect(JSON.stringify(messages[1])).toContain("gpt-6-luna");
+  expect(JSON.stringify(messages[1])).toContain("claude-opus-5-5");
+  expect(JSON.stringify(messages[1])).toContain("available");
+  expect(JSON.stringify(messages[1])).toContain('"returned":true');
+});
