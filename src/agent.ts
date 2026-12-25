@@ -16435,7 +16435,11 @@ export class Agent extends DurableObject<Env> {
         return { returned: false, state } satisfies FallbackReturn;
       }
 
-      if (state.returnAt > now && because === undefined) {
+      const { connected, goModels } = yield* this.modelAccess;
+      const unusable = modelUnavailable(state.to, connected, goModels);
+      const reason = unusable ? (because ?? unusable) : undefined;
+
+      if (state.returnAt > now && reason === undefined) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
 
         return { returned: false, state } satisfies FallbackReturn;
@@ -16446,8 +16450,6 @@ export class Agent extends DurableObject<Env> {
 
         return { returned: false, state } satisfies FallbackReturn;
       }
-
-      const { connected, goModels } = yield* this.modelAccess;
 
       if (!modelAvailable(state.from, connected, goModels)) {
         const returnAt = now + UNAVAILABLE_RETURN_MS;
@@ -16495,12 +16497,12 @@ export class Agent extends DurableObject<Env> {
             type: "write",
             entry: {
               kind: FALLBACK_ENTRY,
-              data: because
+              data: reason
                 ? {
                     from: state.to,
                     to: state.from,
                     returned: true,
-                    text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${state.to} can't run: ${because}.`,
+                    text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${state.to} can't run: ${reason}.`,
                   }
                 : returnEntry(state),
             },
