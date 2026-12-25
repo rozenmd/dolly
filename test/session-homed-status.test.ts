@@ -1539,9 +1539,14 @@ it("refuses cleanly against an owner and objects one deploy behind", async () =>
   );
 }, 180_000);
 
-it.each([3, 12, 15])(
-  "task_status evidence shows the most recent distinct command heads in order for %i commands",
-  async (count) => {
+it.each([
+  [3, false],
+  [12, false],
+  [15, false],
+  [15, true],
+] as const)(
+  "task_status evidence orders %i distinct command heads by their last run (repeat early=%s)",
+  async (count, repeatEarly) => {
     const target = await webSessionInOwner();
     const caller = await webSessionInObject();
     const conversation = await adoptedConversation(caller);
@@ -1549,7 +1554,10 @@ it.each([3, 12, 15])(
 
     await runInDurableObject(owner(), async (agent) => {
       await agent["harness"].commit(async (tx) => {
-        for (const [index, command] of commands.entries()) {
+        for (const [index, command] of [
+          ...commands,
+          ...(repeatEarly ? [commands[0]!] : []),
+        ].entries()) {
           for (const repeat of [0, 1]) {
             const id = `command-${index}-${repeat}`;
             const call: Message = {
@@ -1581,8 +1589,9 @@ it.each([3, 12, 15])(
     if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
     const line = read.text.split("\n").find((value) => value.startsWith("commands run: "));
     const omitted = Math.max(0, count - 12);
+    const ordered = repeatEarly ? [...commands.slice(1), commands[0]!] : commands;
     expect(line).toBe(
-      `commands run: ${commands.slice(-12).join(", ")}${omitted ? ` (${omitted} more)` : ""}`,
+      `commands run: ${ordered.slice(-12).join(", ")}${omitted ? ` (${omitted} more)` : ""}`,
     );
   },
   180_000,
