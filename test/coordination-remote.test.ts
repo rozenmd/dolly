@@ -891,6 +891,8 @@ it("lists remote children by public id with a bounded number of status reads", a
   expect(remote.statusReads).toHaveLength(10);
   expect(remote.statusReads.every((read) => read.stateOnly)).toBe(true);
   expect(byId.get(ids[0] ?? "")?.state).toBe("unknown");
+  expect(byId.get(ids[0] ?? "")?.model).toMatch(/spawn model; current unknown/);
+  expect(byId.get(local.id)?.model).toBe(local.model);
 
   remote.statusFailure = "unreachable";
 
@@ -992,6 +994,10 @@ it("handles a parent with one local and one remote child, each through its own p
   );
 
   expect(localStatus).toMatchObject({ ok: true, state: "done", title: "Child prompt" });
+
+  if (!localStatus.ok) throw new Error(localStatus.error);
+  expect(localStatus.text).toContain(local.model);
+  expect(localStatus.text).not.toContain("current unknown");
 
   expect(remote.statusReads).toEqual([]);
 
@@ -2205,4 +2211,39 @@ it("registers and wakes a local session_turn wait without touching the remote in
 
   expect(wake?.headline).toContain(`Session \`${local.id}\``);
   expect(wake?.trigger).toContain("Local answer");
+});
+
+it("labels a remote spawn model as unknown when the current model cannot be read", async () => {
+  mockFetch(async () => answer());
+  const remote = new FakeRemote();
+  const parent = await root();
+  const conversation = await conversationOf(parent);
+  const hosted = await remoteChild(remote, conversation);
+  const before = await childrenOfParent(conversation);
+
+  remote.statuses.set(hosted.taskId, { state: "running", tail: [] });
+
+  const status = await withCoordination(remote, (coordination) =>
+    Effect.runPromise(coordination.status(conversation, hosted.taskId, 3, BACKGROUND_CONTEXT)),
+  );
+
+  expect(status.ok).toBe(true);
+
+  if (!status.ok) throw new Error(status.error);
+  expect(status.text).toContain(`${hosted.model} (spawn model; current unknown)`);
+
+  const list = () =>
+    withCoordination(remote, (coordination) => Effect.runPromise(coordination.list(conversation)));
+
+  expect((await list()).children.find((child) => child.id === hosted.taskId)).toMatchObject({
+    model: `${hosted.model} (spawn model; current unknown)`,
+    state: "running",
+  });
+
+  remote.statusFailure = "unreachable";
+  expect((await list()).children.find((child) => child.id === hosted.taskId)).toMatchObject({
+    model: `${hosted.model} (spawn model; current unknown)`,
+    state: "unknown",
+  });
+  expect(await childrenOfParent(conversation)).toEqual(before);
 });
