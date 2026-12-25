@@ -1600,3 +1600,32 @@ it.each([
   },
   180_000,
 );
+
+it("keeps state-only probes independent of the hosted model read", async () => {
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(target);
+
+  const result = await runInDurableObject(object(target), async (agent) => {
+    const modelRead = vi.spyOn(agent["harness"], "conversation").mockImplementation(() => {
+      throw new Error("model read must not run for a state-only probe");
+    });
+
+    try {
+      const direct = await agent.status(1, true);
+
+      const hosted = await Effect.runPromise(
+        agent["coordination"].hostedStatus(conversation, target, 1, { stateOnly: true }),
+      );
+
+      return { direct, hosted, calls: modelRead.mock.calls.length };
+    } finally {
+      modelRead.mockRestore();
+    }
+  });
+
+  expect(result.direct).toMatchObject({ state: "idle", tail: [] });
+  expect(result.hosted).toMatchObject({ state: "idle", tail: [] });
+  expect(result.direct).not.toHaveProperty("model");
+  expect(result.hosted).not.toHaveProperty("model");
+  expect(result.calls).toBe(0);
+});
