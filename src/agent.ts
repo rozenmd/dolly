@@ -100,6 +100,7 @@ import {
   notOwnTask,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
+  resolveWorkerSettings,
   SessionIndex,
   transcriptTail,
   type ChildStart,
@@ -155,7 +156,7 @@ import {
   type StatusFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
-import { Scheduler, SCHEDULE_TOOL_NAMES, ScheduledPrompts, scheduleTasks } from "./schedule";
+import { Scheduler, SCHEDULE_TOOL_NAMES, ScheduledPrompts, scheduledPromptTask } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter, CiWaits } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
@@ -3002,6 +3003,7 @@ export class Agent extends DurableObject<Env> {
           return accepted;
         }
       : undefined,
+    (id) => this.prepareWorkerResume(id),
   );
 
   private readonly coordination = new Coordination(() => this.harness, {
@@ -3075,6 +3077,7 @@ export class Agent extends DurableObject<Env> {
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     childrenAskOwner: async (id) =>
       isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), id),
+    prepareResume: (id) => this.prepareWorkerResume(id),
     workerSettings: (id) => this.workerSettings(id),
 
     ownSettings: (id) => this.ownSettings(id),
@@ -6786,6 +6789,8 @@ export class Agent extends DurableObject<Env> {
 
     if (conversation === undefined) return { ok: false, error: noSuchSession(toId) };
 
+    await this.prepareWorkerResume(target);
+
     try {
       const { connected, goModels } = await Effect.runPromise(this.modelAccess);
       const agent = await conversation.agent(BACKGROUND_CONTEXT);
@@ -8275,6 +8280,8 @@ export class Agent extends DurableObject<Env> {
 
           if (unavailable) return { ok: false as const, error: unavailable };
         }
+
+        yield* Effect.promise(() => this.prepareWorkerResume(adopted.conversation));
 
         const status = yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
@@ -11506,7 +11513,7 @@ export class Agent extends DurableObject<Env> {
       sections: [...this.instructionPromptSections],
       tasks: [
         ...coordination.tasks,
-        ...scheduleTasks,
+        scheduledPromptTask((id) => this.prepareWorkerResume(id)),
         AutomationRunTask,
         this.ciWaiter.task,
         this.ciWaiter.sessionTask,
@@ -16411,6 +16418,145 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
+  async workerSettingsSnapshot(parentId: string, childId: string) {
+    const parent = Option.getOrUndefined(await Effect.runPromise(this.conversation(parentId)));
+
+    if (!parent) return undefined;
+
+    const [agent, worker, metadata, children, owner] = await Promise.all([
+      parent.agent(BACKGROUND_CONTEXT),
+      this.workerSettings(parent.id),
+      Effect.runPromise(this.sessionMetadata(parent.id)),
+      this.harness.snapshot(Children, parent.id, BACKGROUND_CONTEXT),
+      this.harness.commit(
+        async (tx) => (await tx.conversation(parent.id))?.owner?.conversationId,
+        BACKGROUND_CONTEXT,
+      ),
+    ]);
+
+    const own =
+      metadata?.spawned === true || owner !== undefined
+        ? { thinkingLevel: agent.thinkingLevel, ...(await this.ownSettings(parent.id)) }
+        : undefined;
+
+    const snapshot = Object.values(children?.children ?? {}).find(
+      (child) => String(child.id) === childId,
+    )?.model;
+
+    return {
+      agent: { model: agent.model, thinkingLevel: agent.thinkingLevel },
+      worker,
+      own,
+      snapshot,
+    };
+  }
+
+  private async prepareWorkerResume(id: ConversationId) {
+    try {
+      const metadata = await Effect.runPromise(this.sessionMetadata(id));
+
+      if (!metadata?.spawned || metadata.followsParentSettings === false) return;
+
+      const busy = await this.harness.commit((tx) => isWorking(tx, id), BACKGROUND_CONTEXT);
+
+      if (busy) return;
+
+      const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
+
+      if (!conversation) return;
+
+      const current = await conversation.agent(BACKGROUND_CONTEXT);
+      const adopted = this.role === "session" ? this.adopted : undefined;
+
+      const parent =
+        adopted?.parentPublicId ??
+        (await this.harness.commit(
+          async (tx) => (await tx.conversation(id))?.owner?.conversationId,
+          BACKGROUND_CONTEXT,
+        ));
+
+      if (parent === undefined) throw new Error("Parent not found");
+
+      const child = adopted?.publicId ?? String(id);
+      const remote = adopted?.parentPublicId !== undefined;
+      const parsedParent = parsePublicId(String(parent));
+
+      const snapshot = await bounded(
+        remote
+          ? this.env.AGENT.getByName(
+              parsedParent && isObjectSessionId(parsedParent)
+                ? sessionObjectName(parsedParent)
+                : "owner",
+            ).workerSettingsSnapshot(String(parent), child)
+          : this.workerSettingsSnapshot(String(parent), child),
+        1500,
+      );
+
+      if (!snapshot) throw new Error("Parent not found");
+
+      if (
+        metadata.followsParentSettings === undefined &&
+        (snapshot.snapshot === undefined || snapshot.snapshot !== current.model?.modelId)
+      )
+        return;
+
+      if (snapshot.worker.error && !snapshot.worker.model) return;
+
+      const resolved = resolveWorkerSettings(snapshot.worker, snapshot.agent, snapshot.own);
+
+      const fallbackTarget = snapshot.worker.fallback
+        ? {
+            model: snapshot.worker.fallback.model,
+            ...(snapshot.worker.fallback.thinkingLevel && {
+              thinkingLevel: fallbackEffort(
+                snapshot.worker.fallback.model,
+                snapshot.worker.fallback.thinkingLevel,
+              ),
+            }),
+            ...(snapshot.worker.fallback.speed && { speed: snapshot.worker.fallback.speed }),
+          }
+        : undefined;
+
+      const changedModel = current.model?.modelId !== resolved.model;
+      const thinkingLevel = resolved.thinkingLevel ?? current.thinkingLevel;
+
+      const configured = await conversation.commit(async (tx) => {
+        if (await isWorking(tx, id)) return false;
+        const latest = await this.ctx.storage.get<SessionMetadata>(sessionMetadataKey(id));
+
+        if (latest?.followsParentSettings === false) return false;
+
+        if (changedModel || thinkingLevel !== current.thinkingLevel)
+          await configure(tx, id, {
+            model: { provider: modelProvider(resolved.model), modelId: resolved.model },
+            thinkingLevel,
+          });
+
+        return true;
+      }, BACKGROUND_CONTEXT);
+
+      if (!configured) return;
+      await Effect.runPromise(
+        this.patchSessionMetadata(
+          id,
+          {
+            speed: resolved.speed,
+            autoFallback: resolved.autoFallback,
+            fallbackTarget,
+            ...(changedModel && { fallback: undefined }),
+          },
+          undefined,
+          changedModel || thinkingLevel !== current.thinkingLevel,
+        ),
+      );
+    } catch (error) {
+      console.warn("worker_settings_resume_failed", {
+        event: "worker_settings_resume_failed",
+        ...exceptionDetails(error),
+      });
+    }
+  }
+
   private workerSettings(conversationId: ConversationId): Promise<WorkerSettings> {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
@@ -16444,7 +16590,8 @@ export class Agent extends DurableObject<Env> {
           autoFallback,
         );
 
-        if ("error" in start) return { ...settings, error: start.error } satisfies WorkerSettings;
+        if ("error" in start)
+          return { ...settings, model: configured, error: start.error } satisfies WorkerSettings;
 
         return {
           ...settings,
@@ -16651,6 +16798,9 @@ export class Agent extends DurableObject<Env> {
         if (start.spawned && metadata?.spawned === undefined) {
           patch.spawned = true;
 
+          if (start.followsParentSettings !== undefined)
+            patch.followsParentSettings = start.followsParentSettings;
+
           if (start.ownerChiefSpawn === true) patch.ownerChiefSpawn = true;
 
           if (start.fallbackTarget) patch.fallbackTarget = start.fallbackTarget;
@@ -16832,6 +16982,10 @@ export class Agent extends DurableObject<Env> {
             {
               ...(speed !== undefined && { speed }),
               ...(autoFallback !== undefined && { autoFallback }),
+              ...((model !== undefined ||
+                thinkingLevel !== undefined ||
+                speed !== undefined ||
+                autoFallback !== undefined) && { followsParentSettings: false }),
 
               ...(model !== undefined && { fallback: undefined }),
 
@@ -23638,6 +23792,8 @@ export class Agent extends DurableObject<Env> {
     conversation: StreamConversation,
   ): Effect.Effect<{ error: string } | { started: true }, OperationError> {
     return Effect.gen({ self: this }, function* () {
+      yield* Effect.promise(() => this.prepareWorkerResume(conversation.id));
+
       const { connected, goModels } = yield* this.modelAccess;
 
       yield* Effect.promise(() => this.returnFromFallback(conversation.id));

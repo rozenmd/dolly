@@ -1085,6 +1085,7 @@ function ciWaitTask(
   reads: () => CiReads,
   nudgePolls: Map<string, NudgePoll>,
   subscription?: CiSubscriptionChange,
+  prepare?: (id: ConversationId) => Promise<void>,
 ) {
   return defineTask<WaitInput, { phase: "start" } | PollState, WaitResult>({
     name: "app.ci-wait",
@@ -1137,6 +1138,8 @@ function ciWaitTask(
         const conversation = await runtime.conversation(runtime.conversationId, context);
 
         if (!conversation) throw new Error("CI wait conversation missing");
+
+        if (decision.kind !== "poll") await prepare?.(runtime.conversationId);
         let rescheduled = false;
         let added: CiSubscription | undefined;
         let removed: CiSubscription | undefined;
@@ -1716,6 +1719,7 @@ function sessionTurnTask(
   watched: {
     finished(conversationId: ConversationId, target: SessionTarget, taskId: string): void;
   },
+  prepare?: (id: ConversationId) => Promise<void>,
 ) {
   return defineTask<SessionWaitInput, { phase: "watch" }, WaitResult>({
     name: "app.session-turn-wait",
@@ -1813,7 +1817,7 @@ function sessionTurnTask(
           });
         }
 
-        await deliver(harness, runtime, task.id, input, wake, context);
+        await deliver(harness, runtime, task.id, input, wake, context, prepare);
         watched.finished(runtime.conversationId, input.target, String(task.id));
       },
     },
@@ -1841,10 +1845,12 @@ async function deliver(
   input: SessionWaitInput,
   wake: { outcome: CiWaitOutcome; headline: string; detail: string },
   context: Context,
+  prepare?: (id: ConversationId) => Promise<void>,
 ) {
   const conversation = await harness.conversation(runtime.conversationId, context);
 
   if (!conversation) throw new Error("Session wait conversation missing");
+  await prepare?.(runtime.conversationId);
 
   await runtime.commit(async (tx) => {
     const waits = await tx.doc(CiWaits, runtime.conversationId);
@@ -1911,13 +1917,19 @@ export class CiWaiter {
 
     private readonly changed: (conversationId: ConversationId) => void | Promise<void> = () => {},
     private readonly subscription?: CiSubscriptionChange,
+    prepare?: (id: ConversationId) => Promise<void>,
   ) {
-    this.task = ciWaitTask(reads, this.nudgePolls, subscription);
-    this.sessionTask = sessionTurnTask(getHarness, () => this.sessions?.(), {
-      finished: (conversationId, target, taskId) => {
-        for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, conversationId, taskId);
+    this.task = ciWaitTask(reads, this.nudgePolls, subscription, prepare);
+    this.sessionTask = sessionTurnTask(
+      getHarness,
+      () => this.sessions?.(),
+      {
+        finished: (conversationId, target, taskId) => {
+          for (const id of target.remote ?? []) this.forgetRemoteWaiter(id, conversationId, taskId);
+        },
       },
-    });
+      prepare,
+    );
   }
 
   private get harness() {

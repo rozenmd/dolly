@@ -237,6 +237,7 @@ const DELIVERY = "app.child-delivery";
 export type ChildStart = Pick<WorkerSettings, "speed" | "autoFallback"> & {
   spawned?: boolean;
   ownerChiefSpawn?: true;
+  followsParentSettings?: boolean;
   fallbackTarget?: { model: string; thinkingLevel?: Effort; speed?: Speed };
 
   startedOn?: { from: string; to: string; returnThinkingLevel: Effort };
@@ -594,6 +595,35 @@ export type WorkerSettings = {
   error?: string;
 };
 
+export function resolveWorkerSettings(
+  worker: WorkerSettings,
+  agent: { model?: { modelId: string }; thinkingLevel?: string },
+  own: Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback"> | undefined,
+  ownerModel?: string,
+) {
+  const model = Schema.decodeUnknownSync(SessionModel)(
+    ownerModel ?? worker.model ?? agent.model?.modelId,
+  );
+
+  const onFallback = ownerModel === undefined && worker.startedOn !== undefined;
+  const effort = worker.thinkingLevel ?? own?.thinkingLevel;
+
+  const thinkingLevel = onFallback
+    ? fallbackEffort(model, worker.fallback?.thinkingLevel)
+    : effort === undefined
+      ? undefined
+      : normalizeEffort(model, effort);
+
+  return {
+    model,
+    thinkingLevel,
+    speed: worker.speed ?? own?.speed,
+    autoFallback: worker.autoFallback ?? own?.autoFallback,
+    onFallback,
+    effort,
+  };
+}
+
 export type ParentReport = {
   to: string;
 
@@ -652,6 +682,8 @@ export type CoordinationDeps = {
   title?: (id: ConversationId) => Promise<string | undefined>;
 
   childrenAskOwner?: (id: ConversationId) => Promise<boolean>;
+
+  prepareResume?: (id: ConversationId) => Promise<void>;
 
   workerSettings?: (id: ConversationId) => Promise<WorkerSettings>;
 
@@ -1073,27 +1105,18 @@ export class Coordination {
           }
         : undefined;
 
-    const model = yield* Schema.decodeUnknownEffect(SessionModel)(
-      owner.model ?? worker.model ?? agent.model?.modelId,
-    ).pipe(Effect.orDie);
-
-    const onFallback = owner.model === undefined && worker.startedOn !== undefined;
-
-    const effort = worker.thinkingLevel ?? own?.thinkingLevel;
-
-    const thinkingLevel = onFallback
-      ? fallbackEffort(model, worker.fallback?.thinkingLevel)
-      : effort === undefined
-        ? undefined
-        : normalizeEffort(model, effort);
-
-    const speed = worker.speed ?? own?.speed;
-    const autoFallback = worker.autoFallback ?? own?.autoFallback;
+    const { model, thinkingLevel, speed, autoFallback, onFallback, effort } = resolveWorkerSettings(
+      worker,
+      agent,
+      own,
+      owner.model,
+    );
 
     const start: ChildStart = {
       ...(speed !== undefined && { speed }),
       ...(autoFallback !== undefined && { autoFallback }),
       spawned: true,
+      followsParentSettings: owner.model === undefined,
       // SAFETY: a saved fallback effort is kept as the owner saved it; fallbackEffort checks it against the model when the fallback runs.
       ...(worker.fallback && {
         fallbackTarget: {
@@ -1618,6 +1641,9 @@ export class Coordination {
     );
 
     if (!conversation) return { ok: false as const, error: `No session with id \`${input.id}\`.` };
+
+    if (this.deps.prepareResume)
+      yield* attempt("target.prepare", () => this.deps.prepareResume!(target));
 
     const unavailable = this.deps.modelUnavailable;
 
