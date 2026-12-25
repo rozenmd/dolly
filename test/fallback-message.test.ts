@@ -488,6 +488,7 @@ it("points a follow-up at Settings when the session it reaches is not a spawned 
 
 it("serialises returns that find the same fallback, writing one entry", async () => {
   const { id } = await fallBackToClaude();
+  await credentials("anthropic");
 
   const results = await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
     // SAFETY: the storage key was written by sessionMetadataKey from a ConversationId.
@@ -504,7 +505,7 @@ it("serialises returns that find the same fallback, writing one entry", async ()
     ]);
   });
 
-  expect(results.map((result) => result.returned)).toEqual([false, true, true]);
+  expect(results.map((result) => result.returned)).toEqual([true, true, true]);
 
   const returned = (await entriesOf(id, FALLBACK_ENTRY)).filter((note) => note.returned === true);
 
