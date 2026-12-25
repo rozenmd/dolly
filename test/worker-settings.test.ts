@@ -2,9 +2,11 @@ import { env } from "cloudflare:workers";
 import { SELF, abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
+import type { SessionMetadata } from "../src/model-defaults";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { resetStorage } from "./storage";
+import { sessionObjectNameOf } from "./session-id";
 
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
 
@@ -523,3 +525,444 @@ it("refuses a spawn when the model its parent is configured on can't run, and st
     to: "claude-opus-5-5",
   });
 }, 40_000);
+
+const workerChoices = {
+  workerModel: "gpt-6-luna",
+  workerThinkingLevel: "low",
+  workerSpeed: "standard",
+  workerAutoFallback: true,
+};
+
+const changedChoices = {
+  workerModel: "gpt-6.2-sol",
+  workerThinkingLevel: "high",
+  workerSpeed: "fast",
+  workerAutoFallback: false,
+};
+
+const originalChoices = {
+  model: "gpt-6-luna",
+  thinkingLevel: "low",
+  speed: "standard",
+  autoFallback: true,
+};
+
+const updatedChoices = {
+  model: "gpt-6.2-sol",
+  thinkingLevel: "high",
+  speed: "fast",
+  autoFallback: false,
+};
+
+async function idleChild(parent: string, child: string) {
+  await expect
+    .poll(
+      async () => {
+        const response = await call(`/sessions/${parent}/children`);
+        const { children } = await response.json<{ children: { id: string; state: string }[] }>();
+
+        return children.find((candidate) => candidate.id === child)?.state;
+      },
+      { timeout: 20_000 },
+    )
+    .toBe("idle");
+}
+
+async function nextTurn(parent: string, child: string) {
+  const response = await call(`/sessions/${parent}/children/${child}/messages`, "POST", {
+    content: "Continue worker task",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(response.status).toBe(202);
+  await idleChild(parent, child);
+}
+
+it("refreshes all inherited worker choices at the next turn, not when the parent changes", async () => {
+  const parent = await root({});
+  expect((await configure(parent, workerChoices)).status).toBe(200);
+  const child = (await spawn(parent)).id;
+  await idleChild(parent, child);
+  expect(await listed(child)).toMatchObject(originalChoices);
+
+  expect((await configure(parent, changedChoices)).status).toBe(200);
+  expect(await listed(child)).toMatchObject(originalChoices);
+  await nextTurn(parent, child);
+  expect(await listed(child)).toMatchObject(updatedChoices);
+}, 40_000);
+
+it.each([
+  ["model", { model: "gpt-6.2-astra" }, { ...originalChoices, model: "gpt-6.2-astra" }],
+  ["effort", { thinkingLevel: "medium" }, { ...originalChoices, thinkingLevel: "medium" }],
+  ["speed", { speed: "fast" }, { ...originalChoices, speed: "fast" }],
+  ["autoFallback", { autoFallback: false }, { ...originalChoices, autoFallback: false }],
+])(
+  "an explicit %s choice opts the entire worker out of inheritance",
+  async (_, choice, expected) => {
+    const parent = await root({});
+    expect((await configure(parent, workerChoices)).status).toBe(200);
+    const child = (await spawn(parent)).id;
+    await idleChild(parent, child);
+    expect((await configure(child, choice)).status).toBe(200);
+    expect(await listed(child)).toMatchObject(expected);
+    expect((await configure(parent, changedChoices)).status).toBe(200);
+    await nextTurn(parent, child);
+    expect(await listed(child)).toMatchObject(expected);
+  },
+  40_000,
+);
+
+it("an explicitly chosen spawn model opts the whole worker out of future inheritance", async () => {
+  const parent = await root({});
+  expect((await configure(parent, workerChoices)).status).toBe(200);
+  const child = (await spawn(parent, "gpt-6.2-astra")).id;
+  await idleChild(parent, child);
+  const before = await listed(child);
+  expect(before.model).toBe("gpt-6.2-astra");
+  expect((await configure(parent, changedChoices)).status).toBe(200);
+  await nextTurn(parent, child);
+  expect(await listed(child)).toMatchObject({
+    model: before.model,
+    thinkingLevel: before.thinkingLevel,
+    speed: before.speed,
+    autoFallback: before.autoFallback,
+  });
+}, 40_000);
+
+it.each([false, true])(
+  "a grandchild follows its direct parent, not its grandparent (homed: %s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    const parent = await root({});
+    expect((await configure(parent, workerChoices)).status).toBe(200);
+    const child = (await spawn(parent)).id;
+    await idleChild(parent, child);
+    expect((await configure(child, workerChoices)).status).toBe(200);
+    const grandchild = (await spawn(child)).id;
+    await idleChild(child, grandchild);
+
+    if (homed) await remoteListed(grandchild);
+    expect((await configure(parent, changedChoices)).status).toBe(200);
+    await nextTurn(child, grandchild);
+    await expect.poll(() => listed(grandchild), { timeout: 15_000 }).toMatchObject(originalChoices);
+    expect((await configure(child, changedChoices)).status).toBe(200);
+    await nextTurn(child, grandchild);
+    await expect.poll(() => listed(grandchild), { timeout: 15_000 }).toMatchObject(updatedChoices);
+  },
+  60_000,
+);
+
+it("a legacy worker explicitly changed by the owner stops following even when its model matches the spawn snapshot", async () => {
+  const parent = await root({});
+  expect((await configure(parent, workerChoices)).status).toBe(200);
+  const child = (await spawn(parent)).id;
+  await idleChild(parent, child);
+  await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
+    const conversation = (await state.storage.get<string>(`session:${child}`)) ?? child;
+    const key = `session-meta:${conversation}`;
+
+    const metadata = await state.storage.get<SessionMetadata & { followsParentSettings?: boolean }>(
+      key,
+    );
+
+    expect(metadata).toBeDefined();
+
+    if (!metadata) throw new Error("Missing worker metadata");
+
+    delete metadata.followsParentSettings;
+    await state.storage.put(key, metadata);
+  });
+  expect((await configure(child, { speed: "fast" })).status).toBe(200);
+  expect((await configure(parent, changedChoices)).status).toBe(200);
+  await nextTurn(parent, child);
+  expect(await listed(child)).toMatchObject({ ...originalChoices, speed: "fast" });
+}, 40_000);
+
+it("refreshes a separately hosted worker from its parent's settings on the next turn", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(true);
+  const parent = await root({});
+  expect((await configure(parent, workerChoices)).status).toBe(200);
+  const child = (await spawn(parent)).id;
+  await idleChild(parent, child);
+  await expect
+    .poll(async () => (await env.AGENT.getByName("owner").remoteFact(child)) !== undefined, {
+      timeout: 15_000,
+    })
+    .toBe(true);
+  expect(await listed(child)).toMatchObject(originalChoices);
+  expect((await configure(parent, changedChoices)).status).toBe(200);
+  expect(await listed(child)).toMatchObject(originalChoices);
+  await nextTurn(parent, child);
+  await expect.poll(() => listed(child), { timeout: 15_000 }).toMatchObject(updatedChoices);
+}, 40_000);
+
+it("follows the settings of an archived parent", async () => {
+  const parent = await root({});
+  expect((await configure(parent, workerChoices)).status).toBe(200);
+  const child = (await spawn(parent)).id;
+  await idleChild(parent, child);
+  expect((await configure(parent, changedChoices)).status).toBe(200);
+  expect((await call(`/sessions/${parent}`, "PUT", { archived: true })).status).toBe(200);
+  expect(
+    (
+      await call(`/sessions/${child}/messages`, "POST", {
+        content: "Continue",
+        requestId: crypto.randomUUID(),
+      })
+    ).status,
+  ).toBe(202);
+  await idleChild(parent, child);
+  expect(await listed(child)).toMatchObject(updatedChoices);
+}, 40_000);
+
+function codexReply() {
+  const item = {
+    type: "message",
+    id: "msg_worker",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text: "First turn completed", annotations: [] }],
+  };
+
+  const events = [
+    {
+      type: "response.created",
+      response: { id: "resp_worker", status: "in_progress", output: [] },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_worker",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+      },
+    },
+  ];
+
+  return new Response(
+    events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+it.each([400, 402])(
+  "ends the worker turn and notifies the parent when the newly inherited model returns %s",
+  async (status) => {
+    const models: string[] = [];
+
+    mockFetch(async (_, init) => {
+      const body = Schema.decodeUnknownSync(RequestBody)(await new Response(init?.body).text());
+
+      models.push(body.model);
+
+      if (body.model === "gpt-6.2-sol")
+        return Response.json({ error: { message: "Provider rejected this model" } }, { status });
+
+      return codexReply();
+    });
+
+    const parent = await root({});
+
+    expect((await configure(parent, { ...workerChoices, workerAutoFallback: false })).status).toBe(
+      200,
+    );
+    const child = (await spawn(parent)).id;
+
+    await idleChild(parent, child);
+    expect(await listed(child)).toMatchObject({ model: "gpt-6-luna" });
+    expect((await configure(parent, { ...changedChoices, workerAutoFallback: false })).status).toBe(
+      200,
+    );
+
+    const response = await call(`/sessions/${parent}/children/${child}/messages`, "POST", {
+      content: "Try the newly selected model",
+      requestId: crypto.randomUUID(),
+    });
+
+    expect(response.status).toBe(202);
+    await expect.poll(() => models.includes("gpt-6.2-sol"), { timeout: 15_000 }).toBe(true);
+    await expect
+      .poll(
+        async () =>
+          (await (await call(`/sessions/${parent}/children/${child}`)).json<{ state: string }>())
+            .state,
+        { timeout: 15_000 },
+      )
+      .toBe("error");
+    await expect
+      .poll(async () => JSON.stringify(await (await call(`/sessions/${parent}`)).json()), {
+        timeout: 15_000,
+      })
+      .toContain(`Worker task \`${child}\` ended in error without reporting back.`);
+  },
+  40_000,
+);
+
+async function remoteListed(id: string) {
+  await expect
+    .poll(async () => (await env.AGENT.getByName("owner").remoteFact(id)) !== undefined, {
+      timeout: 15_000,
+    })
+    .toBe(true);
+}
+
+async function makeLegacy(child: string, homed: boolean) {
+  const name = homed ? sessionObjectNameOf(child) : "owner";
+
+  await runInDurableObject(env.AGENT.getByName(name), async (agent, state) => {
+    const conversation = homed
+      ? agent["adopted"]?.conversation
+      : ((await state.storage.get<string>(`session:${child}`)) ?? child);
+
+    if (conversation === undefined) throw new Error("Missing worker conversation");
+
+    const key = `session-meta:${conversation}`;
+    const metadata = await state.storage.get<SessionMetadata>(key);
+
+    if (!metadata) throw new Error("Missing worker metadata");
+
+    delete metadata.followsParentSettings;
+    await state.storage.put(key, metadata);
+  });
+}
+
+it.each([false, true])(
+  "legacy worker follows two consecutive model and effort changes (homed: %s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    const parent = await root({});
+    expect((await configure(parent, workerChoices)).status).toBe(200);
+    const child = (await spawn(parent)).id;
+    await idleChild(parent, child);
+
+    if (homed) await remoteListed(child);
+    await makeLegacy(child, homed);
+    expect((await configure(parent, changedChoices)).status).toBe(200);
+    await nextTurn(parent, child);
+    await expect.poll(() => listed(child), { timeout: 15_000 }).toMatchObject(updatedChoices);
+    expect((await configure(parent, workerChoices)).status).toBe(200);
+    await nextTurn(parent, child);
+    await expect.poll(() => listed(child), { timeout: 15_000 }).toMatchObject(originalChoices);
+  },
+  60_000,
+);
+
+it.each([false, true])(
+  "owner override wins over a concurrent worker resume and remains pinned (homed: %s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    const parent = await root({});
+    expect((await configure(parent, workerChoices)).status).toBe(200);
+    const child = (await spawn(parent)).id;
+    await idleChild(parent, child);
+
+    if (homed) await remoteListed(child);
+    expect((await configure(parent, changedChoices)).status).toBe(200);
+
+    const [resume, override] = await Promise.all([
+      call(`/sessions/${parent}/children/${child}/messages`, "POST", {
+        content: "Concurrent resume",
+        requestId: crypto.randomUUID(),
+      }),
+      configure(child, {
+        model: "gpt-6.2-astra",
+        thinkingLevel: "low",
+        speed: "standard",
+        autoFallback: true,
+      }),
+    ]);
+
+    expect(resume.status).toBe(202);
+    expect(override.status).toBe(200);
+    await idleChild(parent, child);
+    await nextTurn(parent, child);
+    await expect
+      .poll(() => listed(child), { timeout: 15_000 })
+      .toMatchObject({
+        model: "gpt-6.2-astra",
+        thinkingLevel: "low",
+        speed: "standard",
+        autoFallback: true,
+      });
+  },
+  60_000,
+);
+
+it.each([false, true])(
+  "normalizes inherited effort when the parent switches the worker model (homed: %s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    const parent = await root({});
+    expect(
+      (await configure(parent, { workerModel: "gpt-6-luna", workerThinkingLevel: "off" })).status,
+    ).toBe(200);
+    const child = (await spawn(parent)).id;
+    await idleChild(parent, child);
+
+    if (homed) await remoteListed(child);
+    expect(await listed(child)).toMatchObject({ model: "gpt-6-luna", thinkingLevel: "off" });
+    expect((await configure(parent, { workerModel: "gpt-6.2-sol" })).status).toBe(200);
+    await nextTurn(parent, child);
+    await expect
+      .poll(() => listed(child), { timeout: 15_000 })
+      .toMatchObject({
+        model: "gpt-6.2-sol",
+        thinkingLevel: "high",
+      });
+  },
+  60_000,
+);
+
+it.each([false, true])(
+  "preserves a worker retitle during a concurrent parent-driven resume (homed: %s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    const parent = await root({});
+    expect((await configure(parent, workerChoices)).status).toBe(200);
+    const child = (await spawn(parent)).id;
+    await idleChild(parent, child);
+
+    if (homed) await remoteListed(child);
+    expect((await configure(parent, changedChoices)).status).toBe(200);
+
+    const [resume, changed] = await Promise.all([
+      call(`/sessions/${parent}/children/${child}/messages`, "POST", {
+        content: "Resume while owner updates worker",
+        requestId: crypto.randomUUID(),
+      }),
+      call(`/sessions/${child}/title`, "PUT", { title: "Owner's worker title" }),
+    ]);
+
+    expect(resume.status).toBe(202);
+    expect(changed.status).toBe(200);
+    await idleChild(parent, child);
+
+    const expected = { title: "Owner's worker title" };
+
+    await expect
+      .poll(
+        async () => {
+          const response = await call("/sessions?scope=all");
+
+          const sessions = await response.json<
+            {
+              id: string;
+              archived?: boolean;
+              title?: string;
+              model?: string;
+              thinkingLevel?: string;
+              speed?: string;
+              autoFallback?: boolean;
+            }[]
+          >();
+
+          return sessions.find((session) => session.id === child);
+        },
+        { timeout: 15_000 },
+      )
+      .toMatchObject({ ...expected, ...updatedChoices });
+  },
+  60_000,
+);
