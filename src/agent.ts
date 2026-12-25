@@ -100,6 +100,7 @@ import {
   notOwnTask,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
+  resolveWorkerSettings,
   SessionIndex,
   transcriptTail,
   type ChildStart,
@@ -155,7 +156,7 @@ import {
   type StatusFromAnswer,
 } from "./session-remote";
 import { PREFERENCES_KEY, PreferencesChange, StoredPreference, withDefaults } from "./preferences";
-import { Scheduler, SCHEDULE_TOOL_NAMES, ScheduledPrompts, scheduleTasks } from "./schedule";
+import { Scheduler, SCHEDULE_TOOL_NAMES, ScheduledPrompts, scheduledPromptTask } from "./schedule";
 import { CI_WAIT_TOOL_NAMES, CiWaiter, CiWaits } from "./ci-wait";
 import { DraftWatch, DRAFT_WATCH_INTERVAL, stuckPulls, stuckReason } from "./pull-watch";
 import {
@@ -2376,6 +2377,19 @@ const TURN_KEEPALIVE_MAX_MS = 70 * 60_000;
 
 type RedactedView<T> = { value: T; redacted: Set<string> };
 
+function childStartedFallback(
+  start: NonNullable<ChildStart["startedOn"]>,
+  target?: ChildStart["fallbackTarget"],
+) {
+  return fallbackStart(
+    start.from,
+    start.to,
+    "unavailable",
+    start.returnThinkingLevel,
+    target?.speed,
+  );
+}
+
 export class Agent extends DurableObject<Env> {
   private readonly role: "owner" | "session" =
     this.ctx.id.name !== undefined && publicIdOf(this.ctx.id.name) !== undefined
@@ -3002,6 +3016,7 @@ export class Agent extends DurableObject<Env> {
           return accepted;
         }
       : undefined,
+    (id) => this.prepareWorkerResume(id),
   );
 
   private readonly coordination = new Coordination(() => this.harness, {
@@ -3075,6 +3090,7 @@ export class Agent extends DurableObject<Env> {
     alias: (id) => this.ctx.storage.get<ConversationId>(`session:${id}`),
     childrenAskOwner: async (id) =>
       isChiefConversation(await this.ctx.storage.get<ChiefRecord>(CHIEF_KEY), id),
+    prepareResume: (id) => this.prepareWorkerResume(id),
     workerSettings: (id) => this.workerSettings(id),
 
     ownSettings: (id) => this.ownSettings(id),
@@ -6786,6 +6802,8 @@ export class Agent extends DurableObject<Env> {
 
     if (conversation === undefined) return { ok: false, error: noSuchSession(toId) };
 
+    await this.prepareWorkerResume(target);
+
     try {
       const { connected, goModels } = await Effect.runPromise(this.modelAccess);
       const agent = await conversation.agent(BACKGROUND_CONTEXT);
@@ -7111,6 +7129,8 @@ export class Agent extends DurableObject<Env> {
     const secrets = await this.titleSecrets();
 
     const now = Date.now();
+
+    await this.prepareWorkerResume(parent.id);
 
     const delivered = await parent.commit(async (tx) => {
       const state = await tx.doc(Children, parent.id);
@@ -8275,6 +8295,8 @@ export class Agent extends DurableObject<Env> {
 
           if (unavailable) return { ok: false as const, error: unavailable };
         }
+
+        yield* Effect.promise(() => this.prepareWorkerResume(adopted.conversation));
 
         const status = yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
@@ -11506,7 +11528,7 @@ export class Agent extends DurableObject<Env> {
       sections: [...this.instructionPromptSections],
       tasks: [
         ...coordination.tasks,
-        ...scheduleTasks,
+        scheduledPromptTask((id) => this.prepareWorkerResume(id)),
         AutomationRunTask,
         this.ciWaiter.task,
         this.ciWaiter.sessionTask,
@@ -16278,7 +16300,7 @@ export class Agent extends DurableObject<Env> {
         this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
       );
 
-      if (!conversation) return;
+      if (!conversation) return false;
 
       yield* attempt("session.model.notice", () =>
         conversation.submit(
@@ -16286,7 +16308,9 @@ export class Agent extends DurableObject<Env> {
           BACKGROUND_CONTEXT,
         ),
       );
-    }).pipe(Effect.ignore);
+
+      return true;
+    }).pipe(Effect.catch(() => Effect.succeed(false)));
   }
 
   private async returnFromFallback(
@@ -16308,7 +16332,7 @@ export class Agent extends DurableObject<Env> {
 
     let run: Promise<FallbackReturn>;
 
-    run = this.runFallbackReturn(conversationId, now, because).finally(() => {
+    run = this.runFallbackReturn(conversationId, now).finally(() => {
       if (this.fallbackReturning.get(key) === run) this.fallbackReturning.delete(key);
     });
     this.fallbackReturning.set(key, run);
@@ -16316,10 +16340,15 @@ export class Agent extends DurableObject<Env> {
     return run;
   }
 
-  private async runFallbackReturn(
+  private runFallbackReturn(conversationId: ConversationId, now: number): Promise<FallbackReturn> {
+    return this.withWorkerSettingsPermit(conversationId, () =>
+      this.runFallbackReturnLocked(conversationId, now),
+    );
+  }
+
+  private async runFallbackReturnLocked(
     conversationId: ConversationId,
     now: number,
-    because?: string,
   ): Promise<FallbackReturn> {
     const key = String(conversationId);
 
@@ -16336,13 +16365,97 @@ export class Agent extends DurableObject<Env> {
         return { returned: false } satisfies FallbackReturn;
       }
 
-      if (state.returnAt > now && because === undefined) {
-        this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
+      const clear = () =>
+        Effect.gen({ self: this }, function* () {
+          const cleared = yield* attempt("session.fallback.return.clear", () =>
+            this.ctx.storage.transaction(async (tx) => {
+              const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
+
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              await tx.put(sessionMetadataKey(conversationId), { ...latest, fallback: undefined });
+              await tx.delete(fallbackReturnKey(conversationId));
+
+              return true;
+            }),
+          );
+
+          if (cleared) {
+            this.fallbackReturns.delete(key);
+            yield* Effect.promise(() => this.rowsChanged("writer:metadata", [key]));
+          }
+        });
+
+      const retry = () =>
+        Effect.gen({ self: this }, function* () {
+          const at = Math.max(Date.now(), now) + 5_000;
+
+          const retained = yield* attempt("session.fallback.return.retry", () =>
+            this.ctx.storage.transaction(async (tx) => {
+              const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
+
+              if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+              await tx.put(fallbackReturnKey(conversationId), at);
+
+              return true;
+            }),
+          );
+
+          if (retained) {
+            this.fallbackReturns.set(key, { id: conversationId, at });
+            yield* this.arm({ active: true });
+          }
+        });
+
+      const conversation = yield* attempt("pi.conversation.read", () =>
+        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      );
+
+      if (!conversation) {
+        yield* clear();
+
+        return { returned: false, state } satisfies FallbackReturn;
+      }
+
+      const busy = yield* attempt("session.fallback.busy", () =>
+        this.harness.commit((tx) => isWorking(tx, conversationId), BACKGROUND_CONTEXT),
+      );
+
+      const agent = yield* attempt("session.fallback.model", () =>
+        conversation.agent(BACKGROUND_CONTEXT),
+      );
+
+      if (agent.model?.modelId !== state.to) {
+        yield* clear();
 
         return { returned: false, state } satisfies FallbackReturn;
       }
 
       const { connected, goModels } = yield* this.modelAccess;
+      const unusable = modelUnavailable(state.to, connected, goModels);
+      const reason = unusable;
+
+      if (state.returnAt > now && reason === undefined) {
+        const retained = yield* attempt("session.fallback.return.defer", () =>
+          this.ctx.storage.transaction(async (tx) => {
+            const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
+
+            if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+            await tx.put(fallbackReturnKey(conversationId), state.returnAt);
+
+            return true;
+          }),
+        );
+
+        if (retained) this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
+
+        return { returned: false, state } satisfies FallbackReturn;
+      }
+
+      if (busy) {
+        yield* retry();
+
+        return { returned: false, state } satisfies FallbackReturn;
+      }
 
       if (!modelAvailable(state.from, connected, goModels)) {
         const returnAt = now + UNAVAILABLE_RETURN_MS;
@@ -16354,25 +16467,34 @@ export class Agent extends DurableObject<Env> {
         return { returned: false, state: waiting } satisfies FallbackReturn;
       }
 
-      const conversation = yield* attempt("pi.conversation.read", () =>
-        this.harness.conversation(conversationId, BACKGROUND_CONTEXT),
+      const configured = yield* attempt("pi.session.configure", () =>
+        conversation.commit(async (tx) => {
+          const latest = await this.ctx.storage.get<SessionMetadata>(
+            sessionMetadataKey(conversationId),
+          );
+
+          if (
+            JSON.stringify(latest?.fallback) !== JSON.stringify(state) ||
+            (await isWorking(tx, conversationId)) ||
+            (await tx.doc(AgentDoc, conversationId)).model?.modelId !== state.to
+          )
+            return false;
+
+          await configure(tx, conversationId, {
+            model: { provider: modelProvider(state.from), modelId: state.from },
+            thinkingLevel: state.returnThinkingLevel,
+          });
+
+          return true;
+        }, BACKGROUND_CONTEXT),
       );
 
-      if (!conversation) {
-        this.fallbackReturns.delete(key);
+      if (!configured) {
+        yield* retry();
 
         return { returned: false, state } satisfies FallbackReturn;
       }
 
-      yield* attempt("pi.session.configure", () =>
-        conversation.configure(
-          {
-            model: { provider: modelProvider(state.from), modelId: state.from },
-            thinkingLevel: state.returnThinkingLevel,
-          },
-          BACKGROUND_CONTEXT,
-        ),
-      );
       yield* this.patchSessionMetadata(conversationId, { fallback: undefined }, undefined, true);
       this.fallbackReturns.delete(key);
       yield* attempt("session.fallback.note", () =>
@@ -16381,12 +16503,12 @@ export class Agent extends DurableObject<Env> {
             type: "write",
             entry: {
               kind: FALLBACK_ENTRY,
-              data: because
+              data: reason
                 ? {
                     from: state.to,
                     to: state.from,
                     returned: true,
-                    text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${state.to} can't run: ${because}.`,
+                    text: `Returned from ${state.to} to ${state.from} at ${state.returnThinkingLevel} effort, the model you chose, because ${state.to} can't run: ${reason}.`,
                   }
                 : returnEntry(state),
             },
@@ -16409,6 +16531,268 @@ export class Agent extends DurableObject<Env> {
         ),
       ),
     );
+  }
+
+  async workerSettingsSnapshot(parentId: string, childId: string) {
+    const parent = Option.getOrUndefined(await Effect.runPromise(this.conversation(parentId)));
+
+    if (!parent) return undefined;
+
+    const [agent, worker, metadata, children, owner] = await Promise.all([
+      parent.agent(BACKGROUND_CONTEXT),
+      this.workerSettings(parent.id),
+      Effect.runPromise(this.sessionMetadata(parent.id)),
+      this.harness.snapshot(Children, parent.id, BACKGROUND_CONTEXT),
+      this.harness.commit(
+        async (tx) => (await tx.conversation(parent.id))?.owner?.conversationId,
+        BACKGROUND_CONTEXT,
+      ),
+    ]);
+
+    const own =
+      metadata?.spawned === true || owner !== undefined
+        ? { thinkingLevel: agent.thinkingLevel, ...(await this.ownSettings(parent.id)) }
+        : undefined;
+
+    const snapshot = Object.values(children?.children ?? {}).find(
+      (child) => String(child.id) === childId,
+    )?.model;
+
+    return {
+      agent: { model: agent.model, thinkingLevel: agent.thinkingLevel },
+      worker,
+      own,
+      snapshot,
+    };
+  }
+
+  private readonly workerSettingsPermits = new Map<
+    string,
+    { permit: ReturnType<typeof Semaphore.makeUnsafe>; users: number }
+  >();
+
+  private withWorkerSettingsPermit<T>(id: ConversationId, work: () => Promise<T>) {
+    const key = String(id);
+    let entry = this.workerSettingsPermits.get(key);
+
+    if (!entry) {
+      entry = { permit: Semaphore.makeUnsafe(1), users: 0 };
+      this.workerSettingsPermits.set(key, entry);
+    }
+
+    const held = entry;
+    held.users += 1;
+
+    return Effect.runPromise(held.permit.withPermit(Effect.promise(work))).finally(() => {
+      held.users -= 1;
+
+      if (!held.users) this.workerSettingsPermits.delete(key);
+    });
+  }
+
+  private prepareWorkerResume(id: ConversationId) {
+    return this.withWorkerSettingsPermit(id, () => this.prepareWorkerResumeLocked(id));
+  }
+
+  private async prepareWorkerResumeLocked(id: ConversationId) {
+    try {
+      const metadata = await Effect.runPromise(this.sessionMetadata(id));
+
+      if (!metadata?.spawned || metadata.followsParentSettings === false) return;
+
+      const busy = await this.harness.commit((tx) => isWorking(tx, id), BACKGROUND_CONTEXT);
+
+      if (busy) return;
+
+      const conversation = await this.harness.conversation(id, BACKGROUND_CONTEXT);
+
+      if (!conversation) return;
+
+      const current = await conversation.agent(BACKGROUND_CONTEXT);
+      const adopted = this.role === "session" ? this.adopted : undefined;
+
+      const parent =
+        adopted?.parentPublicId ??
+        (await this.harness.commit(
+          async (tx) => (await tx.conversation(id))?.owner?.conversationId,
+          BACKGROUND_CONTEXT,
+        ));
+
+      if (parent === undefined) throw new Error("Parent not found");
+
+      const child = adopted?.publicId ?? String(id);
+      const remote = adopted?.parentPublicId !== undefined;
+      const parsedParent = parsePublicId(String(parent));
+
+      const snapshot = await bounded(
+        remote
+          ? this.env.AGENT.getByName(
+              parsedParent && isObjectSessionId(parsedParent)
+                ? sessionObjectName(parsedParent)
+                : "owner",
+            ).workerSettingsSnapshot(String(parent), child)
+          : this.workerSettingsSnapshot(String(parent), child),
+        1500,
+      );
+
+      if (!snapshot) throw new Error("Parent not found");
+
+      if (
+        metadata.followsParentSettings === undefined &&
+        (snapshot.snapshot === undefined || snapshot.snapshot !== current.model?.modelId)
+      )
+        return;
+
+      if (snapshot.worker.error && !snapshot.worker.model) throw new Error(snapshot.worker.error);
+
+      const resolved = resolveWorkerSettings(snapshot.worker, snapshot.agent, snapshot.own);
+
+      const { connected, goModels } = await Effect.runPromise(this.modelAccess);
+
+      const unavailable =
+        snapshot.worker.error ?? modelUnavailable(resolved.model, connected, goModels);
+
+      const fallbackTarget = snapshot.worker.fallback
+        ? {
+            model: snapshot.worker.fallback.model,
+            ...(snapshot.worker.fallback.thinkingLevel && {
+              thinkingLevel: fallbackEffort(
+                snapshot.worker.fallback.model,
+                snapshot.worker.fallback.thinkingLevel,
+              ),
+            }),
+            ...(snapshot.worker.fallback.speed && { speed: snapshot.worker.fallback.speed }),
+          }
+        : undefined;
+
+      const startedOn = resolved.onFallback && snapshot.worker.startedOn;
+      const preferred = startedOn ? startedOn.from : resolved.model;
+
+      const keepFallback =
+        metadata.fallback !== undefined &&
+        (unavailable !== undefined || metadata.fallback.from === preferred) &&
+        metadata.fallback.to === current.model?.modelId;
+
+      const targetModel =
+        unavailable !== undefined || keepFallback
+          ? (current.model?.modelId ?? resolved.model)
+          : resolved.model;
+
+      const changedModel = current.model?.modelId !== targetModel;
+
+      const defaults = await Effect.runPromise(this.storedDefaults());
+      const returnEffort = resolved.effort ?? defaults.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
+
+      const thinkingLevel = keepFallback
+        ? fallbackEffort(targetModel, fallbackTarget?.thinkingLevel)
+        : normalizeEffort(
+            targetModel,
+            unavailable ? returnEffort : (resolved.thinkingLevel ?? returnEffort),
+          );
+
+      const nextFallback =
+        keepFallback && metadata.fallback
+          ? {
+              ...metadata.fallback,
+              returnThinkingLevel: normalizeEffort(metadata.fallback.from, returnEffort),
+              speed: fallbackTarget?.speed ?? DEFAULT_SPEED,
+            }
+          : startedOn && unavailable === undefined
+            ? childStartedFallback(
+                {
+                  from: startedOn.from,
+                  to: resolved.model,
+                  returnThinkingLevel: normalizeEffort(startedOn.from, returnEffort),
+                },
+                fallbackTarget,
+              )
+            : undefined;
+
+      const resetFallback =
+        keepFallback ||
+        (unavailable === undefined &&
+          (changedModel || metadata.fallback !== undefined || !!startedOn));
+
+      let noteUnavailable = false;
+
+      const configured = await conversation.commit(async (tx) => {
+        if (await isWorking(tx, id)) return false;
+
+        const key = sessionMetadataKey(id);
+
+        const accepted = await this.ctx.storage.transaction(async (storage) => {
+          const latest = await storage.get<SessionMetadata>(key);
+
+          if (!latest || latest.followsParentSettings === false) return false;
+
+          if (JSON.stringify(latest.fallback) !== JSON.stringify(metadata.fallback)) return false;
+
+          noteUnavailable =
+            unavailable !== undefined && latest.unavailableWorkerModel !== resolved.model;
+
+          await storage.put(key, {
+            ...latest,
+            speed: resolved.speed,
+            autoFallback: resolved.autoFallback,
+            fallbackTarget,
+            ...(unavailable === undefined && { unavailableWorkerModel: undefined }),
+            ...(latest.followsParentSettings === undefined && { followsParentSettings: true }),
+            ...(resetFallback && { fallback: nextFallback }),
+          } satisfies SessionMetadata);
+
+          if (resetFallback && !keepFallback) {
+            if (nextFallback) await storage.put(fallbackReturnKey(id), nextFallback.returnAt);
+            else await storage.delete(fallbackReturnKey(id));
+          }
+
+          return true;
+        });
+
+        if (!accepted) return false;
+
+        if (changedModel || thinkingLevel !== current.thinkingLevel)
+          await configure(tx, id, {
+            model: { provider: modelProvider(targetModel), modelId: targetModel },
+            thinkingLevel,
+          });
+
+        return true;
+      }, BACKGROUND_CONTEXT);
+
+      if (!configured) return;
+      await this.rowsChanged("writer:metadata", [String(id)]);
+
+      if (noteUnavailable && unavailable) {
+        const noted = await Effect.runPromise(
+          this.noticeEntry(
+            id,
+            resolved.model,
+            `Workers model ${resolved.model} isn't available (${unavailable}); staying on ${targetModel}.`,
+          ),
+        );
+
+        if (noted)
+          await Effect.runPromise(
+            this.patchSessionMetadata(id, { unavailableWorkerModel: resolved.model }),
+          );
+      }
+
+      if (resetFallback && !keepFallback) {
+        if (nextFallback) {
+          this.fallbackReturns.set(String(id), { id, at: nextFallback.returnAt });
+
+          await Effect.runPromise(this.fallbackNote(id, nextFallback, thinkingLevel));
+          await Effect.runPromise(this.arm({ active: true }));
+        } else {
+          this.fallbackReturns.delete(String(id));
+        }
+      }
+    } catch (error) {
+      console.warn("worker_settings_resume_failed", {
+        event: "worker_settings_resume_failed",
+        ...exceptionDetails(error),
+      });
+    }
   }
 
   private workerSettings(conversationId: ConversationId): Promise<WorkerSettings> {
@@ -16444,7 +16828,8 @@ export class Agent extends DurableObject<Env> {
           autoFallback,
         );
 
-        if ("error" in start) return { ...settings, error: start.error } satisfies WorkerSettings;
+        if ("error" in start)
+          return { ...settings, model: configured, error: start.error } satisfies WorkerSettings;
 
         return {
           ...settings,
@@ -16651,19 +17036,16 @@ export class Agent extends DurableObject<Env> {
         if (start.spawned && metadata?.spawned === undefined) {
           patch.spawned = true;
 
+          if (start.followsParentSettings !== undefined)
+            patch.followsParentSettings = start.followsParentSettings;
+
           if (start.ownerChiefSpawn === true) patch.ownerChiefSpawn = true;
 
           if (start.fallbackTarget) patch.fallbackTarget = start.fallbackTarget;
         }
 
         if (start.startedOn && metadata?.fallback === undefined) {
-          const state = fallbackStart(
-            start.startedOn.from,
-            start.startedOn.to,
-            "unavailable",
-            start.startedOn.returnThinkingLevel,
-            start.fallbackTarget?.speed,
-          );
+          const state = childStartedFallback(start.startedOn, start.fallbackTarget);
 
           patch.fallback = state;
           this.fallbackReturns.set(String(id), { id, at: state.returnAt });
@@ -16721,7 +17103,15 @@ export class Agent extends DurableObject<Env> {
   };
 
   configureSession(id: string, settings: typeof SessionSettings.Type) {
-    return this.rows.scopeOuter("route:other", () => this.applySessionSettings(id, settings));
+    return this.rows.scopeOuter("route:other", async () => {
+      const conversation = Option.getOrUndefined(await Effect.runPromise(this.conversation(id)));
+
+      if (!conversation) return undefined;
+
+      return this.withWorkerSettingsPermit(conversation.id, () =>
+        this.applySessionSettings(id, settings),
+      );
+    });
   }
 
   private applySessionSettings(id: string, settings: typeof SessionSettings.Type) {
@@ -16805,6 +17195,14 @@ export class Agent extends DurableObject<Env> {
               })
             : undefined;
 
+        if (
+          model !== undefined ||
+          thinkingLevel !== undefined ||
+          speed !== undefined ||
+          autoFallback !== undefined
+        )
+          yield* this.patchSessionMetadata(conversation.value.id, { followsParentSettings: false });
+
         if (level !== undefined)
           yield* attempt("pi.session.configure", () =>
             conversation.value.configure(
@@ -16832,6 +17230,10 @@ export class Agent extends DurableObject<Env> {
             {
               ...(speed !== undefined && { speed }),
               ...(autoFallback !== undefined && { autoFallback }),
+              ...((model !== undefined ||
+                thinkingLevel !== undefined ||
+                speed !== undefined ||
+                autoFallback !== undefined) && { followsParentSettings: false }),
 
               ...(model !== undefined && { fallback: undefined }),
 
@@ -23638,6 +24040,8 @@ export class Agent extends DurableObject<Env> {
     conversation: StreamConversation,
   ): Effect.Effect<{ error: string } | { started: true }, OperationError> {
     return Effect.gen({ self: this }, function* () {
+      yield* Effect.promise(() => this.prepareWorkerResume(conversation.id));
+
       const { connected, goModels } = yield* this.modelAccess;
 
       yield* Effect.promise(() => this.returnFromFallback(conversation.id));

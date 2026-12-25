@@ -1519,7 +1519,7 @@ async function listedSettings(id: string) {
   };
 }
 
-it("spawns children on the session's worker model unless the owner's request names one, for new spawns only", async () => {
+it("follows the parent's worker model on resume unless the owner chose a spawn model", async () => {
   mockFetch(async () => answer());
   const parent = await root();
   const own = (await listed(parent)).model;
@@ -1551,7 +1551,7 @@ it("spawns children on the session's worker model unless the owner's request nam
 
   expect(followUp.status).toBe(202);
   await idle(parent, worker.id);
-  expect((await listed(worker.id)).model).toBe("gpt-6-sol");
+  expect((await listed(worker.id)).model).toBe("gpt-6.2-astra");
   expect((await listed(inherited.id)).model).toBe(own);
   expect((await spawn(parent, "Next")).model).toBe("gpt-6.2-astra");
 

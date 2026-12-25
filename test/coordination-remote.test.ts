@@ -448,7 +448,7 @@ it("creates the child in its own session object when the setting is on, and reco
   expect(input?.workspace.workspace).toBeUndefined();
   expect(input?.workspace.keepsAskOwner).toBe(false);
   expect(input?.workspace.title).toBe("Child prompt");
-  expect(input?.workspace.start).toEqual({ spawned: true });
+  expect(input?.workspace.start).toEqual({ spawned: true, followsParentSettings: true });
   expect(input?.workspace.tools).toBeUndefined();
 
   expect(await childrenOfParent(conversation)).toEqual({

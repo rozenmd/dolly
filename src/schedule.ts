@@ -45,52 +45,53 @@ export const ScheduledPrompts = defineDoc<{ pending: Record<string, Scheduled> }
 
 const iso = (at: number) => new Date(at).toISOString();
 
-const ScheduledPrompt = defineTask<
-  ScheduleInput,
-  { phase: "wait" } | { phase: "deliver" },
-  ScheduleResult
->({
-  name: "app.scheduled-prompt",
-  version: 1,
-  initial: () => ({ phase: "wait" }),
-  phases: {
-    wait: (task, runtime, context) =>
-      runtime.sleepUntil(task.input.at, { phase: "deliver" }, context),
-    deliver: async (task, runtime, context) => {
-      const conversation = await runtime.conversation(runtime.conversationId, context);
+export const scheduledPromptTask = (prepare?: (id: ConversationId) => Promise<void>) =>
+  defineTask<ScheduleInput, { phase: "wait" } | { phase: "deliver" }, ScheduleResult>({
+    name: "app.scheduled-prompt",
+    version: 1,
+    initial: () => ({ phase: "wait" }),
+    phases: {
+      wait: (task, runtime, context) =>
+        runtime.sleepUntil(task.input.at, { phase: "deliver" }, context),
+      deliver: async (task, runtime, context) => {
+        const conversation = await runtime.conversation(runtime.conversationId, context);
 
-      if (!conversation) throw new Error("Scheduled prompt conversation missing");
+        if (!conversation) throw new Error("Scheduled prompt conversation missing");
 
-      await runtime.commit(async (tx) => {
-        const state = await tx.doc(ScheduledPrompts, runtime.conversationId);
-        const assignment = state.pending[String(task.id)]?.task;
-        delete state.pending[String(task.id)];
-        await deliverTaskInput(tx, conversation, {
-          kind: "schedule",
-          sourceId: String(task.id),
-          outcome: "finished",
-          task: assignment ?? INITIAL_TASK,
-          at: runtime.now(),
-          content: scheduledMessage(String(task.id), task.input),
-          requestId: `schedule:${task.id}`,
-          whenBusy: "followUp",
-        });
+        await prepare?.(runtime.conversationId);
 
-        return {
-          status: "terminal",
-          outcome: { status: "completed", result: { status: "delivered" } },
-        };
-      }, context);
+        await runtime.commit(async (tx) => {
+          const state = await tx.doc(ScheduledPrompts, runtime.conversationId);
+          const assignment = state.pending[String(task.id)]?.task;
+          delete state.pending[String(task.id)];
+          await deliverTaskInput(tx, conversation, {
+            kind: "schedule",
+            sourceId: String(task.id),
+            outcome: "finished",
+            task: assignment ?? INITIAL_TASK,
+            at: runtime.now(),
+            content: scheduledMessage(String(task.id), task.input),
+            requestId: `schedule:${task.id}`,
+            whenBusy: "followUp",
+          });
+
+          return {
+            status: "terminal",
+            outcome: { status: "completed", result: { status: "delivered" } },
+          };
+        }, context);
+      },
     },
-  },
-  abort: (task, runtime, context) =>
-    runtime.commit(async (tx) => {
-      const state = await tx.doc(ScheduledPrompts, runtime.conversationId);
-      delete state.pending[String(task.id)];
+    abort: (task, runtime, context) =>
+      runtime.commit(async (tx) => {
+        const state = await tx.doc(ScheduledPrompts, runtime.conversationId);
+        delete state.pending[String(task.id)];
 
-      return { status: "terminal", outcome: { status: "aborted" } };
-    }, context),
-});
+        return { status: "terminal", outcome: { status: "aborted" } };
+      }, context),
+  });
+
+const ScheduledPrompt = scheduledPromptTask();
 
 export const scheduleTasks = [ScheduledPrompt];
 
