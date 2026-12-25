@@ -16435,7 +16435,18 @@ export class Agent extends DurableObject<Env> {
       const reason = unusable;
 
       if (state.returnAt > now && reason === undefined) {
-        this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
+        const retained = yield* attempt("session.fallback.return.defer", () =>
+          this.ctx.storage.transaction(async (tx) => {
+            const latest = await tx.get<SessionMetadata>(sessionMetadataKey(conversationId));
+
+            if (JSON.stringify(latest?.fallback) !== JSON.stringify(state)) return false;
+            await tx.put(fallbackReturnKey(conversationId), state.returnAt);
+
+            return true;
+          }),
+        );
+
+        if (retained) this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
 
         return { returned: false, state } satisfies FallbackReturn;
       }
