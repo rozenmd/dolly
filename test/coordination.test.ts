@@ -2737,7 +2737,7 @@ it.each([false, true])(
   45_000,
 );
 
-it("retains the resumed task when a homed worker failure notice is durably retried", async () => {
+it("persists the resumed task with a homed worker failure notice before retry", async () => {
   await env.AGENT.getByName("owner").setSessionObjects(true);
   let child = "";
   let sent = false;
@@ -2790,18 +2790,26 @@ it("retains the resumed task when a homed worker failure notice is durably retri
   });
 
   try {
+    const resumedTask = crypto.randomUUID();
+
     expect(
       (
         await post(`${parent}/messages`, {
           content: "RESUME_FOR_RETRY",
           taskMode: "new",
-          requestId: crypto.randomUUID(),
+          requestId: resumedTask,
         })
       ).status,
     ).toBe(202);
     await expect.poll(() => sent, { timeout: 10_000 }).toBe(true);
     await expect.poll(() => rejected, { timeout: 10_000 }).toBe(1);
     expect(await sessionMessages(parent)).toHaveLength(0);
+
+    const pending = await runInDurableObject(stub, async (_, state) => [
+      ...(await state.storage.list({ prefix: "session-failed:" })).values(),
+    ]);
+
+    expect(pending).toEqual([expect.objectContaining({ resumeTask: resumedTask })]);
     rejectNotice = false;
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     await expect
@@ -2944,6 +2952,9 @@ it.each([false, true])(
         { timeout: 10_000 },
       )
       .toBe(1);
+    expect(
+      (await late()).find((item) => item.sourceId === worker && item.outcome === "failed")?.task,
+    ).toBe(INITIAL_TASK);
     expect(
       (await sessionMessages(parent)).filter(
         (message) => message.kind === "report" && message.failed,

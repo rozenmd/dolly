@@ -9,6 +9,7 @@ import { mockFetch } from "./titles";
 import { Children } from "../src/coordination";
 import { InstructionContext } from "../src/instruction-context";
 import { RecentTaskDeliveries } from "../src/task-state";
+import * as taskState from "../src/task-state";
 
 const owner = () => env.AGENT.getByName("owner");
 const access = `eyJhbGciOiJub25lIn0.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" }, exp: 9_999_999_999 }))}.signature`;
@@ -65,9 +66,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it.each([false, true])(
-  "files failure against the spawn task when the sender has no task (homed=%s)",
-  async (homed) => {
+it.each([
+  [false, "missing"],
+  [true, "missing"],
+  [false, "lookup-failed"],
+  [true, "lookup-failed"],
+] as const)(
+  "files failure against the spawn task when sender task is %s / %s",
+  async (homed, failure) => {
     await owner().setSessionObjects(homed);
     let started = false;
     let release!: () => void;
@@ -146,7 +152,14 @@ it.each([false, true])(
         )
         .toBe("idle");
 
-      await setTask(undefined);
+      await setTask(failure === "missing" ? undefined : "unrelated-task");
+
+      const lookup =
+        failure === "lookup-failed"
+          ? vi
+              .spyOn(taskState, "activeTask")
+              .mockRejectedValueOnce(new Error("sender task lookup failed"))
+          : undefined;
 
       const sent = await runInDurableObject(owner(), (agent) =>
         Effect.runPromise(
@@ -157,6 +170,11 @@ it.each([false, true])(
           }),
         ),
       );
+
+      if (lookup) {
+        expect(lookup).toHaveBeenCalled();
+        lookup.mockRestore();
+      }
 
       expect(sent.ok).toBe(true);
       await expect.poll(() => started, { timeout: 10_000 }).toBe(true);
