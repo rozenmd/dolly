@@ -16332,7 +16332,7 @@ export class Agent extends DurableObject<Env> {
 
     let run: Promise<FallbackReturn>;
 
-    run = this.runFallbackReturn(conversationId, now, because).finally(() => {
+    run = this.runFallbackReturn(conversationId, now).finally(() => {
       if (this.fallbackReturning.get(key) === run) this.fallbackReturning.delete(key);
     });
     this.fallbackReturning.set(key, run);
@@ -16340,20 +16340,15 @@ export class Agent extends DurableObject<Env> {
     return run;
   }
 
-  private runFallbackReturn(
-    conversationId: ConversationId,
-    now: number,
-    because?: string,
-  ): Promise<FallbackReturn> {
+  private runFallbackReturn(conversationId: ConversationId, now: number): Promise<FallbackReturn> {
     return this.withWorkerSettingsPermit(conversationId, () =>
-      this.runFallbackReturnLocked(conversationId, now, because),
+      this.runFallbackReturnLocked(conversationId, now),
     );
   }
 
   private async runFallbackReturnLocked(
     conversationId: ConversationId,
     now: number,
-    because?: string,
   ): Promise<FallbackReturn> {
     const key = String(conversationId);
 
@@ -16437,7 +16432,7 @@ export class Agent extends DurableObject<Env> {
 
       const { connected, goModels } = yield* this.modelAccess;
       const unusable = modelUnavailable(state.to, connected, goModels);
-      const reason = unusable ? (because ?? unusable) : undefined;
+      const reason = unusable;
 
       if (state.returnAt > now && reason === undefined) {
         this.fallbackReturns.set(key, { id: conversationId, at: state.returnAt });
@@ -16734,7 +16729,7 @@ export class Agent extends DurableObject<Env> {
             ...(resetFallback && { fallback: nextFallback }),
           } satisfies SessionMetadata);
 
-          if (resetFallback) {
+          if (resetFallback && !keepFallback) {
             if (nextFallback) await storage.put(fallbackReturnKey(id), nextFallback.returnAt);
             else await storage.delete(fallbackReturnKey(id));
           }
@@ -16771,12 +16766,11 @@ export class Agent extends DurableObject<Env> {
           );
       }
 
-      if (resetFallback) {
+      if (resetFallback && !keepFallback) {
         if (nextFallback) {
           this.fallbackReturns.set(String(id), { id, at: nextFallback.returnAt });
 
-          if (!keepFallback)
-            await Effect.runPromise(this.fallbackNote(id, nextFallback, thinkingLevel));
+          await Effect.runPromise(this.fallbackNote(id, nextFallback, thinkingLevel));
           await Effect.runPromise(this.arm({ active: true }));
         } else {
           this.fallbackReturns.delete(String(id));
