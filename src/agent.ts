@@ -6486,7 +6486,7 @@ export class Agent extends DurableObject<Env> {
           mayReachAll: () => this.reachesEverySession(caller),
         },
         lines,
-        { ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }) },
+        options,
       );
 
       return "error" in answer ? answer : answer.status;
@@ -6503,12 +6503,15 @@ export class Agent extends DurableObject<Env> {
               lines,
               readOnlyNow,
               true,
+              options.includeModel,
             )
           : this.env.AGENT.getByName("owner").statusFrom(
               this.callerName(),
               id,
               lines,
               readOnlyNow,
+              undefined,
+              options.includeModel,
             )),
       );
 
@@ -6927,6 +6930,7 @@ export class Agent extends DurableObject<Env> {
     readOnly?: boolean,
 
     stateOnly?: boolean,
+    includeModel?: boolean,
   ): Promise<StatusFromAnswer> {
     this.ownerOnly();
 
@@ -6935,7 +6939,12 @@ export class Agent extends DurableObject<Env> {
     if (from === undefined) return { error: noSuchSession(toId) };
 
     const actor = { id: from, mayReachAll: () => this.webRooted(from) };
-    const options = { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) };
+
+    const options = {
+      readOnly: readOnly === true,
+      ...(stateOnly !== undefined && { stateOnly }),
+      ...(includeModel !== undefined && { includeModel }),
+    };
 
     const hosted = await this.statusInHostedConversation(toId, actor, clampLines(lines), options);
 
@@ -6986,7 +6995,7 @@ export class Agent extends DurableObject<Env> {
     toId: string,
     actor: { id: PublicSessionId; mayReachAll: () => Promise<boolean> },
     lines: number,
-    options: { stateOnly?: boolean; readOnly?: boolean },
+    options: { stateOnly?: boolean; readOnly?: boolean; includeModel?: boolean },
   ): Promise<{ status: RemoteStatus } | { error: string } | undefined> {
     if (!this.homedRecorded() || !isHostedId(toId)) return undefined;
 
@@ -7024,7 +7033,7 @@ export class Agent extends DurableObject<Env> {
     toId: string,
     actor: { id: string; mayReachAll: () => Promise<boolean> },
     lines: number,
-    options: { stateOnly?: boolean; readOnly?: boolean },
+    options: { stateOnly?: boolean; readOnly?: boolean; includeModel?: boolean },
   ): Promise<{ status: RemoteStatus } | { error: string }> {
     const to = parsePublicId(toId);
 
@@ -7052,6 +7061,7 @@ export class Agent extends DurableObject<Env> {
       const status = readStatusAnswer(
         await this.remoteStatus(to, clampLines(lines), {
           ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }),
+          ...(options.includeModel !== undefined && { includeModel: options.includeModel }),
         }),
       );
 
