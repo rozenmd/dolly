@@ -471,7 +471,7 @@ it.each([
     release = true;
     await idleChild(parent, child);
     let sent = false;
-    let delivered = false;
+    let deliveryResult = "";
     mockFetch(async (input, init) => {
       const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
 
@@ -479,7 +479,7 @@ it.each([
       const body = await new Response(init?.body).text();
 
       if (body.includes('"function_call_output"')) {
-        delivered = body.includes("Delivery ");
+        deliveryResult = body;
 
         return codexItem({
           type: "message",
@@ -521,7 +521,9 @@ it.each([
         })
       ).status,
     ).toBe(202);
-    await expect.poll(() => delivered, { timeout: 20_000 }).toBe(true);
+    await expect
+      .poll(() => deliveryResult, { timeout: 20_000 })
+      .toContain(homed ? "Delivery " : "Connect your Claude subscription first");
     expect(await runInDurableObject(stub, (_, state) => state.storage.get(key))).toBe(now + 5_000);
     clock.mockReturnValue(now + 5_001);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
