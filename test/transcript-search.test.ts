@@ -678,6 +678,7 @@ it("reads the producing provider and model per assistant message across a model 
       },
       { type: "message_stop" },
     ];
+
     return new Response(
       events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
       { headers: { "content-type": "text/event-stream" } },
@@ -693,45 +694,48 @@ it("reads the producing provider and model per assistant message across a model 
   const reader = await session();
   await run(reader, "Read both turns", "Read both providers");
   const [normal, full] = await results(reader);
+
   const normalMessages = Schema.decodeUnknownSync(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   )(normal?.messages);
+
   const fullMessages = Schema.decodeUnknownSync(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   )(full?.messages);
 
-  expect(
-    normalMessages.find((message) => message.text === "First provider answer"),
-  ).not.toHaveProperty("provider");
-  expect(
-    normalMessages.find((message) => message.text === "First provider answer"),
-  ).not.toHaveProperty("model");
-  expect(
-    normalMessages.find((message) => message.text === "Second provider answer"),
-  ).not.toHaveProperty("provider");
-  expect(
-    normalMessages.find((message) => message.text === "Second provider answer"),
-  ).not.toHaveProperty("model");
+  for (const message of normalMessages) {
+    expect(message).not.toHaveProperty("provider");
+    expect(message).not.toHaveProperty("model");
+    expect(message).not.toHaveProperty("api");
+    expect(message.role).not.toBe("fallback");
+  }
+
   expect(fullMessages.find((message) => message.text === "First provider answer")).toMatchObject({
     role: "assistant",
     provider: "openai",
     model: "gpt-6-luna",
+    api: "openai-responses",
   });
   expect(fullMessages.find((message) => message.text === "Second provider answer")).toMatchObject({
     role: "assistant",
     provider: "anthropic",
     model: "claude-opus-5-5",
+    api: "anthropic-messages",
   });
 }, 40_000);
 
 it("includes ordered fallback and return events in full reads but leaves default reads unchanged", async () => {
   const work = await session();
   const conversation = await conversationOf(work);
+  const reason = `unavailable violet meadow seven ${"x".repeat(160)}`;
   await runInDurableObject(agent(), async (instance) => {
+    await Effect.runPromise(
+      instance["credentials"].put("anthropic", { type: "api_key", key: "violet meadow seven" }),
+    );
     await instance["harness"].commit(async (tx) => {
       await tx.appendEntry(conversation, {
         kind: "dolly.fallback",
-        data: { from: "gpt-6-luna", to: "claude-opus-5-5", reason: "unavailable", returned: false },
+        data: { from: "gpt-6-luna", to: "claude-opus-5-5", reason, returned: false },
       });
       await tx.appendEntry(conversation, {
         kind: "dolly.fallback",
@@ -742,24 +746,44 @@ it("includes ordered fallback and return events in full reads but leaves default
   model([
     dolly(() => ({ action: "read_session", session: work, limit: 50 })),
     dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true, maxChars: 100 })),
     answer("Read fallback events"),
   ]);
   const reader = await session();
   await run(reader, "Read fallback history", "Read fallback events");
-  const [normal, full] = await results(reader);
+  const [normal, full, clipped] = await results(reader);
   expect(normal?.messages).toEqual([]);
+
   const messages = Schema.decodeUnknownSync(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   )(full?.messages);
-  expect(messages).toHaveLength(2);
-  expect(JSON.stringify(messages[0])).toContain("dolly.fallback");
-  expect(JSON.stringify(messages[0])).toContain("gpt-6-luna");
-  expect(JSON.stringify(messages[0])).toContain("claude-opus-5-5");
-  expect(JSON.stringify(messages[0])).toContain("unavailable");
-  expect(JSON.stringify(messages[0])).toContain('"returned":false');
-  expect(JSON.stringify(messages[1])).toContain("dolly.fallback");
-  expect(JSON.stringify(messages[1])).toContain("gpt-6-luna");
-  expect(JSON.stringify(messages[1])).toContain("claude-opus-5-5");
-  expect(JSON.stringify(messages[1])).toContain("available");
-  expect(JSON.stringify(messages[1])).toContain('"returned":true');
+
+  const redactedReason = `unavailable [redacted] ${"x".repeat(160)}`;
+  expect(messages).toEqual([
+    expect.objectContaining({
+      role: "fallback",
+      from: "gpt-6-luna",
+      to: "claude-opus-5-5",
+      reason: redactedReason,
+      returned: false,
+    }),
+    expect.objectContaining({
+      role: "fallback",
+      from: "claude-opus-5-5",
+      to: "gpt-6-luna",
+      reason: "available",
+      returned: true,
+    }),
+  ]);
+  expect(JSON.stringify(full)).not.toContain("violet meadow seven");
+
+  const clippedMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(clipped?.messages);
+
+  expect(clippedMessages[0]).toMatchObject({
+    role: "fallback",
+    reason: `${redactedReason.slice(0, 100)}… [${redactedReason.length - 100} more characters]`,
+  });
+  expect(JSON.stringify(clipped)).not.toContain("violet meadow seven");
 });

@@ -1560,6 +1560,7 @@ it.each([
         ].entries()) {
           for (const repeat of [0, 1]) {
             const id = `command-${index}-${repeat}`;
+
             const call: Message = {
               role: "assistant",
               content: [{ type: "toolCall", id, name: "shell", arguments: { command } }],
@@ -1570,6 +1571,7 @@ it.each([
               stopReason: "toolUse",
               timestamp: 0,
             };
+
             const result: ToolResultMessage = {
               role: "toolResult",
               toolCallId: id,
@@ -1578,6 +1580,7 @@ it.each([
               isError: false,
               timestamp: 0,
             };
+
             await tx.appendEntry(target.conversation, { kind: "pi.assistant", model: [call] });
             await tx.appendEntry(target.conversation, { kind: "pi.tool-result", model: [result] });
           }
@@ -1586,6 +1589,7 @@ it.each([
     });
 
     const read = await statusIn(sessionObjectNameOf(caller), conversation, target.publicId);
+
     if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
     const line = read.text.split("\n").find((value) => value.startsWith("commands run: "));
     const omitted = Math.max(0, count - 12);
