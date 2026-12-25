@@ -216,7 +216,11 @@ export interface RemoteSessions {
     },
   ): Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
 
-  status(publicId: string, lines: number, options?: { stateOnly?: boolean }): Promise<RemoteStatus>;
+  status(
+    publicId: string,
+    lines: number,
+    options?: { stateOnly?: boolean; includeModel?: boolean },
+  ): Promise<RemoteStatus>;
   stop(publicId: string): Promise<{ ok: boolean }>;
 
   publish(publicId: string): Promise<void>;

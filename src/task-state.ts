@@ -55,11 +55,10 @@ export const RecentTaskDeliveries = defineDoc<{ late: DeliveryPointer[] }>({
   checkpointWhen: () => true,
 });
 
-export const ResumedTask = defineDocFamily<{ task?: string }, null>({
+export const ResumedTask = defineDoc<{ submission?: string; task?: string }>({
   kind: "app.resumed-task",
   version: 1,
   scope: "conversation",
-  family: true,
   history: "latest",
   fork: "initial",
   initial: () => ({}),
@@ -72,7 +71,9 @@ export async function resumedTaskForRun(harness: Harness, id: ConversationId, ru
 
   if (run === undefined || String(run.taskId) !== runKey || first === undefined) return undefined;
 
-  return (await harness.snapshot(ResumedTask, id, String(first), BACKGROUND_CONTEXT))?.task;
+  const resumed = await harness.snapshot(ResumedTask, id, BACKGROUND_CONTEXT);
+
+  return resumed?.submission === String(first) ? resumed.task : undefined;
 }
 
 export async function activeTask(tx: Tx, id: ConversationId) {
@@ -170,9 +171,11 @@ export async function deliverTaskInput(
       whenBusy: event.whenBusy,
     });
 
-    if (wasIdle && live?.run?.inputs[0] === submission)
-      (await tx.doc(ResumedTask, conversation.id, String(submission), null)).task =
-        event.resumeTask;
+    if (wasIdle && live?.run?.inputs[0] === submission) {
+      const resumed = await tx.doc(ResumedTask, conversation.id);
+      resumed.submission = String(submission);
+      resumed.task = event.resumeTask;
+    }
   } else {
     const recent = await tx.doc(RecentTaskDeliveries, conversation.id);
     recent.late.push({ id, ...record });

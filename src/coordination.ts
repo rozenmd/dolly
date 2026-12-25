@@ -1742,7 +1742,7 @@ export class Coordination {
             INITIAL_TASK)
           : undefined;
 
-        const resumeTask = reached.child && !busy ? await activeTask(tx, caller) : undefined;
+        const resumeTask = reached.child ? await activeTask(tx, caller) : undefined;
 
         const delivery = await deliverTaskInput(tx, conversation, {
           resumeTask,
@@ -1851,7 +1851,10 @@ export class Coordination {
           if (!remote) return;
 
           try {
-            const status = await remote.status(refOf(child), 1, { stateOnly: true });
+            const status = await remote.status(refOf(child), 1, {
+              stateOnly: true,
+              includeModel: true,
+            });
 
             found.set(refOf(child), status);
           } catch {}
@@ -1943,7 +1946,9 @@ export class Coordination {
           error: `\`${id}\` runs in its own session object, which this object cannot read.`,
         };
 
-      const status = yield* attempt("session.remote_status", () => remote.status(target, lines));
+      const status = yield* attempt("session.remote_status", () =>
+        remote.status(target, lines, { includeModel: reached.child !== undefined }),
+      );
 
       return yield* attempt("session.status_text", () =>
         this.remoteStatusText(target, status, reached.child),
@@ -2006,11 +2011,7 @@ export class Coordination {
     const meta = [
       status.state,
       ...(child?.mode ? [child.mode] : []),
-      ...(status.model
-        ? [status.model]
-        : child
-          ? [`${child.model} (spawn model; current unknown)`]
-          : []),
+      ...(child ? [status.model ?? `${child.model} (spawn model; current unknown)`] : []),
       ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
     ];
 
@@ -2035,13 +2036,15 @@ export class Coordination {
     id: ConversationId,
     publicId: string,
     lines: number,
-    options: { stateOnly?: boolean } = {},
+    options: { stateOnly?: boolean; includeModel?: boolean } = {},
   ) {
     const working = yield* attempt("session.hosted_working", () =>
       this.subtreeWorking(id, BACKGROUND_CONTEXT),
     );
 
-    const model = yield* Effect.promise(() => currentModel(this.harness, id));
+    const model = options.includeModel
+      ? yield* Effect.promise(() => currentModel(this.harness, id))
+      : undefined;
 
     if (options.stateOnly === true)
       return {

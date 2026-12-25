@@ -4591,7 +4591,7 @@ export class Agent extends DurableObject<Env> {
     status(
       publicId: string,
       lines: number,
-      options?: { stateOnly?: boolean },
+      options?: { stateOnly?: boolean; includeModel?: boolean },
     ): Promise<RemoteStatus>;
   } {
     return {
@@ -4605,8 +4605,11 @@ export class Agent extends DurableObject<Env> {
           : this.createRemoteSession(input, ownerSpawn),
       deliver: (publicId, message) => this.deliverToRemote(publicId, message),
 
-      status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
-        this.remoteStatus(publicId, lines, options),
+      status: (
+        publicId: string,
+        lines: number,
+        options?: { stateOnly?: boolean; includeModel?: boolean },
+      ) => this.remoteStatus(publicId, lines, options),
       stop: (publicId) => this.stopRemote(publicId),
 
       publish: (publicId) =>
@@ -6473,7 +6476,7 @@ export class Agent extends DurableObject<Env> {
     id: string,
     lines: number,
     readOnly: () => Promise<boolean>,
-    options: { stateOnly?: boolean } = {},
+    options: { stateOnly?: boolean; includeModel?: boolean } = {},
   ): Promise<RemoteStatus | { error: string } | undefined> {
     if (this.role === "owner") {
       const answer = await this.statusInHomedObject(
@@ -6663,7 +6666,7 @@ export class Agent extends DurableObject<Env> {
   private async remoteStatus(
     publicId: string,
     lines: number,
-    options: { stateOnly?: boolean } = {},
+    options: { stateOnly?: boolean; includeModel?: boolean } = {},
   ): Promise<RemoteStatus> {
     if (this.role === "session")
       return this.env.AGENT.getByName("owner").remoteChildStatus(
@@ -6679,7 +6682,7 @@ export class Agent extends DurableObject<Env> {
 
     if (!stub) throw new Error(`No session object hosts \`${publicId}\``);
 
-    return stub.status(lines, options.stateOnly === true);
+    return stub.status(lines, options.stateOnly === true, options.includeModel === true);
   }
 
   private async stopRemote(publicId: string): Promise<{ ok: boolean }> {
@@ -6695,7 +6698,7 @@ export class Agent extends DurableObject<Env> {
     parentPublicId: string,
     publicId: string,
     lines: number,
-    options?: { stateOnly?: boolean },
+    options?: { stateOnly?: boolean; includeModel?: boolean },
   ): Promise<RemoteStatus> {
     this.ownerOnly();
 
@@ -6848,7 +6851,7 @@ export class Agent extends DurableObject<Env> {
 
       await deliverTaskInput(tx, conversation, {
         kind: "message",
-        resumeTask: !busy ? message.resumeTask : undefined,
+        resumeTask: message.resumeTask,
         content: message.content,
         requestId: message.requestId,
         whenBusy: message.whenBusy ?? "steer",
@@ -8366,7 +8369,7 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  status(lines = 12, stateOnly = false) {
+  status(lines = 12, stateOnly = false, includeModel = false) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
@@ -8381,18 +8384,20 @@ export class Agent extends DurableObject<Env> {
           this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
         );
 
-        const model = yield* Effect.promise(() =>
-          deadline(
-            this.harness
-              .conversation(adopted.conversation, BACKGROUND_CONTEXT)
-              .then(
-                async (conversation) =>
-                  (await conversation?.agent(BACKGROUND_CONTEXT))?.model?.modelId,
-              ),
-            3_000,
-            "session model",
-          ).catch(() => undefined),
-        );
+        const model = includeModel
+          ? yield* Effect.promise(() =>
+              deadline(
+                this.harness
+                  .conversation(adopted.conversation, BACKGROUND_CONTEXT)
+                  .then(
+                    async (conversation) =>
+                      (await conversation?.agent(BACKGROUND_CONTEXT))?.model?.modelId,
+                  ),
+                3_000,
+                "session model",
+              ).catch(() => undefined),
+            )
+          : undefined;
 
         if (stateOnly)
           return {
