@@ -8,7 +8,7 @@ import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
 import { Children } from "../src/coordination";
 import { InstructionContext } from "../src/instruction-context";
-import { RecentTaskDeliveries } from "../src/task-state";
+import { INITIAL_TASK, RecentTaskDeliveries } from "../src/task-state";
 import * as taskState from "../src/task-state";
 
 const owner = () => env.AGENT.getByName("owner");
@@ -72,7 +72,7 @@ it.each([
   [false, "lookup-failed"],
   [true, "lookup-failed"],
 ] as const)(
-  "files failure against the spawn task when sender task is %s / %s",
+  "files failure against the sender task or spawn fallback (homed=%s, sender=%s)",
   async (homed, failure) => {
     await owner().setSessionObjects(homed);
     let started = false;
@@ -206,7 +206,7 @@ it.each([
       expect(
         (await late()).find((entry) => entry.sourceId === child && entry.outcome === "failed")
           ?.task,
-      ).toBe("spawn-task");
+      ).toBe(failure === "missing" ? INITIAL_TASK : "spawn-task");
     } finally {
       release();
     }

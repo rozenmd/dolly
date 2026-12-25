@@ -2963,3 +2963,111 @@ it.each([false, true])(
   },
   45_000,
 );
+
+it.each([false, true])(
+  "uses the spawn task for an automated follow-up queued during a resumed run (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let worker = "";
+    let running = false;
+    let release!: () => void;
+
+    const holding = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("QUEUED_AUTOMATION_WORKER")) {
+        if (request.last.includes("AUTOMATED_FAILURE"))
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (request.last.includes("BLOCK_RESUME")) {
+          running = true;
+          await holding;
+        }
+
+        return answer("Worker turn complete");
+      }
+
+      if (request.last.includes("RESUME_BEFORE_QUEUE") && !request.recent.length)
+        return toolCall("send_to_session", { id: worker, message: "BLOCK_RESUME" });
+
+      return answer("Parent acknowledged");
+    });
+
+    try {
+      const parent = await root();
+      worker = (await spawn(parent, "QUEUED_AUTOMATION_WORKER")).id;
+      await idle(parent, worker);
+      expect(
+        (
+          await post(`${parent}/messages`, {
+            content: "RESUME_BEFORE_QUEUE",
+            taskMode: "new",
+            requestId: crypto.randomUUID(),
+          })
+        ).status,
+      ).toBe(202);
+      await expect.poll(() => running, { timeout: 10_000 }).toBe(true);
+      const host = env.AGENT.getByName(homed ? sessionObjectNameOf(worker) : "owner");
+
+      await runInDurableObject(host, async (agent) => {
+        const index = await agent["harness"].snapshot(SessionIndex, BACKGROUND_CONTEXT);
+        const id = homed ? agent["adopted"]?.conversation : index?.ids[worker];
+
+        if (id === undefined) throw new Error("Missing worker");
+        const conversation = await agent["harness"].conversation(id, BACKGROUND_CONTEXT);
+
+        if (!conversation) throw new Error("Missing worker conversation");
+        await conversation.commit(
+          (tx) =>
+            conversation.submit(tx, {
+              type: "input",
+              content: "AUTOMATED_FAILURE",
+              requestId: crypto.randomUUID(),
+              whenBusy: "followUp",
+            }),
+          BACKGROUND_CONTEXT,
+        );
+      });
+      release();
+
+      const late = () =>
+        runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+          const id = await state.storage.get<ConversationId>(`session:${parent}`);
+
+          if (id === undefined) throw new Error("Missing parent");
+
+          return (
+            (await agent["harness"].snapshot(RecentTaskDeliveries, id, BACKGROUND_CONTEXT))?.late ??
+            []
+          );
+        });
+
+      await expect
+        .poll(
+          async () =>
+            (await late()).filter(
+              (entry) => entry.sourceId === worker && entry.outcome === "failed",
+            ).length,
+          { timeout: 10_000 },
+        )
+        .toBe(1);
+      expect(
+        (await late()).find((entry) => entry.sourceId === worker && entry.outcome === "failed")
+          ?.task,
+      ).toBe(INITIAL_TASK);
+      expect(
+        (await sessionMessages(parent)).filter((entry) => entry.kind === "report" && entry.failed),
+      ).toHaveLength(0);
+    } finally {
+      release();
+    }
+  },
+  45_000,
+);
