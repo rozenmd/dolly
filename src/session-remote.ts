@@ -114,6 +114,8 @@ const RemoteStatusSchema = Schema.Struct({
 
   title: Schema.optional(Schema.String),
 
+  model: Schema.optional(Schema.String),
+
   stopped: Schema.optional(Schema.Literals(["error", "aborted"])),
 
   errorMessage: Schema.optional(Schema.String),

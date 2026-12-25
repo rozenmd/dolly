@@ -85,6 +85,27 @@ export const CHILDREN_LISTED = 50;
 
 const REMOTE_STATUS_LOOKUPS = 10;
 
+async function currentModel(harness: Harness, id: ConversationId): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      harness
+        .conversation(id, BACKGROUND_CONTEXT)
+        .then(
+          async (conversation) => (await conversation?.agent(BACKGROUND_CONTEXT))?.model?.modelId,
+        ),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 3_000);
+      }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const REMOTE_STOP_LOOKUPS = 10;
 
 export const CHILDREN_KEPT = 500;
@@ -1788,7 +1809,7 @@ export class Coordination {
     const remote = this.deps.remote;
 
     const remoteStates = yield* Effect.promise(async () => {
-      const found = new Map<string, "running" | "idle" | "unknown">();
+      const found = new Map<string, RemoteStatus>();
       const asked = shown.filter(isRemote).slice(0, REMOTE_STATUS_LOOKUPS);
 
       await Promise.all(
@@ -1798,10 +1819,8 @@ export class Coordination {
           try {
             const status = await remote.status(refOf(child), 1, { stateOnly: true });
 
-            found.set(refOf(child), status.state === "running" ? "running" : "idle");
-          } catch {
-            found.set(refOf(child), "unknown");
-          }
+            found.set(refOf(child), status);
+          } catch {}
         }),
       );
 
@@ -1809,7 +1828,11 @@ export class Coordination {
     });
 
     const stateOf = (child: Child): "running" | "idle" | "unknown" => {
-      if (isRemote(child)) return remoteStates.get(refOf(child)) ?? "unknown";
+      if (isRemote(child)) {
+        const status = remoteStates.get(refOf(child));
+
+        return status === undefined ? "unknown" : status.state === "running" ? "running" : "idle";
+      }
 
       return working.has(refOf(child)) ? "running" : "idle";
     };
@@ -1817,7 +1840,11 @@ export class Coordination {
     const current = yield* attempt("children.models", () =>
       Promise.all(
         shown.map(async (child) => {
-          if (!isLocal(child)) return child.model;
+          if (!isLocal(child))
+            return (
+              remoteStates.get(refOf(child))?.model ||
+              `${child.model} (spawn model; current unknown)`
+            );
 
           const conversation = await this.harness.conversation(child.id, BACKGROUND_CONTEXT);
           const agent = conversation && (await conversation.agent(BACKGROUND_CONTEXT));
@@ -1945,7 +1972,11 @@ export class Coordination {
     const meta = [
       status.state,
       ...(child?.mode ? [child.mode] : []),
-      ...(child ? [child.model] : []),
+      ...(status.model
+        ? [status.model]
+        : child
+          ? [`${child.model} (spawn model; current unknown)`]
+          : []),
       ...(child?.createdAt ? [`createdAt=${iso(child.createdAt)}`] : []),
     ];
 
@@ -1976,8 +2007,11 @@ export class Coordination {
       this.subtreeWorking(id, BACKGROUND_CONTEXT),
     );
 
+    const model = yield* Effect.promise(() => currentModel(this.harness, id));
+
     if (options.stateOnly === true)
       return {
+        ...(model && { model }),
         state: working ? ("running" as const) : ("idle" as const),
         tail: [],
       } satisfies RemoteStatus;
@@ -2038,6 +2072,7 @@ export class Coordination {
     return {
       state,
       ...(named.length > 0 && { title: named }),
+      ...(model && { model }),
       ...(stopped !== undefined && { stopped }),
       ...(errorMessage !== undefined && { errorMessage: redact(errorMessage, secrets) }),
 

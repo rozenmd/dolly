@@ -1639,6 +1639,7 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
     ...(status.lastAssistant !== undefined && { lastAssistant: status.lastAssistant }),
     ...(status.evidence !== undefined && { evidence: status.evidence }),
     ...(status.title !== undefined && { title: status.title }),
+    ...(status.model !== undefined && { model: status.model }),
     ...(status.stopped !== undefined && { stopped: status.stopped }),
     ...(status.errorMessage !== undefined && { errorMessage: status.errorMessage }),
     ...(status.published !== undefined && { published: status.published }),
@@ -8348,8 +8349,22 @@ export class Agent extends DurableObject<Env> {
           this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
         );
 
+        const model = yield* Effect.promise(() =>
+          deadline(
+            this.harness
+              .conversation(adopted.conversation, BACKGROUND_CONTEXT)
+              .then(
+                async (conversation) =>
+                  (await conversation?.agent(BACKGROUND_CONTEXT))?.model?.modelId,
+              ),
+            3_000,
+            "session model",
+          ).catch(() => undefined),
+        );
+
         if (stateOnly)
           return {
+            ...(model && { model }),
             state: working ? ("running" as const) : ("idle" as const),
             tail: [],
             published: adopted.begun === true,
@@ -8422,6 +8437,7 @@ export class Agent extends DurableObject<Env> {
 
         return {
           state,
+          ...(model && { model }),
 
           published: this.adopted?.begun === true,
           ...(metadata?.title !== undefined && { title: metadata.title }),
