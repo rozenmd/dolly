@@ -185,6 +185,13 @@ const originalChoices = {
   autoFallback: true,
 };
 
+const updatedChoices = {
+  model: "gpt-6.2-sol",
+  thinkingLevel: "high",
+  speed: "fast",
+  autoFallback: false,
+};
+
 async function idleChild(parent: string, child: string) {
   await expect
     .poll(
@@ -479,3 +486,51 @@ it.each([false, true])(
   },
   60_000,
 );
+
+it("retains settings without logging a failure when the parent object lacks workerSettingsSnapshot", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(true);
+  const delivered: string[] = [];
+  mockFetch(async (_, init) => {
+    delivered.push(await new Response(init?.body).text());
+
+    return codexReply();
+  });
+  const parent = await root({});
+  expect((await configure(parent, workerChoices)).status).toBe(200);
+  const child = (await spawn(parent)).id;
+  await idleChild(parent, child);
+  await remoteListed(child);
+  expect(await listed(child)).toMatchObject(originalChoices);
+
+  const lines: string[] = [];
+
+  vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+  });
+
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    Object.defineProperty(agent, "workerSettingsSnapshot", {
+      value: undefined,
+      configurable: true,
+    });
+  });
+
+  try {
+    expect((await configure(parent, changedChoices)).status).toBe(200);
+    await nextTurn(parent, child);
+    await expect
+      .poll(() => delivered.some((body) => body.includes("Continue worker task")), {
+        timeout: 15_000,
+      })
+      .toBe(true);
+    expect(lines.filter((line) => line.includes("worker_settings_resume_failed"))).toEqual([]);
+    expect(await listed(child)).toMatchObject(originalChoices);
+  } finally {
+    await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+      Reflect.deleteProperty(agent, "workerSettingsSnapshot");
+    });
+  }
+
+  await nextTurn(parent, child);
+  await expect.poll(() => listed(child), { timeout: 15_000 }).toMatchObject(updatedChoices);
+}, 40_000);

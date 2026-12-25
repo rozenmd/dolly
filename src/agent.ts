@@ -16788,6 +16788,8 @@ export class Agent extends DurableObject<Env> {
         }
       }
     } catch (error) {
+      if (error instanceof Error && this.isMissingRpc(error)) return;
+
       console.warn("worker_settings_resume_failed", {
         event: "worker_settings_resume_failed",
         ...exceptionDetails(error),
