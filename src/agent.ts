@@ -3,6 +3,7 @@ import {
   deliverTaskInput,
   INITIAL_TASK,
   RecentTaskDeliveries,
+  resumedTaskForRun,
   taskStateJson,
 } from "./task-state";
 import type { TaskMode } from "./task-boundary";
@@ -1312,6 +1313,7 @@ type ChildRunFailedNotice = {
   childPublicId: string;
   runKey: string;
   error: string;
+  resumeTask?: string;
   evidence?: string;
 };
 
@@ -1341,6 +1343,7 @@ const ChildRunFailedInput = Schema.Struct({
   childPublicId: Schema.String,
   runKey: Schema.String,
   error: Schema.String,
+  resumeTask: Schema.optional(Schema.String),
   evidence: Schema.optional(Schema.String),
 });
 
@@ -1619,7 +1622,13 @@ type ReportAnswer =
   | { ok: true; deliveryId: string; message: string }
   | { ok: false; error: string };
 
-type RunFailedRecord = { error: string; at: number; answeredAt?: number; attempts?: number };
+type RunFailedRecord = {
+  error: string;
+  at: number;
+  resumeTask?: string;
+  answeredAt?: number;
+  attempts?: number;
+};
 
 type RunFailedNotice = Exclude<
   Awaited<ReturnType<Coordination["notifyRemoteParentOfFailedRun"]>>,
@@ -1639,6 +1648,7 @@ function plainStatus(status: RemoteStatus): RemoteStatus {
     ...(status.lastAssistant !== undefined && { lastAssistant: status.lastAssistant }),
     ...(status.evidence !== undefined && { evidence: status.evidence }),
     ...(status.title !== undefined && { title: status.title }),
+    ...(status.model !== undefined && { model: status.model }),
     ...(status.stopped !== undefined && { stopped: status.stopped }),
     ...(status.errorMessage !== undefined && { errorMessage: status.errorMessage }),
     ...(status.published !== undefined && { published: status.published }),
@@ -1734,6 +1744,7 @@ type DeliverFromAnswer =
 const DeliverFromMessage = Schema.Struct({
   requestId: Schema.String,
   content: Schema.String,
+  resumeTask: Schema.optional(Schema.String),
   whenBusy: Schema.optional(Schema.Literals(["steer", "followUp"])),
   automated: Schema.optional(Schema.Literal(true)),
 });
@@ -3068,12 +3079,14 @@ export class Agent extends DurableObject<Env> {
         to: string;
         requestId: string;
         content: string;
+        resumeTask?: string;
         whenBusy?: "steer" | "followUp";
         automated?: true;
       }) =>
         this.env.AGENT.getByName("owner").deliverFrom(this.callerName(), input.to, {
           requestId: input.requestId,
           content: input.content,
+          ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
           ...(input.whenBusy !== undefined && { whenBusy: input.whenBusy }),
           ...(input.automated === true && { automated: true as const }),
         }),
@@ -4578,7 +4591,7 @@ export class Agent extends DurableObject<Env> {
     status(
       publicId: string,
       lines: number,
-      options?: { stateOnly?: boolean },
+      options?: { stateOnly?: boolean; includeModel?: boolean },
     ): Promise<RemoteStatus>;
   } {
     return {
@@ -4592,8 +4605,11 @@ export class Agent extends DurableObject<Env> {
           : this.createRemoteSession(input, ownerSpawn),
       deliver: (publicId, message) => this.deliverToRemote(publicId, message),
 
-      status: (publicId: string, lines: number, options?: { stateOnly?: boolean }) =>
-        this.remoteStatus(publicId, lines, options),
+      status: (
+        publicId: string,
+        lines: number,
+        options?: { stateOnly?: boolean; includeModel?: boolean },
+      ) => this.remoteStatus(publicId, lines, options),
       stop: (publicId) => this.stopRemote(publicId),
 
       publish: (publicId) =>
@@ -6460,7 +6476,7 @@ export class Agent extends DurableObject<Env> {
     id: string,
     lines: number,
     readOnly: () => Promise<boolean>,
-    options: { stateOnly?: boolean } = {},
+    options: { stateOnly?: boolean; includeModel?: boolean } = {},
   ): Promise<RemoteStatus | { error: string } | undefined> {
     if (this.role === "owner") {
       const answer = await this.statusInHomedObject(
@@ -6470,7 +6486,7 @@ export class Agent extends DurableObject<Env> {
           mayReachAll: () => this.reachesEverySession(caller),
         },
         lines,
-        { ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }) },
+        options,
       );
 
       return "error" in answer ? answer : answer.status;
@@ -6480,20 +6496,29 @@ export class Agent extends DurableObject<Env> {
       const readOnlyNow = await readOnly();
 
       const answer = readStatusFromAnswer(
-        await (options.stateOnly === true
+        await (options.includeModel !== undefined
           ? this.env.AGENT.getByName("owner").statusFrom(
               this.callerName(),
               id,
               lines,
               readOnlyNow,
-              true,
+              options.stateOnly,
+              options.includeModel,
             )
-          : this.env.AGENT.getByName("owner").statusFrom(
-              this.callerName(),
-              id,
-              lines,
-              readOnlyNow,
-            )),
+          : options.stateOnly === true
+            ? this.env.AGENT.getByName("owner").statusFrom(
+                this.callerName(),
+                id,
+                lines,
+                readOnlyNow,
+                true,
+              )
+            : this.env.AGENT.getByName("owner").statusFrom(
+                this.callerName(),
+                id,
+                lines,
+                readOnlyNow,
+              )),
       );
 
       if (answer === undefined) return undefined;
@@ -6622,6 +6647,7 @@ export class Agent extends DurableObject<Env> {
     message: {
       requestId: string;
       content: string;
+      resumeTask?: string;
       whenBusy?: "steer" | "followUp";
       automated?: true;
     },
@@ -6649,7 +6675,7 @@ export class Agent extends DurableObject<Env> {
   private async remoteStatus(
     publicId: string,
     lines: number,
-    options: { stateOnly?: boolean } = {},
+    options: { stateOnly?: boolean; includeModel?: boolean } = {},
   ): Promise<RemoteStatus> {
     if (this.role === "session")
       return this.env.AGENT.getByName("owner").remoteChildStatus(
@@ -6665,7 +6691,7 @@ export class Agent extends DurableObject<Env> {
 
     if (!stub) throw new Error(`No session object hosts \`${publicId}\``);
 
-    return stub.status(lines, options.stateOnly === true);
+    return stub.status(lines, options.stateOnly === true, options.includeModel === true);
   }
 
   private async stopRemote(publicId: string): Promise<{ ok: boolean }> {
@@ -6681,7 +6707,7 @@ export class Agent extends DurableObject<Env> {
     parentPublicId: string,
     publicId: string,
     lines: number,
-    options?: { stateOnly?: boolean },
+    options?: { stateOnly?: boolean; includeModel?: boolean },
   ): Promise<RemoteStatus> {
     this.ownerOnly();
 
@@ -6697,6 +6723,7 @@ export class Agent extends DurableObject<Env> {
     message: {
       requestId: string;
       content: string;
+      resumeTask?: string;
       whenBusy?: "steer" | "followUp";
       automated?: true;
     },
@@ -6746,7 +6773,11 @@ export class Agent extends DurableObject<Env> {
         error: target === undefined ? noSuchSession(String(toId)) : notOwnTask(String(toId)),
       };
 
-    if (target !== undefined) return await this.deliverLocallyTo(target, String(toId), decoded);
+    if (target !== undefined)
+      return await this.deliverLocallyTo(target, String(toId), {
+        ...decoded,
+        resumeTask: edges.child ? decoded.resumeTask : undefined,
+      });
 
     const publicId = parsePublicId(to);
 
@@ -6766,6 +6797,8 @@ export class Agent extends DurableObject<Env> {
     const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
       requestId: decoded.requestId,
       content: decoded.content,
+      ...(parent === from &&
+        decoded.resumeTask !== undefined && { resumeTask: decoded.resumeTask }),
       ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
       ...(decoded.automated === true && { automated: true as const }),
 
@@ -6794,7 +6827,12 @@ export class Agent extends DurableObject<Env> {
   private async deliverLocallyTo(
     target: ConversationId,
     toId: string,
-    message: { requestId: string; content: string; whenBusy?: "steer" | "followUp" },
+    message: {
+      requestId: string;
+      content: string;
+      resumeTask?: string;
+      whenBusy?: "steer" | "followUp";
+    },
   ): Promise<DeliverFromAnswer> {
     const conversation = Option.getOrUndefined(
       await Effect.runPromise(this.conversation(String(target))),
@@ -6822,6 +6860,7 @@ export class Agent extends DurableObject<Env> {
 
       await deliverTaskInput(tx, conversation, {
         kind: "message",
+        resumeTask: message.resumeTask,
         content: message.content,
         requestId: message.requestId,
         whenBusy: message.whenBusy ?? "steer",
@@ -6897,6 +6936,7 @@ export class Agent extends DurableObject<Env> {
     readOnly?: boolean,
 
     stateOnly?: boolean,
+    includeModel?: boolean,
   ): Promise<StatusFromAnswer> {
     this.ownerOnly();
 
@@ -6905,7 +6945,12 @@ export class Agent extends DurableObject<Env> {
     if (from === undefined) return { error: noSuchSession(toId) };
 
     const actor = { id: from, mayReachAll: () => this.webRooted(from) };
-    const options = { readOnly: readOnly === true, ...(stateOnly !== undefined && { stateOnly }) };
+
+    const options = {
+      readOnly: readOnly === true,
+      ...(stateOnly !== undefined && { stateOnly }),
+      ...(includeModel !== undefined && { includeModel }),
+    };
 
     const hosted = await this.statusInHostedConversation(toId, actor, clampLines(lines), options);
 
@@ -6956,7 +7001,7 @@ export class Agent extends DurableObject<Env> {
     toId: string,
     actor: { id: PublicSessionId; mayReachAll: () => Promise<boolean> },
     lines: number,
-    options: { stateOnly?: boolean; readOnly?: boolean },
+    options: { stateOnly?: boolean; readOnly?: boolean; includeModel?: boolean },
   ): Promise<{ status: RemoteStatus } | { error: string } | undefined> {
     if (!this.homedRecorded() || !isHostedId(toId)) return undefined;
 
@@ -6994,7 +7039,7 @@ export class Agent extends DurableObject<Env> {
     toId: string,
     actor: { id: string; mayReachAll: () => Promise<boolean> },
     lines: number,
-    options: { stateOnly?: boolean; readOnly?: boolean },
+    options: { stateOnly?: boolean; readOnly?: boolean; includeModel?: boolean },
   ): Promise<{ status: RemoteStatus } | { error: string }> {
     const to = parsePublicId(toId);
 
@@ -7022,6 +7067,7 @@ export class Agent extends DurableObject<Env> {
       const status = readStatusAnswer(
         await this.remoteStatus(to, clampLines(lines), {
           ...(options.stateOnly !== undefined && { stateOnly: options.stateOnly }),
+          ...(options.includeModel !== undefined && { includeModel: options.includeModel }),
         }),
       );
 
@@ -7209,6 +7255,7 @@ export class Agent extends DurableObject<Env> {
       parent: conversation.id,
       child: decoded.childPublicId,
       runKey: decoded.runKey,
+      ...(decoded.resumeTask !== undefined && { resumeTask: decoded.resumeTask }),
       error: redact(decoded.error, secrets),
       ...(decoded.evidence !== undefined && { evidence: redact(decoded.evidence, secrets) }),
       now: Date.now(),
@@ -7375,6 +7422,7 @@ export class Agent extends DurableObject<Env> {
     childPublicId: string;
     runKey: string;
     error: string;
+    resumeTask?: string;
   }): Promise<RunFailedAnswer> {
     this.ownerOnly();
     this.rows.count("childRunFailed");
@@ -7415,6 +7463,7 @@ export class Agent extends DurableObject<Env> {
         runKey,
         error: input.error,
         evidence,
+        ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
       });
 
       return relayed.ok
@@ -7440,6 +7489,7 @@ export class Agent extends DurableObject<Env> {
       child,
       runKey,
       error: redact(input.error, secrets),
+      ...(input.resumeTask !== undefined && { resumeTask: input.resumeTask }),
       evidence: redact(evidence, secrets),
       now: Date.now(),
     });
@@ -8238,6 +8288,7 @@ export class Agent extends DurableObject<Env> {
   deliver(input: {
     requestId: string;
     content: string;
+    resumeTask?: string;
 
     whenBusy?: "steer" | "followUp";
 
@@ -8313,6 +8364,7 @@ export class Agent extends DurableObject<Env> {
             } else {
               await deliverTaskInput(tx, conversation, {
                 kind: "message",
+                resumeTask: input.resumeTask,
                 content: input.content,
                 requestId: input.requestId,
                 whenBusy: input.whenBusy ?? "steer",
@@ -8333,7 +8385,7 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  status(lines = 12, stateOnly = false) {
+  status(lines = 12, stateOnly = false, includeModel = false) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
@@ -8348,8 +8400,24 @@ export class Agent extends DurableObject<Env> {
           this.harness.commit((tx) => isWorking(tx, adopted.conversation), BACKGROUND_CONTEXT),
         );
 
+        const model = includeModel
+          ? yield* Effect.promise(() =>
+              deadline(
+                this.harness
+                  .conversation(adopted.conversation, BACKGROUND_CONTEXT)
+                  .then(
+                    async (conversation) =>
+                      (await conversation?.agent(BACKGROUND_CONTEXT))?.model?.modelId,
+                  ),
+                3_000,
+                "session model",
+              ).catch(() => undefined),
+            )
+          : undefined;
+
         if (stateOnly)
           return {
+            ...(model && { model }),
             state: working ? ("running" as const) : ("idle" as const),
             tail: [],
             published: adopted.begun === true,
@@ -8422,6 +8490,7 @@ export class Agent extends DurableObject<Env> {
 
         return {
           state,
+          ...(model && { model }),
 
           published: this.adopted?.begun === true,
           ...(metadata?.title !== undefined && { title: metadata.title }),
@@ -9378,16 +9447,25 @@ export class Agent extends DurableObject<Env> {
     await Effect.runPromise(this.arm(this.harness.wake())).catch(() => undefined);
   }
 
-  private notifyParentOfFailedRun(child: ConversationId, error: string, runKey: string) {
+  private notifyParentOfFailedRun(
+    child: ConversationId,
+    error: string,
+    runKey: string,
+    resumeTask?: string,
+  ) {
     return this.role === "owner"
-      ? this.coordination.notifyParentOfFailedRun(child, error)
-      : this.reportRunFailed(runKey, error);
+      ? this.coordination.notifyParentOfFailedRun(child, error, resumeTask)
+      : this.reportRunFailed(runKey, error, resumeTask);
   }
 
-  private async reportRunFailed(runKey: string, error: string) {
+  private async reportRunFailed(runKey: string, error: string, resumeTask?: string) {
     if (this.role !== "session" || this.adopted === undefined || !runKey) return;
 
-    const record: RunFailedRecord = { error, at: Date.now() };
+    const record: RunFailedRecord = {
+      error,
+      at: Date.now(),
+      ...(resumeTask !== undefined && { resumeTask }),
+    };
 
     this.failedRuns.set(runKey, record);
 
@@ -9417,6 +9495,7 @@ export class Agent extends DurableObject<Env> {
           childPublicId: adopted.publicId,
           runKey,
           error: record.error,
+          ...(record.resumeTask !== undefined && { resumeTask: record.resumeTask }),
         });
 
         if (!answer.ok && answer.retry && attempts < RUN_FAILED_ATTEMPTS) {
@@ -9466,6 +9545,7 @@ export class Agent extends DurableObject<Env> {
     childPublicId: string;
     runKey: string;
     error: string;
+    resumeTask?: string;
   }): Promise<{ ok: boolean; retry: boolean }> {
     try {
       const answer = await this.env.AGENT.getByName("owner").childRunFailed(input);
@@ -11722,10 +11802,15 @@ export class Agent extends DurableObject<Env> {
 
             const run = String(api.taskId);
 
+            const resumeTask = await resumedTaskForRun(this.harness, api.conversationId, run).catch(
+              () => undefined,
+            );
+
             const settle = (continued: Promise<boolean>) =>
               this.ctx.waitUntil(
                 continued.then(async (moved) => {
-                  if (!moved) await this.notifyParentOfFailedRun(api.conversationId, error, run);
+                  if (!moved)
+                    await this.notifyParentOfFailedRun(api.conversationId, error, run, resumeTask);
                 }),
               );
 
@@ -11760,7 +11845,9 @@ export class Agent extends DurableObject<Env> {
             }
 
             if (!piRetries)
-              this.ctx.waitUntil(this.notifyParentOfFailedRun(api.conversationId, error, run));
+              this.ctx.waitUntil(
+                this.notifyParentOfFailedRun(api.conversationId, error, run, resumeTask),
+              );
           },
         }),
         hook(CompactionTask, {
@@ -23937,6 +24024,29 @@ export class Agent extends DurableObject<Env> {
             return item ? [item] : [];
           });
 
+          if (window.full && entry.kind === FALLBACK_ENTRY) {
+            const data = Schema.decodeUnknownOption(
+              Schema.Struct({
+                from: Schema.String,
+                to: Schema.String,
+                reason: Schema.optional(Schema.String),
+                returned: Schema.Boolean,
+                text: Schema.optional(Schema.String),
+              }),
+            )(entry.data);
+
+            if (Option.isSome(data))
+              shown.push({
+                entry: entry.id,
+                role: "fallback",
+                from: redact(data.value.from, secrets),
+                to: redact(data.value.to, secrets),
+                reason: redact(data.value.reason ?? data.value.text ?? "", secrets),
+                returned: data.value.returned,
+                text: data.value.text === undefined ? undefined : redact(data.value.text, secrets),
+              });
+          }
+
           scanned += 1;
 
           if (!shown.length) continue;
@@ -25415,6 +25525,12 @@ function transcriptMessage(
     entry,
     role: message.role,
     at,
+    ...(full &&
+      message.role === "assistant" && {
+        provider: redact(message.provider, secrets),
+        model: redact(message.model, secrets),
+        api: redact(message.api, secrets),
+      }),
     text: text.trim() ? redact(text, secrets) : undefined,
     tools: calls.length ? calls.map((call) => call.name) : undefined,
     toolCalls:

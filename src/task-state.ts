@@ -1,9 +1,12 @@
 import type { CiWaitOutcome } from "./ci-wait-message";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   defineDoc,
   defineDocFamily,
+  LiveDoc,
   type ConversationHandle,
   type ConversationId,
+  type Harness,
   type Tx,
 } from "@earendil-works/pi-durable";
 import { InstructionContext } from "./instruction-context";
@@ -51,6 +54,27 @@ export const RecentTaskDeliveries = defineDoc<{ late: DeliveryPointer[] }>({
   initial: () => ({ late: [] }),
   checkpointWhen: () => true,
 });
+
+export const ResumedTask = defineDoc<{ submission?: string; task?: string }>({
+  kind: "app.resumed-task",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  checkpointWhen: () => true,
+});
+
+export async function resumedTaskForRun(harness: Harness, id: ConversationId, runKey: string) {
+  const run = (await harness.snapshot(LiveDoc, id, BACKGROUND_CONTEXT))?.run;
+  const first = run?.inputs[0];
+
+  if (run === undefined || String(run.taskId) !== runKey || first === undefined) return undefined;
+
+  const resumed = await harness.snapshot(ResumedTask, id, BACKGROUND_CONTEXT);
+
+  return resumed?.submission === String(first) ? resumed.task : undefined;
+}
 
 export async function activeTask(tx: Tx, id: ConversationId) {
   return (await tx.doc(InstructionContext, id)).taskId ?? INITIAL_TASK;
@@ -106,6 +130,7 @@ export async function deliverTaskInput(
     content: string;
     whenBusy: "steer" | "followUp";
     receipt?: Exclude<DeliveryReceipt, "sent">;
+    resumeTask?: string;
     at: number;
   },
 ) {
@@ -134,12 +159,23 @@ export async function deliverTaskInput(
   } as const;
 
   if (status === "delivered") {
-    await conversation.submit(tx, {
+    const live =
+      event.resumeTask === undefined ? undefined : await tx.doc(LiveDoc, conversation.id);
+
+    const wasIdle = live !== undefined && live.run === undefined;
+
+    const submission = await conversation.submit(tx, {
       type: "input",
       requestId: event.requestId,
       content: event.content,
       whenBusy: event.whenBusy,
     });
+
+    if (wasIdle && live?.run?.inputs[0] === submission) {
+      const resumed = await tx.doc(ResumedTask, conversation.id);
+      resumed.submission = String(submission);
+      resumed.task = event.resumeTask;
+    }
   } else {
     const recent = await tx.doc(RecentTaskDeliveries, conversation.id);
     recent.late.push({ id, ...record });

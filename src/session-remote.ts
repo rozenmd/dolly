@@ -114,6 +114,8 @@ const RemoteStatusSchema = Schema.Struct({
 
   title: Schema.optional(Schema.String),
 
+  model: Schema.optional(Schema.String),
+
   stopped: Schema.optional(Schema.Literals(["error", "aborted"])),
 
   errorMessage: Schema.optional(Schema.String),
@@ -207,13 +209,18 @@ export interface RemoteSessions {
     message: {
       requestId: string;
       content: string;
+      resumeTask?: string;
       whenBusy?: "steer" | "followUp";
 
       automated?: true;
     },
   ): Promise<{ ok: true } | { ok: false; error: string; permanent?: true }>;
 
-  status(publicId: string, lines: number, options?: { stateOnly?: boolean }): Promise<RemoteStatus>;
+  status(
+    publicId: string,
+    lines: number,
+    options?: { stateOnly?: boolean; includeModel?: boolean },
+  ): Promise<RemoteStatus>;
   stop(publicId: string): Promise<{ ok: boolean }>;
 
   publish(publicId: string): Promise<void>;

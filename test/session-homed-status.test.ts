@@ -1538,3 +1538,94 @@ it("refuses cleanly against an owner and objects one deploy behind", async () =>
     cannotCancel(hostedTarget.publicId),
   );
 }, 180_000);
+
+it.each([
+  [3, false],
+  [12, false],
+  [15, false],
+  [15, true],
+] as const)(
+  "task_status evidence orders %i distinct command heads by their last run (repeat early=%s)",
+  async (count, repeatEarly) => {
+    const target = await webSessionInOwner();
+    const caller = await webSessionInObject();
+    const conversation = await adoptedConversation(caller);
+    const commands = Array.from({ length: count }, (_, index) => `command-${index + 1}`);
+
+    await runInDurableObject(owner(), async (agent) => {
+      await agent["harness"].commit(async (tx) => {
+        for (const [index, command] of [
+          ...commands,
+          ...(repeatEarly ? [commands[0]!] : []),
+        ].entries()) {
+          for (const repeat of [0, 1]) {
+            const id = `command-${index}-${repeat}`;
+
+            const call: Message = {
+              role: "assistant",
+              content: [{ type: "toolCall", id, name: "shell", arguments: { command } }],
+              api: "openai-responses",
+              provider: "openai",
+              model: MODEL,
+              usage: ZERO_USAGE,
+              stopReason: "toolUse",
+              timestamp: 0,
+            };
+
+            const result: ToolResultMessage = {
+              role: "toolResult",
+              toolCallId: id,
+              toolName: "shell",
+              content: [{ type: "text", text: JSON.stringify({ exitCode: 0, stdout: "ok" }) }],
+              isError: false,
+              timestamp: 0,
+            };
+
+            await tx.appendEntry(target.conversation, { kind: "pi.assistant", model: [call] });
+            await tx.appendEntry(target.conversation, { kind: "pi.tool-result", model: [result] });
+          }
+        }
+      }, BACKGROUND_CONTEXT);
+    });
+
+    const read = await statusIn(sessionObjectNameOf(caller), conversation, target.publicId);
+
+    if (!read.ok) throw new Error(`the status was refused: ${read.error}`);
+    const line = read.text.split("\n").find((value) => value.startsWith("commands run: "));
+    const omitted = Math.max(0, count - 12);
+    const ordered = repeatEarly ? [...commands.slice(1), commands[0]!] : commands;
+    expect(line).toBe(
+      `commands run: ${ordered.slice(-12).join(", ")}${omitted ? ` (${omitted} more)` : ""}`,
+    );
+  },
+  180_000,
+);
+
+it("keeps state-only probes independent of the hosted model read", async () => {
+  const target = await webSessionInObject();
+  const conversation = await adoptedConversation(target);
+
+  const result = await runInDurableObject(object(target), async (agent) => {
+    const modelRead = vi.spyOn(agent["harness"], "conversation").mockImplementation(() => {
+      throw new Error("model read must not run for a state-only probe");
+    });
+
+    try {
+      const direct = await agent.status(1, true);
+
+      const hosted = await Effect.runPromise(
+        agent["coordination"].hostedStatus(conversation, target, 1, { stateOnly: true }),
+      );
+
+      return { direct, hosted, calls: modelRead.mock.calls.length };
+    } finally {
+      modelRead.mockRestore();
+    }
+  });
+
+  expect(result.direct).toMatchObject({ state: "idle", tail: [] });
+  expect(result.hosted).toMatchObject({ state: "idle", tail: [] });
+  expect(result.direct).not.toHaveProperty("model");
+  expect(result.hosted).not.toHaveProperty("model");
+  expect(result.calls).toBe(0);
+});

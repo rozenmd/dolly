@@ -629,3 +629,402 @@ it("withholds a snippet whose text holds a secret configured after it was indexe
   ]);
   expect(JSON.stringify(searched)).not.toContain("violet");
 });
+
+it("reads the producing provider and model per assistant message across a model switch only in full mode", async () => {
+  await runInDurableObject(agent(), async (_, state) => {
+    await state.storage.put("credential:anthropic", { type: "api_key", key: "test-claude-key" });
+  });
+
+  const work = await session();
+  model([answer("First provider answer")]);
+  await run(work, "First question", "First provider answer");
+
+  expect(
+    (
+      await SELF.fetch(`https://worker/api/sessions/${work}/settings`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ model: "claude-opus-5-5" }),
+      })
+    ).status,
+  ).toBe(200);
+
+  mockFetch(async () => {
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "msg_claude",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Second provider answer" },
+      },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "message_delta",
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+      { type: "message_stop" },
+    ];
+
+    return new Response(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }, "");
+  await run(work, "Second question", "Second provider answer");
+
+  model([
+    dolly(() => ({ action: "read_session", session: work, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    answer("Read both providers"),
+  ]);
+  const reader = await session();
+  await run(reader, "Read both turns", "Read both providers");
+  const [normal, full] = await results(reader);
+
+  const normalMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(normal?.messages);
+
+  const fullMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(full?.messages);
+
+  for (const message of normalMessages) {
+    expect(message).not.toHaveProperty("provider");
+    expect(message).not.toHaveProperty("model");
+    expect(message).not.toHaveProperty("api");
+    expect(message.role).not.toBe("fallback");
+  }
+
+  expect(fullMessages.find((message) => message.text === "First provider answer")).toMatchObject({
+    role: "assistant",
+    provider: "openai",
+    model: "gpt-6-luna",
+    api: "openai-responses",
+  });
+  expect(fullMessages.find((message) => message.text === "Second provider answer")).toMatchObject({
+    role: "assistant",
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+    api: "anthropic-messages",
+  });
+}, 40_000);
+
+it("includes ordered fallback and return events in full reads but leaves default reads unchanged", async () => {
+  const work = await session();
+  const conversation = await conversationOf(work);
+  const reason = `unavailable violet meadow seven ${"x".repeat(160)}`;
+  await runInDurableObject(agent(), async (instance) => {
+    await Effect.runPromise(
+      instance["credentials"].put("anthropic", { type: "api_key", key: "violet meadow seven" }),
+    );
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversation, {
+        kind: "dolly.fallback",
+        data: { from: "gpt-6-luna", to: "claude-opus-5-5", reason, returned: false },
+      });
+      await tx.appendEntry(conversation, {
+        kind: "dolly.fallback",
+        data: { from: "claude-opus-5-5", to: "gpt-6-luna", reason: "available", returned: true },
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+  model([
+    dolly(() => ({ action: "read_session", session: work, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true, maxChars: 100 })),
+    answer("Read fallback events"),
+  ]);
+  const reader = await session();
+  await run(reader, "Read fallback history", "Read fallback events");
+  const [normal, full, clipped] = await results(reader);
+  expect(normal?.messages).toEqual([]);
+
+  const messages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(full?.messages);
+
+  const redactedReason = `unavailable [redacted] ${"x".repeat(160)}`;
+  expect(messages).toEqual([
+    expect.objectContaining({
+      role: "fallback",
+      from: "gpt-6-luna",
+      to: "claude-opus-5-5",
+      reason: redactedReason,
+      returned: false,
+    }),
+    expect.objectContaining({
+      role: "fallback",
+      from: "claude-opus-5-5",
+      to: "gpt-6-luna",
+      reason: "available",
+      returned: true,
+    }),
+  ]);
+  expect(JSON.stringify(full)).not.toContain("violet meadow seven");
+
+  const clippedMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(clipped?.messages);
+
+  expect(clippedMessages[0]).toMatchObject({
+    role: "fallback",
+    reason: `${redactedReason.slice(0, 100)}… [${redactedReason.length - 100} more characters]`,
+  });
+  expect(JSON.stringify(clipped)).not.toContain("violet meadow seven");
+});
+
+it("reads per-message models and fallback events from a homed session", async () => {
+  const parent = await session();
+
+  await agent().setSessionObjects(true);
+  model([answer("Worker ready")]);
+
+  const spawned = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ content: "Prepare worker", requestId: crypto.randomUUID() }),
+  });
+
+  expect(spawned.status).toBe(202);
+
+  const { id: work } = await spawned.json<{ id: string }>();
+
+  await expect
+    .poll(async () => (await agent().remoteFact(work)) !== undefined, { timeout: 15_000 })
+    .toBe(true);
+
+  await expect
+    .poll(
+      async () =>
+        (
+          await (await SELF.fetch(`https://worker/api/sessions/${work}`, { headers })).text()
+        ).includes("Worker ready"),
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+
+  const { sessionObjectNameOf } = await import("./session-id");
+  const home = env.AGENT.getByName(sessionObjectNameOf(work));
+
+  await runInDurableObject(home, async (instance) => {
+    const conversation = instance["adopted"]?.conversation;
+
+    if (!conversation) throw new Error("Missing homed conversation");
+
+    const message = (text: string, provider: "openai" | "anthropic", model: string) => ({
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text }],
+      api: provider === "openai" ? ("openai-responses" as const) : ("anthropic-messages" as const),
+      provider,
+      model,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop" as const,
+      timestamp: Date.now(),
+    });
+
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversation, {
+        kind: "pi.assistant",
+        model: [message("Before fallback", "openai", "gpt-6-luna")],
+      });
+      await tx.appendEntry(conversation, {
+        kind: "dolly.fallback",
+        data: { from: "gpt-6-luna", to: "claude-opus-5-5", reason: "unavailable", returned: false },
+      });
+      await tx.appendEntry(conversation, {
+        kind: "pi.assistant",
+        model: [message("After fallback", "anthropic", "claude-opus-5-5")],
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+  await agent().setSessionObjects(false);
+  model([
+    dolly(() => ({ action: "read_session", session: work, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    answer("Read homed session"),
+  ]);
+
+  const reader = await session();
+
+  await run(reader, "Read homed history", "Read homed session");
+
+  const [normal, full] = await results(reader);
+
+  const normalMessages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(normal?.messages);
+
+  const messages = Schema.decodeUnknownSync(
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
+  )(full?.messages);
+
+  for (const message of normalMessages) {
+    expect(message).not.toHaveProperty("provider");
+    expect(message).not.toHaveProperty("model");
+    expect(message).not.toHaveProperty("api");
+    expect(message.role).not.toBe("fallback");
+  }
+
+  const selected = messages.filter(
+    (message) =>
+      message.text === "Before fallback" ||
+      message.text === "After fallback" ||
+      message.role === "fallback",
+  );
+
+  expect(selected).toEqual([
+    expect.objectContaining({
+      role: "assistant",
+      text: "Before fallback",
+      provider: "openai",
+      model: "gpt-6-luna",
+      api: "openai-responses",
+    }),
+    expect.objectContaining({
+      role: "fallback",
+      from: "gpt-6-luna",
+      to: "claude-opus-5-5",
+      reason: "unavailable",
+      returned: false,
+    }),
+    expect.objectContaining({
+      role: "assistant",
+      text: "After fallback",
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      api: "anthropic-messages",
+    }),
+  ]);
+}, 40_000);
+
+it("redacts and clips each full-read metadata and fallback field", async () => {
+  const work = await session();
+  const conversation = await conversationOf(work);
+  const secret = "violet meadow seven";
+  const value = (name: string) => `${name} ${secret} ${"x".repeat(150)}`;
+  const redacted = (name: string) => `${name} [redacted] ${"x".repeat(150)}`;
+
+  const clipped = (name: string) =>
+    `${redacted(name).slice(0, 100)}… [${redacted(name).length - 100} more characters]`;
+
+  await runInDurableObject(agent(), async (instance) => {
+    await Effect.runPromise(
+      instance["credentials"].put("anthropic", { type: "api_key", key: secret }),
+    );
+    await instance["harness"].commit(async (tx) => {
+      await tx.appendEntry(conversation, {
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Synthetic metadata" }],
+            api: value("api"),
+            provider: value("provider"),
+            model: value("model"),
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+        ],
+      });
+      await tx.appendEntry(conversation, {
+        kind: "dolly.fallback",
+        data: {
+          from: value("from"),
+          to: value("to"),
+          reason: value("reason"),
+          text: value("text"),
+          returned: false,
+        },
+      });
+    }, BACKGROUND_CONTEXT);
+  });
+  model([
+    dolly(() => ({ action: "read_session", session: work, limit: 50 })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true })),
+    dolly(() => ({ action: "read_session", session: work, limit: 50, full: true, maxChars: 100 })),
+    answer("Read sensitive fields"),
+  ]);
+
+  const reader = await session();
+
+  await run(reader, "Read sensitive metadata", "Read sensitive fields");
+
+  const [normal, full, short] = await results(reader);
+
+  const decodeMessages = (result: Result | undefined) =>
+    Schema.decodeUnknownSync(Schema.Array(Schema.Record(Schema.String, Schema.Json)))(
+      result?.messages,
+    );
+
+  const normalMessages = decodeMessages(normal);
+  const fullMessages = decodeMessages(full);
+  const shortMessages = decodeMessages(short);
+
+  expect(normalMessages).toEqual([
+    {
+      entry: expect.any(Number),
+      role: "assistant",
+      text: "Synthetic metadata",
+      at: expect.any(Number),
+    },
+  ]);
+  expect(fullMessages[0]).toMatchObject({
+    provider: redacted("provider"),
+    model: redacted("model"),
+    api: redacted("api"),
+  });
+  expect(fullMessages[1]).toEqual({
+    entry: expect.any(Number),
+    role: "fallback",
+    from: redacted("from"),
+    to: redacted("to"),
+    reason: redacted("reason"),
+    text: redacted("text"),
+    returned: false,
+  });
+  expect(shortMessages[0]).toMatchObject({
+    provider: clipped("provider"),
+    model: clipped("model"),
+    api: clipped("api"),
+  });
+  expect(shortMessages[1]).toEqual({
+    entry: expect.any(Number),
+    role: "fallback",
+    from: clipped("from"),
+    to: clipped("to"),
+    reason: clipped("reason"),
+    text: clipped("text"),
+    returned: false,
+  });
+  expect(JSON.stringify([normal, full, short])).not.toContain(secret);
+});

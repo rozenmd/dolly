@@ -1,5 +1,7 @@
 import { env } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
+import * as Effect from "effect/Effect";
+import { Children } from "../src/coordination";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -469,4 +471,46 @@ it("builds a read-only spawned worker's row as its workspace gives it, marker an
 
   expect(local?.automation).toBe("review");
   expect(local?.kept).toBe(true);
+}, 60_000);
+
+it("reports a homed child's switched model in task_status and list_children without rewriting the spawn snapshot", async () => {
+  mockFetch(async () => answer("Done"));
+  const { parent, publicId } = await remoteChild();
+  await factsOf(publicId);
+
+  const conversation = await runInDurableObject(owner(), (_, state) =>
+    state.storage.get<ConversationId>(`session:${parent}`),
+  );
+
+  if (conversation === undefined) throw new Error("missing parent conversation");
+
+  const snapshot = () =>
+    runInDurableObject(owner(), (agent) =>
+      agent["harness"].snapshot(Children, conversation, BACKGROUND_CONTEXT),
+    );
+
+  const before = await snapshot();
+
+  const record = Object.values(before?.children ?? {}).find(
+    (child) => String(child.id) === publicId,
+  );
+
+  if (!record) throw new Error("missing child record");
+  const switched = record.model === "gpt-6.2-sol" ? "gpt-6.2-astra" : "gpt-6.2-sol";
+  const selected = await select(publicId, { model: switched }, "/settings");
+  expect(selected.status).toBe(200);
+
+  const read = await runInDurableObject(owner(), async (agent) => ({
+    status: await Effect.runPromise(agent["coordination"].status(conversation, publicId)),
+    list: await Effect.runPromise(agent["coordination"].list(conversation)),
+  }));
+
+  expect(read.status.ok).toBe(true);
+
+  if (!read.status.ok) throw new Error(read.status.error);
+  expect(read.status.text).toContain(switched);
+  expect(read.status.text).not.toContain(record.model);
+  expect(read.status.text).not.toContain("current unknown");
+  expect(read.list.children.find((child) => child.id === publicId)?.model).toBe(switched);
+  expect(await snapshot()).toEqual(before);
 }, 60_000);

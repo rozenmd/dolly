@@ -1,10 +1,17 @@
 import { env } from "cloudflare:workers";
-import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
+import {
+  SELF,
+  reset,
+  runInDurableObject,
+  abortAllDurableObjects,
+  runDurableObjectAlarm,
+} from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import { headers, signIn } from "./session";
+import { sessionObjectNameOf } from "./session-id";
 import { expectInstructionLayers } from "./instruction-layers";
 import { mockFetch, TEST_TITLE } from "./titles";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -12,6 +19,8 @@ import { UserEntry, type ConversationId } from "@earendil-works/pi-durable";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { parseSessionMessage } from "../src/child-report-message";
 import { parseCiWaitMessage } from "../src/ci-wait-message";
+import { INITIAL_TASK, RecentTaskDeliveries } from "../src/task-state";
+import { InstructionContext } from "../src/instruction-context";
 import type { Agent } from "../src/agent";
 import { awaitChildTurnEnd } from "../src/ci-wait";
 import {
@@ -737,44 +746,50 @@ it("wakes a session_turn wait with no session_id when the first working child fi
   expect(await sessionWakes(parent)).toHaveLength(2);
 }, 30000);
 
-it("tells the parent once when a worker's run dies without reporting back", async () => {
-  mockFetch(async (_, init) => {
-    const request = await modelRequest(init);
+it.each([false, true])(
+  "tells the parent once when an initial worker run dies (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
 
-    if (request.first.includes("Doomed job"))
-      return new Response(JSON.stringify({ error: { message: "Invalid request: bad tool" } }), {
-        status: 400,
-        headers: { "Content-Type": "application/json" },
-      });
+      if (request.first.includes("Doomed job"))
+        return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+          status: 402,
+          headers: { "Content-Type": "application/json" },
+        });
 
-    return answer("Noted");
-  });
+      return answer("Noted");
+    });
 
-  const parent = await root();
-  const child = await spawn(parent, "Doomed job");
+    const parent = await root();
+    const child = await spawn(parent, "Doomed job");
 
-  await expect.poll(async () => (await sessionMessages(parent)).length, { timeout: 6000 }).toBe(1);
+    await expect
+      .poll(async () => (await sessionMessages(parent)).length, { timeout: 6000 })
+      .toBe(1);
 
-  const [notice] = await sessionMessages(parent);
+    const [notice] = await sessionMessages(parent);
 
-  expect(notice).toMatchObject({ kind: "report", session: child.id, failed: true });
-  expect(notice?.text).toContain(
-    `Worker task \`${child.id}\` ended in error without reporting back.`,
-  );
-  expect(notice?.text).toContain(
-    `Inspect with task_status("${child.id}"), or resume it with send_to_session.`,
-  );
-  expect(notice?.kind === "report" && notice.evidence).toContain("state: error");
-  expect((await status(parent, child.id)).state).toBe("error");
+    expect(notice).toMatchObject({ kind: "report", session: child.id, failed: true });
+    expect(notice?.text).toContain(
+      `Worker task \`${child.id}\` ended in error without reporting back.`,
+    );
+    expect(notice?.text).toContain(
+      `Inspect with task_status("${child.id}"), or resume it with send_to_session.`,
+    );
+    expect(notice?.kind === "report" && notice.evidence).toContain("state: error");
+    expect((await status(parent, child.id)).state).toBe("error");
 
-  await post(`${parent}/children/${child.id}/messages`, {
-    content: "Again",
-    requestId: crypto.randomUUID(),
-  });
-  await idle(parent, child.id);
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  expect(await sessionMessages(parent)).toHaveLength(1);
-});
+    await post(`${parent}/children/${child.id}/messages`, {
+      content: "Again",
+      requestId: crypto.randomUUID(),
+    });
+    await idle(parent, child.id);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await sessionMessages(parent)).toHaveLength(1);
+  },
+);
 
 it("lets a parent look in on and cancel a running child with task_status and cancel_task", async () => {
   const outputs: (readonly string[])[] = [];
@@ -2250,3 +2265,809 @@ it("names every session of an explicit session_ids wait, past the 20 a no-id wai
   for (const id of named.slice(1)) expect(wake?.trigger).toContain(`\`${id}\` still working`);
   expect(wake?.trigger).not.toContain("list_children shows them");
 }, 60_000);
+
+it.each([
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+])(
+  "wakes on a resumed worker failure (homed=%s, moved=%s)",
+  async (homed, moved) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let child = "";
+    let parentCommands = 0;
+    let otherWorker = "";
+    let failures = 0;
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("REPORTING_WORKER")) {
+        if (request.last.includes("RESUME_FAILURE")) {
+          failures++;
+
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        if (!request.outputs.length)
+          return toolCall("send_to_session", {
+            id: parentIn(request.first) ?? "",
+            message: "First task completed",
+          });
+
+        return answer("Worker reported");
+      }
+
+      if (request.first.includes("OTHER_WORKER")) return answer("Other task finished");
+
+      if (request.last.includes("SPAWN_OTHER") && !request.recent.length)
+        return toolCall("spawn_task", { prompt: "OTHER_WORKER" });
+
+      if (request.last.includes("RESUME_WORKER") && !request.recent.length)
+        return toolCall("send_to_session", { id: child, message: "RESUME_FAILURE" });
+
+      if (request.last.includes("SPAWN_OTHER") && request.recent.length)
+        otherWorker = spawned(request.recent) ?? "";
+
+      if (request.last.includes("SPAWN_OTHER") || request.last.includes("RESUME_WORKER"))
+        parentCommands++;
+
+      return answer("Parent acknowledged");
+    });
+
+    const parent = await root();
+    child = (await spawn(parent, "REPORTING_WORKER")).id;
+    await expect
+      .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+      .toBe(1);
+    await idle(parent, child);
+
+    const command = async (content: string, count: number) => {
+      expect(
+        (
+          await post(`${parent}/messages`, {
+            content,
+            requestId: crypto.randomUUID(),
+            ...(content === "SPAWN_OTHER" && { taskMode: "new" }),
+          })
+        ).status,
+      ).toBe(202);
+      await expect.poll(() => parentCommands, { timeout: 10_000 }).toBe(count);
+    };
+
+    const ageReport = async () => {
+      await runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+        const parentConversation = await state.storage.get<ConversationId>(`session:${parent}`);
+
+        if (parentConversation === undefined) throw new Error("Missing parent");
+
+        await agent["harness"].commit(async (tx) => {
+          const children = await tx.doc(Children, parentConversation);
+
+          const record = Object.values(children.children).find(
+            (entry) => String(entry.id) === child,
+          );
+
+          if (!record) throw new Error("Missing worker");
+          record.lastReportAt = Date.now() - 11 * 60_000;
+        }, BACKGROUND_CONTEXT);
+      });
+    };
+
+    if (moved) {
+      await command("SPAWN_OTHER", 1);
+      expect(otherWorker).not.toBe("");
+    }
+
+    await ageReport();
+    await command("RESUME_WORKER", moved ? 2 : 1);
+    await expect.poll(() => failures, { timeout: 10_000 }).toBe(1);
+    await expect
+      .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+      .toBe(2);
+    const [report, notice] = await sessionMessages(parent);
+    expect(report).toMatchObject({ kind: "report", session: child, failed: false });
+    expect(notice).toMatchObject({ kind: "report", session: child, failed: true });
+    expect(notice?.text).toContain(
+      `Worker task \`${child}\` ended in error without reporting back.`,
+    );
+    await idle(parent, child);
+
+    await command("RESUME_WORKER", moved ? 3 : 2);
+    await expect.poll(() => failures, { timeout: 10_000 }).toBe(2);
+    await idle(parent, child);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await sessionMessages(parent)).toHaveLength(2);
+  },
+  45_000,
+);
+
+it.each([false, true])(
+  "suppresses a resumed failure within two minutes of the worker report (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let failures = 0;
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("GRACE_WORKER")) {
+        if (request.last.includes("FAIL_AGAIN")) {
+          failures++;
+
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        if (!request.outputs.length)
+          return toolCall("send_to_session", {
+            id: parentIn(request.first) ?? "",
+            message: "Finished just now",
+          });
+      }
+
+      return answer("Acknowledged");
+    });
+    const parent = await root();
+    const child = await spawn(parent, "GRACE_WORKER");
+    await expect
+      .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+      .toBe(1);
+    await idle(parent, child.id);
+    expect(
+      (
+        await post(`${parent}/children/${child.id}/messages`, {
+          content: "FAIL_AGAIN",
+          requestId: crypto.randomUUID(),
+        })
+      ).status,
+    ).toBe(202);
+    await expect.poll(() => failures, { timeout: 10_000 }).toBe(1);
+    await idle(parent, child.id);
+    expect((await status(parent, child.id)).state).toBe("error");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await sessionMessages(parent)).toHaveLength(1);
+  },
+  30_000,
+);
+
+it.each([false, true])(
+  "uses the latest of two resumed tasks for a worker failure (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let child = "";
+    let commands = 0;
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("TWO_RESUMES_WORKER")) {
+        if (request.last.includes("FAIL_SECOND"))
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        return answer("Worker turn complete");
+      }
+
+      if (request.last.includes("RESUME_TWO") && !request.recent.length)
+        return toolCall("send_to_session", {
+          id: child,
+          message: request.last.includes("SECOND") ? "FAIL_SECOND" : "FINISH_FIRST",
+        });
+
+      if (request.last.includes("RESUME_TWO")) commands++;
+
+      return answer("Parent acknowledged");
+    });
+
+    const parent = await root();
+
+    child = (await spawn(parent, "TWO_RESUMES_WORKER")).id;
+    await idle(parent, child);
+
+    const resume = async (content: string, count: number) => {
+      const sent = await post(`${parent}/messages`, {
+        content,
+        taskMode: "new",
+        requestId: crypto.randomUUID(),
+      });
+
+      expect(sent.status).toBe(202);
+      await expect.poll(() => commands, { timeout: 10_000 }).toBe(count);
+    };
+
+    await resume("RESUME_TWO FIRST", 1);
+    await expect
+      .poll(async () => (await userMessages(child)).join("\n"), { timeout: 10_000 })
+      .toContain("FINISH_FIRST");
+    await idle(parent, child);
+    await resume("RESUME_TWO SECOND", 2);
+    await expect
+      .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+      .toBe(1);
+    expect((await sessionMessages(parent))[0]).toMatchObject({
+      kind: "report",
+      session: child,
+      failed: true,
+    });
+  },
+  45_000,
+);
+
+it.each([
+  [false, "steer"],
+  [false, "duplicate"],
+  [false, "changed"],
+  [true, "steer"],
+  [true, "duplicate"],
+  [true, "changed"],
+] as const)(
+  "does not reassign an in-flight worker failure (homed=%s, delivery=%s)",
+  async (homed, kind) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let child = "";
+    let commands = 0;
+    let blockedRun = false;
+    let release!: () => void;
+
+    const holding = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("INFLIGHT_WORKER")) {
+        if (kind === "steer" || request.last.includes("RESUMED_WORK")) {
+          blockedRun = true;
+          await holding;
+
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        return answer("Initial work complete");
+      }
+
+      if (request.last.includes("DELIVER_WORK") && !request.recent.length)
+        return toolCall("send_to_session", {
+          id: child,
+          message: "RESUMED_WORK",
+          delivery_id: "fixed-delivery-id",
+        });
+
+      if (request.last.includes("DELIVER_WORK")) commands++;
+
+      return answer("Parent acknowledged");
+    });
+
+    try {
+      const parent = await root();
+      child = (await spawn(parent, "INFLIGHT_WORKER")).id;
+
+      if (kind === "steer") await expect.poll(() => blockedRun, { timeout: 10_000 }).toBe(true);
+      else await idle(parent, child);
+
+      const deliver = async (count: number) => {
+        const requestId = crypto.randomUUID();
+
+        expect(
+          (
+            await post(`${parent}/messages`, {
+              content: `DELIVER_WORK ${count}`,
+              requestId,
+              taskMode: "new",
+            })
+          ).status,
+        ).toBe(202);
+        await expect.poll(() => commands, { timeout: 10_000 }).toBe(count);
+
+        return requestId;
+      };
+
+      const resumedTask = await deliver(1);
+      await expect.poll(() => blockedRun, { timeout: 10_000 }).toBe(true);
+
+      if (kind === "duplicate") await deliver(2);
+
+      if (kind === "changed") {
+        const nextTask = crypto.randomUUID();
+
+        expect(
+          (
+            await post(`${parent}/messages`, {
+              content: "NEW_UNRELATED_TASK",
+              taskMode: "new",
+              requestId: nextTask,
+            })
+          ).status,
+        ).toBe(202);
+        await expect
+          .poll(
+            () =>
+              runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+                const conversation = await state.storage.get<ConversationId>(`session:${parent}`);
+
+                if (conversation === undefined) throw new Error("Missing parent");
+
+                return (
+                  await agent["harness"].snapshot(
+                    InstructionContext,
+                    conversation,
+                    BACKGROUND_CONTEXT,
+                  )
+                )?.taskId;
+              }),
+            { timeout: 10_000 },
+          )
+          .toBe(nextTask);
+      }
+
+      release();
+
+      const late = () =>
+        runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+          const conversation = await state.storage.get<ConversationId>(`session:${parent}`);
+
+          if (conversation === undefined) throw new Error("Missing parent");
+
+          return (
+            (
+              await agent["harness"].snapshot(
+                RecentTaskDeliveries,
+                conversation,
+                BACKGROUND_CONTEXT,
+              )
+            )?.late ?? []
+          );
+        });
+
+      await expect
+        .poll(
+          async () =>
+            (await late()).filter((item) => item.sourceId === child && item.outcome === "failed")
+              .length,
+          { timeout: 10_000 },
+        )
+        .toBe(1);
+      expect(
+        (await late()).find((item) => item.sourceId === child && item.outcome === "failed")?.task,
+      ).toBe(kind === "steer" ? INITIAL_TASK : resumedTask);
+      expect(
+        (await sessionMessages(parent)).filter(
+          (message) => message.kind === "report" && message.failed,
+        ),
+      ).toHaveLength(0);
+    } finally {
+      release();
+    }
+  },
+  45_000,
+);
+
+it.each([false, true])(
+  "notifies the new task when a resumed worker fails with an active grandchild (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let child = "";
+    let grandchild = "";
+    let commandDone = false;
+    let release!: () => void;
+
+    const holding = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("HOLD_GRANDCHILD")) {
+        await holding;
+
+        return answer("Grandchild released");
+      }
+
+      if (request.first.includes("GRANDPARENT_WORKER")) {
+        if (request.last.includes("FAIL_WITH_GRANDCHILD"))
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (!request.outputs.length) return toolCall("spawn_task", { prompt: "HOLD_GRANDCHILD" });
+        grandchild = spawned(request.outputs) ?? "";
+
+        return answer("Worker initial turn complete");
+      }
+
+      if (request.last.includes("RESUME_WITH_GRANDCHILD") && !request.recent.length)
+        return toolCall("send_to_session", { id: child, message: "FAIL_WITH_GRANDCHILD" });
+
+      if (request.last.includes("RESUME_WITH_GRANDCHILD")) commandDone = true;
+
+      return answer("Parent acknowledged");
+    });
+
+    try {
+      const parent = await root();
+      child = (await spawn(parent, "GRANDPARENT_WORKER")).id;
+      await expect.poll(() => grandchild, { timeout: 10_000 }).not.toBe("");
+      await expect.poll(() => childState(child, grandchild), { timeout: 10_000 }).toBe("running");
+      await expect
+        .poll(
+          async () =>
+            JSON.stringify(
+              await (await SELF.fetch(`https://worker/api/sessions/${child}`, { headers })).json(),
+            ),
+          { timeout: 10_000 },
+        )
+        .toContain("Worker initial turn complete");
+      expect(
+        (
+          await post(`${parent}/messages`, {
+            content: "RESUME_WITH_GRANDCHILD",
+            taskMode: "new",
+            requestId: crypto.randomUUID(),
+          })
+        ).status,
+      ).toBe(202);
+      await expect.poll(() => commandDone, { timeout: 10_000 }).toBe(true);
+      await expect
+        .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+        .toBe(1);
+      expect((await sessionMessages(parent))[0]).toMatchObject({
+        kind: "report",
+        session: child,
+        failed: true,
+      });
+      expect(await childState(child, grandchild)).toBe("running");
+    } finally {
+      release();
+    }
+  },
+  45_000,
+);
+
+it("persists the resumed task with a homed worker failure notice before retry", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(true);
+  let child = "";
+  let sent = false;
+  let rejected = 0;
+  let rejectNotice = true;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("RETRY_WORKER")) {
+      if (request.last.includes("FAIL_FOR_RETRY"))
+        return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+          status: 402,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      return answer("Initial turn finished");
+    }
+
+    if (request.last.includes("RESUME_FOR_RETRY") && !request.recent.length)
+      return toolCall("send_to_session", { id: child, message: "FAIL_FOR_RETRY" });
+
+    if (request.last.includes("RESUME_FOR_RETRY")) sent = true;
+
+    return answer("Parent acknowledged");
+  });
+
+  const parent = await root();
+
+  child = (await spawn(parent, "RETRY_WORKER")).id;
+  await idle(parent, child);
+  const stub = env.AGENT.getByName(sessionObjectNameOf(child));
+
+  const restore = await runInDurableObject(stub, (agent) => {
+    const original = agent["sendRunFailed"].bind(agent);
+
+    agent["sendRunFailed"] = async (input: Parameters<typeof original>[0]) => {
+      if (rejectNotice) {
+        rejected++;
+
+        return { ok: false, retry: true };
+      }
+
+      return original(input);
+    };
+
+    return () => {
+      agent["sendRunFailed"] = original;
+    };
+  });
+
+  try {
+    const resumedTask = crypto.randomUUID();
+
+    expect(
+      (
+        await post(`${parent}/messages`, {
+          content: "RESUME_FOR_RETRY",
+          taskMode: "new",
+          requestId: resumedTask,
+        })
+      ).status,
+    ).toBe(202);
+    await expect.poll(() => sent, { timeout: 10_000 }).toBe(true);
+    await expect.poll(() => rejected, { timeout: 10_000 }).toBe(1);
+    expect(await sessionMessages(parent)).toHaveLength(0);
+
+    const pending = await runInDurableObject(stub, async (_, state) => [
+      ...(await state.storage.list({ prefix: "session-failed:" })).values(),
+    ]);
+
+    expect(pending).toEqual([expect.objectContaining({ resumeTask: resumedTask })]);
+    rejectNotice = false;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await expect
+      .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+      .toBe(1);
+    expect((await sessionMessages(parent))[0]).toMatchObject({
+      kind: "report",
+      session: child,
+      failed: true,
+    });
+  } finally {
+    restore();
+  }
+}, 45_000);
+
+it("relays a resumed worker failure to its homed parent on the parent's new task", async () => {
+  await env.AGENT.getByName("owner").setSessionObjects(true);
+  let worker = "";
+  let resumed = false;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("RELAY_CHILD")) {
+      if (request.last.includes("RELAY_FAILURE"))
+        return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+          status: 402,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      return answer("Child idle");
+    }
+
+    if (request.last.includes("RELAY_RESUME") && !request.recent.length)
+      return toolCall("send_to_session", { id: worker, message: "RELAY_FAILURE" });
+
+    if (request.last.includes("RELAY_RESUME")) resumed = true;
+
+    return answer("Acknowledged");
+  });
+
+  const rootId = await root();
+  const parent = (await spawn(rootId, "RELAY_PARENT")).id;
+
+  await idle(rootId, parent);
+  worker = (await spawn(parent, "RELAY_CHILD")).id;
+  await idle(parent, worker);
+  expect(
+    (
+      await post(`${parent}/messages`, {
+        content: "RELAY_RESUME",
+        taskMode: "new",
+        requestId: crypto.randomUUID(),
+      })
+    ).status,
+  ).toBe(202);
+  await expect.poll(() => resumed, { timeout: 10_000 }).toBe(true);
+  await expect
+    .poll(async () => (await sessionMessages(parent)).length, { timeout: 10_000 })
+    .toBe(1);
+  expect((await sessionMessages(parent))[0]).toMatchObject({
+    kind: "report",
+    session: worker,
+    failed: true,
+  });
+}, 45_000);
+
+it.each([false, true])(
+  "a later owner-started worker run falls back to the spawn task (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let worker = "";
+    let resumed = false;
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("LATER_WORKER")) {
+        if (request.last.includes("OWNER_LATER_FAIL"))
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        return answer("Worker turn finished");
+      }
+
+      if (request.last.includes("RESUME_FOR_LATER") && !request.recent.length)
+        return toolCall("send_to_session", { id: worker, message: "COMPLETE_RESUME" });
+
+      if (request.last.includes("RESUME_FOR_LATER")) resumed = true;
+
+      return answer("Parent acknowledged");
+    });
+
+    const parent = await root();
+
+    worker = (await spawn(parent, "LATER_WORKER")).id;
+    await idle(parent, worker);
+    expect(
+      (
+        await post(`${parent}/messages`, {
+          content: "RESUME_FOR_LATER",
+          taskMode: "new",
+          requestId: crypto.randomUUID(),
+        })
+      ).status,
+    ).toBe(202);
+    await expect.poll(() => resumed, { timeout: 10_000 }).toBe(true);
+    await expect
+      .poll(async () => (await userMessages(worker)).join("\n"), { timeout: 10_000 })
+      .toContain("COMPLETE_RESUME");
+    await idle(parent, worker);
+    expect(
+      (
+        await post(`${worker}/messages`, {
+          content: "OWNER_LATER_FAIL",
+          requestId: crypto.randomUUID(),
+        })
+      ).status,
+    ).toBe(202);
+
+    const late = () =>
+      runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+        const conversation = await state.storage.get<ConversationId>(`session:${parent}`);
+
+        if (conversation === undefined) throw new Error("Missing parent");
+
+        return (
+          (await agent["harness"].snapshot(RecentTaskDeliveries, conversation, BACKGROUND_CONTEXT))
+            ?.late ?? []
+        );
+      });
+
+    await expect
+      .poll(
+        async () =>
+          (await late()).filter((item) => item.sourceId === worker && item.outcome === "failed")
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBe(1);
+    expect(
+      (await late()).find((item) => item.sourceId === worker && item.outcome === "failed")?.task,
+    ).toBe(INITIAL_TASK);
+    expect(
+      (await sessionMessages(parent)).filter(
+        (message) => message.kind === "report" && message.failed,
+      ),
+    ).toHaveLength(0);
+  },
+  45_000,
+);
+
+it.each([false, true])(
+  "uses the spawn task for an automated follow-up queued during a resumed run (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+    let worker = "";
+    let running = false;
+    let release!: () => void;
+
+    const holding = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+
+      if (request.first.includes("QUEUED_AUTOMATION_WORKER")) {
+        if (request.last.includes("AUTOMATED_FAILURE"))
+          return new Response(JSON.stringify({ error: { message: "Fixture payment required" } }), {
+            status: 402,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (request.last.includes("BLOCK_RESUME")) {
+          running = true;
+          await holding;
+        }
+
+        return answer("Worker turn complete");
+      }
+
+      if (request.last.includes("RESUME_BEFORE_QUEUE") && !request.recent.length)
+        return toolCall("send_to_session", { id: worker, message: "BLOCK_RESUME" });
+
+      return answer("Parent acknowledged");
+    });
+
+    try {
+      const parent = await root();
+      worker = (await spawn(parent, "QUEUED_AUTOMATION_WORKER")).id;
+      await idle(parent, worker);
+      expect(
+        (
+          await post(`${parent}/messages`, {
+            content: "RESUME_BEFORE_QUEUE",
+            taskMode: "new",
+            requestId: crypto.randomUUID(),
+          })
+        ).status,
+      ).toBe(202);
+      await expect.poll(() => running, { timeout: 10_000 }).toBe(true);
+      const host = env.AGENT.getByName(homed ? sessionObjectNameOf(worker) : "owner");
+
+      await runInDurableObject(host, async (agent) => {
+        const index = await agent["harness"].snapshot(SessionIndex, BACKGROUND_CONTEXT);
+        const id = homed ? agent["adopted"]?.conversation : index?.ids[worker];
+
+        if (id === undefined) throw new Error("Missing worker");
+        const conversation = await agent["harness"].conversation(id, BACKGROUND_CONTEXT);
+
+        if (!conversation) throw new Error("Missing worker conversation");
+        await conversation.commit(
+          (tx) =>
+            conversation.submit(tx, {
+              type: "input",
+              content: "AUTOMATED_FAILURE",
+              requestId: crypto.randomUUID(),
+              whenBusy: "followUp",
+            }),
+          BACKGROUND_CONTEXT,
+        );
+      });
+      release();
+
+      const late = () =>
+        runInDurableObject(env.AGENT.getByName("owner"), async (agent, state) => {
+          const id = await state.storage.get<ConversationId>(`session:${parent}`);
+
+          if (id === undefined) throw new Error("Missing parent");
+
+          return (
+            (await agent["harness"].snapshot(RecentTaskDeliveries, id, BACKGROUND_CONTEXT))?.late ??
+            []
+          );
+        });
+
+      await expect
+        .poll(
+          async () =>
+            (await late()).filter(
+              (entry) => entry.sourceId === worker && entry.outcome === "failed",
+            ).length,
+          { timeout: 10_000 },
+        )
+        .toBe(1);
+      expect(
+        (await late()).find((entry) => entry.sourceId === worker && entry.outcome === "failed")
+          ?.task,
+      ).toBe(INITIAL_TASK);
+      expect(
+        (await sessionMessages(parent)).filter((entry) => entry.kind === "report" && entry.failed),
+      ).toHaveLength(0);
+    } finally {
+      release();
+    }
+  },
+  45_000,
+);
