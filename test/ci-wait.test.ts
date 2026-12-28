@@ -1981,20 +1981,28 @@ it("polls a completed explicit Actions run id at the normal interval and deliver
   expect(details).toEqual([run.id]);
   const registered = await wait(id);
 
-  const { timeout } = Schema.decodeUnknownSync(
-    Schema.fromJsonString(Schema.Struct({ timeout: Schema.String })),
-  )(outputs[0]);
+  const decodeRegistration = Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ id: Schema.String, timeout: Schema.String })),
+  );
 
-  const registeredAt = Date.parse(timeout) - input.timeout_minutes * 60_000;
+  const initial = decodeRegistration(outputs[0]);
+  expect(registered?.id).toBe(initial.id);
+
+  const registeredAt = Date.parse(initial.timeout) - input.timeout_minutes * 60_000;
   expect(Date.parse(registered?.next_poll ?? "")).toBe(registeredAt + 15_000);
   expect(await deliveredWorkflowWakes(id)).toEqual([]);
 
   await at(registeredAt - started.at + 15_000);
   await expect.poll(() => outputs).toHaveLength(2);
   expect(wakes[0]).toContain("passed · Release success");
-  expect(details.length).toBeGreaterThan(1);
-  expect(new Set(details)).toEqual(new Set([run.id]));
-  await at(120_000);
+  expect(details).toEqual([run.id, run.id, run.id]);
+  const next = decodeRegistration(outputs[1]);
+  expect(next.id).not.toBe(initial.id);
+  const rearmed = await wait(id);
+  expect(rearmed?.id).toBe(next.id);
+
+  await at(Date.parse(rearmed?.next_poll ?? "") - started.at);
+  expect(details).toEqual([run.id, run.id, run.id, run.id]);
   expect(await deliveredWorkflowWakes(id)).toHaveLength(1);
   expect(queries).toEqual([]);
 });
