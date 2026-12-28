@@ -136,7 +136,8 @@ it("sends Claude every tool's arguments as root properties", async () => {
 
   const waitDescription = requests[0]?.tools?.find((tool) => tool.name === "wait_for")?.description;
   expect(waitDescription).toMatch(/(?:full|40)[^.!?]{0,35}sha/i);
-  expect(waitDescription).toMatch(/branch.{0,12}tag|tag.{0,12}branch/i);
+  expect(waitDescription).toMatch(/(?:branch.{0,12}tag|tag.{0,12}branch)[^.!?]{0,100}15.minute/i);
+  expect(waitDescription).toMatch(/complet[^.!?]{0,120}(?:at once|immediate|right away)/i);
 
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(

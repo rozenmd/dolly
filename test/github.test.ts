@@ -5083,10 +5083,17 @@ it.each([
       const workflowReply = await workflow.json();
       expect(workflowReply).toEqual(jobsReply);
       expect(JSON.stringify(workflowReply)).not.toContain("has no workflow");
-      expect(actionsReads.every(({ authorization }) => authorization === null)).toBe(true);
+      expect(actionsReads).toEqual(
+        appConnected
+          ? []
+          : [jobsPath, runsPath, workflowPath].map((path) => ({ path, authorization: null })),
+      );
     }
 
     if (publicRepo === false && allowed) {
+      expect(actionsReads.map(({ authorization }) => authorization)).toEqual(
+        Array(2).fill("Bearer actions-installation-token"),
+      );
       expect(grants).toContainEqual(
         expect.objectContaining({
           repositories: [repository.split("/")[1]],
