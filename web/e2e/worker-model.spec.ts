@@ -212,7 +212,8 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
 
   await models.getByRole("option", { name: "Workers model", exact: true }).click();
   await view.locator("[data-row='workers-effort']").click();
-  await page.getByRole("option", { name: "Extra high", exact: true }).click();
+  const extraHigh = page.getByRole("option", { name: "Extra high", exact: true });
+  await extraHigh.click();
   await expect(pill).toHaveText(/· Workers: Opus 5\.5 Extra high/);
   expect(settings.at(-1)).toEqual({ id: "orch", body: { workerThinkingLevel: "xhigh" } });
   await expect(pill).toHaveAttribute(
@@ -223,6 +224,8 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await expect(pill).toHaveAttribute("data-model", "gpt-6-sol");
   await expect(pill).toHaveAttribute("data-effort", "high");
 
+  await expect(pill).toHaveAttribute("aria-expanded", "true");
+  await expect(extraHigh).toHaveAttribute("aria-selected", "true");
   await page.getByRole("heading", { level: 1 }).click();
   await expect(pill).toHaveAttribute("aria-expanded", "false");
 
@@ -335,6 +338,14 @@ test("chooses worker effort by keyboard without closing, then backs out and clos
     "true",
   );
 
+  await page.keyboard.press("ArrowLeft");
+  await expect
+    .poll(() => activeRow(page))
+    .toEqual({ menu: "Workers model settings", row: "Effort" });
+  await page.keyboard.press("ArrowRight");
+  await expect
+    .poll(() => activeRow(page))
+    .toEqual({ menu: "Workers thinking effort", row: "High" });
   await page.keyboard.press("Escape");
   await expect
     .poll(() => activeRow(page))

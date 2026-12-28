@@ -43,6 +43,7 @@ type Server = {
   worker: Record<string, string | null>;
   changes: unknown[];
   workerChanges: { id: string; body: unknown }[];
+  rejectWorkerChange?: Promise<void>;
 };
 
 const now = Date.now();
@@ -81,7 +82,7 @@ const sessions = (value: Server) => [
 ];
 
 async function routeApi(page: Page, value: Server) {
-  await page.route("**/api/**", (route) => {
+  await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     const workerSettings = /^\/api\/sessions\/([^/]+)\/settings$/.exec(path);
@@ -91,6 +92,15 @@ async function routeApi(page: Page, value: Server) {
       const change = Schema.decodeUnknownSync(WorkerChange)(request.postDataJSON());
 
       value.workerChanges.push({ id, body: change });
+
+      if (value.rejectWorkerChange) {
+        await value.rejectWorkerChange;
+
+        return route.fulfill({
+          status: 409,
+          json: { error: "Could not change the worker fallback" },
+        });
+      }
 
       for (const [field, setting] of Object.entries(change)) {
         if (setting === null) delete value.worker[field];
@@ -291,7 +301,9 @@ for (const viewport of [
     await expect.poll(() => menuBox(page)).toEqual({ inside: true });
 
     await page.locator("[data-row='workers-fallback-model']").click();
-    await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
+    const opus = page.getByRole("option", { name: "Claude Opus 5.5" });
+    await opus.click();
+    await expect(opus).toHaveAttribute("aria-selected", "true");
 
     await page.keyboard.press("Escape");
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
@@ -325,3 +337,34 @@ for (const viewport of [
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(/Fallback\s*None/);
   });
 }
+
+test("restores the previous fallback selection in the open list when a worker change is rejected", async ({
+  page,
+}) => {
+  const value = server();
+  const rejection = Promise.withResolvers<void>();
+  value.worker.workerFallbackModel = "claude-opus-5-5";
+  value.rejectWorkerChange = rejection.promise;
+
+  await routeApi(page, value);
+  await page.goto("/session/orch");
+  await openWorkers(page);
+  await page.locator("[data-row='workers-fallback-model']").click();
+
+  const list = page.getByRole("listbox", { name: "Workers fallback model" });
+  const previous = list.getByRole("option", { name: "Claude Opus 5.5", exact: true });
+  const next = list.getByRole("option", { name: "None", exact: true });
+  await expect(previous).toHaveAttribute("aria-selected", "true");
+
+  try {
+    await next.click();
+    await expect(next).toHaveAttribute("aria-selected", "true");
+  } finally {
+    rejection.resolve();
+  }
+
+  await expect(page.getByText("Could not change the worker fallback")).toBeVisible();
+  await expect(previous).toHaveAttribute("aria-selected", "true");
+  await expect(next).toHaveAttribute("aria-selected", "false");
+  await expect(list).toBeFocused();
+});

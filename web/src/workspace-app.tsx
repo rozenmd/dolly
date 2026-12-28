@@ -121,7 +121,10 @@ const WORKER_FIELDS = [
   "workerThinkingLevel",
   "workerSpeed",
   "workerAutoFallback",
-] as const;
+  "workerFallbackModel",
+  "workerFallbackThinkingLevel",
+  "workerFallbackSpeed",
+] as const satisfies readonly (keyof WorkerChange)[];
 
 export function WorkspaceApp() {
   const [auth, setAuth] = useState<AuthState | null>(null);
