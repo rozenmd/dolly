@@ -345,7 +345,7 @@ const ActionsRuns = Schema.Struct({
   workflow_runs: Schema.Array(
     Schema.Struct({
       id: Schema.Int,
-      name: Schema.NullOr(Schema.String),
+      name: WorkflowRun.fields.name,
       path: Schema.String,
       status: Schema.NullOr(Schema.String),
       conclusion: Schema.NullOr(Schema.String),
@@ -3546,7 +3546,7 @@ function makeGitHub(
             next_page: page * perPage < available ? page + 1 : null,
             runs: listing.workflow_runs
               .slice(0, perPage)
-              .map(({ html_url, ...run }) => ({ ...run, url: html_url })),
+              .map(({ html_url, name, ...run }) => ({ ...run, name: name ?? null, url: html_url })),
           },
         },
       };

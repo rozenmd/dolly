@@ -30,6 +30,10 @@ const Path = Schema.String.check(
   ),
 );
 
+const WellFormed = Schema.makeFilter((value: string) => value.isWellFormed(), {
+  message: "Expected well-formed text",
+});
+
 const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/));
 
 const PullNumber = Schema.Int.check(Schema.isGreaterThan(0));
@@ -211,6 +215,7 @@ export const GitHubRequest = Schema.Struct({
           Path.check(
             Schema.isMaxLength(255),
             Schema.isPattern(/^(?:[1-9][0-9]{0,18}|[^/]+\.ya?ml)$/),
+            WellFormed,
           ),
         ]),
       ),
