@@ -134,6 +134,10 @@ it("sends Claude every tool's arguments as root properties", async () => {
   expect(byName.github?.description).toContain("close_pull_request");
   expect(byName.github?.description).toContain("list_workflow_runs");
 
+  const waitDescription = requests[0]?.tools?.find((tool) => tool.name === "wait_for")?.description;
+  expect(waitDescription).toMatch(/(?:full|40)[^.!?]{0,35}sha/i);
+  expect(waitDescription).toMatch(/branch.{0,12}tag|tag.{0,12}branch/i);
+
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
     "see github mark_pull_request_ready for when it is ready",

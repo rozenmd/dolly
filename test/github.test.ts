@@ -4800,14 +4800,45 @@ it("lists compact newest-first runs with default paging and no App, including PR
   expect(calls).toEqual([runsPath, `${runsPath}/29/jobs`]);
 });
 
-const escapedRunBranch = "feature/../canary ?k=v&x=#preview";
+it("lists an unnamed GitHub run with name null without dropping any other run", async () => {
+  const named = runView(29, "2026-03-04T10:00:00Z", "success");
+  const unnamed = runView(28, "2026-03-04T09:00:00Z", null);
+  const payload = { ...runPayload(unnamed), name: undefined };
+
+  const fetch = mockFetch(async (input) => {
+    expect(new URL(String(input)).pathname).toBe(runsPath);
+
+    return Response.json({ total_count: 2, workflow_runs: [runPayload(named), payload] });
+  });
+
+  const response = await listRuns();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    ok: true,
+    result: {
+      kind: "workflow_runs",
+      data: {
+        page: 1,
+        page_size: 10,
+        total_count: 2,
+        next_page: null,
+        runs: [named, { ...unnamed, name: null }],
+      },
+    },
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+const escapedRunBranch = "feature/canary";
 
 it.each([
   ["workflow filename", { workflow: "deploy.yml" }],
+  ["workflow filename with URL delimiters", { workflow: "deploy ?k=v&x=#preview.yml" }],
   ["numeric workflow id", { workflow: 42 }],
   ["string workflow id", { workflow: "42" }],
-  ["branch with special characters", { branch: escapedRunBranch }],
+  ["branch with a slash", { branch: escapedRunBranch }],
   ["head sha", { head_sha: sha }],
+  ["uppercase head sha", { head_sha: sha.toUpperCase() }],
   ["event", { event: "push" }],
   [
     "all filters",
@@ -4816,14 +4847,26 @@ it.each([
 ] as const)("forwards workflow run filters for %s without splitting values", async (_, filters) => {
   const fetch = mockFetch(async (input) => {
     const url = new URL(String(input));
-    const { workflow, ...query } = { workflow: undefined, ...filters };
+
+    const { workflow, head_sha, ...query } = {
+      workflow: undefined,
+      head_sha: undefined,
+      ...filters,
+    };
+
     expect(url.origin).toBe("https://api.github.com");
     expect(url.pathname).toBe(
-      workflow === undefined ? runsPath : `/repos/${repository}/actions/workflows/${workflow}/runs`,
+      workflow === undefined
+        ? runsPath
+        : `/repos/${repository}/actions/workflows/${encodeURIComponent(workflow)}/runs`,
     );
     expect(url.hash).toBe("");
     expect([...url.searchParams].sort()).toEqual(
-      [...Object.entries(query), ["page", "1"], ["per_page", "10"]].sort(),
+      [
+        ...Object.entries({ ...query, ...(head_sha && { head_sha: head_sha.toLowerCase() }) }),
+        ["page", "1"],
+        ["per_page", "10"],
+      ].sort(),
     );
 
     return Response.json({ total_count: 0, workflow_runs: [] });
@@ -4870,11 +4913,70 @@ it("fetches the requested workflow runs page at maximum size and indicates both 
   expect(pages).toEqual(["2", "3"]);
 });
 
+it.each([true, false])(
+  "paginates beyond 1,000 runs only without filters (filtered: %s)",
+  async (filtered) => {
+    const fetch = mockFetch(async (input) => {
+      const url = new URL(String(input));
+      expect(url.pathname).toBe(runsPath);
+      expect(url.searchParams.get("page")).toBe("40");
+      expect(url.searchParams.get("per_page")).toBe("25");
+      expect(url.searchParams.get("branch")).toBe(filtered ? "main" : null);
+      url.searchParams.set("page", "41");
+
+      return Response.json(
+        {
+          total_count: 1_025,
+          workflow_runs: Array.from({ length: 25 }, (_, index) =>
+            runPayload(runView(55 - index, "2026-03-04T10:00:00Z", "success")),
+          ),
+        },
+        filtered ? {} : { headers: { Link: `<${url}>; rel="next", <${url}>; rel="last"` } },
+      );
+    });
+
+    const filters: RunFilters = { page: 40, per_page: 25 };
+
+    if (filtered) filters.branch = "main";
+    const response = await listRuns(filters);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      result: { data: { page: 40, page_size: 25, next_page: filtered ? null : 41 } },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([
+  ["traversal", "feature/../canary"],
+  ["traversal and query delimiters", "feature/../canary ?k=v&x=#preview"],
+  ["space", "feature/canary preview"],
+  ["question mark", "feature/canary?preview"],
+  ["ampersand", "feature/canary&preview"],
+  ["fragment marker", "feature/canary#preview"],
+  ["plus sign", "feature/canary+preview"],
+  ["percent sign", "feature/canary%preview"],
+])(
+  "rejects a workflow runs branch with %s just as an existing branch action does",
+  async (_, branch) => {
+    expect(Schema.is(GitHubRequest)({ operation: { ...openPull("Change"), branch } })).toBe(false);
+
+    const fetch = mockFetch(async () => {
+      throw new Error("Invalid branch must not reach GitHub");
+    });
+
+    expect((await listRuns({ branch })).status).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
 it.each([
   ["missing repository", { repository: undefined }],
   ["invalid repository", { repository: "../invalid" }],
   ["overlong branch", { branch: "a".repeat(1024) }],
   ["control character in workflow", { workflow: "deploy\n.yml" }],
+  ["lone surrogate in workflow", { workflow: "\ud800.yml" }],
   ["control character in event", { event: "push\0" }],
   ["short head sha", { head_sha: sha.slice(1) }],
   ["nonhex head sha", { head_sha: "z".repeat(40) }],
@@ -4898,11 +5000,12 @@ it.each([
   ["public without account approval", true, true, false, true],
   ["private without App", false, false, false, false],
   ["private with App and approval", false, true, true, true],
-  ["private with App but denied account", false, true, false, false],
+  ["private with App but denied account", false, true, false, false, true],
+  ["private metadata with App and approval", false, true, true, true, true],
   ["unknown repository", null, true, true, false],
 ] as const)(
   "shares workflow runs and jobs access for %s",
-  async (_, publicRepo, appConnected, approved, allowed) => {
+  async (_, publicRepo, appConnected, approved, allowed, privateMetadata: boolean = false) => {
     if (appConnected) {
       await connect();
 
@@ -4918,13 +5021,14 @@ it.each([
     }
 
     const jobsPath = `${runsPath}/29/jobs`;
-    const actionsReads: string[] = [];
+    const workflowPath = `/repos/${repository}/actions/workflows/deploy.yml/runs`;
+    const actionsReads: { path: string; authorization: string | null }[] = [];
     const grants: { permissions: Record<string, string> }[] = [];
     mockFetch(async (input, init) => {
       const { pathname } = new URL(String(input));
 
-      const installed =
-        new Headers(init?.headers).get("authorization") === "Bearer actions-installation-token";
+      const authorization = new Headers(init?.headers).get("authorization");
+      const installed = authorization === "Bearer actions-installation-token";
 
       const missing = () => Response.json({ message: "Not Found" }, { status: 404 });
 
@@ -4945,12 +5049,12 @@ it.each([
         return publicRepo === null ? missing() : Response.json({ id: 7 });
 
       if (pathname === `/repos/${repository}`)
-        return publicRepo === true || (publicRepo === false && installed)
+        return publicRepo === true || (publicRepo === false && (installed || privateMetadata))
           ? Response.json({ private: !publicRepo })
           : missing();
 
-      if (pathname === runsPath || pathname === jobsPath) {
-        actionsReads.push(pathname);
+      if (pathname === runsPath || pathname === workflowPath || pathname === jobsPath) {
+        actionsReads.push({ path: pathname, authorization });
 
         if (publicRepo !== true && !(publicRepo === false && installed)) return missing();
 
@@ -4969,12 +5073,25 @@ it.each([
     expect(jobsReply).toMatchObject({ ok: allowed });
     expect(runsReply).toMatchObject({ ok: allowed });
 
-    if (allowed) expect(actionsReads).toEqual([jobsPath, runsPath]);
-    else expect(runsReply).toEqual(jobsReply);
+    if (allowed) {
+      expect(actionsReads.map(({ path }) => path)).toEqual([jobsPath, runsPath]);
+    } else {
+      expect(runsReply).toEqual(jobsReply);
+
+      const workflow = await listRuns({ workflow: "deploy.yml" });
+      expect(workflow.status).toBe(jobs.status);
+      const workflowReply = await workflow.json();
+      expect(workflowReply).toEqual(jobsReply);
+      expect(JSON.stringify(workflowReply)).not.toContain("has no workflow");
+      expect(actionsReads.every(({ authorization }) => authorization === null)).toBe(true);
+    }
 
     if (publicRepo === false && allowed) {
       expect(grants).toContainEqual(
-        expect.objectContaining({ permissions: GITHUB_APP_READ_PERMISSIONS }),
+        expect.objectContaining({
+          repositories: [repository.split("/")[1]],
+          permissions: GITHUB_APP_READ_PERMISSIONS,
+        }),
       );
     } else {
       expect(grants.some((grant) => "actions" in grant.permissions)).toBe(false);

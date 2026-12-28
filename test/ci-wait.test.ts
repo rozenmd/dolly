@@ -1731,6 +1731,211 @@ it("watches a workflow run named by workflow and ref before it exists", async ()
   expect(wakes[0]).toContain("Check the release published");
 });
 
+const waitSha = "b".repeat(40);
+const workflowLookup = { kind: "workflow_run", repository, workflow: "release.yml" } as const;
+
+function lookupRun(id: number, minutesAgo: number, overrides: Partial<Run> = {}) {
+  return {
+    ...runBody({ id, status: "completed", conclusion: "success", jobs: [], ...overrides }),
+    head_branch: "main",
+    created_at: new Date(started.at - minutesAgo * 60_000).toISOString(),
+    updated_at: new Date(started.at - minutesAgo * 60_000 + 1_000).toISOString(),
+    head_sha: waitSha,
+    pull_requests: [],
+  };
+}
+
+function mockWorkflowLookup(runs: () => ReturnType<typeof lookupRun>[]) {
+  const queries: URLSearchParams[] = [];
+  const details: number[] = [];
+
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+
+    if (url.hostname !== "api.github.com") return model(await modelRequest(init));
+    const path = `/repos/${repository}/actions`;
+
+    if (url.pathname === `${path}/workflows/release.yml/runs`) {
+      const params = url.searchParams;
+      queries.push(params);
+      const sha = params.get("head_sha");
+      const branch = params.get("branch");
+      const created = params.get("created");
+
+      const matching = runs()
+        .filter(
+          (run) =>
+            (!sha || run.head_sha === sha) &&
+            (!branch || run.head_branch === branch) &&
+            (!created ||
+              (created.startsWith(">=") &&
+                Date.parse(run.created_at) >= Date.parse(created.slice(2)))),
+        )
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+      return Response.json({ total_count: matching.length, workflow_runs: matching });
+    }
+
+    const detail = runs().find((run) => url.pathname === `${path}/runs/${run.id}`);
+
+    if (detail) {
+      details.push(detail.id);
+
+      return Response.json(detail);
+    }
+
+    if (runs().some((run) => url.pathname === `${path}/runs/${run.id}/jobs`))
+      return Response.json({ total_count: 0, jobs: [] });
+
+    return fakeGitHub(url, init);
+  });
+
+  return { queries, details };
+}
+
+function expectWorkflowRefQuery(query: URLSearchParams, ref: string) {
+  if (ref === waitSha) {
+    expect(query.get("head_sha")).toBe(ref);
+    expect(query.has("branch")).toBe(false);
+    expect(query.has("created")).toBe(false);
+  } else {
+    expect(query.get("branch")).toBe(ref);
+    expect(query.has("head_sha")).toBe(false);
+    const created = query.get("created") ?? "";
+    expect(created.startsWith(">=")).toBe(true);
+    expect(Math.abs(Date.parse(created.slice(2)) - (started.at - 15 * 60_000))).toBeLessThan(5_000);
+  }
+}
+
+it.each(["success", "failure"])(
+  "wakes once without advancing the clock for a SHA run already completed with %s hours earlier, choosing the newest matching SHA",
+  async (conclusion) => {
+    vi.spyOn(Date, "now").mockReturnValue(started.at);
+    const expected = lookupRun(77, 180, { conclusion });
+
+    const { queries } = mockWorkflowLookup(() => [
+      lookupRun(76, 240),
+      expected,
+      { ...lookupRun(78, 5), head_sha: "c".repeat(40) },
+    ]);
+
+    const { wakes } = waiter({
+      ...workflowLookup,
+      ref: waitSha,
+      prompt: "Report the selected release",
+    });
+
+    const id = await root();
+    await prompt(id, "Look for the completed release");
+    await expect.poll(() => queries.length).toBeGreaterThan(0);
+    expectWorkflowRefQuery(queries[0], waitSha);
+    await expect.poll(() => transcript(id), { timeout: 4_000 }).toContain("Woken 1");
+    expect(wakes[0]).toContain(
+      conclusion === "success" ? "passed · Release success" : "failed · Release failure",
+    );
+    expect(wakes[0]).toContain(expected.html_url);
+    expect(wakes[0]).toContain("Report the selected release");
+    expect(await wait(id)).toBeNull();
+    await at(120_000);
+    expect(wakes).toHaveLength(1);
+  },
+);
+
+it.each(["main", "v1.2.0"])(
+  "sends the registration lookback for a name ref (%s), ignores an older run, and times out once",
+  async (ref) => {
+    vi.spyOn(Date, "now").mockReturnValue(started.at);
+
+    const { queries, details } = mockWorkflowLookup(() => [
+      { ...lookupRun(77, 16), head_branch: ref },
+    ]);
+
+    const { wakes, outputs } = waiter({ ...workflowLookup, ref, timeout_minutes: 1 });
+    const id = await root();
+    await prompt(id, "Look for a fresh release");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    expect(outputs[0]).toContain("no matching run yet");
+    expect(wakes).toHaveLength(0);
+    expectWorkflowRefQuery(queries[0], ref);
+    await at(20_000);
+    expect(wakes).toHaveLength(0);
+    await at(61_000);
+    await expect.poll(() => transcript(id)).toContain("Woken 1");
+    expect(wakes[0]).toContain("timed out");
+    expect(details).toEqual([]);
+    expect(await wait(id)).toBeNull();
+    await at(120_000);
+    expect(wakes).toHaveLength(1);
+  },
+);
+
+it.each([
+  ["SHA", waitSha],
+  ["name", "main"],
+] as const)(
+  "polls a %s ref from no run through queued, running, and completed without a webhook",
+  async (_, ref) => {
+    vi.spyOn(Date, "now").mockReturnValue(started.at);
+    let runs: ReturnType<typeof lookupRun>[] = [];
+    const { queries } = mockWorkflowLookup(() => runs);
+    const { wakes, outputs } = waiter({ ...workflowLookup, ref });
+    const id = await root();
+    await prompt(id, "Poll until the release completes");
+    await expect.poll(() => transcript(id)).toContain("Registered: ");
+    expect(outputs[0]).toContain("no matching run yet");
+    expectWorkflowRefQuery(queries[0], ref);
+
+    runs = [lookupRun(77, 0, { status: "queued", conclusion: null })];
+    await at(20_000);
+    expect((await wait(id))?.last_seen).toContain("queued");
+    expect(wakes).toHaveLength(0);
+
+    runs[0] = { ...runs[0], status: "in_progress" };
+    await at(70_000);
+    expect((await wait(id))?.last_seen).toContain("in_progress");
+    expect(wakes).toHaveLength(0);
+
+    runs[0] = { ...runs[0], status: "completed", conclusion: "success" };
+    await at(120_000);
+    await expect.poll(() => wakes).toHaveLength(1);
+    expect(wakes[0]).toContain("passed · Release success");
+    expect(await wait(id)).toBeNull();
+    await at(180_000);
+    expect(wakes).toHaveLength(1);
+  },
+);
+
+it("uses the explicit Actions run id and does not deliver its completed result again in the same task", async () => {
+  const run = lookupRun(77, 180, { status: "in_progress", conclusion: null });
+  const { queries, details } = mockWorkflowLookup(() => [run]);
+  const input = { kind: "workflow_run", repository, run_id: run.id } as const;
+  const { wakes, outputs } = waiter(input);
+  const register = model;
+
+  model = (request) => {
+    const ordinary = register(request);
+
+    return wakes.length === 1 && request.lastUser.includes("[CI wait ") && !request.lastIsTool
+      ? call("wait_for", input)
+      : ordinary;
+  };
+
+  const id = await root();
+  await prompt(id, "Monitor and rearm the same run in this task");
+  await expect.poll(() => outputs).toHaveLength(1);
+  expect(queries).toEqual([]);
+  expect(details).toContain(run.id);
+
+  run.status = "completed";
+  run.conclusion = "success";
+  await at(20_000);
+  await expect.poll(() => outputs).toHaveLength(2);
+  expect(wakes[0]).toContain("passed · Release success");
+  await at(120_000);
+  expect(wakes).toHaveLength(1);
+  expect(queries).toEqual([]);
+});
+
 it("reports the same workflow result to a new task after the prior delivery came late", async () => {
   github.run = { id: 99, status: "in_progress", conclusion: null, jobs: [] };
   const { wakes, outputs } = waiter({ kind: "workflow_run", repository, run_id: 99 });
