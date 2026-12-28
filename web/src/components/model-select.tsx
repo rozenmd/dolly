@@ -642,11 +642,17 @@ export function ModelControl({
     button.current?.focus();
   }
 
-  function choose(option: PickerOption & { disabled?: boolean }) {
-    if (option.disabled || !list) return;
+  function choose(index: number) {
+    const option = list?.options[index - 1];
+
+    if (!list || !option || option.disabled) return;
 
     list.choose(option.value);
-    close();
+
+    if (view && parentOf(view) === "workers") {
+      setActive(index);
+      panel.current?.focus();
+    } else close();
   }
 
   function activateRow(row: Row) {
@@ -654,7 +660,9 @@ export function ModelControl({
     else if (row.kind === "toggle") row.toggle();
     else if (!row.disabled) {
       row.run();
-      close();
+
+      if (view === "workers") panel.current?.focus();
+      else close();
     }
   }
 
@@ -662,7 +670,7 @@ export function ModelControl({
     if (view === "root") activateRow(rootRows[index]);
     else if (index === 0) back();
     else if (view === "workers") activateRow(workerRows[index - 1]);
-    else if (list) choose(list.options[index - 1]);
+    else if (list) choose(index);
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -906,7 +914,7 @@ export function ModelControl({
                       aria-disabled={option.disabled || undefined}
                       className={`picker-option${index === active ? " active" : ""}`}
                       onPointerMove={() => setActive(index)}
-                      onClick={() => choose(option)}
+                      onClick={() => choose(index)}
                     >
                       <span className="picker-label">{option.label}</span>
                       {option.hint && <span className="picker-hint">{option.hint}</span>}

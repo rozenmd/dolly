@@ -200,14 +200,19 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await expect(view.locator("[data-row='workers-model']")).toHaveText(/Inherit · GPT-6 Sol/);
   await expect(view.locator("[data-row='workers-effort']")).toHaveText(/Medium/);
   await expect(view.locator("[data-row='workers-reset']")).toHaveAttribute("aria-disabled", "true");
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Escape");
-
-  await choose(page, "#session-model", /^Model/, "Claude Opus 5.5");
+  await view.locator("[data-row='workers-model']").click();
+  const models = page.getByRole("listbox", { name: "Workers model" });
+  const opus = models.getByRole("option", { name: "Claude Opus 5.5", exact: true });
+  await opus.click();
+  await expect(pill).toHaveAttribute("aria-expanded", "true");
+  await expect(opus).toHaveAttribute("aria-selected", "true");
+  await expect(models).toBeFocused();
   await expect(pill).toHaveText(/GPT-6 Sol\s*High\s*· Workers: Opus 5\.5 Medium/);
   expect(settings).toEqual([{ id: "orch", body: { workerModel: "claude-opus-5-5" } }]);
 
-  await choose(page, "#session-model", /^Effort/, "Extra high");
+  await models.getByRole("option", { name: "Workers model", exact: true }).click();
+  await view.locator("[data-row='workers-effort']").click();
+  await page.getByRole("option", { name: "Extra high", exact: true }).click();
   await expect(pill).toHaveText(/· Workers: Opus 5\.5 Extra high/);
   expect(settings.at(-1)).toEqual({ id: "orch", body: { workerThinkingLevel: "xhigh" } });
   await expect(pill).toHaveAttribute(
@@ -218,6 +223,9 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await expect(pill).toHaveAttribute("data-model", "gpt-6-sol");
   await expect(pill).toHaveAttribute("data-effort", "high");
 
+  await page.getByRole("heading", { level: 1 }).click();
+  await expect(pill).toHaveAttribute("aria-expanded", "false");
+
   await page.reload();
   await expect(page.locator("#session-model")).toHaveText(/· Workers: Opus 5\.5 Extra high/);
 
@@ -225,6 +233,7 @@ test("sets an orchestrator's worker model and effort from one menu, and they per
   await expect(page.locator("[data-row='workers']")).toHaveText(/Opus 5\.5 Extra high/);
   await page.locator("[data-row='workers']").click();
   await page.locator("[data-row='workers-reset']").click();
+  await expect(view.locator("[data-row='workers-reset']")).toHaveAttribute("aria-disabled", "true");
   await expect(page.locator("#session-model")).toHaveText(/^GPT-6 Sol\s*High$/);
   expect(settings.at(-1)).toEqual({
     id: "orch",
@@ -265,8 +274,7 @@ test("normalises the worker effort for a worker model that doesn't accept it", a
     body: { workerModel: "gpt-6.2-astra", workerThinkingLevel: "high" },
   });
 
-  await pill.click();
-  await page.locator("[data-row='workers']").click();
+  await page.keyboard.press("Escape");
   await page.getByRole("menuitem", { name: /^Effort/ }).click();
   await expect(page.getByRole("listbox", { name: "Workers thinking effort" })).toBeVisible();
   await expect(page.getByRole("option", { name: "None" })).toHaveCount(0);
@@ -280,8 +288,12 @@ test("sets the worker speed and auto-fallback", async ({ page }) => {
   expect(settings.at(-1)).toEqual({ id: "orch", body: { workerSpeed: "fast" } });
   await expect(page.locator("#session-model")).toHaveAttribute("data-workers-speed", "fast");
 
-  await page.locator("#session-model").click();
-  await page.locator("[data-row='workers']").click();
+  const speed = page.getByRole("listbox", { name: "Workers speed" });
+  await expect(speed.getByRole("option", { name: /^Fast/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.keyboard.press("Escape");
   await page.locator("[data-row='workers-fallback']").click();
   await expect
     .poll(() => settings.at(-1))
@@ -289,7 +301,9 @@ test("sets the worker speed and auto-fallback", async ({ page }) => {
   await expect(page.getByRole("menu", { name: "Workers model settings" })).toBeVisible();
 });
 
-test("walks root → Workers → Effort and back by keyboard", async ({ page }) => {
+test("chooses worker effort by keyboard without closing, then backs out and closes with Escape", async ({
+  page,
+}) => {
   await page.goto("/session/orch");
 
   const pill = page.locator("#session-model");
@@ -311,7 +325,17 @@ test("walks root → Workers → Effort and back by keyboard", async ({ page }) 
     .poll(() => activeRow(page))
     .toEqual({ menu: "Workers thinking effort", row: "Medium" });
 
-  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect
+    .poll(() => activeRow(page))
+    .toEqual({ menu: "Workers thinking effort", row: "High" });
+  await expect(page.getByRole("option", { name: "High", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+
+  await page.keyboard.press("Escape");
   await expect
     .poll(() => activeRow(page))
     .toEqual({ menu: "Workers model settings", row: "Effort" });
@@ -323,6 +347,21 @@ test("walks root → Workers → Effort and back by keyboard", async ({ page }) 
   await expect
     .poll(() => page.evaluate(() => document.activeElement?.id ?? ""))
     .toBe("session-model");
+});
+
+test("selecting the session's own effort still closes the menu and returns focus", async ({
+  page,
+}) => {
+  await page.goto("/session/orch");
+
+  const pill = page.locator("#session-model");
+  await pill.click();
+  await page.locator("[data-row='effort']").click();
+  await page.getByRole("option", { name: "Low", exact: true }).click();
+
+  await expect(pill).toHaveAttribute("data-effort", "low");
+  await expect(pill).toHaveAttribute("aria-expanded", "false");
+  await expect(pill).toBeFocused();
 });
 
 test("shows another tab's change when the sessions feed announces it", async ({ page }) => {
@@ -359,7 +398,9 @@ test("starts a new orchestrator with worker settings from its one model control"
   const dialog = page.getByRole("dialog");
   const pill = dialog.locator("#new-session-model");
   await choose(page, "#new-session-model", /^Model/, "GPT-6 Luna");
-  await choose(page, "#new-session-model", /^Effort/, "Low");
+  await page.keyboard.press("Escape");
+  await page.locator("[data-row='workers-effort']").click();
+  await page.getByRole("option", { name: "Low", exact: true }).click();
   await expect(pill).toHaveText(/· Workers: GPT-6 Luna Low/);
 
   await dialog.getByRole("button", { name: "Orchestrator", exact: true }).click();
@@ -387,7 +428,7 @@ test("a late failed change doesn't undo a newer worker model choice", async ({ p
 
   const pill = page.locator("#session-model");
   await choose(page, "#session-model", /^Model/, "Claude Opus 5.5");
-  await choose(page, "#session-model", /^Model/, "GPT-6.1 Terra");
+  await page.getByRole("option", { name: "GPT-6.1 Terra", exact: true }).click();
   await expect.poll(() => settings.length).toBe(2);
   await expect(pill).toHaveText(/· Workers: GPT-6\.1 Terra/);
 

@@ -293,7 +293,7 @@ for (const viewport of [
     await page.locator("[data-row='workers-fallback-model']").click();
     await page.getByRole("option", { name: "Claude Opus 5.5" }).click();
 
-    await openWorkers(page);
+    await page.keyboard.press("Escape");
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
       /Fallback\s*Claude Opus 5\.5/,
     );
@@ -307,7 +307,7 @@ for (const viewport of [
         { id: "orch", body: { workerFallbackThinkingLevel: "low" } },
       ]);
 
-    await openWorkers(page);
+    await page.keyboard.press("Escape");
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(
       /Fallback\s*Claude Opus 5\.5/,
     );
@@ -321,7 +321,7 @@ for (const viewport of [
     await expect
       .poll(() => value.workerChanges.at(-1))
       .toEqual({ id: "orch", body: { workerFallbackModel: null } });
-    await openWorkers(page);
+    await page.keyboard.press("Escape");
     await expect(page.locator("[data-row='workers-fallback-model']")).toHaveText(/Fallback\s*None/);
   });
 }
