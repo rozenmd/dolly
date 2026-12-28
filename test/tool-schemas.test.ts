@@ -136,12 +136,13 @@ it("sends Claude every tool's arguments as root properties", async () => {
 
   const waitDescription = requests[0]?.tools?.find((tool) => tool.name === "wait_for")?.description;
   expect(waitDescription).toMatch(/(?:full|40)[^.!?]{0,35}sha/i);
-  expect(waitDescription).toMatch(
-    /branch or tag names[^.!?]*find runs created from 15 minutes before registration/i,
+  expect(waitDescription).toContain(
+    "Branch or tag names only find runs created from 15 minutes before registration onward.",
   );
-  expect(waitDescription).toMatch(
-    /workflow \+ ref finds a completed run, (?:the wait wakes|its result is checked) at once/i,
+  expect(waitDescription).toContain(
+    "If workflow + ref finds a completed run, its result is checked at once instead of after the first poll interval.",
   );
+  expect(waitDescription).not.toContain("wakes at once");
 
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
