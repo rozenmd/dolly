@@ -132,6 +132,7 @@ it("sends Claude every tool's arguments as root properties", async () => {
   );
   expect(byName.github?.description).toContain("convert_pull_request_to_draft");
   expect(byName.github?.description).toContain("close_pull_request");
+  expect(byName.github?.description).toContain("list_workflow_runs");
 
   expect(byName.workspace?.description).toContain("opens the pull request as a draft");
   expect(byName.workspace?.description).toContain(
