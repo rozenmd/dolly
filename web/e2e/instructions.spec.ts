@@ -932,7 +932,12 @@ test("a withdrawn pending reset makes newer notes eligible without a write", asy
 });
 
 for (const operation of ["save", "restore"] as const) {
-  test(`Effective rereads when a pending ${operation} settles`, async ({ page }) => {
+  const scenario =
+    operation === "save"
+      ? "Effective rereads when a pending save settles"
+      : "Effective rereads when a restore started from the rendered history diff settles";
+
+  test(scenario, async ({ page }) => {
     const commit = Promise.withResolvers<void>();
 
     const fixture = createInstructionsFixture();
@@ -953,6 +958,7 @@ for (const operation of ["save", "restore"] as const) {
         await beginEdit(page);
         await button(page, "Save revision").click();
       } else {
+        await expect(page.getByRole("region", { name: "Line diff", exact: true })).toBeVisible();
         await button(page, "Restore from revision").click();
         const dialog = page.getByRole("dialog");
         await reason(dialog).fill(saveReason);
