@@ -203,6 +203,24 @@ export const GitHubRequest = Schema.Struct({
       number: PullNumber,
     }),
     Schema.Struct({
+      action: Schema.Literal("list_workflow_runs"),
+      repository: Repository,
+      workflow: Schema.optional(
+        Schema.Union([
+          ActionsId,
+          Path.check(
+            Schema.isMaxLength(255),
+            Schema.isPattern(/^(?:[1-9][0-9]{0,18}|[^/]+\.ya?ml)$/),
+          ),
+        ]),
+      ),
+      branch: Schema.optional(BranchName),
+      head_sha: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-fA-F0-9]{40}$/))),
+      event: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_]{0,63}$/))),
+      page: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+      per_page: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 25 }))),
+    }),
+    Schema.Struct({
       action: Schema.Literal("list_workflow_jobs"),
       repository: Repository,
       run_id: ActionsId,
@@ -271,6 +289,7 @@ export const GitHubResult = Schema.Union([
       "pull_request_files",
       "pull_request_comments",
       "pull_request_checks",
+      "workflow_runs",
       "workflow_jobs",
       "job_log",
       "review",

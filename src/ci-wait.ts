@@ -2617,6 +2617,7 @@ export class CiWaiter {
     const minutes = input.timeout_minutes ?? DEFAULT_TIMEOUT_MINUTES;
 
     let status: string;
+    let pollNow = false;
 
     try {
       if (target.kind === "pr_checks") {
@@ -2627,6 +2628,7 @@ export class CiWaiter {
         status = `${pull.state}; ${count("passed")} passed, ${count("failed")} failed, ${count("pending")} pending of ${states.length} on ${short(pull.headSha)}`;
       } else {
         const run = await this.reads().workflowRun(target.repository, runTarget(target, now));
+        pollNow = "workflow" in target && run?.status === "completed";
 
         status = run
           ? `${run.name} (run ${run.id}) is ${run.status}${run.conclusion ? `: ${run.conclusion}` : ""}`
@@ -2654,6 +2656,7 @@ export class CiWaiter {
           "Inspect the result. Fix failures if needed, then finish the task.",
         createdAt: now,
         deadlineAt: now + minutes * MINUTE,
+        ...(pollNow && { resume: { phase: "poll" } }),
       };
 
       const taskId = await tx.createTask(this.task, input_, {
@@ -2665,7 +2668,7 @@ export class CiWaiter {
         taskId,
         task: await taskAssignment(tx, conversationId, "ci", String(taskId), now),
         ...input_,
-        nextPollAt: Math.min(input_.deadlineAt, now + FIRST_POLL_MS),
+        nextPollAt: pollNow ? now : Math.min(input_.deadlineAt, now + FIRST_POLL_MS),
         ...(this.subscription && { subscriptionId: String(taskId) }),
       };
       const index = await tx.doc(CiWaitIndex);
@@ -2850,7 +2853,7 @@ export class CiWaiter {
     return [
       defineTool({
         name: "wait_for",
-        description: `Registers a background wait and wakes this session on the selected event. A session_turn wait wakes when another session's turn ends (it goes idle, fails, or is cancelled); the wake-up carries that session's final state and last assistant message. session_id can identify a task you spawned, your parent, or in a session started from the web app any session. To watch several, pass session_ids, or no session_id at all to watch every child you spawned: it wakes when the first working one ends its turn, says where the others stand, and skips ones already idle (listed as idle in the result). An already idle target wakes you right away. For CI, kind pr_checks watches a pull request's checks (repository owner/name, number); kind workflow_run watches one GitHub Actions run, by run_id or by workflow (file name such as release.yml) plus ref (branch, tag or commit sha), so it can be registered right after a push or tag before the run exists. The Worker polls GitHub and wakes this session with the result as a new message: on the first failed check (so fixing can start while slower checks run), when a new review or unresolved review thread lands on the PR (each one wakes once; the message lists unresolved threads with path, line and comment id), when the PR's head conflicts with its base (once per head; CI won't run until it's resolved), when no checks appear on the head after ${PR_EMPTY_SETTLE_MS / MINUTE} minutes, when everything settles (checks done and, while the automatic pull request review is enabled, its review of the latest head posted or ${REVIEW_WAIT_MS / MINUTE} minutes passed), when the PR closes or merges, or at the timeout (default 120 minutes, max 1440). Checks waiting on a person (an approval) never wake it. A re-armed wait for the same PR or run doesn't wake again until something changes. prompt is what to do when woken. One wait per session: calling it again replaces the current one. Opening a pull request (github or workspace open_pull_request) already registers a pr_checks wait for it when none is active; its result says so as ciWait. CI waits only in sessions started from the web app.`,
+        description: `Registers a background wait and wakes this session on the selected event. A session_turn wait wakes when another session's turn ends (it goes idle, fails, or is cancelled); the wake-up carries that session's final state and last assistant message. session_id can identify a task you spawned, your parent, or in a session started from the web app any session. To watch several, pass session_ids, or no session_id at all to watch every child you spawned: it wakes when the first working one ends its turn, says where the others stand, and skips ones already idle (listed as idle in the result). An already idle target wakes you right away. For CI, kind pr_checks watches a pull request's checks (repository owner/name, number); kind workflow_run watches one GitHub Actions run, by run_id or by workflow (file name such as release.yml) plus ref. A full 40-character commit SHA finds that commit's latest run regardless of when it was created. A branch or tag name only finds runs created from 15 minutes before registration onward; use a full SHA or a run_id from list_workflow_runs for older runs. Short SHAs and refs/... forms are not resolved. The Worker polls GitHub and wakes this session with the result as a new message: on the first failed check (so fixing can start while slower checks run), when a new review or unresolved review thread lands on the PR (each one wakes once; the message lists unresolved threads with path, line and comment id), when the PR's head conflicts with its base (once per head; CI won't run until it's resolved), when no checks appear on the head after ${PR_EMPTY_SETTLE_MS / MINUTE} minutes, when everything settles (checks done and, while the automatic pull request review is enabled, its review of the latest head posted or ${REVIEW_WAIT_MS / MINUTE} minutes passed), when the PR closes or merges, or at the timeout (default 120 minutes, max 1440). Checks waiting on a person (an approval) never wake it. A re-armed wait for the same PR or run doesn't wake again until something changes. prompt is what to do when woken. One wait per session: calling it again replaces the current one. Opening a pull request (github or workspace open_pull_request) already registers a pr_checks wait for it when none is active; its result says so as ciWait. CI waits only in sessions started from the web app.`,
         parameters: obj({
           kind: oneOf(["pr_checks", "workflow_run", "session_turn"]),
           repository: opt(str({ description: "owner/name, for pr_checks and workflow_run" })),
