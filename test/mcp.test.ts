@@ -27,7 +27,7 @@ import {
   type McpToolInput,
 } from "../src/mcp";
 import { BorrowedMcpStore, readBorrowedMcp } from "../src/mcp-borrowed";
-import { ImageSink, scriptValue } from "../src/mcp-codemode";
+import { ImageSink, runCode, scriptValue } from "../src/mcp-codemode";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { ConversationWorkspace, READ_ONLY_TOOLS } from "../src/workspace";
@@ -1038,7 +1038,11 @@ const called = (id: RpcId, name: string) =>
 
 function scriptedServer(
   list: (page: number) => ToolsPage | Promise<ToolsPage>,
-  callTool: (id: RpcId, name: string) => Response | Promise<Response>,
+  callTool: (
+    id: RpcId,
+    name: string,
+    args: Readonly<Record<string, string>>,
+  ) => Response | Promise<Response>,
 ): Handler {
   let pages = 0;
 
@@ -1057,9 +1061,103 @@ function scriptedServer(
     if (message.method === "tools/list")
       return Response.json({ jsonrpc: "2.0", id: message.id, result: await list(pages++) });
 
-    return callTool(message.id, message.params?.name ?? "");
+    return callTool(message.id, message.params?.name ?? "", message.params?.arguments ?? {});
   };
 }
+
+const REGEX_FLAGS_ERROR = "Error: Invalid regular expression flags";
+const CODE_REGEX_HINT = "If you used a regex literal inside an ordinary template literal";
+const ESCAPED_REGEX_SOURCE = String.raw`() => /api\/items/.test('/api/items')`;
+
+async function connectCodeStub() {
+  const received: (string | undefined)[] = [];
+  network({
+    "POST https://stub.example/mcp": scriptedServer(
+      () => ({ tools: [{ name: "search" }] }),
+      async (id, _name, { code }) => {
+        received.push(code);
+        let error = REGEX_FLAGS_ERROR;
+
+        if (code !== undefined) {
+          const { result } = await runCode(`return (${code})();`, new Map(), async () => {
+            throw new Error("Unexpected tool call");
+          });
+
+          if (result.ok && result.value === true) return called(id, "search");
+
+          if (result.ok || !result.error.message.includes("Invalid regular expression flag"))
+            error = "Error: Search failed";
+        }
+
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { isError: true, content: [{ type: "text", text: error }] },
+        });
+      },
+    ),
+  });
+  expect(
+    (await call("/connections/mcp", "POST", { name: "stub", url: "https://stub.example/mcp" }))
+      .status,
+  ).toBe(200);
+
+  return received;
+}
+
+it("hints about cooked regex escapes after one connected tool call without echoing the source", async () => {
+  const received = await connectCodeStub();
+  const cookedSource = "() => /api/items/.test('/api/items')";
+
+  const result = await runProgram(
+    `return await tools.stub.search({ code: \`${ESCAPED_REGEX_SOURCE}\` })`,
+  );
+
+  expect(received).toEqual([cookedSource]);
+  expect(result.isError).toBe(true);
+  const text = resultText(result);
+  expect(text).toContain(`ToolFailure: ToolError: ${REGEX_FLAGS_ERROR}`);
+  expect(text).toContain(
+    "Tool calls already made, which may have changed data (check before retrying): stub.search",
+  );
+  expect(text).not.toContain(cookedSource);
+  expect(text).toContain(CODE_REGEX_HINT);
+  expect(text).toContain("String.raw");
+  expect(text).toContain("double the backslash");
+});
+
+it.each([
+  ["String.raw", `String.raw\`${ESCAPED_REGEX_SOURCE}\``],
+  ["a doubled backslash", `\`${ESCAPED_REGEX_SOURCE.replace("\\", "\\\\")}\``],
+])("preserves the regex escape with %s", async (_label, expression) => {
+  const received = await connectCodeStub();
+  const result = await runProgram(`return await tools.stub.search({ code: ${expression} })`);
+  expect(received).toEqual([ESCAPED_REGEX_SOURCE]);
+  expect(result.isError).toBe(false);
+  expect(resultText(result)).toBe("called search");
+});
+
+it.each([
+  ["a regex flags error without a code argument", "{}", REGEX_FLAGS_ERROR],
+  ["an unrelated error with a code argument", `{ code: "() => false" }`, "Error: Search failed"],
+])("leaves %s unannotated", async (_label, args, error) => {
+  await connectCodeStub();
+  const result = await runProgram(`return await tools.stub.search(${args})`);
+  expect(result.isError).toBe(true);
+  expect(resultText(result)).toBe(
+    `ToolFailure: ToolError: ${error} (cause: ToolError: ${error})\n\nTool calls already made, which may have changed data (check before retrying): stub.search`,
+  );
+});
+
+it("reports a direct invalid regex as a program parse error without sending any tool calls", async () => {
+  const received = await connectCodeStub();
+  const result = await runProgram("return /api/items");
+  expect(received).toEqual([]);
+  expect(result.isError).toBe(true);
+  expect(resultText(result)).toBe(
+    "ParseError: SyntaxError: Invalid regular expression flag. Code must be plain JavaScript written as a program body. (line 1, col 9)",
+  );
+});
 
 it("stops listing at a repeating cursor and bounds what one call can make the Worker read", async () => {
   let pages = 0;
