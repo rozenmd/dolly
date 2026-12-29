@@ -38,20 +38,21 @@ export async function signIn(value?: string): Promise<Browser> {
 export async function signInBrowser(
   value: string,
   device: { readonly label?: string; readonly country?: string } = {},
+  ownerId = owner.id,
 ): Promise<Browser> {
   const key = await tokenHash(value);
 
   await runInDurableObject(env.AGENT.getByName("owner"), async (_, state) => {
-    await state.storage.put("auth:owner", owner);
+    await state.storage.put("auth:owner", { ...owner, id: ownerId });
     await state.storage.put(`auth:session:${key}`, {
-      ownerId: owner.id,
+      ownerId,
       expires: Date.now() + 86_400_000,
     });
   });
 
   const issued = await env.AUTH.getByName("auth").register(Date.now(), {
     token: value,
-    ownerId: owner.id,
+    ownerId,
     login: owner.login,
     label: device.label,
     country: device.country,
