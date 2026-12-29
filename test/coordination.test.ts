@@ -31,12 +31,12 @@ import {
   Children,
   Coordination,
   SessionIndex,
-  WORKER_CHOICE_FIELDS,
   isWorkerChoiceField,
   refuseWorkerChoices,
 } from "../src/coordination";
 import { ConversationWorkspace } from "../src/workspace";
 import { selfQuery } from "../src/self-query";
+import { openaiIds } from "../src/models";
 
 let roots: string[] = [];
 
@@ -91,7 +91,7 @@ function answer(text = "Child answer") {
   });
 }
 
-function toolCall(name: string, args: Record<string, string>, id = name) {
+function toolCall(name: string, args: Record<string, string | boolean | undefined>, id = name) {
   return sse({
     type: "function_call",
     id: `fc_${id}`,
@@ -1492,6 +1492,7 @@ function configure(
     workerModel?: string | number | null;
     workerThinkingLevel?: string;
     workerSpeed?: string;
+    workerAutoFallback?: boolean;
     workerFallbackModel?: string | null;
     workerFallbackThinkingLevel?: string | null;
   },
@@ -1611,22 +1612,324 @@ it("gives spawn_task's children the worker model when the model passes none", as
   await expect.poll(() => models, { timeout: 8000 }).toEqual(["gpt-6-sol"]);
 }, 20000);
 
-it("refuses a spawn_task that names a disallowed worker setting and creates no child", async () => {
-  const values: Record<(typeof WORKER_CHOICE_FIELDS)[number], string> = {
-    workerModel: "gpt-6.2-sol",
-    thinkingLevel: "max",
-    effort: "max",
-    speed: "fast",
-    autoFallback: "true",
-    workerThinkingLevel: "max",
-    workerSpeed: "fast",
-    workerAutoFallback: "true",
-  };
+async function childrenOf(parent: string) {
+  const response = await SELF.fetch(`https://worker/api/sessions/${parent}/children`, { headers });
 
-  const attempts = WORKER_CHOICE_FIELDS.map((field) => ({
-    field,
-    arguments: { prompt: `Worker job ${field}`, [field]: values[field] },
-  }));
+  expect(response.status).toBe(200);
+
+  return response.json<{ total: number; children: { id: string }[] }>();
+}
+
+it.each([false, true])(
+  "a per-task model inherits compatible choices, normalizes effort, and never sticks or refreshes (homed=%s)",
+  async (homed) => {
+    await env.AGENT.getByName("owner").setSessionObjects(homed);
+
+    const chosenModel = "gpt-6.2-astra";
+    const runs = new Map<string, { model: string; effort?: string }>();
+
+    const jobs = new Map([
+      ["Delegate override", { prompt: "Override task", model: chosenModel }],
+      ["Delegate inherited", { prompt: "Inherited task" }],
+      ["Delegate compatible", { prompt: "Compatible task", model: chosenModel }],
+    ]);
+
+    mockFetch(async (_, init) => {
+      const request = await modelRequest(init);
+      const job = [...jobs].find(([, args]) => request.first.includes(args.prompt))?.[1];
+
+      if (job) {
+        runs.set(request.last.includes("Resume task") ? `${job.prompt} resumed` : job.prompt, {
+          model: request.model,
+          effort: request.effort,
+        });
+
+        return answer("Task complete");
+      }
+
+      if (request.recent.length > 0) return answer("Delegated");
+
+      const task = [...jobs].find(([message]) => request.last.includes(message));
+
+      return task ? toolCall("spawn_task", task[1], task[1].prompt.replace(" ", "_")) : answer();
+    });
+
+    const parent = await root();
+
+    const parentSettings = async () => {
+      const sessions = await (
+        await SELF.fetch("https://worker/api/sessions", { headers })
+      ).json<
+        {
+          id: string;
+          workerModel?: string;
+          workerThinkingLevel?: string;
+          workerSpeed?: string;
+          workerAutoFallback?: boolean;
+        }[]
+      >();
+
+      const row = sessions.find((session) => session.id === parent);
+
+      return {
+        workerModel: row?.workerModel,
+        workerThinkingLevel: row?.workerThinkingLevel,
+        workerSpeed: row?.workerSpeed,
+        workerAutoFallback: row?.workerAutoFallback,
+      };
+    };
+
+    const defaults = async () =>
+      (await SELF.fetch("https://worker/api/settings/model", { headers })).json();
+
+    const delegate = async (content: string, total: number) => {
+      const sent = await post(`${parent}/messages`, { content, requestId: crypto.randomUUID() });
+
+      expect(sent.status).toBe(202);
+      await expect
+        .poll(async () => (await childrenOf(parent)).total, { timeout: 10_000 })
+        .toBe(total);
+      await waitForTurnToSettle(parent);
+    };
+
+    expect(
+      (
+        await configure(parent, {
+          workerModel: "gpt-6-luna",
+          workerThinkingLevel: "off",
+          workerSpeed: "fast",
+          workerAutoFallback: false,
+        })
+      ).status,
+    ).toBe(200);
+
+    const before = await parentSettings();
+    const defaultBefore = await defaults();
+
+    await delegate("Delegate override", 1);
+    const explicit = (await childrenOf(parent)).children[0]?.id ?? "";
+    await idle(parent, explicit);
+    expect(await listedSettings(explicit)).toMatchObject({
+      model: chosenModel,
+      thinkingLevel: "high",
+      speed: "fast",
+      autoFallback: false,
+    });
+    expect(runs.get("Override task")).toEqual({ model: chosenModel, effort: "high" });
+    expect(await parentSettings()).toEqual(before);
+    expect(await defaults()).toEqual(defaultBefore);
+
+    await delegate("Delegate inherited", 2);
+
+    const inherited =
+      (await childrenOf(parent)).children.find(({ id }) => id !== explicit)?.id ?? "";
+
+    await idle(parent, inherited);
+    expect(await listedSettings(inherited)).toEqual({
+      model: "gpt-6-luna",
+      thinkingLevel: "off",
+      speed: "fast",
+      autoFallback: false,
+    });
+
+    expect(
+      (
+        await configure(parent, {
+          workerModel: "gpt-6.2-sol",
+          workerThinkingLevel: "low",
+          workerSpeed: "standard",
+          workerAutoFallback: true,
+        })
+      ).status,
+    ).toBe(200);
+
+    await delegate("Delegate compatible", 3);
+    await expect
+      .poll(() => runs.get("Compatible task"))
+      .toEqual({ model: chosenModel, effort: "low" });
+
+    for (const child of [explicit, inherited]) {
+      const sent = await post(`${parent}/children/${child}/messages`, {
+        content: "Resume task",
+        requestId: crypto.randomUUID(),
+      });
+
+      expect(sent.status).toBe(202);
+      await idle(parent, child);
+    }
+
+    expect(runs.get("Override task resumed")).toEqual({ model: chosenModel, effort: "high" });
+    expect(runs.get("Inherited task resumed")).toEqual({ model: "gpt-6.2-sol", effort: "low" });
+    expect(await listedSettings(explicit)).toMatchObject({
+      model: chosenModel,
+      thinkingLevel: "high",
+      speed: "fast",
+      autoFallback: false,
+    });
+    expect(await listedSettings(inherited)).toMatchObject({
+      model: "gpt-6.2-sol",
+      thinkingLevel: "low",
+      speed: "standard",
+      autoFallback: true,
+    });
+  },
+  40_000,
+);
+
+it("keeps a tool-selected child a reporting worker, and delegates from it with or without an override", async () => {
+  const models = new Map<string, string>();
+  let reportOutput: string | undefined;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+    const grandchild = /Grandchild (inherited|override)/.exec(request.first)?.[0];
+
+    if (grandchild) {
+      models.set(grandchild, request.model);
+
+      return answer("Grandchild done");
+    }
+
+    if (request.first.includes("Reporting worker task")) {
+      if (request.recent.length === 0)
+        return toolCall("spawn_task", { prompt: "Grandchild inherited" }, "inherit");
+
+      if (request.recent.length === 1)
+        return toolCall(
+          "spawn_task",
+          { prompt: "Grandchild override", model: "gpt-6.2-astra" },
+          "override",
+        );
+
+      if (request.recent.length === 2)
+        return toolCall(
+          "send_to_session",
+          { id: parentIn(request.first) ?? "", message: "Delegation complete." },
+          "report",
+        );
+
+      reportOutput = request.recent[2];
+
+      return answer("Worker done");
+    }
+
+    if (request.recent.length || request.last.includes("Delegation complete."))
+      return answer("Noted");
+
+    return toolCall(
+      "spawn_task",
+      { prompt: "Reporting worker task", model: "gpt-6-sol" },
+      "worker",
+    );
+  });
+
+  const parent = await root();
+
+  const sent = await post(`${parent}/messages`, {
+    content: "Delegate",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect
+    .poll(() => models.get("Grandchild inherited"), { timeout: 10_000 })
+    .toBe("gpt-6-sol");
+  await expect
+    .poll(() => models.get("Grandchild override"), { timeout: 10_000 })
+    .toBe("gpt-6.2-astra");
+  const child = (await childrenOf(parent)).children[0]?.id ?? "";
+  const [briefing] = await userMessages(child);
+
+  expect(briefing).toContain("You are a worker session delegated by another Dolly session.");
+  expect(parentIn(briefing ?? "")).toBe(await conversationOf(parent));
+  await expect.poll(() => reportOutput, { timeout: 10_000 }).toMatch(/status=(started|steered)/);
+  await expect
+    .poll(() => sessionMessages(parent), { timeout: 10_000 })
+    .toContainEqual(
+      expect.objectContaining({
+        kind: "report",
+        session: child,
+        text: "Delegation complete.",
+      }),
+    );
+}, 30_000);
+
+it("refuses unknown, disconnected and inexact model ids with only available alternatives", async () => {
+  const attempts = [
+    "unknown-fixture-model",
+    "claude-opus-5-5",
+    "GPT-6-LUNA",
+    " gpt-6-luna ",
+    "GPT-6 Luna",
+  ];
+
+  let outputs: readonly string[] = [];
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Invalid model task")) return answer("Unexpected worker");
+
+    const model = attempts[request.recent.length];
+
+    if (model !== undefined)
+      return toolCall(
+        "spawn_task",
+        { prompt: "Invalid model task", model },
+        `invalid_${request.recent.length}`,
+      );
+
+    outputs = request.recent;
+
+    return answer("Refusals observed");
+  });
+
+  const parent = await root();
+
+  const sent = await post(`${parent}/messages`, {
+    content: "Try inexact or unavailable models",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect.poll(() => outputs.length, { timeout: 10_000 }).toBe(attempts.length);
+
+  for (const [index, output] of outputs.entries()) {
+    expect(output).toMatch(/refus|unknown|unavailable|invalid/i);
+    expect(spawned([output])).toBeUndefined();
+
+    for (const model of openaiIds) expect(output).toContain(model);
+
+    const requested = attempts[index] ?? "";
+    const alternatives = output.replace(requested, "");
+    expect(alternatives).not.toMatch(/claude-|opencode-go\//);
+  }
+
+  expect((await childrenOf(parent)).total).toBe(0);
+}, 20_000);
+
+const refusedSpawnChoices = {
+  workerModel: "gpt-6.2-sol",
+  thinkingLevel: "max",
+  effort: "max",
+  speed: "fast",
+  autoFallback: true,
+  workerThinkingLevel: "max",
+  workerSpeed: "fast",
+  workerAutoFallback: true,
+};
+
+it("refuses other worker settings in spawn_task, with or without a model, and creates no child", async () => {
+  const attempts = Object.entries(refusedSpawnChoices).flatMap(([field, value]) =>
+    [false, true].map((withModel) => ({
+      field,
+      arguments: {
+        prompt: `Worker job ${field}`,
+        [field]: value,
+        ...(withModel && { model: "gpt-6.2-sol" }),
+      },
+    })),
+  );
 
   let outputs: readonly string[] = [];
 
@@ -1640,7 +1943,7 @@ it("refuses a spawn_task that names a disallowed worker setting and creates no c
     if (done < attempts.length) {
       const attempt = attempts[done] ?? { field: "unknown", arguments: {} };
 
-      return toolCall("spawn_task", attempt.arguments, `refuse_${attempt.field}`);
+      return toolCall("spawn_task", attempt.arguments, `refuse_${done}`);
     }
 
     outputs = request.recent;
@@ -1677,7 +1980,7 @@ it("refuses a spawn_task that names a disallowed worker setting and creates no c
 
 it("refuses to build spawn_task from a schema that offers a worker setting, by rule rather than list", () => {
   const offered = [
-    ...WORKER_CHOICE_FIELDS,
+    ...Object.keys(refusedSpawnChoices),
     "modelId",
     "sessionModel",
     "llmModel",
@@ -1690,7 +1993,7 @@ it("refuses to build spawn_task from a schema that offers a worker setting, by r
 
   for (const field of offered)
     expect(() => refuseWorkerChoices(obj({ prompt: str(), [field]: opt(str()) }))).toThrow(
-      /may only offer model as a worker setting: it offers .*\b\w/,
+      /it offers .*\b\w/,
     );
 
   for (const field of ["prompt", "repo", "branch", "isolatedWorktree", "mode", "model"])
@@ -1707,6 +2010,49 @@ it("builds spawn_task from the real schema", () => {
     "starts from the pushed branch if it exists on origin, otherwise from your base ref",
   );
 });
+
+const replaySpawn = (parent: string, taskId: string, saved: Record<string, string>) =>
+  runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const { conversation } = await conversationIn(agent, parent);
+
+    const tool = agent["coordination"].tools().find((candidate) => candidate.name === "spawn_task");
+
+    if (!tool) throw new Error("spawn_task is not registered");
+
+    // SAFETY: recovery supplies the real api, and this tool reads only these two fields of it.
+    const api = { conversationId: conversation, taskId } as never;
+
+    const result = await tool.execute(saved, api, BACKGROUND_CONTEXT);
+
+    return (result.output ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
+  });
+
+it("replays a valid per-task model once and refuses an invalid model at execution", async () => {
+  mockFetch(async () => answer());
+  const parent = await root();
+  const saved = { prompt: "Replay task", model: "gpt-6.2-sol" };
+
+  const first = await replaySpawn(parent, "replayed-model", saved);
+  const child = spawned(first) ?? "";
+
+  expect(child).not.toBe("");
+  expect(await listed(child)).toMatchObject({ model: saved.model });
+  await idle(parent, child);
+
+  const replayed = await replaySpawn(parent, "replayed-model", saved);
+  expect(spawned(replayed)).toBe(child);
+  expect((await childrenOf(parent)).total).toBe(1);
+
+  const rejected = await replaySpawn(parent, "invalid-replay", {
+    ...saved,
+    model: "invalid-fixture-model",
+  });
+
+  expect(rejected.join(" ")).toMatch(/refus|unknown|unavailable|invalid/i);
+  expect(rejected.join(" ")).toContain(saved.model);
+  expect(spawned(rejected)).toBeUndefined();
+  expect((await childrenOf(parent)).total).toBe(1);
+}, 20_000);
 
 it("spawns on the owner's model, effort and speed, not what a replayed spawn_task call still carries", async () => {
   mockFetch(async () => answer());
@@ -1734,24 +2080,6 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
     ).status,
   ).toBe(200);
 
-  const replay = (taskId: string, saved: Record<string, string>) =>
-    runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
-      const { conversation } = await conversationIn(agent, parent);
-
-      const tool = agent["coordination"]
-        .tools()
-        .find((candidate) => candidate.name === "spawn_task");
-
-      if (!tool) throw new Error("spawn_task is not registered");
-
-      // SAFETY: recovery supplies the real api, and this tool reads only these two fields of it.
-      const api = { conversationId: conversation, taskId } as never;
-
-      const result = await tool.execute(saved, api, BACKGROUND_CONTEXT);
-
-      return (result.output ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
-    });
-
   const saved = {
     prompt: "Worker job",
     thinkingLevel: "max",
@@ -1759,7 +2087,7 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
     autoFallback: "true",
   };
 
-  const first = await replay("replayed-spawn", saved);
+  const first = await replaySpawn(parent, "replayed-spawn", saved);
   const worker = spawned(first);
   expect(worker).toBeDefined();
   expect(await listedSettings(worker ?? "")).toEqual({
@@ -1773,7 +2101,7 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
 
   expect((await configure(parent, { workerModel: null })).status).toBe(200);
 
-  const second = await replay("replayed-spawn-too", saved);
+  const second = await replaySpawn(parent, "replayed-spawn-too", saved);
   const inherited = spawned(second);
   expect(inherited).toBeDefined();
   expect(await listedSettings(inherited ?? "")).toEqual({
