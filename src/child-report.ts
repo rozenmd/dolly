@@ -5,6 +5,9 @@ import { WAIT_WORKFLOW_DEFAULT } from "./orchestrator";
 
 type PiMessage = NonNullable<EntryRecord["model"]>[number];
 
+export const REPORT_EVIDENCE_ENTRIES = 200;
+export const REPORT_EVIDENCE_MS = 250;
+
 const CallArgs = Schema.Struct({
   command: Schema.optional(Schema.String),
   path: Schema.optional(Schema.String),

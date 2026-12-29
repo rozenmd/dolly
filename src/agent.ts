@@ -133,6 +133,8 @@ import {
   lastReply,
   lastReplyTail,
   pullOwnerDefaults,
+  REPORT_EVIDENCE_ENTRIES,
+  REPORT_EVIDENCE_MS,
   workerDefaults,
 } from "./child-report";
 import { workerReportMessage } from "./child-report-message";
@@ -535,6 +537,7 @@ import {
   MCP_UNAVAILABLE_PROMPT,
 } from "./mcp";
 import { attempt, rpc, OperationError, toolError } from "./operations";
+import { isDurableObjectStorageReset, retryDeliveryRpc } from "./delivery-retry";
 import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
@@ -4603,7 +4606,7 @@ export class Agent extends DurableObject<Env> {
         this.role === "session"
           ? this.createChildInSessionObject(input, ownerSpawn)
           : this.createRemoteSession(input, ownerSpawn),
-      deliver: (publicId, message) => this.deliverToRemote(publicId, message),
+      deliver: (publicId, message, signal) => this.deliverToRemote(publicId, message, signal),
 
       status: (
         publicId: string,
@@ -6651,25 +6654,30 @@ export class Agent extends DurableObject<Env> {
       whenBusy?: "steer" | "followUp";
       automated?: true;
     },
+    signal?: AbortSignal,
   ): Promise<DeliverAnswer> {
-    if (this.role === "session")
-      return this.env.AGENT.getByName("owner").remoteChildDeliver(
-        this.callerName(),
-        publicId,
-        message,
-      );
+    const deliver = async () => {
+      if (this.role === "session")
+        return this.env.AGENT.getByName("owner").remoteChildDeliver(
+          this.callerName(),
+          publicId,
+          message,
+        );
 
-    this.ownerOnly();
+      this.ownerOnly();
 
-    const stub = await this.homeStub(publicId);
+      const stub = await this.homeStub(publicId);
 
-    if (!stub)
-      return {
-        ok: false,
-        error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
-      };
+      if (!stub)
+        return {
+          ok: false as const,
+          error: `No session object hosts \`${publicId}\` (it was not spawned here).`,
+        };
 
-    return stub.deliver(message);
+      return stub.deliver(message);
+    };
+
+    return message.automated === true ? deliver() : retryDeliveryRpc(deliver, signal);
   }
 
   private async remoteStatus(
@@ -6794,16 +6802,20 @@ export class Agent extends DurableObject<Env> {
     if (home !== sessionObjectName(publicId) || (!created && !edge && !publishedWorker))
       return { ok: false, error: noSuchSession(String(toId)) };
 
-    const answered = await this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
-      requestId: decoded.requestId,
-      content: decoded.content,
-      ...(parent === from &&
-        decoded.resumeTask !== undefined && { resumeTask: decoded.resumeTask }),
-      ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
-      ...(decoded.automated === true && { automated: true as const }),
+    const deliver = () =>
+      this.env.AGENT.getByName(sessionObjectName(publicId)).deliver({
+        requestId: decoded.requestId,
+        content: decoded.content,
+        ...(parent === from &&
+          decoded.resumeTask !== undefined && { resumeTask: decoded.resumeTask }),
+        ...(decoded.whenBusy !== undefined && { whenBusy: decoded.whenBusy }),
+        ...(decoded.automated === true && { automated: true as const }),
 
-      receipt: true,
-    });
+        receipt: true,
+      });
+
+    const answered =
+      decoded.automated === true ? await deliver() : await retryDeliveryRpc<DeliverAnswer>(deliver);
 
     const answer = Option.getOrUndefined(
       Schema.decodeUnknownOption(DeliverFromTargetAnswer)(answered),
@@ -6851,23 +6863,26 @@ export class Agent extends DurableObject<Env> {
         model === undefined ? undefined : modelUnavailable(model, connected, goModels);
 
       if (refused) return { ok: false, error: refused };
-    } catch {
+    } catch (error) {
+      if (isDurableObjectStorageReset(exceptionDetails(error).message)) throw error;
+
       return { ok: false, error: messageNotTaken(toId) };
     }
 
     const status = await conversation.commit(async (tx) => {
-      const busy = await isWorking(tx, target);
+      const receipt = (await isWorking(tx, target)) ? "steered" : "started";
 
-      await deliverTaskInput(tx, conversation, {
+      const delivery = await deliverTaskInput(tx, conversation, {
         kind: "message",
         resumeTask: message.resumeTask,
         content: message.content,
         requestId: message.requestId,
         whenBusy: message.whenBusy ?? "steer",
         at: Date.now(),
+        receipt,
       });
 
-      return busy ? ("steered" as const) : ("started" as const);
+      return delivery.receipt ?? receipt;
     }, BACKGROUND_CONTEXT);
 
     return { ok: true, status };
@@ -7123,24 +7138,27 @@ export class Agent extends DurableObject<Env> {
         error: `This session has no parent recorded in \`owner\`: \`${input.childPublicId}\` was not spawned here.`,
       };
 
-    const child = await this.homeStub(input.childPublicId);
+    const evidence = await deadline(
+      this.homeStub(input.childPublicId).then(async (child) => {
+        const view = await child?.status(0, false, false, true);
 
-    const evidence = child
-      ? await child
-          .status(0)
-          .then((view) => ("evidence" in view ? (view.evidence ?? "") : ""))
-          .catch(() => "")
-      : "";
+        return view?.evidence ?? "";
+      }),
+      REPORT_EVIDENCE_MS,
+      "worker report evidence",
+    ).catch(() => "");
 
-    const remoteParent = await this.remoteParentStub(parentPublicId);
+    const remoteParent = await this.remoteParentName(parentPublicId);
 
     if (remoteParent !== undefined)
-      return remoteParent.submitChildReport({
-        childPublicId: input.childPublicId,
-        requestId: input.requestId,
-        message: input.message,
-        evidence,
-      });
+      return retryDeliveryRpc<ReportAnswer>(() =>
+        this.env.AGENT.getByName(sessionObjectName(remoteParent)).submitChildReport({
+          childPublicId: input.childPublicId,
+          requestId: input.requestId,
+          message: input.message,
+          evidence,
+        }),
+      );
 
     const parent = Option.getOrUndefined(
       await Effect.runPromise(this.conversation(parentPublicId)),
@@ -7178,7 +7196,9 @@ export class Agent extends DurableObject<Env> {
 
     await this.prepareWorkerResume(parent.id);
 
-    const delivered = await parent.commit(async (tx) => {
+    const requestId = `session-message:worker:${input.childPublicId}:${input.requestId}`;
+
+    const wake = await parent.commit(async (tx) => {
       const state = await tx.doc(Children, parent.id);
 
       const record = Object.values(state.children).find(
@@ -7202,16 +7222,27 @@ export class Agent extends DurableObject<Env> {
           evidence: redact(input.evidence ?? "", secrets),
         }),
 
-        requestId: `session-message:worker:${input.childPublicId}:${input.requestId}`,
+        requestId,
         whenBusy: "steer",
       });
 
       if (record && !delivery.duplicate) record.lastReportAt = now;
 
-      return delivery;
+      if (!delivery.duplicate) return "new";
+
+      if (delivery.status !== "delivered") return;
+
+      const submission = await tx.submissionByRequest(parent.id, requestId);
+
+      if (submission?.status === "queued" || submission?.status === "placed") return "pending";
     }, BACKGROUND_CONTEXT);
 
-    if (!delivered.duplicate) await Effect.runPromise(this.arm({ active: true }));
+    if (wake === "new") await Effect.runPromise(this.arm({ active: true }));
+
+    if (wake === "pending") {
+      await Effect.runPromise(this.arm({ ...this.harness.wake(), active: true }));
+      this.harness.resume();
+    }
 
     return {
       ok: true as const,
@@ -8280,7 +8311,9 @@ export class Agent extends DurableObject<Env> {
       const model = agent.model?.modelId;
 
       return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
-    } catch {
+    } catch (error) {
+      if (isDurableObjectStorageReset(exceptionDetails(error).message)) throw error;
+
       return messageNotTaken(publicId);
     }
   }
@@ -8351,8 +8384,12 @@ export class Agent extends DurableObject<Env> {
 
         const status = yield* attempt("session.deliver.submit", () =>
           conversation.commit(async (tx) => {
-            const busy =
-              input.receipt === true ? await isWorking(tx, adopted.conversation) : undefined;
+            const receipt =
+              input.receipt === true
+                ? (await isWorking(tx, adopted.conversation))
+                  ? "steered"
+                  : "started"
+                : undefined;
 
             if (input.automated === true) {
               await conversation.submit(tx, {
@@ -8362,21 +8399,21 @@ export class Agent extends DurableObject<Env> {
                 whenBusy: input.whenBusy ?? "steer",
               });
             } else {
-              await deliverTaskInput(tx, conversation, {
+              const delivery = await deliverTaskInput(tx, conversation, {
                 kind: "message",
                 resumeTask: input.resumeTask,
                 content: input.content,
                 requestId: input.requestId,
                 whenBusy: input.whenBusy ?? "steer",
                 at: Date.now(),
+                receipt,
               });
+
+              if (delivery.receipt === "steered" || delivery.receipt === "started")
+                return delivery.receipt;
             }
 
-            return busy === undefined
-              ? undefined
-              : busy
-                ? ("steered" as const)
-                : ("started" as const);
+            return receipt;
           }, BACKGROUND_CONTEXT),
         );
 
@@ -8385,7 +8422,7 @@ export class Agent extends DurableObject<Env> {
     );
   }
 
-  status(lines = 12, stateOnly = false, includeModel = false) {
+  status(lines = 12, stateOnly = false, includeModel = false, reportEvidenceOnly = false) {
     return Effect.runPromise(
       Effect.gen({ self: this }, function* () {
         this.sessionOnly();
@@ -8424,7 +8461,10 @@ export class Agent extends DurableObject<Env> {
           };
 
         const entries = yield* attempt("session.status.transcript", () =>
-          this.recentEntries(adopted.conversation, EVIDENCE_SCAN_ENTRIES),
+          this.recentEntries(
+            adopted.conversation,
+            reportEvidenceOnly ? REPORT_EVIDENCE_ENTRIES : EVIDENCE_SCAN_ENTRIES,
+          ),
         );
 
         const workspace = yield* attempt("session.status.workspace", () =>
@@ -8466,6 +8506,8 @@ export class Agent extends DurableObject<Env> {
           }),
           secrets,
         );
+
+        if (reportEvidenceOnly) return { state, tail: [], evidence };
 
         const reply = lastReply(entries);
 
