@@ -810,7 +810,7 @@ it("leaves a session hosted in owner reading its credential on every request, as
 
 const credentialTimeoutMessage = "Durable Object storage operation exceeded timeout";
 
-async function loseCredentialReads(fail: (attempt: number) => boolean) {
+async function loseFirstCredentialRead() {
   return runInDurableObject(owner(), (agent) => {
     const storage = agent["credentials"].storage;
     const read = storage.get.bind(storage);
@@ -823,7 +823,7 @@ async function loseCredentialReads(fail: (attempt: number) => boolean) {
       if (Object.is(keys, key)) {
         reads.push(key);
 
-        if (fail(reads.length)) throw new Error(credentialTimeoutMessage);
+        if (reads.length === 1) throw new Error(credentialTimeoutMessage);
       }
 
       return read(keys, options);
@@ -849,52 +849,33 @@ function generateWithStoredCredential(stub: DurableObjectStub<Agent>) {
 }
 
 it.each(["owner", "homed"] as const)(
-  "retries a credential storage timeout before making exactly one provider call without refreshing or writing (%s)",
+  "fails after one credential storage timeout without a provider call, refresh, or write (%s)",
   async (host) => {
     const { publicId, stub } = spawned();
 
     if (host === "homed") await adopt(stub, publicId);
-    const { reads, put, remove } = await loseCredentialReads((attempt) => attempt === 1);
-    const upstream = mockFetch(async () => answer("Credential recovered"));
+    const { reads, put, remove } = await loseFirstCredentialRead();
+    const upstream = mockFetch(async () => answer("Unexpected response"));
     const refresh = vi.spyOn(Agent.prototype, "ownerRefreshCredential");
     const outcome = await generateWithStoredCredential(host === "owner" ? owner() : stub);
 
-    expect(outcome.stopReason).toBe("stop");
-    expect(outcome.content).toMatchObject([{ type: "text", text: "Credential recovered" }]);
-    expect(reads).toHaveLength(2);
-    expect(upstream).toHaveBeenCalledOnce();
-    expect(authorization(...upstream.mock.calls[0])).toBe(`Bearer ${accessToken("first")}`);
+    expect(outcome.stopReason).toBe("error");
+    expect(outcome.errorMessage).toBe(
+      `Credential store read failed for openai: ${credentialTimeoutMessage}`,
+    );
+    expect(reads).toHaveLength(1);
+    expect(upstream).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
     expect(remove).not.toHaveBeenCalled();
   },
 );
 
-it("preserves the credential read failure and makes no upstream calls when storage remains unavailable", async () => {
-  const { reads, put, remove } = await loseCredentialReads(() => true);
-  const upstream = mockFetch(async () => answer("Unexpected response"));
-  const outcome = await generateWithStoredCredential(owner());
-
-  expect(outcome.stopReason).toBe("error");
-  expect(outcome.errorMessage).toBe(
-    `Credential store read failed for openai: ${credentialTimeoutMessage}`,
-  );
-  expect(upstream).not.toHaveBeenCalled();
-  expect(put).not.toHaveBeenCalled();
-  expect(remove).not.toHaveBeenCalled();
-  expect(reads.length).toBeGreaterThan(1);
-});
-
-it("coalesces homed credential reads during a storage retry and borrows again after exhaustion", async () => {
+it("coalesces homed credential reads on a storage timeout and borrows again after failure", async () => {
   const { publicId, name, stub } = spawned();
   await adopt(stub, publicId);
   const credentials = countCredentialRpcs();
-  let outage = true;
-  let failedAttempts = 0;
-
-  const { reads } = await loseCredentialReads(
-    (attempt) => outage || attempt === failedAttempts + 1,
-  );
+  const { reads } = await loseFirstCredentialRead();
 
   await runInDurableObject(env.AGENT.getByName(name), async (agent) => {
     const store = agent["borrowedCredentials"];
@@ -902,17 +883,23 @@ it("coalesces homed credential reads during a storage retry and borrows again af
     if (store === undefined) throw new Error("a session object has no borrowed credential store");
     const failed = await Promise.allSettled([store.read("openai"), store.read("openai")]);
 
-    expect(failed.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect(failed).toEqual([
+      {
+        status: "rejected",
+        reason: expect.objectContaining({ message: credentialTimeoutMessage }),
+      },
+      {
+        status: "rejected",
+        reason: expect.objectContaining({ message: credentialTimeoutMessage }),
+      },
+    ]);
     expect(credentials).toHaveBeenCalledOnce();
-    failedAttempts = reads.length;
-    outage = false;
+    expect(reads).toHaveLength(1);
 
     const recovered = await Promise.all([store.read("openai"), store.read("openai")]);
 
     expect(recovered.map(tokenOf)).toEqual([accessToken("first"), accessToken("first")]);
     expect(credentials).toHaveBeenCalledTimes(2);
-    expect(reads.length - failedAttempts).toBe(2);
+    expect(reads).toHaveLength(2);
   });
-
-  expect(failedAttempts).toBeGreaterThan(1);
 });

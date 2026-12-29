@@ -326,12 +326,17 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
     });
 
     clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS * 3);
+    reads.mockClear();
     await reads.withImplementation(
       async () => {
         throw new Error("R2 unavailable");
       },
       async () => {
-        expect(await read()).toEqual({ kind: "unavailable" });
+        expect(await read()).toEqual({
+          kind: "unavailable",
+          reason: "storage_transient_exhausted",
+        });
+        expect(reads).toHaveBeenCalledTimes(3);
       },
     );
     expect(await read()).toEqual(present);

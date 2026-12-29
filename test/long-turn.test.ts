@@ -932,7 +932,32 @@ it("uses the fresh revision after an R2 read fails and sends only one generation
   expect(occurrences(requests[1], "PREFLIGHT_OLD_POLICY")).toBe(0);
 });
 
-it.each(["storage", "schema", "etag", "absent"] as const)(
+it("uses an instruction head that succeeds after the two-second retry budget", async () => {
+  const id = await claudeSession();
+  const policy = "PREFLIGHT_SLOW_BUT_READABLE_POLICY";
+  await editInstruction(id, "global", "AGENTS", null, policy);
+  const { get, original } = await instructionBucket(id);
+  const refusals = captureInstructionRefusals();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Response after the slow read" }], "end_turn"),
+  );
+
+  get.mockImplementation(async (key, options) => {
+    if (key === PREFLIGHT_HEAD) await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+    return original(key, options);
+  });
+
+  await prompt(id, "Wait for the instruction head");
+  await finished(id, "Response after the slow read", 8_000);
+  expect(get.mock.calls.filter(([key]) => key === PREFLIGHT_HEAD)).toHaveLength(1);
+  expect(requests).toHaveLength(1);
+  expect(occurrences(requests[0], policy)).toBe(1);
+  expect(refusals()).toEqual([]);
+});
+
+it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
   "distinguishes an unreadable R2 instruction head from an absent one (%s)",
   async (failure) => {
     const id = await claudeSession();
@@ -961,6 +986,8 @@ it.each(["storage", "schema", "etag", "absent"] as const)(
 
       if (failure === "storage") throw instructionGetError();
 
+      if (failure === "forbidden") throw new Error("R2 GET failed: 403 Forbidden");
+
       if (failure === "etag") return original(key, { onlyIf: { etagMatches: "wrong-etag" } });
 
       return original(key, options);
@@ -980,11 +1007,14 @@ it.each(["storage", "schema", "etag", "absent"] as const)(
     await finished(id, INSTRUCTIONS_UNAVAILABLE);
     expect(requests).toHaveLength(1);
 
-    if (failure === "storage") {
+    if (failure === "storage" || failure === "forbidden") {
       expect(attempts).toBeGreaterThan(1);
       expect(attempts).toBeLessThanOrEqual(3);
+
+      const reason = failure === "storage" ? "storage_transient_exhausted" : "storage_read_error";
+
       expect(refusals()).toEqual([
-        [JSON.stringify({ event: "instruction_request_refused", reason: "storage_unavailable" })],
+        [JSON.stringify({ event: "instruction_request_refused", reason })],
       ]);
     } else {
       if (failure === "etag")
@@ -1773,7 +1803,7 @@ it.each([true, false])(
       await refusedGeneration(await agentFor(env, id), id);
       expect(requests).toHaveLength(0);
       expect(refusals()).toEqual([
-        ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],
+        ['{"event":"instruction_request_refused","reason":"storage_transient_exhausted"}'],
       ]);
     }
 
