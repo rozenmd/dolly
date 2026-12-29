@@ -43,7 +43,7 @@ import {
 } from "./workspace";
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
-import { attempt } from "./operations";
+import { attempt, OperationError } from "./operations";
 import { redact } from "./diagnostics";
 import {
   REMOTE_CHILD_PLACEHOLDER,
@@ -656,7 +656,30 @@ export type ParentReport = {
   }): Promise<{ ok: true; deliveryId: string; message: string } | { ok: false; error: string }>;
 };
 
+const SUBREQUEST_DEPTH_LIMIT = "Subrequest depth limit exceeded";
+const SUBREQUEST_DEPTH_LIMIT_WITH_DETAIL = `${SUBREQUEST_DEPTH_LIMIT}. This request looped back into the Workers runtime too many times. This can happen e.g. if you have a Worker or Durable Object that calls other Workers or objects recursively.`;
+
+function spawnStage(operation: string) {
+  switch (operation) {
+    case "child.remote_create":
+    case "child.create":
+      return "create";
+    case "child.remote_publish":
+      return "publish";
+    case "child.record":
+      return "record";
+    case "children.prune":
+      return "prune";
+    default:
+      return "preflight";
+  }
+}
+
 export type CoordinationDeps = {
+  hosting?: "homed" | "owner-hosted";
+
+  spawnInvocation?: () => "alarm" | "direct";
+
   depth?: (id: ConversationId) => Promise<number | undefined>;
 
   worker?: (id: ConversationId) => Promise<boolean | undefined>;
@@ -2415,6 +2438,37 @@ export class Coordination {
     }
   };
 
+  private async spawnToolError(error: OperationError, caller: ConversationId, context: Context) {
+    if (
+      error.message !== SUBREQUEST_DEPTH_LIMIT &&
+      error.message !== SUBREQUEST_DEPTH_LIMIT_WITH_DETAIL
+    )
+      return error;
+
+    const { operation } = error;
+    const stage = spawnStage(operation);
+    const hosting = this.deps.hosting ?? "owner-hosted";
+    const invocation = this.deps.spawnInvocation?.();
+    let depth: number | "unknown";
+
+    try {
+      depth =
+        (await this.deps.depth?.(caller)) ??
+        (await this.harness.commit((tx) => depthOf(tx, caller), context));
+    } catch {
+      depth = "unknown";
+    }
+
+    const event = "spawn_task_subrequest_depth";
+    console.warn(event, { event, stage, operation, depth, hosting, invocation });
+
+    return new OperationError({
+      operation,
+      details: error.details,
+      message: `${SUBREQUEST_DEPTH_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to see whether the child was created. If it is absent, re-issue that one spawn alone in a later step. Several spawns in one step make this limit more likely.`,
+    });
+  }
+
   tools(): ToolRegistration[] {
     const text = (value: string): ToolExecutionResult => ({
       output: [{ type: "text", text: value }],
@@ -2426,7 +2480,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task. A spawn can fail with the platform subrequest depth limit, most often when several spawns are issued in one step or from a spawned worker; check list_children first, then re-issue the spawn alone in a later step if the child is absent.`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",
@@ -2446,6 +2500,12 @@ export class Coordination {
                 requestId: `tool:${api.taskId}`,
               },
               context,
+            ).pipe(
+              Effect.catchTag("OperationError", (error) =>
+                Effect.promise(() => this.spawnToolError(error, api.conversationId, context)).pipe(
+                  Effect.flatMap(Effect.fail),
+                ),
+              ),
             ),
             context,
           );

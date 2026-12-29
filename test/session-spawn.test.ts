@@ -15,6 +15,7 @@ import { Agent } from "../src/agent";
 import type { RemoteChildConfig, RemoteSessions, RemoteStatus } from "../src/session-remote";
 import { SESSION_OBJECT_PARENTS_MAX } from "../src/session-remote";
 import * as Effect from "effect/Effect";
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -1476,6 +1477,113 @@ it("spawns the worker from a parent's turn, through spawn_task", async () => {
     children: [expect.objectContaining({ id: publicId })],
   });
 }, 30_000);
+
+const SUBREQUEST_LIMIT = "Subrequest depth limit exceeded";
+const SUBREQUEST_LIMIT_WITH_DETAIL = `${SUBREQUEST_LIMIT}. This request looped back into the Workers runtime too many times. This can happen e.g. if you have a Worker or Durable Object that calls other Workers or objects recursively.`;
+const OTHER_FAILURE = `Unexpected rejection: ${SUBREQUEST_LIMIT}`;
+
+const SpawnModelInput = Schema.fromJsonString(
+  Schema.Struct({ input: Schema.Array(Schema.Unknown) }),
+);
+
+const SpawnToolOutput = Schema.Struct({
+  type: Schema.Literal("function_call_output"),
+  call_id: Schema.String,
+  output: Schema.String,
+});
+
+it.each(
+  (
+    [
+      { stage: "preflight", operation: "parent.worker_settings", depth: 0 },
+      { stage: "create", operation: "child.remote_create", depth: 1 },
+      { stage: "publish", operation: "child.remote_publish", depth: 1 },
+    ] as const
+  ).flatMap((scenario) =>
+    [SUBREQUEST_LIMIT, SUBREQUEST_LIMIT_WITH_DETAIL, OTHER_FAILURE].map((message) => ({
+      ...scenario,
+      message,
+    })),
+  ),
+)(
+  "surfaces and records a $stage rejection at depth $depth: $message",
+  async ({ stage, operation, depth, message }) => {
+    const spawnPrompt = "Delegate one scratch task";
+    const callId = "diagnostic_spawn";
+    const outputs: string[] = [];
+
+    mockFetch(async (input, init) => {
+      const body = await sentBody(input, init);
+
+      const request = Option.getOrUndefined(Schema.decodeUnknownOption(SpawnModelInput)(body));
+
+      const result = request?.input.find(
+        (item) => Schema.is(SpawnToolOutput)(item) && item.call_id === `call_${callId}`,
+      );
+
+      if (Schema.is(SpawnToolOutput)(result)) outputs.push(result.output);
+      else if (body.includes(spawnPrompt))
+        return toolCall("spawn_task", { prompt: "The scratch task", mode: "scratch" }, callId);
+
+      return answer("Finished");
+    });
+
+    await owner().setSessionObjects(true);
+    const parent = await createSession();
+    const caller = depth === 0 ? parent : (await spawnChild(parent, "Worker fixture")).id;
+    const hosting = depth === 0 ? "owner-hosted" : "homed";
+    const stub = depth === 0 ? owner() : env.AGENT.getByName(sessionObjectNameOf(caller));
+
+    if (depth === 1) await expect.poll(() => transcriptOf(stub, caller)).toContain("Finished");
+
+    const failure = Match.value(stage).pipe(
+      Match.when("preflight", () => vi.spyOn(Agent.prototype, "workerSettings")),
+      Match.when("create", () => vi.spyOn(Agent.prototype, "createChildForSessionObject")),
+      Match.when("publish", () => vi.spyOn(Agent.prototype, "publishRemote")),
+      Match.exhaustive,
+    );
+
+    failure.mockRejectedValueOnce(new Error(message));
+    const logs = vi.spyOn(console, "warn");
+
+    const expected =
+      message !== OTHER_FAILURE
+        ? `${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to see whether the child was created. If it is absent, re-issue that one spawn alone in a later step. Several spawns in one step make this limit more likely.`
+        : message;
+
+    expect(await stub.prompt(caller, spawnPrompt, crypto.randomUUID())).toMatchObject({
+      submissionId: expect.any(Number),
+    });
+
+    await expect
+      .poll(() => outputs[0], { timeout: 10_000 })
+      .toBe(`<harness>\n[error] ${expected}\n</harness>`);
+    expect(failure).toHaveBeenCalledTimes(1);
+    expect(await owner().ownerPapercut({ action: "toolFailures", options: {} })).toMatchObject({
+      groups: [expect.objectContaining({ count: 1, sample_message: expected })],
+    });
+
+    const spawnLogs = logs.mock.calls.filter(([event]) => event === "spawn_task_subrequest_depth");
+    expect(spawnLogs).toEqual(
+      message !== OTHER_FAILURE
+        ? [
+            [
+              "spawn_task_subrequest_depth",
+              {
+                event: "spawn_task_subrequest_depth",
+                stage,
+                operation,
+                depth,
+                hosting,
+                invocation: "direct",
+              },
+            ],
+          ]
+        : [],
+    );
+  },
+  30_000,
+);
 
 it("sends two sibling workers' reports to the parent under their own keys", async () => {
   mockFetch(async () => answer("Noted"));

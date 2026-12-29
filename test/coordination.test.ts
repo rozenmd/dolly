@@ -1701,9 +1701,13 @@ it("builds spawn_task from the real schema, which offers no worker setting", () 
     throw new Error("building tools needs no harness");
   }).tools();
 
-  expect(tools.map((tool) => tool.name)).toContain("spawn_task");
-  expect(tools.find((tool) => tool.name === "spawn_task")?.description).toContain(
+  const spawn = tools.find((tool) => tool.name === "spawn_task");
+
+  expect(spawn?.description).toContain(
     "starts from the pushed branch if it exists on origin, otherwise from your base ref",
+  );
+  expect(spawn?.description).toContain(
+    "A spawn can fail with the platform subrequest depth limit, most often when several spawns are issued in one step or from a spawned worker; check list_children first, then re-issue the spawn alone in a later step if the child is absent.",
   );
 });
 

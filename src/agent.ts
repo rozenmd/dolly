@@ -2719,6 +2719,7 @@ export class Agent extends DurableObject<Env> {
   private factsSending = false;
   private factsPending = false;
   private reviewDeliveryWatch: TaskId<null> | undefined;
+  private readonly alarmInvocation = new AsyncLocalStorage<true>();
   private readonly instructionPhase = new AsyncLocalStorage<number>();
   private readonly instructionRefusals = new Map<number, PendingInstructionRefusal>();
   private readonly instructionTelemetry: Pick<Context["telemetry"], "startSpan"> = {
@@ -3031,6 +3032,9 @@ export class Agent extends DurableObject<Env> {
   );
 
   private readonly coordination = new Coordination(() => this.harness, {
+    hosting: this.role === "session" ? "homed" : "owner-hosted",
+    spawnInvocation: () => (this.alarmInvocation.getStore() ? "alarm" : "direct"),
+
     depth: (id) => this.spawnDepth(id),
 
     worker: (id) => this.spawnedWorker(id),
@@ -13212,6 +13216,10 @@ export class Agent extends DurableObject<Env> {
     );
   });
 
+  private inAlarm<T>(run: () => T): T {
+    return this.alarmInvocation.run(true, () => this.rows.scope("alarm", run));
+  }
+
   override alarm(info?: AlarmInvocationInfo) {
     const firedAt = info?.scheduledTime ?? this.armedAt;
 
@@ -13240,7 +13248,7 @@ export class Agent extends DurableObject<Env> {
     this.alarmDispatchAt = dispatchAt;
     let lateRepairPending = lateScheduledRepair !== undefined;
 
-    const work = this.rows.scope("alarm", () =>
+    const work = this.inAlarm(() =>
       Effect.runPromise(
         Effect.gen({ self: this }, function* () {
           yield* this.arm({ ...this.harness.wake(), active: true });
