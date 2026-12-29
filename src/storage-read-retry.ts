@@ -1,20 +1,13 @@
 import { isNumber } from "effect/Predicate";
 
-type StorageRead = "r2" | "credential";
-
 const BUDGET_MS = 2_000;
 const ATTEMPTS = 3;
 const BACKOFF_MS = 100;
-const CREDENTIAL_TIMEOUT = "Durable Object storage operation exceeded timeout";
 
-class StorageReadDeadline extends Error {}
+export type StorageReadBudget = { deadline: number; signal: AbortSignal };
 
-export function isTransientStorageReadError(error: Error, storage: StorageRead): boolean {
+export function isTransientStorageReadError(error: Error): boolean {
   if (error.name === "AbortError") return false;
-
-  if (error instanceof StorageReadDeadline) return true;
-
-  if (storage === "credential") return error.message.includes(CREDENTIAL_TIMEOUT);
 
   const code = "code" in error ? error.code : undefined;
   const status = "status" in error ? error.status : undefined;
@@ -37,27 +30,19 @@ export function isTransientStorageReadError(error: Error, storage: StorageRead):
 }
 
 export async function withStorageReadBudget<A>(
-  storage: StorageRead,
-  run: (signal: AbortSignal) => Promise<A>,
+  run: (budget: StorageReadBudget) => Promise<A>,
   signal?: AbortSignal,
 ): Promise<A> {
-  const budget = new AbortController();
-
-  const timer = setTimeout(
-    () =>
-      budget.abort(
-        new StorageReadDeadline(
-          storage === "credential" ? CREDENTIAL_TIMEOUT : "R2 read timed out",
-        ),
-      ),
-    BUDGET_MS,
-  );
+  const remaining = new AbortController();
+  const deadline = performance.now() + BUDGET_MS;
 
   try {
-    return await run(signal ? AbortSignal.any([signal, budget.signal]) : budget.signal);
+    return await run({
+      deadline,
+      signal: signal ? AbortSignal.any([signal, remaining.signal]) : remaining.signal,
+    });
   } finally {
-    clearTimeout(timer);
-    budget.abort();
+    remaining.abort();
   }
 }
 
@@ -75,30 +60,22 @@ async function abortable<A>(signal: AbortSignal, run: () => Promise<A>): Promise
 }
 
 export async function retryStorageRead<A>(
-  storage: StorageRead,
   read: () => Promise<A>,
-  signal: AbortSignal,
+  { signal, deadline }: StorageReadBudget,
 ): Promise<A> {
-  let lastError: unknown;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await abortable(signal, read);
+    } catch (error) {
+      signal.throwIfAborted();
 
-  try {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        return await abortable(signal, read);
-      } catch (error) {
-        signal.throwIfAborted();
-
-        const retryable =
-          storage === "r2"
-            ? !(error instanceof Error && error.name === "AbortError")
-            : error instanceof Error && isTransientStorageReadError(error, storage);
-
-        if (attempt >= ATTEMPTS || !retryable) throw error;
-
-        lastError = error;
-      }
+      if (attempt >= ATTEMPTS || (error instanceof Error && error.name === "AbortError"))
+        throw error;
 
       const delay = BACKOFF_MS * 2 ** (attempt - 1) * (0.5 + Math.random());
+
+      if (performance.now() + delay >= deadline) throw error;
+
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       try {
@@ -112,8 +89,8 @@ export async function retryStorageRead<A>(
       } finally {
         clearTimeout(timer);
       }
+
+      if (performance.now() >= deadline) throw error;
     }
-  } catch (error) {
-    throw error instanceof StorageReadDeadline ? (lastError ?? error) : error;
   }
 }

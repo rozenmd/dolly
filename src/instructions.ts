@@ -4,6 +4,7 @@ import {
   isTransientStorageReadError,
   retryStorageRead,
   withStorageReadBudget,
+  type StorageReadBudget,
 } from "./storage-read-retry";
 
 export const InstructionFile = Schema.Literals(["AGENTS", "CREW", "NOTES"]);
@@ -188,27 +189,23 @@ async function revalidate(
   env: InstructionStorage,
   key: string,
   held: StoredHead | undefined,
-  signal: AbortSignal,
+  budget: StorageReadBudget,
 ) {
   const get = (): Promise<R2Object | R2ObjectBody | null> =>
     held
       ? env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } })
       : env.INSTRUCTIONS.get(key);
 
-  const loaded = await retryStorageRead(
-    "r2",
-    async () => {
-      const object = await get();
+  const loaded = await retryStorageRead(async () => {
+    const object = await get();
 
-      if (object === null) return null;
-      signal.throwIfAborted();
+    if (object === null) return null;
+    budget.signal.throwIfAborted();
 
-      return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
-    },
-    signal,
-  ).catch((error) => {
+    return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
+  }, budget).catch((error) => {
     throw new InstructionHeadReadError(
-      error instanceof Error && isTransientStorageReadError(error, "r2")
+      error instanceof Error && isTransientStorageReadError(error)
         ? "storage_transient_exhausted"
         : "storage_read_error",
     );
@@ -227,7 +224,7 @@ async function cachedHead(
   env: InstructionStorage,
   key: string,
   fresh: boolean,
-  signal: AbortSignal,
+  budget: StorageReadBudget,
 ) {
   let cache = caches.get(env.INSTRUCTIONS);
 
@@ -257,7 +254,7 @@ async function cachedHead(
   }
 
   try {
-    const head = await revalidate(env, key, held?.head, signal);
+    const head = await revalidate(env, key, held?.head, budget);
 
     entry.head = head;
 
@@ -277,42 +274,38 @@ export async function readHeads(
     signal?: AbortSignal;
   },
 ): Promise<Map<string, Revision | null> | (InstructionUnavailable & { reason?: HeadReadFailure })> {
-  return withStorageReadBudget(
-    "r2",
-    async (budget) => {
-      const heads = new Map<string, Revision | null>();
+  return withStorageReadBudget(async (budget) => {
+    const heads = new Map<string, Revision | null>();
 
-      try {
-        for (const scopeKey of new Set(scopeKeys)) {
-          const files = options?.files.get(scopeKey) ?? filesForScopeKey(scopeKey);
+    try {
+      for (const scopeKey of new Set(scopeKeys)) {
+        const files = options?.files.get(scopeKey) ?? filesForScopeKey(scopeKey);
 
-          await Promise.all(
-            [...files].map(async (file) => {
-              const head = await cachedHead(
-                env,
-                headKey(scopeKey, file),
-                options?.fresh ?? false,
-                budget,
-              );
+        await Promise.all(
+          [...files].map(async (file) => {
+            const head = await cachedHead(
+              env,
+              headKey(scopeKey, file),
+              options?.fresh ?? false,
+              budget,
+            );
 
-              heads.set(headMapKey(scopeKey, file), head?.revision ?? null);
-            }),
-          );
-        }
-
-        options?.signal?.throwIfAborted();
-
-        return heads;
-      } catch (error) {
-        options?.signal?.throwIfAborted();
-
-        return error instanceof InstructionHeadReadError
-          ? { ...unavailable, reason: error.reason }
-          : unavailable;
+            heads.set(headMapKey(scopeKey, file), head?.revision ?? null);
+          }),
+        );
       }
-    },
-    options?.signal,
-  );
+
+      options?.signal?.throwIfAborted();
+
+      return heads;
+    } catch (error) {
+      options?.signal?.throwIfAborted();
+
+      return error instanceof InstructionHeadReadError
+        ? { ...unavailable, reason: error.reason }
+        : unavailable;
+    }
+  }, options?.signal);
 }
 
 export async function readFile(
