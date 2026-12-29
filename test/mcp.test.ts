@@ -27,7 +27,7 @@ import {
   type McpToolInput,
 } from "../src/mcp";
 import { BorrowedMcpStore, readBorrowedMcp } from "../src/mcp-borrowed";
-import { ImageSink, runCode, scriptValue } from "../src/mcp-codemode";
+import { ImageSink, resultOutput, runCode, scriptValue } from "../src/mcp-codemode";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { ConversationWorkspace, READ_ONLY_TOOLS } from "../src/workspace";
@@ -133,7 +133,7 @@ const RpcRequest = Schema.Struct({
   params: Schema.optional(
     Schema.Struct({
       name: Schema.optional(Schema.String),
-      arguments: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+      arguments: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
     }),
   ),
 });
@@ -1041,7 +1041,7 @@ function scriptedServer(
   callTool: (
     id: RpcId,
     name: string,
-    args: Readonly<Record<string, string>>,
+    args: Readonly<Record<string, Schema.Json>>,
   ) => Response | Promise<Response>,
 ): Handler {
   let pages = 0;
@@ -1066,11 +1066,19 @@ function scriptedServer(
 }
 
 const REGEX_FLAGS_ERROR = "Error: Invalid regular expression flags";
-const CODE_REGEX_HINT = "If you used a regex literal inside an ordinary template literal";
+
+const CODE_REGEX_HINT =
+  "If the code argument used a regex literal inside an ordinary template literal";
+
+const QUOTED_REGEX_ERROR = 'Error: Search query cannot contain "Invalid regular expression flags"';
+
+const STUB_SENT_WARNING =
+  "Tool calls already made, which may have changed data (check before retrying): stub.search";
+
 const ESCAPED_REGEX_SOURCE = String.raw`() => /api\/items/.test('/api/items')`;
 
-async function connectCodeStub() {
-  const received: (string | undefined)[] = [];
+async function connectCodeStub(rpcError = false) {
+  const received: (Schema.Json | undefined)[] = [];
   network({
     "POST https://stub.example/mcp": scriptedServer(
       () => ({ tools: [{ name: "search" }] }),
@@ -1078,7 +1086,7 @@ async function connectCodeStub() {
         received.push(code);
         let error = REGEX_FLAGS_ERROR;
 
-        if (code !== undefined) {
+        if (Schema.is(Schema.String)(code)) {
           const { result } = await runCode(`return (${code})();`, new Map(), async () => {
             throw new Error("Unexpected tool call");
           });
@@ -1088,6 +1096,11 @@ async function connectCodeStub() {
           if (result.ok || !result.error.message.includes("Invalid regular expression flag"))
             error = "Error: Search failed";
         }
+
+        if (code === "() => null") error = QUOTED_REGEX_ERROR;
+
+        if (rpcError)
+          return Response.json({ jsonrpc: "2.0", id, error: { code: -32603, message: error } });
 
         return Response.json({
           jsonrpc: "2.0",
@@ -1105,26 +1118,38 @@ async function connectCodeStub() {
   return received;
 }
 
-it("hints about cooked regex escapes after one connected tool call without echoing the source", async () => {
-  const received = await connectCodeStub();
-  const cookedSource = "() => /api/items/.test('/api/items')";
+it.each([
+  [
+    "namespaced",
+    `tools.stub.search({ code: \`${ESCAPED_REGEX_SOURCE}\` })`,
+    `ToolFailure: ToolError: ${REGEX_FLAGS_ERROR} (cause: ToolError: ${REGEX_FLAGS_ERROR})`,
+  ],
+  [
+    "exact-name",
+    `callTool("stub", "search", { code: \`${ESCAPED_REGEX_SOURCE}\` })`,
+    `ExecutionFailure: Error: ${REGEX_FLAGS_ERROR}`,
+  ],
+])(
+  "hints about cooked regex escapes after one %s tool call without echoing the source",
+  async (_label, expression, expectedDiagnostic) => {
+    const received = await connectCodeStub();
+    const cookedSource = "() => /api/items/.test('/api/items')";
 
-  const result = await runProgram(
-    `return await tools.stub.search({ code: \`${ESCAPED_REGEX_SOURCE}\` })`,
-  );
+    const result = await runProgram(`return await ${expression}`);
 
-  expect(received).toEqual([cookedSource]);
-  expect(result.isError).toBe(true);
-  const text = resultText(result);
-  expect(text).toContain(`ToolFailure: ToolError: ${REGEX_FLAGS_ERROR}`);
-  expect(text).toContain(
-    "Tool calls already made, which may have changed data (check before retrying): stub.search",
-  );
-  expect(text).not.toContain(cookedSource);
-  expect(text).toContain(CODE_REGEX_HINT);
-  expect(text).toContain("String.raw");
-  expect(text).toContain("double the backslash");
-});
+    expect(received).toEqual([cookedSource]);
+    expect(result.isError).toBe(true);
+    const text = resultText(result);
+    const [diagnostic, advisory, warning] = text.split("\n\n");
+
+    expect(diagnostic).toBe(expectedDiagnostic);
+    expect(warning).toBe(STUB_SENT_WARNING);
+    expect(text).not.toContain(cookedSource);
+    expect(advisory).toContain(CODE_REGEX_HINT);
+    expect(advisory).toContain("String.raw");
+    expect(advisory).toContain("double the backslash");
+  },
+);
 
 it.each([
   ["String.raw", `String.raw\`${ESCAPED_REGEX_SOURCE}\``],
@@ -1139,14 +1164,65 @@ it.each([
 
 it.each([
   ["a regex flags error without a code argument", "{}", REGEX_FLAGS_ERROR],
+  ["a regex flags error with a non-string code argument", "{ code: 42 }", REGEX_FLAGS_ERROR],
+  ["an error quoting the regex flags message", `{ code: "() => null" }`, QUOTED_REGEX_ERROR],
   ["an unrelated error with a code argument", `{ code: "() => false" }`, "Error: Search failed"],
 ])("leaves %s unannotated", async (_label, args, error) => {
   await connectCodeStub();
   const result = await runProgram(`return await tools.stub.search(${args})`);
   expect(result.isError).toBe(true);
   expect(resultText(result)).toBe(
-    `ToolFailure: ToolError: ${error} (cause: ToolError: ${error})\n\nTool calls already made, which may have changed data (check before retrying): stub.search`,
+    `ToolFailure: ToolError: ${error} (cause: ToolError: ${error})\n\n${STUB_SENT_WARNING}`,
   );
+});
+
+it("does not carry the advisory from a caught regex error to an identical error without code", async () => {
+  const received = await connectCodeStub();
+
+  const result = await runProgram(`
+    try { await tools.stub.search({ code: \`${ESCAPED_REGEX_SOURCE}\` }); } catch {}
+    return await tools.stub.search({});
+  `);
+
+  expect(received).toEqual(["() => /api/items/.test('/api/items')", undefined]);
+  expect(result.isError).toBe(true);
+  expect(resultText(result)).toBe(
+    `ToolFailure: ToolError: ${REGEX_FLAGS_ERROR} (cause: ToolError: ${REGEX_FLAGS_ERROR})\n\n${STUB_SENT_WARNING}, stub.search`,
+  );
+});
+
+it("leaves a JSON-RPC regex flags error unannotated", async () => {
+  const received = await connectCodeStub(true);
+
+  const result = await runProgram(
+    `return await tools.stub.search({ code: \`${ESCAPED_REGEX_SOURCE}\` })`,
+  );
+
+  expect(received).toEqual(["() => /api/items/.test('/api/items')"]);
+  expect(result.isError).toBe(true);
+  expect(resultText(result)).toBe(
+    `ToolFailure: ToolError: ${REGEX_FLAGS_ERROR} (cause: ProtocolError: ${REGEX_FLAGS_ERROR})\n\n${STUB_SENT_WARNING}`,
+  );
+});
+
+it("drops the regex advisory when the diagnostic, logs and sent-calls warning fill the output cap", () => {
+  const diagnostic = `ToolFailure: ${REGEX_FLAGS_ERROR}`;
+  const log = "x".repeat(50_000 - `${diagnostic}\n\nLogs:\n\n\n${STUB_SENT_WARNING}`.length);
+
+  const result = resultOutput(
+    {
+      ok: false,
+      error: { kind: "ToolFailure", message: REGEX_FLAGS_ERROR },
+      logs: [log],
+      toolCalls: [{ name: "stub.search" }],
+    },
+    new ImageSink(),
+    new Map(),
+    ["stub.search"],
+    true,
+  );
+
+  expect(resultText(result)).toBe(`${diagnostic}\n\nLogs:\n${log}\n\n${STUB_SENT_WARNING}`);
 });
 
 it("reports a direct invalid regex as a program parse error without sending any tool calls", async () => {

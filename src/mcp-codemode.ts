@@ -1,5 +1,6 @@
 import { CodeMode, Extension, Namespace, Tool, toolError } from "@opencode/codemode";
 import * as Effect from "effect/Effect";
+import * as Formatter from "effect/Formatter";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { CallToolResult } from "./mcp-client";
@@ -18,8 +19,11 @@ const MAX_IMAGE_CHARS = 2 * 1024 * 1024;
 
 const MAX_ERROR_TEXT = 4_000;
 
+const REGEX_FLAGS_ERROR =
+  /^(?:(?:ToolFailure|ToolError|ParseError|SyntaxError|Error): )*invalid regular expression flags?\.?$/i;
+
 const REGEX_FLAGS_HINT =
-  "The connected tool rejected the JavaScript in its code argument. If you used a regex literal inside an ordinary template literal, the template may have removed a backslash before `/`. Use a `String.raw` tagged template or double the backslash, and check the calls already made before retrying.";
+  "Advisory: If the code argument used a regex literal inside an ordinary template literal, the template may have removed a backslash before `/`. Use a `String.raw` tagged template or double the backslash, and check the calls already made before retrying.";
 
 const JsonRecord = Schema.Record(Schema.String, Schema.Json);
 
@@ -111,7 +115,12 @@ export function toolKeys(tools: CatalogTool[]) {
   return keys;
 }
 
-export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, images: ImageSink) {
+export function codeTools(
+  servers: Map<string, CatalogTool[]>,
+  call: CallTool,
+  images: ImageSink,
+  regexFlagFailures: Map<string, boolean>,
+) {
   const namespaces = new Map<string, Namespace.Namespace>();
 
   for (const [server, tools] of servers) {
@@ -129,7 +138,8 @@ export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, i
           input: tool.inputSchema ?? { type: "object" },
 
           output: {},
-          execute: (input) => dispatch(call, images, server, name, decodeJsonObject(input ?? {})),
+          execute: (input) =>
+            dispatch(call, images, regexFlagFailures, server, name, decodeJsonObject(input ?? {})),
         }),
       );
     }
@@ -143,10 +153,29 @@ export function codeTools(servers: Map<string, CatalogTool[]>, call: CallTool, i
 function dispatch(
   call: CallTool,
   images: ImageSink,
+  regexFlagFailures: Map<string, boolean>,
   server: string,
   tool: string,
   input: Option.Option<JsonObject>,
+  exactName = false,
 ) {
+  function wrap(error: Error, hasCodeArgument = false) {
+    const failure = toolError(error.message.slice(0, MAX_ERROR_TEXT), error);
+
+    if (REGEX_FLAGS_ERROR.test(error.message.trim())) {
+      const diagnostic = exactName
+        ? `ExecutionFailure: Error: ${failure.message}`
+        : `ToolFailure: ${Formatter.format(failure)}`;
+
+      regexFlagFailures.set(
+        diagnostic,
+        (regexFlagFailures.get(diagnostic) ?? true) && hasCodeArgument,
+      );
+    }
+
+    return failure;
+  }
+
   return Effect.tryPromise({
     try: async () => {
       if (Option.isNone(input)) throw toolError(`${server}.${tool} takes an object of arguments`);
@@ -155,25 +184,15 @@ function dispatch(
 
       return { result, hasCodeArgument: isString(input.value.code) };
     },
-    catch: (error) =>
-      error instanceof Error
-        ? toolError(error.message.slice(0, MAX_ERROR_TEXT), error)
-        : toolError("MCP tool call failed"),
+    catch: (error) => (error instanceof Error ? wrap(error) : toolError("MCP tool call failed")),
   }).pipe(
     Effect.flatMap(({ result, hasCodeArgument }) =>
       Effect.try({
         try: () => scriptValue(result, images),
-        catch: (error) => {
-          if (!(error instanceof Error)) return toolError("MCP tool call failed");
-
-          const message = error.message.slice(0, MAX_ERROR_TEXT);
-
-          return result.isError === true &&
-            hasCodeArgument &&
-            /\binvalid regular expression flags?\b/i.test(message)
-            ? toolError(`${message}\n\n${REGEX_FLAGS_HINT}`, error)
-            : toolError(message, error);
-        },
+        catch: (error) =>
+          error instanceof Error
+            ? wrap(error, result.isError === true && hasCodeArgument)
+            : toolError("MCP tool call failed"),
       }),
     ),
   );
@@ -186,6 +205,7 @@ export async function runCode(
   timeoutMs = CODE_LIMITS.timeoutMs,
 ) {
   const images = new ImageSink();
+  const regexFlagFailures = new Map<string, boolean>();
   let calls = 0;
 
   const counted: CallTool = (server, tool, args) => {
@@ -211,18 +231,31 @@ export async function runCode(
           );
         const [server, tool, args] = parsed.value;
 
-        return dispatch(counted, images, server, tool, Option.some(args ?? {}));
+        return dispatch(
+          counted,
+          images,
+          regexFlagFailures,
+          server,
+          tool,
+          Option.some(args ?? {}),
+          true,
+        );
       }),
     },
   });
 
   const runtime = CodeMode.make({
-    tools: codeTools(servers, counted, images),
+    tools: codeTools(servers, counted, images, regexFlagFailures),
     extensions: [exact],
     limits: { ...CODE_LIMITS, timeoutMs },
   });
 
-  return { result: await Effect.runPromise(runtime.execute(code)), images };
+  const result = await Effect.runPromise(runtime.execute(code));
+
+  const showRegexAdvisory =
+    !result.ok && regexFlagFailures.get(`${result.error.kind}: ${result.error.message}`) === true;
+
+  return { result, images, showRegexAdvisory };
 }
 
 export function resultOutput(
@@ -230,6 +263,7 @@ export function resultOutput(
   images: ImageSink,
   unavailable: Map<string, string>,
   sent: string[],
+  showRegexAdvisory: boolean,
 ) {
   const sections: string[] = [];
 
@@ -256,6 +290,11 @@ export function resultOutput(
     );
 
   let text = sections.join("\n\n");
+
+  if (showRegexAdvisory && text.length + REGEX_FLAGS_HINT.length + 2 <= MAX_RESULT_TEXT) {
+    sections.splice(1, 0, REGEX_FLAGS_HINT);
+    text = sections.join("\n\n");
+  }
 
   if (text.length > MAX_RESULT_TEXT)
     text = `${text.slice(0, MAX_RESULT_TEXT)}\n[truncated at ${MAX_RESULT_TEXT} characters]`;
