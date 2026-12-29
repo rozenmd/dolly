@@ -8,6 +8,7 @@ import {
   readHeads,
   type InstructionFile,
   type InstructionScopeKey,
+  type InstructionReadDiagnostics,
   type Revision,
 } from "./instructions";
 
@@ -90,7 +91,11 @@ export async function instructionFiles(
   env: Env,
   audience: Audience,
   signal?: AbortSignal,
-): Promise<{ sections: InstructionFileSection[]; refusalReason?: InstructionRefusalReason }> {
+): Promise<{
+  sections: InstructionFileSection[];
+  refusalReason?: InstructionRefusalReason;
+  storageRead?: InstructionReadDiagnostics;
+}> {
   const candidates = [
     { source: "global", scope: GLOBAL_SCOPE_KEY, file: "AGENTS", label: "Global AGENTS" },
     { source: "scope", scope: audience.leader, file: "AGENTS", label: "Leader AGENTS" },
@@ -163,7 +168,10 @@ export async function instructionFiles(
     };
   });
 
-  return { sections, refusalReason };
+  const storageRead =
+    !audience.uncertain && !(heads instanceof Map) ? heads.storageRead : undefined;
+
+  return { sections, refusalReason, storageRead };
 }
 
 export function holdInstructionNotes(

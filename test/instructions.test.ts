@@ -337,6 +337,14 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
         expect(await read()).toEqual({
           kind: "unavailable",
           reason: "storage_transient_exhausted",
+          storageRead: {
+            attempts: Array.from({ length: 3 }, () => ({
+              name: "Error",
+              message: "R2 unavailable",
+            })),
+            attemptCount: 3,
+            elapsedMs: expect.any(Number),
+          },
         });
         expect(reads).toHaveBeenCalledTimes(3);
       },
@@ -352,6 +360,8 @@ it("shares one retry budget across heads without skipping a later head's first r
   const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
   const scope = scopeKeyForLocal("fixture");
   const scopedHead = `v1/${scope}/AGENTS/head`;
+  const siblingHead = `v1/${scope}/NOTES/head`;
+  const sibling = Promise.withResolvers<null>();
   const agentsOnly = new Set<InstructionFile>(["AGENTS"]);
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
 
@@ -362,6 +372,8 @@ it("shares one retry budget across heads without skipping a later head's first r
       return null;
     }
 
+    if (key === siblingHead) return sibling.promise;
+
     if (key !== scopedHead) throw new Error("Unexpected instruction head");
     throw new Error("R2 GET failed: 503 Service Unavailable");
   });
@@ -371,13 +383,22 @@ it("shares one retry budget across heads without skipping a later head's first r
       await readHeads({ INSTRUCTIONS: binding }, [global, scope], {
         files: new Map([
           [global, agentsOnly],
-          [scope, agentsOnly],
+          [scope, new Set<InstructionFile>(["AGENTS", "NOTES"])],
         ]),
         fresh: true,
       }),
-    ).toEqual({ kind: "unavailable", reason: "storage_transient_exhausted" });
-    expect(reads.mock.calls.map(([key]) => key)).toEqual([globalHead, scopedHead]);
+    ).toEqual({
+      kind: "unavailable",
+      reason: "storage_transient_exhausted",
+      storageRead: {
+        attempts: [{ name: "Error", message: "R2 GET failed: 503 Service Unavailable" }],
+        attemptCount: 1,
+        elapsedMs: 0,
+      },
+    });
+    expect(reads.mock.calls.map(([key]) => key)).toEqual([globalHead, scopedHead, siblingHead]);
   } finally {
+    sibling.resolve(null);
     clock.mockRestore();
   }
 });

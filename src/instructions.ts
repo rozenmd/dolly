@@ -1,4 +1,6 @@
+import { isNumber, isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { redactText } from "./diagnostics";
 import { isLocalConversationId, parsePublicId } from "./session-id";
 import {
   isTransientStorageReadError,
@@ -145,8 +147,51 @@ export type InstructionUnavailable = typeof unavailable;
 
 type HeadReadFailure = "storage_transient_exhausted" | "storage_read_error";
 
+type InstructionReadAttempt = {
+  name?: string;
+  message?: string;
+  status?: number;
+  code?: number | "ETIMEDOUT" | "ECONNRESET";
+};
+
+export type InstructionReadDiagnostics = {
+  attempts: readonly InstructionReadAttempt[];
+  attemptCount: number;
+  elapsedMs: number;
+};
+
+const instructionStorageKey =
+  /v1(?:\/|%2f)[\w-]+(?:\/|%2f)(?:AGENTS|CREW|NOTES)(?:\/|%2f)(?:head\b|rev(?:\/|%2f)[\w-]+)/gi;
+
+function redactReadError(text: string, limit: number) {
+  return redactText(text)
+    .replaceAll("\\/", "/")
+    .replace(instructionStorageKey, "[redacted instruction key]")
+    .slice(0, limit);
+}
+
+function readAttempt(error: Error | undefined): InstructionReadAttempt {
+  if (error === undefined) return { name: "NonError" };
+
+  const { name, message } = error;
+  const status = "status" in error ? error.status : undefined;
+  const code = "code" in error ? error.code : undefined;
+
+  return {
+    ...(isString(name) && { name: redactReadError(name, 64) }),
+    ...(isString(message) && { message: redactReadError(message, 200) }),
+    ...(isNumber(status) && Number.isFinite(status) && { status }),
+    ...((code === "ETIMEDOUT" ||
+      code === "ECONNRESET" ||
+      (isNumber(code) && Number.isSafeInteger(code))) && { code }),
+  };
+}
+
 class InstructionHeadReadError extends Error {
-  constructor(readonly reason: HeadReadFailure) {
+  constructor(
+    readonly reason: HeadReadFailure,
+    readonly storageRead: InstructionReadDiagnostics,
+  ) {
     super(reason);
   }
 }
@@ -196,18 +241,31 @@ async function revalidate(
       ? env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } })
       : env.INSTRUCTIONS.get(key);
 
-  const loaded = await retryStorageRead(async () => {
-    const object = await get();
+  const attempts: InstructionReadAttempt[] = [];
+  const began = performance.now();
 
-    if (object === null) return null;
-    budget.signal.throwIfAborted();
+  const loaded = await retryStorageRead(
+    async () => {
+      const object = await get();
 
-    return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
-  }, budget).catch((error) => {
+      if (object === null) return null;
+      budget.signal.throwIfAborted();
+
+      return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
+    },
+    budget,
+    (error) => {
+      const index = attempts.push({}) - 1;
+      attempts[index] = readAttempt(error);
+    },
+  ).catch((error) => {
+    const elapsedMs = performance.now() - began;
+
     throw new InstructionHeadReadError(
       error instanceof Error && isTransientStorageReadError(error)
         ? "storage_transient_exhausted"
         : "storage_read_error",
+      { attempts, attemptCount: attempts.length, elapsedMs },
     );
   });
 
@@ -273,7 +331,13 @@ export async function readHeads(
     files: ReadonlyMap<InstructionScopeKey, ReadonlySet<InstructionFile>>;
     signal?: AbortSignal;
   },
-): Promise<Map<string, Revision | null> | (InstructionUnavailable & { reason?: HeadReadFailure })> {
+): Promise<
+  | Map<string, Revision | null>
+  | (InstructionUnavailable & {
+      reason?: HeadReadFailure;
+      storageRead?: InstructionReadDiagnostics;
+    })
+> {
   return withStorageReadBudget(async (budget) => {
     const heads = new Map<string, Revision | null>();
 
@@ -302,7 +366,7 @@ export async function readHeads(
       options?.signal?.throwIfAborted();
 
       return error instanceof InstructionHeadReadError
-        ? { ...unavailable, reason: error.reason }
+        ? { ...unavailable, reason: error.reason, storageRead: error.storageRead }
         : unavailable;
     }
   }, options?.signal);

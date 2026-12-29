@@ -126,6 +126,7 @@ import {
   scopeKeyForAddress,
   type InstructionLeader,
   type InstructionScopeKey,
+  type InstructionReadDiagnostics,
 } from "./instructions";
 import {
   formatHandoffEvidence,
@@ -841,9 +842,10 @@ const StoredCreatedSessionOrigin = Schema.Union([
 
 type RequestEpochSlot = { state?: ContextEpoch };
 
-type PendingInstructionRefusal =
+type PendingInstructionRefusal = (
   | { kind: "decline"; code?: InstructionRefusalReason }
-  | { kind: "model_error"; code: InstructionRefusalReason; detail: string };
+  | { kind: "model_error"; code: InstructionRefusalReason; detail: string }
+) & { storageRead?: InstructionReadDiagnostics };
 
 const InstructionOrigin = Schema.Union([
   Schema.Struct({
@@ -11789,8 +11791,14 @@ export class Agent extends DurableObject<Env> {
           beforeRequest: async ({ messages }, api, context) => {
             let refusal: InstructionRefusalReason | undefined;
 
-            const refuse = (code: InstructionRefusalReason | undefined) => {
+            let storageRead: InstructionReadDiagnostics | undefined;
+
+            const refuse = (
+              code: InstructionRefusalReason | undefined,
+              diagnostics?: InstructionReadDiagnostics,
+            ) => {
               refusal = code ?? "revision_or_rpc_failure";
+              storageRead = diagnostics;
             };
 
             try {
@@ -11880,6 +11888,7 @@ export class Agent extends DurableObject<Env> {
                   kind: "model_error",
                   code: refusal,
                   detail,
+                  storageRead,
                 });
 
               return { messages: this.instructionRequests.refuse(detail) };
@@ -12008,11 +12017,11 @@ export class Agent extends DurableObject<Env> {
               return undefined;
             }
 
-            const { sections: files, refusalReason } = await instructionFiles(
-              this.env,
-              audience,
-              context.abortSignal,
-            );
+            const {
+              sections: files,
+              refusalReason,
+              storageRead,
+            } = await instructionFiles(this.env, audience, context.abortSignal);
 
             const epoch = await api.snapshot(InstructionContext, api.conversationId, context);
 
@@ -12020,6 +12029,7 @@ export class Agent extends DurableObject<Env> {
               this.stageInstructionRefusal(api.taskId, {
                 kind: "decline",
                 code: refusalReason,
+                storageRead,
               });
 
               return { decline: true };
@@ -22557,9 +22567,18 @@ export class Agent extends DurableObject<Env> {
     return this.instructionAudience(id);
   }
 
-  private instructionRefused(code?: InstructionRefusalReason) {
+  private instructionRefused(
+    code?: InstructionRefusalReason,
+    diagnostics?: InstructionReadDiagnostics,
+  ) {
     const reason = Schema.is(InstructionRefusalReason)(code) ? code : "revision_or_rpc_failure";
-    console.warn(JSON.stringify({ event: "instruction_request_refused", reason }));
+
+    const storageRead =
+      reason === "storage_transient_exhausted" || reason === "storage_read_error"
+        ? diagnostics
+        : undefined;
+
+    console.warn(JSON.stringify({ event: "instruction_request_refused", reason, storageRead }));
   }
 
   private stageInstructionRefusal(task: number, refusal: PendingInstructionRefusal) {
@@ -22586,7 +22605,7 @@ export class Agent extends DurableObject<Env> {
           Predicate.isObject(outcome.result) &&
           Object.keys(outcome.result).length === 0
         )
-          this.instructionRefused(refusal.code);
+          this.instructionRefused(refusal.code, refusal.storageRead);
       } else if (
         refusal?.kind === "model_error" &&
         outcome.status === "failed" &&
@@ -22594,7 +22613,7 @@ export class Agent extends DurableObject<Env> {
         Predicate.hasProperty(outcome.error.detail, "reason") &&
         outcome.error.detail.reason === "model_error"
       ) {
-        this.instructionRefused(refusal.code);
+        this.instructionRefused(refusal.code, refusal.storageRead);
       }
     }
   }
@@ -22603,6 +22622,7 @@ export class Agent extends DurableObject<Env> {
     purpose: "summary" | "deferred",
     code?: InstructionRefusalReason,
     detail = INSTRUCTIONS_UNAVAILABLE,
+    storageRead?: InstructionReadDiagnostics,
   ) {
     const task = this.instructionPhase.getStore();
 
@@ -22611,6 +22631,7 @@ export class Agent extends DurableObject<Env> {
         kind: "model_error",
         code: code ?? "revision_or_rpc_failure",
         detail: purpose === "summary" ? `Summarization failed: ${detail}` : detail,
+        storageRead,
       });
 
     return detail;
@@ -22638,16 +22659,16 @@ export class Agent extends DurableObject<Env> {
     messages: readonly Message[],
     audience: Audience,
     context: Context,
-    refuse: (code: InstructionRefusalReason) => void,
+    refuse: (code: InstructionRefusalReason, diagnostics?: InstructionReadDiagnostics) => void,
   ) {
-    const { sections: files, refusalReason } = await instructionFiles(
-      this.env,
-      audience,
-      context.abortSignal,
-    );
+    const {
+      sections: files,
+      refusalReason,
+      storageRead,
+    } = await instructionFiles(this.env, audience, context.abortSignal);
 
     if (refusalReason !== undefined) {
-      refuse(refusalReason);
+      refuse(refusalReason, storageRead);
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
     }
 
@@ -23115,7 +23136,7 @@ export class Agent extends DurableObject<Env> {
     const stale = "Context changed; the previous model result was discarded.";
 
     try {
-      const [epoch, { sections: files, refusalReason }] = await Promise.all([
+      const [epoch, { sections: files, refusalReason, storageRead }] = await Promise.all([
         this.settleInstructionReset(id, BACKGROUND_CONTEXT),
         this.instructionAudience(id).then((audience) =>
           instructionFiles(this.env, audience, signal),
@@ -23124,7 +23145,8 @@ export class Agent extends DurableObject<Env> {
 
       const provider = await this.harness.snapshot(ProviderDoc, id, BACKGROUND_CONTEXT);
 
-      if (refusalReason !== undefined) return this.declineInstructionFence(purpose, refusalReason);
+      if (refusalReason !== undefined)
+        return this.declineInstructionFence(purpose, refusalReason, undefined, storageRead);
 
       if (
         provider?.sessionId !== session ||
