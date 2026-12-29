@@ -44,7 +44,7 @@ import {
 } from "./workspace";
 import { DEFAULT_THINKING_LEVEL, SessionModel, modelProvider, type Speed } from "./models";
 import { fallbackEffort, normalizeEffort, type Effort } from "./model-capabilities";
-import { attempt } from "./operations";
+import { attempt, isMissingRpcMessage } from "./operations";
 import {
   DELIVERY_UNCONFIRMED,
   durableObjectStorageReset,
@@ -1706,12 +1706,9 @@ export class Coordination {
         Effect.catch(({ message }) =>
           Effect.succeed({
             ok: false as const,
-            error:
-              /^(?:remote exception: )*The RPC receiver does not implement the method "deliverFrom"\.$/.test(
-                message,
-              )
-                ? reached.error
-                : message,
+            error: isMissingRpcMessage(message, "deliverFrom")
+              ? reached.error
+              : DELIVERY_UNCONFIRMED,
           }),
         ),
       );

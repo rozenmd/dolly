@@ -59,10 +59,10 @@ export async function retryDeliveryRpc<T extends { ok: boolean }>(
 
       try {
         const result = await Promise.race([
-          Promise.resolve().then(() => {
+          Promise.resolve().then<T | typeof unconfirmed>(() => {
             signal?.throwIfAborted();
 
-            return call();
+            return Date.now() >= deadline ? unconfirmed : call();
           }),
           stopped,
         ]);

@@ -31,6 +31,13 @@ export const toolError = (cause: unknown) => {
   );
 };
 
+export function isMissingRpcMessage(message: string, method?: string): boolean {
+  return method === undefined
+    ? message.includes("does not implement the method") || message.includes('does not implement "')
+    : message.includes(`does not implement the method "${method}"`) ||
+        message.includes(`does not implement "${method}"`);
+}
+
 export const rpc = <A>(operation: string, call: () => Promise<A>) =>
   Effect.acquireUseRelease(attempt(operation, call), Effect.succeed, (result) =>
     Effect.sync(() => {

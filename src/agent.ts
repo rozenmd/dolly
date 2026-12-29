@@ -536,7 +536,7 @@ import {
   MCP_REFUSAL,
   MCP_UNAVAILABLE_PROMPT,
 } from "./mcp";
-import { attempt, rpc, OperationError, toolError } from "./operations";
+import { attempt, isMissingRpcMessage, rpc, OperationError, toolError } from "./operations";
 import {
   deliveryAttempt,
   durableObjectStorageReset,
@@ -4661,14 +4661,11 @@ export class Agent extends DurableObject<Env> {
     return {
       to: parent,
       send: async (input) =>
-        this.env.AGENT.getByName("owner").childReport(
-          {
-            childPublicId: adopted.publicId,
-            requestId: input.deliveryId,
-            message: input.message,
-          },
-          true,
-        ),
+        this.env.AGENT.getByName("owner").childReport({
+          childPublicId: adopted.publicId,
+          requestId: input.deliveryId,
+          message: input.message,
+        }),
     };
   }
 
@@ -6885,7 +6882,9 @@ export class Agent extends DurableObject<Env> {
 
       if (refused) return { ok: false, error: refused };
     } catch (error) {
-      const reset = durableObjectStorageReset(error instanceof Error ? error : undefined);
+      const reset = durableObjectStorageReset(
+        error instanceof Error || Predicate.isString(error) ? error : undefined,
+      );
 
       if (reset) throw reset;
 
@@ -7143,14 +7142,11 @@ export class Agent extends DurableObject<Env> {
     return this.childOfParent(parentPublicId, childPublicId);
   }
 
-  async childReport(
-    input: {
-      childPublicId: string;
-      requestId: string;
-      message: string;
-    },
-    senderRetries = false,
-  ): Promise<ReportAnswer> {
+  async childReport(input: {
+    childPublicId: string;
+    requestId: string;
+    message: string;
+  }): Promise<ReportAnswer> {
     this.ownerOnly();
 
     if (!input.message.trim())
@@ -7174,19 +7170,15 @@ export class Agent extends DurableObject<Env> {
       "worker report evidence",
     ).catch(() => "");
 
-    const remoteParent = await this.remoteParentName(parentPublicId);
+    const remoteParent = await this.remoteParentStub(parentPublicId);
 
-    if (remoteParent !== undefined) {
-      const submit = () =>
-        this.env.AGENT.getByName(sessionObjectName(remoteParent)).submitChildReport({
-          childPublicId: input.childPublicId,
-          requestId: input.requestId,
-          message: input.message,
-          evidence,
-        });
-
-      return senderRetries ? submit() : retryDeliveryRpc<ReportAnswer>(submit);
-    }
+    if (remoteParent !== undefined)
+      return remoteParent.submitChildReport({
+        childPublicId: input.childPublicId,
+        requestId: input.requestId,
+        message: input.message,
+        evidence,
+      });
 
     const parent = Option.getOrUndefined(
       await Effect.runPromise(this.conversation(parentPublicId)),
@@ -8340,7 +8332,9 @@ export class Agent extends DurableObject<Env> {
 
       return model === undefined ? undefined : modelUnavailable(model, connected, goModels);
     } catch (error) {
-      const reset = durableObjectStorageReset(error instanceof Error ? error : undefined);
+      const reset = durableObjectStorageReset(
+        error instanceof Error || Predicate.isString(error) ? error : undefined,
+      );
 
       if (reset) throw reset;
 
@@ -10413,11 +10407,7 @@ export class Agent extends DurableObject<Env> {
   }
 
   private isMissingRpc(error: Error): boolean {
-    return (
-      error instanceof TypeError &&
-      (error.message.includes("does not implement the method") ||
-        error.message.includes('does not implement "'))
-    );
+    return error instanceof TypeError && isMissingRpcMessage(error.message);
   }
 
   private async runCreationAnswer(
