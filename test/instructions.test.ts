@@ -8,7 +8,9 @@ import {
   INSTRUCTION_CACHE_TTL_MS,
   headMapKey,
   readHeads,
+  scopeKeyForLocal,
   writeFile,
+  type InstructionFile,
   type Revision,
 } from "../src/instructions";
 import { headers, signIn } from "./session";
@@ -340,6 +342,41 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
       },
     );
     expect(await read()).toEqual(present);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("shares one retry budget across heads without skipping a later head's first read", async () => {
+  const bucket = env.INSTRUCTIONS;
+  const binding = { get: bucket.get.bind(bucket), put: bucket.put.bind(bucket) };
+  const scope = scopeKeyForLocal("fixture");
+  const scopedHead = `v1/${scope}/AGENTS/head`;
+  const agentsOnly = new Set<InstructionFile>(["AGENTS"]);
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+
+  const reads = vi.spyOn(binding, "get").mockImplementation(async (key) => {
+    if (key === globalHead) {
+      clock.mockReturnValue(2_500);
+
+      return null;
+    }
+
+    if (key !== scopedHead) throw new Error("Unexpected instruction head");
+    throw new Error("R2 GET failed: 503 Service Unavailable");
+  });
+
+  try {
+    expect(
+      await readHeads({ INSTRUCTIONS: binding }, [global, scope], {
+        files: new Map([
+          [global, agentsOnly],
+          [scope, agentsOnly],
+        ]),
+        fresh: true,
+      }),
+    ).toEqual({ kind: "unavailable", reason: "storage_transient_exhausted" });
+    expect(reads.mock.calls.map(([key]) => key)).toEqual([globalHead, scopedHead]);
   } finally {
     clock.mockRestore();
   }

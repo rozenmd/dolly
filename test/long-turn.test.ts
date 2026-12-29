@@ -957,6 +957,73 @@ it("uses an instruction head that succeeds after the two-second retry budget", a
   expect(refusals()).toEqual([]);
 });
 
+it("does not retry or send a model request when a failed R2 read spends the retry budget", async () => {
+  const id = await claudeSession();
+  const { get, original } = await instructionBucket(id);
+  const refusals = captureInstructionRefusals();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Unexpected response" }], "end_turn"),
+  );
+
+  let attempts = 0;
+
+  get.mockImplementation(async (key, options) => {
+    if (key === PREFLIGHT_HEAD && ++attempts === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      throw instructionGetError();
+    }
+
+    return original(key, options);
+  });
+
+  await prompt(id, "Wait for the instruction head");
+  await finished(id, INSTRUCTIONS_UNAVAILABLE, 8_000);
+  expect(attempts).toBe(1);
+  expect(requests).toHaveLength(0);
+  expect(refusals()).toEqual([
+    ['{"event":"instruction_request_refused","reason":"storage_transient_exhausted"}'],
+  ]);
+});
+
+it("reloads an R2 head when its body read fails and sends the instructions once", async () => {
+  const id = await claudeSession();
+  const policy = "PREFLIGHT_READABLE_AFTER_BODY_FAILURE";
+  await editInstruction(id, "global", "AGENTS", null, policy);
+  const { get, original } = await instructionBucket(id);
+  const refusals = captureInstructionRefusals();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Response after body recovery" }], "end_turn"),
+  );
+
+  let attempts = 0;
+
+  const bodyFailure = vi.fn(async () => {
+    throw new Error("R2 text failed: 503 Service Unavailable");
+  });
+
+  get.mockImplementation(async (key, options) => {
+    const object = await original(key, options);
+
+    if (key !== PREFLIGHT_HEAD) return object;
+
+    if (object === null || !("body" in object)) throw new Error("Missing fixture head body");
+
+    if (++attempts === 1) vi.spyOn(object, "text").mockImplementation(bodyFailure);
+
+    return object;
+  });
+
+  await prompt(id, "Read the full instruction head");
+  await finished(id, "Response after body recovery");
+  expect(bodyFailure).toHaveBeenCalledOnce();
+  expect(attempts).toBe(2);
+  expect(requests).toHaveLength(1);
+  expect(occurrences(requests[0], policy)).toBe(1);
+  expect(refusals()).toEqual([]);
+});
+
 it.each(["storage", "forbidden", "schema", "etag", "absent"] as const)(
   "distinguishes an unreadable R2 instruction head from an absent one (%s)",
   async (failure) => {
