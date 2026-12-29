@@ -132,13 +132,12 @@ export function selectRepository(
 
   if (existing && input.ref && input.ref !== existing.ref && input.ref !== existing.branch)
     throw new Error(
-      `This checkout stays at configured ref ${JSON.stringify(existing.ref)}${existing.branch ? ` (working branch ${JSON.stringify(existing.branch)})` : ""}. ` +
-        "Call checkout/attach without ref to reuse it; check git rev-parse HEAD. " +
-        "To read another commit without switching, run git fetch origin <full sha> or git fetch origin refs/pull/<N>/head, " +
-        "capture the SHA with git rev-parse 'FETCH_HEAD^{commit}', then use git show <sha>:<path> or git diff <base sha>...<sha>. " +
-        "To test, run git worktree add --detach <path> <sha> with a fresh sibling path outside the checkout. " +
-        "Install dependencies there from scratch; never symlink or copy node_modules from the main checkout. " +
-        "Clean up with git worktree remove <path>.",
+      `Configured base ref: ${JSON.stringify(existing.ref)}${existing.branch ? ` (configured working branch: ${JSON.stringify(existing.branch)})` : ""}. ` +
+        "Call checkout/attach without ref or with either configured name to reuse the checkout, not switch, resolve or verify HEAD or refresh a remote branch; run git rev-parse HEAD. " +
+        "To read another commit, git fetch origin <full sha> or git fetch origin refs/pull/<N>/head, " +
+        "pin the SHA with git rev-parse 'FETCH_HEAD^{commit}', then use git show <sha>:<path> or git diff <base sha>...<sha> if a merge base is available. " +
+        "To test trusted code, use git worktree add --detach <path> <sha> with a fresh sibling path outside the checkout. " +
+        "Install dependencies there from scratch; never symlink or copy node_modules. Remove it with git worktree remove <path>.",
     );
 
   if (!existing) {
