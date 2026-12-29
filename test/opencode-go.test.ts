@@ -704,8 +704,8 @@ it("accepts a Go worker model only while the account's list allows it", async ()
   ).toBe(409);
 }, 20_000);
 
-it("refuses a spawn_task that names a model, even one the account's list allows, and creates no child", async () => {
-  await saveKey(["kimi-k3.1-pro", "glm-5.3"]);
+it("refuses a spawn_task that names a model the account's list does not allow and creates no child", async () => {
+  await saveKey(["kimi-k3.1-pro"]);
   const bodies: string[] = [];
 
   mockFetch(async (input, init) => {

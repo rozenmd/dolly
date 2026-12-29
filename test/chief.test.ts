@@ -819,7 +819,7 @@ function spawnTaskProperties(body: string) {
   return offered;
 }
 
-it("offers the chief, an orchestrator and an ordinary session a spawn_task with no model, effort or speed", async () => {
+it("offers the chief, an orchestrator and an ordinary session a spawn_task with model but no effort or speed", async () => {
   const [chief] = chiefOf(await list());
 
   const created = await SELF.fetch("https://worker/api/sessions", {
@@ -838,7 +838,7 @@ it("offers the chief, an orchestrator and an ordinary session a spawn_task with 
     await expect.poll(() => bodies.length).toBe(index + 1);
 
     expect(spawnTaskProperties(bodies[index] ?? "")).toEqual([
-      ["branch", "isolatedWorktree", "issue", "mode", "prompt", "repo"],
+      ["branch", "isolatedWorktree", "issue", "mode", "model", "prompt", "repo"],
     ]);
   }
 });

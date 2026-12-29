@@ -3120,11 +3120,27 @@ export class Agent extends DurableObject<Env> {
     workerSettings: (id) => this.workerSettings(id),
 
     ownSettings: (id) => this.ownSettings(id),
-    modelUnavailable: (model) =>
+    modelUnavailable: (model, listAccepted) =>
       Effect.runPromise(
         this.modelAccess.pipe(
-          Effect.map(({ connected, goModels }) => modelUnavailable(model, connected, goModels)),
+          Effect.map(({ connected, goModels }) => {
+            const refused = Schema.is(Schema.String)(model)
+              ? modelUnavailable(model, connected, goModels)
+              : "The model must be an exact model id.";
+
+            if (!listAccepted || refused === undefined) return refused;
+
+            const accepted = SessionModel.members
+              .flatMap(({ literals }) => literals)
+              .filter((id) => modelAvailable(id, connected, goModels));
+
+            return `${refused} Accepted model ids: ${accepted.join(", ") || "none"}.`;
+          }),
         ),
+      ),
+    defaultThinkingLevel: () =>
+      Effect.runPromise(
+        this.storedDefaults().pipe(Effect.map((defaults) => defaults.thinkingLevel)),
       ),
     spawned: (id, createdAt, start) => this.recordChildStart(id, start, createdAt),
 

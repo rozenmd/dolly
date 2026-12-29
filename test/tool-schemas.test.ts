@@ -640,7 +640,7 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
           "parameters",
           {
             type: "object",
-            properties: { prompt: { type: "string" }, model: { type: "string" } },
+            properties: { prompt: { type: "string" } },
             required: ["prompt"],
             additionalProperties: false,
           },
@@ -699,7 +699,7 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
     | { properties: unknown; required?: readonly string[] }
     | undefined;
 
-  expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).not.toContain("model");
+  expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).toContain("model");
   expect(redefined[0]?.description).toBe(current?.description);
   expect(redefined[0]?.input_schema.properties).toEqual(parameters?.properties);
   expect(redefined[0]?.input_schema.required).toEqual(parameters?.required);

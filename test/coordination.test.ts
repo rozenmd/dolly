@@ -1611,9 +1611,8 @@ it("gives spawn_task's children the worker model when the model passes none", as
   await expect.poll(() => models, { timeout: 8000 }).toEqual(["gpt-6-sol"]);
 }, 20000);
 
-it("refuses a spawn_task that names a worker's model, effort or speed, and creates no child", async () => {
+it("refuses a spawn_task that names a disallowed worker setting and creates no child", async () => {
   const values: Record<(typeof WORKER_CHOICE_FIELDS)[number], string> = {
-    model: "gpt-6.2-sol",
     workerModel: "gpt-6.2-sol",
     thinkingLevel: "max",
     effort: "max",
@@ -1691,14 +1690,14 @@ it("refuses to build spawn_task from a schema that offers a worker setting, by r
 
   for (const field of offered)
     expect(() => refuseWorkerChoices(obj({ prompt: str(), [field]: opt(str()) }))).toThrow(
-      /must not offer a worker's model, thinking effort or speed: it offers .*\b\w/,
+      /may only offer model as a worker setting: it offers .*\b\w/,
     );
 
-  for (const field of ["prompt", "repo", "branch", "isolatedWorktree", "mode"])
+  for (const field of ["prompt", "repo", "branch", "isolatedWorktree", "mode", "model"])
     expect(isWorkerChoiceField(field)).toBe(false);
 });
 
-it("builds spawn_task from the real schema, which offers no worker setting", () => {
+it("builds spawn_task from the real schema", () => {
   const tools = new Coordination(() => {
     throw new Error("building tools needs no harness");
   }).tools();
@@ -1755,7 +1754,6 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
 
   const saved = {
     prompt: "Worker job",
-    model: "gpt-6.2-sol",
     thinkingLevel: "max",
     speed: "ultrafast",
     autoFallback: "true",
@@ -1772,7 +1770,6 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
   });
 
   expect(first.join("\n")).toContain("model=gpt-6-sol");
-  expect(first.join("\n")).not.toContain("gpt-6.2-sol");
 
   expect((await configure(parent, { workerModel: null })).status).toBe(200);
 
@@ -1786,7 +1783,6 @@ it("spawns on the owner's model, effort and speed, not what a replayed spawn_tas
     autoFallback: undefined,
   });
   expect(second.join("\n")).toContain(`model=${own}`);
-  expect(second.join("\n")).not.toContain("gpt-6.2-sol");
 }, 20000);
 
 it("runs spawn_task workers on the owner's worker model, effort and speed, and on the parent's model at the owner's default effort when none is set", async () => {

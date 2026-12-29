@@ -562,6 +562,7 @@ export type SpawnInput = {
   branch?: string;
   isolatedWorktree?: boolean;
   mode?: ChildMode;
+  model?: string;
 };
 
 export type OwnerSpawn = {
@@ -607,7 +608,7 @@ type RemoteSpawn = {
   branch: string | undefined;
   digest: string;
   now: number;
-  ownerModel: string | undefined;
+  requestedModel: string | undefined;
   ownerSpawn?: true;
   parentWorkspace: WorkspaceState | undefined;
 
@@ -631,13 +632,13 @@ export function resolveWorkerSettings(
   worker: WorkerSettings,
   agent: { model?: { modelId: string }; thinkingLevel?: string },
   own: Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback"> | undefined,
-  ownerModel?: string,
+  requestedModel?: string,
 ) {
   const model = Schema.decodeUnknownSync(SessionModel)(
-    ownerModel ?? worker.model ?? agent.model?.modelId,
+    requestedModel ?? worker.model ?? agent.model?.modelId,
   );
 
-  const onFallback = ownerModel === undefined && worker.startedOn !== undefined;
+  const onFallback = requestedModel === undefined && worker.startedOn !== undefined;
   const effort = worker.thinkingLevel ?? own?.thinkingLevel;
 
   const thinkingLevel = onFallback
@@ -724,7 +725,9 @@ export type CoordinationDeps = {
     id: ConversationId,
   ) => Promise<Pick<WorkerSettings, "thinkingLevel" | "speed" | "autoFallback">>;
 
-  modelUnavailable?: (model: string) => Promise<string | undefined>;
+  modelUnavailable?: (model: string, listAccepted?: true) => Promise<string | undefined>;
+
+  defaultThinkingLevel?: () => Promise<string | null>;
 
   alias?: (id: string) => Promise<ConversationId | undefined>;
 
@@ -750,7 +753,6 @@ const branchName = (branch: string) =>
   /^(?!\/|.*\/\/|.*\.\.|.*@\{|.*\.lock$)[\w./-]{1,200}$/.test(branch);
 
 export const WORKER_CHOICE_FIELDS = [
-  "model",
   "workerModel",
   "thinkingLevel",
   "effort",
@@ -765,11 +767,15 @@ export function isWorkerChoiceField(field: string) {
   const name = field.toLowerCase();
 
   return (
-    name.includes("model") ||
-    name.startsWith("worker") ||
-    /effort|speed|fallback|thinking/.test(name)
+    field !== "model" &&
+    (name.includes("model") ||
+      name.startsWith("worker") ||
+      /effort|speed|fallback|thinking/.test(name))
   );
 }
+
+const SPAWN_MODEL_GUIDANCE =
+  "Use the optional model only when the owner asked for a specific model for this task; otherwise leave it out to use this session's Workers model, or this session's own model if unset. Use an exact model id: unknown or unavailable ids are refused with the accepted list. Thinking effort, speed and auto-fallback remain the owner's settings.";
 
 const SPAWN_TASK_PARAMETERS = obj({
   prompt: str({
@@ -803,6 +809,7 @@ const SPAWN_TASK_PARAMETERS = obj({
         "'code' (default) can edit files and open PRs; 'ask' is read-only; 'scratch' has no repository.",
     }),
   ),
+  model: opt(str({ description: "Exact model id for this task, only when the owner asked." })),
   issue: opt(
     str({
       maxLength: 32,
@@ -821,7 +828,7 @@ export function refuseWorkerChoices<Args>(parameters: JsonSchema<Args>) {
 
   if (offered.length > 0)
     throw new Error(
-      `spawn_task's schema must not offer a worker's model, thinking effort or speed: it offers ${offered.join(", ")}`,
+      `spawn_task's schema may only offer model as a worker setting: it offers ${offered.join(", ")}`,
     );
 
   return (args: ToolCall["arguments"]): Args => {
@@ -829,7 +836,7 @@ export function refuseWorkerChoices<Args>(parameters: JsonSchema<Args>) {
 
     if (named.length > 0)
       throw new Error(
-        `spawn_task refused: it doesn't take ${named.join(", ")}. The owner sets a worker's model, thinking effort and speed in an orchestrator's or the chief's model menu, under Workers; otherwise a worker runs on this session's own model. No task was created: spawn again without ${named.join(", ")}.`,
+        `spawn_task refused: it doesn't take ${named.join(", ")}. ${SPAWN_MODEL_GUIDANCE} No task was created: spawn again without ${named.join(", ")}.`,
       );
 
     // SAFETY: the arguments are not validated yet, as the model sent them. Pi validates them against
@@ -1113,6 +1120,19 @@ export class Coordination {
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
 
+    const toolModel = input.model;
+    const requestedModel = owner.model ?? toolModel;
+    const unavailable = this.deps.modelUnavailable;
+
+    if (toolModel !== undefined) {
+      const refused = unavailable
+        ? yield* attempt("child.model", () => unavailable(toolModel, true))
+        : "Model availability could not be checked. Accepted model ids: none.";
+
+      if (refused)
+        return { ok: false, error: `spawn_task refused: ${refused}` } satisfies SpawnResult;
+    }
+
     const mode = input.mode ?? "code";
     const branch = input.branch?.trim();
 
@@ -1135,7 +1155,7 @@ export class Coordination {
       ? yield* attempt("parent.worker_settings", () => readWorker(parent))
       : {};
 
-    if (owner.model === undefined && worker.error !== undefined)
+    if (requestedModel === undefined && worker.error !== undefined)
       return { ok: false, error: worker.error } satisfies SpawnResult;
 
     const readOwn = this.deps.ownSettings;
@@ -1160,18 +1180,25 @@ export class Coordination {
           }
         : undefined;
 
-    const { model, thinkingLevel, speed, autoFallback, onFallback, effort } = resolveWorkerSettings(
-      worker,
-      agent,
-      own,
-      owner.model,
-    );
+    const resolved = resolveWorkerSettings(worker, agent, own, requestedModel);
+    const { model, speed, autoFallback, onFallback, effort } = resolved;
+    const readDefaultEffort = this.deps.defaultThinkingLevel;
+
+    const thinkingLevel =
+      toolModel !== undefined && resolved.thinkingLevel === undefined
+        ? normalizeEffort(
+            model,
+            (readDefaultEffort
+              ? yield* attempt("child.default_effort", readDefaultEffort)
+              : null) ?? DEFAULT_THINKING_LEVEL,
+          )
+        : resolved.thinkingLevel;
 
     const start: ChildStart = {
       ...(speed !== undefined && { speed }),
       ...(autoFallback !== undefined && { autoFallback }),
       spawned: true,
-      followsParentSettings: owner.model === undefined,
+      followsParentSettings: requestedModel === undefined,
       // SAFETY: a saved fallback effort is kept as the owner saved it; fallbackEffort checks it against the model when the fallback runs.
       ...(worker.fallback && {
         fallbackTarget: {
@@ -1195,11 +1222,10 @@ export class Coordination {
         }),
     };
 
-    const unavailable = this.deps.modelUnavailable;
-
-    const refused = unavailable
-      ? yield* attempt("child.model", () => unavailable(model))
-      : undefined;
+    const refused =
+      unavailable && toolModel === undefined
+        ? yield* attempt("child.model", () => unavailable(model))
+        : undefined;
 
     if (refused) return { ok: false, error: refused } satisfies SpawnResult;
 
@@ -1283,7 +1309,7 @@ export class Coordination {
         branch,
         digest,
         now,
-        ownerModel: owner.model,
+        requestedModel,
         ownerSpawn: owner.explicit,
         parentWorkspace,
         childTitle,
@@ -1305,7 +1331,7 @@ export class Coordination {
           const existing = state.children[key];
 
           return samePrompt(existing, input.prompt, digest) &&
-            (owner.model === undefined || existing.model === model)
+            (requestedModel === undefined || existing.model === model)
             ? {
                 ok: true,
                 taskId: String(existing.id),
@@ -1438,7 +1464,7 @@ export class Coordination {
       branch,
       digest,
       now,
-      ownerModel,
+      requestedModel,
       ownerSpawn,
       parentWorkspace,
       childTitle,
@@ -1463,7 +1489,7 @@ export class Coordination {
 
         if (existing !== undefined)
           return samePrompt(existing, input.prompt, digest) &&
-            (ownerModel === undefined || existing.model === model)
+            (requestedModel === undefined || existing.model === model)
             ? { state: "recorded", existing: { ...existing } }
             : { state: "refused", error: "requestId already used with different content or model" };
 
@@ -1555,7 +1581,7 @@ export class Coordination {
 
         if (concurrent !== undefined)
           return samePrompt(concurrent, input.prompt, digest) &&
-            (ownerModel === undefined || concurrent.model === model)
+            (requestedModel === undefined || concurrent.model === model)
             ? {
                 ok: true,
                 taskId: refOf(concurrent),
@@ -2474,7 +2500,7 @@ export class Coordination {
     return [
       defineTool({
         name: "spawn_task",
-        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). The owner, not you, sets a worker's model, thinking effort and speed. A child runs on the worker model the owner set for this session (in an orchestrator's or the chief's model menu, under Workers), or on this session's own model when none is set. A child's thinking effort and speed are the owner's worker effort and speed: where the owner's worker effort is unset a session the owner started (a top-level session, an orchestrator or the chief) starts its children at the owner's default effort, and where its worker speed is unset they run at standard speed. A spawned worker's own children start on its worker settings where the owner set them, and otherwise on its own current model, effort, speed and auto-fallback, so they follow changes the owner makes to it. A call that names a worker setting (model, thinkingLevel, effort, speed or autoFallback) is refused and creates no task.`,
+        description: `Delegate a self-contained task to a child session and return IMMEDIATELY with {taskId, url}. The child is linked as a child of this session and is told to report back here with send_to_session. Inspect it with task_status and stop it with cancel_task. Mode defaults to 'code': the child shares this session's checkout (same sandbox and branch, so it sees your uncommitted work) unless you pass isolatedWorktree true or a branch, which give it its own checkout, or a repo other than yours. An isolated code checkout starts from the pushed branch if it exists on origin, otherwise from your base ref (or the other repo's default ref). Use 'ask' for read-only investigation and 'scratch' for no repository. Loop guard: spawned children may delegate one further level, then spawn_task refuses (depth ≥ ${MAX_SPAWN_DEPTH}). ${SPAWN_MODEL_GUIDANCE}`,
         parameters: SPAWN_TASK_PARAMETERS,
         prepareArguments: refuseWorkerChoices(SPAWN_TASK_PARAMETERS),
         replay: "safe",
@@ -2485,6 +2511,7 @@ export class Coordination {
               api.conversationId,
               {
                 prompt: input.prompt,
+                ...(input.model !== undefined && { model: input.model }),
                 ...(input.repo !== undefined && { repo: input.repo }),
                 ...(input.branch !== undefined && { branch: input.branch }),
                 ...(input.isolatedWorktree !== undefined && {
