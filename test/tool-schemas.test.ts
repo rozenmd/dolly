@@ -120,6 +120,10 @@ it("sends Claude every tool's arguments as root properties", async () => {
     "commit requires message (at most 1,000 characters",
   );
 
+  expect(byName.workspace?.description).toContain("git fetch origin refs/pull/<N>/head");
+  expect(byName.workspace?.description).toContain("git worktree add --detach <path> <sha>");
+  expect(byName.workspace?.description).toContain("never symlink or copy node_modules");
+
   for (const tool of [byName.github, byName.workspace]) {
     expect(tool?.description).toContain(PUBLIC_WRITE_RULE);
     expect(tool?.description).toContain("names_private_repository");

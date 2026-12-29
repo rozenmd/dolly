@@ -3,7 +3,7 @@ import { SELF, reset, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { ConversationWorkspace, workspaceConfig } from "../src/workspace";
+import { ConversationWorkspace, selectRepository, workspaceConfig } from "../src/workspace";
 import type { SavedSession } from "../src/session-contracts";
 import { headers, signIn } from "./session";
 
@@ -102,6 +102,61 @@ it("starts each new session in a new workspace and lets later sessions join it",
     expect(refused.status).toBe(409);
     expect(await refused.json()).toEqual({ error: "Workspace not found" });
   }
+});
+
+it("reuses the configured base or working branch and refuses other refs without saving a change", async () => {
+  await runInDurableObject(env.AGENT.getByName("owner"), async (agent) => {
+    const harness = agent["harness"];
+
+    const { id } = await harness.createConversation(
+      { ownership: { kind: "ownerless" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    const repository = "octocat/project";
+    const snapshot = () => harness.snapshot(ConversationWorkspace, id, BACKGROUND_CONTEXT);
+
+    const select = (action: "checkout" | "attach", ref: string) =>
+      harness.commit(async (tx) => {
+        const state = await tx.doc(ConversationWorkspace, id);
+        selectRepository(state, { action, repository, ref }, String(id));
+      }, BACKGROUND_CONTEXT);
+
+    await select("checkout", "main");
+    const original = await snapshot();
+    const branch = `dolly/session-${id}`;
+    expect(original?.config).toMatchObject({ repository, ref: "main", branch });
+
+    for (const ref of ["main", branch]) {
+      await select("checkout", ref);
+      expect(await snapshot()).toEqual(original);
+    }
+
+    let refusal: string | undefined;
+
+    try {
+      await select("attach", "another-ref");
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      refusal = error.message;
+    }
+
+    expect(refusal).toContain('configured ref "main"');
+    expect(refusal).toContain(`working branch "${branch}"`);
+    expect(refusal).toContain("checkout/attach without ref");
+    expect(refusal).toContain("git rev-parse HEAD");
+    expect(refusal).toContain("git fetch origin <full sha>");
+    expect(refusal).toContain("git fetch origin refs/pull/<N>/head");
+    expect(refusal).toContain("git rev-parse 'FETCH_HEAD^{commit}'");
+    expect(refusal).toContain("git show <sha>:<path>");
+    expect(refusal).toContain("git diff <base sha>...<sha>");
+    expect(refusal).toContain("git worktree add --detach <path> <sha>");
+    expect(refusal).toContain("fresh sibling path outside the checkout");
+    expect(refusal).toContain("Install dependencies there from scratch");
+    expect(refusal).toContain("never symlink or copy node_modules");
+    expect(refusal).toContain("git worktree remove <path>");
+    expect(await snapshot()).toEqual(original);
+  });
 });
 
 it("treats a session from before workspaces as a workspace keyed by its own ID", async () => {
