@@ -430,6 +430,21 @@ it("reads large public files a window at a time", async () => {
   });
 });
 
+async function githubModelHome() {
+  const home = new Home("owner");
+
+  await runInDurableObject(home.owner, (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: ACCESS,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    }),
+  );
+
+  return home;
+}
+
 it.each([
   { source: "inline", line: '\u0001"\\'.repeat(100) },
   { source: "blob", line: "é😀漢".repeat(40) },
@@ -438,18 +453,10 @@ it.each([
   async ({ source, line }) => {
     const text = Array.from({ length: 333 }, (_, i) => `${i} ${line}`).join("\n");
     const path = "fixture.txt";
-    const home = new Home("owner");
+    const home = await githubModelHome();
     const decode = Schema.decodeUnknownOption(Schema.fromJsonString(GitHubReply));
     const results: string[] = [];
     const offsets: number[] = [];
-    await runInDurableObject(home.owner, (_, state) =>
-      state.storage.put("credential:openai", {
-        type: "oauth",
-        access: ACCESS,
-        refresh: "test-refresh",
-        expires: Date.now() + 3_600_000,
-      }),
-    );
 
     home.script(async (input) => {
       const url = new URL(String(input));
@@ -4606,7 +4613,56 @@ it("returns explicit GitHub symlink targets and keeps symlink paths in directory
     ok: true,
     result: {
       kind: "files",
-      data: { paths: ["shortcut", "src/", "src/main.ts"], symlinks: ["shortcut"], total: 3 },
+      data: { paths: ["shortcut", "src/", "src/main.ts"], symlink_indices: [0], total: 3 },
+    },
+  });
+});
+
+it("keeps a symlink-heavy directory page within the model tool cap without duplicating paths", async () => {
+  const directory = "d".repeat(126);
+
+  const all = Array.from({ length: 400 }, (_, i) => ({
+    path: `${directory}/link${i}`,
+    type: i === 201 ? "file" : "symlink",
+  }));
+
+  const expectedPage = all.slice(200);
+  const home = await githubModelHome();
+
+  home.script(async (input) => {
+    const url = new URL(String(input));
+
+    if (url.pathname === `/repos/${repository}/contents/${directory}`) return Response.json(all);
+
+    if (url.hostname !== "api.openai.com") throw new Error(`Unexpected request to ${url}`);
+
+    if (home.modelRequests.at(-1)?.outputs.length) return answer("Listed the directory");
+
+    return toolCall("github", {
+      operation: { action: "list_files", repository, path: directory, ref: "main", page: 2 },
+    });
+  });
+
+  await home.startWeb("List the second directory page", {
+    body: { model: "gpt-5.5" },
+    answer: "Listed the directory",
+  });
+
+  const output = home.toolOutputs().at(-1) ?? "";
+
+  expect(Buffer.byteLength(output)).toBeLessThanOrEqual(50 * 1024);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: true,
+    result: {
+      kind: "files",
+      data: {
+        page: 2,
+        next_page: null,
+        paths: expectedPage.map((entry) => entry.path),
+        symlink_indices: expectedPage.flatMap((entry, index) =>
+          entry.type === "symlink" ? [index] : [],
+        ),
+      },
     },
   });
 });

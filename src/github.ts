@@ -3328,10 +3328,9 @@ function makeGitHub(
 
       const start = (page - 1) * TREE_ENTRIES_PER_PAGE;
 
-      const symlinks = listing
+      const symlink_indices = listing
         .slice(start, start + TREE_ENTRIES_PER_PAGE)
-        .filter((entry) => entry.type === "symlink")
-        .map((entry) => entry.path);
+        .flatMap((entry, index) => (entry.type === "symlink" ? [index] : []));
 
       const data = {
         page,
@@ -3343,7 +3342,10 @@ function makeGitHub(
 
       return {
         ok: true,
-        result: { kind: "files", data: symlinks.length ? { ...data, symlinks } : data },
+        result: {
+          kind: "files",
+          data: symlink_indices.length ? { ...data, symlink_indices } : data,
+        },
       };
     }
 
