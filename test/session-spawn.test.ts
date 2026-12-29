@@ -1517,10 +1517,16 @@ it.each(
       },
     ] as const
   ).flatMap((scenario) =>
-    [SUBREQUEST_LIMIT, SUBREQUEST_LIMIT_WITH_DETAIL, OTHER_FAILURE].map((message) => ({
-      ...scenario,
-      message,
-    })),
+    [
+      SUBREQUEST_LIMIT,
+      SUBREQUEST_LIMIT_WITH_DETAIL,
+      `${SUBREQUEST_LIMIT}: Try again later.`,
+      `remote exception: ${SUBREQUEST_LIMIT}`,
+      `remote exception: remote exception: ${SUBREQUEST_LIMIT_WITH_DETAIL}`,
+      `remote exception: remote exception: ${SUBREQUEST_LIMIT}. Retry in a separate request.`,
+      OTHER_FAILURE,
+      `remote exception: ${OTHER_FAILURE}`,
+    ].map((message) => ({ ...scenario, message })),
   ),
 )(
   "surfaces and records a $stage rejection at depth $depth: $message",
@@ -1579,18 +1585,16 @@ it.each(
 
     const logs = vi.spyOn(console, "warn");
 
-    const expected =
-      message !== OTHER_FAILURE
-        ? `${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to check for the child. ${guidance} Several spawns in one step make this limit more likely.`
-        : message;
+    const expected = !message.endsWith(OTHER_FAILURE)
+      ? `${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to check for the child. ${guidance}`
+      : message;
 
     expect(await stub.prompt(caller, spawnPrompt, crypto.randomUUID())).toMatchObject({
       submissionId: expect.any(Number),
     });
 
-    await expect
-      .poll(() => outputs[0], { timeout: 10_000 })
-      .toBe(`<harness>\n[error] ${expected}\n</harness>`);
+    await expect.poll(() => outputs[0], { timeout: 10_000 }).toBeDefined();
+    expect(outputs[0]).toBe(`<harness>\n[error] ${expected}\n</harness>`);
     expect(failure).toHaveBeenCalledTimes(1);
     expect(await owner().ownerPapercut({ action: "toolFailures", options: {} })).toMatchObject({
       groups: [expect.objectContaining({ count: 1, sample_message: expected })],
@@ -1610,7 +1614,7 @@ it.each(
 
     const spawnLogs = logs.mock.calls.filter(([event]) => event === "spawn_task_subrequest_depth");
     expect(spawnLogs).toEqual(
-      message !== OTHER_FAILURE
+      !message.endsWith(OTHER_FAILURE)
         ? [
             [
               "spawn_task_subrequest_depth",
@@ -1626,6 +1630,287 @@ it.each(
           ]
         : [],
     );
+  },
+  30_000,
+);
+
+function spawnDiagnosticModel(args: Record<string, string>, list = false) {
+  const marker = "Run the diagnostic fixture";
+  const outputs = new Map<string, string>();
+
+  mockFetch(async (input, init) => {
+    const body = await sentBody(input, init);
+    const request = Option.getOrUndefined(Schema.decodeUnknownOption(SpawnModelInput)(body));
+    const results = request?.input.filter(Schema.is(SpawnToolOutput)) ?? [];
+
+    for (const result of results) outputs.set(result.call_id, result.output);
+
+    if (!body.includes(marker)) return answer("Fixture finished");
+
+    if (!results.some((result) => result.call_id === "call_diagnostic_spawn"))
+      return toolCall("spawn_task", args, "diagnostic_spawn");
+
+    if (list && !results.some((result) => result.call_id === "call_diagnostic_list"))
+      return toolCall("list_children", {}, "diagnostic_list");
+
+    return answer("Fixture finished");
+  });
+
+  return { marker, outputs };
+}
+
+const diagnosticOutput = (
+  stage: "preflight" | "create" | "publish",
+  operation: string,
+  depth: number | "unknown",
+  hosting: "homed" | "owner-hosted",
+) => {
+  const guidance =
+    stage === "preflight"
+      ? "If the child is absent, re-issue that one spawn alone in a later step."
+      : "A missing entry does not prove the child did not start. Do not re-issue the spawn based only on its absence.";
+
+  return `<harness>\n[error] ${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to check for the child. ${guidance}\n</harness>`;
+};
+
+const SPAWN_WARNING = "spawn_task_subrequest_depth";
+
+function diagnosticWarning(
+  stage: "preflight" | "create" | "publish",
+  operation: string,
+  depth: number | "unknown",
+  hosting: "homed" | "owner-hosted",
+) {
+  return [
+    SPAWN_WARNING,
+    { event: SPAWN_WARNING, stage, operation, depth, hosting, invocation: "direct" },
+  ];
+}
+
+it.each([
+  {
+    boundary: "adopt",
+    stage: "create",
+    operation: "child.remote_create",
+    started: false,
+    listed: false,
+  },
+  {
+    boundary: "begin",
+    stage: "create",
+    operation: "child.remote_create",
+    started: false,
+    listed: false,
+  },
+  { boundary: "record", stage: "publish", operation: "child.record", started: true, listed: false },
+  {
+    boundary: "published",
+    stage: "publish",
+    operation: "child.remote_publish",
+    started: true,
+    listed: true,
+  },
+] as const)(
+  "reports $stage at the inner $boundary boundary with started=$started and listed=$listed",
+  async ({ boundary, stage, operation, started, listed }) => {
+    const prompt = "Synthetic child job";
+    const { marker, outputs } = spawnDiagnosticModel({ prompt, mode: "scratch" }, true);
+
+    await owner().setSessionObjects(true);
+
+    const parent = await createSession();
+    const caller = (await spawnChild(parent, "Homed caller fixture")).id;
+    const stub = env.AGENT.getByName(sessionObjectNameOf(caller));
+
+    await expect.poll(() => transcriptOf(stub, caller)).toContain("Fixture finished");
+
+    let child: string | undefined;
+    let recordArmed = false;
+    let recordCalls = 0;
+    const error = new Error(SUBREQUEST_LIMIT_WITH_DETAIL);
+    const adopt = Agent.prototype.adopt;
+    const begin = Agent.prototype.begin;
+
+    const adoption = vi.spyOn(Agent.prototype, "adopt").mockImplementationOnce(async function (
+      this: Agent,
+      input,
+    ) {
+      child = input.publicId;
+
+      if (boundary === "adopt") throw error;
+
+      return adopt.call(this, input);
+    });
+
+    const beginning = vi.spyOn(Agent.prototype, "begin").mockImplementationOnce(async function (
+      this: Agent,
+      input,
+    ) {
+      if (boundary === "begin") throw error;
+
+      const result = await begin.call(this, input);
+
+      if (boundary === "record" && !("error" in result)) recordArmed = true;
+
+      return result;
+    });
+
+    const publishing = vi.spyOn(Agent.prototype, "published");
+
+    if (boundary === "published") publishing.mockRejectedValueOnce(error);
+
+    if (boundary === "record") {
+      await runInDurableObject(stub, (agent) => {
+        const harness = agent["harness"];
+        const conversation = harness.conversation.bind(harness);
+
+        vi.spyOn(harness, "conversation").mockImplementation(async (...args) => {
+          const handle = await conversation(...args);
+
+          if (handle) {
+            const commit = handle.commit.bind(handle);
+            handle.commit = (...args) => {
+              if (!recordArmed) return commit(...args);
+
+              recordArmed = false;
+              recordCalls++;
+
+              return Promise.reject(error);
+            };
+          }
+
+          return handle;
+        });
+      });
+    }
+
+    const logs = vi.spyOn(console, "warn");
+
+    expect(await stub.prompt(caller, marker, crypto.randomUUID())).toMatchObject({
+      submissionId: expect.any(Number),
+    });
+    await expect
+      .poll(() => outputs.get("call_diagnostic_spawn"), { timeout: 10_000 })
+      .toBeDefined();
+
+    expect(adoption).toHaveBeenCalledTimes(1);
+    expect(beginning).toHaveBeenCalledTimes(boundary === "adopt" ? 0 : 1);
+    expect(recordCalls).toBe(boundary === "record" ? 1 : 0);
+    expect(publishing).toHaveBeenCalledTimes(boundary === "published" ? 1 : 0);
+
+    if (!child) throw new Error("The child's adopt was not attempted");
+
+    await expect.poll(() => outputs.get("call_diagnostic_list"), { timeout: 10_000 }).toBeDefined();
+
+    const listing: unknown = JSON.parse(outputs.get("call_diagnostic_list") ?? "null");
+
+    expect(listing).toMatchObject({
+      total: listed ? 1 : 0,
+      children: listed ? [{ id: child }] : [],
+    });
+
+    const home = sessionObjectNameOf(child);
+
+    if (started) {
+      await expect.poll(() => userTurns(home)).toEqual([expect.stringContaining(prompt)]);
+    } else {
+      expect(await userTurns(home)).toEqual([]);
+    }
+
+    expect(outputs.get("call_diagnostic_spawn")).toBe(
+      diagnosticOutput(stage, operation, 1, "homed"),
+    );
+    expect(logs.mock.calls.filter(([event]) => event === SPAWN_WARNING)).toEqual([
+      diagnosticWarning(stage, operation, 1, "homed"),
+    ]);
+  },
+  30_000,
+);
+
+it.each([
+  { message: `remote exception: ${SUBREQUEST_LIMIT}. Use a shorter request.`, recognized: true },
+  { message: "No enrolled repository matches that name.", recognized: false },
+  { message: OTHER_FAILURE, recognized: false },
+])(
+  "keeps the cross-repository resolution contract for $message",
+  async ({ message, recognized }) => {
+    const repo = "fixture-org/fixture-project";
+    const { marker, outputs } = spawnDiagnosticModel({ prompt: "Synthetic child job", repo }, true);
+    const parent = await createSession();
+    const requested: string[] = [];
+
+    await runInDurableObject(owner(), (agent) => {
+      vi.spyOn(agent["coordination"]["deps"], "repository").mockImplementationOnce((name) => {
+        requested.push(name);
+
+        return Promise.reject(new Error(message));
+      });
+    });
+
+    const logs = vi.spyOn(console, "warn");
+
+    expect(await owner().prompt(parent, marker, crypto.randomUUID())).toMatchObject({
+      submissionId: expect.any(Number),
+    });
+    await expect
+      .poll(() => outputs.get("call_diagnostic_spawn"), { timeout: 10_000 })
+      .toBe(
+        recognized
+          ? diagnosticOutput("preflight", "parent.repository", 0, "owner-hosted")
+          : `Could not use ${repo}: ${message}`,
+      );
+    await expect
+      .poll(() => outputs.get("call_diagnostic_list"), { timeout: 10_000 })
+      .toBe('{"children":[],"total":0,"running":0}');
+    expect(requested).toEqual([repo]);
+    expect(logs.mock.calls.filter(([event]) => event === SPAWN_WARNING)).toEqual(
+      recognized ? [diagnosticWarning("preflight", "parent.repository", 0, "owner-hosted")] : [],
+    );
+  },
+  30_000,
+);
+
+it.each(["hangs", "rejects"] as const)(
+  "reports a homed preflight failure promptly with unknown depth when the depth lookup %s",
+  async (behavior) => {
+    const { marker, outputs } = spawnDiagnosticModel({
+      prompt: "Synthetic child job",
+      mode: "scratch",
+    });
+
+    await owner().setSessionObjects(true);
+
+    const parent = await createSession();
+    const caller = (await spawnChild(parent, "Homed caller fixture")).id;
+    const stub = env.AGENT.getByName(sessionObjectNameOf(caller));
+
+    await expect.poll(() => transcriptOf(stub, caller)).toContain("Fixture finished");
+
+    const release = Promise.withResolvers<undefined>();
+    const logs = vi.spyOn(console, "warn");
+
+    await runInDurableObject(stub, (agent) => {
+      vi.spyOn(agent["coordination"]["deps"], "depth").mockImplementation(() =>
+        behavior === "hangs" ? release.promise : Promise.reject(new Error("Unavailable depth")),
+      );
+      vi.spyOn(agent["coordination"]["deps"], "workerSettings").mockRejectedValueOnce(
+        new Error(SUBREQUEST_LIMIT),
+      );
+    });
+
+    try {
+      expect(await stub.prompt(caller, marker, crypto.randomUUID())).toMatchObject({
+        submissionId: expect.any(Number),
+      });
+      await expect
+        .poll(() => outputs.get("call_diagnostic_spawn"), { timeout: 2_000 })
+        .toBe(diagnosticOutput("preflight", "parent.worker_settings", "unknown", "homed"));
+      expect(logs.mock.calls.filter(([event]) => event === SPAWN_WARNING)).toEqual([
+        diagnosticWarning("preflight", "parent.worker_settings", "unknown", "homed"),
+      ]);
+    } finally {
+      release.resolve(undefined);
+    }
   },
   30_000,
 );
