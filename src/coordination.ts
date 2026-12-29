@@ -562,7 +562,7 @@ export type SpawnInput = {
   branch?: string;
   isolatedWorktree?: boolean;
   mode?: ChildMode;
-  model?: string;
+  model?: string | null;
 };
 
 export type OwnerSpawn = {
@@ -1140,7 +1140,7 @@ export class Coordination {
     if (!input.prompt.trim())
       return { ok: false, error: "Need a prompt to spawn a task." } satisfies SpawnResult;
 
-    const toolModel = input.model;
+    const toolModel = input.model ?? undefined;
     const requestedModel = owner.model ?? toolModel;
     const unavailable = this.deps.modelUnavailable;
 
