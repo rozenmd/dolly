@@ -539,7 +539,7 @@ import type { Env } from "./env";
 import type { FileResult } from "./sandbox";
 import { attachDocuments, storeDocuments, type PromptDocument } from "./documents";
 import { filesNote, storeFiles, type PromptFile, type StagedFile } from "./files";
-import { resolveAttachments, storeImages, type PromptImage } from "./images";
+import { MissingPromptImage, resolveAttachments, storeImages, type PromptImage } from "./images";
 import {
   buildSessionRow,
   driftFields,
@@ -11723,16 +11723,23 @@ export class Agent extends DurableObject<Env> {
                 this.env.SCREENSHOTS,
                 repairToolDeclarations(input),
                 { signal: context.abortSignal },
-              ).catch(() => undefined);
+              ).catch((error) => {
+                context.abortSignal?.throwIfAborted();
+
+                if (error instanceof Error && error.name === "AbortError") throw error;
+
+                return {
+                  error:
+                    error instanceof MissingPromptImage
+                      ? "An image attached to this prompt is no longer available. No model request was made. Attach the image again or remove it."
+                      : "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
+                };
+              });
 
               context.abortSignal?.throwIfAborted();
 
-              if (resolved === undefined)
-                return {
-                  messages: this.instructionRequests.refuse(
-                    "An attachment in this conversation couldn't be loaded. No model request was made. Try again.",
-                  ),
-                };
+              if ("error" in resolved)
+                return { messages: this.instructionRequests.refuse(resolved.error) };
 
               return {
                 messages: unscoped
@@ -11740,7 +11747,11 @@ export class Agent extends DurableObject<Env> {
                   : this.instructionRequests.allow(resolved, request.fullPrompt),
               };
             } catch (error) {
-              if (context.abortSignal?.aborted && error === context.abortSignal.reason) throw error;
+              if (
+                (context.abortSignal?.aborted && error === context.abortSignal.reason) ||
+                (error instanceof Error && error.name === "AbortError")
+              )
+                throw error;
 
               const detail = error instanceof Error ? error.message : INSTRUCTIONS_UNAVAILABLE;
 

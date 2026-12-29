@@ -70,6 +70,62 @@ const DEFAULT_BUDGET = {
   pages: MAX_DOCUMENT_PAGES,
 };
 
+async function waitForAttachmentRetry(signal: AbortSignal | undefined) {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+
+    const timer = setTimeout(finish, 50 + Math.floor(Math.random() * 101));
+    signal?.addEventListener("abort", finish, { once: true });
+  });
+  signal?.throwIfAborted();
+}
+
+async function readWithSignal<T>(read: () => Promise<T>, signal: AbortSignal | undefined) {
+  if (!signal) return read();
+  signal.throwIfAborted();
+
+  const aborted = Promise.withResolvers<never>();
+  const cancel = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", cancel, { once: true });
+
+  try {
+    const result = await Promise.race([aborted.promise, read()]);
+    signal.throwIfAborted();
+
+    return result;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+type ImageRead<T> = { kind: "loaded"; value: T } | { kind: "missing" } | { kind: "transient" };
+
+async function readImage<T>(
+  read: () => Promise<T | null>,
+  signal: AbortSignal | undefined,
+): Promise<ImageRead<T>> {
+  try {
+    const value = await readWithSignal(read, signal);
+
+    return value === null ? { kind: "missing" } : { kind: "loaded", value };
+  } catch (error) {
+    signal?.throwIfAborted();
+
+    if (error instanceof Error && error.name === "AbortError") throw error;
+
+    return { kind: "transient" };
+  }
+}
+
+export class MissingPromptImage extends Error {}
+
+type ImagePosition = "prompt" | "history" | "current";
+
 async function headAttachment(bucket: R2Bucket, key: string, signal: AbortSignal | undefined) {
   signal?.throwIfAborted();
 
@@ -84,18 +140,7 @@ async function headAttachment(bucket: R2Bucket, key: string, signal: AbortSignal
     )
       throw error;
 
-    signal?.throwIfAborted();
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", finish);
-        resolve();
-      };
-
-      const timer = setTimeout(finish, 50 + Math.floor(Math.random() * 101));
-      signal?.addEventListener("abort", finish, { once: true });
-    });
-    signal?.throwIfAborted();
+    await waitForAttachmentRetry(signal);
 
     return bucket.head(key);
   }
@@ -110,6 +155,16 @@ export async function resolveAttachments(
   const { signal } = options;
 
   let full = false;
+  let missingImages = 0;
+
+  const missing = (position: ImagePosition): TextContent => {
+    if (position === "prompt") throw new MissingPromptImage("Screenshot is missing from R2");
+
+    if (position !== "history") throw new Error("Screenshot is missing from R2");
+    missingImages += 1;
+
+    return { type: "text", text: "[An image attached earlier is no longer available.]" };
+  };
 
   const document = async (block: TextContent, required: boolean): Promise<Block> => {
     const attached = parseDocumentBlock(block.text);
@@ -134,7 +189,9 @@ export async function resolveAttachments(
     return block;
   };
 
-  const hydrate = async (block: Block, required: boolean, user: boolean): Promise<Block> => {
+  const hydrate = async (block: Block, position: ImagePosition, user: boolean): Promise<Block> => {
+    const required = position === "prompt";
+
     if (block.type === "text") return user ? await document(block, required) : block;
 
     if (!block.data.startsWith("r2://")) return block;
@@ -149,32 +206,51 @@ export async function resolveAttachments(
     }
 
     const key = block.data.slice(5);
+    let retried = false;
 
-    const head = await headAttachment(bucket, key, signal);
+    const load = async <T>(read: () => Promise<T | null>) => {
+      let result = await readImage(read, signal);
 
-    if (!head) throw new Error("Screenshot is missing from R2");
+      if (result.kind === "transient" && !retried) {
+        retried = true;
+        await waitForAttachmentRetry(signal);
+        result = await readImage(read, signal);
+      }
 
-    if (!required && head.size > Math.min(bytes, total)) {
+      if (result.kind === "transient") throw new Error("Screenshot could not be read from R2");
+
+      return result;
+    };
+
+    const head = await load(() => bucket.head(key));
+
+    if (head.kind === "missing") return missing(position);
+
+    if (!required && head.value.size > Math.min(bytes, total)) {
       full = true;
 
       return { type: "text", text: omittedImage(block.data) };
     }
 
-    const object = await bucket.get(key);
+    const body = await load(async () => {
+      const object = await bucket.get(key);
+      signal?.throwIfAborted();
 
-    if (!object) throw new Error("Screenshot is missing from R2");
+      return object ? await object.arrayBuffer() : null;
+    });
 
-    bytes -= head.size;
-    total -= head.size;
+    if (body.kind === "missing") return missing(position);
+    bytes -= head.value.size;
+    total -= head.value.size;
     images -= 1;
 
-    return { ...block, data: Buffer.from(await object.arrayBuffer()).toString("base64") };
+    return { ...block, data: Buffer.from(body.value).toString("base64") };
   };
 
   const resolved = [...messages];
   const prompt = resolved.findLastIndex((message) => message.role === "user");
 
-  const resolve = async (index: number, required: boolean) => {
+  const resolve = async (index: number, position: ImagePosition) => {
     const message = resolved[index];
 
     if (
@@ -186,15 +262,25 @@ export async function resolveAttachments(
     const content: Block[] = [];
 
     for (let block = message.content.length - 1; block >= 0; block -= 1)
-      content.unshift(await hydrate(message.content[block], required, message.role === "user"));
+      content.unshift(await hydrate(message.content[block], position, message.role === "user"));
 
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
   };
 
-  if (prompt >= 0) await resolve(prompt, true);
+  if (prompt >= 0) await resolve(prompt, "prompt");
 
   for (let index = resolved.length - 1; index >= 0; index -= 1)
-    if (index !== prompt) await resolve(index, false);
+    if (index !== prompt)
+      await resolve(index, prompt < 0 || index < prompt ? "history" : "current");
+
+  if (missingImages > 0)
+    console.warn(
+      JSON.stringify({
+        event: "historical_images_missing",
+        count: missingImages,
+        position: "history",
+      }),
+    );
 
   return resolved;
 }
