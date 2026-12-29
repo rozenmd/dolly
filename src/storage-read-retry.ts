@@ -59,10 +59,12 @@ async function abortable<A>(signal: AbortSignal, run: () => Promise<A>): Promise
   }
 }
 
+type StorageReadFailures = unknown[];
+
 export async function retryStorageRead<A>(
   read: () => Promise<A>,
   { signal, deadline }: StorageReadBudget,
-  onFailure?: (error: Error | undefined) => void,
+  failures?: StorageReadFailures,
 ): Promise<A> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -71,7 +73,7 @@ export async function retryStorageRead<A>(
       signal.throwIfAborted();
 
       try {
-        onFailure?.(error instanceof Error ? error : undefined);
+        failures?.push(error);
       } catch {}
 
       if (attempt >= ATTEMPTS || (error instanceof Error && error.name === "AbortError"))

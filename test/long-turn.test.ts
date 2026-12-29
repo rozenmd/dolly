@@ -667,6 +667,7 @@ function expectStorageRefusal(
   refusals: unknown[][],
   reason: "storage_transient_exhausted" | "storage_read_error",
   attempts: instructions.InstructionReadDiagnostics["attempts"],
+  elapsedMs?: number,
 ) {
   expect(refusals).toEqual([[expect.any(String)]]);
   const row: unknown = JSON.parse(String(refusals[0]?.[0]));
@@ -674,7 +675,11 @@ function expectStorageRefusal(
   expect(row).toEqual({
     event: "instruction_request_refused",
     reason,
-    storageRead: { attempts, attemptCount: attempts.length, elapsedMs: expect.any(Number) },
+    storageRead: {
+      attempts,
+      attemptCount: attempts.length,
+      elapsedMs: elapsedMs ?? expect.any(Number),
+    },
   });
 
   return row;
@@ -1133,7 +1138,7 @@ it.each(["storage", "forbidden", "non-Error", "schema", "etag", "absent"] as con
 
         if (failure === "forbidden")
           return {
-            name: forbiddenName.slice(0, 64),
+            name: "Other",
             message: (safeMessage + padding).slice(0, 200),
             status: 403,
           };
@@ -2676,7 +2681,7 @@ it.each([
       expect(outcome.status).toBe(decline ? "completed" : "failed");
 
       if (storageFailure) {
-        expectStorageRefusal(refusals(), "storage_read_error", attempts);
+        expectStorageRefusal(refusals(), "storage_read_error", attempts, 20);
 
         return;
       }
@@ -2889,7 +2894,7 @@ it.each(fenceRefusals)("logs the committed deferred %s-fence refusal", async (ph
     cancel: point === "pre" ? 1 : 0,
   });
 
-  if (typed) expectStorageRefusal(refusals(), "storage_transient_exhausted", attempts);
+  if (typed) expectStorageRefusal(refusals(), "storage_transient_exhausted", attempts, 20);
   else
     expect(refusals()).toEqual([
       ['{"event":"instruction_request_refused","reason":"storage_unavailable"}'],

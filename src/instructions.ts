@@ -161,25 +161,66 @@ export type InstructionReadDiagnostics = {
 };
 
 const instructionStorageKey =
-  /v1(?:\/|%2f)[\w-]+(?:\/|%2f)(?:AGENTS|CREW|NOTES)(?:\/|%2f)(?:head\b|rev(?:\/|%2f)[\w-]+)/gi;
+  /v1(?:\/|%2f)[\w-]+(?:\/|%2f)(?:AGENTS|CREW|NOTES)(?:\/|%2f)(?:head[\w-]*|rev(?:\/|%2f)[\w-]+)/gi;
 
-function redactReadError(text: string, limit: number) {
-  return redactText(text)
-    .replaceAll("\\/", "/")
-    .replace(instructionStorageKey, "[redacted instruction key]")
-    .slice(0, limit);
+const instructionErrorName = /^[A-Za-z][A-Za-z0-9_]{0,63}(?![\s\S])/;
+
+function decodeReadErrorMessage(text: string) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
 
-function readAttempt(error: Error | undefined): InstructionReadAttempt {
-  if (error === undefined) return { name: "NonError" };
+function redactReadErrorMessage(text: string) {
+  const safe = decodeReadErrorMessage(text)
+    .replace(/[[{][\s\S]*/, "[redacted payload]")
+    .replaceAll("\\/", "/")
+    .replace(instructionStorageKey, "[redacted instruction key]")
+    .replace(
+      /(?<![\w.-])[\w.-]*id\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;|)]+)/gi,
+      "[redacted id]",
+    )
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, "[redacted id]")
+    .replace(/\b(?:session|local|object)-[\w-]+/gi, "[redacted id]")
+    .replace(/[\w-]{12,}/g, (token) =>
+      /[a-z]/i.test(token) && /\d/.test(token) ? "[redacted id]" : token,
+    );
 
-  const { name, message } = error;
-  const status = "status" in error ? error.status : undefined;
-  const code = "code" in error ? error.code : undefined;
+  return redactText(safe).slice(0, 200);
+}
+
+function readErrorField(
+  error: Error,
+  key: "name" | "message" | "status" | "code",
+): string | number | undefined {
+  let owner: object | null = error;
+
+  for (let depth = 0; owner !== null && depth < 8; depth++) {
+    const field = Object.getOwnPropertyDescriptor(owner, key);
+
+    if (field !== undefined) {
+      const value: unknown = field.value;
+
+      return isString(value) || isNumber(value) ? value : undefined;
+    }
+
+    owner = Reflect.getPrototypeOf(owner);
+  }
+
+  return undefined;
+}
+
+function readAttempt(error: Error): InstructionReadAttempt {
+  const name = readErrorField(error, "name");
+  const message = readErrorField(error, "message");
+  const status = readErrorField(error, "status");
+  const code = readErrorField(error, "code");
 
   return {
-    ...(isString(name) && { name: redactReadError(name, 64) }),
-    ...(isString(message) && { message: redactReadError(message, 200) }),
+    name: isString(name) && instructionErrorName.test(name) ? name : "Other",
+    ...(isString(message) && { message: redactReadErrorMessage(message) }),
     ...(isNumber(status) && Number.isFinite(status) && { status }),
     ...((code === "ETIMEDOUT" ||
       code === "ECONNRESET" ||
@@ -241,7 +282,7 @@ async function revalidate(
       ? env.INSTRUCTIONS.get(key, { onlyIf: { etagDoesNotMatch: held.etag } })
       : env.INSTRUCTIONS.get(key);
 
-  const attempts: InstructionReadAttempt[] = [];
+  const failures: unknown[] = [];
   const began = performance.now();
 
   const loaded = await retryStorageRead(
@@ -254,19 +295,26 @@ async function revalidate(
       return { etag: object.etag, text: "body" in object ? await object.text() : undefined };
     },
     budget,
-    (error) => {
-      const index = attempts.push({}) - 1;
-      attempts[index] = readAttempt(error);
-    },
+    failures,
   ).catch((error) => {
     const elapsedMs = performance.now() - began;
 
-    throw new InstructionHeadReadError(
+    const reason =
       error instanceof Error && isTransientStorageReadError(error)
         ? "storage_transient_exhausted"
-        : "storage_read_error",
-      { attempts, attemptCount: attempts.length, elapsedMs },
-    );
+        : "storage_read_error";
+
+    throw new InstructionHeadReadError(reason, {
+      attempts: failures.map((failure) => {
+        try {
+          return failure instanceof Error ? readAttempt(failure) : { name: "NonError" };
+        } catch {
+          return { name: "Other" };
+        }
+      }),
+      attemptCount: failures.length,
+      elapsedMs,
+    });
   });
 
   if (loaded === null) return null;
