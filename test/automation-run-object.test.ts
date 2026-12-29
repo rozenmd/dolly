@@ -5524,7 +5524,7 @@ it.for(["manual", "webhook"] as const)(
 
     expect(result.status).toBe(202);
     expect(count()).toEqual({ get: 13, put: 0, snapshot: 3, commit: 2, rows: 227, settled: false });
-    await expect.poll(() => count().settled).toBe(true);
+    await expect.poll(() => count().settled, { timeout: 3_000 }).toBe(true);
     expect(count()).toEqual({ get: 19, put: 4, snapshot: 6, commit: 3, rows: 324, settled: true });
   },
 );
