@@ -2,10 +2,10 @@ import { env } from "cloudflare:workers";
 import { reset } from "cloudflare:test";
 import { beforeEach, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   MAX_IMAGE_BYTES,
-  MissingPromptImage,
+  MissingRequiredImage,
   omittedImage,
   PromptImage,
   resolveAttachments,
@@ -19,24 +19,6 @@ import {
 } from "../src/documents";
 
 beforeEach(reset);
-
-const answer: AssistantMessage = {
-  role: "assistant",
-  content: [{ type: "text", text: "Seen" }],
-  api: "anthropic-messages",
-  provider: "anthropic",
-  model: "fixture",
-  usage: {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  },
-  stopReason: "stop",
-  timestamp: 3,
-};
 
 it("stores binary screenshots in private R2 and resolves references without mutating history", async () => {
   const image = {
@@ -112,8 +94,7 @@ it("hydrates only the newest images within the budget and names the older ones",
       isError: false,
       timestamp: 2,
     },
-    answer,
-    { role: "user", content: stored[3], timestamp: 4 },
+    { role: "user", content: stored[3], timestamp: 3 },
   ];
 
   const before = structuredClone(messages);
@@ -132,7 +113,6 @@ it("hydrates only the newest images within the budget and names the older ones",
       { type: "text", text: omittedImage(stored[0][0].data) },
     ],
     [{ type: "text", text: omittedImage(stored[1][0].data) }, image(2)],
-    answer.content,
     [image(3)],
   ]);
   expect(messages).toEqual(before);
@@ -146,7 +126,7 @@ it("hydrates only the newest images within the budget and names the older ones",
   ]);
 });
 
-it("always hydrates unanswered user and tool-result images, past the budget", async () => {
+it("always hydrates every attachment of the newest prompt, past the budget", async () => {
   const image = (index: number) => ({
     type: "image" as const,
     mimeType: "image/png" as const,
@@ -175,15 +155,14 @@ it("always hydrates unanswered user and tool-result images, past the budget", as
     env.SCREENSHOTS,
     [
       { role: "user", content: older, timestamp: 1 },
-      answer,
-      { role: "user", content: [...first, ...second], timestamp: 4 },
+      { role: "user", content: [...first, ...second], timestamp: 2 },
       {
         role: "toolResult",
         toolCallId: "call",
         toolName: "preview",
         content: shot,
         isError: false,
-        timestamp: 5,
+        timestamp: 3,
       },
     ],
     { bytes: 400, images: 1 },
@@ -191,13 +170,30 @@ it("always hydrates unanswered user and tool-result images, past the budget", as
 
   expect(run.map((message) => message.content)).toEqual([
     [{ type: "text", text: omittedImage(older[0].data) }],
-    answer.content,
     [image(1), image(2)],
-    [image(3)],
+    [{ type: "text", text: omittedImage(shot[0].data) }],
   ]);
+
+  const roomy = await resolveAttachments(
+    env.SCREENSHOTS,
+    [
+      { role: "user", content: [...first], timestamp: 2 },
+      {
+        role: "toolResult",
+        toolCallId: "call",
+        toolName: "preview",
+        content: shot,
+        isError: false,
+        timestamp: 3,
+      },
+    ],
+    { bytes: 650, images: 2 },
+  );
+
+  expect(roomy.map((message) => message.content)).toEqual([[image(1)], [image(3)]]);
 });
 
-it("only replaces a missing tool screenshot after an assistant has responded to it", async () => {
+it("replaces a missing historical tool screenshot but refuses a required one", async () => {
   const [shot] = await storeImages(env.SCREENSHOTS, [
     { mimeType: "image/png", data: btoa("tool screenshot") },
   ]);
@@ -212,12 +208,15 @@ it("only replaces a missing tool screenshot after an assistant has responded to 
   };
 
   await env.SCREENSHOTS.delete(shot.data.slice(5));
-  await expect(resolveAttachments(env.SCREENSHOTS, [tool])).rejects.toBeInstanceOf(
-    MissingPromptImage,
-  );
+  await expect(resolveAttachments(env.SCREENSHOTS, [tool])).rejects.toMatchObject({
+    source: "toolResult",
+    message: new MissingRequiredImage("toolResult").message,
+  });
   const prompt: Message = { role: "user", content: "Continue", timestamp: 4 };
 
-  expect(await resolveAttachments(env.SCREENSHOTS, [tool, answer, prompt])).toEqual([
+  expect(
+    await resolveAttachments(env.SCREENSHOTS, [tool, prompt], { isCurrentImage: () => false }),
+  ).toEqual([
     {
       ...tool,
       content: [
@@ -227,7 +226,6 @@ it("only replaces a missing tool screenshot after an assistant has responded to 
         },
       ],
     },
-    answer,
     prompt,
   ]);
   expect(tool.content).toEqual([shot]);
@@ -258,8 +256,7 @@ it("budgets PDFs with screenshots by bytes and pages, keeps the prompt's, and le
   const messages: Message[] = [
     { role: "user", content: [old], timestamp: 1 },
     { role: "user", content: [shot, recent], timestamp: 2 },
-    answer,
-    { role: "user", content: [{ type: "text", text: "Compare" }, prompt], timestamp: 4 },
+    { role: "user", content: [{ type: "text", text: "Compare" }, prompt], timestamp: 3 },
   ];
 
   const paged = await resolveAttachments(env.SCREENSHOTS, messages);
@@ -267,7 +264,6 @@ it("budgets PDFs with screenshots by bytes and pages, keeps the prompt's, and le
   expect(paged.map((message) => message.content)).toEqual([
     [{ type: "text", text: omittedDocument("old.pdf") }],
     [{ type: "image", mimeType: "image/png", data: btoa("s") }, recent],
-    answer.content,
     [{ type: "text", text: "Compare" }, prompt],
   ]);
 
@@ -279,7 +275,6 @@ it("budgets PDFs with screenshots by bytes and pages, keeps the prompt's, and le
       { type: "text", text: omittedImage(shot.data) },
       { type: "text", text: omittedDocument("recent.pdf") },
     ],
-    answer.content,
     [{ type: "text", text: "Compare" }, prompt],
   ]);
 

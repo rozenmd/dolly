@@ -1541,6 +1541,46 @@ it.each(["head", "get"] as const)(
   },
 );
 
+it("lets an unrelated prompt proceed after a missing image refused the previous run", async () => {
+  const id = await claudeSession();
+
+  const requests = capturePolicyPayloads(() =>
+    claude([{ type: "text", text: "Follow-up answered" }], "end_turn"),
+  );
+
+  await runInDurableObject(await agentFor(env, id), (agent) => {
+    vi.spyOn(agent["env"].SCREENSHOTS, "head").mockResolvedValueOnce(null);
+  });
+
+  await promptWithImages(id, "Refused image input", btoa("image fixture"));
+  await expect
+    .poll(async () => live(await readSession(id))?.runFailure?.detail)
+    .toBe(
+      "An image attached to this prompt is no longer available. No model request was made. Attach the image again or remove it.",
+    );
+  expect(requests).toHaveLength(0);
+  const [object] = (await env.SCREENSHOTS.list()).objects;
+
+  await env.SCREENSHOTS.delete(object.key);
+  await prompt(id, "Unrelated question");
+  await finished(id, "Follow-up answered");
+  expect(requests).toHaveLength(1);
+  expect(requests[0].messages).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        role: "user",
+        content: [
+          expect.objectContaining({ type: "text", text: "Refused image input" }),
+          expect.objectContaining({
+            type: "text",
+            text: "[Dolly: an image attached earlier in this conversation is no longer available.]",
+          }),
+        ],
+      }),
+    ]),
+  );
+});
+
 it("refuses an unanswered image steer even when a text steer follows it at the same boundary", async () => {
   const id = await claudeSession();
   const gate = Promise.withResolvers<void>();
@@ -1746,11 +1786,11 @@ it("stops during attachment backoff without retrying or calling the model", asyn
   }
 });
 
-it("aborts an in-flight attachment retry before the R2 read settles", async () => {
+it("aborts an in-flight image retry and does not let that image poison the next run", async () => {
   const id = await claudeSession();
 
   const requests = capturePolicyPayloads(() =>
-    claude([{ type: "text", text: "Unexpected answer" }], "end_turn"),
+    claude([{ type: "text", text: "Follow-up answered" }], "end_turn"),
   );
 
   const held = Promise.withResolvers<null>();
@@ -1780,6 +1820,26 @@ it("aborts an in-flight attachment retry before the R2 read settles", async () =
   } finally {
     held.resolve(null);
   }
+
+  const [object] = (await env.SCREENSHOTS.list()).objects;
+  await env.SCREENSHOTS.delete(object.key);
+  await prompt(id, "Unrelated question");
+  await finished(id, "Follow-up answered");
+  expect(requests).toHaveLength(1);
+  expect(requests[0].messages).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        role: "user",
+        content: [
+          expect.objectContaining({ type: "text", text: "Review this image" }),
+          expect.objectContaining({
+            type: "text",
+            text: "[Dolly: an image attached earlier in this conversation is no longer available.]",
+          }),
+        ],
+      }),
+    ]),
+  );
 });
 
 it("does not retry an image GET after using its one retry to recover HEAD", async () => {

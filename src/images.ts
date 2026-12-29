@@ -122,7 +122,13 @@ async function readImage<T>(
   }
 }
 
-export class MissingPromptImage extends Error {}
+type ImageMessage = Extract<Message, { role: "user" | "toolResult" }>;
+
+export class MissingRequiredImage extends Error {
+  constructor(readonly source: ImageMessage["role"]) {
+    super("Screenshot is missing from R2");
+  }
+}
 
 async function headAttachment(bucket: R2Bucket, key: string, signal: AbortSignal | undefined) {
   signal?.throwIfAborted();
@@ -147,19 +153,22 @@ async function headAttachment(bucket: R2Bucket, key: string, signal: AbortSignal
 export async function resolveAttachments(
   bucket: R2Bucket,
   messages: readonly Message[],
-  options: Partial<typeof DEFAULT_BUDGET> & { signal?: AbortSignal } = {},
+  options: Partial<typeof DEFAULT_BUDGET> & {
+    signal?: AbortSignal;
+    isCurrentImage?: (message: ImageMessage) => Promise<boolean> | boolean;
+  } = {},
 ): Promise<Message[]> {
   let { bytes, images, total, pages } = { ...DEFAULT_BUDGET, ...options };
-  const { signal } = options;
+  const { signal, isCurrentImage } = options;
 
   const resolved = [...messages];
   const newestUser = resolved.findLastIndex((message) => message.role === "user");
-  const answered = resolved.findLastIndex((message) => message.role === "assistant");
   let full = false;
   let missingImages = 0;
 
-  const missing = (required: boolean): TextContent => {
-    if (required) throw new MissingPromptImage("Screenshot is missing from R2");
+  const missing = async (message: ImageMessage): Promise<TextContent> => {
+    if (isCurrentImage === undefined || (await isCurrentImage(message)))
+      throw new MissingRequiredImage(message.role);
     missingImages += 1;
 
     return {
@@ -191,15 +200,18 @@ export async function resolveAttachments(
     return block;
   };
 
-  const hydrate = async (block: Block, index: number, user: boolean): Promise<Block> => {
-    if (block.type === "text") return user ? await document(block, index === newestUser) : block;
+  const hydrate = async (
+    block: Block,
+    message: ImageMessage,
+    required: boolean,
+  ): Promise<Block> => {
+    if (block.type === "text")
+      return message.role === "user" ? await document(block, required) : block;
 
     if (!block.data.startsWith("r2://")) return block;
 
     if (!Schema.is(ScreenshotReference)(block.data))
       throw new Error("Invalid screenshot reference");
-
-    const required = index > answered;
 
     if (!required && (full || images <= 0)) {
       full = true;
@@ -226,7 +238,7 @@ export async function resolveAttachments(
 
     const head = await load(() => bucket.head(key));
 
-    if (head.kind === "missing") return missing(required);
+    if (head.kind === "missing") return missing(message);
 
     if (!required && head.value.size > Math.min(bytes, total)) {
       full = true;
@@ -241,7 +253,7 @@ export async function resolveAttachments(
       return object === null ? null : Buffer.from(await object.arrayBuffer()).toString("base64");
     });
 
-    if (body.kind === "missing") return missing(required);
+    if (body.kind === "missing") return missing(message);
     bytes -= head.value.size;
     total -= head.value.size;
     images -= 1;
@@ -261,7 +273,7 @@ export async function resolveAttachments(
     const content: Block[] = [];
 
     for (let block = message.content.length - 1; block >= 0; block -= 1)
-      content.unshift(await hydrate(message.content[block], index, message.role === "user"));
+      content.unshift(await hydrate(message.content[block], message, index === newestUser));
 
     resolved[index] = message.role === "user" ? { ...message, content } : { ...message, content };
   };
