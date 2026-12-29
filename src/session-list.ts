@@ -180,6 +180,7 @@ async function summarizeTranscript(
   redaction: string,
 
   preloaded?: TranscriptSummary | null,
+  work?: SessionListWork,
 ): Promise<TranscriptSummary | undefined> {
   if (tip === undefined) return undefined;
   const key = transcriptSummaryKey(conversation.id);
@@ -187,7 +188,13 @@ async function summarizeTranscript(
   const saved =
     preloaded === undefined ? await storage.get<TranscriptSummary>(key) : (preloaded ?? undefined);
 
-  if (saved?.tip === tip && saved.redaction === redaction) return saved;
+  if (saved?.tip === tip && saved.redaction === redaction) {
+    if (work) work.summaryCacheHits++;
+
+    return saved;
+  }
+
+  if (work) work.summaryCacheMisses++;
 
   let title = saved?.redaction === redaction ? saved.title : "";
   let history: Cursor | undefined;
@@ -199,6 +206,8 @@ async function summarizeTranscript(
       history,
       BACKGROUND_CONTEXT,
     );
+
+    if (work) work.summaryEntriesRead += entries.items.length;
 
     for (const entry of entries.items) {
       const prompt = entry.model?.find((message) => message.role === "user");
@@ -255,6 +264,8 @@ async function summarizeTranscript(
       pullRequest = findPullRequest(boundary < 0 ? page.items : page.items.slice(0, boundary));
       checkingPull = !pullRequest && boundary < 0;
     }
+
+    if (work) work.summaryEntriesRead += page.items.length;
 
     scanned += page.items.length;
     cursor = page.next;
@@ -334,6 +345,15 @@ export async function redactionFingerprint(secrets: readonly string[]) {
   return Array.from(new Uint8Array(digest)).join(",");
 }
 
+export type SessionListWork = {
+  sessionsEnumerated: number;
+  rowsBuilt: number;
+  summaryCacheHits: number;
+  summaryCacheMisses: number;
+  summaryEntriesRead: number;
+  storedRowsSelected: number;
+};
+
 export type SessionRowContext = {
   harness: Harness;
   storage: DurableObjectStorage;
@@ -361,6 +381,7 @@ export type SessionRowContext = {
   fill?: boolean;
 
   state: { mutated: boolean };
+  work?: SessionListWork | undefined;
 };
 
 export type RowPreload = {
@@ -447,6 +468,7 @@ export async function buildSessionRow(
     secrets,
     ctx.redaction,
     "summary" in preload ? preload.summary : undefined,
+    ctx.work,
   );
 
   const [agent, workspace, automation, activity] = await Promise.all([
@@ -602,6 +624,8 @@ export async function buildSessionRow(
     ...(attention && { attention }),
   };
 
+  if (ctx.work) ctx.work.rowsBuilt++;
+
   return {
     conversationId: String(conversationId),
 
@@ -646,6 +670,7 @@ export async function listSessions(
   remote?: RemoteSessionsView,
 
   now = Date.now(),
+  work?: SessionListWork,
 ): Promise<{
   sessions: SavedSession[];
 
@@ -696,6 +721,7 @@ export async function listSessions(
     backfill,
     pending,
     state,
+    work,
   };
 
   const built: BuiltSessionRow[] = [];
@@ -718,6 +744,8 @@ export async function listSessions(
 
       return { records, next: page.next };
     }, BACKGROUND_CONTEXT);
+
+    if (work) work.sessionsEnumerated += page.records.length;
 
     const metadataByKey = await getMany<SessionMetadata>(
       storage,

@@ -8,6 +8,7 @@ import {
 } from "./task-state";
 import type { TaskMode } from "./task-boundary";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { Buffer } from "node:buffer";
 import { DurableObject } from "cloudflare:workers";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -561,6 +562,7 @@ import {
   runningSessions,
   withWorkspaces,
   type SessionListCounts,
+  type SessionListWork,
   type SessionRowContext,
 } from "./session-list";
 import {
@@ -2285,6 +2287,31 @@ type SessionListSnapshot = {
   reason?: string;
 };
 
+type ListDiagnostics = {
+  handlerEntryAtMs: number;
+  baseline: "not_checked" | "no_baseline" | "within_limit" | "older_than_limit";
+  baselineAgeMs: number | null;
+  work: SessionListWork;
+};
+
+const listDiagnostics = (
+  handlerEntryAtMs: number,
+  baseline: ListDiagnostics["baseline"] = "not_checked",
+  baselineAgeMs: number | null = null,
+): ListDiagnostics => ({
+  handlerEntryAtMs,
+  baseline,
+  baselineAgeMs,
+  work: {
+    sessionsEnumerated: 0,
+    rowsBuilt: 0,
+    summaryCacheHits: 0,
+    summaryCacheMisses: 0,
+    summaryEntriesRead: 0,
+    storedRowsSelected: 0,
+  },
+});
+
 type ListGlobals = {
   secrets: readonly string[];
   redaction: string;
@@ -2375,6 +2402,8 @@ const StreamAttachment = Schema.Struct({
 
 type StreamConversation = NonNullable<Awaited<ReturnType<Harness["conversation"]>>>;
 
+type StreamOpen = { handlerEntryAtMs: number; upgradeSignInIoMs: number };
+
 type FallbackReturn = {
   returned: boolean;
 
@@ -2432,6 +2461,9 @@ export class Agent extends DurableObject<Env> {
   private readonly instructionAudiences = new Map<ConversationId, Audience>();
   private readonly requestEpochs = new Map<ConversationId, RequestEpochSlot>();
 
+  private readonly bootId: string;
+  private readonly instanceStartedAt: number;
+  private initGateIoMs: number | null = null;
   private readonly rows: RowsMeter;
   private models!: ReturnType<typeof createModels>;
   private readonly credentials: Credentials;
@@ -3186,7 +3218,9 @@ export class Agent extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
 
-    this.rows = new RowsMeter(ctx.storage);
+    this.instanceStartedAt = Date.now();
+    this.bootId = crypto.randomUUID();
+    this.rows = new RowsMeter(ctx.storage, (at) => this.instanceMarker(at));
 
     this.credentials = new Credentials(ctx.storage, () => this.redaction?.invalidate());
     this.redaction =
@@ -3253,12 +3287,16 @@ export class Agent extends DurableObject<Env> {
       storage: ctx.storage,
       screenshots: env.SCREENSHOTS,
     });
+    const gateStartedAt = Date.now();
+
     void ctx
       .blockConcurrencyWhile(() =>
         this.rows.scope("initialize", () => Effect.runPromise(this.initialize())),
       )
-      .then(() =>
-        this.rows.scope("initialize", () => {
+      .then(() => {
+        this.initGateIoMs = Math.max(0, Date.now() - gateStartedAt);
+
+        return this.rows.scope("initialize", () => {
           if (this.role === "owner") this.sessionsFeed.resume();
 
           ctx.waitUntil(Effect.runPromise(this.resumeInterrupts()));
@@ -3286,8 +3324,17 @@ export class Agent extends DurableObject<Env> {
             );
 
           return this.resumeStreams();
-        }),
-      );
+        });
+      });
+  }
+
+  private instanceMarker(at = Date.now()) {
+    return {
+      bootId: this.bootId,
+      instanceAgeMs: Math.max(0, at - this.instanceStartedAt),
+      initGateIoMs: this.initGateIoMs,
+      role: this.role,
+    };
   }
 
   private async migrationDone(key: string) {
@@ -20470,9 +20517,16 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessions() {
+    const handlerEntryAtMs = Date.now();
+
     this.ownerOnly();
 
-    const { sessions, mutated, mutationCause } = await this.buildSessions("all");
+    const { sessions, mutated, mutationCause } = await this.buildSessions(
+      "all",
+      undefined,
+      false,
+      listDiagnostics(handlerEntryAtMs),
+    );
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
@@ -20480,16 +20534,24 @@ export class Agent extends DurableObject<Env> {
   }
 
   async sessionRow(id: string) {
-    return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id));
+    const handlerEntryAtMs = Date.now();
+
+    return this.rows.scopeOuter("route:sessions", () => this.buildSessionRow(id, handlerEntryAtMs));
   }
 
-  private async buildSessionRow(raw: string) {
+  private async buildSessionRow(raw: string, handlerEntryAtMs: number) {
     if (this.role === "session") return await this.buildOwnRow(raw);
 
     this.ownerOnly();
 
     const id = canonicalSessionId(raw);
-    const { sessions, mutated, mutationCause } = await this.buildSessions("all", id);
+
+    const { sessions, mutated, mutationCause } = await this.buildSessions(
+      "all",
+      id,
+      false,
+      listDiagnostics(handlerEntryAtMs),
+    );
 
     if (mutated) this.sessionsVersionBump(mutationCause ?? "read_migration");
 
@@ -20554,7 +20616,11 @@ export class Agent extends DurableObject<Env> {
     body?: string;
     counts: SessionListCounts;
   }> {
-    return this.rows.scopeOuter("route:sessions", () => this.pageSessions(scope, validators));
+    const handlerEntryAtMs = Date.now();
+
+    return this.rows.scopeOuter("route:sessions", () =>
+      this.pageSessions(scope, validators, handlerEntryAtMs),
+    );
   }
 
   private async instructionAddress(
@@ -20605,11 +20671,21 @@ export class Agent extends DurableObject<Env> {
   }
 
   async instructionLeaders(): Promise<InstructionLeader[]> {
+    const handlerEntryAtMs = Date.now();
+
     this.ownerOnly();
 
     return this.rows.scopeOuter("route:sessions", async () => {
       const chief = await this.chiefRecord();
-      const { sessions } = await this.readSessions("all", undefined, false, "editor");
+
+      const { sessions } = await this.readSessions(
+        "all",
+        undefined,
+        false,
+        listDiagnostics(handlerEntryAtMs),
+        "editor",
+      );
+
       const leaders: InstructionLeader[] = [];
 
       for (const row of sessions) {
@@ -20648,7 +20724,8 @@ export class Agent extends DurableObject<Env> {
 
   private async pageSessions(
     scope: SessionScope,
-    validators?: number | number[],
+    validators: number | number[] | undefined,
+    handlerEntryAtMs: number,
   ): Promise<{
     version: number;
     notModified: boolean;
@@ -20676,9 +20753,17 @@ export class Agent extends DurableObject<Env> {
     if (conditional && held && Date.now() - held.builtAt < SESSIONS_TRUST_MS && !due && !verify)
       return { version, notModified: true, counts: held.counts };
 
-    const authoritative = cold || !!(held && Date.now() - held.builtAt >= SESSIONS_TRUST_MS);
+    const baselineAgeMs = held ? Date.now() - held.builtAt : null;
+    const stale = baselineAgeMs !== null && baselineAgeMs >= SESSIONS_TRUST_MS;
+    const authoritative = cold || stale;
 
-    const built = await this.buildSessions(scope, undefined, authoritative);
+    const diagnostics = listDiagnostics(
+      handlerEntryAtMs,
+      baselineAgeMs === null ? "no_baseline" : stale ? "older_than_limit" : "within_limit",
+      baselineAgeMs === null ? null : Math.max(0, baselineAgeMs),
+    );
+
+    const built = await this.buildSessions(scope, undefined, authoritative, diagnostics);
     const buildMs = performance.now() - started;
     const { sessions, counts, mutated, mutationCause, expiresAt } = built;
 
@@ -20760,6 +20845,7 @@ export class Agent extends DurableObject<Env> {
         proofMs: Math.max(0, Math.round(proofAt - encodedAt)),
         totalMs: this.elapsedMs(started),
         notModified,
+        ...this.listDiagnosticFields(diagnostics),
       });
 
     return notModified
@@ -20767,8 +20853,17 @@ export class Agent extends DurableObject<Env> {
       : { version, body, counts, notModified, reason, bump: bump() };
   }
 
-  private async buildSessions(scope: SessionScope, only?: string, authoritative = false) {
-    const built = await this.readSessions(scope, only, authoritative);
+  private listDiagnosticFields({ work, ...baseline }: ListDiagnostics) {
+    return { ...baseline, ...work, ...this.instanceMarker() };
+  }
+
+  private async buildSessions(
+    scope: SessionScope,
+    only?: string,
+    authoritative = false,
+    diagnostics = listDiagnostics(Date.now()),
+  ) {
+    const built = await this.readSessions(scope, only, authoritative, diagnostics);
 
     if (this.nextListExpiry !== built.expiresAt) {
       this.nextListExpiry = built.expiresAt;
@@ -20784,6 +20879,7 @@ export class Agent extends DurableObject<Env> {
     scope: SessionScope,
     only: string | undefined,
     authoritative: boolean,
+    diagnostics: ListDiagnostics,
     mode: "normal" | "editor" = "normal",
   ) {
     const started = performance.now();
@@ -20806,9 +20902,10 @@ export class Agent extends DurableObject<Env> {
         globals,
         now,
         ready ? "authoritative" : "not_ready",
+        diagnostics.work,
       );
     } else {
-      built = await this.storedSessions(scope, only, globals, now);
+      built = await this.storedSessions(scope, only, globals, now, diagnostics.work);
     }
 
     if (mode === "normal") this.scheduleSessionListMaintenance(globals);
@@ -20823,6 +20920,7 @@ export class Agent extends DurableObject<Env> {
       ready,
       dirty: this.sessionList.dirtyCount(),
       ms: this.elapsedMs(started),
+      ...this.listDiagnosticFields(diagnostics),
     });
 
     return this.chiefRows(built, globals);
@@ -20860,6 +20958,7 @@ export class Agent extends DurableObject<Env> {
     globals: ListGlobals,
     now = Date.now(),
     reason = "live",
+    work?: SessionListWork,
   ): Promise<SessionListSnapshot> {
     const upto = this.sessionList.dirtySnapshot();
     const remote = await this.remoteSessionFacts();
@@ -20875,6 +20974,7 @@ export class Agent extends DurableObject<Env> {
       globals.chiefTitle,
       remote,
       now,
+      work,
     );
 
     const cached = new Map<string, CachedPullSummary>();
@@ -20918,6 +21018,7 @@ export class Agent extends DurableObject<Env> {
     only: string | undefined,
     globals: ListGlobals,
     now = Date.now(),
+    work?: SessionListWork,
   ): Promise<SessionListSnapshot> {
     const running = await this.runningIds();
 
@@ -20929,17 +21030,17 @@ export class Agent extends DurableObject<Env> {
 
     if (dirtyBudget > 0) this.sessionList.markExpired(now, dirtyBudget);
 
-    if (only !== undefined) return this.storedRow(only, globals, now);
+    if (only !== undefined) return this.storedRow(only, globals, now, work);
 
     const dirty = this.sessionList.dirtyCount();
 
     if (dirty > DIRTY_LIMIT)
-      return await this.liveSessions(scope, only, globals, now, "dirty_over_limit");
+      return await this.liveSessions(scope, only, globals, now, "dirty_over_limit", work);
 
     let mutated = false;
 
     if (dirty > 0) {
-      const pass = await this.beginPass(globals, true);
+      const pass = await this.beginPass(globals, true, work);
 
       await this.sessionList.rebuildDirty(
         this.sessionsVersion,
@@ -20951,7 +21052,7 @@ export class Agent extends DurableObject<Env> {
       mutated = pass.state.mutated;
 
       if (this.sessionList.dirtyCount() > 0) {
-        const live = await this.liveSessions(scope, only, globals, now, "dirty_race");
+        const live = await this.liveSessions(scope, only, globals, now, "dirty_race", work);
 
         return {
           ...live,
@@ -20963,6 +21064,8 @@ export class Agent extends DurableObject<Env> {
 
     const remote = await this.remoteSessionFacts();
     const served = this.sessionList.serve(scope, remote);
+
+    if (work) work.storedRowsSelected += served.entries.length;
 
     const sessions = assembleServed(served, globals.chief?.session);
     const cached = new Map<string, CachedPullSummary>();
@@ -20986,17 +21089,18 @@ export class Agent extends DurableObject<Env> {
     only: string,
     globals: ListGlobals,
     now: number,
+    work?: SessionListWork,
   ): Promise<SessionListSnapshot> {
     const conversationId = await this.conversationOf(only);
     const upto = this.sessionList.dirtySnapshot();
-    const pass = await this.beginPass(globals, true);
+    const pass = await this.beginPass(globals, true, work);
     const built = conversationId !== undefined && (await this.buildStoredRow(conversationId, pass));
 
     if (
       built &&
       !this.sessionList.putRebuilt(built, this.sessionsVersion, globals.redaction, upto)
     ) {
-      const live = await this.liveSessions("all", only, globals, now, "deep_link_race");
+      const live = await this.liveSessions("all", only, globals, now, "deep_link_race", work);
 
       return { ...live, mutated: live.mutated || pass.state.mutated };
     }
@@ -21165,7 +21269,7 @@ export class Agent extends DurableObject<Env> {
     return isLocalConversationId(id) ? (Number(id) as ConversationId) : undefined;
   }
 
-  private async beginPass(globals: ListGlobals, boundedAliases = false) {
+  private async beginPass(globals: ListGlobals, boundedAliases = false, work?: SessionListWork) {
     const state = { mutated: false };
 
     const pass: SessionRowContext = {
@@ -21184,6 +21288,7 @@ export class Agent extends DurableObject<Env> {
       backfill: !(await this.ctx.storage.get(PROMPTED_BACKFILL_KEY)),
       pending: (id) => this.pendingWork(id),
       state,
+      work,
     };
 
     return pass;
@@ -21195,6 +21300,8 @@ export class Agent extends DurableObject<Env> {
 
   private async buildStoredRow(conversationId: ConversationId, pass?: SessionRowContext) {
     const context = pass ?? (await this.beginPass(await this.listGlobals(), true));
+
+    if (context.work) context.work.sessionsEnumerated++;
 
     return (await buildSessionRow(context, conversationId)) ?? null;
   }
@@ -25056,7 +25163,9 @@ export class Agent extends DurableObject<Env> {
   }
 
   override async fetch(request: Request) {
-    return this.rows.scope("websocket", () => this.acceptSocket(request));
+    const handlerEntryAtMs = Date.now();
+
+    return this.rows.scope("websocket", () => this.acceptSocket(request, handlerEntryAtMs));
   }
 
   private readonly pendingSocketUpgrades = new Map<string, { count: number }>();
@@ -25090,7 +25199,7 @@ export class Agent extends DurableObject<Env> {
     }
   }
 
-  private async acceptSocket(request: Request) {
+  private async acceptSocket(request: Request, handlerEntryAtMs: number) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
 
@@ -25109,8 +25218,13 @@ export class Agent extends DurableObject<Env> {
 
     if (Option.isNone(conversation)) return new Response("Session not found", { status: 404 });
 
+    const signInStartedAt = Date.now();
+
     return this.openSignedSocket(sid, () =>
-      this.acceptStream(request, id, sid, conversation.value),
+      this.acceptStream(request, id, sid, conversation.value, {
+        handlerEntryAtMs,
+        upgradeSignInIoMs: sid === undefined ? 0 : Math.max(0, Date.now() - signInStartedAt),
+      }),
     );
   }
 
@@ -25119,6 +25233,7 @@ export class Agent extends DurableObject<Env> {
     id: string,
     sid: string | undefined,
     conversation: StreamConversation,
+    opened: StreamOpen,
   ) {
     const { 0: client, 1: server } = new WebSocketPair();
 
@@ -25132,7 +25247,7 @@ export class Agent extends DurableObject<Env> {
     );
 
     try {
-      await this.stream(server, conversation);
+      await this.stream(server, conversation, opened);
     } catch (error) {
       closeSocket(server, 1011, "Session stream ended");
       throw error;
@@ -25143,14 +25258,26 @@ export class Agent extends DurableObject<Env> {
 
   readonly streams = new Map<WebSocket, () => void>();
 
-  private async stream(socket: WebSocket, conversation: StreamConversation) {
+  private readonly streamViews = new Map<ConversationId, number>();
+
+  private async stream(socket: WebSocket, conversation: StreamConversation, opened?: StreamOpen) {
+    const existingStreamView = this.streamViews.has(conversation.id);
     const view = await conversation.watch(BACKGROUND_CONTEXT, await promptWindow(conversation));
+
+    this.streamViews.set(conversation.id, (this.streamViews.get(conversation.id) ?? 0) + 1);
+
     let stopped = false;
 
     const stop = () => {
       if (stopped) return;
       stopped = true;
       this.streams.delete(socket);
+
+      const watching = this.streamViews.get(conversation.id) ?? 0;
+
+      if (watching > 1) this.streamViews.set(conversation.id, watching - 1);
+      else this.streamViews.delete(conversation.id);
+
       this.ctx.waitUntil(view.stop());
     };
 
@@ -25160,12 +25287,31 @@ export class Agent extends DurableObject<Env> {
       closeSocket(socket, 1011, "Session stream ended");
     };
 
-    const send = async (value: ConversationView) => {
+    const send = async (value: ConversationView, first?: StreamOpen) => {
       const text = await Effect.runPromise(
         this.serializeTranscript(await this.withQueueOwners(conversation.id, value)),
       );
 
-      if (!stopped) this.signIns.send([socket], text);
+      if (stopped) return;
+
+      if (first === undefined) this.signIns.send([socket], text);
+      else
+        this.signIns.send([socket], text, {
+          onSent: (frameSignInIoMs) => {
+            const at = Date.now();
+
+            console.info("session_stream_first_frame", {
+              event: "session_stream_first_frame",
+              ...first,
+              upgradeToFirstFrameIoMs: Math.max(0, at - first.handlerEntryAtMs),
+              frameSignInIoMs,
+              entries: value.entries.length,
+              bytes: Buffer.byteLength(text),
+              existingStreamView,
+              ...this.instanceMarker(at),
+            });
+          },
+        });
     };
 
     this.streams.get(socket)?.();
@@ -25173,7 +25319,7 @@ export class Agent extends DurableObject<Env> {
     void view.closed.then(fail);
 
     try {
-      await send(view.value);
+      await send(view.value, opened);
       view.start(async (change) => {
         if (change.kind !== "value") {
           fail();
