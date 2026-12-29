@@ -640,7 +640,10 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
           "parameters",
           {
             type: "object",
-            properties: { prompt: { type: "string" }, model: { type: "string" } },
+            properties: {
+              prompt: { type: "string" },
+              speed: { type: "string" },
+            },
             required: ["prompt"],
             additionalProperties: false,
           },
@@ -699,7 +702,27 @@ it("re-sends spawn_task's current declaration to an existing Claude session afte
     | { properties: unknown; required?: readonly string[] }
     | undefined;
 
-  expect(Object.keys(redefined[0]?.input_schema.properties ?? {})).not.toContain("model");
+  expect(Object.keys(redefined[0]?.input_schema.properties ?? {}).sort()).toEqual([
+    "branch",
+    "isolatedWorktree",
+    "issue",
+    "mode",
+    "model",
+    "prompt",
+    "repo",
+  ]);
+  expect(redefined[0]?.input_schema.required).not.toContain("model");
+
+  const description = redefined[0]?.description ?? "";
+  expect(description).toMatch(/optional.*model|model.*optional/i);
+  expect(description).toMatch(/owner.*(?:ask|request|name|specif)/i);
+  expect(description).toMatch(/exact.*(?:model|id)/i);
+  expect(description).toMatch(/unknown|invalid|unavailable/i);
+  expect(description).toMatch(/(?:accepted|available|valid|supported).*id|list.*(?:model|id)/i);
+
+  for (const choice of [/effort/i, /speed/i, /auto[- ]?fallback/i])
+    expect(description).toMatch(choice);
+
   expect(redefined[0]?.description).toBe(current?.description);
   expect(redefined[0]?.input_schema.properties).toEqual(parameters?.properties);
   expect(redefined[0]?.input_schema.required).toEqual(parameters?.required);

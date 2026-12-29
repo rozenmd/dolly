@@ -704,38 +704,65 @@ it("accepts a Go worker model only while the account's list allows it", async ()
   ).toBe(409);
 }, 20_000);
 
-it("refuses a spawn_task that names a model, even one the account's list allows, and creates no child", async () => {
-  await saveKey(["kimi-k3.1-pro", "glm-5.3"]);
-  const bodies: string[] = [];
+it.each([false, true])(
+  "limits per-task model selection to the account's Go list (listed=%s)",
+  async (listed) => {
+    await saveKey(["kimi-k3.1-pro", "qwen3.8-max", ...(listed ? ["glm-5.3"] : [])]);
+    const parentBodies: string[] = [];
+    let childBody = "";
 
-  mockFetch(async (input, init) => {
-    bodies.push(Schema.is(Schema.String)(init?.body) ? init.body : "");
+    mockFetch(async (_, init) => {
+      const body = Schema.is(Schema.String)(init?.body) ? init.body : "";
 
-    return bodies.length === 1
-      ? completion({
-          tool: "spawn_task",
-          args: { prompt: "Worker job", model: "opencode-go/glm-5.3" },
+      if (!body.includes("Delegate to GLM")) {
+        if (body.includes("Worker job")) childBody = body;
+
+        return completion({ text: "Worker complete." });
+      }
+
+      parentBodies.push(body);
+
+      return parentBodies.length === 1
+        ? completion({
+            tool: "spawn_task",
+            args: { prompt: "Worker job", model: "opencode-go/glm-5.3" },
+          })
+        : completion({ text: "Parent complete." });
+    });
+
+    const { id } = await (
+      await call("/sessions", "POST", { model: "opencode-go/kimi-k3.1-pro" })
+    ).json<{ id: string }>();
+
+    expect(
+      (
+        await call(`/sessions/${id}/messages`, "POST", {
+          content: "Delegate to GLM",
+          requestId: crypto.randomUUID(),
         })
-      : completion({ text: "Could not spawn." });
-  });
+      ).status,
+    ).toBe(202);
 
-  const { id } = await (
-    await call("/sessions", "POST", { model: "opencode-go/kimi-k3.1-pro" })
-  ).json<{ id: string }>();
+    await expect
+      .poll(async () => JSON.stringify(await read(id)), { timeout: 6000 })
+      .toContain("Parent complete.");
 
-  await call(`/sessions/${id}/messages`, "POST", {
-    content: "Delegate to GLM",
-    requestId: crypto.randomUUID(),
-  });
+    const children = await (await call(`/sessions/${id}/children`)).json<{ total: number }>();
 
-  await expect
-    .poll(async () => JSON.stringify(await read(id)), { timeout: 6000 })
-    .toContain("Could not spawn.");
-
-  expect(bodies[1]).toContain("spawn_task refused");
-  expect(bodies[1]).not.toContain("Spawned task");
-  expect((await (await call(`/sessions/${id}/children`)).json<{ total: number }>()).total).toBe(0);
-});
+    if (listed) {
+      expect(parentBodies[1]).toContain("Spawned task");
+      expect(children.total).toBe(1);
+      await expect.poll(() => childBody).toMatch(/"model"\s*:\s*"glm-5\.3"/);
+    } else {
+      expect(parentBodies[1]).toContain("spawn_task refused");
+      expect(parentBodies[1]).not.toContain("Spawned task");
+      expect(parentBodies[1]).toContain("opencode-go/kimi-k3.1-pro");
+      expect(parentBodies[1]).toContain("opencode-go/qwen3.8-max");
+      expect(parentBodies[1]).not.toContain("opencode-go/qwen3.8-flash");
+      expect(children.total).toBe(0);
+    }
+  },
+);
 
 it("refuses a send_to_session follow-up to a child on a Go model the list no longer allows", async () => {
   await saveKey(["kimi-k3.1-pro", "glm-5.3"]);

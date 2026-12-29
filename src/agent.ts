@@ -101,6 +101,7 @@ import {
   notOwnTask,
   REMOTE_STOP_LOOKUPS,
   remoteChildrenOf,
+  MAX_SPAWN_MODEL_ID_LENGTH,
   resolveWorkerSettings,
   SessionIndex,
   transcriptTail,
@@ -3126,11 +3127,31 @@ export class Agent extends DurableObject<Env> {
     workerSettings: (id) => this.workerSettings(id),
 
     ownSettings: (id) => this.ownSettings(id),
-    modelUnavailable: (model) =>
+    modelUnavailable: (model, listAccepted) =>
       Effect.runPromise(
         this.modelAccess.pipe(
-          Effect.map(({ connected, goModels }) => modelUnavailable(model, connected, goModels)),
+          Effect.map(({ connected, goModels }) => {
+            const refused =
+              !listAccepted ||
+              (Predicate.isString(model) &&
+                model.length > 0 &&
+                model.length <= MAX_SPAWN_MODEL_ID_LENGTH)
+                ? modelUnavailable(model, connected, goModels)
+                : `The model must be an exact model id of at most ${MAX_SPAWN_MODEL_ID_LENGTH} characters.`;
+
+            if (!listAccepted || refused === undefined) return refused;
+
+            const accepted = SessionModel.members
+              .flatMap(({ literals }) => literals)
+              .filter((id) => modelAvailable(id, connected, goModels));
+
+            return `${refused} Accepted model ids: ${accepted.join(", ") || "none"}.`;
+          }),
         ),
+      ),
+    defaultThinkingLevel: () =>
+      Effect.runPromise(
+        this.storedDefaults().pipe(Effect.map((defaults) => defaults.thinkingLevel)),
       ),
     spawned: (id, createdAt, start) => this.recordChildStart(id, start, createdAt),
 

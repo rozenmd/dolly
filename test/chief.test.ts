@@ -819,7 +819,7 @@ function spawnTaskProperties(body: string) {
   return offered;
 }
 
-it("offers the chief, an orchestrator and an ordinary session a spawn_task with no model, effort or speed", async () => {
+it("offers the chief, an orchestrator and an ordinary session a spawn_task with model but no other worker settings", async () => {
   const [chief] = chiefOf(await list());
 
   const created = await SELF.fetch("https://worker/api/sessions", {
@@ -838,10 +838,53 @@ it("offers the chief, an orchestrator and an ordinary session a spawn_task with 
     await expect.poll(() => bodies.length).toBe(index + 1);
 
     expect(spawnTaskProperties(bodies[index] ?? "")).toEqual([
-      ["branch", "isolatedWorktree", "issue", "mode", "prompt", "repo"],
+      ["branch", "isolatedWorktree", "issue", "mode", "model", "prompt", "repo"],
     ]);
   }
 });
+
+it.each(["chief", "orchestrator"])(
+  "honors a per-task model from the %s's tool call",
+  async (role) => {
+    const [chief] = chiefOf(await list());
+    let parent = chief?.id ?? "";
+
+    if (role === "orchestrator") {
+      const created = await SELF.fetch("https://worker/api/sessions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ orchestrator: true }),
+      });
+
+      expect(created.status).toBe(201);
+      parent = (await created.json<{ id: string }>()).id;
+    }
+
+    expect(parent).not.toBe("");
+
+    const bodies = mockModel([
+      () => toolCall("spawn_task", { prompt: "Check a fixture", model: "gpt-6.2-sol" }),
+    ]);
+
+    await send(parent, "Delegate this fixture task");
+    await expect
+      .poll(() => list(), { timeout: 10_000 })
+      .toContainEqual(
+        expect.objectContaining({
+          parentId: parent,
+          model: "gpt-6.2-sol",
+        }),
+      );
+
+    const childInput = await requestWith(
+      bodies,
+      "You are a worker session delegated by another Dolly session",
+    );
+
+    expect(childInput).toContain('"model":"gpt-6.2-sol"');
+  },
+  20_000,
+);
 
 async function forgetChiefConversation() {
   return runInDurableObject(owner(), async (_, state) => {
