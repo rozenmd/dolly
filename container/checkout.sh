@@ -16,7 +16,7 @@ setup=$(mktemp -d "$root/setup.XXXXXX")
 trap 'rm -rf "$setup"' EXIT
 phase partial_fetch
 printf '%s\n' 'checkout: fresh'
-git init "$setup/repo"
+git init -q "$setup/repo"
 git -C "$setup/repo" remote add origin "$remote"
 # The default branch is fetched too, as origin/<default> and origin/HEAD, so `origin/main..HEAD`
 # and merge bases with it work even when the checkout is pinned to another branch or a commit.
@@ -24,6 +24,11 @@ workref=
 if test "${DOLLY_CHECKOUT_BASE_ONLY:-}" != 1; then workref="refs/heads/$branch"; fi
 advertised=$(git -C "$setup/repo" ls-remote --symref -- origin HEAD ${workref:+"$workref"})
 default=$(printf '%s\n' "$advertised" | sed -n 's|^ref: refs/heads/\(.*\)	HEAD$|\1|p')
+empty=
+if test -z "$advertised"; then
+  remaining=$(git -C "$setup/repo" ls-remote -- origin) || exit 1
+  if test -z "$remaining"; then empty=1; fi
+fi
 # Git handles HEAD, branches, tags and exact revisions without a separate lookup. FETCH_HEAD's
 # first line, which checkout uses, is the first refspec: $ref.
 source=$ref kind=base upstream=
@@ -41,15 +46,24 @@ fi
 # merge bases work like a full clone, and later fetches keep the filter. The whole checkout has
 # 120 seconds (src/sandbox.ts), so a repository with too much history to fetch in time falls back
 # to the latest commit only, as checkouts did before.
-if ! timeout 45 git -C "$setup/repo" -c protocol.file.allow=never fetch --filter=blob:none --no-tags -- origin "$@"; then
-  phase shallow_fetch
-  git -C "$setup/repo" -c protocol.file.allow=never fetch --depth=1 --no-tags -- origin "$@"
+if test -z "$empty"; then
+  if ! timeout 45 git -C "$setup/repo" -c protocol.file.allow=never fetch --filter=blob:none --no-tags -- origin "$@"; then
+    phase shallow_fetch
+    if ! git -C "$setup/repo" -c protocol.file.allow=never fetch --depth=1 --no-tags -- origin "$@"; then
+      if test -n "$default"; then
+        printf 'checkout: remote default branch is %s; use ref %s or omit ref\n' "$default" "$default" >&2
+      fi
+      exit 1
+    fi
+  fi
 fi
 if test -n "$default"; then
   git -C "$setup/repo" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$default"
 fi
 phase git_checkout_branch
-if test -n "$upstream"; then
+if test -n "$empty"; then
+  git -C "$setup/repo" checkout -b "$branch"
+elif test -n "$upstream"; then
   git -C "$setup/repo" checkout -b "$branch" --track "$upstream"
 else
   git -C "$setup/repo" checkout -b "$branch" FETCH_HEAD

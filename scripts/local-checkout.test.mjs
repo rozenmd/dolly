@@ -126,6 +126,7 @@ with tempfile.TemporaryDirectory() as temporary:
         retry.mkdir()
         failed = subprocess.run(["sh", sys.argv[1], remote, "missing-ref", "dolly/retry", str(retry)], capture_output=True)
         assert failed.returncode != 0
+        assert b"checkout: remote default branch is main; use ref main or omit ref" in failed.stderr
         assert not (retry / "repo").exists()
         assert not list(retry.glob("setup.*"))
         run("sh", sys.argv[1], remote, "HEAD", "dolly/retry", str(retry))
@@ -135,6 +136,22 @@ with tempfile.TemporaryDirectory() as temporary:
         failed = subprocess.run(["sh", sys.argv[1], remote, "HEAD", "dolly/retry", str(unsafe)], capture_output=True)
         assert failed.returncode != 0
         assert (unsafe / "repo/preserve").read_text() == "unacknowledged"
+        empty_remote = root / "empty-remote.git"
+        run("git", "init", "--bare", "-b", "main", str(empty_remote))
+        empty_remote_url = f"git://127.0.0.1:{port}/empty-remote.git"
+        for index, ref in enumerate(["main", "HEAD"]):
+            empty_workspace = root / f"empty-{index}"
+            empty_workspace.mkdir()
+            empty_source = run("sh", sys.argv[1], empty_remote_url, ref, "dolly/session-empty", str(empty_workspace))
+            assert empty_source.splitlines()[0] == "checkout: fresh"
+            assert empty_source.splitlines()[-1] == "checkout-source: base"
+            empty_repo = empty_workspace / "repo"
+            assert run("git", "-C", str(empty_repo), "symbolic-ref", "HEAD") == "refs/heads/dolly/session-empty"
+            assert run("git", "-C", str(empty_repo), "status", "--short", "--branch") == "## No commits yet on dolly/session-empty"
+            (empty_repo / "first").write_text("initial")
+            run("git", "-C", str(empty_repo), "add", ".")
+            run("git", "-C", str(empty_repo), "commit", "-m", "initial")
+            assert run("git", "-C", str(empty_repo), "rev-parse", "HEAD")
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)
