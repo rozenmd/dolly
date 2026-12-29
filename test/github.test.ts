@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+import { ACCESS, Home, answer, toolCall } from "./parity";
 import { CI_AUTH_KEY, CI_AUTH_NAME } from "../src/github-ci";
 import { createPrivateKey } from "node:crypto";
 import api from "../src/index";
@@ -5,12 +7,13 @@ import { env, exports as entrypoints } from "cloudflare:workers";
 import { SELF, reset, runInDurableObject, abortAllDurableObjects } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { GITHUB_APP_READ_PERMISSIONS } from "../src/github-permissions";
-import { GitHubRequest, Repository } from "../src/github-contracts";
+import { GitHubReply, GitHubRequest, Repository } from "../src/github-contracts";
 import { GitHub } from "../src/github";
 import { pruneSnapshots } from "../src/github-comments";
 import { extractImages } from "../src/github-images";
 import { storeImages } from "../src/images";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { headers, signIn } from "./session";
 import { mockFetch } from "./titles";
@@ -425,6 +428,168 @@ it("reads large public files a window at a time", async () => {
   expect(await read({ offset: 10, limit: 2 })).toMatchObject({
     result: { content: "line 10\nline 11\n", nextOffset: 12 },
   });
+});
+
+async function githubModelHome() {
+  const home = new Home("owner");
+
+  await runInDurableObject(home.owner, (_, state) =>
+    state.storage.put("credential:openai", {
+      type: "oauth",
+      access: ACCESS,
+      refresh: "test-refresh",
+      expires: Date.now() + 3_600_000,
+    }),
+  );
+
+  return home;
+}
+
+it.each([
+  { source: "inline", line: '\u0001"\\'.repeat(100) },
+  { source: "blob", line: "é😀漢".repeat(40) },
+])(
+  "pages $source GitHub files through the model tool without clipping JSON or skipping lines",
+  async ({ source, line }) => {
+    const text = Array.from({ length: 333 }, (_, i) => `${i} ${line}`).join("\n");
+    const path = "fixture.txt";
+    const home = await githubModelHome();
+    const decode = Schema.decodeUnknownOption(Schema.fromJsonString(GitHubReply));
+    const results: string[] = [];
+    const offsets: number[] = [];
+
+    home.script(async (input) => {
+      const url = new URL(String(input));
+
+      if (url.pathname === `/repos/${repository}/contents/${path}`)
+        return Response.json({
+          type: "file",
+          path,
+          sha,
+          encoding: source === "inline" ? "base64" : "none",
+          content: source === "inline" ? Buffer.from(text).toString("base64") : "",
+          size: Buffer.byteLength(text),
+        });
+
+      if (url.pathname === `/repos/${repository}/git/blobs/${sha}`)
+        return new Response(streamed(text).body);
+
+      if (url.hostname !== "api.openai.com") throw new Error(`Unexpected request to ${url}`);
+      const last = home.modelRequests.at(-1)?.outputs.at(-1);
+      let offset = 1;
+
+      if (last !== undefined) {
+        results.push(last);
+        const decoded = decode(last);
+
+        if (Option.isNone(decoded) || !decoded.value.ok || decoded.value.result.kind !== "file")
+          return answer("Finished paging");
+        const next = decoded.value.result.nextOffset;
+
+        if (next === undefined || next <= offsets.at(-1)! || offsets.length >= 20)
+          return answer("Finished paging");
+        offset = next;
+      }
+
+      offsets.push(offset);
+
+      return toolCall(
+        "github",
+        {
+          operation: { action: "read_file", repository, path, ref: "main", offset },
+        },
+        `file_${offset}`,
+      );
+    });
+
+    await home.startWeb("Read every line of the fixture", {
+      body: { model: "gpt-5.5" },
+      answer: "Finished paging",
+    });
+
+    const pages = results.map((page) => {
+      const reply = decode(page);
+      expect(reply._tag, `JSON tail: ${JSON.stringify(page.slice(-180))}`).toBe("Some");
+      expect(Buffer.byteLength(page)).toBeLessThanOrEqual(50 * 1024);
+
+      if (Option.isNone(reply) || !reply.value.ok || reply.value.result.kind !== "file")
+        throw new Error("Expected a file page");
+
+      return reply.value.result;
+    });
+
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.slice(0, -1).map((page) => page.nextOffset)).toEqual(offsets.slice(1));
+    expect(pages.at(-1)?.nextOffset).toBeUndefined();
+    expect(pages.map((page) => page.content).join("")).toBe(text);
+  },
+  45_000,
+);
+
+it.each([
+  { label: "raw line exceeds 50 KiB", line: "x".repeat(55_000), note: "exceeds 50 KiB" },
+  {
+    label: "JSON-escaped line exceeds the reply cap",
+    line: "\u0001😀".repeat(8_000),
+    note: "does not fit in a 50 KiB JSON reply",
+  },
+])("keeps the line-cut note and continuation when a single $label", async ({ line, note }) => {
+  const text = `${line}\ntail`;
+  const path = "fixture.txt";
+  mockFetch(async () =>
+    Response.json({
+      type: "file",
+      path,
+      sha,
+      encoding: "base64",
+      content: Buffer.from(text).toString("base64"),
+      size: Buffer.byteLength(text),
+    }),
+  );
+
+  const read = async (offset: number) =>
+    (await execute({ action: "read_file", repository, path, ref: "main", offset })).text();
+
+  const first = await read(1);
+
+  expect(Buffer.byteLength(first)).toBeLessThanOrEqual(50 * 1024);
+  expect(JSON.parse(first)).toMatchObject({
+    ok: true,
+    result: { kind: "file", lines: "1-1", nextOffset: 2, note: expect.stringContaining(note) },
+  });
+  expect(JSON.parse(await read(2))).toMatchObject({ result: { content: "tail", lines: "2-2" } });
+});
+
+it("preserves a fitting line and nextOffset when only the optional note is too large", async () => {
+  const line = `${"x".repeat(51_020)}\n`;
+  const text = `${line}tail`;
+  const path = "fixture.txt";
+
+  mockFetch(async () =>
+    Response.json({
+      type: "file",
+      path,
+      sha,
+      encoding: "base64",
+      content: btoa(text),
+      size: text.length,
+    }),
+  );
+
+  const read = async (offset: number) =>
+    (
+      await execute({ action: "read_file", repository, path, ref: "main", offset, limit: 1 })
+    ).text();
+
+  const first = await read(1);
+  const page = JSON.parse(first);
+
+  expect(Buffer.byteLength(first)).toBeLessThanOrEqual(50 * 1024);
+  expect(page.result).toMatchObject({ content: line, lines: "1-1", nextOffset: 2 });
+  expect(page.result).not.toHaveProperty("note");
+  expect(page.result.content + JSON.parse(await read(page.result.nextOffset)).result.content).toBe(
+    text,
+  );
 });
 
 function streamed(text: string) {
@@ -4445,6 +4610,120 @@ it("lists one public directory level anonymously without fetching the recursive 
   ).toMatchObject({ ok: false, code: "not_a_directory" });
   expect(fetch.mock.calls.some(([input]) => String(input).includes("/git/trees/"))).toBe(false);
   expect(fetch.mock.calls.some(([input]) => String(input).includes("/installation"))).toBe(false);
+});
+
+it("returns explicit GitHub symlink targets and keeps symlink paths in directory listings", async () => {
+  const link = { type: "symlink", path: "shortcut", target: "../docs/README.md" };
+
+  mockFetch(async (input) => {
+    const path = new URL(String(input)).pathname;
+
+    if (path.endsWith("/contents/shortcut")) return Response.json(link);
+
+    if (path.endsWith("/contents/src/main.ts")) return Response.json(publicFile);
+
+    if (path.endsWith("/contents/"))
+      return Response.json([link, { type: "dir", path: "src" }, publicFile]);
+
+    throw new Error(`Unexpected request: ${path}`);
+  });
+
+  const read = async (path: string) =>
+    (await execute({ action: "read_file", repository, ref: "main", path })).json();
+
+  expect(await read(link.path)).toEqual({
+    ok: true,
+    result: { kind: "symlink", path: link.path, target: link.target },
+  });
+  expect(await read(publicFile.path)).toEqual({
+    ok: true,
+    result: { kind: "file", path: publicFile.path, sha, content: "public code" },
+  });
+  expect(
+    await (await execute({ action: "list_files", repository, ref: "main" })).json(),
+  ).toMatchObject({
+    ok: true,
+    result: {
+      kind: "files",
+      data: { paths: ["shortcut", "src/", "src/main.ts"], symlink_indices: [0], total: 3 },
+    },
+  });
+});
+
+it.each([
+  { directoryLength: 126, annotated: true },
+  { directoryLength: 243, annotated: false },
+])(
+  "keeps all directory paths and pagination under the tool cap (symlink indices returned: $annotated)",
+  async ({ directoryLength, annotated }) => {
+    const directory = "d".repeat(directoryLength);
+
+    const all = Array.from({ length: 401 }, (_, i) => ({
+      path: `${directory}/link${i}`,
+      type: i === 201 ? "file" : "symlink",
+    }));
+
+    const expectedPage = all.slice(200, 400);
+    const home = await githubModelHome();
+
+    home.script(async (input) => {
+      const url = new URL(String(input));
+
+      if (url.pathname === `/repos/${repository}/contents/${directory}`) return Response.json(all);
+
+      if (url.hostname !== "api.openai.com") throw new Error(`Unexpected request to ${url}`);
+
+      if (home.modelRequests.at(-1)?.outputs.length) return answer("Listed the directory");
+
+      return toolCall("github", {
+        operation: { action: "list_files", repository, path: directory, ref: "main", page: 2 },
+      });
+    });
+
+    await home.startWeb("List the second directory page", {
+      body: { model: "gpt-5.5" },
+      answer: "Listed the directory",
+    });
+
+    const output = home.toolOutputs().at(-1) ?? "";
+
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(50 * 1024);
+    const reply = JSON.parse(output);
+
+    expect(reply).toMatchObject({
+      ok: true,
+      result: {
+        kind: "files",
+        data: {
+          page: 2,
+          next_page: 3,
+          paths: expectedPage.map((entry) => entry.path),
+        },
+      },
+    });
+
+    if (annotated)
+      expect(reply.result.data.symlink_indices).toEqual(
+        expectedPage.flatMap((entry, index) => (entry.type === "symlink" ? [index] : [])),
+      );
+    else expect(reply.result.data).not.toHaveProperty("symlink_indices");
+  },
+);
+
+it("marks an oversized explicit symlink target as truncated", async () => {
+  const target = "x".repeat(52_000);
+
+  mockFetch(async () => Response.json({ type: "symlink", path: "link", target }));
+
+  const reply = await (
+    await execute({ action: "read_file", repository, path: "link", ref: "main" })
+  ).text();
+
+  expect(Buffer.byteLength(reply)).toBeLessThanOrEqual(50 * 1024);
+  expect(JSON.parse(reply)).toEqual({
+    ok: true,
+    result: { kind: "symlink", path: "link", target: target.slice(0, 2048), truncated: true },
+  });
 });
 
 it("reports first-run setup: installations, allowed accounts, enrollment and App gaps", async () => {
