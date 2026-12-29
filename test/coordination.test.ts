@@ -37,6 +37,7 @@ import {
 import { ConversationWorkspace } from "../src/workspace";
 import { selfQuery } from "../src/self-query";
 import { openaiIds } from "../src/models";
+import type { SavedSession } from "../src/session-contracts";
 
 let roots: string[] = [];
 
@@ -1659,24 +1660,13 @@ it.each([false, true])(
     const parentSettings = async () => {
       const sessions = await (
         await SELF.fetch("https://worker/api/sessions", { headers })
-      ).json<
-        {
-          id: string;
-          workerModel?: string;
-          workerThinkingLevel?: string;
-          workerSpeed?: string;
-          workerAutoFallback?: boolean;
-        }[]
-      >();
+      ).json<SavedSession[]>();
 
       const row = sessions.find((session) => session.id === parent);
 
-      return {
-        workerModel: row?.workerModel,
-        workerThinkingLevel: row?.workerThinkingLevel,
-        workerSpeed: row?.workerSpeed,
-        workerAutoFallback: row?.workerAutoFallback,
-      };
+      if (!row) throw new Error("Parent session was not listed");
+
+      return JSON.stringify(Object.entries(row).filter(([key]) => key.startsWith("worker")));
     };
 
     const defaults = async () =>
@@ -1704,19 +1694,22 @@ it.each([false, true])(
     ).toBe(200);
 
     const before = await parentSettings();
+    expect(before).toContain('["workerModel","gpt-6-luna"]');
     const defaultBefore = await defaults();
 
     await delegate("Delegate override", 1);
     const explicit = (await childrenOf(parent)).children[0]?.id ?? "";
     await idle(parent, explicit);
-    expect(await listedSettings(explicit)).toMatchObject({
-      model: chosenModel,
-      thinkingLevel: "high",
-      speed: "fast",
-      autoFallback: false,
-    });
+    await expect
+      .poll(() => listedSettings(explicit), { timeout: 10_000 })
+      .toMatchObject({
+        model: chosenModel,
+        thinkingLevel: "high",
+        speed: "fast",
+        autoFallback: false,
+      });
     expect(runs.get("Override task")).toEqual({ model: chosenModel, effort: "high" });
-    expect(await parentSettings()).toEqual(before);
+    expect(await parentSettings()).toBe(before);
     expect(await defaults()).toEqual(defaultBefore);
 
     await delegate("Delegate inherited", 2);
@@ -1725,12 +1718,14 @@ it.each([false, true])(
       (await childrenOf(parent)).children.find(({ id }) => id !== explicit)?.id ?? "";
 
     await idle(parent, inherited);
-    expect(await listedSettings(inherited)).toEqual({
-      model: "gpt-6-luna",
-      thinkingLevel: "off",
-      speed: "fast",
-      autoFallback: false,
-    });
+    await expect
+      .poll(() => listedSettings(inherited), { timeout: 10_000 })
+      .toEqual({
+        model: "gpt-6-luna",
+        thinkingLevel: "off",
+        speed: "fast",
+        autoFallback: false,
+      });
 
     expect(
       (
@@ -1760,18 +1755,22 @@ it.each([false, true])(
 
     expect(runs.get("Override task resumed")).toEqual({ model: chosenModel, effort: "high" });
     expect(runs.get("Inherited task resumed")).toEqual({ model: "gpt-6.2-sol", effort: "low" });
-    expect(await listedSettings(explicit)).toMatchObject({
-      model: chosenModel,
-      thinkingLevel: "high",
-      speed: "fast",
-      autoFallback: false,
-    });
-    expect(await listedSettings(inherited)).toMatchObject({
-      model: "gpt-6.2-sol",
-      thinkingLevel: "low",
-      speed: "standard",
-      autoFallback: true,
-    });
+    await expect
+      .poll(() => listedSettings(explicit), { timeout: 10_000 })
+      .toMatchObject({
+        model: chosenModel,
+        thinkingLevel: "high",
+        speed: "fast",
+        autoFallback: false,
+      });
+    await expect
+      .poll(() => listedSettings(inherited), { timeout: 10_000 })
+      .toMatchObject({
+        model: "gpt-6.2-sol",
+        thinkingLevel: "low",
+        speed: "standard",
+        autoFallback: true,
+      });
   },
   40_000,
 );
@@ -1905,6 +1904,39 @@ it("refuses unknown, disconnected and inexact model ids with only available alte
     expect(alternatives).not.toMatch(/claude-|opencode-go\//);
   }
 
+  expect((await childrenOf(parent)).total).toBe(0);
+}, 20_000);
+
+it("refuses an oversized spawn_task model without echoing it or creating a child", async () => {
+  const model = `fixture-oversized-model-${"z".repeat(512)}`;
+  let output: string | undefined;
+
+  mockFetch(async (_, init) => {
+    const request = await modelRequest(init);
+
+    if (request.first.includes("Oversized model task")) return answer("Unexpected worker");
+
+    if (request.recent.length === 0)
+      return toolCall("spawn_task", { prompt: "Oversized model task", model });
+
+    output = request.recent[0];
+
+    return answer("Refusal observed");
+  });
+
+  const parent = await root();
+
+  const sent = await post(`${parent}/messages`, {
+    content: "Try a long model id",
+    requestId: crypto.randomUUID(),
+  });
+
+  expect(sent.status).toBe(202);
+  await expect
+    .poll(() => output, { timeout: 10_000 })
+    .toMatch(/refus|invalid|at most|too long|max/i);
+  expect(output).not.toContain(model);
+  expect(spawned([output ?? ""])).toBeUndefined();
   expect((await childrenOf(parent)).total).toBe(0);
 }, 20_000);
 
@@ -2053,6 +2085,49 @@ it("replays a valid per-task model once and refuses an invalid model at executio
   expect(spawned(rejected)).toBeUndefined();
   expect((await childrenOf(parent)).total).toBe(1);
 }, 20_000);
+
+it.each([false, true])(
+  "reuses an existing tool-spawned child after its model disconnects, but refuses a new call (homed=%s)",
+  async (homed) => {
+    mockFetch(async () => answer());
+    const parent = await root();
+    const owner = () => env.AGENT.getByName("owner");
+    await owner().setSessionObjects(homed);
+    await runInDurableObject(owner(), async (_, state) => {
+      await state.storage.put("credential:anthropic", {
+        type: "api_key",
+        key: "fixture-claude-key",
+      });
+    });
+
+    const saved = { prompt: "Replay with a disconnected provider", model: "gpt-6.2-sol" };
+    const first = await replaySpawn(parent, "disconnected-model-replay", saved);
+    const child = spawned(first) ?? "";
+
+    expect(child).not.toBe("");
+    await idle(parent, child);
+    await expect
+      .poll(() => listed(child), { timeout: 10_000 })
+      .toMatchObject({ model: saved.model });
+    expect(await owner().homeOf(child)).toBe(homed ? sessionObjectNameOf(child) : undefined);
+
+    await runInDurableObject(owner(), async (_, state) => {
+      await state.storage.delete("credential:openai");
+    });
+
+    const replayed = await replaySpawn(parent, "disconnected-model-replay", saved);
+    expect(spawned(replayed)).toBe(child);
+    expect((await childrenOf(parent)).total).toBe(1);
+
+    const rejected = await replaySpawn(parent, "new-call-after-disconnect", saved);
+    expect(spawned(rejected)).toBeUndefined();
+    expect(rejected.join(" ")).toMatch(/refus|unknown|unavailable|invalid/i);
+    expect(rejected.join(" ")).toContain("claude-haiku-5-5");
+    expect(rejected.join(" ")).not.toContain("gpt-6-luna");
+    expect((await childrenOf(parent)).total).toBe(1);
+  },
+  30_000,
+);
 
 it("spawns on the owner's model, effort and speed, not what a replayed spawn_task call still carries", async () => {
   mockFetch(async () => answer());
