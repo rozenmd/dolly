@@ -25295,9 +25295,13 @@ export class Agent extends DurableObject<Env> {
       if (stopped) return;
 
       if (first === undefined) this.signIns.send([socket], text);
-      else
+      else {
+        const entries = value.entries.length;
+
         this.signIns.send([socket], text, {
           onSent: (frameSignInIoMs) => {
+            if (stopped) return;
+
             const at = Date.now();
 
             console.info("session_stream_first_frame", {
@@ -25305,13 +25309,14 @@ export class Agent extends DurableObject<Env> {
               ...first,
               upgradeToFirstFrameIoMs: Math.max(0, at - first.handlerEntryAtMs),
               frameSignInIoMs,
-              entries: value.entries.length,
+              entries,
               bytes: Buffer.byteLength(text),
               existingStreamView,
               ...this.instanceMarker(at),
             });
           },
         });
+      }
     };
 
     this.streams.get(socket)?.();

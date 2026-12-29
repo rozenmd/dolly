@@ -304,7 +304,8 @@ export class SignInGuard {
 
         try {
           socket.send(body);
-          onSent?.(signInIoMs);
+
+          if (onSent !== undefined && socket.readyState === WebSocket.OPEN) onSent(signInIoMs);
         } catch {}
       }
     });
