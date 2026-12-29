@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import { attempt } from "./operations";
 import { MODEL_PROVIDERS, type Connected } from "./models";
+import { retryStorageRead, withStorageReadBudget } from "./storage-read-retry";
 
 const RETIRED_CODEX_CREDENTIAL = "openai-codex";
 
@@ -54,7 +55,13 @@ export class Credentials implements CredentialStore {
   );
 
   read(providerId: string) {
-    return Effect.runPromise(this.get(providerId).pipe(Effect.map(Option.getOrUndefined)));
+    return withStorageReadBudget("credential", (budget) =>
+      retryStorageRead(
+        "credential",
+        () => Effect.runPromise(this.get(providerId).pipe(Effect.map(Option.getOrUndefined))),
+        budget,
+      ),
+    );
   }
 
   list() {

@@ -113,7 +113,11 @@ export class InstructionRequests {
 
   wrap(
     models: Models,
-    check: (session: string, purpose: "summary" | "deferred") => Promise<string | null>,
+    check: (
+      session: string,
+      purpose: "summary" | "deferred",
+      signal?: AbortSignal,
+    ) => Promise<string | null>,
     isExcludedHost: () => boolean = () => false,
     hasStoredExclusion: () => boolean = () => false,
   ): Models {
@@ -180,7 +184,7 @@ export class InstructionRequests {
 
         if (isExcludedHost() || this.unscopedSummaries.has(session))
           return compatible.completeSimple(model, context, options);
-        const refused = await check(session, "summary");
+        const refused = await check(session, "summary", options?.signal);
 
         if (refused !== null) return failure(model, refused);
 
@@ -189,7 +193,7 @@ export class InstructionRequests {
           sessionId: crypto.randomUUID(),
         });
 
-        const stale = await check(session, "summary");
+        const stale = await check(session, "summary", options?.signal);
 
         return stale === null ? result : failure(model, stale, result);
       },
@@ -209,7 +213,7 @@ export class InstructionRequests {
             : { ...result, deferred: pin(result.deferred, bound.session) };
         }
 
-        const refused = await check(bound.session, "deferred");
+        const refused = await check(bound.session, "deferred", options?.signal);
 
         if (refused !== null) {
           void compatible.cancelDeferred(model, bound.handle).catch(() => undefined);
@@ -218,7 +222,7 @@ export class InstructionRequests {
         }
 
         const result = await compatible.fetchDeferred(model, bound.handle, options);
-        const stale = await check(bound.session, "deferred");
+        const stale = await check(bound.session, "deferred", options?.signal);
 
         if (stale !== null) return failure(model, stale, result);
 

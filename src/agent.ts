@@ -11877,20 +11877,28 @@ export class Agent extends DurableObject<Env> {
               return undefined;
             }
 
-            const files = await instructionFiles(this.env, audience);
+            const { sections: files, refusalReason } = await instructionFiles(
+              this.env,
+              audience,
+              context.abortSignal,
+            );
+
             const epoch = await api.snapshot(InstructionContext, api.conversationId, context);
 
-            if (files.some(({ status }) => status === "unavailable")) {
+            if (refusalReason !== undefined) {
               this.stageInstructionRefusal(api.taskId, {
                 kind: "decline",
-                code: "storage_unavailable",
+                code: refusalReason,
               });
 
               return { decline: true };
             }
 
-            if (!samePolicy(epoch?.revisions ?? [], policyRevisions(files)))
+            if (!samePolicy(epoch?.revisions ?? [], policyRevisions(files))) {
+              this.stageInstructionRefusal(api.taskId, { kind: "decline", code: "epoch" });
+
               return { decline: true };
+            }
 
             return undefined;
           },
@@ -11933,7 +11941,7 @@ export class Agent extends DurableObject<Env> {
           telemetry: this.instructionTelemetry,
           models: this.instructionRequests.wrap(
             models,
-            (session, purpose) => this.checkInstructionEpoch(session, purpose),
+            (session, purpose, signal) => this.checkInstructionEpoch(session, purpose, signal),
             () =>
               this.role === "session" &&
               this.adopted !== undefined &&
@@ -22380,6 +22388,7 @@ export class Agent extends DurableObject<Env> {
   private declineInstructionFence(
     purpose: "summary" | "deferred",
     code?: InstructionRefusalReason,
+    detail = INSTRUCTIONS_UNAVAILABLE,
   ) {
     const task = this.instructionPhase.getStore();
 
@@ -22387,13 +22396,10 @@ export class Agent extends DurableObject<Env> {
       this.stageInstructionRefusal(task, {
         kind: "model_error",
         code: code ?? "revision_or_rpc_failure",
-        detail:
-          purpose === "summary"
-            ? `Summarization failed: ${INSTRUCTIONS_UNAVAILABLE}`
-            : INSTRUCTIONS_UNAVAILABLE,
+        detail: purpose === "summary" ? `Summarization failed: ${detail}` : detail,
       });
 
-    return INSTRUCTIONS_UNAVAILABLE;
+    return detail;
   }
 
   private async requireInstructionAudience(
@@ -22420,15 +22426,25 @@ export class Agent extends DurableObject<Env> {
     context: Context,
     refuse: (code: InstructionRefusalReason) => void,
   ) {
-    const files = await instructionFiles(this.env, audience);
+    const { sections: files, refusalReason } = await instructionFiles(
+      this.env,
+      audience,
+      context.abortSignal,
+    );
 
-    if (files.some(({ status }) => status === "unavailable")) {
-      refuse("storage_unavailable");
+    if (refusalReason !== undefined) {
+      refuse(refusalReason);
       throw new Error(INSTRUCTIONS_UNAVAILABLE);
     }
 
     const revisions = policyRevisions(files);
-    const resolved = await this.applyPolicyEpoch(id, revisions, messages, context);
+
+    const resolved = await this.applyPolicyEpoch(id, revisions, messages, context).catch(
+      (error) => {
+        refuse("epoch");
+        throw error;
+      },
+    );
 
     const sections = this.composeInstructionSections(
       holdInstructionNotes(files, resolved.state),
@@ -22707,7 +22723,7 @@ export class Agent extends DurableObject<Env> {
       this.instructionAudience(conversation.id),
     );
 
-    const files = await instructionFiles(this.env, audience);
+    const { sections: files } = await instructionFiles(this.env, audience);
 
     if (!audience.allowed)
       return { status: "not-applied" as const, sections: files, reason: audience.reason };
@@ -22866,7 +22882,11 @@ export class Agent extends DurableObject<Env> {
       .finally(() => this.releaseRequestEpoch(id, writing));
   }
 
-  private async checkInstructionEpoch(session: string, purpose: "summary" | "deferred") {
+  private async checkInstructionEpoch(
+    session: string,
+    purpose: "summary" | "deferred",
+    signal?: AbortSignal,
+  ) {
     const match = /^dolly:(\d+):(\d+):/.exec(session);
 
     const id =
@@ -22881,29 +22901,23 @@ export class Agent extends DurableObject<Env> {
     const stale = "Context changed; the previous model result was discarded.";
 
     try {
-      const [epoch, { audience, files }] = await Promise.all([
+      const [epoch, { sections: files, refusalReason }] = await Promise.all([
         this.settleInstructionReset(id, BACKGROUND_CONTEXT),
-        this.instructionAudience(id).then(async (audience) => ({
-          audience,
-          files: await instructionFiles(this.env, audience),
-        })),
+        this.instructionAudience(id).then((audience) =>
+          instructionFiles(this.env, audience, signal),
+        ),
       ]);
 
       const provider = await this.harness.snapshot(ProviderDoc, id, BACKGROUND_CONTEXT);
 
-      if (files.some(({ status }) => status === "unavailable")) {
-        return this.declineInstructionFence(
-          purpose,
-          audience.uncertain ? audience.refusalReason : "storage_unavailable",
-        );
-      }
+      if (refusalReason !== undefined) return this.declineInstructionFence(purpose, refusalReason);
 
       if (
         provider?.sessionId !== session ||
         epoch.pending !== undefined ||
         !samePolicy(epoch.revisions ?? [], policyRevisions(files))
       )
-        return stale;
+        return this.declineInstructionFence(purpose, "epoch", stale);
 
       if (purpose === "summary" && epoch.boundary !== undefined) {
         const boundary = epoch.boundary;
@@ -22925,11 +22939,13 @@ export class Agent extends DurableObject<Env> {
             return Result.isSuccess(result) && result.success.tail < boundary;
           })
         )
-          return stale;
+          return this.declineInstructionFence(purpose, "epoch", stale);
       }
 
       return null;
     } catch {
+      signal?.throwIfAborted();
+
       return this.declineInstructionFence(purpose, "revision_or_rpc_failure");
     }
   }

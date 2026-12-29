@@ -12,6 +12,7 @@ import type { Connected } from "./models";
 import type { StoredGoModels } from "./opencode-go";
 import type { RowPull, RowPullRef } from "./pull-summary";
 import type { RowOrigin } from "./session-facts";
+import { retryStorageRead, withStorageReadBudget } from "./storage-read-retry";
 
 export const NOT_IN_A_SESSION = "Not available in a session object yet";
 
@@ -83,7 +84,9 @@ export class BorrowedCredentials implements CredentialStore {
 
     const version = this.version;
 
-    const promise = this.services.credential(providerId).then((value) => {
+    const promise = withStorageReadBudget("credential", (budget) =>
+      retryStorageRead("credential", () => this.services.credential(providerId), budget),
+    ).then((value) => {
       if (this.version === version) this.remember(providerId, value);
 
       return value;
