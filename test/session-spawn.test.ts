@@ -1495,9 +1495,26 @@ const SpawnToolOutput = Schema.Struct({
 it.each(
   (
     [
-      { stage: "preflight", operation: "parent.worker_settings", depth: 0 },
-      { stage: "create", operation: "child.remote_create", depth: 1 },
-      { stage: "publish", operation: "child.remote_publish", depth: 1 },
+      {
+        stage: "preflight",
+        operation: "parent.worker_settings",
+        depth: 0,
+        guidance: "If the child is absent, re-issue that one spawn alone in a later step.",
+      },
+      {
+        stage: "create",
+        operation: "child.remote_create",
+        depth: 1,
+        guidance:
+          "A missing entry does not prove the child did not start. Do not re-issue the spawn based only on its absence.",
+      },
+      {
+        stage: "publish",
+        operation: "child.remote_publish",
+        depth: 1,
+        guidance:
+          "A missing entry does not prove the child did not start. Do not re-issue the spawn based only on its absence.",
+      },
     ] as const
   ).flatMap((scenario) =>
     [SUBREQUEST_LIMIT, SUBREQUEST_LIMIT_WITH_DETAIL, OTHER_FAILURE].map((message) => ({
@@ -1507,7 +1524,7 @@ it.each(
   ),
 )(
   "surfaces and records a $stage rejection at depth $depth: $message",
-  async ({ stage, operation, depth, message }) => {
+  async ({ stage, operation, depth, message, guidance }) => {
     const spawnPrompt = "Delegate one scratch task";
     const callId = "diagnostic_spawn";
     const outputs: string[] = [];
@@ -1536,19 +1553,35 @@ it.each(
 
     if (depth === 1) await expect.poll(() => transcriptOf(stub, caller)).toContain("Finished");
 
+    const realCreate = Agent.prototype.createChildForSessionObject;
+    let unrecorded: string | undefined;
+
     const failure = Match.value(stage).pipe(
-      Match.when("preflight", () => vi.spyOn(Agent.prototype, "workerSettings")),
-      Match.when("create", () => vi.spyOn(Agent.prototype, "createChildForSessionObject")),
-      Match.when("publish", () => vi.spyOn(Agent.prototype, "publishRemote")),
+      Match.when("preflight", () =>
+        vi.spyOn(Agent.prototype, "workerSettings").mockRejectedValueOnce(new Error(message)),
+      ),
+      Match.when("create", () =>
+        vi
+          .spyOn(Agent.prototype, "createChildForSessionObject")
+          .mockImplementationOnce(async function (this: Agent, ...args) {
+            const created = await realCreate.call(this, ...args);
+
+            if ("publicId" in created) unrecorded = created.publicId;
+
+            throw new Error(message);
+          }),
+      ),
+      Match.when("publish", () =>
+        vi.spyOn(Agent.prototype, "publishRemote").mockRejectedValueOnce(new Error(message)),
+      ),
       Match.exhaustive,
     );
 
-    failure.mockRejectedValueOnce(new Error(message));
     const logs = vi.spyOn(console, "warn");
 
     const expected =
       message !== OTHER_FAILURE
-        ? `${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to see whether the child was created. If it is absent, re-issue that one spawn alone in a later step. Several spawns in one step make this limit more likely.`
+        ? `${SUBREQUEST_LIMIT} during spawn_task ${stage} (${operation}; logical depth ${depth}; ${hosting}). Call list_children first to check for the child. ${guidance} Several spawns in one step make this limit more likely.`
         : message;
 
     expect(await stub.prompt(caller, spawnPrompt, crypto.randomUUID())).toMatchObject({
@@ -1562,6 +1595,18 @@ it.each(
     expect(await owner().ownerPapercut({ action: "toolFailures", options: {} })).toMatchObject({
       groups: [expect.objectContaining({ count: 1, sample_message: expected })],
     });
+
+    if (stage === "create") {
+      expect(await stub.children(caller)).toMatchObject({ children: [] });
+
+      if (unrecorded === undefined) throw new Error("The remote create did not start a child");
+
+      const home = sessionObjectNameOf(unrecorded);
+
+      await expect
+        .poll(() => userTurns(home))
+        .toEqual([expect.stringContaining("The scratch task")]);
+    }
 
     const spawnLogs = logs.mock.calls.filter(([event]) => event === "spawn_task_subrequest_depth");
     expect(spawnLogs).toEqual(

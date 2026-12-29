@@ -1707,7 +1707,7 @@ it("builds spawn_task from the real schema, which offers no worker setting", () 
     "starts from the pushed branch if it exists on origin, otherwise from your base ref",
   );
   expect(spawn?.description).toContain(
-    "A spawn can fail with the platform subrequest depth limit, most often when several spawns are issued in one step or from a spawned worker; check list_children first, then re-issue the spawn alone in a later step if the child is absent.",
+    "A spawn can fail with the platform subrequest depth limit, most often when several spawns are issued in one step or from a spawned worker; check list_children first, then re-issue the spawn alone in a later step only if it failed in preflight and the child is absent.",
   );
 });
 
