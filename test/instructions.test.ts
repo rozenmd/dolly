@@ -326,8 +326,14 @@ it("loads concurrent misses independently, caches absence until the hard TTL, an
     });
 
     clock.mockReturnValue(now + INSTRUCTION_CACHE_TTL_MS * 3);
-    reads.mockRejectedValueOnce(new Error("R2 unavailable"));
-    expect(await read()).toEqual({ kind: "unavailable" });
+    await reads.withImplementation(
+      async () => {
+        throw new Error("R2 unavailable");
+      },
+      async () => {
+        expect(await read()).toEqual({ kind: "unavailable" });
+      },
+    );
     expect(await read()).toEqual(present);
   } finally {
     clock.mockRestore();
