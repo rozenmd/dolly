@@ -142,7 +142,7 @@ test("stop ends the whole process group and records it as stopped", linux, async
     const outcome = status(directory);
     assert.equal(outcome.state, "exited");
     assert.equal(outcome.stopped, true);
-    assert.equal(outcome.stopConfirmed, true);
+    assert.equal(outcome.stopSignalMatched, true);
     assert.equal(outcome.exitCode, 143);
   } finally {
     lines.close();
@@ -151,7 +151,7 @@ test("stop ends the whole process group and records it as stopped", linux, async
   }
 });
 
-test("a TERM-resistant job is confirmed stopped after KILL", linux, async () => {
+test("a TERM-resistant job reports a matching stop signal after KILL", linux, async () => {
   const directory = join(root, "kill-stopped");
 
   const child = spawn("python3", ["-I", script, "run", directory, "60"], {
@@ -169,14 +169,14 @@ test("a TERM-resistant job is confirmed stopped after KILL", linux, async () => 
     await exited;
     const outcome = status(directory);
     assert.equal(outcome.exitCode, 137);
-    assert.equal(outcome.stopConfirmed, true);
+    assert.equal(outcome.stopSignalMatched, true);
   } finally {
     lines.close();
     child.kill("SIGTERM");
   }
 });
 
-test("a late stop does not confirm a natural exit of 143", linux, () => {
+test("a late stop does not report a matching stop signal for a natural exit of 143", linux, () => {
   const directory = join(root, "already-exited");
 
   const result = spawnSync("python3", ["-I", script, "run", directory, "60"], {
@@ -186,7 +186,7 @@ test("a late stop does not confirm a natural exit of 143", linux, () => {
   assert.equal(result.status, 143);
   const stop = spawnSync("python3", ["-I", script, "stop", directory], { encoding: "utf8" });
   assert.equal(stop.stdout.trim(), "not running");
-  assert.equal(status(directory).stopConfirmed, undefined);
+  assert.equal(status(directory).stopSignalMatched, undefined);
 });
 
 test("a command past its deadline is stopped and marked timed out", linux, () => {
@@ -199,7 +199,7 @@ test("a command past its deadline is stopped and marked timed out", linux, () =>
   });
 
   assert.equal(result.status, 143);
-  assert.equal(status(directory).stopConfirmed, undefined);
+  assert.equal(status(directory).stopSignalMatched, undefined);
   assert.deepEqual(
     (({ state, timedOut, stdout }) => ({ state, timedOut, stdout }))(status(directory)),
     { state: "exited", timedOut: true, stdout: "started\n" },

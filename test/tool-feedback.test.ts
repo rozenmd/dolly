@@ -182,6 +182,10 @@ it("rejects flat and mixed GitHub calls with the wrapper example and dispatches 
   const github = await offeredTool(id, "github");
   expect(github.description.startsWith(wrapper)).toBe(true);
   expect(github.description).toContain(offset);
+  expect(github.description).toContain("The only top-level key is operation");
+
+  for (const result of results.slice(0, 2))
+    expect(result.content[0]?.text).toContain("The only top-level key is operation");
 });
 
 it("dispatches a message at the Unicode character cap and rejects cap plus one without echoing it", async () => {
@@ -227,6 +231,14 @@ it("dispatches a message at the Unicode character cap and rejects cap plus one w
   expect(text?.includes(`Message exceeds 32,768 characters. ${hint}`)).toBe(true);
   expect(text?.includes(marker)).toBe(false);
   expect(text?.length).toBeLessThan(400);
+
+  const recorded = (await failureSummary()).groups.find(
+    ({ source }) => source === "tool:send_to_session",
+  );
+
+  expect(recorded).toMatchObject({ count: 1, sample_message: expect.stringContaining(hint) });
+  expect(recorded?.sample_message).not.toContain(marker);
+  expect(recorded?.sample_message).not.toContain("🙂");
   expect((await offeredTool(id, "send_to_session")).parameters).toMatchObject({
     properties: { message: { description: expect.stringContaining(hint), maxLength: 32_768 } },
   });
@@ -238,16 +250,50 @@ const streams = { stdout: "out", stderr: "err" };
 
 it.each([
   {
-    label: "confirmed TERM",
-    report: { exitCode: 143, stopped: true, stopConfirmed: true },
+    label: "acknowledged TERM with a matching supervisor report",
+    report: { exitCode: 143, stopped: true, stopSignalMatched: true },
     failures: 0,
   },
   {
-    label: "confirmed KILL",
-    report: { exitCode: 137, stopped: true, stopConfirmed: true },
+    label: "acknowledged KILL with a matching supervisor report",
+    report: { exitCode: 137, stopped: true, stopSignalMatched: true },
     failures: 0,
   },
-  { label: "natural signal exit racing a stop", report: { exitCode: 143 }, failures: 2 },
+  {
+    label: "cached exited status after an acknowledged TERM",
+    report: { exitCode: 143, stopped: true, stopSignalMatched: true },
+    cachedStatus: true,
+    failures: 0,
+  },
+  {
+    label: "not running after a successful natural exit",
+    report: { exitCode: 0 },
+    acknowledgement: "not running",
+    failures: 0,
+  },
+  {
+    label: "natural signal exit racing a stop request that was not delivered",
+    report: { exitCode: 143 },
+    acknowledgement: "not running",
+    failures: 2,
+  },
+  {
+    label: "matching supervisor report when stop was not delivered",
+    report: { exitCode: 143, stopped: true, stopSignalMatched: true },
+    acknowledgement: "not running",
+    failures: 2,
+  },
+  {
+    label: "matching supervisor report without a Worker stop",
+    report: { exitCode: 143, stopped: true, stopSignalMatched: true },
+    alreadyExited: true,
+    failures: 2,
+  },
+  {
+    label: "lost job with a matching signal report",
+    report: { state: "lost", exitCode: 143, stopped: true, stopSignalMatched: true },
+    failures: 2,
+  },
   { label: "ordinary non-zero exit", report: { exitCode: 4 }, failures: 2 },
   { label: "timeout", report: { exitCode: 143, timedOut: true }, failures: 2 },
   {
@@ -257,14 +303,22 @@ it.each([
     failures: 2,
   },
   {
-    label: "a second stop after a confirmed stop",
-    report: { exitCode: 137, stopped: true, stopConfirmed: true },
+    label: "a second stop after an acknowledged stop",
+    stopDelivered: true,
+    report: { exitCode: 137, stopped: true, stopSignalMatched: true },
     alreadyExited: true,
     failures: 1,
   },
 ])(
   "counts $failures failures for $label without changing stop or status output",
-  async ({ report, failures, alreadyExited }) => {
+  async ({
+    report,
+    failures,
+    alreadyExited,
+    acknowledgement = "stopping",
+    stopDelivered,
+    cachedStatus,
+  }) => {
     const id = await session();
 
     const sandbox = await runInDurableObject(owner(), async (agent, state) => {
@@ -273,20 +327,28 @@ it.each([
       return agent["workspaceNameOf"](conversation);
     });
 
-    const jobCommand = vi.fn((_container: Container, [action]: readonly string[]) =>
-      Effect.succeed({
+    let reads = 0;
+
+    const jobCommand = vi.fn((_container: Container, [action]: readonly string[]) => {
+      if (action === "stop")
+        return Effect.succeed({ exitCode: 0, stderr: "", stdout: `${acknowledgement}\n` });
+
+      if (++reads === 2 && cachedStatus)
+        return Effect.succeed({ exitCode: 1, stderr: "status unavailable", stdout: "" });
+
+      return Effect.succeed({
         exitCode: 0,
         stderr: "",
-        stdout:
-          action === "stop" ? "stopping\n" : JSON.stringify({ ...outcome, ...report, ...streams }),
-      }),
-    );
+        stdout: JSON.stringify({ ...outcome, ...report, ...streams }),
+      });
+    });
 
     await runInDurableObject(env.SANDBOX.getByName(sandbox), async (instance, state) => {
       Object.assign(instance, { liveContainer: () => ({}), jobCommand });
       await state.storage.put(`shell-job:${job.id}`, {
         ...job,
         ...(alreadyExited && { outcome: { ...outcome, ...report } }),
+        ...(stopDelivered && { stopDelivered }),
       });
     });
 
@@ -298,13 +360,13 @@ it.each([
     expect(jobCommand.mock.calls.map(([, [action]]) => action)).toEqual(
       alreadyExited ? ["status", "status"] : ["stop", "status", "status"],
     );
-    const { stopConfirmed: _, ...visible } = report;
+    const { stopSignalMatched: _, ...visible } = report;
 
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       expect(result).toMatchObject({ isError: false });
       expect(JSON.parse(result.content[0]!.text!)).toEqual({
         ...job,
-        ...streams,
+        ...(index === 1 && cachedStatus ? { stdout: "", stderr: "" } : streams),
         outputFiles: shellJobFiles(job.id),
         ...outcome,
         ...visible,
@@ -316,12 +378,56 @@ it.each([
   },
 );
 
-async function failureCount() {
-  return runInDurableObject(
-    owner(),
-    (_, state) => new Papercuts(state.storage.sql).toolFailures().failures,
-  );
+async function failureSummary() {
+  return runInDurableObject(owner(), (_, state) => new Papercuts(state.storage.sql).toolFailures());
 }
+
+async function failureCount() {
+  return (await failureSummary()).failures;
+}
+
+it("counts a nonzero stop subprocess even when the probed job is lost and has no exit code", async () => {
+  const id = await session();
+
+  const sandbox = await runInDurableObject(owner(), async (agent, state) => {
+    const conversation = (await state.storage.get<ConversationId>(`session:${id}`))!;
+
+    return agent["workspaceNameOf"](conversation);
+  });
+
+  const jobCommand = vi.fn((_container: Container, [action]: readonly string[]) =>
+    Effect.succeed(
+      action === "stop"
+        ? { exitCode: 7, stdout: "", stderr: "stop helper failed" }
+        : { exitCode: 0, stdout: JSON.stringify({ state: "lost", ...streams }), stderr: "" },
+    ),
+  );
+
+  await runInDurableObject(env.SANDBOX.getByName(sandbox), async (instance, state) => {
+    Object.assign(instance, { liveContainer: () => ({}), jobCommand });
+    await state.storage.put(`shell-job:${job.id}`, job);
+  });
+
+  const [result] = await callTools(id, [
+    { name: "shell_jobs", args: { action: "stop", id: job.id } },
+  ]);
+
+  expect(result?.isError).toBe(false);
+  expect(JSON.parse(result!.content[0]!.text!)).toEqual({
+    ...job,
+    ...streams,
+    outputFiles: shellJobFiles(job.id),
+    state: "lost",
+    stopped: true,
+  });
+  expect((await failureSummary()).groups).toMatchObject([
+    {
+      source: "tool:shell_jobs",
+      count: 1,
+      sample_message: "Shell job stop command exited with code 7",
+    },
+  ]);
+});
 
 it("counts an ordinary shell exit of 143", async () => {
   vi.spyOn(Sandbox.prototype, "shell").mockResolvedValue({ exitCode: 143, stdout: "", stderr: "" });

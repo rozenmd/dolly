@@ -1110,7 +1110,12 @@ type Reply = typeof ToolReply.Type;
 
 const decodeReply = Schema.decodeUnknownOption(ToolReply);
 
-const confirmedStop = Schema.is(Schema.Struct({ stopConfirmed: Schema.Literal(true) }));
+const decodeShellJobDetails = Schema.decodeUnknownOption(
+  Schema.Struct({
+    stopSignalMatched: Schema.optional(Schema.Boolean),
+    stopCommandExitCode: Schema.optional(Schema.Number),
+  }),
+);
 
 const decodeCommand = Schema.decodeUnknownOption(Schema.Struct({ command: Schema.String }));
 
@@ -1383,6 +1388,14 @@ export function toolFailure(
   const command = Option.getOrUndefined(decodeCommand(call?.arguments))?.command;
   const operation = Option.getOrUndefined(decodeOperation(call?.arguments))?.operation;
 
+  const jobDetails =
+    call?.name === "shell_jobs"
+      ? Option.getOrUndefined(decodeShellJobDetails(result.details))
+      : undefined;
+
+  if (jobDetails?.stopCommandExitCode !== undefined && jobDetails.stopCommandExitCode !== 0)
+    failures.push(`Shell job stop command exited with code ${jobDetails.stopCommandExitCode}`);
+
   for (const diagnostic of result.diagnostics ?? []) {
     if (diagnostic.severity === "error") failures.push(head(safe(diagnostic.message), FIELD_MAX));
   }
@@ -1410,11 +1423,11 @@ export function toolFailure(
     }
 
     const stopped =
-      call?.name === "shell_jobs" &&
+      jobDetails?.stopSignalMatched === true &&
       !result.isError &&
       !value.timedOut &&
-      (value.exitCode === 143 || value.exitCode === 137) &&
-      confirmedStop(result.details);
+      value.state === "exited" &&
+      (value.exitCode === 143 || value.exitCode === 137);
 
     if (
       value.ok === false ||

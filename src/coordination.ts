@@ -2540,7 +2540,7 @@ export class Coordination {
         execute: async ({ taskId }, api, context) =>
           text(await run(this.cancel(api.conversationId, taskId, context), context)),
       }),
-      defineTool({
+      defineTool<object>({
         name: "send_to_session",
         description:
           "Send a message to another session: a task you spawned, your parent (a worker reporting back), or, in sessions started from the web app, any other session. If it's mid-run it's folded into the current turn (picked up at the next stopping point); if it's idle it starts a new turn. A wait_for kind=session_turn observes a turn ending, which may be an interim status rather than a callback or a completed task. A report to your own parent gets a server-computed evidence block appended.",
@@ -2553,12 +2553,15 @@ export class Coordination {
           )
             throw new Error(`Message exceeds 32,768 characters. ${sessionMessageHint}`);
 
-          // SAFETY: Pi validates the arguments against SESSION_SEND_PARAMETERS before execute.
-          return args as Static<typeof SESSION_SEND_PARAMETERS>;
+          return args;
         },
         replay: "safe",
         executionMode: "sequential",
-        execute: async ({ id, message, delivery_id }, api, context) => {
+        execute: async (
+          { id, message, delivery_id }: Static<typeof SESSION_SEND_PARAMETERS>,
+          api,
+          context,
+        ) => {
           const result = await run(
             this.send(
               api.conversationId,

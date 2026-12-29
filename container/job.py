@@ -226,7 +226,7 @@ def run(directory, deadline_seconds):
     elif stopped:
         outcome["stopped"] = True
         if -code in sent:
-            outcome["stopConfirmed"] = True
+            outcome["stopSignalMatched"] = True
     write_json(os.path.join(directory, "exit"), outcome)
     sys.exit(exit_code if not stopped else 128 + stopped)
 

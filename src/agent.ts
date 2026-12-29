@@ -10770,10 +10770,21 @@ export class Agent extends DurableObject<Env> {
             return action === "status" ? sandbox.shellJobStatus(id) : sandbox.shellJobStop(id);
           }).pipe(
             Effect.map((result): ToolExecutionResult => {
-              const { stopConfirmed, ...visible } = { stopConfirmed: undefined, ...result };
+              const { stopSignalMatched, stopCommandExitCode, ...visible } = {
+                stopSignalMatched: undefined,
+                stopCommandExitCode: undefined,
+                ...result,
+              };
+
+              const details: Record<string, boolean | number> = {};
+
+              if (stopSignalMatched === true) details.stopSignalMatched = true;
+
+              if (stopCommandExitCode !== undefined)
+                details.stopCommandExitCode = stopCommandExitCode;
 
               return {
-                ...(stopConfirmed === true && { details: { stopConfirmed } }),
+                ...(Object.keys(details).length > 0 && { details }),
                 output: [
                   {
                     type: "text" as const,
@@ -10935,7 +10946,7 @@ export class Agent extends DurableObject<Env> {
     const githubSchema = toolParameters(GitHubRequest);
 
     const githubWrapper =
-      'Wrap all GitHub arguments in operation: {"operation":{"action":"list_pull_request_files","repository":"owner/repo","number":123}}';
+      'Wrap all GitHub arguments in operation: {"operation":{"action":"list_pull_request_files","repository":"owner/repo","number":123}}. The only top-level key is operation';
 
     const jobLogOffset = "offset is 1-based: use 1 for the first line, omit it for the tail";
 
