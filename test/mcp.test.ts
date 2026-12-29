@@ -1176,19 +1176,48 @@ it.each([
   );
 });
 
-it("does not carry the advisory from a caught regex error to an identical error without code", async () => {
+it.each(["before", "after"])(
+  "shows the advisory when an identical error without code occurs %s a qualifying failure",
+  async (order) => {
+    const received = await connectCodeStub();
+    const withCode = `{ code: \`${ESCAPED_REGEX_SOURCE}\` }`;
+    const first = order === "before" ? "{}" : withCode;
+    const last = order === "before" ? withCode : "{}";
+
+    const result = await runProgram(`
+      try { await tools.stub.search(${first}); } catch {}
+      return await tools.stub.search(${last});
+    `);
+
+    const cooked = "() => /api/items/.test('/api/items')";
+    expect(received).toEqual(order === "before" ? [undefined, cooked] : [cooked, undefined]);
+    expect(result.isError).toBe(true);
+    const [diagnostic, advisory, warning] = resultText(result).split("\n\n");
+
+    expect(diagnostic).toBe(
+      `ToolFailure: ToolError: ${REGEX_FLAGS_ERROR} (cause: ToolError: ${REGEX_FLAGS_ERROR})`,
+    );
+    expect(advisory).toContain(CODE_REGEX_HINT);
+    expect(warning).toBe(`${STUB_SENT_WARNING}, stub.search`);
+  },
+);
+
+it("accepts showing the advisory when a local rethrow matches a qualifying failure's diagnostic", async () => {
   const received = await connectCodeStub();
 
   const result = await runProgram(`
-    try { await tools.stub.search({ code: \`${ESCAPED_REGEX_SOURCE}\` }); } catch {}
-    return await tools.stub.search({});
+    try { await callTool("stub", "search", { code: \`${ESCAPED_REGEX_SOURCE}\` }); } catch (error) {
+      throw new Error(error.message);
+    }
   `);
 
-  expect(received).toEqual(["() => /api/items/.test('/api/items')", undefined]);
+  expect(received).toEqual(["() => /api/items/.test('/api/items')"]);
   expect(result.isError).toBe(true);
-  expect(resultText(result)).toBe(
-    `ToolFailure: ToolError: ${REGEX_FLAGS_ERROR} (cause: ToolError: ${REGEX_FLAGS_ERROR})\n\n${STUB_SENT_WARNING}, stub.search`,
-  );
+  const [diagnostic, advisory, warning] = resultText(result).split("\n\n");
+
+  expect(diagnostic).toBe(`ExecutionFailure: Error: ${REGEX_FLAGS_ERROR}`);
+  expect(advisory).toContain(CODE_REGEX_HINT);
+  expect(warning).toBe(STUB_SENT_WARNING);
 });
 
 it("leaves a JSON-RPC regex flags error unannotated", async () => {

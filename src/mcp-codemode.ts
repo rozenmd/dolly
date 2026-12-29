@@ -119,7 +119,7 @@ export function codeTools(
   servers: Map<string, CatalogTool[]>,
   call: CallTool,
   images: ImageSink,
-  regexFlagFailures: Map<string, boolean>,
+  regexFlagFailures: Set<string>,
 ) {
   const namespaces = new Map<string, Namespace.Namespace>();
 
@@ -153,7 +153,7 @@ export function codeTools(
 function dispatch(
   call: CallTool,
   images: ImageSink,
-  regexFlagFailures: Map<string, boolean>,
+  regexFlagFailures: Set<string>,
   server: string,
   tool: string,
   input: Option.Option<JsonObject>,
@@ -162,15 +162,12 @@ function dispatch(
   function wrap(error: Error, hasCodeArgument = false) {
     const failure = toolError(error.message.slice(0, MAX_ERROR_TEXT), error);
 
-    if (REGEX_FLAGS_ERROR.test(error.message.trim())) {
+    if (hasCodeArgument && REGEX_FLAGS_ERROR.test(error.message.trim())) {
       const diagnostic = exactName
         ? `ExecutionFailure: Error: ${failure.message}`
         : `ToolFailure: ${Formatter.format(failure)}`;
 
-      regexFlagFailures.set(
-        diagnostic,
-        (regexFlagFailures.get(diagnostic) ?? true) && hasCodeArgument,
-      );
+      regexFlagFailures.add(diagnostic);
     }
 
     return failure;
@@ -205,7 +202,7 @@ export async function runCode(
   timeoutMs = CODE_LIMITS.timeoutMs,
 ) {
   const images = new ImageSink();
-  const regexFlagFailures = new Map<string, boolean>();
+  const regexFlagFailures = new Set<string>();
   let calls = 0;
 
   const counted: CallTool = (server, tool, args) => {
@@ -253,7 +250,7 @@ export async function runCode(
   const result = await Effect.runPromise(runtime.execute(code));
 
   const showRegexAdvisory =
-    !result.ok && regexFlagFailures.get(`${result.error.kind}: ${result.error.message}`) === true;
+    !result.ok && regexFlagFailures.has(`${result.error.kind}: ${result.error.message}`);
 
   return { result, images, showRegexAdvisory };
 }
